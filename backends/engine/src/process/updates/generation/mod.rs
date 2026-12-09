@@ -119,10 +119,129 @@ enum Plan {
     Sources(Arc<BTreeMap<builder::Key, builder::Key>>),
 }
 
+/// Prepared worker-boundary payload assembled by [`kernels`] and executed inside a single
+/// quiescent batch boundary across local and peer ranks so every rank reconciles live
+/// `Graphs::held()` and transitions `Steady -> Preparing` with zero batches in flight.
+enum ReadyToPrepare {
+    InPlace {
+        held: Vec<Arc<ops::Generation>>,
+        superseded: Vec<BTreeSet<builder::Key>>,
+        plan: Plan,
+        prepared: PreparedWorkerModules,
+        sources: Option<Arc<ops::compute::Sources>>,
+        recapture: bool,
+    },
+    Reshaped {
+        nexts: Vec<Arc<ops::Generation>>,
+        changes: Vec<Change>,
+    },
+}
+
+/// Builds each worker's next [`ops::Generation`] from its serving generation, newly installed
+/// module images, superseded module keys, and optional updated kernel sources.
+fn build_nexts(
+    held: &[Arc<ops::Generation>],
+    installed: Vec<DeviceModules>,
+    superseded: &[BTreeSet<builder::Key>],
+    generation: u64,
+    sources: Option<&Arc<ops::compute::Sources>>,
+) -> Vec<Arc<ops::Generation>> {
+    held.iter()
+        .zip(installed)
+        .zip(superseded)
+        .map(|((kernels, modules), superseded)| {
+            let next = kernels
+                .next(generation)
+                .without_modules(superseded)
+                .with_modules(modules);
+            Arc::new(match sources {
+                Some(sources) => next.with_sources(Arc::clone(sources)),
+                None => next,
+            })
+        })
+        .collect()
+}
+
+/// Builds per-worker [`Change`] values for in-place generation plans (`Kernels`, `Sources`,
+/// `Model`) without doing any I/O or device work.
+fn build_in_place_changes(worker_count: usize, plan: Plan, recapture: bool) -> Vec<Change> {
+    match plan {
+        Plan::Sources(replaced) => {
+            let sources = Arc::new(crate::worker::Sources {
+                replaced: (*replaced).clone(),
+            });
+            (0..worker_count)
+                .map(|_| Change::Sources(Arc::clone(&sources)))
+                .collect()
+        }
+        Plan::Model(models, profiles) => models
+            .into_iter()
+            .zip(profiles)
+            .map(|(model, runners)| match model {
+                Some(model) => Change::Model(Box::new(Replacement {
+                    model,
+                    runners,
+                    recapture,
+                })),
+                None => Change::Kernels,
+            })
+            .collect(),
+        Plan::Kernels | Plan::Shapes(_) => (0..worker_count).map(|_| Change::Kernels).collect(),
+    }
+}
+
+/// Submits `worker.prepare` to every local worker and waits for every worker to enter
+/// `Phase::Preparing` and hand its buckets to its capture thread.
+fn submit_prepare(
+    workers: &[Arc<Worker>],
+    generation: u64,
+    nexts: Vec<Arc<ops::Generation>>,
+    changes: Vec<Change>,
+) -> Result<()> {
+    let submitted = nexts
+        .into_iter()
+        .zip(workers.iter().zip(changes))
+        .map(|(next, (worker, change))| worker.prepare(next, change))
+        .collect();
+    ended(submitted, &format!("preparing generation {generation}"))
+}
+
+/// Executes [`ReadyToPrepare`] on the local workers inside a quiescent batch boundary, recording
+/// the instant module loading completed in `loaded_at`.
+fn run_local_prepare(
+    workers: &[Arc<Worker>],
+    generation: u64,
+    compiler: Option<&'static crate::modules::kernels::Compiler>,
+    ready: ReadyToPrepare,
+    loaded_at: &Arc<Mutex<Option<Instant>>>,
+) -> Result<()> {
+    let (nexts, changes) = match ready {
+        ReadyToPrepare::InPlace {
+            held,
+            superseded,
+            plan,
+            prepared,
+            sources,
+            recapture,
+        } => {
+            let installed = finish_prepared(compiler, prepared)?;
+            *lock(loaded_at) = Some(Instant::now());
+            let nexts = build_nexts(&held, installed, &superseded, generation, sources.as_ref());
+            let changes = build_in_place_changes(workers.len(), plan, recapture);
+            (nexts, changes)
+        }
+        ReadyToPrepare::Reshaped { nexts, changes } => {
+            *lock(loaded_at) = Some(Instant::now());
+            (nexts, changes)
+        }
+    };
+    submit_prepare(workers, generation, nexts, changes)
+}
+
 /// Makes generation `generation` of kernels ready beside the serving one on every worker
 /// (`Prepare`, the architecture documentation), and returns, for a generation of other graph
-/// options, the kernel sources of its packages, which every generation made once
-/// it committed starts from (`crate::modules::kernels::set_slot_sources`).
+/// options, the kernel sources of its packages, which every generation made once it committed
+/// starts from (`crate::modules::kernels::set_slot_sources`).
 ///
 /// Every call a launch table of the devices names the modules its kernel reached (`ops::call`):
 /// those a device's serving generation lacks are compiled through the compile cache and loaded on
@@ -130,10 +249,11 @@ enum Plan {
 /// loaded image, with the graphs that launch it; a module only the serving launches reach is not
 /// carried into the generation ([`superseded`]), so it is released with the serving generation.
 /// Each worker then begins the device's generation beside the serving one and hands its buckets to
-/// its capture thread, which captures again those whose launches changed while the worker serves ([`Worker::prepare`]); this returns once every
-/// worker began. A worker of no device loads nothing. When the generation lacks no module, places
-/// the probes where the serving one does and changes no model or shape, it changes no kernel: no
-/// worker prepares anything, and the generation's switch takes no graph.
+/// its capture thread, which captures again those whose launches changed while the worker serves
+/// ([`Worker::prepare`]); this returns once every worker began. A worker of no device loads
+/// nothing. When the generation lacks no module, places the probes where the serving one does and
+/// changes no model or shape, it changes no kernel: no worker prepares anything, and the
+/// generation's switch takes no graph.
 ///
 /// With `options`, the generation's graph options where they differ from the serving ones:
 ///
@@ -151,16 +271,12 @@ enum Plan {
 ///   computes in a region of its own, which `binding` maps for the generation once the room is
 ///   made.
 ///
-/// Before any worker begins, `room` is given the graphs each worker captures again and the
-/// measured shapes, so the device memory the update takes beside the serving graphs is made
-/// ([`update_room`]).
-///
 /// # Errors
 ///
 /// Options a runner cannot serve in place, a model the ranks cannot load or whose forward fails,
-/// a module that does not compile or load, the room or a region that could not be made, or a
-/// device that did not prepare the generation: what was prepared is given back on every device,
-/// and serving is untouched.
+/// a module that does not compile or load, a region that could not be made, or a device that did
+/// not prepare the generation: what was prepared is given back on every device, and serving is
+/// untouched.
 pub(crate) fn kernels(
     workers: &[Arc<Worker>],
     (generation, options): (u64, Option<&Options>),
@@ -194,15 +310,26 @@ pub(crate) fn kernels(
             peer_modules.finish_early(generation, Ok(()));
             return Ok(None);
         }
-        // Even when the scheduler node's own ranks lack no modules, a peer (e.g. another pipeline
-        // stage) may need to load new modules inside the scheduler node's batch boundary.
-        if binding.has_peers() && binding.await_peer_modules(generation)? {
-            let peer_binding = Arc::clone(binding);
-            boundary(Box::new(move || {
-                peer_binding
-                    .load_peer_modules(generation)
-                    .map_err(anyhow::Error::from)
-            }))?;
+        // Even when the scheduler node's own ranks lack no modules or kernel changes, a peer
+        // (e.g. another pipeline stage) may need to load new modules or prepare workers inside
+        // the scheduler node's quiescent batch boundaries.
+        if binding.has_peers() {
+            if binding.await_peer_modules(generation)? {
+                let peer_binding = Arc::clone(binding);
+                boundary(Box::new(move || {
+                    peer_binding
+                        .load_peer_modules(generation)
+                        .map_err(anyhow::Error::from)
+                }))?;
+            }
+            if binding.await_peer_prepare(generation)? {
+                let peer_binding = Arc::clone(binding);
+                boundary(Box::new(move || {
+                    peer_binding
+                        .prepare_peer_workers(generation)
+                        .map_err(anyhow::Error::from)
+                }))?;
+            }
         }
         return Ok(None);
     };
@@ -215,152 +342,255 @@ pub(crate) fn kernels(
         error
     };
 
-    // Every uncached module's CUDA driver load (`cuLibraryLoadData` / `cuKernelGetFunction`) runs
-    // inside one brief batch boundary with zero NCCL collectives in flight on any rank (local or
-    // peer), avoiding AB-BA deadlocks on the CUDA driver lock during TP2+/TP4+ serving.
+    // Every uncached module's CUDA driver load (`cuLibraryLoadData` / `cuKernelGetFunction`) and
+    // every worker's `worker.prepare` (`evict_unused()` + live `Graphs::held()` reconciliation +
+    // `Steady -> Preparing`) run inside quiescent batch boundaries with zero batches or NCCL
+    // collectives in flight on any rank (local or peer).
+    //
+    // For in-place plans (`Kernels`, `Sources`, `Model`) and cached `Shapes`, module loading and
+    // worker preparation combine into a single quiescent boundary so serving pauses only once and
+    // all ranks observe an identical `Graphs::held()` / `uses` snapshot. Only `Plan::Shapes` with
+    // uncached open-time modules runs a separate pre-load boundary before off-boundary
+    // `binding.load_models` + `regions`, followed by the synchronized worker-prepare boundary.
     let compiler = crate::modules::kernels::compiler();
     let local_needs_load = prepared
         .iter()
         .flatten()
         .any(|(_, staged)| staged.needs_load());
-    let installed = if let Some(peer_modules) = peer_modules {
-        if !local_needs_load {
-            peer_modules.finish_early(generation, Ok(()));
-            finish_prepared(compiler, prepared).map_err(given_back)?
-        } else {
-            let (tx, rx) = crossbeam_channel::bounded(1);
-            let slot_ctx = crate::process::control::host::SlotContext::current();
-            peer_modules
-                .stage_and_wait(
+    let slot_ctx = crate::process::control::host::SlotContext::current();
+
+    let (ready, peer_phase1_pending) = match (plan, options) {
+        (Plan::Shapes(shapes), Some(options)) if local_needs_load => {
+            // Phase 1: load uncached open-time modules inside a boundary so `Model::open` can
+            // launch them off-boundary before Phase 2 prepares the workers.
+            let installed = if let Some(peer_modules) = peer_modules {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                let stage_ctx = slot_ctx.clone();
+                let staged_result = peer_modules.stage_and_wait(
                     generation,
                     Box::new(move || {
-                        let _slot_guard = slot_ctx.enter();
+                        let _slot_guard = stage_ctx.enter();
                         let loaded = finish_prepared(compiler, prepared)?;
                         let _ = tx.send(loaded);
                         Ok(())
                     }),
-                )
+                );
+                if let Err(error) = staged_result {
+                    peer_modules.finish_prepare_early(generation, Err(format!("{error:#}")));
+                    return Err(given_back(error));
+                }
+                match rx.recv() {
+                    Ok(loaded) => loaded,
+                    Err(_) => {
+                        let err = anyhow!("peer module load returned no images");
+                        peer_modules.finish_prepare_early(generation, Err(format!("{err:#}")));
+                        return Err(given_back(err));
+                    }
+                }
+            } else {
+                let peers_need_load = binding
+                    .await_peer_modules(generation)
+                    .map_err(|error| given_back(error.into()))?;
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                let peer_binding = peers_need_load.then(|| Arc::clone(binding));
+                let load_ctx = slot_ctx.clone();
+                boundary(Box::new(move || {
+                    let _slot_guard = load_ctx.enter();
+                    let loaded = match peer_binding {
+                        Some(peer_binding) => std::thread::scope(|scope| {
+                            let peers = load_ctx.spawn_scoped(scope, || {
+                                peer_binding
+                                    .load_peer_modules(generation)
+                                    .map_err(anyhow::Error::from)
+                            });
+                            let local = finish_prepared(compiler, prepared);
+                            let peers = peers
+                                .join()
+                                .map_err(|_| anyhow!("loading peer modules panicked"))?;
+                            peers?;
+                            local
+                        })?,
+                        None => finish_prepared(compiler, prepared)?,
+                    };
+                    let _ = tx.send(loaded);
+                    Ok(())
+                }))
                 .map_err(given_back)?;
-            rx.recv()
-                .map_err(|_| given_back(anyhow!("peer module load returned no images")))?
+                rx.recv()
+                    .map_err(|_| given_back(anyhow!("boundary module load returned no images")))?
+            };
+            let nexts = build_nexts(&held, installed, &superseded, generation, sources.as_ref());
+            // Off-boundary weight/region loading for the reshaped generation.
+            let changes = (|| -> Result<Vec<Change>> {
+                let models = binding
+                    .load_models(workers, generation, &options.runners, &nexts)
+                    .context("loading the model the generation serves with")?;
+                let reshapes = regions(workers, binding, generation, options, (&shapes, models))?;
+                Ok(reshapes
+                    .into_iter()
+                    .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
+                    .collect())
+            })();
+            let changes = match changes {
+                Ok(changes) => changes,
+                Err(error) => {
+                    if let Some(peer_modules) = peer_modules {
+                        peer_modules.finish_prepare_early(generation, Err(format!("{error:#}")));
+                    }
+                    return Err(given_back(error));
+                }
+            };
+            (ReadyToPrepare::Reshaped { nexts, changes }, false)
         }
-    } else {
-        // Wait for peers to finish compiling/reading off-boundary before pausing any scheduler.
-        let peers_need_load = binding
-            .await_peer_modules(generation)
-            .map_err(|error| given_back(error.into()))?;
-        if !local_needs_load && !peers_need_load {
-            finish_prepared(compiler, prepared).map_err(given_back)?
-        } else {
-            let (tx, rx) = crossbeam_channel::bounded(1);
-            let peer_binding = peers_need_load.then(|| Arc::clone(binding));
-            let slot_ctx = crate::process::control::host::SlotContext::current();
-            boundary(Box::new(move || {
-                let _slot_guard = slot_ctx.enter();
-                let loaded = match peer_binding {
-                    Some(peer_binding) => std::thread::scope(|scope| {
-                        let peers = slot_ctx.spawn_scoped(scope, || {
+        (Plan::Shapes(shapes), Some(options)) => {
+            // All modules for this reshaped generation are already cached in memory; resolve them
+            // and open models/regions off-boundary before joining Phase 2's quiescent boundary.
+            let prepared_shapes = (|| -> Result<(Vec<Arc<ops::Generation>>, Vec<Change>)> {
+                let installed = finish_prepared(compiler, prepared)?;
+                let nexts =
+                    build_nexts(&held, installed, &superseded, generation, sources.as_ref());
+                let models = binding
+                    .load_models(workers, generation, &options.runners, &nexts)
+                    .context("loading the model the generation serves with")?;
+                let reshapes = regions(workers, binding, generation, options, (&shapes, models))?;
+                let changes = reshapes
+                    .into_iter()
+                    .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
+                    .collect();
+                Ok((nexts, changes))
+            })();
+            let (nexts, changes) = match prepared_shapes {
+                Ok(built) => built,
+                Err(error) => {
+                    if let Some(peer_modules) = peer_modules {
+                        peer_modules.finish_early(generation, Err(format!("{error:#}")));
+                    }
+                    return Err(given_back(error));
+                }
+            };
+            if peer_modules.is_none() {
+                let peer_load = binding
+                    .await_peer_modules(generation)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|peers_need_load| {
+                        if !peers_need_load {
+                            return Ok(());
+                        }
+                        let peer_binding = Arc::clone(binding);
+                        boundary(Box::new(move || {
                             peer_binding
                                 .load_peer_modules(generation)
                                 .map_err(anyhow::Error::from)
-                        });
-                        let local = finish_prepared(compiler, prepared);
-                        let peers = peers
-                            .join()
-                            .map_err(|_| anyhow!("loading peer modules panicked"))?;
-                        peers?;
-                        local
-                    })?,
-                    None => finish_prepared(compiler, prepared)?,
-                };
-                let _ = tx.send(loaded);
-                Ok(())
-            }))
-            .map_err(given_back)?;
-            rx.recv()
-                .map_err(|_| given_back(anyhow!("boundary module load returned no images")))?
+                        }))
+                    });
+                if let Err(error) = peer_load {
+                    drop((nexts, changes));
+                    if let Err(released) = binding.release_regions(generation) {
+                        tracing::warn!(
+                            %released,
+                            generation,
+                            "a generation's regions were not given back"
+                        );
+                    }
+                    return Err(given_back(error));
+                }
+            }
+            (ReadyToPrepare::Reshaped { nexts, changes }, true)
+        }
+        (plan, options) => {
+            if peer_modules.is_none()
+                && binding
+                    .await_peer_modules(generation)
+                    .map_err(|error| given_back(error.into()))?
+            {
+                let peer_binding = Arc::clone(binding);
+                boundary(Box::new(move || {
+                    peer_binding
+                        .load_peer_modules(generation)
+                        .map_err(anyhow::Error::from)
+                }))
+                .map_err(given_back)?;
+            }
+            let recapture = options.is_some_and(|o| o.recapture);
+            (
+                ReadyToPrepare::InPlace {
+                    held,
+                    superseded,
+                    plan,
+                    prepared,
+                    sources: sources.clone(),
+                    recapture,
+                },
+                true,
+            )
         }
     };
 
-    let loaded_at = began.elapsed();
+    // Phase 2: synchronize worker preparation (and any combined in-place CUDA module load) across
+    // all local and peer ranks inside one quiescent batch boundary.
+    let loaded_at_slot = Arc::new(Mutex::new(None));
+    let local_workers = workers.to_vec();
+    let local_loaded = Arc::clone(&loaded_at_slot);
+    let local_ctx = slot_ctx.clone();
+    let run_prepare: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || {
+        let _slot_guard = local_ctx.enter();
+        run_local_prepare(&local_workers, generation, compiler, ready, &local_loaded)
+    });
 
-    // Every device's next generation: the serving one's registry, build and modules, without the
-    // ones no launch of it reaches and with the modules it lacked, and the kernel sources of the
-    // generation's packages. A superseded module stays loaded while the kept generation holds it
-    // and is unreferenced once that generation is released.
-    let nexts: Vec<Arc<ops::Generation>> = held
-        .iter()
-        .zip(installed)
-        .zip(&superseded)
-        .map(|((kernels, modules), superseded)| {
-            let next = kernels
-                .next(generation)
-                .without_modules(superseded)
-                .with_modules(modules);
-            Arc::new(match &sources {
-                Some(sources) => next.with_sources(Arc::clone(sources)),
-                None => next,
-            })
-        })
-        .collect();
-
-    let changes: Vec<Change> = match (plan, options) {
-        (Plan::Shapes(shapes), Some(options)) => {
-            // The model a generation of other drafts or modules serves its shapes with loads into
-            // the room made for it, before any region is mapped, using `nexts` so any open-time
-            // kernel compiled for this generation runs on GPU during `Model::open`.
-            let models = binding
-                .load_models(workers, generation, &options.runners, &nexts)
-                .context("loading the model the generation serves with")?;
-            let reshapes = regions(workers, binding, generation, options, (&shapes, models));
-            let reshapes = reshapes.map_err(given_back)?;
-            reshapes
-                .into_iter()
-                .map(|reshape| reshape.map_or(Change::Kernels, Change::Shapes))
-                .collect()
+    let prepared_result = if let Some(peer_modules) = peer_modules {
+        if peer_phase1_pending {
+            peer_modules.stage_combined_and_wait(generation, run_prepare)
+        } else {
+            peer_modules.stage_prepare_and_wait(generation, run_prepare)
         }
-        (Plan::Sources(replaced), Some(_options)) => {
-            let sources = Arc::new(crate::worker::Sources {
-                replaced: (*replaced).clone(),
-            });
-            workers
-                .iter()
-                .map(|_| Change::Sources(Arc::clone(&sources)))
-                .collect()
+    } else {
+        match binding.await_peer_prepare(generation) {
+            Ok(peers_need_prepare) => {
+                let peer_binding = peers_need_prepare.then(|| Arc::clone(binding));
+                let boundary_ctx = slot_ctx;
+                boundary(Box::new(move || {
+                    let _slot_guard = boundary_ctx.enter();
+                    match peer_binding {
+                        Some(peer_binding) => std::thread::scope(|scope| {
+                            let peers = boundary_ctx.spawn_scoped(scope, || {
+                                peer_binding
+                                    .prepare_peer_workers(generation)
+                                    .map_err(anyhow::Error::from)
+                            });
+                            let local = run_prepare();
+                            let peers = peers
+                                .join()
+                                .map_err(|_| anyhow!("preparing peer workers panicked"))?;
+                            local?;
+                            peers
+                        }),
+                        None => run_prepare(),
+                    }
+                }))
+            }
+            Err(error) => {
+                // Drop staged leases and models before `discard` gives back regions and models.
+                drop(run_prepare);
+                Err(error.into())
+            }
         }
-        (Plan::Model(models, profiles), Some(options)) => models
-            .into_iter()
-            .zip(profiles)
-            .map(|(model, runners)| match model {
-                Some(model) => Change::Model(Box::new(Replacement {
-                    model,
-                    runners,
-                    recapture: options.recapture,
-                })),
-                None => Change::Kernels,
-            })
-            .collect(),
-        _ => workers.iter().map(|_| Change::Kernels).collect(),
     };
 
-    // One generation per device: a kernel belongs to the context that loaded it. Beginning a
-    // preparation runs no forward, so every worker begins at once.
-    let submitted = nexts
-        .into_iter()
-        .zip(workers.iter().zip(changes))
-        .map(|(next, (worker, change))| worker.prepare(next, change))
-        .collect();
-    if let Err(failure) = ended(submitted, &format!("preparing generation {generation}")) {
+    if let Err(failure) = prepared_result {
         if let Err(error) = discard(workers, binding, generation) {
             tracing::warn!(%error, generation, "a preparation that failed was not given back");
         }
-        return Err(failure);
+        return Err(given_back(failure));
     }
+    let finished_at = Instant::now();
+    let loaded_elapsed =
+        lock(&loaded_at_slot).map_or(staged_at, |at| at.saturating_duration_since(began));
+    let total_elapsed = finished_at.saturating_duration_since(began);
     tracing::info!(
         generation,
         staged_ms = staged_at.as_millis() as u64,
-        loaded_ms = (loaded_at - staged_at).as_millis() as u64,
-        prepared_ms = (began.elapsed() - loaded_at).as_millis() as u64,
+        loaded_ms = loaded_elapsed.saturating_sub(staged_at).as_millis() as u64,
+        prepared_ms = total_elapsed.saturating_sub(loaded_elapsed).as_millis() as u64,
         "a generation's kernels were staged, loaded and prepared on every worker"
     );
     Ok(sources)
@@ -639,10 +869,6 @@ fn remodel(
     Ok(None)
 }
 
-/// The module half of [`stage_kernels`]: the graphs each worker captures again, and the modules
-/// the plan's launch tables name that a device's serving generation lacks, compiled and read on
-/// the host. `None` when the generation changes no kernel: it lacks no module, places the probes
-/// where the serving one does and changes no shape or model.
 /// Per-worker staged module payloads ready to be loaded on GPU inside the batch boundary.
 type PreparedWorkerModules =
     Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>;
@@ -680,6 +906,10 @@ where
     })
 }
 
+/// The module half of [`stage_kernels`]: resolves the modules the plan's launch tables name that
+/// a device's serving generation lacks and compiles/reads them on the host. `None` when the
+/// generation changes no kernel: it lacks no module, places the probes where the serving one does,
+/// and changes no shape or model.
 fn stage_modules(
     workers: &[Arc<Worker>],
     (held, serving_keys): (&[Arc<ops::Generation>], &BTreeMap<String, BTreeSet<String>>),
@@ -804,6 +1034,11 @@ fn finish_prepared(
     };
     let finish_one = |device: platform::DeviceId,
                       staged: crate::modules::kernels::PreparedModules| {
+        if !staged.needs_load() {
+            return compiler.finish_load(staged).with_context(|| {
+                format!("loading the generation's modules on device {}", device.0)
+            });
+        }
         let prior = platform::private::process_bytes(device);
         let window = platform::private::MeasuredWindow::enter(
             device,
@@ -1192,27 +1427,21 @@ pub(super) fn ended(submitted: Vec<crate::worker::Result<Submission>>, what: &st
 /// repeated cancellations or early finishes never grow the map without bound.
 const PEER_MODULES_RETENTION: u64 = 64;
 
-/// Synchronization table on a peer process between its preparation thread (which compiles and
-/// stages CUDA kernel modules in the background on `Prepare`) and its operations thread (which
-/// executes the CUDA driver load at the scheduler node's synchronized batch boundary).
-///
-/// The preparation thread calls [`PeerModules::stage_and_wait`] or [`PeerModules::finish_early`];
-/// the peer's operations thread calls [`PeerModules::await_staged`] and [`PeerModules::run_load`]
-/// when handling `DataOperation::AwaitModules` and `DataOperation::LoadModules` from the
-/// scheduler node.
+/// One per-generation rendezvous table between a peer's preparation thread and its operations
+/// thread (invoked while the scheduler node holds a quiescent batch boundary).
 #[derive(Default)]
-pub(crate) struct PeerModules {
-    state: Mutex<PeerModulesState>,
+struct StageTable {
+    state: Mutex<StageTableState>,
     changed: Condvar,
 }
 
 #[derive(Default)]
-struct PeerModulesState {
+struct StageTableState {
     closed: bool,
     entries: HashMap<u64, StagedPeer>,
 }
 
-impl PeerModulesState {
+impl StageTableState {
     fn prune_stale(&mut self, current: u64) {
         let floor = current.saturating_sub(PEER_MODULES_RETENTION);
         if floor == 0 {
@@ -1225,7 +1454,8 @@ impl PeerModulesState {
 }
 
 enum StagedPeer {
-    /// Host staging succeeded; `load` is `Some` when a CUDA driver load is needed at the boundary.
+    /// Host staging succeeded; `load` is `Some` when work must run inside the scheduler node's
+    /// quiescent batch boundary.
     Ready {
         load: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
         done: Option<Sender<Result<()>>>,
@@ -1236,10 +1466,8 @@ enum StagedPeer {
     Cancelled,
 }
 
-impl PeerModules {
-    /// Records that generation `generation` finished host staging without needing a CUDA driver
-    /// load (`Ok(())`) or failed before loading (`Err(reason)`).
-    pub(crate) fn finish_early(&self, generation: u64, result: std::result::Result<(), String>) {
+impl StageTable {
+    fn finish_early(&self, generation: u64, result: std::result::Result<(), String>) {
         let mut state = lock(&self.state);
         state.prune_stale(generation);
         if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
@@ -1256,69 +1484,74 @@ impl PeerModules {
         self.changed.notify_all();
     }
 
-    /// Publishes `load` for generation `generation` and waits until the scheduler node executes it
-    /// inside a batch boundary (`DataOperation::LoadModules`) or the generation is cancelled.
-    pub(crate) fn stage_and_wait(
+    fn stage(
         &self,
         generation: u64,
-        load: Box<dyn FnOnce() -> Result<()> + Send>,
-    ) -> Result<()> {
+        work: Box<dyn FnOnce() -> Result<()> + Send>,
+        phase: &str,
+    ) -> Result<crossbeam_channel::Receiver<Result<()>>> {
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
-        {
-            let mut state = lock(&self.state);
-            state.prune_stale(generation);
-            if state.closed {
-                bail!("the peer closed before loading generation {generation}'s modules");
-            }
-            if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
-                bail!("generation {generation} was discarded before its modules loaded");
-            }
-            state.entries.insert(
-                generation,
-                StagedPeer::Ready {
-                    load: Some(load),
-                    done: Some(done_tx),
-                },
-            );
-            self.changed.notify_all();
+        let mut state = lock(&self.state);
+        state.prune_stale(generation);
+        if state.closed {
+            bail!("the peer closed before {phase} generation {generation}");
         }
-        done_rx.recv().map_err(|_| {
-            anyhow!("generation {generation} was cancelled before its modules loaded")
-        })?
+        if matches!(state.entries.get(&generation), Some(StagedPeer::Cancelled)) {
+            bail!("generation {generation} was discarded before {phase}");
+        }
+        state.entries.insert(
+            generation,
+            StagedPeer::Ready {
+                load: Some(work),
+                done: Some(done_tx),
+            },
+        );
+        self.changed.notify_all();
+        Ok(done_rx)
     }
 
-    /// Waits on the peer's operations thread until host staging for `generation` completes and
-    /// returns whether `DataOperation::LoadModules` must run inside the scheduler node's boundary.
-    pub(crate) fn await_staged(&self, generation: u64, bound: Duration) -> Result<bool> {
+    fn stage_and_wait(
+        &self,
+        generation: u64,
+        work: Box<dyn FnOnce() -> Result<()> + Send>,
+        phase: &str,
+    ) -> Result<()> {
+        let done_rx = self.stage(generation, work, phase)?;
+        done_rx
+            .recv()
+            .map_err(|_| anyhow!("generation {generation} was cancelled before {phase}"))?
+    }
+
+    fn await_staged(&self, generation: u64, bound: Duration, phase: &str) -> Result<bool> {
         let deadline = Instant::now() + bound;
         let mut state = lock(&self.state);
         loop {
             if state.closed {
-                bail!("the peer closed while waiting for generation {generation}'s modules");
+                bail!("the peer closed while waiting for generation {generation}'s {phase}");
             }
             match state.entries.get(&generation) {
                 Some(StagedPeer::Ready { load, .. }) => {
-                    let needs_load = load.is_some();
-                    if !needs_load {
+                    let needs_work = load.is_some();
+                    if !needs_work {
                         state.entries.remove(&generation);
                     }
-                    return Ok(needs_load);
+                    return Ok(needs_work);
                 }
                 Some(StagedPeer::Failed(reason)) => {
                     let reason = reason.clone();
                     state.entries.remove(&generation);
-                    bail!("staging generation {generation}'s modules failed: {reason}");
+                    bail!("staging generation {generation}'s {phase} failed: {reason}");
                 }
                 Some(StagedPeer::Cancelled) => {
                     state.entries.remove(&generation);
-                    bail!("generation {generation} was cancelled while staging its modules");
+                    bail!("generation {generation} was cancelled while staging its {phase}");
                 }
                 None => {}
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 bail!(
-                    "this process did not stage generation {generation}'s modules within {} s",
+                    "this process did not stage generation {generation}'s {phase} within {} s",
                     bound.as_secs()
                 );
             }
@@ -1330,13 +1563,23 @@ impl PeerModules {
         }
     }
 
-    /// Executes the staged CUDA module load for `generation` (called while the scheduler node
-    /// holds a batch boundary) and delivers the outcome to both the peer's preparation thread and
-    /// the scheduler node.
-    pub(crate) fn run_load(&self, generation: u64) -> Result<()> {
-        let entry = lock(&self.state).entries.remove(&generation);
-        let Some(StagedPeer::Ready { load, done }) = entry else {
-            return Ok(());
+    fn run(&self, generation: u64, phase: &str) -> Result<()> {
+        let entry = {
+            let mut state = lock(&self.state);
+            if state.closed {
+                bail!("the peer closed before {phase} generation {generation}");
+            }
+            state.entries.remove(&generation)
+        };
+        let (load, done) = match entry {
+            Some(StagedPeer::Ready { load, done }) => (load, done),
+            Some(StagedPeer::Failed(reason)) => {
+                bail!("staging generation {generation}'s {phase} failed: {reason}");
+            }
+            Some(StagedPeer::Cancelled) => {
+                bail!("generation {generation} was cancelled before {phase}");
+            }
+            None => return Ok(()),
         };
         let result = match load {
             Some(load) => load(),
@@ -1359,21 +1602,133 @@ impl PeerModules {
         }
     }
 
-    /// Cancels any pending staged load for `generation`, waking both the preparation thread and
-    /// the peer operations thread.
-    pub(crate) fn cancel(&self, generation: u64) {
+    fn cancel(&self, generation: u64) {
         let mut state = lock(&self.state);
         state.prune_stale(generation);
         state.entries.insert(generation, StagedPeer::Cancelled);
         self.changed.notify_all();
     }
 
-    /// Marks the peer closed, waking any waiting thread so shutdown never blocks.
-    pub(crate) fn close(&self) {
+    fn close(&self) {
         let mut state = lock(&self.state);
         state.closed = true;
         state.entries.clear();
         self.changed.notify_all();
+    }
+}
+
+/// Two-phase synchronization table on a peer process between its preparation thread (which
+/// compiles, profiles, and stages generation updates in the background on `Prepare`) and its
+/// operations thread (which executes CUDA driver loads and worker preparation inside the
+/// scheduler node's quiescent batch boundaries).
+///
+/// - **Phase 1 (`load`)**: pre-prepare CUDA module loads needed before off-boundary
+///   `Plan::Shapes` model opening (`DataOperation::AwaitModules` / `DataOperation::LoadModules`).
+/// - **Phase 2 (`prepare`)**: synchronized `worker.prepare` (and any combined in-place CUDA module
+///   load) executed across all local and peer ranks with zero batches in flight
+///   (`DataOperation::AwaitPrepare` / `DataOperation::PrepareWorkers`).
+#[derive(Default)]
+pub(crate) struct PeerModules {
+    load: StageTable,
+    prepare: StageTable,
+}
+
+impl PeerModules {
+    /// Records that generation `generation` finished host staging without needing either boundary
+    /// phase (`Ok(())`) or failed before reaching them (`Err(reason)`).
+    pub(crate) fn finish_early(&self, generation: u64, result: std::result::Result<(), String>) {
+        self.load.finish_early(generation, result.clone());
+        self.prepare.finish_early(generation, result);
+    }
+
+    /// Records that generation `generation` ended after Phase 1 without entering Phase 2 (`Err`)
+    /// or with no Phase 2 work (`Ok`).
+    pub(crate) fn finish_prepare_early(
+        &self,
+        generation: u64,
+        result: std::result::Result<(), String>,
+    ) {
+        self.prepare.finish_early(generation, result);
+    }
+
+    /// Publishes Phase 1 `load` for generation `generation` and waits until the scheduler node
+    /// executes it inside a batch boundary (`DataOperation::LoadModules`) or cancels it.
+    pub(crate) fn stage_and_wait(
+        &self,
+        generation: u64,
+        load: Box<dyn FnOnce() -> Result<()> + Send>,
+    ) -> Result<()> {
+        self.load
+            .stage_and_wait(generation, load, "loading modules")
+    }
+
+    /// Publishes Phase 2 `prepare` for generation `generation` (after Phase 1 has already run)
+    /// and waits until the scheduler node executes it inside a quiescent batch boundary
+    /// (`DataOperation::PrepareWorkers`) or cancels it.
+    pub(crate) fn stage_prepare_and_wait(
+        &self,
+        generation: u64,
+        prepare: Box<dyn FnOnce() -> Result<()> + Send>,
+    ) -> Result<()> {
+        self.prepare
+            .stage_and_wait(generation, prepare, "preparing workers")
+    }
+
+    /// Marks Phase 1 as needing no separate boundary load and stages `prepare` (which combines any
+    /// in-place CUDA module load with `worker.prepare`) into Phase 2, then waits until the
+    /// scheduler node runs `DataOperation::PrepareWorkers` inside one quiescent batch boundary.
+    pub(crate) fn stage_combined_and_wait(
+        &self,
+        generation: u64,
+        prepare: Box<dyn FnOnce() -> Result<()> + Send>,
+    ) -> Result<()> {
+        // Stage Phase 2 before waking Phase 1 so the scheduler node's immediate `AwaitPrepare`
+        // finds the Phase 2 entry ready without extra waiting.
+        let done_rx = self
+            .prepare
+            .stage(generation, prepare, "preparing workers")?;
+        self.load.finish_early(generation, Ok(()));
+        done_rx.recv().map_err(|_| {
+            anyhow!("generation {generation} was cancelled before preparing workers")
+        })?
+    }
+
+    /// Waits on the peer's operations thread until Phase 1 staging for `generation` completes and
+    /// returns whether `DataOperation::LoadModules` must run inside a boundary.
+    pub(crate) fn await_staged(&self, generation: u64, bound: Duration) -> Result<bool> {
+        self.load.await_staged(generation, bound, "modules")
+    }
+
+    /// Executes Phase 1 staged CUDA module load for `generation`.
+    pub(crate) fn run_load(&self, generation: u64) -> Result<()> {
+        self.load.run(generation, "loading modules")
+    }
+
+    /// Waits on the peer's operations thread until Phase 2 staging for `generation` completes and
+    /// returns whether `DataOperation::PrepareWorkers` must run inside a quiescent boundary.
+    pub(crate) fn await_prepare(&self, generation: u64, bound: Duration) -> Result<bool> {
+        self.prepare
+            .await_staged(generation, bound, "worker preparation")
+    }
+
+    /// Executes Phase 2 staged worker preparation (and any combined CUDA module load) for
+    /// `generation`.
+    pub(crate) fn run_prepare(&self, generation: u64) -> Result<()> {
+        self.prepare.run(generation, "preparing workers")
+    }
+
+    /// Cancels any pending Phase 1 or Phase 2 staged work for `generation`, waking both the
+    /// preparation thread and the peer operations thread.
+    pub(crate) fn cancel(&self, generation: u64) {
+        self.load.cancel(generation);
+        self.prepare.cancel(generation);
+    }
+
+    /// Marks the peer closed, waking any waiting thread across both phases so shutdown never
+    /// blocks.
+    pub(crate) fn close(&self) {
+        self.load.close();
+        self.prepare.close();
     }
 }
 

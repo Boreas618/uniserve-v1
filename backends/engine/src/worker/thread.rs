@@ -1723,14 +1723,19 @@ impl Thread {
                      compute with it"
                 )));
             }
-            let evicted = runner.graphs().evict_unused();
+            let _ = runner.graphs().evict_unused();
             let uses = runner.graphs().uses_snapshot();
-            let mut changed: BTreeMap<Bucket, Option<crate::runner::graphs::Launches>> =
-                profiled.changed.into_iter().collect();
-            for bucket in &evicted {
-                changed.remove(bucket);
-            }
-            let retarget_maps = profiled.retarget_maps;
+            // Reconcile the candidate profile against the runner's live serving graphs right at
+            // the `Steady -> Preparing` transition rather than a snapshot taken during
+            // `Worker::profile`, so any cold bucket captured on demand between profiling and
+            // preparing is recaptured or retargeted instead of silently keeping its old graph.
+            let live_held: BTreeMap<Bucket, crate::runner::graphs::Launches> = runner
+                .graphs()
+                .held()
+                .into_iter()
+                .map(|(bucket, launches, _)| (bucket, launches))
+                .collect();
+            let (mut changed, retarget_maps) = profiled.diff_held(&live_held);
             let order = runner
                 .graphs()
                 .prepare(changed.keys().cloned().collect(), Arc::clone(next))?;
@@ -1750,7 +1755,7 @@ impl Thread {
                     retargets.push(((index, bucket), plan));
                     continue;
                 }
-                let held = changed.remove(&bucket).flatten();
+                let held = changed.remove(&bucket);
                 sent.push(((index, bucket), held, true));
             }
             let unserved_sent = sent.iter().filter(|(_, held, _)| held.is_none()).count();
