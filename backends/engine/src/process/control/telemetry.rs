@@ -176,7 +176,9 @@ pub(in crate::process) struct ShutdownState {
     /// Whether the supervising daemon ended this process with `SIGTERM`: its requests leave as
     /// lost so the daemon continues them elsewhere.
     pub(in crate::process) terminated: bool,
-    /// Whether this slot observed a sticky device fault (`Input::Faulted` / `FaultKind::Device`).
+    /// Whether this slot observed a sticky fault (unrecoverable CUDA device error, stalled
+    /// worker/collective, dead operations lane, unexpected peer crash while active, or sanitizer
+    /// memory tampering) that requires immediate `EngineHost` exit without in-process teardown.
     pub(in crate::process) sticky_fault: bool,
 }
 
