@@ -17,6 +17,35 @@ mod wire;
 pub use forward::{BlockingCall, ForwardStats, KernelLaunch, StreamTime};
 use serde::{Deserialize, Serialize};
 
+/// Fixed slot indices in a local scheduler's shared-memory [`service::AtomicPage`].
+///
+/// Counter slots hold monotonic cumulative totals since scheduler creation; gauge slots hold the
+/// scheduler's current occupancy. Local daemons map the page and fold live deltas onto their
+/// observation store on `/metrics` scrapes without waiting for periodic `Output::Stats` reports
+/// and without double-counting when reports fold into historical time buckets.
+pub mod live {
+    /// Total committed generation tokens (`generation_tokens_total`, monotonic counter).
+    pub const GENERATION_TOKENS: usize = 0;
+    /// Total committed prompt tokens (`prompt_tokens_total`, monotonic counter).
+    pub const PROMPT_TOKENS: usize = 1;
+    /// Requests currently running (`num_requests_running`, `hlse_scheduler_running_requests`, gauge).
+    pub const NUM_RUNNING_REQS: usize = 2;
+    /// Requests currently waiting (`num_requests_waiting`, `hlse_scheduler_waiting_requests`, gauge).
+    pub const NUM_WAITING_REQS: usize = 3;
+    /// Batches currently in flight (`hlse_scheduler_batches_in_flight`, gauge).
+    pub const BATCHES_IN_FLIGHT: usize = 4;
+    /// Total scheduler steps executed (`hlse_scheduler_steps_total`, monotonic counter).
+    pub const STEPS: usize = 5;
+    /// Total prefix-cache hit tokens (`hlse_prefix_cache_hit_tokens_total`, monotonic counter).
+    pub const PREFIX_CACHE_HIT_TOKENS: usize = 6;
+    /// Total prefix-cache queried tokens (`hlse_prefix_cache_queried_tokens_total`, monotonic counter).
+    pub const PREFIX_CACHE_QUERIED_TOKENS: usize = 7;
+    /// Total preempted requests (`hlse_scheduler_preempted_requests_total`, monotonic counter).
+    pub const PREEMPTED_REQUESTS: usize = 8;
+    /// Total number of `AtomicU64` slots in one scheduler's live counter page.
+    pub const SLOTS: usize = 9;
+}
+
 /// Cache query and hit counters for one reporting interval.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BaseCacheStats {

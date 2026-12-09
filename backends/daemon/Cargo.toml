@@ -12,6 +12,7 @@ publish = false
 # runtimes live in this crate.
 [dependencies]
 anyhow.workspace = true
+arc-swap.workspace = true
 bytes.workspace = true
 # The `daemon-host` test binary serves the `storage-server` command its node's Storage Server runs
 # its children from, as the `hlse` executable does.
@@ -19,6 +20,7 @@ clap.workspace = true
 # The source a deployment's module is built from, its digest and this host's copy of it
 # (`builder::package`), and the seals of revisions (`builder::seal`).
 builder.workspace = true
+crossbeam-channel.workspace = true
 futures.workspace = true
 libc.workspace = true
 prost.workspace = true

@@ -139,6 +139,16 @@ pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: u
         Stats::Weights(ranks) => recorder.weights(replica, &ranks),
         Stats::RoutingRefusals(refusals) => recorder.routing_refusals(replica, refusals),
         Stats::Conformance { epoch, checked } => recorder.conformance(replica, epoch, &checked),
+        Stats::LivePages(pages) => {
+            for (index, page) in pages.into_iter().enumerate() {
+                let scheduler = u32::try_from(index).unwrap_or(u32::MAX);
+                let at = record::Scheduler {
+                    replica: replica_id(replica as usize, scheduler),
+                    scheduler,
+                };
+                recorder.attach_live_page(at, page);
+            }
+        }
         Stats::Ended => recorder.retire(),
     })
 }

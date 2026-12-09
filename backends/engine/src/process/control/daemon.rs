@@ -505,6 +505,27 @@ pub(crate) fn send(
     connection.flush()
 }
 
+/// Sends one frame on a front with optional `SCM_RIGHTS` descriptors attached when the front is a
+/// local Unix socket (`connection.peer_addr().is_none()`); remote TCP fronts receive the frame
+/// without descriptors.
+///
+/// # Errors
+///
+/// When the front closed or its socket failed.
+pub(crate) fn send_with_descriptors(
+    connection: &mut Connection,
+    kind: wire::from_engine::Kind,
+    descriptors: &[std::os::fd::BorrowedFd<'_>],
+) -> std::io::Result<()> {
+    let frame = wire::FromEngine { kind: Some(kind) };
+    if !descriptors.is_empty() && connection.peer_addr().is_none() {
+        connection.send_with(&frame, descriptors)?;
+    } else {
+        connection.send(&frame)?;
+    }
+    connection.flush()
+}
+
 /// Queues one frame of the request interface on a front, with the artifact bytes it travels
 /// with, and writes what the socket takes now; the caller flushes the connection once it queued
 /// the frames that go together.
