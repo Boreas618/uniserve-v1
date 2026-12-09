@@ -878,97 +878,110 @@ pub fn check_writes_disjoint(
     Ok(())
 }
 
+/// One full transfer manifest plan presented to [`check_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransferPlan<'a> {
+    pub num_gpus: u32,
+    pub target_gpus: &'a [u32],
+    pub source_spaces: &'a [u64],
+    pub target_spaces: &'a [u64],
+    pub copies: &'a [PlanCopy],
+    pub fills: &'a [TargetWrite],
+    pub mappings: &'a [PlanMapping],
+    pub rounds: &'a [u32],
+    pub write_order: &'a [usize],
+}
+
 /// Verifies a full transfer manifest plan: target GPUs, copy rounds, source bounds, and
 /// target-space bounds + pairwise byte-disjointness across all copies, zero fills, and read-only
 /// mapped chunks.
 ///
-/// `write_order` is a permutation of `0..(copies.len() + fills.len() + mappings.len())` sorting
-/// the concatenated target writes `[copies..., fills..., mappings...]` by `(target_space, offset)`.
-#[allow(clippy::too_many_arguments)]
-pub fn check_plan(
-    num_gpus: u32,
-    target_gpus: &[u32],
-    source_spaces: &[u64],
-    target_spaces: &[u64],
-    copies: &[PlanCopy],
-    fills: &[TargetWrite],
-    mappings: &[PlanMapping],
-    rounds: &[u32],
-    write_order: &[usize],
-) -> (res: Result<(), PlanError>)
+/// `plan.write_order` is a permutation of `0..(copies.len() + fills.len() + mappings.len())`
+/// sorting the concatenated target writes `[copies..., fills..., mappings...]` by
+/// `(target_space, offset)`.
+pub fn check_plan(plan: &TransferPlan<'_>) -> (res: Result<(), PlanError>)
     ensures
         res.is_ok() ==> (
-            gpus_valid(target_gpus@, num_gpus)
-            && rounds_valid(rounds@, copies@.len() as int)
+            gpus_valid(plan.target_gpus@, plan.num_gpus)
+            && rounds_valid(plan.rounds@, plan.copies@.len() as int)
             && (forall|i: int|
-                0 <= i < copies@.len() ==> (
-                    (copies@[i].source_space as int) < source_spaces@.len()
+                0 <= i < plan.copies@.len() ==> (
+                    (plan.copies@[i].source_space as int) < plan.source_spaces@.len()
                         && strided_valid(
-                            copies@[i].source,
-                            source_spaces@[copies@[i].source_space as int],
+                            plan.copies@[i].source,
+                            plan.source_spaces@[plan.copies@[i].source_space as int],
                         )
-                        && (copies@[i].target_space as int) < target_spaces@.len()
+                        && (plan.copies@[i].target_space as int) < plan.target_spaces@.len()
                         && strided_valid(
-                            copies@[i].target,
-                            target_spaces@[copies@[i].target_space as int],
+                            plan.copies@[i].target,
+                            plan.target_spaces@[plan.copies@[i].target_space as int],
                         )
                 ))
             && (forall|i: int|
-                0 <= i < fills@.len() ==> (
-                    (fills@[i].space as int) < target_spaces@.len()
+                0 <= i < plan.fills@.len() ==> (
+                    (plan.fills@[i].space as int) < plan.target_spaces@.len()
                         && strided_valid(
-                            fills@[i].region,
-                            target_spaces@[fills@[i].space as int],
+                            plan.fills@[i].region,
+                            plan.target_spaces@[plan.fills@[i].space as int],
                         )
                 ))
             && (forall|i: int|
-                0 <= i < mappings@.len() ==> (
-                    (mappings@[i].source_space as int) < source_spaces@.len()
+                0 <= i < plan.mappings@.len() ==> (
+                    (plan.mappings@[i].source_space as int) < plan.source_spaces@.len()
                         && strided_valid(
-                            contiguous_spec(mappings@[i].source_offset, mappings@[i].length),
-                            source_spaces@[mappings@[i].source_space as int],
+                            contiguous_spec(plan.mappings@[i].source_offset, plan.mappings@[i].length),
+                            plan.source_spaces@[plan.mappings@[i].source_space as int],
                         )
-                        && (mappings@[i].target_space as int) < target_spaces@.len()
+                        && (plan.mappings@[i].target_space as int) < plan.target_spaces@.len()
                         && strided_valid(
-                            contiguous_spec(mappings@[i].target_offset, mappings@[i].length),
-                            target_spaces@[mappings@[i].target_space as int],
+                            contiguous_spec(plan.mappings@[i].target_offset, plan.mappings@[i].length),
+                            plan.target_spaces@[plan.mappings@[i].target_space as int],
                         )
                 ))
             && (forall|i: int, j: int|
-                0 <= i < copies@.len() && 0 <= j < copies@.len() && i != j
-                    && copies@[i].target_space == copies@[j].target_space
-                    ==> strided_disjoint(copies@[i].target, copies@[j].target))
+                0 <= i < plan.copies@.len() && 0 <= j < plan.copies@.len() && i != j
+                    && plan.copies@[i].target_space == plan.copies@[j].target_space
+                    ==> strided_disjoint(plan.copies@[i].target, plan.copies@[j].target))
             && (forall|i: int, j: int|
-                0 <= i < copies@.len() && 0 <= j < fills@.len()
-                    && copies@[i].target_space == fills@[j].space
-                    ==> strided_disjoint(copies@[i].target, fills@[j].region))
+                0 <= i < plan.copies@.len() && 0 <= j < plan.fills@.len()
+                    && plan.copies@[i].target_space == plan.fills@[j].space
+                    ==> strided_disjoint(plan.copies@[i].target, plan.fills@[j].region))
             && (forall|i: int, j: int|
-                0 <= i < copies@.len() && 0 <= j < mappings@.len()
-                    && copies@[i].target_space == mappings@[j].target_space
+                0 <= i < plan.copies@.len() && 0 <= j < plan.mappings@.len()
+                    && plan.copies@[i].target_space == plan.mappings@[j].target_space
                     ==> strided_disjoint(
-                        copies@[i].target,
-                        contiguous_spec(mappings@[j].target_offset, mappings@[j].length),
+                        plan.copies@[i].target,
+                        contiguous_spec(plan.mappings@[j].target_offset, plan.mappings@[j].length),
                     ))
             && (forall|i: int, j: int|
-                0 <= i < fills@.len() && 0 <= j < mappings@.len()
-                    && fills@[i].space == mappings@[j].target_space
+                0 <= i < plan.fills@.len() && 0 <= j < plan.mappings@.len()
+                    && plan.fills@[i].space == plan.mappings@[j].target_space
                     ==> strided_disjoint(
-                        fills@[i].region,
-                        contiguous_spec(mappings@[j].target_offset, mappings@[j].length),
+                        plan.fills@[i].region,
+                        contiguous_spec(plan.mappings@[j].target_offset, plan.mappings@[j].length),
                     ))
             && (forall|i: int, j: int|
-                0 <= i < fills@.len() && 0 <= j < fills@.len() && i != j
-                    && fills@[i].space == fills@[j].space
-                    ==> strided_disjoint(fills@[i].region, fills@[j].region))
+                0 <= i < plan.fills@.len() && 0 <= j < plan.fills@.len() && i != j
+                    && plan.fills@[i].space == plan.fills@[j].space
+                    ==> strided_disjoint(plan.fills@[i].region, plan.fills@[j].region))
             && (forall|i: int, j: int|
-                0 <= i < mappings@.len() && 0 <= j < mappings@.len() && i != j
-                    && mappings@[i].target_space == mappings@[j].target_space
+                0 <= i < plan.mappings@.len() && 0 <= j < plan.mappings@.len() && i != j
+                    && plan.mappings@[i].target_space == plan.mappings@[j].target_space
                     ==> strided_disjoint(
-                        contiguous_spec(mappings@[i].target_offset, mappings@[i].length),
-                        contiguous_spec(mappings@[j].target_offset, mappings@[j].length),
+                        contiguous_spec(plan.mappings@[i].target_offset, plan.mappings@[i].length),
+                        contiguous_spec(plan.mappings@[j].target_offset, plan.mappings@[j].length),
                     ))
         ),
 {
+    let num_gpus = plan.num_gpus;
+    let target_gpus = plan.target_gpus;
+    let source_spaces = plan.source_spaces;
+    let target_spaces = plan.target_spaces;
+    let copies = plan.copies;
+    let fills = plan.fills;
+    let mappings = plan.mappings;
+    let rounds = plan.rounds;
+    let write_order = plan.write_order;
     if let Err(err) = check_gpus(target_gpus, num_gpus) {
         return Err(err);
     }
@@ -1422,17 +1435,17 @@ mod tests {
         }];
         let order = plan_order(&copies, &fills, &mappings);
         assert_eq!(
-            check_plan(
-                4,
-                &[0, 1],
-                &[128, 64],
-                &[152, 64],
-                &copies,
-                &fills,
-                &mappings,
-                &[1],
-                &order,
-            ),
+            check_plan(&TransferPlan {
+                num_gpus: 4,
+                target_gpus: &[0, 1],
+                source_spaces: &[128, 64],
+                target_spaces: &[152, 64],
+                copies: &copies,
+                fills: &fills,
+                mappings: &mappings,
+                rounds: &[1],
+                write_order: &order,
+            }),
             Ok(())
         );
     }
@@ -1458,17 +1471,47 @@ mod tests {
 
         // Out-of-range GPU and duplicate GPU.
         assert_eq!(
-            check_plan(2, &[0, 2], &[64], &[64], &[], &[], &[], &[], &[]),
+            check_plan(&TransferPlan {
+                num_gpus: 2,
+                target_gpus: &[0, 2],
+                source_spaces: &[64],
+                target_spaces: &[64],
+                copies: &[],
+                fills: &[],
+                mappings: &[],
+                rounds: &[],
+                write_order: &[],
+            }),
             Err(PlanError::GpuOutOfRange)
         );
         assert_eq!(
-            check_plan(2, &[1, 1], &[64], &[64], &[], &[], &[], &[], &[]),
+            check_plan(&TransferPlan {
+                num_gpus: 2,
+                target_gpus: &[1, 1],
+                source_spaces: &[64],
+                target_spaces: &[64],
+                copies: &[],
+                fills: &[],
+                mappings: &[],
+                rounds: &[],
+                write_order: &[],
+            }),
             Err(PlanError::DuplicateGpu)
         );
 
         // Non-monotonic or out-of-range rounds.
         assert_eq!(
-            check_plan(2, &[0], &[64], &[64], &[valid_copy], &[], &[], &[1], &[0]),
+            check_plan(&TransferPlan {
+                num_gpus: 2,
+                target_gpus: &[0],
+                source_spaces: &[64],
+                target_spaces: &[64],
+                copies: &[valid_copy],
+                fills: &[],
+                mappings: &[],
+                rounds: &[1],
+                write_order: &[0],
+            }),
             Err(PlanError::InvalidRounds)
         );
 
@@ -1483,13 +1526,33 @@ mod tests {
             ..valid_copy
         };
         assert_eq!(
-            check_plan(2, &[0], &[64], &[64], &[bad_pitch], &[], &[], &[], &[0]),
+            check_plan(&TransferPlan {
+                num_gpus: 2,
+                target_gpus: &[0],
+                source_spaces: &[64],
+                target_spaces: &[64],
+                copies: &[bad_pitch],
+                fills: &[],
+                mappings: &[],
+                rounds: &[],
+                write_order: &[0],
+            }),
             Err(PlanError::TargetOutOfBounds)
         );
 
         // Target out of bounds.
         assert_eq!(
-            check_plan(2, &[0], &[64], &[47], &[valid_copy], &[], &[], &[], &[0]),
+            check_plan(&TransferPlan {
+                num_gpus: 2,
+                target_gpus: &[0],
+                source_spaces: &[64],
+                target_spaces: &[47],
+                copies: &[valid_copy],
+                fills: &[],
+                mappings: &[],
+                rounds: &[],
+                write_order: &[0],
+            }),
             Err(PlanError::TargetOutOfBounds)
         );
 
@@ -1506,7 +1569,17 @@ mod tests {
         let copies = vec![valid_copy, overlap];
         let order = plan_order(&copies, &[], &[]);
         assert_eq!(
-            check_plan(2, &[0], &[64], &[64], &copies, &[], &[], &[], &order),
+            check_plan(&TransferPlan {
+                num_gpus: 2,
+                target_gpus: &[0],
+                source_spaces: &[64],
+                target_spaces: &[64],
+                copies: &copies,
+                fills: &[],
+                mappings: &[],
+                rounds: &[],
+                write_order: &order,
+            }),
             Err(PlanError::OverlappingWrite)
         );
 
@@ -1520,17 +1593,17 @@ mod tests {
         }];
         let order = plan_order(&[valid_copy], &[], &mapped);
         assert_eq!(
-            check_plan(
-                2,
-                &[0],
-                &[64],
-                &[64],
-                &[valid_copy],
-                &[],
-                &mapped,
-                &[],
-                &order
-            ),
+            check_plan(&TransferPlan {
+                num_gpus: 2,
+                target_gpus: &[0],
+                source_spaces: &[64],
+                target_spaces: &[64],
+                copies: &[valid_copy],
+                fills: &[],
+                mappings: &mapped,
+                rounds: &[],
+                write_order: &order,
+            }),
             Err(PlanError::OverlappingWrite)
         );
     }

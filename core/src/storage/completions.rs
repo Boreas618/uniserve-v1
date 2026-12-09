@@ -154,9 +154,18 @@ pub(super) fn push_owner_runs(out: &mut Vec<u8>, runs: &[(u32, OwnerId, u8, u32,
     }
 }
 
+/// Decoded `(block_count, owner, class, start, count)` run inside a completion message.
+pub(super) type OwnerRun = (u32, OwnerId, u8, u32, u32);
+
+/// Decoded listing entry `(key, class, flags, status, device_groups, host_groups)`.
+pub(super) type ListingEntry = (Key, u8, u16, u8, Groups, Groups);
+
+/// Optional `(source_encoding, target_encoding)` pair on a transfer completion.
+pub(super) type EncodingPair = ([u8; 32], [u8; 32]);
+
 pub(super) fn read_owner_runs(
     reader: &mut Reader<'_>,
-) -> (res: Result<Vec<(u32, OwnerId, u8, u32, u32)>, WireError>)
+) -> (res: Result<Vec<OwnerRun>, WireError>)
     requires
         old(reader).wf(),
     ensures
@@ -307,7 +316,7 @@ pub(super) fn read_u64s(reader: &mut Reader<'_>) -> (res: Result<Vec<u64>, WireE
 
 pub(super) fn read_listing_entries(
     reader: &mut Reader<'_>,
-) -> (res: Result<Vec<(Key, u8, u16, u8, Groups, Groups)>, WireError>)
+) -> (res: Result<Vec<ListingEntry>, WireError>)
     requires
         old(reader).wf(),
     ensures
@@ -815,7 +824,7 @@ impl Completion {
 
     pub(super) fn read_opt_encodings(
         reader: &mut Reader<'_>,
-    ) -> (res: Result<Option<([u8; 32], [u8; 32])>, WireError>)
+    ) -> (res: Result<Option<EncodingPair>, WireError>)
         requires
             old(reader).wf(),
         ensures
