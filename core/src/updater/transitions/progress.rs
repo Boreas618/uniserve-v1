@@ -4,6 +4,8 @@
 // The transitions' imports, the updater's types and its specification.
 use super::*;
 
+type RollbackExtraction = (String, Vec<u64>, Vec<u64>, Vec<String>, Vec<ClaimStep>);
+
 verus! {
 
 impl Updater {
@@ -882,7 +884,7 @@ impl Updater {
         // retired only when no target serves on; otherwise its claims keep the scopes of the
         // targets that serve on and release those of the targets that left, as a commit keeps a
         // shared previous epoch's.
-        let mut extracted: Option<(String, Vec<u64>, Vec<u64>, Vec<String>, Vec<ClaimStep>)> = None;
+        let mut extracted: Option<RollbackExtraction> = None;
         if let Some(mut u) = self.active.take() {
             let hosts = Self::hosts(&u);
             let batch = Self::previous_epochs(&u).len();
