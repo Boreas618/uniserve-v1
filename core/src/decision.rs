@@ -205,8 +205,8 @@ pub struct Candidates<'s, T> {
 /// decision, neither `Copy` nor `Clone`, and valid only within its decision.
 pub struct Pick<'s, T> {
     index: usize,
-    #[allow(dead_code, reason = "it carries the decision's lifetime; nothing reads it")]
-    brand: Brand<'s>,
+    /// Invariant marker carrying the decision's brand lifetime without needing a runtime field read.
+    brand: PhantomData<Brand<'s>>,
     of: PhantomData<T>,
 }
 
@@ -349,7 +349,6 @@ impl<'s, T> Candidates<'s, T> {
             },
     {
         let ghost lent = self@;
-        let brand = self.brand;
         let total = self.views.len();
         let mut picks: Vec<(Pick<'s, T>, T)> = Vec::with_capacity(total);
         let mut iter = self.views.into_iter();
@@ -369,7 +368,7 @@ impl<'s, T> Candidates<'s, T> {
             decreases total - picks@.len(),
         {
             if let Some((index, view)) = iter.next() {
-                picks.push((Pick { index, brand: brand.copy(), of: PhantomData }, view));
+                picks.push((Pick { index, brand: PhantomData, of: PhantomData }, view));
             }
         }
 

@@ -441,7 +441,7 @@ impl Serving {
         // is the request's only step and the pool placed it, so the commit leaves no cell to an
         // answer of the pool (its `dropped` is empty).
         let mut dropped: Vec<(usize, usize)> = Vec::new();
-        let landed = self.land_row(slot, request, group, 0, &tokens, &mut dropped, Ghost(pre), Ghost(c1));
+        let landed = self.land_row((slot, request, group), 0, &tokens, &mut dropped, Ghost(pre));
         let (n, m, length) = match landed {
             Some(landed) => landed,
             None => {
@@ -457,7 +457,7 @@ impl Serving {
 
         // `Requests`: the same positions commit, and the tokens are recorded.
         let ghost toks = tokens@;
-        let recorded = self.record_row(Ghost(slot as int), request, n, m, tokens, BTreeMap::new(), Ghost(pre), Ghost(r1));
+        let recorded = self.record_row(Ghost(slot as int), request, (n, m), tokens, BTreeMap::new(), Ghost(pre));
         self.set_marks(slot, false, 0);
         self.set_handoff(slot, None);
         proof {
