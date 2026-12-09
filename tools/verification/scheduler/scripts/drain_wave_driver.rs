@@ -15,7 +15,7 @@ use hlse_core::machine::{Machine, drain};
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
 use hlse_core::requests::Stop;
 use hlse_core::scheduler::Budget;
-use hlse_core::serving::{Arrival, Input, Launch, Output, RowOutcome, Serving};
+use hlse_core::serving::{Arrival, Input, Launch, Output, RowOutcome, Serving, ServingConfig};
 
 fn make_serving() -> Serving {
     let budget = Budget {
@@ -24,16 +24,16 @@ fn make_serving() -> Serving {
         queue_depth: 2,
         call_window: 1,
     };
-    Serving::try_new(
-        4,
+    Serving::try_new(ServingConfig {
+        groups: 4,
         budget,
-        1000,
-        4,
-        64,
-        16,
-        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-        Vec::new(),
-    )
+        stall: 1000,
+        block_size: 4,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        snapshots: Vec::new(),
+    })
     .expect("valid serving parameters")
 }
 

@@ -188,7 +188,6 @@
 
 mod effects;
 mod helpers;
-pub mod sanitizer;
 #[cfg(verus_keep_ghost)]
 mod spec;
 #[cfg(test)]

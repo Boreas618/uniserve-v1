@@ -4941,7 +4941,7 @@ impl Choices {
 fn serve_mixed_load(seed: u64) -> Vec<String> {
     use hlse_core::scheduler::Budget;
     use hlse_core::serving::{
-        Arrival, Input as ServInput, Output as ServOutput, RowOutcome, Serving,
+        Arrival, Input as ServInput, Output as ServOutput, RowOutcome, Serving, ServingConfig,
     };
     use std::collections::VecDeque;
     use std::num::NonZeroU32;
@@ -4953,7 +4953,16 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
         call_window: 2,
     };
     let decls = vec![ContextDecl::new("kv", CtxKind::Append, 0, false)];
-    let Some(mut s) = Serving::try_new(1, budget, 1_000, 4, 48, 8, decls, Vec::new()) else {
+    let Some(mut s) = Serving::try_new(ServingConfig {
+        groups: 1,
+        budget,
+        stall: 1_000,
+        block_size: 4,
+        max_len: 48,
+        max_bound: 8,
+        decls,
+        snapshots: Vec::new(),
+    }) else {
         panic!("the serving configuration of the fault trace is valid");
     };
     let mut choices = Choices(seed);

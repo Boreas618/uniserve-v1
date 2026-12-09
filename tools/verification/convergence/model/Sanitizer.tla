@@ -1,6 +1,6 @@
 ------------------------------ MODULE Sanitizer ------------------------------
 (***************************************************************************)
-(* Formal TLA+ model of `core/src/updater/sanitizer.rs` (`SanitizerMachine` *)
+(* Formal TLA+ model of `core/src/sanitizer.rs` (`SanitizerMachine` *)
 (* and `may_skip_calibration`), covering startup weight publication,       *)
 (* overlapped early cross-epoch sanitization, `settle_warm` ordering,      *)
 (* `Parked` / promotion gating, `HoldSanitizer` / `ReleaseHold` exclusion, *)
@@ -213,7 +213,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 (***************************************************************************)
-(* Type Invariant + 7 Core Safety Invariants (`core/src/updater/sanitizer.rs`) *)
+(* Type Invariant + 7 Core Safety Invariants (`core/src/sanitizer.rs`) *)
 (***************************************************************************)
 TypeOK ==
     /\ startKind \in StartKinds

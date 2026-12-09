@@ -15,26 +15,27 @@ use hlse_core::replay::violate;
 use hlse_core::requests::Stop;
 use hlse_core::scheduler::Budget;
 use hlse_core::serving::{
-    Answer, ArenaRole, Arrival, Input, Output, ReliefCandidate, Serving, ShortageContext,
-    cache_role_reclaimable, plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
+    Answer, ArenaRole, Arrival, Input, Output, ReliefCandidate, Serving, ServingConfig,
+    ShortageContext, cache_role_reclaimable, plan_shortage_relief,
+    reclaim_unheld_after_preempt_allowed,
 };
 
 fn make_serving() -> Serving {
-    Serving::try_new(
-        1,
-        Budget {
+    Serving::try_new(ServingConfig {
+        groups: 1,
+        budget: Budget {
             tokens: 64,
             requests: 8,
             queue_depth: 2,
             call_window: 2,
         },
-        1000,
-        4,
-        64,
-        16,
-        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-        Vec::new(),
-    )
+        stall: 1000,
+        block_size: 4,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        snapshots: Vec::new(),
+    })
     .expect("valid Serving parameters")
 }
 
