@@ -60,7 +60,7 @@ impl Kernels {
             target,
             name,
         )?;
-        let base_generation = engine::modules::generation(0);
+        let base_generation = engine::modules::meta_generation(0);
         let base_sources = Arc::clone(base_generation.sources());
         let scope = ops::SourceScope::with_build_and_sources(
             Some(Arc::new(jobs.build().clone())),
