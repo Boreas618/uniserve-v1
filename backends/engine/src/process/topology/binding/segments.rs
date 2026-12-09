@@ -1309,21 +1309,51 @@ impl WeightBinding {
         groups: &[GroupId],
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
+        use crate::storage::pool::ArenaSubregion;
+
         let selected = self.select_dual_ranks(groups)?;
         self.run_dual_pool_op(selected, |cache, client, gauge| {
-            let (changed, pool) = {
-                let mut guard = lock(cache);
+            let mut changed = false;
+            for target in [ArenaSubregion::Mutable, ArenaSubregion::Immutable] {
+                let mapped = run_two_phase_dual_vmm(
+                    cache,
+                    |guard| {
+                        if guard.arena_subregion(region).is_none() {
+                            return Ok(None);
+                        }
+                        let (want_rw, want_ro) = guard.plan_premap_initial_buffers();
+                        let want = match target {
+                            ArenaSubregion::Mutable => want_rw,
+                            ArenaSubregion::Immutable => want_ro,
+                            ArenaSubregion::Main => 0,
+                        };
+                        if want == 0 {
+                            return Ok(None);
+                        }
+                        guard.prepare_map_free(target, want)
+                    },
+                    |work| {
+                        platform::reclaim::relaxed(|| work.run())?;
+                        Ok(())
+                    },
+                    |guard, work| {
+                        let mapped = guard.commit_map_free(work)?;
+                        publish(gauge, guard);
+                        crate::profiling::storage_remapped();
+                        Ok(mapped)
+                    },
+                    |guard| guard.cancel_map_free(),
+                )?;
+                if mapped.is_some_and(|n| n > 0) {
+                    changed = true;
+                }
+            }
+            let pool = {
+                let guard = lock(cache);
                 if guard.arena_subregion(region).is_none() {
                     return Ok(None);
                 }
-                let before = guard.dual_pool_units();
-                if before.is_none_or(|(_, _, free, _)| free == 0) {
-                    return Ok(before);
-                }
-                platform::reclaim::relaxed(|| guard.premap_initial_buffers())?;
-                publish(gauge, &guard);
-                crate::profiling::storage_remapped();
-                (true, guard.dual_pool_units())
+                guard.dual_pool_units()
             };
             if changed {
                 place_units(client, cache)?;
@@ -1363,20 +1393,39 @@ impl WeightBinding {
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
         self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let mapped = run_two_phase_dual_vmm(
+                cache,
+                |guard| {
+                    let Some(subregion) = guard.arena_subregion(region) else {
+                        return Ok(None);
+                    };
+                    if guard.dual_pool_units().is_none() {
+                        return Ok(None);
+                    }
+                    guard.prepare_map_free(subregion, count)
+                },
+                |work| {
+                    platform::reclaim::relaxed(|| work.run())?;
+                    Ok(())
+                },
+                |guard, work| {
+                    let n = guard.commit_map_free(work)?;
+                    publish(gauge, guard);
+                    crate::profiling::storage_remapped();
+                    Ok(n)
+                },
+                |guard| guard.cancel_map_free(),
+            )?;
             let pool = {
-                let mut guard = lock(cache);
-                let Some(subregion) = guard.arena_subregion(region) else {
-                    return Ok(None);
-                };
-                if guard.dual_pool_units().is_none() {
+                let guard = lock(cache);
+                if guard.arena_subregion(region).is_none() {
                     return Ok(None);
                 }
-                platform::reclaim::relaxed(|| guard.map_free(subregion, count))?;
-                publish(gauge, &guard);
-                crate::profiling::storage_remapped();
                 guard.dual_pool_units()
             };
-            place_units(client, cache)?;
+            if mapped.is_some() {
+                place_units(client, cache)?;
+            }
             Ok(pool)
         })
     }
@@ -1935,10 +1984,40 @@ pub(super) fn verify_host_detach<T>(
     }
 }
 
+/// Executes a two-phase dual-arena VMM transition without holding `cache`'s mutex across blocking
+/// CUDA driver calls (`cuMemMap` / `cuMemUnmap` / `cuMemSetAccess`):
+/// 1. Locks `cache` briefly to build a detached work packet (`prepare`), then drops the lock;
+/// 2. Runs `run_vmm` completely outside `cache`'s mutex so foreground serving `page_work` never
+///    blocks on VMM driver latency;
+/// 3. Locks `cache` briefly to commit (`commit`) or roll back (`on_error`) on VMM failure.
+pub(super) fn run_two_phase_dual_vmm<S, W, R>(
+    cache: &Mutex<S>,
+    prepare: impl FnOnce(&mut S) -> Result<Option<W>>,
+    run_vmm: impl FnOnce(&W) -> Result<()>,
+    commit: impl FnOnce(&mut S, W) -> Result<R>,
+    on_error: impl FnOnce(&mut S),
+) -> Result<Option<R>> {
+    let work = {
+        let mut guard = lock(cache);
+        prepare(&mut guard)?
+    };
+    let Some(work) = work else {
+        return Ok(None);
+    };
+    if let Err(error) = run_vmm(&work) {
+        let mut guard = lock(cache);
+        on_error(&mut guard);
+        return Err(error);
+    }
+    let mut guard = lock(cache);
+    commit(&mut guard, work).map(Some)
+}
+
 /// Shared non-blocking drain + retire completion helper for dual-arena segment migration and
-/// parking. Polls `poll_dual_retire_drained` outside the cache lock with bounded
-/// backoff so inference steps proceed unblocked, then executes `complete_dual_retire`, publishes
-/// the KV gauge, and refreshes Storage Server `Place`.
+/// parking. Polls `poll_dual_retire_drained` outside the cache lock with bounded backoff so
+/// inference steps proceed unblocked, then prepares, runs `move_segments_range` / `park_range`
+/// completely outside `Mutex<KvStorage>`, commits under a brief lock, publishes the KV gauge, and
+/// refreshes Storage Server `Place`.
 fn finish_dual_retire(
     cache: &Mutex<KvStorage>,
     client: &StorageClient,
@@ -1975,16 +2054,31 @@ fn finish_dual_retire(
         poll = (poll * 2).min(MAX_POLL);
     }
 
-    let pool = {
-        let mut guard = lock(cache);
-        if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
-            guard.cancel_dual_retire();
-            return Err(error);
-        }
-        publish(gauge, &guard);
-        crate::profiling::storage_remapped();
-        guard.dual_pool_units()
-    };
+    let pool = run_two_phase_dual_vmm(
+        cache,
+        |guard| match guard.prepare_complete_dual_retire() {
+            Ok(work) => Ok(Some(work)),
+            Err(error) => {
+                guard.cancel_dual_retire();
+                Err(error)
+            }
+        },
+        |work| {
+            platform::reclaim::relaxed(|| work.run())?;
+            Ok(())
+        },
+        |guard, _work| {
+            if let Err(error) = guard.commit_dual_retire() {
+                guard.cancel_dual_retire();
+                return Err(error);
+            }
+            publish(gauge, guard);
+            crate::profiling::storage_remapped();
+            Ok(guard.dual_pool_units())
+        },
+        |guard| guard.cancel_dual_retire(),
+    )?
+    .flatten();
     place_units(client, cache)?;
     Ok(pool)
 }

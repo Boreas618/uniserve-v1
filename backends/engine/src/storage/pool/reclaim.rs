@@ -3,7 +3,9 @@
 use platform::{Event, Pending, Recording, Stream};
 use proto::config::WriteProtection;
 
-use super::arena::{ArenaSubregion, MigrationDirection, SplitRelease, SplitRestore};
+use super::arena::{
+    ArenaSubregion, DualMapFree, DualRetireWork, MigrationDirection, SplitRelease, SplitRestore,
+};
 use super::info;
 use super::{CacheRegions, KvStorage, Placement};
 use crate::error::{Error, Result};
@@ -43,14 +45,30 @@ impl KvStorage {
         self.arena.begin_park_segments(subregion, count)
     }
 
-    /// Maps up to `count` parked physical segments from the dual-arena free pool into `subregion`.
-    pub(crate) fn map_free(&mut self, subregion: ArenaSubregion, count: u32) -> Result<u32> {
-        self.arena.map_free(subregion, count)
+    /// Plans cold-start / post-grow working-buffer pre-mapping counts `(want_rw, want_ro)` from
+    /// the dual-arena free pool without running any CUDA VMM call.
+    pub(crate) fn plan_premap_initial_buffers(&self) -> (u32, u32) {
+        self.arena.plan_premap_initial_buffers()
     }
 
-    /// Pre-maps any parked free-pool buffers into initial `Mutable`/`Immutable` working space.
-    pub(crate) fn premap_initial_buffers(&mut self) -> Result<()> {
-        self.arena.premap_initial_buffers()
+    /// Phase 1 (under brief lock): prepares a detached [`DualMapFree`] packet for out-of-lock
+    /// `DualMapping::map_parked_indices`.
+    pub(crate) fn prepare_map_free(
+        &mut self,
+        subregion: ArenaSubregion,
+        count: u32,
+    ) -> Result<Option<DualMapFree>> {
+        self.arena.prepare_map_free(subregion, count)
+    }
+
+    /// Phase 2 (under brief lock): commits a completed [`DualMapFree`] into `DualPool`.
+    pub(crate) fn commit_map_free(&mut self, work: DualMapFree) -> Result<u32> {
+        self.arena.commit_map_free(work)
+    }
+
+    /// Clears in-flight VMM marker after a failed out-of-lock [`DualMapFree::run`].
+    pub(crate) fn cancel_map_free(&mut self) {
+        self.arena.cancel_map_free();
     }
 
     /// Atomically transfers ownership of all peer-owned handles mapped inside `region`'s
@@ -106,7 +124,19 @@ impl KvStorage {
             .poll_retire_drained(self.in_flight_work.is_empty())
     }
 
-    /// Phase 2 of a dual-arena frontier migration: completes the batched VMM range remap.
+    /// Phase 2a (under brief lock): prepares a detached [`DualRetireWork`] packet for out-of-lock
+    /// batched `move_segments_range` / `park_range`.
+    pub(crate) fn prepare_complete_dual_retire(&mut self) -> Result<DualRetireWork> {
+        self.arena.prepare_complete_dual_retire()
+    }
+
+    /// Phase 2b (under brief lock): commits a completed [`DualRetireWork`] into `DualPool`.
+    pub(crate) fn commit_dual_retire(&mut self) -> Result<(u32, u32)> {
+        self.arena.commit_dual_retire()
+    }
+
+    /// Convenience single-threaded retire completion for direct GPU unit tests.
+    #[cfg(test)]
     pub(crate) fn complete_dual_retire(&mut self) -> Result<(u32, u32)> {
         self.arena.complete_dual_retire()
     }
