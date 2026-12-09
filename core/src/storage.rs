@@ -1274,8 +1274,7 @@ impl Request {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[allow(dead_code)]
+#[cfg(all(not(verus_keep_ghost), feature = "serde"))]
 // The verification audit (`tools/verification/scripts/verus_core.sh`) admits a `serde`
 // attribute only as one line guarded by `cfg_attr`: the item keeps rustfmt off its attributes.
 #[rustfmt::skip]
@@ -1286,7 +1285,7 @@ struct VersionsWire {
     newest: u32,
 }
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg(all(not(verus_keep_ghost), feature = "serde"))]
 impl TryFrom<VersionsWire> for Versions {
     type Error = String;
 
