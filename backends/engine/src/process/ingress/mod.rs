@@ -1054,10 +1054,8 @@ impl MainProcess {
                                     &modules,
                                     generate,
                                     request.extras(),
-                                    RequestId(0),
-                                    trace,
-                                    limits.as_ref(),
-                                    fallback_max_logprobs,
+                                    (RequestId(0), trace),
+                                    (limits.as_ref(), fallback_max_logprobs),
                                 ),
                             _ => Err(hlse::handler::Failure {
                                 status: 501,

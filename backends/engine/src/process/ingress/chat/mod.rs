@@ -311,25 +311,20 @@ impl ChatEngine {
             modules,
             generate,
             &[],
-            request_id,
-            trace,
-            limits,
-            fallback_max_logprobs,
+            (request_id, trace),
+            (limits, fallback_max_logprobs),
         )
     }
 
     /// Like [`Self::lower`], also validating and forwarding opaque handler `extras` onto every
     /// lowered choice's [`GenerationRequest::extras`].
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_with_extras(
         &self,
         modules: &Modules,
         generate: &Generate,
         extras: &[(String, String)],
-        request_id: RequestId,
-        trace: u64,
-        limits: Option<&GenerationLimits>,
-        fallback_max_logprobs: u32,
+        (request_id, trace): (RequestId, u64),
+        (limits, fallback_max_logprobs): (Option<&GenerationLimits>, u32),
     ) -> Result<Vec<LoweredChatRequest>, Failure> {
         let extras = lower_extras(extras)?;
         let params = &generate.params;
@@ -1267,7 +1262,13 @@ mod extras_tests {
             .with_extra("tenant_tier", "gold")
             .with_extra("route_group", "1");
         let lowered = engine
-            .lower_with_extras(&modules, &generate, req.extras(), RequestId(7), 0, None, 20)
+            .lower_with_extras(
+                &modules,
+                &generate,
+                req.extras(),
+                (RequestId(7), 0),
+                (None, 20),
+            )
             .expect("valid extras lower cleanly");
         assert_eq!(lowered.len(), 1);
         assert_eq!(
@@ -1297,17 +1298,21 @@ mod extras_tests {
                     &modules,
                     &generate,
                     &at_entry_limit,
-                    RequestId(8),
-                    0,
-                    None,
-                    20
+                    (RequestId(8), 0),
+                    (None, 20),
                 )
                 .is_ok()
         );
         let mut too_many = at_entry_limit;
         too_many.push(("overflow".to_owned(), "v".to_owned()));
         let err = engine
-            .lower_with_extras(&modules, &generate, &too_many, RequestId(9), 0, None, 20)
+            .lower_with_extras(
+                &modules,
+                &generate,
+                &too_many,
+                (RequestId(9), 0),
+                (None, 20),
+            )
             .err()
             .expect("33 entries must be refused");
         assert_eq!(err.status, 400);
@@ -1325,10 +1330,8 @@ mod extras_tests {
                     &modules,
                     &generate,
                     &at_byte_limit,
-                    RequestId(10),
-                    0,
-                    None,
-                    20
+                    (RequestId(10), 0),
+                    (None, 20),
                 )
                 .is_ok()
         );
@@ -1337,7 +1340,13 @@ mod extras_tests {
             "x".repeat(MAX_REQUEST_EXTRAS_BYTES - "blob".len() + 1),
         )];
         let err = engine
-            .lower_with_extras(&modules, &generate, &too_large, RequestId(11), 0, None, 20)
+            .lower_with_extras(
+                &modules,
+                &generate,
+                &too_large,
+                (RequestId(11), 0),
+                (None, 20),
+            )
             .err()
             .expect("4097 bytes must be refused");
         assert_eq!(err.status, 400);
