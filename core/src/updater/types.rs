@@ -265,8 +265,7 @@ pub struct UnavailableMark {
 
 /// One report arriving from an engine process. A report a generation command causes names the
 /// update whose command caused it (`update`, `Updater.tla` `r.n`), and an update takes no report
-/// of another; 0 is an engine of an interface version before the update tags, whose report is
-/// taken as the update's in flight.
+/// of another (including untagged `update == 0` reports).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineReport {
     Prepared {
