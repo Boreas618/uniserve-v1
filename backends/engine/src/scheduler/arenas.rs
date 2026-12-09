@@ -606,8 +606,11 @@ impl Scheduler {
                         }
                         drain.retry_shrink_at = Some(self.clock.now() + DRAIN_TICK);
                     }
-                    self.give_back();
+                    // Advance `respond_to_drain` before `give_back` so once the last `giving`
+                    // shrink finishes on a drained scheduler it claims `drain.shrinking` instead
+                    // of letting `give_back` re-issue another `giving` resize on the same arena.
                     self.respond_to_drain();
+                    self.give_back();
                 }
             }
             Owed::Bound { .. } => {
@@ -707,8 +710,11 @@ impl Scheduler {
                     if let Ok(region) = u8::try_from(arena) {
                         self.emit(Output::Shrunk(region, units));
                     }
-                    self.give_back();
+                    // Advance `respond_to_drain` before `give_back` so once the last `giving`
+                    // shrink finishes on a drained scheduler it claims `drain.shrinking` instead
+                    // of letting `give_back` re-issue another `giving` resize on the same arena.
                     self.respond_to_drain();
+                    self.give_back();
                     if asked < given
                         && self.lifecycle.draining.is_some()
                         && self.has_cached_evictables()
