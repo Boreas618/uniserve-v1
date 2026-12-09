@@ -171,6 +171,7 @@ pub(super) proof fn lemma_preempted(pre: Contexts, post: Contexts, slot: usize)
 pub(super) proof fn lemma_forgotten(pre: Serving, post: Serving, slot: int, id: RequestId, l: Set<int>)
     requires
         pre.spec_linked(l),
+        spec_answered(pre, Seq::empty()),
         !l.contains(slot),
         0 <= slot < pre.entries@.len(),
         pre.entries@[slot] is Some,
@@ -181,13 +182,27 @@ pub(super) proof fn lemma_forgotten(pre: Serving, post: Serving, slot: int, id: 
         post.contexts.reqs@[slot].state == RequestState::Free,
         forall|s2: int| 0 <= s2 < pre.contexts.reqs@.len() && s2 != slot ==> #[trigger] post.contexts.reqs@[s2] == pre.contexts.reqs@[s2],
         post.ids.map_view() == pre.ids.map_view().remove(id),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
         post.requests.records_spec() == pre.requests.records_spec().remove(id),
         post.requests.ranks_spec() == pre.requests.ranks_spec(),
         post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
     ensures
         post.spec_linked(l),
+        spec_answered(post, Seq::empty()),
 {
     assert(pre.spec_link(slot, spec_lag(l, slot)));
+    assert(!pre.entries@[slot].unwrap().reserved);
+    assert(spec_entries_indexed(pre)) by {
+        assert forall|k: int| 0 <= k < pre.entries@.len() && (#[trigger] pre.entries@[k]) is Some implies {
+            let x = pre.entries@[k].unwrap().id;
+            &&& pre.ids.map_view().dom().contains(x)
+            &&& pre.ids.map_view()[x] == k
+        } by {
+            assert(pre.spec_link(k, spec_lag(l, k)));
+        };
+    };
+    lemma_answered_remove_entry(pre, post, slot, id);
     assert(!pre.scheduler.spec_requests_map().dom().contains(id));
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
         if s != slot {

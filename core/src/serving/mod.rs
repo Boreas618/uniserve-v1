@@ -1891,17 +1891,31 @@ impl Serving {
 pub(crate) fn reversed<T>(items: Vec<T>) -> (res: Vec<T>)
     ensures
         res@.len() == items@.len(),
+        forall|i: int| 0 <= i < items@.len() ==> #[trigger] res@[i] == items@[items@.len() - 1 - i],
 {
     let mut items = items;
     let mut out: Vec<T> = Vec::with_capacity(items.len());
+    let ghost orig = items@;
     let ghost n = items@.len();
     while items.len() > 0
         invariant
+            n == orig.len(),
             out@.len() + items@.len() == n,
+            items@ =~= orig.subrange(0, items@.len() as int),
+            forall|i: int| 0 <= i < out@.len() ==> #[trigger] out@[i] == orig[n - 1 - i],
         decreases items@.len(),
     {
+        let ghost pre_items = items@;
+        let ghost pre_out = out@;
         match items.pop() {
-            Some(item) => out.push(item),
+            Some(item) => {
+                out.push(item);
+                proof {
+                    assert(items@ =~= orig.subrange(0, items@.len() as int));
+                    assert(item == pre_items.last());
+                    assert(item == orig[n - 1 - pre_out.len()]);
+                }
+            },
             None => {},
         }
     }

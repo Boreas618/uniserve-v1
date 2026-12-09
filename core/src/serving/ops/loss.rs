@@ -289,6 +289,7 @@ impl Serving {
             final(self).requests == old(self).requests,
             final(self).scheduler == old(self).scheduler,
             final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).ids == old(self).ids,
     {
         let n = self.contexts.outputs.len();
@@ -301,6 +302,7 @@ impl Serving {
                 self.requests == old(self).requests,
                 self.scheduler == old(self).scheduler,
                 self.pending == old(self).pending,
+                self.aside@ == old(self).aside@,
                 self.ids == old(self).ids,
             decreases n - i,
         {
@@ -383,6 +385,8 @@ impl Serving {
             final(self).entries@ == old(self).entries@,
             final(self).contexts.reqs@ == old(self).contexts.reqs@,
             final(self).ids.map_view() == old(self).ids.map_view(),
+            final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).scheduler == old(self).scheduler,
             final(self).requests.records_spec().dom().contains(request),
             final(self).requests.records_spec()[request].state == RecordState::Running,
@@ -423,15 +427,16 @@ impl Serving {
     /// again at the positions it committed (and, when `Contexts` left it waiting, preempts it),
     /// the scheduler drops it, the pending answer forgets its reservation, and none of its rows
     /// is on the device. The model is asked again once it runs.
-    #[verifier::spinoff_prover]
     pub(super) fn recover_slot(&mut self, slot: usize, Ghost(faulted): Ghost<ISet<int>>)
         requires
             old(self).wf(),
             spec_linked_but(*old(self), faulted),
+            spec_answered(*old(self), Seq::empty()),
             faulted.contains(slot as int),
         ensures
             final(self).wf(),
             spec_linked_but(*final(self), faulted.remove(slot as int)),
+            spec_answered(*final(self), Seq::empty()),
             final(self).entries@.len() == old(self).entries@.len(),
             final(self).contexts.reqs@ == old(self).contexts.reqs@,
             final(self).ids.map_view() == old(self).ids.map_view(),
@@ -528,6 +533,27 @@ impl Serving {
             assert(post.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             // Every other slot keeps its agreements, or what the fault left of it.
             lemma_faulted_frame(pre, post, slot as int, request, faulted);
+            if reserved {
+                assert(spec_entries_indexed(pre)) by {
+                    assert forall|k: int| 0 <= k < pre.entries@.len() && (#[trigger] pre.entries@[k]) is Some implies {
+                        let x = pre.entries@[k].unwrap().id;
+                        &&& pre.ids.map_view().dom().contains(x)
+                        &&& pre.ids.map_view()[x] == k
+                    } by {
+                        if faulted.contains(k) {
+                            assert(spec_faulted_at(pre, k));
+                        } else {
+                            assert(pre.spec_link(k, spec_lag(Set::empty(), k)));
+                        }
+                    };
+                };
+                lemma_answered_wf(pre, Seq::empty());
+                assert(spec_rows(post, Seq::empty()) =~= spec_rows(planned, Seq::empty()));
+                lemma_answered_drop_one(pre, post, slot as int, request);
+            } else {
+                assert(spec_same_answers(pre, post));
+                lemma_same_answers(pre, post, Seq::empty());
+            }
         }
     }
 }
@@ -639,6 +665,7 @@ impl Serving {
                 assert(hit =~= ISet::<int>::empty());
             }
             lemma_fault_links(pre, mid, *self, group, hit);
+            lemma_same_answers(pre, *self, Seq::empty());
         }
 
         // Each request it hit is aligned with `Contexts`.
@@ -648,6 +675,7 @@ impl Serving {
                 self.wf(),
                 k <= slots@.len(),
                 spec_linked_but(*self, spec_slots_from(slots@, k as int)),
+                spec_answered(*self, Seq::empty()),
                 self.entries@.len() == pre.entries@.len(),
                 self.ids.map_view() == pre.ids.map_view(),
                 forall|i: int, j: int| 0 <= i < j < slots@.len() ==> slots@[i] < slots@[j],
