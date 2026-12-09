@@ -104,7 +104,7 @@ impl Replaced for Loaded {
         arguments: &[Argument],
         tensors: &mut Handles<ObjectEntry>,
         launched: &mut u64,
-        step: &host::LentStep,
+        step: &host::StepBorrow,
     ) -> Result<Option<&'static str>, String> {
         let mut loaded = lock(&self.0);
         let reference = if loaded.registry.resolves_in_deployment("Kernel", key) {
@@ -605,17 +605,11 @@ pub(crate) fn load_with_format(
         routed,
         routed_blocks,
     } = shapes::cached_probe(
-        builtins,
-        module,
+        (builtins, module),
         architecture,
-        checkpoint,
-        mesh,
-        blocks,
-        unread,
-        order,
+        (checkpoint, mesh, (blocks, unread), order),
         load_format,
-        drafts,
-        acceptance,
+        (drafts, acceptance),
     )?;
     let Opened {
         registry,
@@ -1407,8 +1401,9 @@ impl PackageModel {
         request_extras: &[BTreeMap<String, String>],
     ) -> weights::Result<StepOutput> {
         let model = loaded.model;
-        let (inputs, contexts, requests) = {
-            let mut host = lock(&loaded.host);
+        let host_arc = Arc::clone(&loaded.host);
+        let (inputs, contexts, requests, appended, overwritten) = {
+            let mut host = lock(&host_arc);
             let handles = loaded
                 .registry
                 .objects_for(MODEL, &self.architecture)
@@ -1549,11 +1544,6 @@ impl PackageModel {
                     "it declares no context of the keys and values its {function} writes"
                 )));
             }
-            // SAFETY: the batch, the contexts, the buffers and the sampling record outlive the call
-            // below, after which the lending ends.
-            unsafe {
-                host.lend_step(batch, (appended, exchange), (state, overwritten), record);
-            }
             host.lend_rows(kept);
             let requests = if request_extras.is_empty() {
                 Vec::new()
@@ -1567,7 +1557,7 @@ impl PackageModel {
                     .collect();
                 host.begin_requests(records)
             };
-            (inputs, contexts, requests)
+            (inputs, contexts, requests, appended, overwritten)
         };
 
         let lent_requests: &[Request] = if requests.is_empty() {
@@ -1575,77 +1565,87 @@ impl PackageModel {
         } else {
             &requests[..]
         };
-        let computed: Result<Outputs, _> = loaded.registry.call(
-            MODEL,
-            &self.architecture,
-            FORWARD,
-            &(
-                model,
-                function,
-                0u32,
-                inputs,
-                contexts,
-                lent_requests,
-                NO_WORKSPACE,
-            ),
-        );
-        computed.map_err(refused).and_then(|outputs| {
-            let mut host = lock(&loaded.host);
-            let handles = loaded.registry.objects_mut().handles_mut();
-            let returned = outputs.last_hidden().map(hlse::tensor::Tensor::handle);
-            if let Some(copied) = host.kept_rows()
-                && Some(copied) != returned
-            {
-                return Err(refused(format!(
-                    "its {function} keeps other rows than the hidden states it returns"
-                )));
-            }
+        TensorHost::with_step(
+            &host_arc,
+            batch,
+            appended,
+            exchange,
+            (state, overwritten),
+            record,
+            || {
+                let computed: Result<Outputs, _> = loaded.registry.call(
+                    MODEL,
+                    &self.architecture,
+                    FORWARD,
+                    &(
+                        model,
+                        function,
+                        0u32,
+                        inputs,
+                        contexts,
+                        lent_requests,
+                        NO_WORKSPACE,
+                    ),
+                );
+                computed.map_err(refused).and_then(|outputs| {
+                    let mut host = lock(&loaded.host);
+                    let handles = loaded.registry.objects_mut().handles_mut();
+                    let returned = outputs.last_hidden().map(hlse::tensor::Tensor::handle);
+                    if let Some(copied) = host.kept_rows()
+                        && Some(copied) != returned
+                    {
+                        return Err(refused(format!(
+                            "its {function} keeps other rows than the hidden states it returns"
+                        )));
+                    }
 
-            let take = |host: &mut TensorHost,
-                        handles: &mut Handles<ObjectEntry>,
-                        tensor: Option<&hlse::tensor::Tensor>,
-                        what| {
-                tensor
-                    .ok_or_else(|| refused(format!("its {function} stated no {what}")))
-                    .and_then(|tensor| host.take(handles, tensor.handle()).map_err(refused))
-            };
-            let tokens = take(&mut host, handles, outputs.chosen(), "tokens")?;
-            let hidden = take(&mut host, handles, outputs.last_hidden(), "hidden states")?;
-            let commit = outputs
-                .committed()
-                .map(|tensor| host.take(handles, tensor.handle()).map_err(refused))
-                .transpose()?;
-            let propose = outputs
-                .proposal()
-                .map(|proposal| {
-                    let prop_tokens = host
-                        .take(handles, proposal.tokens.handle())
-                        .map_err(refused)?;
-                    let prop_parents = host
-                        .take(handles, proposal.parents.handle())
-                        .map_err(refused)?;
-                    let distributions = proposal
-                        .distributions
-                        .as_ref()
+                    let take = |host: &mut TensorHost,
+                                handles: &mut Handles<ObjectEntry>,
+                                tensor: Option<&hlse::tensor::Tensor>,
+                                what| {
+                        tensor
+                            .ok_or_else(|| refused(format!("its {function} stated no {what}")))
+                            .and_then(|tensor| host.take(handles, tensor.handle()).map_err(refused))
+                    };
+                    let tokens = take(&mut host, handles, outputs.chosen(), "tokens")?;
+                    let hidden = take(&mut host, handles, outputs.last_hidden(), "hidden states")?;
+                    let commit = outputs
+                        .committed()
                         .map(|tensor| host.take(handles, tensor.handle()).map_err(refused))
                         .transpose()?;
-                    Ok::<_, weights::Error>(Proposed {
-                        tokens: prop_tokens,
-                        parents: prop_parents,
-                        distributions,
+                    let propose = outputs
+                        .proposal()
+                        .map(|proposal| {
+                            let prop_tokens = host
+                                .take(handles, proposal.tokens.handle())
+                                .map_err(refused)?;
+                            let prop_parents = host
+                                .take(handles, proposal.parents.handle())
+                                .map_err(refused)?;
+                            let distributions = proposal
+                                .distributions
+                                .as_ref()
+                                .map(|tensor| host.take(handles, tensor.handle()).map_err(refused))
+                                .transpose()?;
+                            Ok::<_, weights::Error>(Proposed {
+                                tokens: prop_tokens,
+                                parents: prop_parents,
+                                distributions,
+                            })
+                        })
+                        .transpose()?;
+                    for (_, tensor) in outputs.outputs() {
+                        host.take(handles, tensor.handle()).map_err(refused)?;
+                    }
+                    Ok(StepOutput {
+                        tokens,
+                        commit,
+                        propose,
+                        hidden,
                     })
                 })
-                .transpose()?;
-            for (_, tensor) in outputs.outputs() {
-                host.take(handles, tensor.handle()).map_err(refused)?;
-            }
-            Ok(StepOutput {
-                tokens,
-                commit,
-                propose,
-                hidden,
-            })
-        })
+            },
+        )
     }
 
     /// Computes logits from final normalized hidden rows via `Model::compute_logits`.

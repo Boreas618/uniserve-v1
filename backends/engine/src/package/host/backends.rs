@@ -1,13 +1,19 @@
-//! Wire-protocol [`HostObject`], [`Scheduler`], [`Tracer`], and [`sanitizer::CompareHook`]
-//! adapters shared across [`TensorHost`] and [`super::ShapeHost`], plus [`tensor_objects`].
+//! Shared WASM wire-protocol [`HostObject`] adapters (`Checkpoint`, `Tensor`, `Device`,
+//! `Module`, `Graph`), independent [`RequestStore`] (`Scheduler`), independent [`ProbeStack`]
+//! (NVTX/probe bracketing), [`TensorTracer`], and [`TensorCompare`] (`sanitizer::CompareHook`).
+//!
+//! Both CUDA ([`TensorHost`]) and Meta ([`ShapeHost`]) hosts execute through this single wire
+//! decoding, argument-validation, and joint borrow-checking layer, diverging solely at the leaf
+//! tensor representation ([`HostOps`]).
 
 use std::sync::{Arc, Mutex};
 
 use hlse::checkpoint::Layout;
 use hlse::interface::Interface;
-use hlse::mesh::{DeviceMesh, Split};
+use hlse::mesh::{Axis, DeviceMesh, Split};
 use hlse::objects::{Checkpoint, Device, Module, Runner, Scheduler, Tensor};
 use hlse::progress::Acceptance;
+use ops::family::ExpertShape;
 use registry::{
     Access, Argument, Fault, Handle, Handles, HostObject, ObjectEntry, Objects, Tracer,
     check_operator_arguments, decode_borrowed, module_extra_borrows, ok_reply, reply, sanitizer,
@@ -16,18 +22,141 @@ use registry::{
 use service::lock;
 use tensor::DType;
 
+use super::derived::ViewOp;
 use super::launch::axis_of;
-use super::{Record, TensorHost, dtype, record_field};
+use super::launch::compare::{CompareState, shadow_bytes};
+use super::{Record, ShapeHost, TensorHost, code, dtype, record_field};
 
 /// Looks up the receiver access right for `method` on `I`, falling back to `default` for
 /// out-of-range method ids (which [`HostObject::call`] rejects as unknown).
-pub(super) fn interface_access<I: Interface + ?Sized>(method: u32, default: Access) -> Access {
+fn interface_access<I: Interface + ?Sized>(method: u32, default: Access) -> Access {
     I::ACCESS.get(method as usize).copied().unwrap_or(default)
 }
 
-/// Host implementation backing [`CheckpointBackend`], shared by CUDA [`TensorHost`] and meta
-/// [`super::ShapeHost`].
-pub(super) trait CheckpointHost: Send + 'static {
+/// Tensor layout metadata returned by [`HostOps::tensor_meta`] for `SHAPE`, `DTYPE`, `STRIDES`,
+/// and `OFFSET` wire queries.
+pub(super) struct TensorMeta {
+    pub(super) shape: Vec<usize>,
+    pub(super) strides: Vec<usize>,
+    pub(super) offset: usize,
+    pub(super) dtype: DType,
+}
+
+/// Execution mode for a compiled device [`Module`] invocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModuleOp {
+    Launch,
+    Start,
+    Plan,
+}
+
+/// Independent lock domain serving `hlse::objects::Scheduler` request-record queries (`extra`,
+/// `media`, progress counters) across both CUDA and Meta hosts without contending on tensor or
+/// weight locks.
+#[derive(Clone, Default)]
+pub(crate) struct RequestStore(Arc<Mutex<Vec<Record>>>);
+
+impl RequestStore {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn begin(&self, records: Vec<Record>) -> Vec<hlse::request::Request> {
+        let count = records.len();
+        *lock(&self.0) = records;
+        (0..count)
+            .map(|index| hlse::request::Request::new(hlse::request::RequestId(index as u64), None))
+            .collect()
+    }
+
+    pub(crate) fn begin_one(&self, record: Record) -> [hlse::request::Request; 1] {
+        *lock(&self.0) = vec![record];
+        [hlse::request::Request::new(
+            hlse::request::RequestId(0),
+            None,
+        )]
+    }
+
+    pub(crate) fn clear(&self) {
+        lock(&self.0).clear();
+    }
+}
+
+impl Scheduler for RequestStore {
+    fn request_field(&self, request: u64, field: u32) -> u64 {
+        let records = lock(&self.0);
+        record_field(records.get(request as usize), field)
+    }
+
+    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
+        let records = lock(&self.0);
+        records.get(request as usize)?.extra.get(name).cloned()
+    }
+
+    fn request_media(&self, request: u64) -> Option<hlse::request::Media> {
+        let records = lock(&self.0);
+        records.get(request as usize)?.media.as_deref().cloned()
+    }
+}
+
+/// Independent lock domain for NVTX / profiler function probe bracketing, wired directly into
+/// [`Objects::set_probe`] only when probes are configured so normal forwards pay zero lock
+/// overhead and probed calls never contend with tensor or weight locks.
+pub(crate) struct ProbeStack {
+    bracketed: Vec<String>,
+    entered: Vec<(u32, ops::profiler::Range)>,
+}
+
+impl ProbeStack {
+    pub(crate) fn new(bracketed: Vec<String>) -> Self {
+        Self {
+            bracketed,
+            entered: Vec::new(),
+        }
+    }
+
+    pub(crate) fn bracket(&mut self, function: u32, exit: bool) {
+        if !exit {
+            let Some(name) = self.bracketed.get(function as usize) else {
+                return;
+            };
+            match ops::profiler::enter(name) {
+                Ok(Some(entered)) => self.entered.push((function, entered)),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(function = %name, %error, "a probe point failed"),
+            }
+            return;
+        }
+        let Some(position) = self
+            .entered
+            .iter()
+            .rposition(|(entered, _)| *entered == function)
+        else {
+            return;
+        };
+        let (_, entered) = self.entered.remove(position);
+        if let Err(error) = entered.exit() {
+            tracing::warn!(%error, "a probe point failed");
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entered.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entered.is_empty()
+    }
+}
+
+/// Leaf tensor/device/module/checkpoint backend operations implemented by CUDA ([`TensorHost`])
+/// and Meta ([`ShapeHost`]), driven by the single shared wire-protocol adapters in this module.
+///
+/// Default implementations represent the pure-meta semantics (no live device step, no collectives
+/// synchronization, no symmetric buffers, no compiled device modules).
+pub(super) trait HostOps: Send + 'static {
+    // --- Checkpoint ---
     fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String>;
     fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String>;
     fn checkpoint_tensor(
@@ -49,12 +178,247 @@ pub(super) trait CheckpointHost: Send + 'static {
     fn checkpoint_format(&self) -> &str;
     fn checkpoint_drafts(&self) -> u32;
     fn checkpoint_acceptance(&self) -> &Acceptance;
+
+    // --- Tensor metadata, views, copy & contexts ---
+    fn tensor_meta(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<TensorMeta, String>;
+    fn tensor_view(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+        op: ViewOp,
+    ) -> Result<u32, String>;
+    fn tensor_read_bytes(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+    ) -> Result<Vec<u8>, String>;
+    fn tensor_copy(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        to: u32,
+        from: u32,
+    ) -> Result<(), String>;
+    fn tensor_all_reduce(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        handle: u32,
+    ) -> Result<(), String>;
+    fn tensor_all_gather(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        send: u32,
+        receive: u32,
+    ) -> Result<(), String>;
+    fn tensor_all_to_all(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        send: u32,
+        receive: u32,
+    ) -> Result<(), String>;
+    fn tensor_start_all_to_all(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        send: u32,
+        receive: u32,
+    ) -> Result<u32, String>;
+    fn tensor_start_gather_rows(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        handle: u32,
+        own: u64,
+        range: (u64, u64),
+    ) -> Result<u32, String>;
+    fn tensor_broadcast(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        handle: u32,
+        root: u32,
+    ) -> Result<u32, String>;
+    fn tensor_dispatch(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        tensors: (u32, u32, u32),
+    ) -> Result<Vec<u32>, String>;
+    fn tensor_combine(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        axis: Axis,
+        tensors: (u32, u32),
+    ) -> Result<(), String>;
+    fn tensor_context_field(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+        layer: u64,
+        name: &str,
+    ) -> Result<(Vec<u32>, Vec<u64>), String>;
+    fn tensor_context_pages(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: u32,
+        layer: u64,
+        name: &str,
+    ) -> Result<(Vec<u32>, Vec<u64>), String>;
+    fn tensor_context_content(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _handle: u32,
+    ) -> Result<Vec<(String, u32)>, String> {
+        Ok(Vec::new())
+    }
+
+    // --- Device ---
+    fn device_temporary(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        shape: &[u64],
+        dtype: DType,
+    ) -> Result<u32, String>;
+    fn device_host(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        shape: &[u64],
+        dtype: DType,
+        bytes: &[u8],
+    ) -> Result<u32, String>;
+    fn device_normal(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        shapes: &[Vec<u64>],
+        seed: u64,
+    ) -> Result<Vec<u32>, String>;
+    fn device_compile_module(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        source: &[u8],
+    ) -> Result<u32, String>;
+    fn device_routed(&mut self, block: &str, shape: ExpertShape) -> Vec<u32>;
+    fn device_token_history(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        width: u32,
+        fill: u32,
+    ) -> Result<u32, String>;
+    fn device_wait(&self, _axis: Axis, _work: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn device_live_rows(&mut self, _handles: &mut Handles<ObjectEntry>) -> u32 {
+        0
+    }
+    fn device_expert_load(&mut self, _handles: &mut Handles<ObjectEntry>, _block: &str) -> u32 {
+        0
+    }
+    fn device_symmetric(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _axis: Axis,
+        _name: &str,
+        _spec: (u64, u64, (u32, u32)),
+    ) -> Result<Option<(Vec<u32>, u64, u64)>, String> {
+        Ok(None)
+    }
+    fn device_sampling(&mut self, _handles: &mut Handles<ObjectEntry>) -> Option<Vec<u32>> {
+        None
+    }
+    fn device_finish(&self, _started: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn device_symmetric_ranks(&self, _axis: Axis) -> Result<Option<u64>, String> {
+        Ok(None)
+    }
+    fn device_loads_modules(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    // --- Module ---
+    fn module_call(
+        &mut self,
+        _handles: &mut Handles<ObjectEntry>,
+        _module: u32,
+        _axis: Option<Axis>,
+        _grid: [u64; 3],
+        _arguments: &[Argument],
+        mode: ModuleOp,
+    ) -> Result<u64, String> {
+        match mode {
+            ModuleOp::Launch | ModuleOp::Start => Ok(0),
+            ModuleOp::Plan => Err(
+                "a meta model loads no module, so no plan entry sizes a call's workspace"
+                    .to_owned(),
+            ),
+        }
+    }
 }
 
-/// Generic [`Checkpoint`] wire adapter shared by CUDA and meta device hosts.
-pub(super) struct CheckpointBackend<H>(pub(super) Arc<Mutex<H>>);
+/// Shared [`Objects`] registration for the core object backends (`Checkpoint`, `Tensor`,
+/// `Device`, `Module`, `Graph`, and independent `RequestStore`).
+fn register_host_objects<H: HostOps>(
+    host: H,
+    requests: RequestStore,
+    store: &Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+) -> (Objects, Arc<Mutex<H>>) {
+    let host = Arc::new(Mutex::new(host));
+    let mut objects = store.objects(egress);
+    objects.register_backend(CheckpointBackend(Arc::clone(&host)));
+    objects.register_backend(TensorBackend(Arc::clone(&host)));
+    objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
+    objects.register_backend(ModuleBackend(Arc::clone(&host)));
+    objects.register_backend(GraphBackend);
+    objects.register_service::<dyn Scheduler>(Box::new(requests), Access::Read);
+    (objects, host)
+}
 
-impl<H: CheckpointHost> HostObject for CheckpointBackend<H> {
+/// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`, `Graph`,
+/// independent `RequestStore`), profiler tracer, independent [`CompareState`] comparison hook,
+/// and independent [`ProbeStack`] probe hook (only when probes are configured) into [`Objects`].
+pub(crate) fn tensor_objects(
+    host: TensorHost,
+    store: &Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+) -> (Objects, Arc<Mutex<TensorHost>>) {
+    let requests = host.requests_store();
+    let compare = host.compare_state();
+    let probe = host.probe_stack();
+    let (mut objects, host) = register_host_objects(host, requests, store, egress);
+    objects.set_tracer(TensorTracer);
+    objects.set_sanitizer_compare(TensorCompare {
+        host: Arc::clone(&host),
+        compare,
+    });
+    if let Some(probe) = probe {
+        objects.set_probe(move |function, exit| {
+            lock(&probe).bracket(function, exit);
+        });
+    }
+    (objects, host)
+}
+
+/// Registers Meta device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`, `Graph`,
+/// and independent `RequestStore`) into [`Objects`] with zero tracer, comparison, or probe hooks.
+pub(crate) fn shape_objects(
+    host: ShapeHost,
+    store: &Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+) -> (Objects, Arc<Mutex<ShapeHost>>) {
+    let requests = host.requests_store();
+    register_host_objects(host, requests, store, egress)
+}
+
+struct CheckpointBackend<H>(Arc<Mutex<H>>);
+
+impl<H: HostOps> HostObject for CheckpointBackend<H> {
     fn interface(&self) -> &'static str {
         <dyn Checkpoint as Interface>::NAME
     }
@@ -111,8 +475,7 @@ impl<H: CheckpointHost> HostObject for CheckpointBackend<H> {
     }
 }
 
-/// No-op [`Runner`] graph replay adapter shared by CUDA and meta device hosts.
-pub(super) struct GraphBackend;
+struct GraphBackend;
 
 impl HostObject for GraphBackend {
     fn interface(&self) -> &'static str {
@@ -137,119 +500,9 @@ impl HostObject for GraphBackend {
     }
 }
 
-/// Host lookup backing [`RequestStoreBackend`], shared by CUDA [`TensorHost`] and meta
-/// [`super::ShapeHost`].
-pub(super) trait RequestRecords: Send + 'static {
-    fn request_record(&self, request: u64) -> Option<&Record>;
-}
+struct TensorBackend<H>(Arc<Mutex<H>>);
 
-/// Generic [`Scheduler`] request-record service adapter shared by CUDA and meta device hosts.
-pub(super) struct RequestStoreBackend<H>(pub(super) Arc<Mutex<H>>);
-
-impl<H: RequestRecords> Scheduler for RequestStoreBackend<H> {
-    fn request_field(&self, request: u64, field: u32) -> u64 {
-        let host = lock(&self.0);
-        record_field(host.request_record(request), field)
-    }
-
-    fn request_extra(&self, request: u64, name: &str) -> Option<String> {
-        let host = lock(&self.0);
-        host.request_record(request)?.extra.get(name).cloned()
-    }
-
-    fn request_media(&self, request: u64) -> Option<hlse::request::Media> {
-        let host = lock(&self.0);
-        host.request_record(request)?.media.as_deref().cloned()
-    }
-}
-
-impl CheckpointHost for TensorHost {
-    fn checkpoint_file(&self, name: &str) -> Result<Vec<u8>, String> {
-        TensorHost::checkpoint_file(self, name)
-    }
-
-    fn checkpoint_holds(&mut self, name: &str) -> Result<bool, String> {
-        TensorHost::checkpoint_holds(self, name)
-    }
-
-    fn checkpoint_tensor(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        name: &str,
-        split: (u32, Split),
-        dtype: DType,
-        layout: Layout,
-    ) -> Result<u32, String> {
-        TensorHost::checkpoint_tensor(self, handles, name, split, dtype, layout)
-    }
-
-    fn checkpoint_select(
-        &mut self,
-        handles: &mut Handles<ObjectEntry>,
-        parts: &[hlse::base::Part],
-        target: (&[usize], DType),
-        layout: Layout,
-    ) -> Result<u32, String> {
-        TensorHost::checkpoint_select(self, handles, parts, target, layout)
-    }
-
-    fn checkpoint_mesh(&self, block: &str) -> Result<DeviceMesh, String> {
-        TensorHost::checkpoint_mesh(self, block)
-    }
-
-    fn checkpoint_format(&self) -> &str {
-        self.files.load_format()
-    }
-
-    fn checkpoint_drafts(&self) -> u32 {
-        self.drafts
-    }
-
-    fn checkpoint_acceptance(&self) -> &Acceptance {
-        &self.acceptance
-    }
-}
-
-impl RequestRecords for TensorHost {
-    fn request_record(&self, request: u64) -> Option<&Record> {
-        self.requests.get(request as usize)
-    }
-}
-
-/// Registers CUDA device object backends (`Checkpoint`, `Tensor`, `Device`, `Module`,
-/// `Graph`, `RequestStore`), profiler/comparison hooks, and probe brackets into [`Objects`].
-///
-/// The device is a service every module instance of the store is lent when it starts. The
-/// checkpoint is lent to a model for the call that opens it, and lent on to a kernel of the
-/// other module that a load in that call resolves to.
-pub(crate) fn tensor_objects(
-    host: TensorHost,
-    store: &Arc<crate::stats::Store>,
-    egress: Arc<dyn registry::Egress>,
-) -> (Objects, Arc<Mutex<TensorHost>>) {
-    let host = Arc::new(Mutex::new(host));
-    let mut objects = store.objects(egress);
-    objects.register_backend(CheckpointBackend(Arc::clone(&host)));
-    objects.register_backend(TensorBackend(Arc::clone(&host)));
-    objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);
-    objects.register_backend(ModuleBackend(Arc::clone(&host)));
-    objects.register_backend(GraphBackend);
-    objects.register_service::<dyn Scheduler>(
-        Box::new(RequestStoreBackend(Arc::clone(&host))),
-        Access::Read,
-    );
-    objects.set_tracer(TensorTracer);
-    objects.set_sanitizer_compare(TensorCompare(Arc::clone(&host)));
-    let probe_host = Arc::clone(&host);
-    objects.set_probe(move |function, exit| {
-        lock(&probe_host).bracket(function, exit);
-    });
-    (objects, host)
-}
-
-struct TensorBackend(Arc<Mutex<TensorHost>>);
-
-impl HostObject for TensorBackend {
+impl<H: HostOps> HostObject for TensorBackend<H> {
     fn interface(&self) -> &'static str {
         <dyn Tensor as Interface>::NAME
     }
@@ -283,7 +536,7 @@ impl HostObject for TensorBackend {
                     &[(handle, Access::Write), (from, Access::Read)],
                 )?;
                 let mut host = lock(&self.0);
-                Ok(reply(host.copy(handles, handle, from)))
+                Ok(reply(host.tensor_copy(handles, handle, from)))
             }
             <dyn Tensor>::ALL_GATHER_INTO
             | <dyn Tensor>::ALL_TO_ALL_INTO
@@ -297,15 +550,16 @@ impl HostObject for TensorBackend {
                 let mut host = lock(&self.0);
                 let outcome = match method {
                     <dyn Tensor>::ALL_GATHER_INTO => reply(
-                        axis_of(axis).and_then(|axis| host.all_gather(handles, axis, send, handle)),
+                        axis_of(axis)
+                            .and_then(|axis| host.tensor_all_gather(handles, axis, send, handle)),
                     ),
                     <dyn Tensor>::ALL_TO_ALL_INTO => reply(
-                        axis_of(axis).and_then(|axis| host.all_to_all(handles, axis, send, handle)),
-                    ),
-                    _ => reply(
                         axis_of(axis)
-                            .and_then(|axis| host.start_all_to_all(handles, axis, send, handle)),
+                            .and_then(|axis| host.tensor_all_to_all(handles, axis, send, handle)),
                     ),
+                    _ => reply(axis_of(axis).and_then(|axis| {
+                        host.tensor_start_all_to_all(handles, axis, send, handle)
+                    })),
                 };
                 Ok(outcome)
             }
@@ -322,7 +576,7 @@ impl HostObject for TensorBackend {
                 )?;
                 let mut host = lock(&self.0);
                 Ok(reply(axis_of(axis).and_then(|axis| {
-                    host.dispatch(handles, axis, (handle, ids, weights))
+                    host.tensor_dispatch(handles, axis, (handle, ids, weights))
                 })))
             }
             <dyn Tensor>::COMBINE_INTO => {
@@ -334,7 +588,7 @@ impl HostObject for TensorBackend {
                 )?;
                 let mut host = lock(&self.0);
                 Ok(reply(axis_of(axis).and_then(|axis| {
-                    host.combine(handles, axis, (sums, handle))
+                    host.tensor_combine(handles, axis, (sums, handle))
                 })))
             }
             _ => Ok(self.call(handles, handle, method, input)),
@@ -350,15 +604,63 @@ impl HostObject for TensorBackend {
     ) -> hlse::Result<Vec<u8>> {
         let mut host = lock(&self.0);
         match method {
-            <dyn Tensor>::SHAPE => reply(host.tensor_shape(handles, handle)),
-            <dyn Tensor>::DTYPE => reply(host.tensor_dtype(handles, handle)),
+            <dyn Tensor>::SHAPE => reply(
+                host.tensor_meta(handles, handle)
+                    .map(|m| m.shape.into_iter().map(|e| e as u64).collect::<Vec<_>>()),
+            ),
+            <dyn Tensor>::DTYPE => reply(
+                host.tensor_meta(handles, handle)
+                    .and_then(|m| code(m.dtype)),
+            ),
+            <dyn Tensor>::STRIDES => reply(
+                host.tensor_meta(handles, handle)
+                    .map(|m| m.strides.into_iter().map(|s| s as u64).collect::<Vec<_>>()),
+            ),
+            <dyn Tensor>::OFFSET => {
+                reply(host.tensor_meta(handles, handle).map(|m| m.offset as u64))
+            }
             <dyn Tensor>::RESHAPE => {
                 let (shape,): (Vec<u64>,) = hlse::abi::decode(input)?;
-                reply(host.tensor_reshape(handles, handle, &shape))
+                let shape = shape.into_iter().map(|e| e as usize).collect();
+                reply(host.tensor_view(handles, handle, ViewOp::Reshape(shape)))
             }
             <dyn Tensor>::NARROW => {
                 let (axis, start, len): (u32, u64, u64) = hlse::abi::decode(input)?;
-                reply(host.tensor_narrow(handles, handle, axis, start, len))
+                reply(host.tensor_view(
+                    handles,
+                    handle,
+                    ViewOp::Narrow {
+                        axis: axis as usize,
+                        start: start as usize,
+                        len: len as usize,
+                    },
+                ))
+            }
+            <dyn Tensor>::TRANSPOSE => {
+                let (first, second): (u32, u32) = hlse::abi::decode(input)?;
+                reply(host.tensor_view(
+                    handles,
+                    handle,
+                    ViewOp::Transpose(first as usize, second as usize),
+                ))
+            }
+            <dyn Tensor>::PERMUTE => {
+                let (dims,): (Vec<u32>,) = hlse::abi::decode(input)?;
+                let dims = dims.into_iter().map(|d| d as usize).collect();
+                reply(host.tensor_view(handles, handle, ViewOp::Permute(dims)))
+            }
+            <dyn Tensor>::BROADCAST_AS => {
+                let (shape,): (Vec<u64>,) = hlse::abi::decode(input)?;
+                let shape = shape.into_iter().map(|e| e as usize).collect();
+                reply(host.tensor_view(handles, handle, ViewOp::BroadcastAs(shape)))
+            }
+            <dyn Tensor>::VIEW_AS => {
+                let (element,): (u32,) = hlse::abi::decode(input)?;
+                reply(
+                    dtype(element).and_then(|target| {
+                        host.tensor_view(handles, handle, ViewOp::ViewAs(target))
+                    }),
+                )
             }
             <dyn Tensor>::RELEASE => {
                 handles.release(handle);
@@ -366,57 +668,39 @@ impl HostObject for TensorBackend {
             }
             <dyn Tensor>::ALL_REDUCE => {
                 let (axis,): (u32,) = hlse::abi::decode(input)?;
-                reply(axis_of(axis).and_then(|axis| host.all_reduce(handles, axis, handle)))
+                reply(axis_of(axis).and_then(|axis| host.tensor_all_reduce(handles, axis, handle)))
             }
             <dyn Tensor>::START_GATHER_ROWS => {
                 let (axis, own, first, count): (u32, u64, u64, u64) = hlse::abi::decode(input)?;
                 reply(axis_of(axis).and_then(|axis| {
-                    host.start_gather_rows(handles, axis, handle, own, (first, count))
+                    host.tensor_start_gather_rows(handles, axis, handle, own, (first, count))
                 }))
             }
             <dyn Tensor>::BROADCAST => {
                 let (axis, root): (u32, u32) = hlse::abi::decode(input)?;
-                reply(axis_of(axis).and_then(|axis| host.broadcast(handles, axis, handle, root)))
+                reply(
+                    axis_of(axis)
+                        .and_then(|axis| host.tensor_broadcast(handles, axis, handle, root)),
+                )
             }
             <dyn Tensor>::CONTEXT_FIELD => {
                 let (layer, name): (u64, &str) = decode_borrowed(input)?;
-                reply(host.context_field(handles, handle, layer, name))
-            }
-            <dyn Tensor>::STRIDES => reply(host.tensor_strides(handles, handle)),
-            <dyn Tensor>::OFFSET => reply(host.tensor_offset(handles, handle)),
-            <dyn Tensor>::TRANSPOSE => {
-                let (first, second): (u32, u32) = hlse::abi::decode(input)?;
-                reply(host.tensor_transpose(handles, handle, first, second))
-            }
-            <dyn Tensor>::PERMUTE => {
-                let (dims,): (Vec<u32>,) = hlse::abi::decode(input)?;
-                reply(host.tensor_permute(handles, handle, &dims))
-            }
-            <dyn Tensor>::BROADCAST_AS => {
-                let (shape,): (Vec<u64>,) = hlse::abi::decode(input)?;
-                reply(host.tensor_broadcast_as(handles, handle, &shape))
-            }
-            <dyn Tensor>::VIEW_AS => {
-                let (element,): (u32,) = hlse::abi::decode(input)?;
-                reply(host.tensor_view_as(handles, handle, element))
+                reply(host.tensor_context_field(handles, handle, layer, name))
             }
             <dyn Tensor>::READ_BYTES => reply(host.tensor_read_bytes(handles, handle)),
             <dyn Tensor>::CONTEXT_PAGES => {
                 let (layer, name): (u64, &str) = decode_borrowed(input)?;
-                reply(host.context_pages(handles, handle, layer, name))
+                reply(host.tensor_context_pages(handles, handle, layer, name))
             }
-            <dyn Tensor>::CONTEXT_CONTENT => reply(host.content_fields(handles, handle)),
-            // Multi-handle methods (`COPY_FROM`, `ALL_GATHER_INTO`, `ALL_TO_ALL_INTO`,
-            // `START_ALL_TO_ALL_INTO`, `DISPATCH`, `COMBINE_INTO`) are intercepted by `dispatch()`
-            // for joint borrow checking.
+            <dyn Tensor>::CONTEXT_CONTENT => reply(host.tensor_context_content(handles, handle)),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
 
-struct DeviceBackend(Arc<Mutex<TensorHost>>);
+struct DeviceBackend<H>(Arc<Mutex<H>>);
 
-impl HostObject for DeviceBackend {
+impl<H: HostOps> HostObject for DeviceBackend<H> {
     fn interface(&self) -> &'static str {
         <dyn Device as Interface>::NAME
     }
@@ -436,30 +720,42 @@ impl HostObject for DeviceBackend {
         match method {
             <dyn Device>::TENSOR_TEMPORARY | <dyn Device>::TENSOR_NEW => {
                 let (shape, element): (Vec<u64>, u32) = hlse::abi::decode(input)?;
-                reply(host.tensor_temporary(handles, &shape, element))
+                reply(
+                    dtype(element)
+                        .and_then(|target| host.device_temporary(handles, &shape, target)),
+                )
             }
             <dyn Device>::TENSOR_HOST => {
                 let (shape, element, bytes): (Vec<u64>, u32, &[u8]) = decode_borrowed(input)?;
-                reply(host.tensor_host(handles, &shape, element, bytes))
+                reply(
+                    dtype(element)
+                        .and_then(|target| host.device_host(handles, &shape, target, bytes)),
+                )
             }
             <dyn Device>::COMPILE_MODULE => {
                 let (source,): (&[u8],) = decode_borrowed(input)?;
-                reply(host.compile_module(handles, source))
+                reply(host.device_compile_module(handles, source))
             }
             <dyn Device>::ROUTED => {
-                let (block, _experts, _top, _intermediate, _hidden): (&str, u32, u32, u32, u32) =
+                let (block, experts, top, intermediate, hidden): (&str, u32, u32, u32, u32) =
                     decode_borrowed(input)?;
-                ok_reply(&host.routed(block))
+                let shape = ExpertShape {
+                    experts,
+                    intermediate,
+                    top,
+                    hidden,
+                };
+                ok_reply(&host.device_routed(block, shape))
             }
             <dyn Device>::WAIT => {
                 let (axis, work): (u32, u32) = hlse::abi::decode(input)?;
-                reply(axis_of(axis).and_then(|axis| host.wait(axis, work)))
+                reply(axis_of(axis).and_then(|axis| host.device_wait(axis, work)))
             }
             <dyn Device>::PROPERTIES => reply(crate::modules::kernels::properties()),
-            <dyn Device>::LIVE_ROWS => ok_reply(&host.live_rows(handles)),
+            <dyn Device>::LIVE_ROWS => ok_reply(&host.device_live_rows(handles)),
             <dyn Device>::EXPERT_LOAD => {
                 let (block,): (&str,) = decode_borrowed(input)?;
-                ok_reply(&host.expert_load(handles, block))
+                ok_reply(&host.device_expert_load(handles, block))
             }
             <dyn Device>::SYMMETRIC => {
                 let (axis, name, bytes, local_bytes, fill, pattern): (
@@ -470,33 +766,41 @@ impl HostObject for DeviceBackend {
                     u32,
                     u32,
                 ) = decode_borrowed(input)?;
-                reply(host.symmetric(handles, axis, name, (bytes, local_bytes, (fill, pattern))))
+                reply(axis_of(axis).and_then(|axis| {
+                    host.device_symmetric(
+                        handles,
+                        axis,
+                        name,
+                        (bytes, local_bytes, (fill, pattern)),
+                    )
+                }))
             }
-            <dyn Device>::SAMPLING => ok_reply(&host.sampling(handles)),
-            <dyn Device>::TOKEN_HISTORY => reply(host.token_history(handles)),
+            <dyn Device>::SAMPLING => ok_reply(&host.device_sampling(handles)),
+            <dyn Device>::TOKEN_HISTORY => {
+                let (width, fill): (u32, u32) = hlse::abi::decode(input)?;
+                reply(host.device_token_history(handles, width, fill))
+            }
             <dyn Device>::TENSOR_NORMAL => {
                 let (shapes, seed): (Vec<Vec<u64>>, u64) = hlse::abi::decode(input)?;
-                reply(host.tensor_normal(handles, &shapes, seed))
+                reply(host.device_normal(handles, &shapes, seed))
             }
             <dyn Device>::FINISH => {
                 let (started,): (u32,) = hlse::abi::decode(input)?;
-                reply(host.finish(started))
+                reply(host.device_finish(started))
             }
             <dyn Device>::SYMMETRIC_RANKS => {
                 let (axis,): (u32,) = hlse::abi::decode(input)?;
-                reply(host.symmetric_ranks(axis))
+                reply(axis_of(axis).and_then(|axis| host.device_symmetric_ranks(axis)))
             }
-            <dyn Device>::LOADS_MODULES => {
-                reply(ops::compute::loads_modules().map_err(|error| error.to_string()))
-            }
+            <dyn Device>::LOADS_MODULES => reply(host.device_loads_modules()),
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
 
-struct ModuleBackend(Arc<Mutex<TensorHost>>);
+struct ModuleBackend<H>(Arc<Mutex<H>>);
 
-impl HostObject for ModuleBackend {
+impl<H: HostOps> HostObject for ModuleBackend<H> {
     fn interface(&self) -> &'static str {
         <dyn Module as Interface>::NAME
     }
@@ -522,50 +826,73 @@ impl HostObject for ModuleBackend {
         input: &[u8],
     ) -> std::result::Result<hlse::Result<Vec<u8>>, Fault> {
         match method {
-            <dyn Module>::LAUNCH => {
+            <dyn Module>::LAUNCH | <dyn Module>::START => {
                 let (grid, arguments): ([u64; 3], Vec<Argument>) =
                     hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
                 let mut host = lock(&self.0);
-                Ok(reply(host.launch_module(handles, handle, grid, &arguments)))
+                if method == <dyn Module>::LAUNCH {
+                    Ok(reply(
+                        host.module_call(handles, handle, None, grid, &arguments, ModuleOp::Launch)
+                            .map(drop),
+                    ))
+                } else {
+                    Ok(reply(
+                        host.module_call(handles, handle, None, grid, &arguments, ModuleOp::Start)
+                            .and_then(|v| {
+                                u32::try_from(v)
+                                    .map_err(|_| format!("started launch {v} has no handle"))
+                            }),
+                    ))
+                }
             }
-            <dyn Module>::LAUNCH_ALONG => {
+            <dyn Module>::LAUNCH_ALONG | <dyn Module>::START_ALONG => {
                 let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
                     hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
                 let mut host = lock(&self.0);
-                Ok(reply(host.launch_along(
-                    handles,
-                    (handle, axis),
-                    grid,
-                    &arguments,
-                )))
-            }
-            <dyn Module>::START => {
-                let (grid, arguments): ([u64; 3], Vec<Argument>) =
-                    hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-                check_operator_arguments(handles, &arguments)?;
-                let mut host = lock(&self.0);
-                Ok(reply(host.start_module(handles, handle, grid, &arguments)))
-            }
-            <dyn Module>::START_ALONG => {
-                let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
-                    hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
-                check_operator_arguments(handles, &arguments)?;
-                let mut host = lock(&self.0);
-                Ok(reply(host.start_along(
-                    handles,
-                    (handle, axis),
-                    grid,
-                    &arguments,
-                )))
+                if method == <dyn Module>::LAUNCH_ALONG {
+                    Ok(reply(axis_of(axis).and_then(|axis| {
+                        host.module_call(
+                            handles,
+                            handle,
+                            Some(axis),
+                            grid,
+                            &arguments,
+                            ModuleOp::Launch,
+                        )
+                        .map(drop)
+                    })))
+                } else {
+                    Ok(reply(axis_of(axis).and_then(|axis| {
+                        host.module_call(
+                            handles,
+                            handle,
+                            Some(axis),
+                            grid,
+                            &arguments,
+                            ModuleOp::Start,
+                        )
+                        .and_then(|v| {
+                            u32::try_from(v)
+                                .map_err(|_| format!("started launch {v} has no handle"))
+                        })
+                    })))
+                }
             }
             <dyn Module>::PLAN => {
                 let (arguments,): (Vec<Argument>,) =
                     hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
                 check_operator_arguments(handles, &arguments)?;
                 let mut host = lock(&self.0);
-                Ok(reply(host.plan_module(handles, handle, &arguments)))
+                Ok(reply(host.module_call(
+                    handles,
+                    handle,
+                    None,
+                    [0; 3],
+                    &arguments,
+                    ModuleOp::Plan,
+                )))
             }
             _ => Ok(self.call(handles, handle, method, input)),
         }
@@ -578,8 +905,6 @@ impl HostObject for ModuleBackend {
         method: u32,
         _input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
-        // Every known `Module` method (`0..=4`) is handled by `dispatch()` after argument
-        // handle validation.
         Err(hlse::interface::unknown(self.interface(), method))
     }
 }
@@ -597,9 +922,13 @@ impl Tracer for TensorTracer {
     }
 }
 
-/// Isolated offline operator-level comparison hook installed via
-/// [`Objects::set_sanitizer_compare`], invoked only during diagnostic comparisons or profiling.
-struct TensorCompare(Arc<Mutex<TensorHost>>);
+/// Isolated operator-level comparison hook installed via [`Objects::set_sanitizer_compare`],
+/// reading [`CompareState`] without locking [`TensorHost`] on `compares()` / `reruns()` and
+/// locking strictly in order `host` -> `compare` during active comparison calls.
+struct TensorCompare {
+    host: Arc<Mutex<TensorHost>>,
+    compare: Arc<CompareState>,
+}
 
 impl sanitizer::CompareHook for TensorCompare {
     fn records(&mut self) -> bool {
@@ -613,7 +942,8 @@ impl sanitizer::CompareHook for TensorCompare {
         arguments: &[Argument],
         written: &[u32],
     ) -> u64 {
-        lock(&self.0).shadow_bytes(handles, (key, arguments), written)
+        let host = lock(&self.host);
+        shadow_bytes(&host, handles, (key, arguments), written)
     }
 
     fn end_recorded(&mut self, _key: &str, path: &str, shadow: u64) -> Result<(), String> {
@@ -621,7 +951,7 @@ impl sanitizer::CompareHook for TensorCompare {
     }
 
     fn compares(&mut self, key: &str) -> bool {
-        lock(&self.0).compares(key)
+        self.compare.compares(key)
     }
 
     fn lend(
@@ -630,7 +960,9 @@ impl sanitizer::CompareHook for TensorCompare {
         call: (&str, &[Argument]),
         (written, clobbered): (&[u32], &[u32]),
     ) -> Result<(), String> {
-        lock(&self.0).lend_module(handles, call, (written, clobbered))
+        let mut host = lock(&self.host);
+        self.compare
+            .lend_module(&mut host, handles, call, (written, clobbered))
     }
 
     fn restore(
@@ -638,7 +970,8 @@ impl sanitizer::CompareHook for TensorCompare {
         handles: &mut Handles<ObjectEntry>,
         written: &[u32],
     ) -> Result<(), String> {
-        lock(&self.0).restore_compare(handles, written)
+        let host = lock(&self.host);
+        self.compare.restore_compare(&host, handles, written)
     }
 
     fn compare(
@@ -648,11 +981,13 @@ impl sanitizer::CompareHook for TensorCompare {
         arguments: &[Argument],
         written: &[u32],
     ) -> Result<(), String> {
-        lock(&self.0).compare_call(handles, key, arguments, written)
+        let mut host = lock(&self.host);
+        self.compare
+            .compare_call(&mut host, handles, key, arguments, written)
     }
 
     fn reruns(&mut self, _key: &str) -> bool {
-        lock(&self.0).reruns()
+        self.compare.reruns()
     }
 
     fn keep(&mut self, kept: bool) -> Result<(), String> {
@@ -666,7 +1001,8 @@ impl sanitizer::CompareHook for TensorCompare {
         written: &[u32],
         sides: (Result<(), String>, Result<(), String>),
     ) -> Result<(), String> {
-        lock(&self.0).rerun_call(handles, key, written, sides)
+        let host = lock(&self.host);
+        self.compare.rerun_call(&host, handles, key, written, sides)
     }
 
     fn refuse(
@@ -676,6 +1012,8 @@ impl sanitizer::CompareHook for TensorCompare {
         arguments: &[Argument],
         reason: &str,
     ) -> Result<(), String> {
-        lock(&self.0).refuse_call(handles, key, arguments, reason)
+        let mut host = lock(&self.host);
+        self.compare
+            .refuse_call(&mut host, handles, key, arguments, reason)
     }
 }
