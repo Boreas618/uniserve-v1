@@ -133,22 +133,29 @@ fn run_replay_suite(
 ) -> Result<RankSuiteResult> {
     let (intra_pace, barrier) = pacing;
     let mut pace_guard = rank.watch.pace_guard(Some(intra_pace), barrier);
-    let (runner, region, kernels) = match candidate {
+    let (runner, union_owner, region, kernels) = match candidate {
         Some(candidate) => {
             let kernels = Arc::clone(&candidate.kernels);
-            let (runner, region) = match candidate.replacement.as_mut() {
+            match candidate.replacement.as_mut() {
                 Some((_, runner, region, _)) => (
                     runner,
+                    Some(&mut rank.runner),
                     region.as_ref().map_or(&rank.region, |(region, _)| region),
+                    kernels,
                 ),
-                None => (&mut rank.runner, &rank.region),
-            };
-            (runner, region, kernels)
+                None => (&mut rank.runner, None, &rank.region, kernels),
+            }
         }
-        None => (&mut rank.runner, &rank.region, Arc::clone(&rank.kernels)),
+        None => (
+            &mut rank.runner,
+            None,
+            &rank.region,
+            Arc::clone(&rank.kernels),
+        ),
     };
     let mut side = RankSide {
         runner,
+        union_owner,
         cache: &rank.cache,
         poison_layout: &rank.poison_layout,
         region,
@@ -221,6 +228,10 @@ impl<T: ReplaySide + ?Sized> ReplaySide for &mut T {
 
 struct RankSide<'a> {
     runner: &'a mut step::ModelRunner,
+    /// When `runner` is a remodeled candidate instance (which shares `regions` but owns no
+    /// expert-union `Member`), points at the golden rank's union owner so each shadow step writes
+    /// `bucket.capacity` to the transport before launching.
+    union_owner: Option<&'a mut step::ModelRunner>,
     cache: &'a Mutex<KvStorage>,
     poison_layout: &'a PoisonLayout,
     region: &'a Arc<Storage>,
@@ -277,6 +288,10 @@ impl ReplaySide for RankSide<'_> {
         self.watch.align_before_step();
         let began = Instant::now();
         let bucket = &plan.buckets[step.bucket];
+        match self.union_owner.as_deref_mut() {
+            Some(owner) => owner.prepare_shadow_exchange(bucket)?,
+            None => self.runner.prepare_shadow_exchange(bucket)?,
+        }
         let rows = bucket.logits() as usize;
         let scored = step.scored;
         let speculates = plan.speculates();
