@@ -1338,7 +1338,6 @@ pub(crate) struct Region {
     pub(crate) free_units: u32,
     /// Paired immutable (`kv_ro`) region when this region is the mutable (`kv_rw`) half of an
     /// open group's `[rw, ro]` dual-arena pair; derived from open groups and maintained in `inv()`.
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
     pub(crate) immutable_partner: Option<u8>,
 }
 

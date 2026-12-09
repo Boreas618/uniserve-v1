@@ -89,9 +89,7 @@ pub struct Snapshot {
     pub(crate) dual_borrowed: Vec<(u8, u8, u64, u64)>,
     /// Units past `reserved` mapped by each open session `(client, region)` for device regions.
     pub(crate) mapped: Vec<((ClientId, u8), u32)>,
-    /// Deferred dual-arena publish retry entries `(key, item)` (`S9-008`), defaulting to empty for
-    /// older v16 snapshots.
-    #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
+    /// Deferred dual-arena publish retry entries `(key, item)` (`S9-008`).
     pub(crate) unpublished: Vec<(UnpublishedKey, UnpublishedItem)>,
 }
 
