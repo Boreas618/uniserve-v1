@@ -455,8 +455,9 @@ pub(crate) fn on_ranks(
     // Every process runs the operation at once, the peers' share on a thread of its own while
     // this process's ranks run theirs: an operation that lasts, as an expert redistribution's
     // copies do, takes as long as its slowest process.
+    let slot_ctx = crate::process::control::host::SlotContext::current();
     let (here, peers) = std::thread::scope(|scope| {
-        let peers = scope.spawn(|| binding.on_peers(operation));
+        let peers = slot_ctx.spawn_scoped(scope, || binding.on_peers(operation));
         (here(binding, operation), peers.join())
     });
     let mut reports = here?;

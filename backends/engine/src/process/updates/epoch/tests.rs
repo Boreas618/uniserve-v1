@@ -1078,7 +1078,7 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
     };
     use crate::executor::peers::{Liveness, Remote, accept, register};
     use crate::executor::tests::GROUP;
-    use crate::process::updates::binding::{Target, WeightBinding};
+    use crate::process::topology::binding::{Target, WeightBinding};
     use crate::storage::client::StorageClient;
     use crate::storage::pool::info::DualReclaimInfo;
     use testkit::serving::{DEPLOYMENT, StorageServer};
@@ -1322,7 +1322,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
     };
     use crate::executor::peers::{Liveness, Remote, accept, register};
     use crate::executor::tests::GROUP;
-    use crate::process::updates::binding::{Target, WeightBinding};
+    use crate::process::topology::binding::{Target, WeightBinding};
     use crate::storage::client::StorageClient;
     use crate::storage::pool::info::DualReclaimInfo;
     use testkit::serving::{DEPLOYMENT, StorageServer};

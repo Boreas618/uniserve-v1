@@ -566,18 +566,24 @@ impl MainProcess {
     /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,
     /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
     pub(in crate::process) fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
-        let handlers = Arc::clone(&self.handlers);
-        let router_core = service::lock(&self.router).core();
-        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+        let handlers = Arc::clone(&self.services.handlers);
+        let router_core = service::lock(&self.services.router).core();
+        let (builtins, package) = (
+            self.generations.options.builtins.clone(),
+            self.generations.options.package.clone(),
+        );
         // The generation whose processor renders the request's prompt and parses its
         // completion to its end.
         let modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
-        let chat = Arc::clone(&self.chat);
-        let limits = self.engine.as_ref().map(|e| e.limits.clone());
-        let fallback_max_logprobs = self.options.max_logprobs;
+        let chat = Arc::clone(&self.services.chat);
+        let limits = self
+            .engine
+            .as_ref()
+            .map(|e| e.schedulers.bounds.limits.clone());
+        let fallback_max_logprobs = self.generations.options.max_logprobs;
         let engine_config = Arc::new(self.launch.engine_config.clone());
-        let probes = Arc::clone(&self.next_request);
-        let agreed = self.agreed;
+        let probes = Arc::clone(&self.requests.next_request);
+        let agreed = self.links.agreed;
         let arrived_at = registry::clock::now();
         // The trace id the daemon gave the request the bytes may complete: every stage of its
         // handling here names it, and so does every request it lowers to (0: none is recorded).
@@ -599,7 +605,7 @@ impl MainProcess {
         let fetch: Option<
             Arc<dyn Fn(&str, u32, &[String]) -> std::result::Result<Vec<u8>, String> + Send + Sync>,
         > = {
-            let fetches = Arc::clone(&self.fetches);
+            let fetches = Arc::clone(&self.links.fetches);
             let control = self.jobs.control();
             let reply_to = Arc::clone(&reply_to);
             Some(Arc::new(
@@ -628,7 +634,7 @@ impl MainProcess {
             ))
         };
         let resolve_media = {
-            let fetches = Arc::clone(&self.fetches);
+            let fetches = Arc::clone(&self.links.fetches);
             let control = self.jobs.control();
             let reply_to = Arc::clone(&reply_to);
             move |remote: video::Remote| -> std::result::Result<Vec<Vec<u8>>, video::Unresolved> {
@@ -1048,10 +1054,8 @@ impl MainProcess {
                                     &modules,
                                     generate,
                                     request.extras(),
-                                    RequestId(0),
-                                    trace,
-                                    limits.as_ref(),
-                                    fallback_max_logprobs,
+                                    (RequestId(0), trace),
+                                    (limits.as_ref(), fallback_max_logprobs),
                                 ),
                             _ => Err(hlse::handler::Failure {
                                 status: 501,
@@ -1205,7 +1209,7 @@ impl MainProcess {
     /// Hands `answer` (command `id`) to the handler that waits for the answer to the ask it
     /// reported as the response to command `correlation_id`.
     fn answer(&mut self, front: usize, id: u64, correlation_id: u64, answer: IngressAnswer) {
-        let waiting = service::lock(&self.fetches).remove(&correlation_id);
+        let waiting = service::lock(&self.links.fetches).remove(&correlation_id);
         match waiting {
             Some((_, waiter)) => {
                 let _ = waiter.send(answer);
@@ -1223,15 +1227,18 @@ impl MainProcess {
     /// runs `Handler::respond` probes synchronously, and formats outbound wire bytes through the
     /// engine-hosted wasm `HandlerHost`.
     pub(in crate::process) fn format_events(&mut self, front: usize, req: wire::FormatEvents) {
-        let handlers = Arc::clone(&self.handlers);
-        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+        let handlers = Arc::clone(&self.services.handlers);
+        let (builtins, package) = (
+            self.generations.options.builtins.clone(),
+            self.generations.options.package.clone(),
+        );
         let fallback_modules = crate::package::processor::Modules::of(&builtins, package.as_ref());
-        let incompatible_predecessor = self.incompatible_predecessor.clone();
-        let chat = Arc::clone(&self.chat);
+        let incompatible_predecessor = self.services.incompatible_predecessor.clone();
+        let chat = Arc::clone(&self.services.chat);
         let probing = self
             .engine
             .as_ref()
-            .and_then(|engine| engine.probing.clone());
+            .and_then(|engine| engine.observability.probing.clone());
 
         self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
             let mut session = match service::msgpack::decode::<FormatSession>(&req.session)
@@ -1313,8 +1320,11 @@ impl MainProcess {
     /// scheduler, lent to the deployment's `Schedule::pick` over the slots the leader states, as
     /// `HandleBytes` lends it for a request it lowers.
     pub(in crate::process) fn route(&mut self, front: usize, req: wire::Route) {
-        let router_core = service::lock(&self.router).core();
-        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+        let router_core = service::lock(&self.services.router).core();
+        let (builtins, package) = (
+            self.generations.options.builtins.clone(),
+            self.generations.options.package.clone(),
+        );
         let engine_config = Arc::new(self.launch.engine_config.clone());
 
         self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
@@ -1351,8 +1361,11 @@ impl MainProcess {
     /// the daemon read, or with the daemon's refusal. The response finishes the request; the
     /// daemon writes the media's bytes after it.
     pub(in crate::process) fn format_job(&mut self, front: usize, req: wire::FormatJob) {
-        let handlers = Arc::clone(&self.handlers);
-        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
+        let handlers = Arc::clone(&self.services.handlers);
+        let (builtins, package) = (
+            self.generations.options.builtins.clone(),
+            self.generations.options.package.clone(),
+        );
 
         self.dispatch(OperatedJob::new(Lane::WorkPool, front, req.id, move || {
             let handlers::Subscription {
@@ -1390,9 +1403,12 @@ impl MainProcess {
     /// The response's bytes are the batch's message (none when its rows are none), and it
     /// finishes the subscription when the handler ends the stream.
     pub(in crate::process) fn notify(&mut self, front: usize, req: wire::Notify) {
-        let handlers = Arc::clone(&self.handlers);
-        let (builtins, package) = (self.options.builtins.clone(), self.options.package.clone());
-        let chat = Arc::clone(&self.chat);
+        let handlers = Arc::clone(&self.services.handlers);
+        let (builtins, package) = (
+            self.generations.options.builtins.clone(),
+            self.generations.options.package.clone(),
+        );
+        let chat = Arc::clone(&self.services.chat);
 
         self.dispatch(OperatedJob::new(
             Lane::AdminPool,

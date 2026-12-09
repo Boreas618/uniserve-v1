@@ -29,9 +29,9 @@
 //! back does not depend on whether the previous front's own last report arrives before the
 //! takeover or after it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossbeam_channel::Sender;
 use proto::MappedMedia;
@@ -44,6 +44,108 @@ use proto::request::{
 use crate::process::control::MainProcess;
 use crate::process::control::lifecycle::Lifecycle;
 use crate::scheduler::Message;
+
+/// Request queued at the admission pause gate with its owning front and attached condition media.
+pub(in crate::process) type HeldRequest = (usize, wire::Request, Vec<Arc<MappedMedia>>);
+
+/// Maximum completed-request event journals retained for daemon `execve` takeover replay.
+const FINISHED_JOURNAL_CAP: usize = 4096;
+
+/// Admitted request streams, completed-request takeover journals, front-to-engine request id
+/// mapping, and admission pause gate owned by [`MainProcess`].
+pub(in crate::process) struct ServingStreams {
+    /// The admitted requests' streams, by the engine's identity of each request.
+    pub(in crate::process) streams: HashMap<RequestId, RequestStream>,
+    /// Recently completed requests' event journals retained across a daemon `execve` handoff.
+    pub(in crate::process) finished: HashMap<RequestId, RequestStream>,
+    /// Insertion order of `finished`, bounded by [`FINISHED_JOURNAL_CAP`].
+    finished_order: VecDeque<RequestId>,
+    /// The engine's identity of each admitted request, by `(front, front_local_id)`.
+    pub(in crate::process) named: HashMap<(usize, RequestId), RequestId>,
+    /// Monotonic engine request id allocator shared with `HandleBytes` span ids.
+    pub(in crate::process) next_request: Arc<AtomicU64>,
+    /// Requests queued at the pause gate in arrival order.
+    pub(in crate::process) held: VecDeque<HeldRequest>,
+    pub(in crate::process) paused: bool,
+    /// Whether requests carried from another epoch recompute their state (`Promote.recompute`).
+    pub(in crate::process) recompute: bool,
+    /// Whether admission opened once and the serving path's warm-up ran.
+    pub(in crate::process) warmed: bool,
+}
+
+impl ServingStreams {
+    pub(in crate::process) fn new() -> Self {
+        Self {
+            streams: HashMap::new(),
+            finished: HashMap::new(),
+            finished_order: VecDeque::new(),
+            named: HashMap::new(),
+            next_request: Arc::new(AtomicU64::new(1)),
+            held: VecDeque::new(),
+            paused: false,
+            recompute: false,
+            warmed: false,
+        }
+    }
+
+    /// Allocates the next unique engine request identity.
+    pub(in crate::process) fn allocate_id(&self) -> RequestId {
+        RequestId(self.next_request.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// Number of active streams currently bound to `front`.
+    pub(in crate::process) fn front_stream_count(&self, front: usize) -> usize {
+        self.streams
+            .values()
+            .filter(|stream| stream.front() == front)
+            .count()
+    }
+
+    /// Registers a newly admitted request stream and its `(front, local)` lookup entry.
+    pub(in crate::process) fn insert_admitted(
+        &mut self,
+        engine_id: RequestId,
+        front: usize,
+        local: RequestId,
+        scheduler: usize,
+    ) {
+        self.streams
+            .insert(engine_id, RequestStream::new(front, local, scheduler));
+        self.named.insert((front, local), engine_id);
+    }
+
+    /// Moves a completed stream out of `streams` into the bounded takeover replay journal.
+    pub(in crate::process) fn finish_stream(
+        &mut self,
+        id: RequestId,
+        front: usize,
+        local: RequestId,
+    ) {
+        if let Some(done) = self.streams.remove(&id) {
+            self.finished.insert(id, done);
+            self.finished_order.push_back(id);
+            while self.finished_order.len() > FINISHED_JOURNAL_CAP {
+                if let Some(oldest) = self.finished_order.pop_front() {
+                    self.finished.remove(&oldest);
+                }
+            }
+            self.named.remove(&(front, local));
+        }
+    }
+
+    /// Drains all active streams and pause-gated requests as `(local_id, front)` pairs for
+    /// `MigrationCause::Loss` reporting on failure.
+    pub(in crate::process) fn drain_lost(&mut self) -> Vec<(RequestId, usize)> {
+        let held = std::mem::take(&mut self.held)
+            .into_iter()
+            .map(|(front, request, _)| (RequestId(request.id), front));
+        self.named.clear();
+        let streams = std::mem::take(&mut self.streams)
+            .into_values()
+            .map(|stream| (stream.local(), stream.front()));
+        streams.chain(held).collect()
+    }
+}
 
 /// The artifact bytes an event travels with, which a replay writes again with it.
 type Media = Option<Arc<dyn ArtifactMedia>>;
@@ -205,8 +307,8 @@ impl MainProcess {
             let taken: Vec<Arc<MappedMedia>> = media.by_ref().take(conditions).collect();
             // A request that arrives while others wait at the gate waits behind them, so the
             // gate releases in arrival order.
-            if self.paused && self.lifecycle == Lifecycle::Serving {
-                self.held.push_back((front, request, taken));
+            if self.requests.paused && self.lifecycle == Lifecycle::Serving {
+                self.requests.held.push_back((front, request, taken));
             } else {
                 self.admit(front, request, taken);
             }
@@ -215,8 +317,8 @@ impl MainProcess {
 
     /// Admits every request the gate held, in arrival order.
     pub(in crate::process) fn release(&mut self) {
-        while !self.paused
-            && let Some((front, request, media)) = self.held.pop_front()
+        while !self.requests.paused
+            && let Some((front, request, media)) = self.requests.held.pop_front()
         {
             self.admit(front, request, media);
         }
@@ -225,7 +327,7 @@ impl MainProcess {
     /// Ends every request the gate holds with a refusal the daemon resubmits elsewhere: the
     /// engine stopped serving before the gate opened.
     pub(in crate::process) fn refuse_held(&mut self, reason: &str) {
-        for (front, request, _) in std::mem::take(&mut self.held) {
+        for (front, request, _) in std::mem::take(&mut self.requests.held) {
             self.reject(
                 front,
                 request.id,
@@ -244,7 +346,7 @@ impl MainProcess {
         if let Some(refusal) = self.lifecycle.refusal() {
             return self.reject(front, id, RejectionKind::Overloaded, refusal.to_owned());
         }
-        if self.named.contains_key(&(front, RequestId(id))) {
+        if self.requests.named.contains_key(&(front, RequestId(id))) {
             let message = format!("request {id} is in flight here already");
             return self.reject(front, id, RejectionKind::Invalid, message);
         }
@@ -287,14 +389,14 @@ impl MainProcess {
             .resume
             .as_ref()
             .is_some_and(|resume| resume.epoch != self.launch.epoch);
-        if self.recompute && carried {
+        if self.requests.recompute && carried {
             input.cache_mut().read = false;
             if let proto::request::Request::Generation(generation) = &mut input {
                 generation.lend = None;
             }
         }
 
-        let window = self.windows[front];
+        let window = self.links.windows[front];
         let loads = self.loads();
         if loads.is_empty() {
             let message = "this process holds no scheduler: requests go to the epoch's scheduler \
@@ -308,7 +410,7 @@ impl MainProcess {
             return self.reject(front, id, RejectionKind::Overloaded, message);
         };
         // The engine's identity of the request, which its scheduler and caches know it by.
-        let engine = RequestId(self.next_request.fetch_add(1, Ordering::Relaxed));
+        let engine = self.requests.allocate_id();
         input.set_request_id(engine);
         // The request's hand-over to its scheduler, which ends as the scheduler takes it.
         let trace = input.trace();
@@ -323,9 +425,8 @@ impl MainProcess {
             return self.reject(front, id, RejectionKind::Overloaded, message);
         }
 
-        self.streams
-            .insert(engine, RequestStream::new(front, RequestId(id), scheduler));
-        self.named.insert((front, RequestId(id)), engine);
+        self.requests
+            .insert_admitted(engine, front, RequestId(id), scheduler);
         let accepted = wire::Accepted {
             request: id,
             scheduler: u32::try_from(scheduler).unwrap_or(u32::MAX),
@@ -340,9 +441,9 @@ impl MainProcess {
         let count = self
             .engine
             .as_ref()
-            .map_or(0, |engine| engine.schedulers.len());
+            .map_or(0, |engine| engine.schedulers.threads.len());
         let mut in_flight = vec![0_u32; count];
-        for stream in self.streams.values() {
+        for stream in self.requests.streams.values() {
             if let Some(held) = in_flight.get_mut(stream.scheduler()) {
                 *held = held.saturating_add(1);
             }
@@ -353,7 +454,7 @@ impl MainProcess {
     /// The inbox of scheduler `scheduler`.
     fn inbox_of(&self, scheduler: usize) -> Option<Sender<Message>> {
         let engine = self.engine.as_ref()?;
-        let thread = engine.schedulers.get(scheduler)?;
+        let thread = engine.schedulers.threads.get(scheduler)?;
         Some(thread.inbox.clone())
     }
 
@@ -372,7 +473,7 @@ impl MainProcess {
             let engine = RequestId(takeover.engine_request);
             return self.take_over(front, local, engine, takeover.events);
         }
-        let Some(&id) = self.named.get(&(front, local)) else {
+        let Some(&id) = self.requests.named.get(&(front, local)) else {
             // A request of this front with no stream waits at the gate, or ended.
             let reason = match kind {
                 Kind::Cancel(_) => FinishReason::Cancelled,
@@ -384,7 +485,7 @@ impl MainProcess {
         };
         match kind {
             Kind::Consumed(consumed) => {
-                let Some(stream) = self.streams.get_mut(&id) else {
+                let Some(stream) = self.requests.streams.get_mut(&id) else {
                     return;
                 };
                 let (scheduler, taken) = (stream.scheduler(), stream.consume(consumed.events));
@@ -411,7 +512,7 @@ impl MainProcess {
 
     /// Ends the admitted request `id` for `reason`: its scheduler ends it.
     fn finish(&mut self, id: RequestId, reason: FinishReason) {
-        if let Some(stream) = self.streams.get(&id)
+        if let Some(stream) = self.requests.streams.get(&id)
             && let Some(inbox) = self.inbox_of(stream.scheduler())
         {
             let _ = inbox.send(Message::Cancel(id, reason));
@@ -422,6 +523,7 @@ impl MainProcess {
     /// having computed nothing.
     fn finish_held(&mut self, front: usize, id: RequestId, reason: FinishReason) {
         let Some(at) = self
+            .requests
             .held
             .iter()
             .position(|(held, request, _)| *held == front && request.id == id.0)
@@ -433,7 +535,7 @@ impl MainProcess {
             );
             return;
         };
-        self.held.remove(at);
+        self.requests.held.remove(at);
         let finished = Event::Finished {
             reason,
             stop_reason: None,
@@ -457,12 +559,12 @@ impl MainProcess {
     /// dropped. Either way the scheduler gets the credit once, and the new consumer, which counts
     /// its reports from `from`, never waits on credit that only the dropped report would return.
     fn take_over(&mut self, front: usize, local: RequestId, id: RequestId, from: u64) {
-        if let Some(stream) = self.streams.get_mut(&id) {
+        if let Some(stream) = self.requests.streams.get_mut(&id) {
             match stream.replay(from) {
                 Ok(replay) => {
                     let (previous, scheduler, taken) = stream.rebind(front, local, from);
-                    self.named.remove(&previous);
-                    self.named.insert((front, local), id);
+                    self.requests.named.remove(&previous);
+                    self.requests.named.insert((front, local), id);
                     for unit in replay {
                         self.write_unit(front, local, unit);
                     }
@@ -481,7 +583,7 @@ impl MainProcess {
         // The request may have emitted its terminal event while the previous daemon front was
         // mid-execve; replay any unconsumed tail (including `Finished`) from the retained journal
         // without removing it, so a rollback execve can also take over from the same cursor.
-        if let Some(stream) = self.finished.get(&id) {
+        if let Some(stream) = self.requests.finished.get(&id) {
             match stream.replay(from) {
                 Ok(replay) => {
                     let replayed: usize = replay.iter().map(Vec::len).sum();
@@ -549,7 +651,7 @@ impl MainProcess {
 
         let mut written: Vec<usize> = Vec::new();
         for (id, events) in units {
-            let Some(stream) = self.streams.get_mut(&id) else {
+            let Some(stream) = self.requests.streams.get_mut(&id) else {
                 tracing::debug!(request = id.0, "an event of a request with no stream");
                 continue;
             };
@@ -580,16 +682,8 @@ impl MainProcess {
                 unit.push((event, media));
             }
             stream.seal();
-            if ended && let Some(done) = self.streams.remove(&id) {
-                const FINISHED_JOURNAL_CAP: usize = 4096;
-                self.finished.insert(id, done);
-                self.finished_order.push_back(id);
-                while self.finished_order.len() > FINISHED_JOURNAL_CAP {
-                    if let Some(oldest) = self.finished_order.pop_front() {
-                        self.finished.remove(&oldest);
-                    }
-                }
-                self.named.remove(&(front, local));
+            if ended {
+                self.requests.finish_stream(id, front, local);
             }
             self.write_unit(front, local, unit);
             if !written.contains(&front) {
@@ -610,7 +704,7 @@ impl MainProcess {
     /// a version's additions only on a link that agreed on it ([`proto::ENGINE_INTERFACE`]). That
     /// branch leaves when the window's oldest version passes [`proto::STEP_EVENTS`].
     fn write_unit(&mut self, front: usize, local: RequestId, unit: Vec<(wire::Event, Media)>) {
-        if self.agreed.0 < proto::STEP_EVENTS {
+        if self.links.agreed.0 < proto::STEP_EVENTS {
             for (mut event, media) in unit {
                 event.request = local.0;
                 self.queue(front, from_engine::Kind::Event(event), media.as_ref());
@@ -648,14 +742,7 @@ impl MainProcess {
             stored_layout: Vec::new(),
             lend: None,
         };
-        let held = std::mem::take(&mut self.held)
-            .into_iter()
-            .map(|(front, request, _)| (RequestId(request.id), front));
-        self.named.clear();
-        let streams = std::mem::take(&mut self.streams)
-            .into_values()
-            .map(|stream| (stream.local(), stream.front()));
-        for (id, front) in streams.chain(held).collect::<Vec<_>>() {
+        for (id, front) in self.requests.drain_lost() {
             let (event, _) = lost.to_wire(id);
             self.send(front, from_engine::Kind::Event(event), None);
         }
@@ -689,7 +776,7 @@ impl MainProcess {
         };
 
         let bos = self.launch.engine_config.model.bos;
-        for (index, scheduler) in engine.schedulers.iter().enumerate() {
+        for (index, scheduler) in engine.schedulers.threads.iter().enumerate() {
             let request = GenerationRequest {
                 trace: 0,
                 // The scheduler gives its warm-up request an id of its own (`Scheduler::warm_up`).
@@ -716,8 +803,15 @@ impl MainProcess {
                 extras: Default::default(),
             };
             // A deployment whose limits refuse the request a client could not submit either.
-            let servable = engine.limits.features.contains(request.required_features())
-                && request.validate_resources(&engine.limits).is_ok();
+            let servable = engine
+                .schedulers
+                .bounds
+                .limits
+                .features
+                .contains(request.required_features())
+                && request
+                    .validate_resources(&engine.schedulers.bounds.limits)
+                    .is_ok();
             if !servable {
                 tracing::info!("the deployment's limits refuse the token warm-up request");
                 return;
@@ -726,7 +820,7 @@ impl MainProcess {
             // window, which only its scheduling reads.
             if scheduler
                 .inbox
-                .send(Message::WarmUp(Box::new(request), self.windows[0]))
+                .send(Message::WarmUp(Box::new(request), self.links.windows[0]))
                 .is_err()
             {
                 tracing::warn!(scheduler = index, "a scheduler took no warm-up request");
@@ -738,7 +832,6 @@ impl MainProcess {
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
-    use std::sync::Mutex;
 
     use arc_swap::ArcSwap;
     use crossbeam_channel::Receiver;
@@ -889,52 +982,39 @@ mod tests {
             step_budget(config, &ceilings),
         );
         main.engine = Some(Engine {
-            schedulers: vec![SchedulerThread {
-                inbox,
-                outputs,
-                thread: std::thread::spawn(|| {}),
-                idle: true,
-            }],
-            graphs: shapes::Bounds::of(Vec::new(), ceilings, limits.clone(), (scheduling, None))
-                .scheduling,
-            limits,
-            capacities: Vec::new(),
-            ceilings,
-            tuning: Arc::new(ArcSwap::from_pointee(proto::config::Tuning::of(
-                config,
-                launch.revision,
-            ))),
-            max_running_requests: config.max_running_requests.get(),
-            served: Arc::new(crate::batch::Generations::new(1, 1)),
-            numerics: crate::scheduler::tests::numerics(),
-            session: Box::new(|| Ok(())),
-            workers: Vec::new(),
-            groups: None,
-            binding: Arc::new(crate::process::topology::binding::WeightBinding::new(
-                Vec::new(),
-                crate::process::topology::binding::Target::of(
+            schedulers: crate::process::topology::start::SchedulerPlane {
+                threads: vec![SchedulerThread {
+                    inbox,
+                    outputs,
+                    thread: std::thread::spawn(|| {}),
+                    idle: true,
+                }],
+                bounds: shapes::Bounds::of(Vec::new(), ceilings, limits, (scheduling, None)),
+                tuning: Arc::new(ArcSwap::from_pointee(proto::config::Tuning::of(
                     config,
-                    std::collections::BTreeMap::new(),
-                ),
-                Vec::new(),
-            )),
-            head: None,
-            peer_hosts: None,
-            remotes: Vec::new(),
-            upstream: None,
-            peer_modules: None,
-            sanitizer_member: None,
-            liveness: None,
-            counters: Arc::new(Mutex::new(None)),
-            streams: Arc::new(Vec::new()),
-            shares_regions: None,
-            relist_predecessor: Arc::new(Mutex::new(None)),
-            transfers: Arc::new(Mutex::new(None)),
-            early_sanitizer: None,
-            probing: None,
-            markers: None,
-            kernel_records: Arc::new(crate::profiling::kernel_records::KernelRecords::new()),
-            nvtx_ranges: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    launch.revision,
+                ))),
+                max_running_requests: config.max_running_requests.get(),
+                served: Arc::new(crate::batch::Generations::new(1, 1)),
+                numerics: crate::scheduler::tests::numerics(),
+            },
+            execution: crate::process::topology::start::ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(crate::process::topology::binding::WeightBinding::new(
+                    Vec::new(),
+                    crate::process::topology::binding::Target::of(
+                        config,
+                        std::collections::BTreeMap::new(),
+                    ),
+                    Vec::new(),
+                )),
+                head: None,
+                session: Box::new(|| Ok(())),
+            },
+            peers: crate::process::topology::start::PeerLinks::standalone(),
+            transition: crate::process::topology::start::EpochTransition::none(),
+            observability: crate::process::topology::start::Observability::for_config(config, None),
         });
         (main, mailbox, output)
     }
@@ -991,9 +1071,10 @@ mod tests {
             let (engine_front, _predecessor) = UnixStream::pair().unwrap();
             let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
             let (mut main, mailbox, _outputs) = serving(engine_front, engine_process);
-            main.streams
+            main.requests
+                .streams
                 .insert(ENGINE, RequestStream::new(0, PREDECESSOR, 0));
-            main.named.insert((0, PREDECESSOR), ENGINE);
+            main.requests.named.insert((0, PREDECESSOR), ENGINE);
 
             // The predecessor's consumer takes 40 events and reports 32 of them.
             generate(&mut main, 40);
@@ -1032,7 +1113,7 @@ mod tests {
                 32,
                 "the predecessor reported first: {report_first}"
             );
-            assert_eq!(main.streams[&ENGINE].front(), 1);
+            assert_eq!(main.requests.streams[&ENGINE].front(), 1);
         }
     }
 
@@ -1046,7 +1127,8 @@ mod tests {
         let (engine_front, daemon_front) = UnixStream::pair().unwrap();
         let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
         let (mut main, mailbox, outputs) = serving(engine_front, engine_process);
-        main.streams
+        main.requests
+            .streams
             .insert(ENGINE, RequestStream::new(0, ENGINE, 0));
 
         // The scheduler ends its request as the drain states, and stops at the shutdown.
@@ -1072,7 +1154,11 @@ mod tests {
         });
 
         main.input(Input::Terminate);
-        let ending = main.ending.take().expect("SIGTERM ends the control thread");
+        let ending = main
+            .shutdown
+            .ending
+            .take()
+            .expect("SIGTERM ends the control thread");
         assert!(main.end(ending).is_ok());
         scheduler.join().unwrap();
 

@@ -170,6 +170,44 @@ impl SlotContext {
             _source: source_guard,
         }
     }
+
+    /// Spawns `work` inside `scope` while inheriting this [`SlotContext`] (including its
+    /// [`ops::SourceScope`], [`DeviceRuntime`], and resident [`DeviceBufferRegistry`]).
+    pub(crate) fn spawn_scoped<'scope, 'env, F, T>(
+        &self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        work: F,
+    ) -> std::thread::ScopedJoinHandle<'scope, T>
+    where
+        F: FnOnce() -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        let ctx = self.clone();
+        scope.spawn(move || {
+            let _guard = ctx.enter();
+            work()
+        })
+    }
+
+    /// Spawns named `work` inside `scope` while inheriting this [`SlotContext`].
+    pub(crate) fn spawn_scoped_named<'scope, 'env, F, T>(
+        &self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+        name: String,
+        work: F,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>>
+    where
+        F: FnOnce() -> T + Send + 'scope,
+        T: Send + 'scope,
+    {
+        let ctx = self.clone();
+        std::thread::Builder::new()
+            .name(name)
+            .spawn_scoped(scope, move || {
+                let _guard = ctx.enter();
+                work()
+            })
+    }
 }
 
 /// Returns the active [`DeviceRuntime`] bound to the calling thread's [`SlotContext`], if any.

@@ -412,11 +412,23 @@ fn migrated_session_without_modules_binds_serving_processor() {
     };
     let lowered = lower_chat(&engine, body.as_bytes(), RequestId(1), None, 20).unwrap();
     let mut session = ChatFormatSession::new(key, request, &lowered, 1, 1_000);
-    assert_eq!(session.abi_identity.as_deref(), Some(hlse::abi::IDENTITY));
-    session.modules = None;
+    assert_eq!(
+        session
+            .choice_processor(0)
+            .and_then(ProcessorBinding::abi_identity),
+        Some(hlse::abi::IDENTITY)
+    );
+    session.set_choice_processor(0, ProcessorBinding::Unbound);
     session.bind_modules(&modules(), None);
-    assert_eq!(session.modules, Some(modules()));
+    assert_eq!(
+        session.choice_processor(0),
+        Some(&ProcessorBinding::Bound {
+            modules: modules(),
+            abi_identity: hlse::abi::IDENTITY.to_owned(),
+        })
+    );
 
+    let (handler_key, handler_request) = session.handler_parts();
     let ids = tok.encode("hello", false).unwrap();
     let formatted = format(
         &engine,
@@ -440,19 +452,26 @@ fn migrated_session_without_modules_binds_serving_processor() {
         None,
     );
     let mut cross_abi_session = ChatFormatSession::new(
-        session.handler_key.clone(),
-        session.handler_request.clone(),
+        handler_key.clone(),
+        handler_request.clone(),
         &lowered,
         2,
         2_000,
     );
-    cross_abi_session.modules = Some(foreign_modules.clone());
-    cross_abi_session.abi_identity = Some(format!("{}-other", hlse::abi::IDENTITY));
+    cross_abi_session.set_choice_processor(
+        0,
+        ProcessorBinding::Bound {
+            modules: foreign_modules.clone(),
+            abi_identity: format!("{}-other", hlse::abi::IDENTITY),
+        },
+    );
     cross_abi_session.bind_modules(&modules(), None);
-    assert_eq!(cross_abi_session.modules, Some(modules()));
     assert_eq!(
-        cross_abi_session.abi_identity.as_deref(),
-        Some(hlse::abi::IDENTITY)
+        cross_abi_session.choice_processor(0),
+        Some(&ProcessorBinding::Bound {
+            modules: modules(),
+            abi_identity: hlse::abi::IDENTITY.to_owned(),
+        })
     );
     let formatted = format(
         &engine,
@@ -464,31 +483,33 @@ fn migrated_session_without_modules_binds_serving_processor() {
     assert!(!formatted.failed);
     assert!(String::from_utf8_lossy(&formatted.response).contains("hello"));
 
-    // A migrated continuation session from a pre-fix build (no `abi_identity`) whose modules match
-    // an incompatible predecessor also switches directly to the target engine's processor (on both
-    // root and multi-choice `others`), while a same-ABI predecessor session keeps its modules.
+    // An unstamped migrated continuation session whose modules match an incompatible predecessor
+    // also switches directly to the target engine's processor on both root and secondary choices,
+    // while a same-ABI predecessor session keeps its modules.
     let mut legacy_session = ChatFormatSession::new(
-        session.handler_key.clone(),
-        session.handler_request.clone(),
+        handler_key.clone(),
+        handler_request.clone(),
         &lowered,
         3,
         3_000,
     );
-    legacy_session.modules = Some(foreign_modules.clone());
-    legacy_session.abi_identity = None;
+    legacy_session.set_choice_processor(0, ProcessorBinding::Unstamped(foreign_modules.clone()));
     let mut legacy_other = ChatFormatSession::new(
-        session.handler_key.clone(),
-        session.handler_request.clone(),
+        handler_key.clone(),
+        handler_request.clone(),
         &lowered,
         4,
         4_000,
     );
-    legacy_other.modules = Some(foreign_modules.clone());
-    legacy_other.abi_identity = None;
+    legacy_other.set_choice_processor(0, ProcessorBinding::Unstamped(foreign_modules.clone()));
     let mut multi = ChatFormatSession::response(legacy_session, vec![legacy_other]);
     multi.bind_modules(&modules(), Some(&foreign_modules));
-    assert_eq!(multi.modules, Some(modules()));
-    assert_eq!(multi.abi_identity.as_deref(), Some(hlse::abi::IDENTITY));
+    let expected_bound = ProcessorBinding::Bound {
+        modules: modules(),
+        abi_identity: hlse::abi::IDENTITY.to_owned(),
+    };
+    assert_eq!(multi.choice_processor(0), Some(&expected_bound));
+    assert_eq!(multi.choice_processor(1), Some(&expected_bound));
     let formatted = format(
         &engine,
         &mut host,
@@ -498,17 +519,23 @@ fn migrated_session_without_modules_binds_serving_processor() {
     assert!(!formatted.failed);
     assert!(String::from_utf8_lossy(&formatted.response).contains("hello"));
 
-    let mut same_abi_session = ChatFormatSession::new(
-        session.handler_key.clone(),
-        session.handler_request.clone(),
-        &lowered,
-        5,
-        5_000,
+    let mut same_abi_session =
+        ChatFormatSession::new(handler_key, handler_request, &lowered, 5, 5_000);
+    same_abi_session.set_choice_processor(
+        0,
+        ProcessorBinding::Bound {
+            modules: foreign_modules.clone(),
+            abi_identity: hlse::abi::IDENTITY.to_owned(),
+        },
     );
-    same_abi_session.modules = Some(foreign_modules.clone());
-    same_abi_session.abi_identity = Some(hlse::abi::IDENTITY.to_owned());
     same_abi_session.bind_modules(&modules(), None);
-    assert_eq!(same_abi_session.modules, Some(foreign_modules));
+    assert_eq!(
+        same_abi_session.choice_processor(0),
+        Some(&ProcessorBinding::Bound {
+            modules: foreign_modules,
+            abi_identity: hlse::abi::IDENTITY.to_owned(),
+        })
+    );
 }
 
 /// A streamed response of several choices states each step under its choice's index, as

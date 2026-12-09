@@ -20,10 +20,10 @@ use crossbeam_channel::Sender;
 use proto::config::Tuning;
 use service::{Connection, lock};
 
+use super::MainProcess;
 use super::jobs::{Job, Lane, OperatedJob};
 use super::lifecycle::{self, Lifecycle};
 pub(in crate::process) use super::program::{Instances, ProgramReady, program_applied};
-use super::{MainProcess, daemon};
 use crate::executor::messages::{RankOperation, RankReports};
 use crate::process::topology::binding::{WeightBinding, WeightsUpdated};
 use crate::process::updates::{epoch, operations};
@@ -37,8 +37,8 @@ impl MainProcess {
     /// `Parked`, `Stopped`) is stated without it.
     pub(in crate::process) fn announce(&mut self, described: bool) {
         let info = if described {
-            self.announced = self.engine_info();
-            self.announced.clone()
+            self.links.announced = self.engine_info();
+            self.links.announced.clone()
         } else {
             None
         };
@@ -65,6 +65,8 @@ impl MainProcess {
         // generation computes with, as the schedulers root the chains of its blocks at them: two
         // epochs state equal seeds only where their weights, page layouts and numerics agree.
         let prefix_seeds = engine
+            .schedulers
+            .bounds
             .capacities
             .iter()
             .map(|(_, capacity)| capacity)
@@ -73,24 +75,24 @@ impl MainProcess {
                 capacity
                     .seeds
                     .iter()
-                    .map(|seed| engine.numerics.key(seed).0.to_vec())
+                    .map(|seed| engine.schedulers.numerics.key(seed).0.to_vec())
                     .collect()
             })
             .unwrap_or_default();
 
         // A bound no captured bucket states binds nothing, which the wire states as zero.
-        let max_batch = u32::try_from(engine.ceilings.rows).unwrap_or(0);
-        let max_num_batched_tokens = match engine.ceilings.tokens {
+        let max_batch = u32::try_from(engine.schedulers.bounds.ceilings.rows).unwrap_or(0);
+        let max_num_batched_tokens = match engine.schedulers.bounds.ceilings.tokens {
             u32::MAX => 0,
             tokens => u64::from(tokens),
         };
         Some(wire::EngineInfo {
-            limits: Some((&engine.limits).into()),
-            schedulers: u32::try_from(engine.schedulers.len()).unwrap_or(u32::MAX),
+            limits: Some((&engine.schedulers.bounds.limits).into()),
+            schedulers: u32::try_from(engine.schedulers.threads.len()).unwrap_or(u32::MAX),
             capacity: Some(wire::BatchCapacity {
                 max_batch,
                 max_num_batched_tokens,
-                max_running_requests: u32::try_from(engine.max_running_requests)
+                max_running_requests: u32::try_from(engine.schedulers.max_running_requests)
                     .unwrap_or(u32::MAX),
             }),
             segments: Vec::new(),
@@ -105,36 +107,14 @@ impl MainProcess {
     /// the metrics state the sum over the schedulers; its tokens are the interval's, which the
     /// metrics sum since the start.
     pub(in crate::process) fn stats(&mut self, scheduler: usize, stats: SchedulerStats) {
-        let lifetime = [stats.steps, stats.step_counter, stats.schedule_calls];
-        if self.lifetime.len() <= scheduler {
-            self.lifetime.resize(scheduler + 1, [0; 3]);
-        }
-        let before = std::mem::replace(&mut self.lifetime[scheduler], lifetime);
-        let grown = |index: usize| lifetime[index].saturating_sub(before[index]);
-        self.metrics.steps += grown(0);
-        self.metrics.batches += grown(1);
-        self.metrics.schedule_calls += grown(2);
-        self.metrics.tokens += stats.batch_tokens;
-
-        let rank = u32::try_from(scheduler).unwrap_or(u32::MAX);
-        let depth = u32::try_from(stats.num_waiting_reqs).unwrap_or(u32::MAX);
-        match self
-            .metrics
-            .queue
-            .iter_mut()
-            .find(|queue| queue.rank == rank)
-        {
-            Some(queue) => queue.depth = depth,
-            None => self.metrics.queue.push(wire::QueueDepth { rank, depth }),
-        }
+        self.telemetry.record_scheduler_stats(scheduler, &stats);
 
         // Feed observed decode step latency into colocated sanitizer pacing without touching the
         // scheduler hot path.
-        if let Some(sanitizer) = &self.sanitizer
-            && let Some(decode) = stats
-                .domain_stats
-                .iter()
-                .find(|domain| domain.domain == "decode" && domain.completed_batches > 0)
+        if let Some(decode) = stats
+            .domain_stats
+            .iter()
+            .find(|domain| domain.domain == "decode" && domain.completed_batches > 0)
         {
             let total_us = decode
                 .launch_us
@@ -142,10 +122,12 @@ impl MainProcess {
                 .saturating_add(decode.completion_us);
             let mean_step_us = total_us / decode.completed_batches;
             if mean_step_us > 0 {
-                sanitizer.record_serving_step(std::time::Duration::from_micros(mean_step_us));
+                self.sanitizer
+                    .record_serving_step(std::time::Duration::from_micros(mean_step_us));
             }
         }
 
+        let rank = u32::try_from(scheduler).unwrap_or(u32::MAX);
         self.broadcast(&from_engine::Kind::Stats(wire::Stats {
             scheduler: rank,
             snapshot: Some((&stats).into()),
@@ -171,17 +153,18 @@ impl MainProcess {
             return;
         };
         let (mut device_ns, mut kernel_launches) = (0, 0);
-        for worker in &engine.workers {
+        for worker in &engine.execution.workers {
             let (_, forward_ns, launches) = worker.counters();
             device_ns += forward_ns;
             kernel_launches += launches;
         }
-        self.metrics.device_ns = device_ns;
-        self.metrics.kernel_launches = kernel_launches;
-        self.metrics.memory = engine.binding.memory();
-        self.metrics.weights = engine.binding.weights();
-        self.metrics.schedule_refusals = service::lock(&self.router).take_refusals();
-        self.metrics.conformance = platform::trace::conformance()
+        self.telemetry.metrics.device_ns = device_ns;
+        self.telemetry.metrics.kernel_launches = kernel_launches;
+        self.telemetry.metrics.memory = engine.execution.binding.memory();
+        self.telemetry.metrics.weights = engine.execution.binding.weights();
+        self.telemetry.metrics.schedule_refusals =
+            service::lock(&self.services.router).take_refusals();
+        self.telemetry.metrics.conformance = platform::trace::conformance()
             .into_iter()
             .map(|checked| wire::Conformance {
                 checker: checked.checker.to_owned(),
@@ -199,7 +182,7 @@ impl MainProcess {
             })
             .collect();
 
-        let metrics = self.metrics.clone();
+        let metrics = self.telemetry.metrics.clone();
         self.broadcast(&from_engine::Kind::Metrics(metrics));
     }
 
@@ -211,9 +194,9 @@ impl MainProcess {
         now: Instant,
         in_flight: &mut Vec<Option<(Instant, Option<BatchId>)>>,
     ) {
-        if now >= self.next_metrics {
+        if now >= self.telemetry.next_metrics {
             self.metrics();
-            self.next_metrics = now + self.launch.engine_config.worker.report_period;
+            self.telemetry.next_metrics = now + self.launch.engine_config.worker.report_period;
         }
         if self.engine.is_none() {
             return;
@@ -224,8 +207,15 @@ impl MainProcess {
             return;
         };
         let mut failure = None;
-        if let Some((rank, stall)) = self.watchdog.stalls(now, in_flight).into_iter().next() {
+        if let Some((rank, stall)) = self
+            .telemetry
+            .watchdog
+            .stalls(now, in_flight)
+            .into_iter()
+            .next()
+        {
             let job = engine
+                .execution
                 .workers
                 .get(rank)
                 .and_then(|worker| worker.performing())
@@ -235,7 +225,7 @@ impl MainProcess {
                 stall.running_ms
             );
             let stalled = lifecycle::report(report::Kind::Stalled(proto::process::Stalled {
-                generation: self.generation,
+                generation: self.generations.generation,
                 batch: stall
                     .batch_id
                     .map(|batch| batch.to_string())
@@ -246,10 +236,10 @@ impl MainProcess {
             failure = Some((reason, stalled));
         }
 
-        self.watchdog.settled(in_flight);
+        self.telemetry.watchdog.settled(in_flight);
 
         if failure.is_none()
-            && let Some(reason) = engine.binding.poisoned()
+            && let Some(reason) = engine.execution.binding.poisoned()
         {
             let reason = format!("a change of the ranks' weights failed part of the way: {reason}");
             failure = Some((
@@ -269,7 +259,7 @@ impl MainProcess {
         let Some(worker) = self
             .engine
             .as_ref()
-            .and_then(|engine| engine.workers.get(rank))
+            .and_then(|engine| engine.execution.workers.get(rank))
         else {
             return;
         };
@@ -285,7 +275,7 @@ impl MainProcess {
             None => format!("the rank's device reports a sticky error: {error}"),
         };
         let fault = lifecycle::fault(proto::process::FaultKind::Device, error.to_string(), device);
-        self.sticky_fault = true;
+        self.shutdown.sticky_fault = true;
         self.fail(reason, fault);
     }
 
@@ -297,7 +287,13 @@ impl MainProcess {
     ) {
         buf.clear();
         if let Some(engine) = self.engine.as_ref() {
-            buf.extend(engine.workers.iter().map(|worker| worker.in_flight()));
+            buf.extend(
+                engine
+                    .execution
+                    .workers
+                    .iter()
+                    .map(|worker| worker.in_flight()),
+            );
         }
     }
 
@@ -313,7 +309,7 @@ impl MainProcess {
             Some(report::Kind::Fault(fault))
                 if fault.kind == proto::process::FaultKind::Device as i32
         ) {
-            self.sticky_fault = true;
+            self.shutdown.sticky_fault = true;
         }
         tracing::error!(%reason, "the epoch fails");
         self.lifecycle = Lifecycle::Failed;
@@ -328,7 +324,7 @@ impl MainProcess {
         }));
         self.lose();
         self.report(report);
-        self.ending = Some(Err(anyhow::anyhow!(reason)));
+        self.shutdown.fail(reason);
     }
 
     /// A batch computed non-finite logits for `requests`: each is reported, and a generation on
@@ -346,7 +342,9 @@ impl MainProcess {
                 },
             )));
         }
-        if let Some(generation) = lifecycle::fault_on_trial(self.lifecycle, &mut self.update) {
+        if let Some(generation) =
+            lifecycle::fault_on_trial(self.lifecycle, &mut self.generations.update)
+        {
             let reason = format!(
                 "batch {} of generation {generation} computed non-finite logits",
                 batch.0
@@ -366,7 +364,9 @@ impl MainProcess {
         ));
         self.report(report);
 
-        if let Some(generation) = lifecycle::fault_on_trial(self.lifecycle, &mut self.update) {
+        if let Some(generation) =
+            lifecycle::fault_on_trial(self.lifecycle, &mut self.generations.update)
+        {
             let reason = format!("the schedule of generation {generation} faulted: {reason}");
             self.roll_back(generation, true, reason);
         }
@@ -377,16 +377,14 @@ impl MainProcess {
     pub(in crate::process) fn report(&mut self, report: proto::process::Report) {
         // A report of the generation update in flight names it, unless its sender named the
         // update another command of which caused it.
-        let report = super::lifecycle::tagged(report, self.updating);
+        let report = super::lifecycle::tagged(report, self.generations.updating);
         tracing::info!(report = ?report.kind, "reporting to the daemon");
-        self.process.send_report(report);
+        self.links.process.send_report(report);
     }
 
     /// Sends one frame to every live front: every daemon keeps its own record of the engine.
     pub(in crate::process) fn broadcast(&mut self, kind: &from_engine::Kind) {
-        for front in 0..self.fronts.len() {
-            self.send(front, kind.clone(), None);
-        }
+        self.links.broadcast(kind);
     }
 }
 
@@ -407,7 +405,7 @@ impl MainProcess {
         let Some(binding) = self
             .engine
             .as_ref()
-            .map(|engine| Arc::clone(&engine.binding))
+            .map(|engine| Arc::clone(&engine.execution.binding))
         else {
             return self.operated(front, id, Err(starting()));
         };
@@ -432,15 +430,15 @@ impl MainProcess {
         let Some(binding) = self
             .engine
             .as_ref()
-            .map(|engine| Arc::clone(&engine.binding))
+            .map(|engine| Arc::clone(&engine.execution.binding))
         else {
             return self.operated(front, id, Err(starting()));
         };
         let epoch = self.launch.epoch;
         // A daemon of an interface before `proto::HANDLER_SPANS` decodes no span of the
         // `handler` process: its pages leave them out.
-        let handler_spans = self.agreed.0 >= proto::HANDLER_SPANS;
-        let pager = Arc::clone(&self.span_pager);
+        let handler_spans = self.links.agreed.0 >= proto::HANDLER_SPANS;
+        let pager = Arc::clone(&self.telemetry.span_pager);
         let page_bytes = STREAM_SPAN_PAGE_BYTES.min(proto::SPAN_PAGE_BYTES);
         self.dispatch(OperatedJob::new(
             Lane::Detached("work"),
@@ -495,11 +493,15 @@ impl MainProcess {
         &self,
     ) -> Result<(Vec<Sender<Message>>, StorageClient, Arc<WeightBinding>)> {
         let engine = self.engine.as_ref().ok_or_else(starting)?;
-        let head = engine.head.clone().context(
+        let head = engine.execution.head.clone().context(
             "this engine holds no session with a Storage Server of its own, whose segments an \
              operation would change",
         )?;
-        Ok((engine.inboxes(), head, Arc::clone(&engine.binding)))
+        Ok((
+            engine.inboxes(),
+            head,
+            Arc::clone(&engine.execution.binding),
+        ))
     }
 
     /// Responds to the engine command `id` of front `front` with `Operated`: each rank's result,
@@ -511,20 +513,13 @@ impl MainProcess {
         reports: Result<Option<wire::operated::Reports>>,
     ) {
         if let Ok(Some(wire::operated::Reports::ExpertAllocations(ref allocs))) = reports {
-            let mut devices: BTreeMap<[u8; 16], u64> = BTreeMap::new();
-            for rank in &allocs.ranks {
-                if let Ok(gpu) = <[u8; 16]>::try_from(rank.gpu.as_slice()) {
-                    let entry = devices.entry(gpu).or_default();
-                    *entry = entry.saturating_add(rank.bytes);
-                }
-            }
-            self.prepared_experts = devices;
+            self.storage.record_prepared_experts(allocs);
         }
         let operated = match reports {
             // A program's modules are named by their digests: no module's bytes share the link
             // that carries the token events (`proto::MODULES_BY_DIGEST`).
             Ok(Some(wire::operated::Reports::ProgramApplied(mut applied)))
-                if self.agreed.0 >= proto::MODULES_BY_DIGEST =>
+                if self.links.agreed.0 >= proto::MODULES_BY_DIGEST =>
             {
                 for module in applied
                     .builtins
@@ -574,24 +569,7 @@ impl MainProcess {
         };
         // A response too long for a message is refused at the sender and the connection carries
         // the next frame, so the daemon is told why instead of waiting for it.
-        let Some(Some(connection)) = self.fronts.get_mut(front) else {
-            return;
-        };
-        let sent = daemon::send(connection, from_engine::Kind::Operated(operated), None);
-        let refused = match sent {
-            Ok(()) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => error,
-            Err(error) => {
-                tracing::warn!(%error, front, "writing to a daemon front failed");
-                return;
-            }
-        };
-        let operated = wire::Operated {
-            id,
-            error: format!("the response cannot be sent: {refused}"),
-            reports: None,
-        };
-        self.send(front, from_engine::Kind::Operated(operated), None);
+        self.links.send_operated(front, id, operated);
     }
 
     /// `Tune`: the step values of a configuration revision. Every peer holds them before any
@@ -614,8 +592,8 @@ impl MainProcess {
                 }
                 (Some(engine), Some(tuning)) => (
                     (
-                        Arc::clone(&engine.binding),
-                        Arc::clone(&engine.tuning),
+                        Arc::clone(&engine.execution.binding),
+                        Arc::clone(&engine.schedulers.tuning),
                         engine.inboxes(),
                     ),
                     tuning,
@@ -648,7 +626,7 @@ impl MainProcess {
     /// in-flight verification drains through orderly teardown before returning.
     pub(in crate::process) fn hold_sanitizer(&mut self, front: usize, hold: &wire::HoldSanitizer) {
         if !hold.held {
-            if let Some(sanitizer) = &self.sanitizer {
+            if let Some(sanitizer) = &self.sanitizer.handle {
                 sanitizer.release_hold();
             } else {
                 self.spawn_sanitizer();
@@ -673,7 +651,7 @@ impl MainProcess {
                 }
             }
         };
-        let Some(sanitizer) = self.sanitizer.clone() else {
+        let Some(sanitizer) = self.sanitizer.handle.clone() else {
             return self.operated(front, hold.id, Ok(None));
         };
         let compile_timeout = self.launch.engine_config.builder.timeout;
@@ -698,41 +676,14 @@ impl MainProcess {
         process: Option<Result<Connection>>,
     ) {
         if let Some(process) = process {
-            match process {
-                Ok(connection) => {
-                    let next_link = self.process_link + 1;
-                    let started =
-                        connection
-                            .writer()
-                            .map_err(anyhow::Error::from)
-                            .and_then(|writer| {
-                                let reader = daemon::read_commands(
-                                    next_link,
-                                    connection,
-                                    self.inbox.0.clone(),
-                                    Arc::clone(&self.egress_relay),
-                                )?;
-                                Ok((writer, reader))
-                            });
-                    match started {
-                        Ok((writer, reader)) => {
-                            self.process_link = next_link;
-                            self.readers.push(reader);
-                            self.process.replace(writer);
-                            tracing::info!(
-                                link = next_link,
-                                "switched this engine's process interface to the attaching daemon"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                daemon = address,
-                                error = %format!("{error:#}"),
-                                "attaching the new process interface failed"
-                            );
-                            return;
-                        }
-                    }
+            match process
+                .and_then(|connection| self.links.attach_process(connection, self.inbox.0.clone()))
+            {
+                Ok(next_link) => {
+                    tracing::info!(
+                        link = next_link,
+                        "switched this engine's process interface to the attaching daemon"
+                    );
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -752,28 +703,19 @@ impl MainProcess {
                 return;
             }
         };
-        let front = self.fronts.len();
-        let started = connection
-            .writer()
-            .map_err(anyhow::Error::from)
-            .and_then(|writer| {
-                let reader = daemon::read_requests(front, connection, self.inbox.0.clone())?;
-                Ok((writer, reader))
-            });
-        match started {
-            Ok((writer, reader)) => {
-                self.readers.push(reader);
-                self.fronts.push(Some(writer));
-                self.windows.push(window);
-            }
+        let front = match self
+            .links
+            .attach_front(connection, window, self.inbox.0.clone())
+        {
+            Ok(front) => front,
             Err(error) => {
                 tracing::warn!(daemon = address, error = %format!("{error:#}"), "an attach failed");
                 return;
             }
-        }
+        };
         let state = wire::State {
             state: self.lifecycle.state() as i32,
-            info: self.announced.clone(),
+            info: self.links.announced.clone(),
             error: String::new(),
         };
         self.send(front, from_engine::Kind::State(state), None);
@@ -810,8 +752,8 @@ impl MainProcess {
                 }));
             }
             Ok(wire::CacheChange::Grow) => {
-                let relist = Arc::clone(&self.relist_predecessor);
-                let switch_host = Arc::clone(&self.switch_host);
+                let relist = Arc::clone(&self.storage.relist_predecessor);
+                let switch_host = Arc::clone(&self.storage.switch_host);
                 self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
                     super::super::updates::settle_retired_predecessor(
                         &schedulers,
@@ -1041,7 +983,8 @@ mod tests {
             testkit::serving::launch(),
         )
         .unwrap();
-        main.streams
+        main.requests
+            .streams
             .insert(RequestId(7), RequestStream::new(0, RequestId(7), 0));
 
         let reason = "a main process of this epoch was lost: rank 1's engine process".to_owned();

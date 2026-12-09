@@ -456,3 +456,58 @@ fn generation_measurement_exposes_new_kernel_sources_from_stated_package() {
     assert_eq!(shapes.len(), 1);
     worker.close_queue();
 }
+
+/// Scoped worker threads spawned by generation staging (`stage_modules`, `profile`,
+/// `finish_prepared`, `measure`) must inherit the parent thread's [`ops::SourceScope`] and its
+/// configured non-meta [`builder::Build`] rather than observing `None` or falling back to a meta
+/// build.
+#[test]
+fn generation_scoped_threads_inherit_non_meta_source_scope() {
+    let expected_build = Arc::new(builder::Build::new("sm_100a", "cuda-12.8", "triton-slot"));
+    let expected_sources = Arc::new(ops::compute::Sources::of([(
+        "builtin-kernels",
+        "slot_probe.cu",
+        "// slot source",
+    )]));
+    let scope = ops::SourceScope::with_build_and_sources(
+        Some(Arc::clone(&expected_build)),
+        Some(expected_sources),
+    );
+    let _scope_guard = scope.enter();
+
+    let observed: Vec<(Option<Arc<builder::Build>>, bool)> =
+        super::map_in_slot(0..4usize, "checking slot scope", |_rank, _item| {
+            let child_scope = ops::current_scope();
+            let build = child_scope.as_ref().and_then(ops::SourceScope::build);
+            let has_file = child_scope
+                .as_ref()
+                .is_some_and(|s| s.sources().file("builtin-kernels", "slot_probe.cu").is_ok());
+            Ok((build, has_file))
+        })
+        .unwrap();
+
+    assert_eq!(observed.len(), 4);
+    for (build, has_file) in observed {
+        let build = build.expect("scoped child thread must inherit parent Build");
+        assert_eq!(build.as_ref(), expected_build.as_ref());
+        assert_ne!(build.as_ref(), &builder::Build::new("meta", "meta", "meta"));
+        assert!(has_file, "scoped child thread must inherit parent sources");
+    }
+
+    // Named scoped helper threads (`rank-profile-*`) inherit the same slot scope too.
+    let slot_ctx = crate::process::control::host::SlotContext::current();
+    let named_build = std::thread::scope(|s| {
+        slot_ctx
+            .spawn_scoped_named(s, "gen-scope-test".to_owned(), || {
+                ops::current_scope().and_then(|sc| sc.build())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    });
+    assert_eq!(named_build.as_deref(), Some(expected_build.as_ref()));
+
+    // Dropping the parent scope restores clean state on the calling thread.
+    drop(_scope_guard);
+    assert!(ops::current_scope().is_none());
+}
