@@ -16,16 +16,21 @@ use vstd::prelude::*;
 
 use crate::collections::{DenseMap, FifoQueue, TableKey};
 use crate::key::Key;
-use crate::storage::{Class, Completion, GroupId, Location, Medium, OwnerId, RequestId, Segments};
+use crate::storage::{Class, Completion, GroupId, OwnerId, RequestId, Segments};
+#[cfg(verus_keep_ghost)]
+use crate::storage::{Location, Medium};
 
 #[cfg(verus_keep_ghost)]
-use super::arena::ledger_state;
-pub use super::arena::{ArenaSnapshot, LedgerSnapshot};
-use super::arena::{Arenas, LedgerState};
+use super::Validity;
+use super::arena::{Arenas, LedgerSnapshot};
+#[cfg(verus_keep_ghost)]
+use super::arena::{LedgerState, ledger_state};
 #[cfg(verus_keep_ghost)]
 use super::blocks_disjoint;
 use super::lends::Import;
-use super::machine::{Output, SpanEvent};
+use super::machine::Output;
+#[cfg(verus_keep_ghost)]
+use super::machine::SpanEvent;
 use super::pages::{Continuation, PageTable, Placing, UnpublishedItem, UnpublishedKey};
 use super::region::{Region, Run, runs_overlap};
 #[cfg(verus_keep_ghost)]
@@ -35,7 +40,7 @@ use super::util::push_u64;
 use super::util::{range_end_spec, ranges_wf};
 use super::{
     Block, BlockId, BufferPool, ClientId, Copy, Deferred, Entry, Group, Held, ImportSourceKey,
-    ImportSourceTuple, LedgerId, Memories, Owner, QueueId, Validity,
+    ImportSourceTuple, LedgerId, Memories, Owner, QueueId,
 };
 
 /// The snapshot formats this build reads, of which it writes the newest.
@@ -98,8 +103,8 @@ pub struct Snapshot {
 // -------------------------------------------------------------------------
 
 /// What a region is, without the count the pool derives from its runs (`free_units`).
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
-pub ghost struct RegionState {
+#[cfg(verus_keep_ghost)]
+pub(crate) ghost struct RegionState {
     pub(crate) id: u8,
     pub(crate) name: Seq<char>,
     pub(crate) tier: Medium,
@@ -117,8 +122,8 @@ pub ghost struct RegionState {
 
 /// What a block is, without the counts the pool derives from its holders (`cached`, `owned`,
 /// `refs`).
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
-pub ghost struct BlockState {
+#[cfg(verus_keep_ghost)]
+pub(crate) ghost struct BlockState {
     pub(crate) class: Option<u8>,
     pub(crate) runs: Seq<Run>,
     pub(crate) paged: Option<(LedgerId, u8, usize, Seq<Location>)>,
@@ -132,8 +137,8 @@ pub ghost struct BlockState {
 /// pool derives from its holders (`cached`, `owned`, `refs`, `free_units`) and without the
 /// arena's free list. It is the abstraction a restart in place hands over: a snapshot states it
 /// ([`Snapshot::state`]) and [`BufferPool::from_snapshot`] restores it.
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
-pub ghost struct PoolState {
+#[cfg(verus_keep_ghost)]
+pub(crate) ghost struct PoolState {
     pub(crate) classes: Map<ClientId, (Vec<Class>, u8)>,
     pub(crate) regions: Seq<RegionState>,
     pub(crate) spaces: Seq<String>,
@@ -272,7 +277,7 @@ pub(crate) open spec fn snapshot_ledgers_pairs(
 impl Snapshot {
     /// The state the snapshot states. A snapshot holds no trace ids of imports, no span events,
     /// and no control responses: those parts of its state are empty.
-    pub open(crate) spec fn state(&self) -> PoolState {
+    pub(crate) open spec fn state(&self) -> PoolState {
         PoolState {
             classes: pairs_map(self.classes@),
             regions: regions_state(self.regions@),
@@ -316,7 +321,7 @@ impl Snapshot {
 
 impl BufferPool {
     /// The pool's [`PoolState`].
-    pub open(crate) spec fn state(&self) -> PoolState {
+    pub(crate) open spec fn state(&self) -> PoolState {
         PoolState {
             classes: self.classes.map_view(),
             regions: regions_state(self.regions@),
@@ -412,7 +417,7 @@ pub open(crate) spec fn same_state(a: BufferPool, b: BufferPool) -> bool {
 }
 
 /// Pools of the same state but for derived counts state the same [`PoolState`].
-pub proof fn lemma_same_state(a: BufferPool, b: BufferPool)
+pub(crate) proof fn lemma_same_state(a: BufferPool, b: BufferPool)
     requires
         same_state(a, b),
     ensures
@@ -1787,7 +1792,7 @@ impl BufferPool {
     /// Fails if the snapshot names a block it does not hold, holds a block with no holder,
     /// numbers more regions or memories than a pool does, contains an ill-formed region, quota,
     /// ledger or owner table, or has blocks whose runs leave their regions or share units.
-    pub fn from_snapshot(snapshot: Snapshot) -> (res: Result<Self, String>)
+    pub(crate) fn from_snapshot(snapshot: Snapshot) -> (res: Result<Self, String>)
         ensures
             match res {
                 Ok(pool) => pool.safe_inv() && pool.state() == snapshot.state(),
