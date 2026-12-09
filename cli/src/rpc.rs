@@ -2,19 +2,19 @@
 
 use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 use std::ops::ControlFlow;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use daemon::connections::command::{Report, Submit};
+use service::UnixSocket;
 
 /// Connects to the daemon command socket at `socket`.
 ///
 /// Returns `Ok(None)` only when no daemon is listening (`NotFound` or `ConnectionRefused`).
 /// Permission errors and other I/O failures propagate immediately instead of masquerading as an
 /// absent daemon.
-pub(crate) fn connect_optional(socket: &Path) -> Result<Option<UnixStream>> {
-    match UnixStream::connect(socket) {
+pub(crate) fn connect_optional(socket: &Path) -> Result<Option<UnixSocket>> {
+    match UnixSocket::connect(socket) {
         Ok(stream) => Ok(Some(stream)),
         Err(error)
             if matches!(
@@ -30,7 +30,7 @@ pub(crate) fn connect_optional(socket: &Path) -> Result<Option<UnixStream>> {
 }
 
 /// Serializes `submit` as a single newline-delimited JSON line and writes it to `stream`.
-pub(crate) fn send_submit(stream: &mut UnixStream, submit: &Submit, context: &str) -> Result<()> {
+pub(crate) fn send_submit(stream: &mut UnixSocket, submit: &Submit, context: &str) -> Result<()> {
     let mut line = serde_json::to_vec(submit).context("encoding the daemon command")?;
     line.push(b'\n');
     stream
@@ -40,7 +40,7 @@ pub(crate) fn send_submit(stream: &mut UnixStream, submit: &Submit, context: &st
 }
 
 /// Reads a single JSON-line [`Report`] from `stream`.
-pub(crate) fn read_one_report(stream: UnixStream, context: &str) -> Result<Report> {
+pub(crate) fn read_one_report(stream: UnixSocket, context: &str) -> Result<Report> {
     let mut response = String::new();
     BufReader::new(stream)
         .read_line(&mut response)
@@ -51,7 +51,7 @@ pub(crate) fn read_one_report(stream: UnixStream, context: &str) -> Result<Repor
 /// Streams JSON-line [`Report`]s from `stream` into `on_report` until `on_report` returns
 /// [`ControlFlow::Break`] or the daemon closes the socket.
 pub(crate) fn read_reports<T>(
-    stream: UnixStream,
+    stream: UnixSocket,
     mut on_report: impl FnMut(Report) -> Result<ControlFlow<T>>,
 ) -> Result<Option<T>> {
     let reader = BufReader::new(stream);
@@ -68,14 +68,12 @@ pub(crate) fn read_reports<T>(
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixStream;
-
     use super::*;
 
     #[test]
     fn connect_optional_distinguishes_absent_socket_from_non_socket_errors() {
-        let missing = std::env::temp_dir().join("hlse-nonexistent-command-socket-test.sock");
-        let _ = std::fs::remove_file(&missing);
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("hlse-nonexistent-command-socket-test.sock");
         assert!(connect_optional(&missing).unwrap().is_none());
 
         // A path whose parent is a regular file fails with ENOTDIR, which must propagate rather
@@ -91,7 +89,7 @@ mod tests {
 
     #[test]
     fn send_submit_and_read_one_report_round_trip() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let (mut client, mut server) = UnixSocket::pair().unwrap();
         let submit = Submit::Stats {
             names: vec!["tokens".to_owned()],
             last_s: 60.0,

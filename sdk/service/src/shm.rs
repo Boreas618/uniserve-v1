@@ -50,7 +50,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,6 +64,50 @@ const FINAL_SEALS: SealFlags = SealFlags::WRITE
     .union(SealFlags::GROW)
     .union(SealFlags::SHRINK)
     .union(SealFlags::SEAL);
+
+/// A physically reserved writable anonymous memory file (`memfd_create` + `fallocate`) wrapped by
+/// `service` so higher-layer crates (such as `proto`) can stream bytes into shared memory and seal
+/// it into an immutable [`OwnedFd`] without touching `std::fs::File` directly.
+#[derive(Debug)]
+pub struct AnonymousFile(File);
+
+impl AnonymousFile {
+    /// Allocates `size` bytes of physically reserved anonymous shared memory (`memfd_create`).
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`anonymous`] does.
+    pub fn new(size: usize) -> io::Result<Self> {
+        anonymous(size).map(Self)
+    }
+
+    /// Seals the file against further writes, resizing, and seal changes, returning its owned
+    /// descriptor for read-only mapping or `SCM_RIGHTS` transfer.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`seal`] does.
+    pub fn seal(self) -> io::Result<OwnedFd> {
+        seal(&self.0)?;
+        Ok(OwnedFd::from(self.0))
+    }
+}
+
+impl io::Write for AnonymousFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl AsFd for AnonymousFile {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 /// Allocates `size` bytes of physically reserved anonymous shared memory (`memfd_create`) and
 /// returns its writable descriptor.
