@@ -108,7 +108,7 @@
 //!
 //! The rank counts the numbered jobs it has *launched* (the stamp a request gets when the rank
 //! applies it) and the ones it has *ended*: the last number whose job, and every earlier one,
-//! completed on the device. The count is the executor's verified `hlse_core::scheduler::Rank`,
+//! completed on the device. The count is the executor's verified `hlse_core::executor::Rank`,
 //! which the group's [`Watermark`] word and the route's sequencer complete. The rank states its
 //! ended sequence to the group's [`Watermark`] before the job's submission completes, so the
 //! group's `completed` word has passed a batch by the time its output is read. A numbered job that

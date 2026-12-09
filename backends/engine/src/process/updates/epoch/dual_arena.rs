@@ -60,7 +60,7 @@ pub(super) fn sync_dual_rw_demand(
         let base_units = used_units.saturating_add(tail.pending_demand);
         let base_segs = base_units.div_ceil(seg_units);
         let demand_segs = if tail.pending_demand > 0 {
-            base_segs.saturating_add(hlse_core::buffer_pool::expand::low_watermark_units(
+            base_segs.saturating_add(hlse_core::dual_pool::expand::low_watermark_units(
                 total_segs,
             ))
         } else {
@@ -365,7 +365,7 @@ pub(in crate::process::updates) fn dual_pair_sessions(
 /// Handles `Output::ExpandArena { target, donor, units }` on the operations thread (completely off
 /// the scheduler loop and worker step loop):
 /// - Always refreshes `RegionSessions` and live unmapped free-pool capacity (`Message::PoolFree`)
-///   so [`hlse_core::buffer_pool::DualExpandPolicy`] never observes phantom `free_units` when the
+///   so [`hlse_core::dual_pool::DualExpandPolicy`] never observes phantom `free_units` when the
 ///   buffer pool caps a shared region below `DualPool`'s mapped extent.
 /// - If the dual-arena free pool holds parked handles, batch-maps them into `target` in one
 ///   coalesced VMM call (`map_free_segments`, 0 `unmap`, 0 `fill_u8`, 0 stream wait), refreshes
@@ -380,7 +380,7 @@ pub(in crate::process::updates) fn dual_pair_sessions(
 ///   off-worker `migrate_dual_segments` (one coalesced `move_segments_range`, 0 `fill_u8`, 0
 ///   stream wait), refreshes `Place`, and updates both regions via `Message::Resize`. If pinned
 ///   pages or the 1-segment floor prevent freeing a whole segment, settles locally via
-///   `Message::CancelExpand { donor_pinned: true }` so [`hlse_core::buffer_pool::DualExpandPolicy`]
+///   `Message::CancelExpand { donor_pinned: true }` so [`hlse_core::dual_pool::DualExpandPolicy`]
 ///   marks the donor pinned cleanly without issuing a no-op `Request::Lease`.
 pub(crate) fn expand_arena(
     inbox: &Sender<Message>,

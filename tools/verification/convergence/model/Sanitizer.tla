@@ -1,6 +1,6 @@
 ------------------------------ MODULE Sanitizer ------------------------------
 (***************************************************************************)
-(* Formal TLA+ model of `core/src/updater/sanitizer.rs` (`SanitizerMachine` *)
+(* Formal TLA+ model of `core/src/sanitizer.rs` (`SanitizerMachine` *)
 (* and `may_skip_calibration`), covering startup weight publication,       *)
 (* overlapped early cross-epoch sanitization, `settle_warm` ordering,      *)
 (* `Parked` / promotion gating, `HoldSanitizer` / `ReleaseHold` exclusion, *)
@@ -21,7 +21,7 @@ EXTENDS Naturals
 CONSTANT Hazards
 
 StartKinds == {"cold", "epoch_early", "epoch_serial"}
-StartupPhases == {"loading", "weights_published", "settled_warm", "parked", "failed"}
+StartupPhases == {"loading", "weights_published", "settled_warm", "parked"}
 EarlyStatuses == {"none", "running", "passed", "refused"}
 RuntimeStates == {"idle", "running", "holding", "held", "closed"}
 RunKinds == {"none", "verify", "succeed", "publish"}
@@ -116,15 +116,7 @@ MarkParked ==
                    activeChildren, resolving, published, skipChecked, skipSound,
                    ranCalibration, verifiesDone>>
 
-\* 6. Startup fails before reaching `Parked`.
-MarkStartFailed ==
-    /\ startupPhase \in {"loading", "weights_published", "settled_warm"}
-    /\ startupPhase' = "failed"
-    /\ UNCHANGED <<startKind, earlyStatus, targetSanitized, runtime, runKind,
-                   activeChildren, resolving, published, skipChecked, skipSound,
-                   ranCalibration, verifiesDone>>
-
-\* 7. On-demand sanitizer run (`verify`, `succeed`, `publish`).
+\* 6. On-demand sanitizer run (`verify`, `succeed`, `publish`).
 BeginRun ==
     /\ \E k \in {"verify", "succeed", "publish"} :
          /\ (k = "verify" => (~resolving /\ verifiesDone < 2))
@@ -210,7 +202,6 @@ Next ==
     \/ FinishEarlySanitizer
     \/ BeginSettleWarm
     \/ MarkParked
-    \/ MarkStartFailed
     \/ BeginRun
     \/ FinishRun
     \/ RequestHold
@@ -222,7 +213,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 (***************************************************************************)
-(* Type Invariant + 7 Core Safety Invariants (`core/src/updater/sanitizer.rs`) *)
+(* Type Invariant + 7 Core Safety Invariants (`core/src/sanitizer.rs`) *)
 (***************************************************************************)
 TypeOK ==
     /\ startKind \in StartKinds

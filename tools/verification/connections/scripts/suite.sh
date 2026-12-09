@@ -29,6 +29,7 @@ MC_Recovery DropBufOnLoss C3_Survival|C1_InboundOrder
 MC_Recovery ResetRxOffOnLoss C3_Survival|C1_InboundOrder
 MC_Recovery StaleAcceptCommit C1_InboundOrder
 MC_Recovery ExecWhileDialing C4_HandoverHoldsTaken
+MC_Recovery ExecWhileAcceptInFlight C4_HandoverHoldsTaken
 MC_Stream ResendPeeked C5_PeekedPrefix
 MC_Stream EmptyPeek C5_NewBytes
 MC_Stream KeepPeekOffOnCommit C5_PeekedPrefix

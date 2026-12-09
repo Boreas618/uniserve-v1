@@ -58,19 +58,20 @@ fn plane_view(pool: &BufferPool) -> BTreeMap<&'static str, BTreeMap<String, Stri
     }
 
     let imports = parts.entry("imports").or_default();
-    for (id, owner, endpoint, session, lender_owner, push, trace, copies) in snap.imports {
-        let copy_vals: Vec<Value> = copies
+    for import in snap.imports {
+        let copy_vals: Vec<Value> = import
+            .copies
             .into_iter()
-            .map(|(class, at, write, reads)| json!([class, at, write, reads]))
+            .map(|copy| json!([copy.class, copy.at, copy.write, copy.reads]))
             .collect();
         let text = json!({
-            "o": owner,
-            "lender": [endpoint, session, lender_owner],
-            "push": push,
-            "trace": trace,
+            "o": import.owner,
+            "lender": [import.endpoint, import.session, import.lender_owner],
+            "push": import.push,
+            "trace": import.trace,
             "c": copy_vals,
         });
-        imports.insert(id, text.to_string());
+        imports.insert(import.id, text.to_string());
     }
 
     parts

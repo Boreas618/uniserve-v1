@@ -6,7 +6,7 @@ source "$(dirname "$0")/../../scripts/env.sh"
 verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/convergence}/verus-updater.log" \
     --verify-module updater::types \
     --verify-module updater::helpers \
-    --verify-module updater::sanitizer \
+    --verify-module sanitizer \
     --verify-module updater::spec \
     --verify-module updater::spec::actions \
     --verify-module updater::spec::proofs \

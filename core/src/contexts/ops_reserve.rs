@@ -1531,6 +1531,31 @@ proof fn lemma_within_every_position(k: int, b: int)
 /// past it only an unplaced reservation made private, and the pool holds it only until it
 /// answers that reservation's `Grow`, so it is `dropped`; every other cell the pool holds
 /// whatever it answers, and is `released`. Returns `(released, dropped)`.
+/// Emptied `(context, index)` cells split into `(released, dropped)`.
+pub(crate) type CellSplit = (Vec<(usize, usize)>, Vec<(usize, usize)>);
+
+/// Bounds for [`release_row`].
+#[derive(Clone, Copy)]
+struct ReleaseRowRange {
+    c: usize,
+    b: usize,
+    ni: usize,
+    end: usize,
+    limit: usize,
+    mark: usize,
+}
+
+/// Bounds for [`release_table`].
+#[derive(Clone, Copy)]
+struct ReleaseWindow {
+    b: usize,
+    ni: usize,
+    kept_upper: usize,
+    kept_any: bool,
+    upper: usize,
+    any: bool,
+}
+
 pub(crate) fn split_emptied(
     emptied: Vec<(usize, usize)>,
     marks: &Vec<usize>,
@@ -1538,7 +1563,7 @@ pub(crate) fn split_emptied(
     b: usize,
     Ghost(pre): Ghost<Contexts>,
     Ghost(p): Ghost<Request>,
-) -> (res: (Vec<(usize, usize)>, Vec<(usize, usize)>))
+) -> (res: CellSplit)
     requires
         b >= 1,
         b == pre.block_size,
@@ -1633,36 +1658,37 @@ pub(crate) fn split_emptied(
 /// `end` to the one holding `limit`.
 fn release_row(
     row: &mut Vec<Cell>,
-    c: usize,
-    b: usize,
-    ni: usize,
-    end: usize,
-    limit: usize,
-    mark: usize,
+    range: ReleaseRowRange,
     released: &mut Vec<(usize, usize)>,
     dropped: &mut Vec<(usize, usize)>,
 )
     requires
-        b >= 1,
-        old(row)@.len() == ni,
-        (limit as int) + (b as int) <= usize::MAX,
+        range.b >= 1,
+        old(row)@.len() == range.ni,
+        (range.limit as int) + (range.b as int) <= usize::MAX,
     ensures
-        final(row)@.len() == ni,
-        forall|k: int| 0 <= k < ni ==>
-            #[trigger] final(row)@[k] == release_at(old(row)@[k], k, b as int, end as int, limit as int),
+        final(row)@.len() == range.ni,
+        forall|k: int| 0 <= k < range.ni ==>
+            #[trigger] final(row)@[k] == release_at(old(row)@[k], k, range.b as int, range.end as int, range.limit as int),
         forall|x: (usize, usize)| #[trigger] final(released)@.contains(x) <==> (old(released)@.contains(x) || {
-            &&& x.0 == c
-            &&& (x.1 as int) < ni
-            &&& freed_at(old(row)@[x.1 as int], x.1 as int, b as int, end as int, limit as int)
-            &&& (x.1 as int) * (b as int) < mark as int
+            &&& x.0 == range.c
+            &&& (x.1 as int) < range.ni
+            &&& freed_at(old(row)@[x.1 as int], x.1 as int, range.b as int, range.end as int, range.limit as int)
+            &&& (x.1 as int) * (range.b as int) < range.mark as int
         }),
         forall|x: (usize, usize)| #[trigger] final(dropped)@.contains(x) <==> (old(dropped)@.contains(x) || {
-            &&& x.0 == c
-            &&& (x.1 as int) < ni
-            &&& freed_at(old(row)@[x.1 as int], x.1 as int, b as int, end as int, limit as int)
-            &&& (x.1 as int) * (b as int) >= mark as int
+            &&& x.0 == range.c
+            &&& (x.1 as int) < range.ni
+            &&& freed_at(old(row)@[x.1 as int], x.1 as int, range.b as int, range.end as int, range.limit as int)
+            &&& (x.1 as int) * (range.b as int) >= range.mark as int
         }),
 {
+    let c = range.c;
+    let b = range.b;
+    let ni = range.ni;
+    let end = range.end;
+    let limit = range.limit;
+    let mark = range.mark;
     let ghost before = row@;
     let ghost rel0 = released@;
     let ghost drop0 = dropped@;
@@ -1767,51 +1793,52 @@ fn release_row(
 fn release_table(
     tab: &mut Vec<Vec<Cell>>,
     decls: &Vec<ContextDecl>,
-    b: usize,
-    ni: usize,
-    kept_upper: usize,
-    kept_any: bool,
-    upper: usize,
-    any: bool,
+    window: ReleaseWindow,
     marks: &Vec<usize>,
-) -> (res: (Vec<(usize, usize)>, Vec<(usize, usize)>))
+) -> (res: CellSplit)
     requires
-        b >= 1,
-        kept_upper <= upper,
+        window.b >= 1,
+        window.kept_upper <= window.upper,
         old(tab)@.len() == decls@.len(),
         marks@.len() == decls@.len(),
-        forall|c: int| 0 <= c < old(tab)@.len() ==> (#[trigger] old(tab)@[c])@.len() == ni,
+        forall|c: int| 0 <= c < old(tab)@.len() ==> (#[trigger] old(tab)@[c])@.len() == window.ni,
         forall|c: int| 0 <= c < decls@.len() ==>
-            (upper as int) + ((#[trigger] decls@[c]).ahead as int) + (b as int) <= usize::MAX,
+            (window.upper as int) + ((#[trigger] decls@[c]).ahead as int) + (window.b as int) <= usize::MAX,
     ensures
         final(tab)@.len() == old(tab)@.len(),
-        forall|c: int| 0 <= c < final(tab)@.len() ==> (#[trigger] final(tab)@[c])@.len() == ni,
-        forall|c: int, k: int| 0 <= c < decls@.len() && 0 <= k < ni ==>
+        forall|c: int| 0 <= c < final(tab)@.len() ==> (#[trigger] final(tab)@[c])@.len() == window.ni,
+        forall|c: int, k: int| 0 <= c < decls@.len() && 0 <= k < window.ni ==>
             #[trigger] final(tab)@[c]@[k] == released_cell(
                 decls@[c],
                 old(tab)@[c]@[k],
                 k,
-                b as int,
-                kept_upper as int,
-                kept_any,
-                upper as int,
-                any,
+                window.b as int,
+                window.kept_upper as int,
+                window.kept_any,
+                window.upper as int,
+                window.any,
             ),
         forall|x: (usize, usize)| #[trigger] res.0@.contains(x) <==> {
             &&& (x.0 as int) < decls@.len()
-            &&& (x.1 as int) < ni
-            &&& table_freed(decls@[x.0 as int], old(tab)@[x.0 as int]@[x.1 as int], x.1 as int, b as int,
-                kept_upper as int, kept_any, upper as int, any)
-            &&& (x.1 as int) * (b as int) < marks@[x.0 as int] as int
+            &&& (x.1 as int) < window.ni
+            &&& table_freed(decls@[x.0 as int], old(tab)@[x.0 as int]@[x.1 as int], x.1 as int, window.b as int,
+                window.kept_upper as int, window.kept_any, window.upper as int, window.any)
+            &&& (x.1 as int) * (window.b as int) < marks@[x.0 as int] as int
         },
         forall|x: (usize, usize)| #[trigger] res.1@.contains(x) <==> {
             &&& (x.0 as int) < decls@.len()
-            &&& (x.1 as int) < ni
-            &&& table_freed(decls@[x.0 as int], old(tab)@[x.0 as int]@[x.1 as int], x.1 as int, b as int,
-                kept_upper as int, kept_any, upper as int, any)
-            &&& (x.1 as int) * (b as int) >= marks@[x.0 as int] as int
+            &&& (x.1 as int) < window.ni
+            &&& table_freed(decls@[x.0 as int], old(tab)@[x.0 as int]@[x.1 as int], x.1 as int, window.b as int,
+                window.kept_upper as int, window.kept_any, window.upper as int, window.any)
+            &&& (x.1 as int) * (window.b as int) >= marks@[x.0 as int] as int
         },
 {
+    let b = window.b;
+    let ni = window.ni;
+    let kept_upper = window.kept_upper;
+    let kept_any = window.kept_any;
+    let upper = window.upper;
+    let any = window.any;
     let ghost before = tab@;
     let nc = decls.len();
     let mut released: Vec<(usize, usize)> = Vec::new();
@@ -1876,7 +1903,12 @@ fn release_table(
                 assert(end as int == reach_of(kept_upper as int, kept_any, decls@[c as int].ahead));
                 assert(limit as int == reach_of(upper as int, any, decls@[c as int].ahead));
             }
-            release_row(&mut row, c, b, ni, end, limit, marks[c], &mut released, &mut dropped);
+            release_row(
+                &mut row,
+                ReleaseRowRange { c, b, ni, end, limit, mark: marks[c] },
+                &mut released,
+                &mut dropped,
+            );
             tab.set_and_swap(c, &mut row);
         }
 
@@ -1936,36 +1968,37 @@ fn trim_request(
     decls: &Vec<ContextDecl>,
     b: usize,
     ni: usize,
-    Ghost(s): Ghost<Contexts>,
-    Ghost(r): Ghost<int>,
-) -> (res: (Vec<(usize, usize)>, Vec<(usize, usize)>))
+    Ghost(ctx): Ghost<(Contexts, int)>,
+) -> (res: CellSplit)
     requires
-        s.state_wf(),
-        0 <= r < s.reqs@.len(),
-        s.reqs@[r].state == RequestState::Running,
-        *old(req) == s.reqs@[r],
-        decls@ == s.decls@,
-        b == s.block_size,
-        ni == s.num_indices,
+        ctx.0.state_wf(),
+        0 <= ctx.1 < ctx.0.reqs@.len(),
+        ctx.0.reqs@[ctx.1].state == RequestState::Running,
+        *old(req) == ctx.0.reqs@[ctx.1],
+        decls@ == ctx.0.decls@,
+        b == ctx.0.block_size,
+        ni == ctx.0.num_indices,
         keep <= old(req).steps@.len(),
         split ==> spec_placed_count(old(req).steps@) < old(req).steps@.len(),
     ensures
-        spec_trim(s, *old(req), *final(req), keep as int),
+        spec_trim(ctx.0, *old(req), *final(req), keep as int),
         final(req).snap_slot@ == old(req).snap_slot@,
         final(req).digests == old(req).digests,
         forall|x: (usize, usize)| #[trigger] res.0@.contains(x) <==> {
-            &&& (x.0 as int) < s.decls@.len()
+            &&& (x.0 as int) < ctx.0.decls@.len()
             &&& (x.1 as int) < ni
-            &&& trim_gone(s, *old(req), keep as int, x.0 as int, x.1 as int)
-            &&& (x.1 as int) * (b as int) < trim_mark(s, *old(req), keep as int, split, x.0 as int)
+            &&& trim_gone(ctx.0, *old(req), keep as int, x.0 as int, x.1 as int)
+            &&& (x.1 as int) * (b as int) < trim_mark(ctx.0, *old(req), keep as int, split, x.0 as int)
         },
         forall|x: (usize, usize)| #[trigger] res.1@.contains(x) <==> {
-            &&& (x.0 as int) < s.decls@.len()
+            &&& (x.0 as int) < ctx.0.decls@.len()
             &&& (x.1 as int) < ni
-            &&& trim_gone(s, *old(req), keep as int, x.0 as int, x.1 as int)
-            &&& (x.1 as int) * (b as int) >= trim_mark(s, *old(req), keep as int, split, x.0 as int)
+            &&& trim_gone(ctx.0, *old(req), keep as int, x.0 as int, x.1 as int)
+            &&& (x.1 as int) * (b as int) >= trim_mark(ctx.0, *old(req), keep as int, split, x.0 as int)
         },
 {
+    let ghost s = ctx.0;
+    let ghost r = ctx.1;
     let ghost p = *req;
     let ghost nc = s.decls@.len() as int;
     proof {
@@ -2026,7 +2059,12 @@ fn trim_request(
         c = c + 1;
     }
 
-    let (released, dropped) = release_table(&mut req.tab, decls, b, ni, kept_upper, keep > 0, upper, count > 0, &marks);
+    let (released, dropped) = release_table(
+        &mut req.tab,
+        decls,
+        ReleaseWindow { b, ni, kept_upper, kept_any: keep > 0, upper, any: count > 0 },
+        &marks,
+    );
     req.steps.truncate(keep);
     req.pval = Ghost(trim_pval(s, p, keep as int));
 
@@ -2475,8 +2513,7 @@ impl Contexts {
             &self.decls,
             self.block_size,
             self.num_indices,
-            Ghost(pre),
-            Ghost(request as int),
+            Ghost((pre, request as int)),
         );
         self.reqs.set_and_swap(request, &mut req);
 
@@ -2642,8 +2679,7 @@ impl Contexts {
             &self.decls,
             self.block_size,
             self.num_indices,
-            Ghost(pre),
-            Ghost(request as int),
+            Ghost((pre, request as int)),
         );
         self.reqs.set_and_swap(request, &mut req);
 

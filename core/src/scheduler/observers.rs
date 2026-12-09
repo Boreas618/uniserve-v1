@@ -207,8 +207,8 @@ impl Scheduler {
     /// for an answer held across inputs, whose candidates may since have changed.
     ///
     /// One pass over the answer's work: the groups seen so far are marked by id and the requests by
-    /// their index in the table, so a group or a request named twice is caught where it is named
-    /// again. Linear in the answer's work, with no allocation for up to 256 groups and requests.
+    /// their index in the table in a packed `u64` bitset, so a group or a request named twice is
+    /// caught where it is named again. Linear in the answer's work.
     pub(crate) fn formed(&self, batches: &Vec<Batch>) -> (res: bool)
         requires
             self.inv(),

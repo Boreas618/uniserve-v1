@@ -894,17 +894,15 @@ impl Updater {
     pub(super) fn reply_claimed(
         &mut self,
         steps: Vec<ClaimStep>,
-        mut cursor: usize,
-        mut first_error: Option<String>,
+        state: (usize, Option<String>),
         finish: ClaimFinish,
         stopped: Vec<u64>,
-        ok: bool,
-        reason: String,
+        reply: (bool, String),
         now_ns: u64,
     )
         requires
             old(self).claim_ready_wf(&finish),
-            cursor < steps@.len(),
+            state.0 < steps@.len(),
         ensures
             Self::step_wf(*old(self), *final(self)),
             spec_updater_inv(final(self).spec_view()),
@@ -979,6 +977,8 @@ impl Updater {
                 }
             }),
     {
+        let (mut cursor, mut first_error) = state;
+        let (ok, reason) = reply;
         let n = steps.len();
         let completed_batch = steps[cursor].batch;
         cursor = cursor + 1;

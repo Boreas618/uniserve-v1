@@ -12,7 +12,7 @@
 
 // This test is the machines' harness, not a machine: it reads `HLSE_TRACE_OUT` and writes the
 // traces it exports to files, which the core's own code may not do (`core/clippy.toml`).
-#![allow(
+#![expect(
     clippy::disallowed_methods,
     reason = "the trace exporter writes files and reads its output directory from the environment"
 )]
@@ -1547,7 +1547,7 @@ impl ConnectionsDriver {
             ConnInput::WriteError(failed) => Some(failed.connection()),
             _ => None,
         };
-        let lost = matches!(input, ConnInput::LoseEngine);
+        let clears_peek = matches!(input, ConnInput::LoseEngine | ConnInput::DaemonExecStart);
         let closing_snap = closing
             .filter(|connection| self.machine.state(*connection) == ConnState::Open)
             .map(|connection| {
@@ -1672,7 +1672,7 @@ impl ConnectionsDriver {
                 Some(connection) => {
                     self.obs_peeked.remove(connection);
                 }
-                None if lost => self.obs_peeked.clear(),
+                None if clears_peek => self.obs_peeked.clear(),
                 None => {}
             }
         }
@@ -1723,10 +1723,10 @@ impl ConnectionsDriver {
     }
 
     /// An exec through `snapshot` and `restore`, which `Connections.tla` states as
-    /// `DaemonExecFinish`: taken at a boundary where no handler peeked a frame, since the next
-    /// image's machine starts every frame afresh (the next image's handlers hold none of them).
+    /// `DaemonExecStart` -> `DaemonExecFinish`: `DaemonExecStart` requires no in-flight accept
+    /// call and clears any completed `NeedMore` peek offsets so snapshot/restore reproduces the
+    /// exact post-`DaemonExecStart` state.
     fn exec_with_snapshot_restore(&mut self) {
-        assert!(self.conns.iter().all(|&c| self.machine.peek_off(c) == 0));
         let stopped = self.apply(ConnInput::StopIntake);
         assert!(stopped.is_empty());
         let mut out = self.apply(ConnInput::DaemonExecStart);
@@ -1734,8 +1734,12 @@ impl ConnectionsDriver {
             panic!("an exec's start is answered with a handover");
         };
         assert!(out.is_empty());
-        let snap = self.machine.snapshot(&handover);
-        let (machine, adopted) = Connections::restore(snap);
+        let Ok(snap) = self.machine.snapshot(&handover) else {
+            panic!("an active handover snapshots cleanly");
+        };
+        let Ok((machine, adopted)) = Connections::restore(snap) else {
+            panic!("a fresh handover snapshot restores cleanly");
+        };
         self.machine = machine;
         let out2 = self.apply(adopted.finished());
         assert!(matches!(
@@ -1909,9 +1913,9 @@ fn export_connections_traces() {
             bytes: b"pong".to_vec(),
         });
 
-        // Exec #1 while AcceptStart is in flight: mid-exec mutations refused, flight survives.
-        // An exec that starts with the intake open is refused (C4); its first transition stops
-        // the intake, after which no take is granted.
+        // Exec #1: refused while intake is open and while AcceptStart is in flight; once intake
+        // is stopped and AcceptStart settles with NeedMore, exec starts and blocks mid-exec
+        // mutations (including AcceptStart and AcceptNeedMore).
         assert!(matches!(
             drv.apply(ConnInput::DaemonExecStart).as_slice(),
             [ConnOutput::Fault(_)]
@@ -1921,9 +1925,26 @@ fn export_connections_traces() {
             drv.apply(ConnInput::Take { listener: 1 }).as_slice(),
             [ConnOutput::Fault(_)]
         ));
+        assert!(matches!(
+            drv.apply(ConnInput::DaemonExecStart).as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        drv.apply(recorded::need_more(1, 0));
         drv.apply(ConnInput::DaemonExecStart);
         assert!(matches!(
             drv.apply(ConnInput::DaemonExecStart).as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        assert!(matches!(
+            drv.apply(ConnInput::AcceptStart {
+                connection: 1,
+                len: 5,
+            })
+            .as_slice(),
+            [ConnOutput::Fault(_)]
+        ));
+        assert!(matches!(
+            drv.apply(recorded::need_more(1, 0)).as_slice(),
             [ConnOutput::Fault(_)]
         ));
         assert!(matches!(
@@ -1953,7 +1974,11 @@ fn export_connections_traces() {
             [ConnOutput::Fault(_)]
         ));
 
-        // Commit first 2 bytes after exec completes.
+        // Start accept afresh and commit first 2 bytes after exec completes.
+        drv.apply(ConnInput::AcceptStart {
+            connection: 1,
+            len: 5,
+        });
         drv.apply(recorded::commit(1, 0, 2));
 
         // Exec #2 via snapshot() + restore() (when no accept is in flight).
@@ -2058,13 +2083,19 @@ fn export_connections_traces() {
             connection: 1,
             len: 2,
         });
+        drv.apply(recorded::need_more(1, 0));
         drv.apply(ConnInput::AcceptStart {
             connection: 2,
             len: 2,
         });
+        drv.apply(recorded::need_more(2, 0));
         drv.apply(ConnInput::StopIntake);
         drv.apply(ConnInput::DaemonExecStart);
         drv.apply(drv.finished());
+        drv.apply(ConnInput::AcceptStart {
+            connection: 1,
+            len: 2,
+        });
         drv.apply(recorded::commit(1, 0, 2));
         drv.apply(ConnInput::LoseEngine);
         drv.apply(ConnInput::RestartEngine);
@@ -3493,13 +3524,10 @@ struct ContextsDriver {
 }
 
 impl ContextsDriver {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         scenario: &str,
         block_size: usize,
-        max_len: usize,
-        max_bound: usize,
-        max_in_flight: usize,
+        (max_len, max_bound, max_in_flight): (usize, usize, usize),
         decls: Vec<ContextDecl>,
         groups: usize,
         arrivals: Vec<(usize, Vec<u32>)>,
@@ -4120,9 +4148,7 @@ fn export_contexts_traces() {
     let mut text = ContextsDriver::new(
         "pos_text_drafts_preempt_replace_fault",
         2,
-        6,
-        3,
-        2,
+        (6, 3, 2),
         vec![kv()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
@@ -4203,9 +4229,7 @@ fn export_contexts_traces() {
     let mut hybrid = ContextsDriver::new(
         "pos_hybrid_snapshots_fault",
         2,
-        6,
-        2,
-        2,
+        (6, 2, 2),
         vec![kv(), recurrent()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
@@ -4245,9 +4269,7 @@ fn export_contexts_traces() {
     let mut tier = ContextsDriver::new(
         "pos_tier_demote_load",
         2,
-        6,
-        2,
-        2,
+        (6, 2, 2),
         vec![kv(), recurrent()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 4])],
@@ -4307,9 +4329,7 @@ fn export_contexts_traces() {
     let mut pd = ContextsDriver::new(
         "pos_import",
         2,
-        6,
-        1,
-        2,
+        (6, 1, 2),
         vec![kv(), recurrent()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 3])],
@@ -4340,9 +4360,7 @@ fn export_contexts_traces() {
     let mut window = ContextsDriver::new(
         "pos_window_and_content",
         2,
-        6,
-        2,
-        2,
+        (6, 2, 2),
         vec![
             ContextDecl::new("win_kv", CtxKind::Append, 2, false),
             ContextDecl::new("vision", CtxKind::Append, 0, true),
@@ -4399,9 +4417,7 @@ fn export_contexts_traces() {
     let mut tail = ContextsDriver::new(
         "pos_tail_keep_clone",
         2,
-        8,
-        3,
-        2,
+        (8, 3, 2),
         vec![kv(), swa()],
         1,
         vec![(0, vec![1, 2, 3]), (0, vec![1, 2, 3, 3])],
@@ -4445,9 +4461,7 @@ fn export_contexts_traces() {
     let mut handoff = ContextsDriver::new(
         "pos_multi_group_handoff",
         2,
-        6,
-        3,
-        2,
+        (6, 3, 2),
         vec![kv(), recurrent()],
         2,
         vec![(0, vec![1, 2, 3, 4]), (1, vec![1, 2, 4, 3])],
@@ -4505,9 +4519,7 @@ fn export_contexts_traces() {
     let mut mtp = ContextsDriver::new(
         "pos_mtp_ahead_after",
         2,
-        8,
-        2,
-        2,
+        (8, 2, 2),
         vec![
             kv(),
             ContextDecl::new("mtp", CtxKind::Append, 0, false)
@@ -4929,7 +4941,7 @@ impl Choices {
 fn serve_mixed_load(seed: u64) -> Vec<String> {
     use hlse_core::scheduler::Budget;
     use hlse_core::serving::{
-        Arrival, Input as ServInput, Output as ServOutput, RowOutcome, Serving,
+        Arrival, Input as ServInput, Output as ServOutput, RowOutcome, Serving, ServingConfig,
     };
     use std::collections::VecDeque;
     use std::num::NonZeroU32;
@@ -4941,7 +4953,16 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
         call_window: 2,
     };
     let decls = vec![ContextDecl::new("kv", CtxKind::Append, 0, false)];
-    let Some(mut s) = Serving::try_new(1, budget, 1_000, 4, 48, 8, decls, Vec::new()) else {
+    let Some(mut s) = Serving::try_new(ServingConfig {
+        groups: 1,
+        budget,
+        stall: 1_000,
+        block_size: 4,
+        max_len: 48,
+        max_bound: 8,
+        decls,
+        snapshots: Vec::new(),
+    }) else {
         panic!("the serving configuration of the fault trace is valid");
     };
     let mut choices = Choices(seed);

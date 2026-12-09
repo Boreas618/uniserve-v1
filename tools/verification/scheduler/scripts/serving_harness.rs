@@ -15,26 +15,27 @@ use hlse_core::replay::violate;
 use hlse_core::requests::Stop;
 use hlse_core::scheduler::Budget;
 use hlse_core::serving::{
-    Answer, ArenaRole, Arrival, Input, Output, ReliefCandidate, Serving,
-    cache_role_reclaimable, plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
+    Answer, ArenaRole, Arrival, Input, Output, ReliefCandidate, Serving, ServingConfig,
+    ShortageContext, cache_role_reclaimable, plan_shortage_relief,
+    reclaim_unheld_after_preempt_allowed,
 };
 
 fn make_serving() -> Serving {
-    Serving::try_new(
-        1,
-        Budget {
+    Serving::try_new(ServingConfig {
+        groups: 1,
+        budget: Budget {
             tokens: 64,
             requests: 8,
             queue_depth: 2,
             call_window: 2,
         },
-        1000,
-        4,
-        64,
-        16,
-        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-        Vec::new(),
-    )
+        stall: 1000,
+        block_size: 4,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        snapshots: Vec::new(),
+    })
     .expect("valid Serving parameters")
 }
 
@@ -102,17 +103,17 @@ fn check_dual_arena_relief_isolation() {
             waiting_room: true,
         },
     ];
-    let plan = plan_shortage_relief(
-        1,
-        false,
-        ArenaRole::Mutable,
-        ArenaRole::Immutable,
-        &cands,
-        true,
-        false,
-        false,
-        false,
-    );
+    let plan = plan_shortage_relief(&ShortageContext {
+        short_req: 1,
+        short_is_continuation: false,
+        shortage_role: ArenaRole::Mutable,
+        cache_role: ArenaRole::Immutable,
+        candidates: &cands,
+        growing: true,
+        import_deadlock: false,
+        alone: false,
+        returning: false,
+    });
     if plan.evict_cache {
         violate(
             "DualArenaReliefIsolation",

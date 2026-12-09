@@ -721,7 +721,7 @@ impl Processes {
             host: keep.host().to_owned(),
             deployment: self.deployment.clone(),
             epochs: vec![keep.epoch()],
-            to_host: keep.to_host(),
+            to_host: false,
             cache_keys: Vec::new(),
         }))
     }

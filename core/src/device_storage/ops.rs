@@ -294,6 +294,23 @@ pub(crate) open spec fn outside_limits_wf(m: DenseMap<(DeploymentId, LocationId)
         #[trigger] m.dom_spec().contains(k) ==> m.map_view()[k] > 0
 }
 
+impl DeviceTopology {
+    pub(crate) open spec fn wf(&self) -> bool {
+        &&& seq_unique(self.gpu_locations@)
+        &&& kv_unique(self.device_room@)
+        &&& outside_limits_wf(self.outside_limits)
+        &&& seq_unique(self.locations@)
+        &&& forall|g: LocationId| #[trigger] self.gpu_locations@.contains(g) ==> self.locations@.contains(g)
+    }
+
+    pub(crate) open spec fn same(&self, other: &DeviceTopology) -> bool {
+        &&& self.gpu_locations@ == other.gpu_locations@
+        &&& self.device_room@ == other.device_room@
+        &&& self.outside_limits == other.outside_limits
+        &&& self.locations@ == other.locations@
+    }
+}
+
 impl DeviceStorage {
     /// Well-formedness of the small Vec-backed maps and sets and of the FIFO output queue.
     pub(crate) open spec fn wf_small(&self) -> bool {
@@ -309,11 +326,7 @@ impl DeviceStorage {
             slot_map_wf(self.lost@[i].1@) && self.lost@[i].1@.len() > 0
         &&& seq_unique(self.weights_only@)
         &&& slot_map_wf(self.ts_reservations@)
-        &&& seq_unique(self.gpu_locations@)
-        &&& kv_unique(self.device_room@)
-        &&& outside_limits_wf(self.outside_limits)
-        &&& seq_unique(self.locations@)
-        &&& forall|g: LocationId| #[trigger] self.gpu_locations@.contains(g) ==> self.locations@.contains(g)
+        &&& self.devices.wf()
         &&& kv_unique(self.sessions@)
         &&& self.outputs.wf()
     }
@@ -329,8 +342,6 @@ impl DeviceStorage {
         let pm = kv_map(self.procs@);
         let lm = kv_map(self.limits@);
         let lostm = kv_map(self.lost@);
-        let ts_res = slot_map_view(self.ts_reservations@);
-        let ts_active = self.ts_reservations@.len() > 0;
         DeviceStorageSpec {
             heads: kv_map(self.heads@),
             deployments: Map::new(dm.dom(), |d: DeploymentId| dm[d].spec_view()),
@@ -340,16 +351,10 @@ impl DeviceStorage {
             limits: Map::new(lm.dom(), |k: (DeploymentId, LocationId, EpochId)| lm[k] as nat),
             lost: Map::new(lostm.dom(), |r: Retainer| slot_map_view(lostm[r]@)),
             weights_only: self.weights_only@.to_set(),
-            ts: SpecTs {
-                up: ts_active,
-                conn: ts_active,
-                alive: ts_active,
-                res: ts_res,
-            },
-            tasks: Map::empty(),
-            gpu_locations: self.gpu_locations@.to_set(),
-            device_room: room_view(self.device_room@),
-            outside_limits: outside_limits_view(self.outside_limits),
+            ts_res: slot_map_view(self.ts_reservations@),
+            gpu_locations: self.devices.gpu_locations@.to_set(),
+            device_room: room_view(self.devices.device_room@),
+            outside_limits: outside_limits_view(self.devices.outside_limits),
             sessions: kv_map(self.sessions@),
         }
     }
@@ -734,7 +739,7 @@ impl DeviceStorage {
     // -----------------------------------------------------------------------
 
     pub(crate) open spec fn ov_view(
-        ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
+        ov: Option<&(usize, SlotMap)>,
     ) -> Option<(usize, Seq<((LocationId, ItemId), u64)>)> {
         match ov {
             Some(p) => Some((p.0, p.1@)),
@@ -753,7 +758,7 @@ impl DeviceStorage {
     }
 
     pub(crate) open spec fn lost_ov_wf(
-        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        lost: Seq<(Retainer, SlotMap)>,
         ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
     ) -> bool {
         match ov {
@@ -774,7 +779,7 @@ impl DeviceStorage {
     }
 
     pub(crate) open spec fn effective_lost_slots(
-        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        lost: Seq<(Retainer, SlotMap)>,
         i: int,
         ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
     ) -> Seq<((LocationId, ItemId), u64)> {
@@ -799,7 +804,7 @@ impl DeviceStorage {
     }
 
     pub(crate) open spec fn spec_lost_with_ov(
-        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        lost: Seq<(Retainer, SlotMap)>,
         ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
     ) -> Map<Retainer, Map<(LocationId, ItemId), nat>> {
         let base = Map::new(kv_map(lost).dom(), |r: Retainer| slot_map_view(kv_map(lost)[r]@));
@@ -899,7 +904,7 @@ impl DeviceStorage {
     }
 
     proof fn lemma_effective_lost_match(
-        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        lost: Seq<(Retainer, SlotMap)>,
         lost_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         j: int,
     )
@@ -931,7 +936,7 @@ impl DeviceStorage {
 
     proof fn lemma_worker_max_entry_mem(
         procs: Seq<(ProcId, ProcState)>,
-        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        lost: Seq<(Retainer, SlotMap)>,
         proc_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         lost_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         max_entries: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
@@ -1072,7 +1077,7 @@ impl DeviceStorage {
 
     proof fn lemma_worker_max_entry_val(
         procs: Seq<(ProcId, ProcState)>,
-        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        lost: Seq<(Retainer, SlotMap)>,
         proc_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         lost_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         max_entries: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
@@ -1205,7 +1210,7 @@ impl DeviceStorage {
 
     pub(crate) proof fn lemma_collect_worker_max_entries_sound(
         procs: Seq<(ProcId, ProcState)>,
-        lost: Seq<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+        lost: Seq<(Retainer, SlotMap)>,
         proc_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         lost_ov: Option<(usize, Seq<((LocationId, ItemId), u64)>)>,
         max_entries: DenseMap<(DeploymentId, (ScopeId, EpochId, ItemId)), u64>,
@@ -1285,8 +1290,8 @@ impl DeviceStorage {
     /// in a single pass, optionally restricted to one deployment `dep_filter`.
     pub(crate) fn collect_worker_max_entries(
         &self,
-        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
+        proc_ov: Option<&(usize, SlotMap)>,
+        lost_ov: Option<&(usize, SlotMap)>,
         _spec_s: Ghost<DeviceStorageSpec>,
         dep_filter: Option<DeploymentId>,
         gpu: LocationId,
@@ -1627,8 +1632,8 @@ impl DeviceStorage {
     /// `scope`, or `None` if the sum would overflow `u64::MAX`.
     pub(crate) fn worker_scoped_bytes_checked(
         &self,
-        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
+        proc_ov: Option<&(usize, SlotMap)>,
+        lost_ov: Option<&(usize, SlotMap)>,
         spec_s: Ghost<DeviceStorageSpec>,
         deployment: DeploymentId,
         gpu: LocationId,
@@ -1743,8 +1748,8 @@ impl DeviceStorage {
     /// inside-quota items otherwise), or `None` if the sum would overflow `u64::MAX`.
     pub(crate) fn worker_bytes_checked(
         &self,
-        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
+        proc_ov: Option<&(usize, SlotMap)>,
+        lost_ov: Option<&(usize, SlotMap)>,
         spec_s: Ghost<DeviceStorageSpec>,
         deployment: DeploymentId,
         gpu: LocationId,
@@ -1786,8 +1791,8 @@ impl DeviceStorage {
     /// `(deployment, gpu)`, or `None` if the sum would overflow `u64::MAX`.
     pub(crate) fn worker_outside_bytes_checked(
         &self,
-        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
+        proc_ov: Option<&(usize, SlotMap)>,
+        lost_ov: Option<&(usize, SlotMap)>,
         spec_s: Ghost<DeviceStorageSpec>,
         deployment: DeploymentId,
         gpu: LocationId,
@@ -1810,13 +1815,13 @@ impl DeviceStorage {
     }
 
     pub(crate) fn ts_bytes_checked(
-        ts_res: &Vec<((LocationId, ItemId), u64)>,
+        ts_res: &SlotMap,
         _spec_s: Ghost<DeviceStorageSpec>,
         gpu: LocationId,
     ) -> (res: Option<u64>)
         requires
             slot_map_wf(ts_res@),
-            _spec_s@.ts.res == slot_map_view(ts_res@),
+            _spec_s@.ts_res == slot_map_view(ts_res@),
         ensures
             match res {
                 Some(b) => b as nat == _spec_s@.ts_bytes(gpu),
@@ -1825,14 +1830,14 @@ impl DeviceStorage {
     {
         let mut total: u64 = 0;
         let mut i: usize = 0;
-        let ghost f = |it: ItemId| _spec_s@.ts.res[(gpu, it)];
+        let ghost f = |it: ItemId| _spec_s@.ts_res[(gpu, it)];
         let ghost mut seen: Set<ItemId> = Set::empty();
         while i < ts_res.len()
             invariant
                 0 <= i <= ts_res@.len(),
                 slot_map_wf(ts_res@),
-                _spec_s@.ts.res == slot_map_view(ts_res@),
-                forall|it: ItemId| f(it) == _spec_s@.ts.res[(gpu, it)],
+                _spec_s@.ts_res == slot_map_view(ts_res@),
+                forall|it: ItemId| f(it) == _spec_s@.ts_res[(gpu, it)],
                 forall|it: ItemId| seen.contains(it) <==>
                     exists|j: int| 0 <= j < i && ts_res@[j].0 == (gpu, it),
                 total as nat == set_sum(seen, f),
@@ -1844,7 +1849,7 @@ impl DeviceStorage {
                     lemma_kv_dom_finite(ts_res@);
                     assert(ts_res@[i as int] == ((gpu, _it), b));
                     assert(!seen.contains(_it));
-                    assert(_spec_s@.ts.res.contains_key((gpu, _it)));
+                    assert(_spec_s@.ts_res.contains_key((gpu, _it)));
                     assert(kv_map(ts_res@)[(gpu, _it)] == b);
                     assert(slot_map_view(ts_res@)[(gpu, _it)] == b as nat);
                     assert(f(_it) == b as nat);
@@ -1870,7 +1875,7 @@ impl DeviceStorage {
                                 };
                             };
                             lemma_set_sum_subset(seen.insert(_it), all_ts, f);
-                            lemma_set_sum_eq(all_ts, all_ts, f, |item: ItemId| _spec_s@.ts.res[(gpu, item)]);
+                            lemma_set_sum_eq(all_ts, all_ts, f, |item: ItemId| _spec_s@.ts_res[(gpu, item)]);
                             assert(set_sum(seen.insert(_it), f) == total as nat + b as nat);
                         }
                         return None;
@@ -1896,7 +1901,7 @@ impl DeviceStorage {
                     }
                 };
             };
-            lemma_set_sum_eq(seen, _spec_s@.ts_keys(gpu), f, |item: ItemId| _spec_s@.ts.res[(gpu, item)]);
+            lemma_set_sum_eq(seen, _spec_s@.ts_keys(gpu), f, |item: ItemId| _spec_s@.ts_res[(gpu, item)]);
         }
         Some(total)
     }
@@ -1905,9 +1910,9 @@ impl DeviceStorage {
         &self,
         deployment: DeploymentId,
         gpu: LocationId,
-        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        ts_res: &Vec<((LocationId, ItemId), u64)>,
+        proc_ov: Option<&(usize, SlotMap)>,
+        lost_ov: Option<&(usize, SlotMap)>,
+        ts_res: &SlotMap,
         spec_s: Ghost<DeviceStorageSpec>,
     ) -> (res: Option<u64>)
         requires
@@ -1920,7 +1925,7 @@ impl DeviceStorage {
             spec_s@.storages == self.spec_view().storages,
             spec_s@.procs == Self::spec_procs_with_ov(self.procs@, Self::ov_view(proc_ov)),
             spec_s@.lost == Self::spec_lost_with_ov(self.lost@, Self::ov_view(lost_ov)),
-            spec_s@.ts.res == slot_map_view(ts_res@),
+            spec_s@.ts_res == slot_map_view(ts_res@),
             spec_s@.proc_inv(),
             spec_s@.dep_and_quota_inv(),
         ensures
@@ -1968,20 +1973,20 @@ impl DeviceStorage {
             },
     {
         let mut i: usize = 0;
-        while i < self.device_room.len()
+        while i < self.devices.device_room.len()
             invariant
-                0 <= i <= self.device_room@.len(),
+                0 <= i <= self.devices.device_room@.len(),
                 self.wf_struct(),
-                forall|j: int| 0 <= j < i ==> self.device_room@[j].0 != gpu,
-            decreases self.device_room@.len() - i,
+                forall|j: int| 0 <= j < i ==> self.devices.device_room@[j].0 != gpu,
+            decreases self.devices.device_room@.len() - i,
         {
-            if self.device_room[i].0 == gpu {
-                proof { lemma_kv_dom_finite(self.device_room@); }
-                return Some(self.device_room[i].1);
+            if self.devices.device_room[i].0 == gpu {
+                proof { lemma_kv_dom_finite(self.devices.device_room@); }
+                return Some(self.devices.device_room[i].1);
             }
             i += 1;
         }
-        proof { lemma_kv_dom_finite(self.device_room@); }
+        proof { lemma_kv_dom_finite(self.devices.device_room@); }
         None
     }
 
@@ -1999,16 +2004,16 @@ impl DeviceStorage {
         let key = (deployment, gpu);
         proof {
             reveal(outside_limits_wf);
-            self.outside_limits.lemma_wf_facts();
-            assert(self.outside_limits.map_view().dom() =~= self.outside_limits.dom_spec());
+            self.devices.outside_limits.lemma_wf_facts();
+            assert(self.devices.outside_limits.map_view().dom() =~= self.devices.outside_limits.dom_spec());
         }
-        match self.outside_limits.get(&key) {
+        match self.devices.outside_limits.get(&key) {
             Some(lim) => Some(*lim),
             None => None,
         }
     }
 
-    /// Sums owned storage bytes across all deployments on `gpu` in a single pass over `self.bytes`.
+    /// Sums owned storage bytes across all deployments on `gpu` in a single pass over `self.indexes.bytes`.
     pub(crate) fn device_storage_bytes_checked(
         &self,
         gpu: LocationId,
@@ -2026,40 +2031,40 @@ impl DeviceStorage {
         let ghost f = |d: DeploymentId| _spec_s@.storage_bytes(d, gpu);
         let ghost mut seen: Set<DeploymentId> = Set::empty();
         proof {
-            self.bytes.lemma_wf_facts();
+            self.indexes.bytes.lemma_wf_facts();
             lemma_set_sum_empty(f);
         }
         let mut total: u64 = 0;
         let mut bi: usize = 0;
-        while bi < self.bytes.len()
+        while bi < self.indexes.bytes.len()
             invariant
                 self.wf_struct(),
                 _spec_s@.storages == self.spec_view().storages,
-                0 <= bi <= self.bytes.keys_spec().len(),
+                0 <= bi <= self.indexes.bytes.keys_spec().len(),
                 forall|d: DeploymentId| #[trigger] f(d) == _spec_s@.storage_bytes(d, gpu),
                 forall|d: DeploymentId| seen.contains(d) <==>
-                    exists|j: int| 0 <= j < bi && (#[trigger] self.bytes.keys_spec()[j]) == (d, gpu),
+                    exists|j: int| 0 <= j < bi && (#[trigger] self.indexes.bytes.keys_spec()[j]) == (d, gpu),
                 seen.subset_of(_spec_s@.holders()),
                 total as nat == set_sum(seen, f),
-            decreases self.bytes.keys_spec().len() - bi,
+            decreases self.indexes.bytes.keys_spec().len() - bi,
         {
-            let key = *self.bytes.key_at(bi);
+            let key = *self.indexes.bytes.key_at(bi);
             if key.1 == gpu {
-                let b = *self.bytes.val_at(bi);
+                let b = *self.indexes.bytes.val_at(bi);
                 let ghost d = key.0;
                 proof {
-                    self.bytes.lemma_wf_facts();
-                    self.bytes.lemma_map_view_at(bi as int);
+                    self.indexes.bytes.lemma_wf_facts();
+                    self.indexes.bytes.lemma_map_view_at(bi as int);
                     assert(!seen.contains(d)) by {
                         if seen.contains(d) {
-                            let j = choose|j: int| 0 <= j < bi && self.bytes.keys_spec()[j] == (d, gpu);
-                            assert(self.bytes.keys_spec()[j] == self.bytes.keys_spec()[bi as int]);
+                            let j = choose|j: int| 0 <= j < bi && self.indexes.bytes.keys_spec()[j] == (d, gpu);
+                            assert(self.indexes.bytes.keys_spec()[j] == self.indexes.bytes.keys_spec()[bi as int]);
                         }
                     };
-                    assert(self.bytes.dom_spec().contains((d, gpu)));
-                    assert(self.bytes.map_view()[(d, gpu)] == b);
+                    assert(self.indexes.bytes.dom_spec().contains((d, gpu)));
+                    assert(self.indexes.bytes.map_view()[(d, gpu)] == b);
                     assert(b > 0);
-                    assert(count_of(self.bytes.map_view(), (d, gpu)) == b as nat);
+                    assert(count_of(self.indexes.bytes.map_view(), (d, gpu)) == b as nat);
                     assert(owned_bytes(storages_view(self.storages), d, gpu) == b as nat);
                     assert(_spec_s@.storages_of(d, gpu) =~= owned(storages_view(self.storages), d, gpu));
                     lemma_set_sum_eq(
@@ -2106,18 +2111,18 @@ impl DeviceStorage {
             bi += 1;
         }
         proof {
-            self.bytes.lemma_wf_facts();
+            self.indexes.bytes.lemma_wf_facts();
             assert forall|d: DeploymentId| _spec_s@.holders().contains(d) && !seen.contains(d)
             implies f(d) == 0 by {
-                assert(!self.bytes.dom_spec().contains((d, gpu))) by {
-                    if self.bytes.dom_spec().contains((d, gpu)) {
-                        assert(self.bytes.keys_spec().contains((d, gpu)));
-                        let j = choose|j: int| 0 <= j < self.bytes.keys_spec().len()
-                            && self.bytes.keys_spec()[j] == (d, gpu);
+                assert(!self.indexes.bytes.dom_spec().contains((d, gpu))) by {
+                    if self.indexes.bytes.dom_spec().contains((d, gpu)) {
+                        assert(self.indexes.bytes.keys_spec().contains((d, gpu)));
+                        let j = choose|j: int| 0 <= j < self.indexes.bytes.keys_spec().len()
+                            && self.indexes.bytes.keys_spec()[j] == (d, gpu);
                         assert(seen.contains(d));
                     }
                 };
-                assert(count_of(self.bytes.map_view(), (d, gpu)) == 0);
+                assert(count_of(self.indexes.bytes.map_view(), (d, gpu)) == 0);
                 assert(owned_bytes(storages_view(self.storages), d, gpu) == 0);
                 assert(_spec_s@.storages_of(d, gpu) =~= owned(storages_view(self.storages), d, gpu));
                 lemma_set_sum_eq(
@@ -2244,8 +2249,8 @@ impl DeviceStorage {
     /// `gpu` in a single pass.
     pub(crate) fn device_worker_bytes_checked(
         &self,
-        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
+        proc_ov: Option<&(usize, SlotMap)>,
+        lost_ov: Option<&(usize, SlotMap)>,
         spec_s: Ghost<DeviceStorageSpec>,
         gpu: LocationId,
     ) -> (res: Option<u64>)
@@ -2340,9 +2345,9 @@ impl DeviceStorage {
     pub(crate) fn device_usage_checked_with(
         &self,
         gpu: LocationId,
-        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        ts_res: &Vec<((LocationId, ItemId), u64)>,
+        proc_ov: Option<&(usize, SlotMap)>,
+        lost_ov: Option<&(usize, SlotMap)>,
+        ts_res: &SlotMap,
         spec_s: Ghost<DeviceStorageSpec>,
     ) -> (res: Option<u64>)
         requires
@@ -2355,7 +2360,7 @@ impl DeviceStorage {
             spec_s@.storages == self.spec_view().storages,
             spec_s@.procs == Self::spec_procs_with_ov(self.procs@, Self::ov_view(proc_ov)),
             spec_s@.lost == Self::spec_lost_with_ov(self.lost@, Self::ov_view(lost_ov)),
-            spec_s@.ts.res == slot_map_view(ts_res@),
+            spec_s@.ts_res == slot_map_view(ts_res@),
             spec_s@.proc_inv(),
             spec_s@.dep_and_quota_inv(),
         ensures

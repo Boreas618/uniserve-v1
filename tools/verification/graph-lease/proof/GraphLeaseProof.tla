@@ -138,6 +138,7 @@ GateIndInv ==
     /\ ~(drActiveA > 0 /\ drActiveB > 0)
     /\ ~lockOrderViolation
     /\ \A t \in Threads : ~(tCapDepth[t] > 0 /\ tPlanDepth[t] > 0)
+    /\ \A t \in Threads : ~(tSubmitActive[t] /\ tDrvDepth[t] > 0)
 
 IndInv ==
     /\ LeaseIndInv

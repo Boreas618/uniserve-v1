@@ -143,7 +143,7 @@ impl DeviceStorage {
             ),
             storages_view(final(self).storages) =~= storages_view(old(self).storages),
             members_view(final(self).storages) =~= members_view(old(self).storages),
-            final(self).pending == old(self).pending,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             final(self).same_small(old(self)),
     {
@@ -167,26 +167,26 @@ impl DeviceStorage {
         upd.apply_exec(&mut t);
         match upd {
             TensorUpdate::Retain { ret } => {
-                retained_add(&mut self.retained, (*ret, bit), x);
+                retained_add(&mut self.indexes.retained, (*ret, bit), x);
             }
             TensorUpdate::Grant { p, ret, mode } => {
-                retained_add(&mut self.retained, (*ret, bit), x);
+                retained_add(&mut self.indexes.retained, (*ret, bit), x);
                 if matches!(t.access, TensorAccess::Private) {
                     match mode {
                         GetMode::Write => {
-                            index_add(&mut self.refs, *p, x);
+                            index_add(&mut self.indexes.refs, *p, x);
                             if let Some(ow) = old_writer {
                                 if ow != *p
                                     && !vec_set_contains(&t.standby, ow)
                                     && !vec_set_contains(&t.wrote, ow)
                                 {
-                                    index_del(&mut self.refs, ow, x);
+                                    index_del(&mut self.indexes.refs, ow, x);
                                 }
                             }
                         }
                         GetMode::Standby => {
                             if old_writer != Some(*p) {
-                                index_add(&mut self.refs, *p, x);
+                                index_add(&mut self.indexes.refs, *p, x);
                             }
                         }
                         GetMode::Read => {}
@@ -194,19 +194,19 @@ impl DeviceStorage {
                 }
             }
             TensorUpdate::Promote { p } => {
-                index_add(&mut self.refs, *p, x);
+                index_add(&mut self.indexes.refs, *p, x);
                 if let Some(ow) = old_writer {
                     if ow != *p
                         && !vec_set_contains(&t.standby, ow)
                         && !vec_set_contains(&t.wrote, ow)
                     {
-                        index_del(&mut self.refs, ow, x);
+                        index_del(&mut self.indexes.refs, ow, x);
                     }
                 }
             }
             TensorUpdate::Release { p } => {
                 if old_writer == Some(*p) && !vec_set_contains(&t.standby, *p) {
-                    index_del(&mut self.refs, *p, x);
+                    index_del(&mut self.indexes.refs, *p, x);
                 }
             }
         }
@@ -228,7 +228,7 @@ impl DeviceStorage {
             assert forall|y: TensorId| #[trigger] tens1.contains_key(y) implies {
                 &&& stos.contains_key(tens1[y].storage)
                 &&& mem[tens1[y].storage].contains(y)
-                &&& self.locations@.contains(y.1)
+                &&& self.devices.locations@.contains(y.1)
             } by {
                 assert(tens0.contains_key(y));
             };
@@ -237,44 +237,42 @@ impl DeviceStorage {
                 assert(tens0.contains_key(y));
             };
             assert forall|y: TensorId, r: Retainer| tens1.contains_key(y) && #[trigger] tens1[y].retainers.contains(r) implies
-                index_has(retained_view(self.retained), (r, access_bit(tens1[y].access)), y) by {
+                index_has(retained_view(self.indexes.retained), (r, access_bit(tens1[y].access)), y) by {
                 if y != x {
                     assert(tens0[y].retainers.contains(r));
                 } else if !tens0[x].retainers.contains(r) {
-                    assert(index_has(retained_view(self.retained), (r, bit), x));
+                    assert(index_has(retained_view(self.indexes.retained), (r, bit), x));
                 }
             };
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) implies
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) implies
                 tens1.contains_key(y) && tens1[y].retainers.contains(k.0) && access_bit(tens1[y].access) == k.1 by {
                 if y != x {
-                    assert(index_has(retained_view(pre.retained), k, y));
-                } else if index_has(retained_view(pre.retained), k, x) {
+                    assert(index_has(retained_view(pre.indexes.retained), k, y));
+                } else if index_has(retained_view(pre.indexes.retained), k, x) {
                     assert(tens0[x].retainers.contains(k.0));
                     assert(tens1[x].retainers.contains(k.0));
                 }
             };
             assert forall|y: TensorId, q: ProcId| tens1.contains_key(y) && #[trigger] tensor_refers(tens1[y], q) implies
-                index_has(index_view(self.refs), q, y) by {
+                index_has(index_view(self.indexes.refs), q, y) by {
                 if y != x {
                     assert(tensor_refers(tens0[y], q));
                 } else if !tensor_refers(tens0[x], q) {
-                    assert(index_has(index_view(self.refs), q, x));
+                    assert(index_has(index_view(self.indexes.refs), q, x));
                 } else {
-                    assert(index_has(index_view(pre.refs), q, x));
+                    assert(index_has(index_view(pre.indexes.refs), q, x));
                 }
             };
-            assert forall|q: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), q, y) implies
+            assert forall|q: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), q, y) implies
                 tens1.contains_key(y) && tensor_refers(tens1[y], q) by {
                 if y != x {
-                    assert(index_has(index_view(pre.refs), q, y));
-                } else if index_has(index_view(pre.refs), q, x) {
+                    assert(index_has(index_view(pre.indexes.refs), q, y));
+                } else if index_has(index_view(pre.indexes.refs), q, x) {
                     assert(tensor_refers(tens0[x], q));
                 }
             };
         }
-        if self.tracking {
-            self.changed.push(s);
-        }
+        self.changes.record(s);
     }
 
     /// Applies `upd` to each tensor of `ids`, which the ledger holds, once each.
@@ -349,12 +347,12 @@ impl DeviceStorage {
             res.0@.to_set() =~= spec_get_found(self.spec_view(), p, named_ids(self.spec_view(), keys@, at@)),
     {
         let ghost s = self.spec_view();
-        let locs = if at.len() == 0 { copy_vec(&self.locations) } else { unique_vec(at) };
+        let locs = if at.len() == 0 { copy_vec(&self.devices.locations) } else { unique_vec(at) };
         proof {
             assert forall|x: TensorId| #[trigger] s.tensors.contains_key(x) && (at@.len() == 0 || at@.contains(x.1))
                 implies locs@.contains(x.1) by {
                 if at@.len() == 0 {
-                    assert(self.locations@.contains(x.1));
+                    assert(self.devices.locations@.contains(x.1));
                 } else {
                     assert(at@.to_set().contains(x.1));
                     assert(locs@.to_set().contains(x.1));
@@ -362,7 +360,7 @@ impl DeviceStorage {
             };
             assert(seq_unique(locs@)) by {
                 if at.len() == 0 {
-                    assert(locs@ =~= self.locations@);
+                    assert(locs@ =~= self.devices.locations@);
                 }
             };
             assert forall|l: LocationId| #[trigger] locs@.contains(l) implies (at@.len() == 0 || at@.contains(l)) by {
@@ -909,7 +907,7 @@ impl DeviceStorage {
         if sb - old > u64::MAX - new {
             return false;
         }
-        if !vec_set_contains(&self.gpu_locations, g) {
+        if !vec_set_contains(&self.devices.gpu_locations, g) {
             return true;
         }
         let lim = match self.limit(d, g) {
@@ -974,7 +972,7 @@ impl DeviceStorage {
         }
         // The copies of a key are looked for at every location a storage was asked for at.
         self.ensure_location(location);
-        self.add_storage(s, location, bytes, d, StorageState::Allocating(StorageHolder::Proc(proc_id)), None, None);
+        self.add_storage(s, (location, bytes, d), StorageState::Allocating(StorageHolder::Proc(proc_id)), None, None);
         self.outputs.push_back(Output::Allocate(Allocate { storage: s, location, bytes, tag }));
         proof {
             let post = self.spec_view();
@@ -1690,12 +1688,12 @@ impl DeviceStorage {
                 && self.spec_view().tensors[x].retainers.contains(ret)),
     {
         let ghost s = self.spec_view();
-        let locs = if at.len() == 0 { copy_vec(&self.locations) } else { unique_vec(at) };
+        let locs = if at.len() == 0 { copy_vec(&self.devices.locations) } else { unique_vec(at) };
         proof {
             assert forall|x: TensorId| #[trigger] s.tensors.contains_key(x) && (at@.len() == 0 || at@.contains(x.1))
                 implies locs@.contains(x.1) by {
                 if at@.len() == 0 {
-                    assert(self.locations@.contains(x.1));
+                    assert(self.devices.locations@.contains(x.1));
                 } else {
                     assert(at@.to_set().contains(x.1));
                     assert(locs@.to_set().contains(x.1));
@@ -1703,7 +1701,7 @@ impl DeviceStorage {
             };
             assert(seq_unique(locs@)) by {
                 if at.len() == 0 {
-                    assert(locs@ =~= self.locations@);
+                    assert(locs@ =~= self.devices.locations@);
                 }
             };
             assert forall|l: LocationId| #[trigger] locs@.contains(l) implies (at@.len() == 0 || at@.contains(l)) by {
@@ -2211,14 +2209,14 @@ impl DeviceStorage {
         // Every copy of the keys that `proc_id` currently writes, at every location.
         let mut ids: Vec<TensorId> = Vec::new();
         let mut seen: DenseMap<TensorId, ()> = DenseMap::new();
-        let locs = copy_vec(&self.locations);
+        let locs = copy_vec(&self.devices.locations);
         let mut i: usize = 0;
         while i < keys.len()
             invariant
                 self.wf_struct(),
                 self.spec_view() == pre,
                 0 <= i <= keys@.len(),
-                locs@ == self.locations@,
+                locs@ == self.devices.locations@,
                 seen.wf(),
                 seen.dom_spec() =~= ids@.to_set(),
                 seq_unique(ids@),
@@ -2237,7 +2235,7 @@ impl DeviceStorage {
                     0 <= i < keys@.len(),
                     k == keys@[i as int],
                     0 <= j <= locs@.len(),
-                    locs@ == self.locations@,
+                    locs@ == self.devices.locations@,
                     seen.wf(),
                     seen.dom_spec() =~= ids@.to_set(),
                     seq_unique(ids@),
@@ -2288,7 +2286,7 @@ impl DeviceStorage {
                     && pre.tensors[y].writer == Some(proc_id)
                     && keys@.subrange(0, i + 1).contains(y.0)) by {
                     if pre.tensors.contains_key(y) && pre.tensors[y].writer == Some(proc_id) && y.0 == k {
-                        assert(self.locations@.contains(y.1));
+                        assert(self.devices.locations@.contains(y.1));
                         let m = choose|m: int| 0 <= m < locs@.len() && locs@[m] == y.1;
                     }
                 };

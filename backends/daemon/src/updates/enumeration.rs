@@ -951,45 +951,47 @@ fn enumerate(configuration: &Configuration, write: &mut dyn FnMut(&Value)) -> (u
     let report = harness::enumerate(
         initial_machine,
         configuration.depth,
-        |m| {
-            let daemon = m
-                .deployment
-                .trace
-                .records()
-                .iter()
-                .rev()
-                .find_map(daemon_of)
-                .expect("the updater's trace states its state")
-                .to_string();
-            Snapshot {
-                daemon,
-                refusing: m.refusing,
-            }
-        },
-        |_snap, path| {
-            let mut deployment = Deployment::new(configuration);
-            let mut refusing = false;
-            for step in path {
-                if let Input::RefuseClaims(flag) | Input::RefuseStops(flag) = step {
-                    refusing = *flag;
+        harness::Exploration {
+            capture: |m: &EnumMachine<'_>| {
+                let daemon = m
+                    .deployment
+                    .trace
+                    .records()
+                    .iter()
+                    .rev()
+                    .find_map(daemon_of)
+                    .expect("the updater's trace states its state")
+                    .to_string();
+                Snapshot {
+                    daemon,
+                    refusing: m.refusing,
                 }
-                deployment.act(configuration, step);
-            }
-            EnumMachine {
-                configuration,
-                deployment,
-                refusing,
-                transitions: std::collections::VecDeque::new(),
-            }
-        },
-        |s| format!("{}:{}", s.daemon, s.refusing),
-        |_| alphabet.clone(),
-        |m| m.deployment.updater.check_invariants(),
-        |t| {
-            for transition in t.outputs {
-                write(&transition);
-                transitions += 1;
-            }
+            },
+            rebuild: |_snap: &Snapshot, path: &[Input]| {
+                let mut deployment = Deployment::new(configuration);
+                let mut refusing = false;
+                for step in path {
+                    if let Input::RefuseClaims(flag) | Input::RefuseStops(flag) = step {
+                        refusing = *flag;
+                    }
+                    deployment.act(configuration, step);
+                }
+                EnumMachine {
+                    configuration,
+                    deployment,
+                    refusing,
+                    transitions: std::collections::VecDeque::new(),
+                }
+            },
+            state_key: |s: &Snapshot| format!("{}:{}", s.daemon, s.refusing),
+            alphabet: |_: &EnumMachine<'_>| alphabet.clone(),
+            check: |m: &EnumMachine<'_>| m.deployment.updater.check_invariants(),
+            visit: |t: harness::Transition<Snapshot, Input, Value>| {
+                for transition in t.outputs {
+                    write(&transition);
+                    transitions += 1;
+                }
+            },
         },
     )
     .expect("updater invariant holds on every reachable state");

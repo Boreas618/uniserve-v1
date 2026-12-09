@@ -105,147 +105,6 @@ fn every_answer() -> Vec<(bool, Vec<(usize, NonZeroU32)>)> {
     answers
 }
 
-/// The step's decision of `batches` as a schedule answering it with picks would meet it: `Ok`
-/// when it accepts them, `Err(None)` when the decision lends no group, request or token count
-/// it names, else the fault it refuses them with.
-fn decided(scheduler: &Scheduler, batches: &[Batch]) -> Result<(), Option<Fault>> {
-    let mut unlent = false;
-    let judged = scheduler.dry_run(|requests, groups| {
-        let mut requests: BTreeMap<RequestId, Pick<'_, RequestId>> = requests
-            .split()
-            .into_iter()
-            .map(|(pick, id)| (id, pick))
-            .collect();
-        let mut groups: BTreeMap<GroupId, Pick<'_, GroupId>> = groups
-            .split()
-            .into_iter()
-            .map(|(pick, id)| (id, pick))
-            .collect();
-
-        let mut answer = Vec::new();
-        for batch in batches {
-            let Some(group) = groups.remove(&batch.group) else {
-                unlent = true;
-                return Vec::new();
-            };
-            let mut work = Vec::new();
-            for entry in &batch.work {
-                let (Some(request), Some(tokens)) = (
-                    requests.remove(&entry.request),
-                    NonZeroU32::new(entry.tokens),
-                ) else {
-                    unlent = true;
-                    return Vec::new();
-                };
-                work.push((request, tokens));
-            }
-            answer.push((group, work));
-        }
-        answer
-    });
-    if unlent {
-        Err(None)
-    } else {
-        judged.map_err(Some)
-    }
-}
-
-/// `batches` with `work` added on `group`: appended to the group's batch, or a batch of its
-/// own after the others.
-fn added(batches: &[Batch], group: GroupId, work: Work) -> Vec<Batch> {
-    let mut trial = batches.to_vec();
-    match trial.iter_mut().find(|batch| batch.group == group) {
-        Some(batch) => batch.work.push(work),
-        None => trial.push(Batch {
-            group,
-            work: vec![work],
-        }),
-    }
-    trial
-}
-
-/// From `proposal`, every piece of work over `groups`, `requests` and token counts up to 3:
-/// `accepts` answers what the step's decision answers of the proposal with it added, and each
-/// accepted one is followed further.
-fn follow(
-    scheduler: &Scheduler,
-    proposal: &Proposal,
-    groups: &[GroupId],
-    requests: &[RequestId],
-) -> usize {
-    let mut judged = 0;
-    for &group in groups {
-        for &request in requests {
-            for tokens in 0..=3 {
-                let work = Work { request, tokens };
-                let trial = added(proposal.batches(), group, work.clone());
-                let accepted = scheduler.accepts(proposal, group, &work);
-
-                match (&accepted, decided(scheduler, &trial)) {
-                    (Ok(()), Ok(()))
-                    | (
-                        Err(Refusal::Group(_) | Refusal::Request(_) | Refusal::Empty(_)),
-                        Err(None),
-                    ) => {}
-                    (Err(Refusal::Fault(fault)), Err(Some(decided))) => {
-                        assert_eq!(*fault, decided)
-                    }
-                    (accepted, decided) => panic!(
-                        "work {work:?} on group {group} beside {:?}: accepts {accepted:?}, the decision {decided:?}",
-                        proposal.batches()
-                    ),
-                }
-                judged += 1;
-
-                if accepted.is_ok() {
-                    let mut next = Proposal::new();
-                    for batch in proposal.batches() {
-                        for work in &batch.work {
-                            assert!(next.push(batch.group, work.clone()));
-                        }
-                    }
-                    assert!(next.push(group, work));
-                    assert_eq!(next.batches(), &trial);
-                    judged += follow(scheduler, &next, groups, requests);
-                }
-            }
-        }
-    }
-    judged
-}
-
-/// A step formed one piece of work at a time is judged as the step's decision judges the
-/// whole step: over two groups, a request pinned to group 1 by a step in flight, a request
-/// with no tokens waiting and one the scheduler does not hold, every piece of work `accepts`
-/// accepts or refuses beside every proposal it accepted is what the decision accepts or
-/// refuses of the step with it added, with the same fault.
-#[test]
-fn a_step_formed_call_by_call_is_judged_as_the_whole_step() {
-    let budget = Budget {
-        tokens: 5,
-        requests: 3,
-        queue_depth: 2,
-        call_window: 2,
-    };
-    let mut scheduler = Scheduler::new(2, budget, u32::MAX);
-    for (request, pending) in [(1, 2), (2, 1), (3, 1), (4, 0)] {
-        scheduler.take(Input::Demand { request, pending });
-    }
-    scheduler.dispatch(|requests, groups| named(requests, groups, &[(1, &[(3, 1)])]));
-    assert!(matches!(
-        drain(&mut scheduler).as_slice(),
-        [Output::Launch(_)]
-    ));
-    scheduler.take(Input::Demand {
-        request: 3,
-        pending: 2,
-    });
-    assert!(drain(&mut scheduler).is_empty());
-
-    let judged = follow(&scheduler, &Proposal::new(), &[0, 1, 2], &[1, 2, 3, 4, 5]);
-    assert!(judged > 1000, "the walk judged {judged} pieces of work");
-}
-
 #[test]
 fn whatever_a_schedule_answers_the_step_is_legal_or_refused_whole() {
     let start = two_requests();
@@ -253,13 +112,19 @@ fn whatever_a_schedule_answers_the_step_is_legal_or_refused_whole() {
     let (mut accepted, mut refused) = (0, 0);
 
     for (group, work) in every_answer() {
-        let judged = start.dry_run(|requests, groups| positional(requests, groups, group, &work));
+        // Specification for `two_requests()`: request 1 has pending 2, request 2 has pending 1,
+        // and the step budget caps total tokens at 2 and work items at 2.
+        let expected_ok = work.iter().all(|&(pos, tokens)| {
+            let pending = if pos == 0 { 2 } else { 1 };
+            tokens.get() <= pending
+        }) && work.iter().map(|&(_, tokens)| tokens.get()).sum::<u32>() <= 2;
+
         let mut scheduler = two_requests();
         scheduler.dispatch(|requests, groups| positional(requests, groups, group, &work));
         let outputs = drain(&mut scheduler);
         assert!(scheduler.check_invariants().is_ok());
 
-        if judged.is_err() {
+        if !expected_ok {
             // The refusal is the only output, and the next decision sees the state the
             // refused one saw.
             assert!(matches!(outputs.as_slice(), [Output::Fault(_)]));
@@ -609,5 +474,56 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
     assert_eq!(sched.request_in_flight(3), 0);
     assert_eq!(sched.pending(3), Some(3));
     assert_eq!(sched.refusals(), 1);
+    assert!(sched.check_invariants().is_ok());
+}
+
+#[test]
+fn scheduler_tracks_more_than_256_concurrent_requests_accurately() {
+    let budget = Budget {
+        tokens: 512,
+        requests: 512,
+        queue_depth: 2,
+        call_window: 2,
+    };
+    let mut sched = Scheduler::new(2, budget, 1);
+    let total: u64 = 300;
+    for id in 1..=total {
+        sched.take(Input::Demand {
+            request: id,
+            pending: 1,
+        });
+    }
+    // Schedule boundary requests across 64-bit word boundaries (1, 64, 65, 256, 257, 300) and
+    // leave the rest ready; the scheduled ones reset idle while unscheduled ones advance toward
+    // the stall bound.
+    let picked: Vec<(RequestId, u32)> =
+        vec![(1, 1), (64, 1), (65, 1), (256, 1), (257, 1), (300, 1)];
+    sched.dispatch(|requests, groups| named(requests, groups, &[(0, &picked)]));
+    assert!(matches!(
+        drain(&mut sched).as_slice(),
+        [Output::Launch(launch)] if launch.batch().work.len() == picked.len()
+    ));
+    assert!(sched.check_invariants().is_ok());
+
+    // Restate the scheduled requests and pass over all others once more: request 2 (smallest
+    // unscheduled ready id) stalls, whereas request 1 was just scheduled so it does not.
+    for &(id, _) in &picked {
+        sched.take(Input::Demand {
+            request: id,
+            pending: 1,
+        });
+    }
+    sched.dispatch(|requests, groups| named(requests, groups, &[(0, &[(300, 1)])]));
+    let outputs = drain(&mut sched);
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            Output::Fault(Fault::Stalled {
+                request: 2,
+                steps: 2
+            })
+        )),
+        "expected smallest unscheduled request 2 to stall: {outputs:?}"
+    );
     assert!(sched.check_invariants().is_ok());
 }

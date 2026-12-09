@@ -34,7 +34,7 @@ verus! {
 const LEAF: usize = 256;
 
 /// The ranges of a sequence of leaves, leaf after leaf.
-pub open spec fn flat(s: Seq<Vec<Held>>) -> Seq<Held>
+pub(crate) open spec fn flat(s: Seq<Vec<Held>>) -> Seq<Held>
     decreases s.len(),
 {
     if s.len() == 0 {
@@ -45,12 +45,12 @@ pub open spec fn flat(s: Seq<Vec<Held>>) -> Seq<Held>
 }
 
 /// The place in [`flat`] of the first range of leaf `i`.
-pub open spec fn start(s: Seq<Vec<Held>>, i: int) -> int {
+pub(crate) open spec fn start(s: Seq<Vec<Held>>, i: int) -> int {
     flat(s.take(i)).len() as int
 }
 
 /// Whether the hold is a retirement's.
-pub open spec fn is_retired(h: Hold) -> bool {
+pub(crate) open spec fn is_retired(h: Hold) -> bool {
     match h {
         Hold::Retired { .. } => true,
         _ => false,
@@ -60,19 +60,19 @@ pub open spec fn is_retired(h: Hold) -> bool {
 /// The ranges ordered by offset: leaves in order, each holding between 1 and about [`LEAF`]
 /// ranges.
 #[derive(Debug)]
-pub struct Extents {
+pub(crate) struct Extents {
     leaves: Vec<Vec<Held>>,
     /// Per leaf, whether it may hold a retired range: a leaf that holds one is marked.
     retired: Vec<bool>,
 }
 
 /// The range that stands in a malformed tree's view: no ordered sequence holds an empty range.
-pub open spec fn malformed() -> Seq<Held> {
+pub(crate) open spec fn malformed() -> Seq<Held> {
     seq![Held { offset: 0, bytes: 0, align: 0, hold: Hold::Live(0) }]
 }
 
 /// Leaves that are not empty, one mark each, and every leaf that holds a retired range marked.
-pub open spec fn leaves_wf(leaves: Seq<Vec<Held>>, retired: Seq<bool>) -> bool {
+pub(crate) open spec fn leaves_wf(leaves: Seq<Vec<Held>>, retired: Seq<bool>) -> bool {
     &&& leaves.len() == retired.len()
     &&& forall|i: int| 0 <= i < leaves.len() ==> (#[trigger] leaves[i])@.len() > 0
     &&& forall|i: int, j: int|
@@ -383,7 +383,7 @@ proof fn lemma_update_at(s: Seq<Vec<Held>>, i: int, t: Vec<Held>)
 
 /// The proof that `ordered(pre)` and the lower bound of `e`'s offset at `idx` make
 /// `pre.insert(idx, e)` ordered, with the ranges of `pre` and `e`.
-pub proof fn lemma_insert(pre: Seq<Held>, idx: int, e: Held)
+pub(crate) proof fn lemma_insert(pre: Seq<Held>, idx: int, e: Held)
     requires
         ordered(pre),
         0 <= idx <= pre.len(),
@@ -454,7 +454,7 @@ pub proof fn lemma_insert(pre: Seq<Held>, idx: int, e: Held)
 
 /// `pre` with the hold of range `k` changed is ordered, holds what `pre` held but the old range
 /// and holds the new one, and stays inside every bound `pre` was.
-pub proof fn lemma_set_hold(pre: Seq<Held>, k: int, hold: Hold)
+pub(crate) proof fn lemma_set_hold(pre: Seq<Held>, k: int, hold: Hold)
     requires
         ordered(pre),
         0 <= k < pre.len(),
@@ -495,7 +495,7 @@ pub proof fn lemma_set_hold(pre: Seq<Held>, k: int, hold: Hold)
 
 /// `pre` without range `k` is ordered, holds what `pre` held but that range, whose bytes are
 /// free in it, and stays inside every bound `pre` was.
-pub proof fn lemma_remove(pre: Seq<Held>, k: int)
+pub(crate) proof fn lemma_remove(pre: Seq<Held>, k: int)
     requires
         ordered(pre),
         0 <= k < pre.len(),
@@ -677,12 +677,12 @@ proof fn lemma_seek_in(s: Seq<Vec<Held>>, retired: Seq<bool>, x: u64, i: int, j:
 }
 
 /// The place of the range that starts at `offset`; in an ordered sequence it is the one place.
-pub open spec fn place(s: Seq<Held>, offset: u64) -> int {
+pub(crate) open spec fn place(s: Seq<Held>, offset: u64) -> int {
     choose|k: int| 0 <= k < s.len() && s[k].offset == offset
 }
 
 /// In an ordered sequence, the range at `k` is the one at the place of its offset.
-pub proof fn lemma_place(s: Seq<Held>, k: int)
+pub(crate) proof fn lemma_place(s: Seq<Held>, k: int)
     requires
         ordered(s),
         0 <= k < s.len(),
@@ -709,7 +709,7 @@ impl Extents {
     }
 
     /// No range.
-    pub fn new() -> (t: Extents)
+    pub(crate) fn new() -> (t: Extents)
         ensures
             t@ == Seq::<Held>::empty(),
     {
@@ -721,7 +721,7 @@ impl Extents {
     }
 
     /// Whether no range is held.
-    pub fn is_empty(&self) -> (yes: bool)
+    pub(crate) fn is_empty(&self) -> (yes: bool)
         ensures
             ordered(self@) ==> (yes == (self@.len() == 0)),
     {
@@ -740,7 +740,7 @@ impl Extents {
     }
 
     /// The ranges as one ordered vector.
-    pub fn to_vec(&self) -> (v: Vec<Held>)
+    pub(crate) fn to_vec(&self) -> (v: Vec<Held>)
         ensures
             ordered(self@) ==> v@ == self@,
     {
@@ -789,7 +789,7 @@ impl Extents {
     }
 
     /// The tree of the ordered ranges `v`, in leaves of half [`LEAF`] ranges.
-    pub fn from_vec(v: &Vec<Held>) -> (t: Extents)
+    pub(crate) fn from_vec(v: &Vec<Held>) -> (t: Extents)
         requires
             ordered(v@),
         ensures
@@ -986,7 +986,7 @@ impl Extents {
     }
 
     /// The range that starts at `offset`, and its place, if one does.
-    pub fn find(&self, offset: u64) -> (res: Option<Held>)
+    pub(crate) fn find(&self, offset: u64) -> (res: Option<Held>)
         requires
             ordered(self@),
         ensures
@@ -1019,7 +1019,7 @@ impl Extents {
     }
 
     /// Whether the bytes `[offset, offset + bytes)` meet no range.
-    pub fn fits(&self, offset: u64, bytes: u64) -> (ok: bool)
+    pub(crate) fn fits(&self, offset: u64, bytes: u64) -> (ok: bool)
         requires
             ordered(self@),
             bytes > 0,
@@ -1095,7 +1095,7 @@ impl Extents {
     }
 
     /// The byte after the last range, or 0 with none.
-    pub fn end(&self) -> (end: u64)
+    pub(crate) fn end(&self) -> (end: u64)
         requires
             ordered(self@),
             forall|i: int| 0 <= i < self@.len() ==> held_end(#[trigger] self@[i]) <= u64::MAX as int,
@@ -1198,7 +1198,7 @@ impl Extents {
     }
 
     /// Adds `e`, whose bytes meet no range, at its place in order.
-    pub fn insert(&mut self, e: Held)
+    pub(crate) fn insert(&mut self, e: Held)
         requires
             ordered(old(self)@),
             e.bytes > 0,
@@ -1362,7 +1362,7 @@ impl Extents {
     }
 
     /// Gives range `k`, which starts at `offset`, the hold `hold`.
-    pub fn set_hold(&mut self, offset: u64, Ghost(k): Ghost<int>, hold: Hold)
+    pub(crate) fn set_hold(&mut self, offset: u64, Ghost(k): Ghost<int>, hold: Hold)
         requires
             ordered(old(self)@),
             0 <= k < old(self)@.len(),
@@ -1412,7 +1412,7 @@ impl Extents {
     }
 
     /// Takes range `k`, which starts at `offset`, out; its bytes are free in what is left.
-    pub fn remove(&mut self, offset: u64, Ghost(k): Ghost<int>) -> (gone: Held)
+    pub(crate) fn remove(&mut self, offset: u64, Ghost(k): Ghost<int>) -> (gone: Held)
         requires
             ordered(old(self)@),
             0 <= k < old(self)@.len(),
@@ -1560,7 +1560,7 @@ impl Extents {
     }
 
     /// Adds every range of `b`, which is ordered and whose ranges meet none held.
-    pub fn merge(&mut self, b: &Vec<Held>)
+    pub(crate) fn merge(&mut self, b: &Vec<Held>)
         requires
             ordered(old(self)@),
             ordered(b@),
@@ -1617,7 +1617,7 @@ impl Extents {
 
     /// Drops every range retired under one of the retirements `due`, pushing its page to
     /// `freed`; reads the marked leaves alone.
-    pub fn compact(&mut self, due: &Vec<u64>, index: u32, freed: &mut Vec<Page>)
+    pub(crate) fn compact(&mut self, due: &Vec<u64>, index: u32, freed: &mut Vec<Page>)
         requires
             ordered(old(self)@),
         ensures
@@ -1744,7 +1744,7 @@ impl Extents {
 
 /// The ranges `f` kept of the first `i` leaves of `s`: ordered, those not due, all ending by the
 /// next leaf's first range.
-pub open spec fn compacted(s: Seq<Vec<Held>>, due: Seq<u64>, i: int, f: Seq<Held>) -> bool {
+pub(crate) open spec fn compacted(s: Seq<Vec<Held>>, due: Seq<u64>, i: int, f: Seq<Held>) -> bool {
     &&& ordered(f)
     &&& forall|x: Held| f.contains(x) <==> (flat(s.take(i)).contains(x) && !is_due(x.hold, due))
     &&& forall|k: int| 0 <= k < f.len() && i < s.len() ==> held_end(#[trigger] f[k]) <= s[i]@[0].offset as int

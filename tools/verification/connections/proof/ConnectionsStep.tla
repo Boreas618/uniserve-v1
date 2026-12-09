@@ -169,7 +169,7 @@ LEMMA StepAcceptStart ==
   <1>8. C5_NewBytes' /\ PeekInv'
     BY <1>0, <1>5, <1>6 DEF IndInv, TypeOK, C5_NewBytes, PeekInv, MakeFlight
   <1>9. C4_HandoverHoldsTaken'
-    BY <1>6 DEF IndInv, C4_HandoverHoldsTaken
+    BY <1>6 DEF IndInv, C4_HandoverHoldsTaken, AcceptStart
   <1> QED
     BY <1>2, <1>3, <1>4, <1>7, <1>8, <1>9 DEF IndInv
 
@@ -186,7 +186,8 @@ LEMMA StepAcceptNeedMore ==
   <1>3. TypeOK'
     BY <1>1, <1>2 DEF IndInv, TypeOK, NoFlight, FlightRecs
   <1>4. C1_InboundOrder' /\ C2_OutboundOrder' /\ C3_ListenersKept' /\ C4_HandoverHoldsTaken'
-    BY <1>1 DEF IndInv, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken
+    BY <1>1 DEF IndInv, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken,
+                AcceptNeedMore
   <1>7. FlightInv'
     BY <1>1 DEF IndInv, TypeOK, FlightInv, NoFlight, FlightRecs
   <1>5. C5_PeekedPrefix'
@@ -414,9 +415,22 @@ LEMMA StepCloseConn ==
 LEMMA StepDaemonExecStart ==
   ASSUME IndInv, DaemonExecStart
   PROVE  IndInv'
-  BY DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept, C4_HandoverHoldsTaken, FlightInv,
-         C5_PeekedPrefix, C5_NewBytes, PeekInv,
-         DaemonExecStart, engineVars
+  <1>1. /\ execing' = TRUE
+        /\ execCount' = execCount + 1
+        /\ peekOff' = [c \in Conns |-> 0]
+        /\ peeked' = [c \in Conns |-> <<>>]
+        /\ \A c \in Conns : ~acceptFlight[c].active
+        /\ UNCHANGED <<listeners, cstate, rxBuf, rxOff, txBuf, txOff, intakeOpen, taking,
+                       dialing, engineAlive, engineGen, lossCount, acceptFlight, delivered, written>>
+    BY DEF DaemonExecStart
+  <1>2. TypeOK' /\ C1_InboundOrder' /\ C2_OutboundOrder' /\ C3_ListenersKept'
+        /\ C4_HandoverHoldsTaken' /\ FlightInv'
+    BY <1>1 DEF IndInv, TypeOK, C1_InboundOrder, C2_OutboundOrder, C3_ListenersKept,
+                C4_HandoverHoldsTaken, FlightInv, DaemonExecStart
+  <1>3. C5_PeekedPrefix' /\ C5_NewBytes' /\ PeekInv'
+    BY <1>1 DEF IndInv, TypeOK, C1_InboundOrder, C5_PeekedPrefix, C5_NewBytes, PeekInv
+  <1> QED
+    BY <1>2, <1>3 DEF IndInv
 
 LEMMA StepDaemonExecFinish ==
   ASSUME IndInv, DaemonExecFinish

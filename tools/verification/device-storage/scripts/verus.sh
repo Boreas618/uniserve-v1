@@ -27,4 +27,5 @@ verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/device-storage}/ver
     --verify-module device_storage::tensors \
     --verify-module device_storage::tensors::batch \
     --verify-module device_storage::tensors::puts \
+    --verify-module device_storage::transfer_spec \
     "$@"

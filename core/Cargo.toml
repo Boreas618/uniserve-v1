@@ -27,7 +27,7 @@ hlse-core = { path = ".", features = ["verification"] }
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(verus_only)', 'cfg(hlse_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"
@@ -43,11 +43,9 @@ collapsible_if = "allow"
 ptr_arg = "allow"
 question_mark = "allow"
 len_zero = "allow"
-type_complexity = "allow"
 vec_init_then_push = "allow"
 match_like_matches_macro = "allow"
 manual_map = "allow"
-too_many_arguments = "allow"
 manual_unwrap_or_default = "allow"
 manual_is_multiple_of = "allow"
 implicit_saturating_sub = "allow"

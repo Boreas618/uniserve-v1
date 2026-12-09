@@ -128,7 +128,7 @@ impl EarlySanitizer {
             storage,
             golden,
             None,
-            hlse_core::updater::sanitizer::StartKind::EpochTarget {
+            hlse_core::sanitizer::StartKind::EpochTarget {
                 early_eligible: true,
                 comparison_required: true,
             },

@@ -50,7 +50,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use hlse_core::scheduler::Sequencer;
+use hlse_core::executor::Sequencer;
 
 use super::messages::MainProcessRequest;
 use crate::batch::ScheduleOutput;

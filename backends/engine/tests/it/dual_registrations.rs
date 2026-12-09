@@ -22,11 +22,10 @@ use hlse_core::decision::{Candidates, Pick};
 use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, Input as DsInput, Output as DsOutput,
 };
+use hlse_core::executor::Sequencer;
 use hlse_core::registry::Registry as CoreRegistry;
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
-use hlse_core::scheduler::{
-    Budget, Input as SchedInput, Output as SchedOutput, Scheduler, Sequencer,
-};
+use hlse_core::scheduler::{Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
 use tensor::{DType, Tensor};
 

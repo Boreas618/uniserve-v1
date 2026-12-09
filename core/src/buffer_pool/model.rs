@@ -12,33 +12,40 @@ use crate::storage::{GroupId, Medium, OwnerId, Request, Segments, Stamps};
 
 use super::{BlockId, BufferPool, ClientId, Copy, Deferred, Memories, QueueId, Target};
 
+/// Snapshot of every space's held memory, segment table, and region metadata for `Grants::restart`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantsSnapshot {
+    pub memory: BTreeMap<String, Vec<(u64, u64)>>,
+    pub segments: BTreeMap<String, Segments>,
+    pub regions: BTreeMap<String, (String, u64, u32)>,
+}
+
 impl BufferPool {
     /// Snapshots every space's held memory, segment table, and region metadata for `Grants::restart`.
-    #[expect(
-        clippy::type_complexity,
-        reason = "mirrors Grants' three tables without introducing a one-off snapshot struct"
-    )]
-    pub fn snapshot_grants(
-        &self,
-    ) -> (
-        BTreeMap<String, Vec<(u64, u64)>>,
-        BTreeMap<String, Segments>,
-        BTreeMap<String, (String, u64, u32)>,
-    ) {
+    pub fn snapshot_grants(&self) -> GrantsSnapshot {
         let mut memory = BTreeMap::new();
         let mut segments = BTreeMap::new();
-        for (number, name) in self.spaces.iter().enumerate() {
+        for (number, name) in self.topology.spaces.iter().enumerate() {
             memory.insert(name.clone(), self.held_memory(number));
-            let table = self.segments.get(number).cloned().unwrap_or_default();
+            let table = self
+                .topology
+                .segments
+                .get(number)
+                .cloned()
+                .unwrap_or_default();
             segments.insert(name.clone(), table);
         }
         let mut regions = BTreeMap::new();
-        for region in &self.regions {
-            let space = self.spaces[usize::from(region.space)].clone();
+        for region in &self.topology.regions {
+            let space = self.topology.spaces[usize::from(region.space)].clone();
             let entry = (space, region.unit_bytes, region.span().0);
             regions.insert(region.name.clone(), entry);
         }
-        (memory, segments, regions)
+        GrantsSnapshot {
+            memory,
+            segments,
+            regions,
+        }
     }
 
     /// Checks every space's held memory and segment table against recorded grant responses.
@@ -47,7 +54,7 @@ impl BufferPool {
         memory: &BTreeMap<String, Vec<(u64, u64)>>,
         segments: &BTreeMap<String, Segments>,
     ) -> Result<(), String> {
-        for (number, name) in self.spaces.iter().enumerate() {
+        for (number, name) in self.topology.spaces.iter().enumerate() {
             let held = self.held_memory(number);
             let granted = memory.get(name).map_or(&[][..], Vec::as_slice);
             if held != granted {
@@ -55,7 +62,11 @@ impl BufferPool {
                     "memory space {name}: the pool's free ranges and regions hold bytes {held:?}, the recorded responses granted {granted:?}"
                 ));
             }
-            let table = self.segments.get(number).map_or(&[][..], Vec::as_slice);
+            let table = self
+                .topology
+                .segments
+                .get(number)
+                .map_or(&[][..], Vec::as_slice);
             let recorded = segments.get(name).map_or(&[][..], Vec::as_slice);
             if table != recorded {
                 return Err(format!(
@@ -70,6 +81,7 @@ impl BufferPool {
     /// sorted and joined.
     fn held_memory(&self, space: usize) -> Vec<(u64, u64)> {
         let mut ranges: Vec<(u64, u64)> = self
+            .topology
             .quota
             .get(space)
             .into_iter()
@@ -77,6 +89,7 @@ impl BufferPool {
             .copied()
             .collect();
         for region in self
+            .topology
             .regions
             .iter()
             .filter(|region| usize::from(region.space) == space)
@@ -105,7 +118,12 @@ impl BufferPool {
 
     /// Currently open sessions sorted by client id.
     pub fn open_sessions(&self) -> Vec<(ClientId, u64)> {
-        let mut open: Vec<(ClientId, u64)> = self.sessions.iter().map(|(&c, &e)| (c, e)).collect();
+        let mut open: Vec<(ClientId, u64)> = self
+            .topology
+            .sessions
+            .iter()
+            .map(|(&c, &e)| (c, e))
+            .collect();
         open.sort_unstable();
         open
     }
@@ -141,8 +159,8 @@ impl BufferPool {
     fn arena_free_units(&self, region: u8) -> Option<Vec<u32>> {
         let lidx = self.arena_ledger(region)?;
         let part = self.part_bytes(region);
-        let units = self.regions.get(usize::from(region))?.units();
-        let ledger = self.ledgers.val_at(lidx);
+        let units = self.topology.regions.get(usize::from(region))?.units();
+        let ledger = self.paging.ledgers.val_at(lidx);
         let arena = ledger
             .arenas()
             .iter()
@@ -427,6 +445,7 @@ impl BufferPool {
     /// What a state in the model's terms leaves out and the model has no terms for.
     pub fn replay_classes(&self, names: &SessionNames) -> String {
         let classes: BTreeMap<String, u8> = self
+            .store
             .cache
             .iter()
             .filter(|(_, entry)| entry.class != 0)
@@ -437,6 +456,7 @@ impl BufferPool {
             .map(|(key, class)| format!("# class {key} {class}"))
             .collect();
         let mut copies: Vec<String> = self
+            .store
             .cache
             .iter()
             .filter(|(_, entry)| entry.device.len() > 1)
@@ -445,7 +465,7 @@ impl BufferPool {
         copies.sort_unstable();
         lines.extend(copies);
         let mut held = Vec::new();
-        for ((client, number), owner) in self.owners.iter() {
+        for ((client, number), owner) in self.workload.owners.iter() {
             if !self.has_session(*client) {
                 continue;
             }
@@ -472,11 +492,12 @@ impl BufferPool {
 
     /// The layout of the pool's sessions in the terms of [`Self::replay_stated`].
     pub fn replay_layout(&self, names: &SessionNames) -> String {
-        if self.sessions.is_empty() {
+        if self.topology.sessions.is_empty() {
             return "layout none\n".into();
         }
         let mut text = String::new();
         let groups: BTreeMap<(u64, ClientId, u8), _> = self
+            .workload
             .groups
             .iter()
             .filter_map(|((client, group), found)| {
@@ -509,6 +530,7 @@ impl BufferPool {
             );
         }
         let mut sessions: Vec<(u64, ClientId)> = self
+            .topology
             .sessions
             .iter()
             .map(|(&client, &epoch)| (epoch, client))
@@ -522,6 +544,7 @@ impl BufferPool {
             );
         }
         let hosts: BTreeSet<u8> = self
+            .topology
             .classes
             .iter()
             .flat_map(|(_, (classes, _))| {
@@ -534,7 +557,7 @@ impl BufferPool {
             let _ = writeln!(text, "layout host {region}");
         }
         for region in named.iter().chain(&hosts) {
-            if let Some(found) = self.regions.get(usize::from(*region)) {
+            if let Some(found) = self.topology.regions.get(usize::from(*region)) {
                 let _ = writeln!(
                     text,
                     "layout region {region} space {} bytes {}",
@@ -567,6 +590,7 @@ impl BufferPool {
             format!("{}.{}", names.of(self.epoch(client), client), owner.0)
         };
         let completed: BTreeMap<String, u64> = self
+            .workload
             .groups
             .iter()
             .filter(|((client, _), _)| self.has_session(*client))
@@ -585,17 +609,18 @@ impl BufferPool {
             Some(false) => "no",
             None => "rolled",
         };
-        for (&client, &epoch) in self.sessions.iter() {
+        for (&client, &epoch) in self.topology.sessions.iter() {
             let name = names.of(self.epoch(client), client);
             lines.push(format!("epoch {name} open trial={}", trial(epoch)));
         }
         let mut closed: BTreeSet<u64> = self
+            .topology
             .trial
             .iter()
             .filter(|(_, is_trial)| **is_trial)
             .map(|(&epoch, _)| epoch)
             .collect();
-        for (_, entry) in self.cache.iter() {
+        for (_, entry) in self.store.cache.iter() {
             for &(_, maker) in &entry.device {
                 if let Some(ep) = maker {
                     closed.insert(ep);
@@ -606,13 +631,13 @@ impl BufferPool {
             }
         }
         for epoch in closed {
-            if !self.sessions.iter().any(|(_, &of)| of == epoch) {
+            if !self.topology.sessions.iter().any(|(_, &of)| of == epoch) {
                 lines.push(format!("epoch e{epoch} closed trial={}", trial(epoch)));
             }
         }
 
         let mut free = Vec::new();
-        for (id, region) in self.regions.iter().enumerate() {
+        for (id, region) in self.topology.regions.iter().enumerate() {
             // An arena's units are free where its ledger holds no range; a unit region's are its
             // free runs.
             let mut runs: Vec<(u32, u32)> = match self.arena_free_units(id as u8) {
@@ -644,15 +669,19 @@ impl BufferPool {
 
         let mut stated_owners = BTreeMap::new();
         for (queue, number) in owners {
-            if !self.has_session(queue.0) || self.owners_find(queue.0, *number).is_some() {
+            if !self.has_session(queue.0) || self.workload.owners_find(queue.0, *number).is_some() {
                 continue;
             }
-            let taken = self.numbers.get(queue).map_or(0, |numbers| numbers.0);
+            let taken = self
+                .workload
+                .numbers
+                .get(queue)
+                .map_or(0, |numbers| numbers.0);
             let is = if number.0 <= taken { "gone" } else { "new" };
             let name = owner_name(queue.0, *number);
             stated_owners.insert(name.clone(), format!("owner {name} {is}"));
         }
-        for ((client, number), owner) in self.owners.iter() {
+        for ((client, number), owner) in self.workload.owners.iter() {
             if !self.has_session(*client) {
                 continue;
             }
@@ -676,23 +705,23 @@ impl BufferPool {
 
         let mut valid = BTreeMap::new();
         let mut note = |bid: BlockId| {
-            let held_in = self.block_valid(bid).memories().unwrap_or(Memories::NONE);
+            let held_in = self.store.valid(bid).memories().unwrap_or(Memories::NONE);
             let memories: Vec<String> = held_in.iter().map(|memory| format!("m{memory}")).collect();
             valid.insert(unit(bid), memories.join(" "));
         };
-        for (_, owner) in self.owners.iter() {
+        for (_, owner) in self.workload.owners.iter() {
             for &(_, held) in owner.tables.first().into_iter().flatten() {
                 note(held.block_id());
             }
         }
-        for (_, group) in self.groups.iter() {
+        for (_, group) in self.workload.groups.iter() {
             for (_, work) in &group.deferred {
                 if let Deferred::Commit { block, .. } = work {
                     note(*block);
                 }
             }
         }
-        for (key, entry) in self.cache.iter() {
+        for (key, entry) in self.store.cache.iter() {
             for &(bid, _) in &entry.device {
                 note(bid);
             }
@@ -767,10 +796,14 @@ impl BufferPool {
                     if copy
                         .reads
                         .first()
-                        .is_some_and(|&bid| self.block_class(bid).is_none()) =>
+                        .is_some_and(|&bid| self.store.class(bid).is_none()) =>
                 {
                     let read0 = copy.reads[0];
-                    let owner = self.owners.iter().find(|(_, owner)| owner.slot == read0);
+                    let owner = self
+                        .workload
+                        .owners
+                        .iter()
+                        .find(|(_, owner)| owner.slot == read0);
                     let owner =
                         owner.map_or("-".to_owned(), |((of, owner), _)| owner_name(*of, *owner));
                     ("save", owner, "-".to_owned(), Memories::NONE)
@@ -809,7 +842,7 @@ impl BufferPool {
             named.join(",")
         };
 
-        for ((client, group), found) in self.groups.iter() {
+        for ((client, group), found) in self.workload.groups.iter() {
             for (stamp, work) in &found.deferred {
                 let at = (*group, *stamp);
                 match work {
@@ -843,8 +876,9 @@ impl BufferPool {
                         ..
                     } => {
                         let copies = self
+                            .workload
                             .copies_find((*queue, *copy))
-                            .map_or(&[][..], |idx| self.copies.val_at(idx).as_slice());
+                            .map_or(&[][..], |idx| self.workload.copies.val_at(idx).as_slice());
                         let after = pending(*client, at, rest);
                         lines.extend(copies.iter().map(|copy| {
                             format!(
@@ -877,12 +911,12 @@ impl BufferPool {
             }
         }
 
-        for (&(client, owner), _) in self.lends.iter() {
-            if self.has_session(client) && self.owners_find(client, owner).is_some() {
+        for (&(client, owner), _) in self.handoffs.lends.iter() {
+            if self.has_session(client) && self.workload.owners_find(client, owner).is_some() {
                 lines.push(format!("lent o={}", owner_name(client, owner)));
             }
         }
-        for ((_, client, owner), blocks) in self.borrows.iter() {
+        for ((_, client, owner), blocks) in self.handoffs.borrows.iter() {
             let held: BTreeSet<String> = blocks.iter().copied().map(&unit).collect();
             lines.push(
                 format!("borrow o={} {}", owner_name(*client, *owner), units(held))
@@ -891,10 +925,10 @@ impl BufferPool {
             );
         }
 
-        for (&task, copies) in self.copies.iter() {
-            let expired = u8::from(self.responses_find(task).is_none());
-            if let Some(iidx) = self.imports_find(task) {
-                let importing = self.imports.val_at(iidx);
+        for (&task, copies) in self.workload.copies.iter() {
+            let expired = u8::from(self.workload.responses_find(task).is_none());
+            if let Some(iidx) = self.handoffs.imports_find(task) {
+                let importing = self.handoffs.imports.val_at(iidx);
                 let mut line = format!("task import o={}", owner_name(task.0.0, importing.owner));
                 let mut reads = BTreeSet::new();
                 for copy in copies {
@@ -1005,20 +1039,27 @@ pub type PlaneOwner = (String, u8, Vec<PlaneOwnerEntry>);
 /// Cache record in a [`PlaneSnapshot`]: `(key_hex, class, device_units, host_unit, remote)`.
 pub type PlaneCacheEntry = (String, u8, Vec<String>, Option<String>, bool);
 
-/// Import copy record in a [`PlaneSnapshot`]: `(class, position, write_unit, read_units)`.
-pub type PlaneImportCopy = (u8, u32, String, Vec<String>);
+/// Import copy record in a [`PlaneSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaneImportCopy {
+    pub class: u8,
+    pub at: u32,
+    pub write: String,
+    pub reads: Vec<String>,
+}
 
 /// In-flight import record in a [`PlaneSnapshot`].
-pub type PlaneImport = (
-    String,
-    String,
-    Option<String>,
-    u32,
-    u64,
-    bool,
-    Option<u64>,
-    Vec<PlaneImportCopy>,
-);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaneImport {
+    pub id: String,
+    pub owner: String,
+    pub endpoint: Option<String>,
+    pub session: u32,
+    pub lender_owner: u64,
+    pub push: bool,
+    pub trace: Option<u64>,
+    pub copies: Vec<PlaneImportCopy>,
+}
 
 /// Snapshot of a [`BufferPool`] for data-plane verification (`plane.rs`), without external crates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1040,13 +1081,14 @@ pub struct PlaneLayout {
 impl BufferPool {
     /// Whether `client` currently has an open session.
     pub fn has_session(&self, client: ClientId) -> bool {
-        self.sessions_find(client).is_some()
+        self.topology.sessions_find(client).is_some()
     }
 
     /// The `completed` word last read for `group` of `client`, if open.
     pub fn group_completed(&self, client: ClientId, group: GroupId) -> Option<u64> {
-        self.groups_find(client, group)
-            .map(|idx| self.groups.val_at(idx).completed)
+        self.workload
+            .groups_find(client, group)
+            .map(|idx| self.workload.groups.val_at(idx).completed)
     }
 
     /// Forces `completed` for `group` of `client` (used to forge an illegal transition).
@@ -1060,9 +1102,9 @@ impl BufferPool {
         group: GroupId,
         value: u64,
     ) -> Result<(), String> {
-        match self.groups_find(client, group) {
+        match self.workload.groups_find(client, group) {
             Some(idx) => {
-                self.groups.val_mut(idx).completed = value;
+                self.workload.groups.val_mut(idx).completed = value;
                 Ok(())
             }
             None => Err("the forged transition's group is not open".to_owned()),
@@ -1071,26 +1113,32 @@ impl BufferPool {
 
     /// Current units in `region`.
     pub fn region_units(&self, region: u8) -> u32 {
-        self.regions[usize::from(region)].units()
+        self.topology.regions[usize::from(region)].units()
     }
 
     /// Whether `epoch` is currently on trial (`Some(true)`), committed (`Some(false)`), or absent.
     pub fn trial_state(&self, epoch: u64) -> Option<bool> {
-        self.trial_find(epoch).map(|idx| *self.trial.val_at(idx))
+        self.topology
+            .trial_find(epoch)
+            .map(|idx| *self.topology.trial.val_at(idx))
     }
 
     /// Whether `task` is an active import task.
     pub fn has_import(&self, task: &((u32, u16), crate::storage::RequestId)) -> bool {
-        self.imports_find(*task).is_some()
+        self.handoffs.imports_find(*task).is_some()
     }
 
     /// Whether `task` is an import whose executor was lost: answered, it holds its copies until
     /// its end.
     pub fn lost_import(&self, task: &((u32, u16), crate::storage::RequestId)) -> bool {
-        self.imports_find(*task).is_none()
-            && self.copies_find(*task).is_some_and(|idx| {
+        self.handoffs.imports_find(*task).is_none()
+            && self.workload.copies_find(*task).is_some_and(|idx| {
                 matches!(
-                    self.copies.val_at(idx).first().map(|copy| &copy.to),
+                    self.workload
+                        .copies
+                        .val_at(idx)
+                        .first()
+                        .map(|copy| &copy.to),
                     Some(Target::Import { .. })
                 )
             })
@@ -1100,7 +1148,7 @@ impl BufferPool {
     /// tasks (`tasks == true`, including empty imports).
     pub fn in_flight(&self, tasks: bool) -> Vec<((u32, u16), crate::storage::RequestId)> {
         let of_kind = |id: &((u32, u16), crate::storage::RequestId), copies: &Vec<Copy>| {
-            let import = self.imports_find(*id).is_some();
+            let import = self.handoffs.imports_find(*id).is_some();
             if tasks {
                 import || copies.first().is_some_and(|copy| copy.deadline.is_some())
             } else {
@@ -1108,6 +1156,7 @@ impl BufferPool {
             }
         };
         let mut found: Vec<_> = self
+            .workload
             .copies
             .iter()
             .filter(|(id, copies)| of_kind(id, copies))
@@ -1129,17 +1178,17 @@ impl BufferPool {
                 })
             )
         };
-        self.copies.iter().any(|(_, copies)| tier(copies))
+        self.workload.copies.iter().any(|(_, copies)| tier(copies))
     }
 
     /// Appends each region's returned-row order to `identity`.
     pub fn append_returned_rows(&self, identity: &mut String) {
-        for (id, region) in self.regions.iter().enumerate() {
+        for (id, region) in self.topology.regions.iter().enumerate() {
             let _ = write!(identity, "\n# rows {id} {:?}", region.returned());
         }
     }
 
-    /// Numbers a memory name into `self.memories` for small-configuration verification setup.
+    /// Numbers a memory name into `self.topology.memories` for small-configuration verification setup.
     pub fn number_memory_for_verification(
         &mut self,
         memory: (String, Option<u32>),
@@ -1156,7 +1205,7 @@ impl BufferPool {
     /// Returns a pure-Rust snapshot of owners, cache, lends, and imports for data-plane checking.
     pub fn plane_snapshot(&self) -> PlaneSnapshot {
         let mut owners = Vec::new();
-        for ((client, number), owner) in self.owners.iter() {
+        for ((client, number), owner) in self.workload.owners.iter() {
             let mut table = Vec::new();
             for (class, held) in owner.tables.iter().enumerate() {
                 for &(position, entry) in held {
@@ -1171,7 +1220,7 @@ impl BufferPool {
             owners.push((format!("{client}.{}", number.0), owner.group.0, table));
         }
         let mut cache = Vec::new();
-        for (key, entry) in self.cache.iter() {
+        for (key, entry) in self.store.cache.iter() {
             let device: Vec<String> = entry
                 .device
                 .iter()
@@ -1181,16 +1230,18 @@ impl BufferPool {
             cache.push((key.hex(), entry.class, device, host, entry.remote));
         }
         let lends = self
+            .handoffs
             .lends
             .iter()
             .map(|(&(client, owner), &(end, _))| (format!("{client}.{}", owner.0), end))
             .collect();
         let mut imports = Vec::new();
-        for (&(queue, request), importing) in self.imports.iter() {
+        for (&(queue, request), importing) in self.handoffs.imports.iter() {
             let copies = self
+                .workload
                 .copies_find((queue, request))
                 .into_iter()
-                .flat_map(|idx| self.copies.val_at(idx).iter())
+                .flat_map(|idx| self.workload.copies.val_at(idx).iter())
                 .filter_map(|copy| match copy.to {
                     Target::Import { class, at, .. } => {
                         let reads: Vec<String> = copy
@@ -1198,21 +1249,26 @@ impl BufferPool {
                             .iter()
                             .map(|&bid| self.block_unit_str(bid))
                             .collect();
-                        Some((class, at, self.block_unit_str(copy.write), reads))
+                        Some(PlaneImportCopy {
+                            class,
+                            at,
+                            write: self.block_unit_str(copy.write),
+                            reads,
+                        })
                     }
                     _ => None,
                 })
                 .collect();
-            imports.push((
-                format!("{}.{}.{}", queue.0, queue.1, request.0),
-                format!("{}.{}", queue.0, importing.owner.0),
-                importing.lender.endpoint.clone(),
-                importing.lender.session,
-                importing.lender.owner.0,
-                importing.push,
-                self.traces_get((queue, request)),
+            imports.push(PlaneImport {
+                id: format!("{}.{}.{}", queue.0, queue.1, request.0),
+                owner: format!("{}.{}", queue.0, importing.owner.0),
+                endpoint: importing.lender.endpoint.clone(),
+                session: importing.lender.session,
+                lender_owner: importing.lender.owner.0,
+                push: importing.push,
+                trace: self.handoffs.traces_get((queue, request)),
                 copies,
-            ));
+            });
         }
         PlaneSnapshot {
             owners,
@@ -1225,15 +1281,18 @@ impl BufferPool {
     /// Returns a pure-Rust layout snapshot of sessions, groups, and regions for data-plane checking.
     pub fn plane_layout_snapshot(&self) -> PlaneLayout {
         let sessions = self
+            .topology
             .sessions
             .iter()
             .map(|(&client, &epoch)| (client.to_string(), epoch))
             .collect();
         let groups = self
+            .workload
             .groups
             .iter()
             .map(|((client, group), found)| {
                 let memory = self
+                    .topology
                     .memories
                     .get(usize::from(found.memory))
                     .map_or_else(String::new, |(name, _)| name.clone());
@@ -1241,11 +1300,12 @@ impl BufferPool {
             })
             .collect();
         let regions = self
+            .topology
             .regions
             .iter()
             .enumerate()
             .map(|(number, region)| {
-                let space = self.spaces.get(usize::from(region.space)).cloned();
+                let space = self.topology.spaces.get(usize::from(region.space)).cloned();
                 (
                     number,
                     region.name.clone(),

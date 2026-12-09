@@ -251,7 +251,8 @@ pub enum ConnectionFault {
     ConnectionNotOpen(ConnId),
     /// Engine-side operation arrived while no engine is alive.
     EngineNotAlive,
-    /// `AcceptStart` requested while an accept call is already in flight on this connection.
+    /// `AcceptStart` requested while an accept call is already in flight on this connection,
+    /// or `DaemonExecStart` requested while an accept call on this connection has not settled.
     AcceptAlreadyInFlight(ConnId),
     /// `AcceptStart` offered no byte the handler has not peeked (zero bytes, or no more than its
     /// peek offset), or `AcceptCommit` consumed zero bytes.
@@ -292,7 +293,8 @@ pub enum ConnectionFault {
     NothingPendingToWrite(ConnId),
     /// `DaemonExecStart` while already execing.
     AlreadyExecing,
-    /// `DaemonExecFinish` or `DaemonExecCancel` while not execing.
+    /// `DaemonExecFinish`, `DaemonExecCancel`, or `snapshot` while not execing (or with a
+    /// mismatched `exec_count`).
     NotExecing,
     /// `Take` while the intake is stopped for an exec.
     IntakeStopped,
@@ -310,6 +312,8 @@ pub enum ConnectionFault {
     TooManyDials,
     /// `RestartEngine` while engine is already alive.
     EngineAlreadyAlive,
+    /// `Connections::restore` rejected a malformed or invariant-violating [`HandoffSnapshot`].
+    CorruptSnapshot(&'static str),
 }
 
 /// Every input that drives [`Connections`], matching the actions of `Connections.tla`.
@@ -694,6 +698,12 @@ impl Finishing {
 }
 
 impl Cancelled {
+    pub closed spec fn spec_exec_count(&self) -> u64 {
+        self.exec_count
+    }
+}
+
+impl Handover {
     pub closed spec fn spec_exec_count(&self) -> u64 {
         self.exec_count
     }
@@ -1091,9 +1101,10 @@ impl Connections {
     /// with their ghost histories.
     pub closed spec fn spec_inv(&self) -> bool {
         &&& self.outputs.wf()
-        // C4: while an exec hands the machine over, every connection taken was accepted and
-        // every dial settled.
-        &&& (self.execing ==> (!self.intake_open && self.taking == 0 && self.dialing == 0))
+        // C4: while an exec hands the machine over, every connection taken was accepted, every
+        // dial settled, and no accept call or peeked frame remains active.
+        &&& (self.execing ==> (!self.intake_open && self.taking == 0 && self.dialing == 0
+            && self.accept_flight@.len() == 0))
         &&& listeners_sorted(self.listeners@)
         &&& entries_sorted(self.connections@)
         &&& ranges_wf(self.closed_ranges@)
@@ -1144,8 +1155,15 @@ impl Connections {
             self.spec_execing()
                 ==> (!self.spec_intake_open()
                     && self.spec_taking() == 0
-                    && self.spec_dialing() == 0),
+                    && self.spec_dialing() == 0
+                    && forall|c: ConnId|
+                        self.spec_flight(c).is_none() && self.spec_peek_off(c) == 0),
     {
+        if self.execing {
+            assert forall|c: ConnId| !entries_to_map(self.accept_flight@).dom().contains(c) by {
+                lemma_entries_map_absent(self.accept_flight@, c);
+            };
+        }
     }
 
     /// Helper: daemon durable connection/buffer state of connection `c` is identical.
@@ -1556,6 +1574,7 @@ impl fmt::Display for ConnectionFault {
             Self::NoDial => f.write_str("a dial was settled with none outstanding"),
             Self::TooManyDials => f.write_str("too many dials are outstanding"),
             Self::EngineAlreadyAlive => f.write_str("engine is already alive"),
+            Self::CorruptSnapshot(msg) => write!(f, "corrupt handoff snapshot: {msg}"),
         }
     }
 }

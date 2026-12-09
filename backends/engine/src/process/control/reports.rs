@@ -620,7 +620,7 @@ impl MainProcess {
     }
 
     /// `HoldSanitizer`: pauses on-demand sanitizer launches while an epoch update prepares, or
-    /// releases the hold, delegating hold state to [`hlse_core::updater::sanitizer::SanitizerMachine`].
+    /// releases the hold, delegating hold state to [`hlse_core::sanitizer::SanitizerMachine`].
     /// Because the sanitizer launches on-demand with orderly userspace teardown (zero resident
     /// idle GPU contexts), steady-state holds complete immediately with zero serving stall; any
     /// in-flight verification drains through orderly teardown before returning.

@@ -821,16 +821,16 @@ fn explicit_full_wave_limit_lends_all_running_requests_in_one_wave() {
         queue_depth: 2,
         call_window: 2,
     };
-    let mut s = Serving::try_new(
-        1,
+    let mut s = Serving::try_new(ServingConfig {
+        groups: 1,
         budget,
-        1000,
-        B,
-        64,
-        16,
-        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-        Vec::new(),
-    )
+        stall: 1000,
+        block_size: B,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        snapshots: Vec::new(),
+    })
     .expect("valid parameters");
     for request in 1..=16 {
         let out = arrive(&mut s, request, &[1, 2, 3, 4, 5], 16);

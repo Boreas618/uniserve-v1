@@ -16,16 +16,21 @@ use vstd::prelude::*;
 
 use crate::collections::{DenseMap, FifoQueue, TableKey};
 use crate::key::Key;
-use crate::storage::{Class, Completion, GroupId, Location, Medium, OwnerId, RequestId, Segments};
+use crate::storage::{Class, Completion, GroupId, OwnerId, RequestId, Segments};
+#[cfg(verus_keep_ghost)]
+use crate::storage::{Location, Medium};
 
 #[cfg(verus_keep_ghost)]
-use super::arena::ledger_state;
-pub use super::arena::{ArenaSnapshot, LedgerSnapshot};
-use super::arena::{Arenas, LedgerState};
+use super::Validity;
+use super::arena::{Arenas, LedgerSnapshot};
+#[cfg(verus_keep_ghost)]
+use super::arena::{LedgerState, ledger_state};
 #[cfg(verus_keep_ghost)]
 use super::blocks_disjoint;
 use super::lends::Import;
-use super::machine::{Output, SpanEvent};
+use super::machine::Output;
+#[cfg(verus_keep_ghost)]
+use super::machine::SpanEvent;
 use super::pages::{Continuation, PageTable, Placing, UnpublishedItem, UnpublishedKey};
 use super::region::{Region, Run, runs_overlap};
 #[cfg(verus_keep_ghost)]
@@ -35,7 +40,7 @@ use super::util::push_u64;
 use super::util::{range_end_spec, ranges_wf};
 use super::{
     Block, BlockId, BufferPool, ClientId, Copy, Deferred, Entry, Group, Held, ImportSourceKey,
-    ImportSourceTuple, LedgerId, Memories, Owner, QueueId, Validity,
+    LedgerId, Memories, Owner, QueueId,
 };
 
 /// The snapshot formats this build reads, of which it writes the newest.
@@ -73,7 +78,7 @@ pub struct Snapshot {
     /// Each lend as `((session, owner), (end_of_lease, queue_pair_index))`.
     pub(crate) lends: Vec<((ClientId, OwnerId), (u64, u16))>,
     pub(crate) imports: Vec<((QueueId, RequestId), Import)>,
-    pub(crate) imported_sources: Vec<(ImportSourceTuple, BlockId)>,
+    pub(crate) imported_sources: Vec<(ImportSourceKey, BlockId)>,
     pub(crate) next_block_uid: u64,
     pub(crate) borrows: Vec<((u64, ClientId, OwnerId), Vec<BlockId>)>,
     /// The ledger of every queue pair that owns arenas.
@@ -98,8 +103,8 @@ pub struct Snapshot {
 // -------------------------------------------------------------------------
 
 /// What a region is, without the count the pool derives from its runs (`free_units`).
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
-pub ghost struct RegionState {
+#[cfg(verus_keep_ghost)]
+pub(crate) ghost struct RegionState {
     pub(crate) id: u8,
     pub(crate) name: Seq<char>,
     pub(crate) tier: Medium,
@@ -117,8 +122,8 @@ pub ghost struct RegionState {
 
 /// What a block is, without the counts the pool derives from its holders (`cached`, `owned`,
 /// `refs`).
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
-pub ghost struct BlockState {
+#[cfg(verus_keep_ghost)]
+pub(crate) ghost struct BlockState {
     pub(crate) class: Option<u8>,
     pub(crate) runs: Seq<Run>,
     pub(crate) paged: Option<(LedgerId, u8, usize, Seq<Location>)>,
@@ -132,8 +137,8 @@ pub ghost struct BlockState {
 /// pool derives from its holders (`cached`, `owned`, `refs`, `free_units`) and without the
 /// arena's free list. It is the abstraction a restart in place hands over: a snapshot states it
 /// ([`Snapshot::state`]) and [`BufferPool::from_snapshot`] restores it.
-#[cfg_attr(not(verus_keep_ghost), allow(dead_code))]
-pub ghost struct PoolState {
+#[cfg(verus_keep_ghost)]
+pub(crate) ghost struct PoolState {
     pub(crate) classes: Map<ClientId, (Vec<Class>, u8)>,
     pub(crate) regions: Seq<RegionState>,
     pub(crate) spaces: Seq<String>,
@@ -272,7 +277,7 @@ pub(crate) open spec fn snapshot_ledgers_pairs(
 impl Snapshot {
     /// The state the snapshot states. A snapshot holds no trace ids of imports, no span events,
     /// and no control responses: those parts of its state are empty.
-    pub open(crate) spec fn state(&self) -> PoolState {
+    pub(crate) open spec fn state(&self) -> PoolState {
         PoolState {
             classes: pairs_map(self.classes@),
             regions: regions_state(self.regions@),
@@ -297,7 +302,7 @@ impl Snapshot {
             holds: pairs_map(self.holds@),
             lends: pairs_map(self.lends@),
             imports: pairs_map(self.imports@),
-            imported_sources: pairs_map(snapshot_imported_pairs(self.imported_sources@)),
+            imported_sources: pairs_map(self.imported_sources@),
             next_block_uid: self.next_block_uid,
             borrows: pairs_map(self.borrows@),
             traces: Map::empty(),
@@ -316,92 +321,92 @@ impl Snapshot {
 
 impl BufferPool {
     /// The pool's [`PoolState`].
-    pub open(crate) spec fn state(&self) -> PoolState {
+    pub(crate) open spec fn state(&self) -> PoolState {
         PoolState {
-            classes: self.classes.map_view(),
-            regions: regions_state(self.regions@),
-            spaces: self.spaces@,
-            memories: self.memories@,
-            quota: self.quota@,
-            segments: self.segments@,
-            blocks: blocks_state(self.blocks@),
-            cache: self.cache.map_view(),
-            owners: self.owners.map_view(),
-            groups: self.groups.map_view(),
-            copies: self.copies.map_view(),
-            responses: self.responses.map_view(),
-            sessions: self.sessions.map_view(),
-            trial: self.trial.map_view(),
-            numbers: self.numbers.map_view(),
-            limits: self.limits,
-            now: self.now,
-            completions: self.completions.view(),
-            started: self.started.view(),
-            stopped: self.stopped.view(),
-            holds: self.holds.map_view(),
-            lends: self.lends.map_view(),
-            imports: self.imports.map_view(),
-            imported_sources: self.imported_sources.map_view(),
-            next_block_uid: self.next_block_uid,
-            borrows: self.borrows.map_view(),
-            traces: self.traces.map_view(),
-            spans: self.spans.view(),
-            responses_out: self.responses_out.view(),
-            ledgers: ledgers_state(self.ledgers.map_view()),
-            placing: self.placing.map_view(),
-            places: self.places.map_view(),
-            next_set: self.next_set,
-            dual_borrowed: self.dual_borrowed@,
-            mapped: self.mapped.map_view(),
-            unpublished: self.unpublished.map_view(),
+            classes: self.topology.classes.map_view(),
+            regions: regions_state(self.topology.regions@),
+            spaces: self.topology.spaces@,
+            memories: self.topology.memories@,
+            quota: self.topology.quota@,
+            segments: self.topology.segments@,
+            blocks: blocks_state(self.store.blocks@),
+            cache: self.store.cache.map_view(),
+            owners: self.workload.owners.map_view(),
+            groups: self.workload.groups.map_view(),
+            copies: self.workload.copies.map_view(),
+            responses: self.workload.responses.map_view(),
+            sessions: self.topology.sessions.map_view(),
+            trial: self.topology.trial.map_view(),
+            numbers: self.workload.numbers.map_view(),
+            limits: self.workload.limits,
+            now: self.workload.now,
+            completions: self.outbox.completions.view(),
+            started: self.outbox.started.view(),
+            stopped: self.outbox.stopped.view(),
+            holds: self.store.holds.map_view(),
+            lends: self.handoffs.lends.map_view(),
+            imports: self.handoffs.imports.map_view(),
+            imported_sources: self.handoffs.imported_sources.map_view(),
+            next_block_uid: self.store.next_block_uid,
+            borrows: self.handoffs.borrows.map_view(),
+            traces: self.handoffs.traces.map_view(),
+            spans: self.outbox.spans.view(),
+            responses_out: self.outbox.responses_out.view(),
+            ledgers: ledgers_state(self.paging.ledgers.map_view()),
+            placing: self.paging.placing.map_view(),
+            places: self.paging.places.map_view(),
+            next_set: self.paging.next_set,
+            dual_borrowed: self.topology.dual_borrowed@,
+            mapped: self.topology.mapped.map_view(),
+            unpublished: self.paging.unpublished.map_view(),
         }
     }
 
     /// Two pools that differ at most in the counts derived from their holders have the same
     /// state.
     pub open(crate) spec fn same_state_as(&self, other: &BufferPool) -> bool {
-        &&& blocks_state(self.blocks@) == blocks_state(other.blocks@)
+        &&& blocks_state(self.store.blocks@) == blocks_state(other.store.blocks@)
         &&& self.same_but_blocks(other)
     }
 
     /// Two pools that have the same state but for their blocks', of which they hold as many.
     pub open(crate) spec fn same_but_blocks(&self, other: &BufferPool) -> bool {
-        &&& self.blocks@.len() == other.blocks@.len()
-        &&& regions_state(self.regions@) == regions_state(other.regions@)
-        &&& self.classes == other.classes
-        &&& self.spaces == other.spaces
-        &&& self.memories == other.memories
-        &&& self.quota == other.quota
-        &&& self.segments == other.segments
-        &&& self.cache == other.cache
-        &&& self.owners == other.owners
-        &&& self.groups == other.groups
-        &&& self.copies == other.copies
-        &&& self.responses == other.responses
-        &&& self.sessions == other.sessions
-        &&& self.trial == other.trial
-        &&& self.numbers == other.numbers
-        &&& self.limits == other.limits
-        &&& self.now == other.now
-        &&& self.completions == other.completions
-        &&& self.started == other.started
-        &&& self.stopped == other.stopped
-        &&& self.holds == other.holds
-        &&& self.lends == other.lends
-        &&& self.imports == other.imports
-        &&& self.imported_sources == other.imported_sources
-        &&& self.next_block_uid == other.next_block_uid
-        &&& self.borrows == other.borrows
-        &&& self.traces == other.traces
-        &&& self.spans == other.spans
-        &&& self.responses_out == other.responses_out
-        &&& self.ledgers == other.ledgers
-        &&& self.placing == other.placing
-        &&& self.places == other.places
-        &&& self.next_set == other.next_set
-        &&& self.dual_borrowed == other.dual_borrowed
-        &&& self.mapped == other.mapped
-        &&& self.unpublished == other.unpublished
+        &&& self.store.blocks@.len() == other.store.blocks@.len()
+        &&& regions_state(self.topology.regions@) == regions_state(other.topology.regions@)
+        &&& self.topology.classes == other.topology.classes
+        &&& self.topology.spaces == other.topology.spaces
+        &&& self.topology.memories == other.topology.memories
+        &&& self.topology.quota == other.topology.quota
+        &&& self.topology.segments == other.topology.segments
+        &&& self.store.cache == other.store.cache
+        &&& self.workload.owners == other.workload.owners
+        &&& self.workload.groups == other.workload.groups
+        &&& self.workload.copies == other.workload.copies
+        &&& self.workload.responses == other.workload.responses
+        &&& self.topology.sessions == other.topology.sessions
+        &&& self.topology.trial == other.topology.trial
+        &&& self.workload.numbers == other.workload.numbers
+        &&& self.workload.limits == other.workload.limits
+        &&& self.workload.now == other.workload.now
+        &&& self.outbox.completions == other.outbox.completions
+        &&& self.outbox.started == other.outbox.started
+        &&& self.outbox.stopped == other.outbox.stopped
+        &&& self.store.holds == other.store.holds
+        &&& self.handoffs.lends == other.handoffs.lends
+        &&& self.handoffs.imports == other.handoffs.imports
+        &&& self.handoffs.imported_sources == other.handoffs.imported_sources
+        &&& self.store.next_block_uid == other.store.next_block_uid
+        &&& self.handoffs.borrows == other.handoffs.borrows
+        &&& self.handoffs.traces == other.handoffs.traces
+        &&& self.outbox.spans == other.outbox.spans
+        &&& self.outbox.responses_out == other.outbox.responses_out
+        &&& self.paging.ledgers == other.paging.ledgers
+        &&& self.paging.placing == other.paging.placing
+        &&& self.paging.places == other.paging.places
+        &&& self.paging.next_set == other.paging.next_set
+        &&& self.topology.dual_borrowed == other.topology.dual_borrowed
+        &&& self.topology.mapped == other.topology.mapped
+        &&& self.paging.unpublished == other.paging.unpublished
     }
 }
 
@@ -412,7 +417,7 @@ pub open(crate) spec fn same_state(a: BufferPool, b: BufferPool) -> bool {
 }
 
 /// Pools of the same state but for derived counts state the same [`PoolState`].
-pub proof fn lemma_same_state(a: BufferPool, b: BufferPool)
+pub(crate) proof fn lemma_same_state(a: BufferPool, b: BufferPool)
     requires
         same_state(a, b),
     ensures
@@ -817,45 +822,6 @@ fn check_block_list_pairs<K>(pairs: &Vec<(K, Vec<BlockId>)>, num_blocks: usize) 
     Ok(())
 }
 
-/// Converts raw snapshot `(ImportSourceTuple, BlockId)` pairs into `(ImportSourceKey, BlockId)`.
-pub(crate) open spec fn snapshot_imported_pairs(
-    pairs: Seq<(ImportSourceTuple, BlockId)>,
-) -> Seq<(ImportSourceKey, BlockId)> {
-    Seq::new(
-        pairs.len(),
-        |i: int| (ImportSourceKey::from_tuple_spec(pairs[i].0), pairs[i].1),
-    )
-}
-
-/// Builds `imported_sources` from raw snapshot tuple pairs.
-fn imported_sources_from_tuples(
-    pairs: Vec<(ImportSourceTuple, BlockId)>,
-) -> (res: DenseMap<ImportSourceKey, BlockId>)
-    ensures
-        res.wf(),
-        res.map_view() == pairs_map(snapshot_imported_pairs(pairs@)),
-{
-    let mut converted: Vec<(ImportSourceKey, BlockId)> = Vec::with_capacity(pairs.len());
-    let mut i: usize = 0;
-    while i < pairs.len()
-        invariant
-            0 <= i <= pairs@.len(),
-            converted@.len() == i,
-            forall|j: int| 0 <= j < i ==>
-                #[trigger] converted@[j]
-                    == (ImportSourceKey::from_tuple_spec(pairs@[j].0), pairs@[j].1),
-        decreases pairs@.len() - i,
-    {
-        let (t, bid) = pairs[i];
-        converted.push((ImportSourceKey::from_tuple(t), bid));
-        i = i + 1;
-    }
-    proof {
-        assert(converted@ =~= snapshot_imported_pairs(pairs@));
-    }
-    pairs_into_map(converted)
-}
-
 /// Builds the O(1) reverse index `BlockId -> ImportSourceKey` from `imported_sources`,
 /// failing if two distinct keys reference the same block (which violates `imp <= 1`).
 fn build_imported_by_block(
@@ -975,7 +941,7 @@ fn build_imported_by_block(
 
 /// Validates every block id in `imported_sources` lies in `0..num_blocks`.
 fn check_imported_sources(
-    pairs: &Vec<(ImportSourceTuple, BlockId)>,
+    pairs: &Vec<(ImportSourceKey, BlockId)>,
     num_blocks: usize,
 ) -> Result<(), String> {
     let mut i: usize = 0;
@@ -1787,7 +1753,7 @@ impl BufferPool {
     /// Fails if the snapshot names a block it does not hold, holds a block with no holder,
     /// numbers more regions or memories than a pool does, contains an ill-formed region, quota,
     /// ledger or owner table, or has blocks whose runs leave their regions or share units.
-    pub fn from_snapshot(snapshot: Snapshot) -> (res: Result<Self, String>)
+    pub(crate) fn from_snapshot(snapshot: Snapshot) -> (res: Result<Self, String>)
         ensures
             match res {
                 Ok(pool) => pool.safe_inv() && pool.state() == snapshot.state(),
@@ -1911,21 +1877,7 @@ impl BufferPool {
                 if raw_region.id as usize != r {
                     return Err(no_region(r));
                 }
-                let region = match Region::from_snapshot(
-                    raw_region.id,
-                    raw_region.name,
-                    raw_region.tier,
-                    raw_region.space,
-                    raw_region.unit_bytes,
-                    raw_region.part_bytes,
-                    raw_region.memory,
-                    raw_region.closed,
-                    raw_region.free,
-                    raw_region.outside,
-                    raw_region.units,
-                    raw_region.span,
-                    raw_region.returned,
-                ) {
+                let region = match Region::from_snapshot(raw_region) {
                     Some(region) => region,
                     None => return Err(no_region(r)),
                 };
@@ -2009,7 +1961,7 @@ impl BufferPool {
         let holds = pairs_into_map(raw_holds);
         let lends = pairs_into_map(raw_lends);
         let imports = pairs_into_map(raw_imports);
-        let imported_sources = imported_sources_from_tuples(raw_imported_sources);
+        let imported_sources = pairs_into_map(raw_imported_sources);
         let imported_by_block = build_imported_by_block(&imported_sources)?;
         let borrows = pairs_into_map(raw_borrows);
         let ledgers = ledgers_from_snapshot(&raw_ledgers)?;
@@ -2037,61 +1989,73 @@ impl BufferPool {
         let stopped = vec_into_queue(raw_stopped);
 
         let mut pool = Self {
-            blocks,
-            free_blocks: Vec::new(),
-            classes,
-            regions,
-            spaces: raw_spaces,
-            memories: raw_memories,
-            quota: raw_quota,
-            segments: raw_segments,
-            cache,
-            owners,
-            groups,
-            copies,
-            responses,
-            sessions,
-            trial,
-            numbers,
-            limits: raw_limits,
-            now: raw_now,
-            completions,
-            started,
-            stopped,
-            holds,
-            lends,
-            imports,
-            imported_sources,
-            imported_by_block,
-            next_block_uid: raw_next_block_uid,
-            borrows,
-            ledgers,
-            dirty_ledgers,
-            placing,
-            places,
-            next_set: raw_next_set,
-            dual_borrowed: raw_dual_borrowed,
-            mapped,
-            unpublished,
-            asked: FifoQueue::new(),
-            active_maintenance: None,
-            pending_maintenance: FifoQueue::new(),
-            spans: FifoQueue::new(),
-            responses_out: FifoQueue::new(),
-            traces: DenseMap::new(),
-            ghost_held: Ghost(super::held_empty()),
-            ghost_priv: Ghost(super::held_empty()),
-            ghost_commit: Ghost(super::held_empty()),
-            ghost_closing: Ghost(None),
+            store: super::blocks::BlockStore {
+                blocks,
+                free_blocks: Vec::new(),
+                next_block_uid: raw_next_block_uid,
+                cache,
+                holds,
+            },
+            topology: super::topology::Topology {
+                regions,
+                spaces: raw_spaces,
+                memories: raw_memories,
+                quota: raw_quota,
+                segments: raw_segments,
+                dual_borrowed: raw_dual_borrowed,
+                mapped,
+                classes,
+                sessions,
+                trial,
+            },
+            workload: super::workload::Workload {
+                owners,
+                groups,
+                numbers,
+                copies,
+                responses,
+                limits: raw_limits,
+                now: raw_now,
+                active_maintenance: None,
+                pending_maintenance: FifoQueue::new(),
+            },
+            handoffs: super::handoffs::Handoffs {
+                lends,
+                imports,
+                imported_sources,
+                imported_by_block,
+                borrows,
+                traces: DenseMap::new(),
+            },
+            paging: super::pages::Paging {
+                ledgers,
+                dirty_ledgers,
+                placing,
+                places,
+                next_set: raw_next_set,
+                unpublished,
+            },
+            outbox: super::outbox::Outbox {
+                completions,
+                started,
+                stopped,
+                spans: FifoQueue::new(),
+                asked: FifoQueue::new(),
+                responses_out: FifoQueue::new(),
+            },
+            _ghost_held: Ghost(super::held_empty()),
+            _ghost_priv: Ghost(super::held_empty()),
+            _ghost_commit: Ghost(super::held_empty()),
+            _ghost_closing: Ghost(None),
         };
         proof {
             reveal(super::pending_maintenance_wf);
             reveal(super::dirty_ledgers_wf);
             assert(pool.state() == snap_state);
             assert(pool.struct_inv());
-            assert(super::ghost_held_empty_map(pool.ghost_held@));
-            assert(super::ghost_held_empty_map(pool.ghost_priv@));
-            assert(super::ghost_held_empty_map(pool.ghost_commit@));
+            assert(super::ghost_held_empty_map(pool._ghost_held@));
+            assert(super::ghost_held_empty_map(pool._ghost_priv@));
+            assert(super::ghost_held_empty_map(pool._ghost_commit@));
         }
         let ghost restored = pool;
         pool.recount()?;
@@ -2119,6 +2083,7 @@ impl BufferPool {
         let mut blocks: Vec<Block> = Vec::with_capacity(held.len());
         for (number, &(bid, _, _)) in held.iter().enumerate() {
             let block = self
+                .store
                 .blocks
                 .get(bid)
                 .and_then(|slot| slot.as_ref())
@@ -2151,8 +2116,8 @@ impl BufferPool {
                 .ok_or_else(|| "a holder holds a block the pool does not list".to_owned())
         };
 
-        let mut cache = Vec::with_capacity(self.cache.len());
-        for (key, entry) in self.cache.iter() {
+        let mut cache = Vec::with_capacity(self.store.cache.len());
+        for (key, entry) in self.store.cache.iter() {
             let mut device = Vec::with_capacity(entry.device.len());
             for &(bid, maker) in &entry.device {
                 device.push((remap(bid)?, maker));
@@ -2174,8 +2139,8 @@ impl BufferPool {
         }
         cache.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0));
 
-        let mut owners = Vec::with_capacity(self.owners.len());
-        for (&key, found) in self.owners.iter() {
+        let mut owners = Vec::with_capacity(self.workload.owners.len());
+        for (&key, found) in self.workload.owners.iter() {
             let mut tables = Vec::with_capacity(found.tables.len());
             for table in &found.tables {
                 let mut remapped = Vec::with_capacity(table.len());
@@ -2200,8 +2165,8 @@ impl BufferPool {
         }
         owners.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut groups = Vec::with_capacity(self.groups.len());
-        for (&key, found) in self.groups.iter() {
+        let mut groups = Vec::with_capacity(self.workload.groups.len());
+        for (&key, found) in self.workload.groups.iter() {
             let mut deferred = Vec::with_capacity(found.deferred.len());
             for (stamp, work) in &found.deferred {
                 let remapped_work = match work {
@@ -2298,8 +2263,8 @@ impl BufferPool {
         }
         groups.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut copies = Vec::with_capacity(self.copies.len());
-        for (&key, found) in self.copies.iter() {
+        let mut copies = Vec::with_capacity(self.workload.copies.len());
+        for (&key, found) in self.workload.copies.iter() {
             let mut mapped = Vec::with_capacity(found.len());
             for cp in found {
                 let mut reads = Vec::with_capacity(cp.reads.len());
@@ -2319,8 +2284,8 @@ impl BufferPool {
         }
         copies.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut holds = Vec::with_capacity(self.holds.len());
-        for (&holder, blks) in self.holds.iter() {
+        let mut holds = Vec::with_capacity(self.store.holds.len());
+        for (&holder, blks) in self.store.holds.iter() {
             let mut mapped = Vec::with_capacity(blks.len());
             for &bid in blks {
                 mapped.push(remap(bid)?);
@@ -2329,8 +2294,8 @@ impl BufferPool {
         }
         holds.sort_unstable_by_key(|&(h, _)| h);
 
-        let mut borrows = Vec::with_capacity(self.borrows.len());
-        for (&key, blks) in self.borrows.iter() {
+        let mut borrows = Vec::with_capacity(self.handoffs.borrows.len());
+        for (&key, blks) in self.handoffs.borrows.iter() {
             let mut mapped = Vec::with_capacity(blks.len());
             for &bid in blks {
                 mapped.push(remap(bid)?);
@@ -2342,20 +2307,20 @@ impl BufferPool {
         // The allocators' questions and moves are tokens the backend takes as they leave: a
         // snapshot is made once it took them, and states the questions and moves open in the
         // ledgers.
-        if self.asked.iter().next().is_some() {
+        if self.outbox.asked.iter().next().is_some() {
             return Err("outputs for the backend wait to be taken".to_owned());
         }
-        if self.responses_out.iter().next().is_some() {
+        if self.outbox.responses_out.iter().next().is_some() {
             return Err("control responses wait to be taken".to_owned());
         }
-        if self.spans.iter().next().is_some() {
+        if self.outbox.spans.iter().next().is_some() {
             return Err("span events wait to be taken".to_owned());
         }
         if self.has_pending_maintenance() {
             return Err("maintenance work waits to finish".to_owned());
         }
-        let mut ledgers = Vec::with_capacity(self.ledgers.len());
-        for (name, ledger) in self.ledgers.iter() {
+        let mut ledgers = Vec::with_capacity(self.paging.ledgers.len());
+        for (name, ledger) in self.paging.ledgers.iter() {
             let snap = ledger
                 .stated(name.1)
                 .ok_or_else(|| "a ledger's outputs wait to be taken".to_owned())?;
@@ -2363,8 +2328,8 @@ impl BufferPool {
         }
         ledgers.sort_unstable_by_key(|l| (l.owner, l.tag));
 
-        let mut placing = Vec::with_capacity(self.placing.len());
-        for (&set, waiting) in self.placing.iter() {
+        let mut placing = Vec::with_capacity(self.paging.placing.len());
+        for (&set, waiting) in self.paging.placing.iter() {
             let mut remapped_blocks = Vec::with_capacity(waiting.blocks.len());
             for &(bid, class, position, count) in &waiting.blocks {
                 remapped_blocks.push((remap(bid)?, class, position, count));
@@ -2388,24 +2353,27 @@ impl BufferPool {
         }
         placing.sort_unstable_by_key(|(set, _)| *set);
 
-        let mut places = Vec::with_capacity(self.places.len());
-        for (&place, &bid) in self.places.iter() {
+        let mut places = Vec::with_capacity(self.paging.places.len());
+        for (&place, &bid) in self.paging.places.iter() {
             places.push((place, remap(bid as BlockId)? as u64));
         }
         places.sort_unstable_by_key(|(place, _)| *place);
 
         let mut lends: Vec<((ClientId, OwnerId), (u64, u16))> =
-            self.lends.iter().map(|(&k, &v)| (k, v)).collect();
+            self.handoffs.lends.iter().map(|(&k, &v)| (k, v)).collect();
         lends.sort_unstable_by_key(|&((c, o), _)| (c, o));
 
-        let mut imported_sources: Vec<(ImportSourceTuple, BlockId)> =
-            Vec::with_capacity(self.imported_sources.len());
-        for (&k, &bid) in self.imported_sources.iter() {
-            imported_sources.push((k.to_tuple(), remap(bid)?));
+        let mut imported_sources: Vec<(ImportSourceKey, BlockId)> =
+            Vec::with_capacity(self.handoffs.imported_sources.len());
+        for (&k, &bid) in self.handoffs.imported_sources.iter() {
+            imported_sources.push((k, remap(bid)?));
         }
-        imported_sources.sort_unstable_by_key(|&(k, _)| (k.0, k.1.0, k.2, k.3, k.4));
+        imported_sources.sort_unstable_by_key(|&(k, _)| {
+            (k.client, k.group.0, k.class, k.source_client, k.source_uid)
+        });
 
         let mut classes: Vec<(ClientId, (Vec<Class>, u8))> = self
+            .topology
             .classes
             .iter()
             .map(|(&client, (classes, traj))| (client, (classes.clone(), *traj)))
@@ -2413,24 +2381,35 @@ impl BufferPool {
         classes.sort_unstable_by_key(|(c, _)| *c);
 
         let mut responses: Vec<((QueueId, RequestId), Vec<Key>)> = self
+            .workload
             .responses
             .iter()
             .map(|(&key, ks)| (key, ks.clone()))
             .collect();
         responses.sort_unstable_by_key(|&(k, _)| k);
 
-        let mut sessions: Vec<(ClientId, u64)> =
-            self.sessions.iter().map(|(&c, &e)| (c, e)).collect();
+        let mut sessions: Vec<(ClientId, u64)> = self
+            .topology
+            .sessions
+            .iter()
+            .map(|(&c, &e)| (c, e))
+            .collect();
         sessions.sort_unstable_by_key(|&(c, _)| c);
 
-        let mut trial: Vec<(u64, bool)> = self.trial.iter().map(|(&e, &t)| (e, t)).collect();
+        let mut trial: Vec<(u64, bool)> =
+            self.topology.trial.iter().map(|(&e, &t)| (e, t)).collect();
         trial.sort_unstable_by_key(|&(e, _)| e);
 
-        let mut numbers: Vec<(QueueId, (u64, u64))> =
-            self.numbers.iter().map(|(&q, &n)| (q, n)).collect();
+        let mut numbers: Vec<(QueueId, (u64, u64))> = self
+            .workload
+            .numbers
+            .iter()
+            .map(|(&q, &n)| (q, n))
+            .collect();
         numbers.sort_unstable_by_key(|&(q, _)| q);
 
         let mut imports: Vec<((QueueId, RequestId), Import)> = self
+            .handoffs
             .imports
             .iter()
             .map(|(&key, imp)| (key, imp.clone()))
@@ -2438,12 +2417,12 @@ impl BufferPool {
         imports.sort_unstable_by_key(|&(k, _)| k);
 
         let mut mapped: Vec<((ClientId, u8), u32)> =
-            self.mapped.iter().map(|(&k, &v)| (k, v)).collect();
+            self.topology.mapped.iter().map(|(&k, &v)| (k, v)).collect();
         mapped.sort_unstable_by_key(|&(k, _)| k);
 
         let mut unpublished: Vec<(UnpublishedKey, UnpublishedItem)> =
-            Vec::with_capacity(self.unpublished.len());
-        for (&(bid, page_index, arena), item) in self.unpublished.iter() {
+            Vec::with_capacity(self.paging.unpublished.len());
+        for (&(bid, page_index, arena), item) in self.paging.unpublished.iter() {
             if let Some(&new_bid) = index.get(&bid) {
                 let mut remapped = *item;
                 remapped.block = new_bid;
@@ -2455,6 +2434,7 @@ impl BufferPool {
         Ok(Snapshot {
             classes,
             regions: self
+                .topology
                 .regions
                 .iter()
                 .map(|r| Region {
@@ -2475,10 +2455,10 @@ impl BufferPool {
                     immutable_partner: r.immutable_partner,
                 })
                 .collect(),
-            spaces: self.spaces.clone(),
-            memories: self.memories.clone(),
-            quota: self.quota.clone(),
-            segments: self.segments.clone(),
+            spaces: self.topology.spaces.clone(),
+            memories: self.topology.memories.clone(),
+            quota: self.topology.quota.clone(),
+            segments: self.topology.segments.clone(),
             blocks,
             cache,
             owners,
@@ -2488,21 +2468,24 @@ impl BufferPool {
             sessions,
             trial,
             numbers,
-            limits: self.limits,
-            now: self.now,
+            limits: self.workload.limits,
+            now: self.workload.now,
             completions: self
+                .outbox
                 .completions
                 .active_slice()
                 .iter()
                 .filter_map(|slot| slot.clone())
                 .collect(),
             started: self
+                .outbox
                 .started
                 .active_slice()
                 .iter()
                 .filter_map(|slot| *slot)
                 .collect(),
             stopped: self
+                .outbox
                 .stopped
                 .active_slice()
                 .iter()
@@ -2512,13 +2495,13 @@ impl BufferPool {
             lends,
             imports,
             imported_sources,
-            next_block_uid: self.next_block_uid,
+            next_block_uid: self.store.next_block_uid,
             borrows,
             ledgers,
             placing,
             places,
-            next_set: self.next_set,
-            dual_borrowed: self.dual_borrowed.clone(),
+            next_set: self.paging.next_set,
+            dual_borrowed: self.topology.dual_borrowed.clone(),
             mapped,
             unpublished,
         })

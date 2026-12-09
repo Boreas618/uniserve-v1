@@ -324,6 +324,28 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
                 ),
             ),
         ),
+        shared_rust_hazards.HazardSpec(
+            name="ExecWhileAcceptInFlight",
+            expected_prop="C4_HandoverHoldsTaken",
+            mutations=(
+                shared_rust_hazards.Mutation(
+                    rel_path="core/src/connections/handlers.rs",
+                    old="""        if let Some(cid) = self.find_active_accept_flight() {
+            self.fault(ConnectionFault::AcceptAlreadyInFlight(cid));
+            return;
+        }""",
+                    new="""        if false && self.find_active_accept_flight().is_some() {
+            return;
+        }""",
+                ),
+                shared_rust_hazards.Mutation(
+                    rel_path="core/src/connections/handlers.rs",
+                    old="""        self.exec_count = self.exec_count.saturating_add(1);
+        self.accept_flight.clear();""",
+                    new="""        self.exec_count = self.exec_count.saturating_add(1);""",
+                ),
+            ),
+        ),
     ),
 )
 

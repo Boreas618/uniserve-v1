@@ -1319,39 +1319,41 @@ impl Driver {
         harness::enumerate(
             initial,
             usize::MAX,
-            capture,
-            rebuild,
-            |s| s.identity.clone(),
-            |m| m.driver.steps(),
-            |m| {
-                if let Some(err) = &m.error {
-                    return Err(err.clone());
-                }
-                m.driver.pool.check().map_err(|inconsistency| {
-                    format!(
-                        "{}: {inconsistency} at
-{}",
-                        shape.name,
-                        m.driver.state()
-                    )
-                })
-            },
-            |t| {
-                most_copies = most_copies.max(t.post.copies);
-                let source = {
-                    let known = index.len();
-                    *index.entry(t.pre.identity).or_insert(known)
-                };
-                let target = {
-                    let known = index.len();
-                    *index.entry(t.post.identity).or_insert(known)
-                };
-                if target != source {
-                    transitions.insert((source, target));
-                    if let Some(input_text) = t.outputs.into_iter().next() {
-                        steps.insert((source, target, input_text));
+            harness::Exploration {
+                capture,
+                rebuild,
+                state_key: |s: &Snapshot| s.identity.clone(),
+                alphabet: |m: &StepMachine| m.driver.steps(),
+                check: |m: &StepMachine| {
+                    if let Some(err) = &m.error {
+                        return Err(err.clone());
                     }
-                }
+                    m.driver.pool.check().map_err(|inconsistency| {
+                        format!(
+                            "{}: {inconsistency} at
+{}",
+                            shape.name,
+                            m.driver.state()
+                        )
+                    })
+                },
+                visit: |t: harness::Transition<Snapshot, Step, String>| {
+                    most_copies = most_copies.max(t.post.copies);
+                    let source = {
+                        let known = index.len();
+                        *index.entry(t.pre.identity).or_insert(known)
+                    };
+                    let target = {
+                        let known = index.len();
+                        *index.entry(t.post.identity).or_insert(known)
+                    };
+                    if target != source {
+                        transitions.insert((source, target));
+                        if let Some(input_text) = t.outputs.into_iter().next() {
+                            steps.insert((source, target, input_text));
+                        }
+                    }
+                },
             },
         )
         .map_err(|err| format!("{}: {err:?}", shape.name))?;

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use hlse_core::Machine as _;
-use hlse_core::buffer_pool::expand::{low_watermark_units, steady_rw_headroom_units};
-use hlse_core::buffer_pool::{DualExpandPolicy, ExpandInput, ExpandOutput};
+use hlse_core::dual_pool::expand::{low_watermark_units, steady_rw_headroom_units};
+use hlse_core::dual_pool::{DualExpandPolicy, ExpandInput, ExpandOutput};
 use storage::runtime;
 
 use super::allocator::Allocator;

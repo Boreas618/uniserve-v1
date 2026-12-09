@@ -510,6 +510,15 @@ pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
             "a storage is no allocation the caller holds and has not put, at that location, \
              holding that range; or its creator made none",
         ),
+        Refusal::NotGpu => (
+            ErrorKind::Invalid,
+            "a calibration or outside-quota cap named a location that is not a GPU",
+        ),
+        Refusal::InvalidBatch => (
+            ErrorKind::Invalid,
+            "a batch allocation asked for zero storages, or its observed sizes did not match the \
+             batch length",
+        ),
         Refusal::ShootDownFailed => (
             ErrorKind::ShootDown,
             "a previous writer did not leave its GPU after it was killed; the GPU needs a reset",

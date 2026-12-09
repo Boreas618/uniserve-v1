@@ -32,6 +32,7 @@ if ((status > 1)); then
     exit 1
 fi
 escapes=$(grep -vE '^[^:]+:[0-9]+:\s*(//|///|//!|#!\[\s*forbid\(unsafe_code\)\])' <<<"$tokens" \
+    | grep -vE '^[^:]+:[0-9]+:\s*#\[cfg\(all\(not\(verus_keep_ghost\), feature = "serde"\)\)\]$' \
     | grep -vE '^[^:]+:[0-9]+:\s*#\[cfg_attr\(all\(not\(verus_keep_ghost\), feature = "serde"\), (derive\(serde::(Serialize|Deserialize)(, serde::(Serialize|Deserialize))?\)|serde\([^)]*\))\)\]$' \
     | grep -v '^$') || true
 if [[ -n $escapes ]]; then

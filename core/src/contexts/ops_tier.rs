@@ -15,7 +15,7 @@ use vstd::prelude::*;
 use crate::collections::DenseMap;
 use crate::key::Key;
 
-use super::keys::{block_digest, snap_digest};
+use super::keys::{DigestScope, RecordChain, block_digest, snap_digest};
 #[cfg(verus_keep_ghost)]
 use super::keys::{spec_block_digest, spec_snap_digest};
 #[cfg(verus_keep_ghost)]
@@ -1341,17 +1341,18 @@ impl Contexts {
                 if end > len {
                     return None;
                 }
+                let rec_chain = RecordChain {
+                    tokens: req.rec.as_slice(),
+                    inputs: req.inputs.as_slice(),
+                    chain: &req.chain,
+                    _salt: Ghost(req.salt@),
+                };
                 Some(block_digest(
-                    self.ver,
-                    c,
+                    DigestScope { ver: self.ver, ctx: c, block_size: b },
                     decl.by_content,
                     decl.after,
-                    Ghost(req.salt@),
-                    req.rec.as_slice(),
-                    req.inputs.as_slice(),
-                    &req.chain,
+                    &rec_chain,
                     k,
-                    b,
                 ))
             },
             Kind::Overwrite => {
@@ -1362,7 +1363,12 @@ impl Contexts {
                 if d > len {
                     return None;
                 }
-                Some(snap_digest(self.ver, c, Ghost(req.salt@), Ghost(req.rec@), Ghost(req.inputs@), &req.chain, d, b))
+                Some(snap_digest(
+                    DigestScope { ver: self.ver, ctx: c, block_size: b },
+                    &req.chain,
+                    d,
+                    Ghost((req.salt@, req.rec@, req.inputs@)),
+                ))
             },
         }
     }

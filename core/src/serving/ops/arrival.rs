@@ -82,9 +82,13 @@ pub(super) proof fn lemma_refused_arrival(pre: Serving, post: Serving, slot: int
         post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
         post.entries@ == pre.entries@,
         post.ids.map_view() == pre.ids.map_view(),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
     ensures
         post.spec_linked(Set::empty()),
+        spec_answered(post, Seq::empty()),
 {
+    lemma_same_answers(pre, post, Seq::empty());
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(Set::empty(), s)) by {
         assert(pre.spec_link(s, spec_lag(Set::empty(), s)));
         if s == slot {
@@ -133,10 +137,14 @@ pub(super) proof fn lemma_arrived(pre: Serving, post: Serving, slot: int, id: Re
         forall|s: int| pre.entries@.len() <= s < post.entries@.len() && s != slot ==> (#[trigger] post.entries@[s]) is None,
         post.entries@[slot] is Some,
         post.entries@[slot].unwrap().id == id,
+        !spec_own_reservation(post.entries@[slot]),
         post.ids.map_view() == pre.ids.map_view().insert(id, slot as usize),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
         post.spec_link(slot, 0),
     ensures
         post.spec_linked(Set::empty()),
+        spec_answered(post, Seq::empty()),
 {
     let l = Set::<int>::empty();
     assert(pre.entries@.len() <= pre.contexts.reqs@.len());
@@ -145,6 +153,7 @@ pub(super) proof fn lemma_arrived(pre: Serving, post: Serving, slot: int, id: Re
             assert(pre.spec_link(slot, spec_lag(l, slot)));
         }
     };
+    lemma_answered_add_entry(pre, post, slot, id);
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
         if s != slot {
             if s < pre.entries@.len() {
@@ -287,13 +296,13 @@ impl Serving {
         // catalogue, which this one never learned.
         if continues && !skip_reading_prefix_cache && import.is_none() {
             let list = Output::List(List { request, slot, group: home });
-            self.arrive_waiting(request, slot, home, prompt, seed, stop, list, Ghost(pre));
+            self.arrive_waiting((request, slot, home), prompt, (seed, stop), list, Ghost(pre));
             return;
         }
         let hits = self.contexts.tier_hits(slot);
         if hits.len() > 0 && import.is_none() {
             let load = Output::Load(Load::new(request, slot, home, hits));
-            self.arrive_waiting(request, slot, home, prompt, seed, stop, load, Ghost(pre));
+            self.arrive_waiting((request, slot, home), prompt, (seed, stop), load, Ghost(pre));
             return;
         }
 
@@ -430,35 +439,36 @@ impl Serving {
     /// `asked` ([`List`] or [`Load`]). It is admitted in `Contexts` once that answer arrives.
     pub(super) fn arrive_waiting(
         &mut self,
-        request: RequestId,
-        slot: usize,
-        home: GroupId,
+        target: (RequestId, usize, GroupId),
         prompt: Vec<Token>,
-        seed: u64,
-        stop: Stop,
+        sampling: (u64, Stop),
         asked: Output,
         Ghost(pre): Ghost<Serving>,
     )
         requires
             old(self).wf(),
             pre.spec_inv(),
-            !pre.ids.map_view().dom().contains(request),
-            !pre.requests.records_spec().dom().contains(request),
+            !pre.ids.map_view().dom().contains(target.0),
+            !pre.requests.records_spec().dom().contains(target.0),
             old(self).requests == pre.requests,
             old(self).scheduler == pre.scheduler,
             old(self).entries@ == pre.entries@,
             old(self).ids == pre.ids,
-            0 <= slot <= pre.contexts.reqs@.len(),
-            old(self).contexts.reqs@.len() == if slot < pre.contexts.reqs@.len() { pre.contexts.reqs@.len() } else { pre.contexts.reqs@.len() + 1 },
-            forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != slot ==> #[trigger] old(self).contexts.reqs@[s] == pre.contexts.reqs@[s],
-            slot < pre.contexts.reqs@.len() ==> pre.contexts.reqs@[slot as int].state == RequestState::Free,
-            old(self).contexts.reqs@[slot as int].state == RequestState::Waiting,
-            old(self).contexts.reqs@[slot as int].rec@ == prompt@,
+            old(self).pending == pre.pending,
+            old(self).aside@ == pre.aside@,
+            0 <= target.1 <= pre.contexts.reqs@.len(),
+            old(self).contexts.reqs@.len() == if target.1 < pre.contexts.reqs@.len() { pre.contexts.reqs@.len() } else { pre.contexts.reqs@.len() + 1 },
+            forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != target.1 ==> #[trigger] old(self).contexts.reqs@[s] == pre.contexts.reqs@[s],
+            target.1 < pre.contexts.reqs@.len() ==> pre.contexts.reqs@[target.1 as int].state == RequestState::Free,
+            old(self).contexts.reqs@[target.1 as int].state == RequestState::Waiting,
+            old(self).contexts.reqs@[target.1 as int].rec@ == prompt@,
             prompt@.len() > 0,
-            stop.max_tokens >= 1,
+            sampling.1.max_tokens >= 1,
         ensures
             final(self).spec_inv(),
     {
+        let (request, slot, home) = target;
+        let (seed, stop) = sampling;
         let prompt_len = prompt.len();
         let ghost before = *self;
         self.requests.take(ReqInput::Admit { request, prompt, seed, stop });
