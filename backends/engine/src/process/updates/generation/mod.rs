@@ -229,10 +229,12 @@ pub(crate) fn kernels(
             finish_prepared(compiler, prepared).map_err(given_back)?
         } else {
             let (tx, rx) = crossbeam_channel::bounded(1);
+            let slot_ctx = crate::process::control::host::SlotContext::current();
             peer_modules
                 .stage_and_wait(
                     generation,
                     Box::new(move || {
+                        let _slot_guard = slot_ctx.enter();
                         let loaded = finish_prepared(compiler, prepared)?;
                         let _ = tx.send(loaded);
                         Ok(())
@@ -252,10 +254,12 @@ pub(crate) fn kernels(
         } else {
             let (tx, rx) = crossbeam_channel::bounded(1);
             let peer_binding = peers_need_load.then(|| Arc::clone(binding));
+            let slot_ctx = crate::process::control::host::SlotContext::current();
             boundary(Box::new(move || {
+                let _slot_guard = slot_ctx.enter();
                 let loaded = match peer_binding {
                     Some(peer_binding) => std::thread::scope(|scope| {
-                        let peers = scope.spawn(|| {
+                        let peers = slot_ctx.spawn_scoped(scope, || {
                             peer_binding
                                 .load_peer_modules(generation)
                                 .map_err(anyhow::Error::from)
@@ -643,6 +647,39 @@ fn remodel(
 type PreparedWorkerModules =
     Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>;
 
+/// Runs `work` concurrently across `items` inside one [`std::thread::scope`], propagating the
+/// calling thread's [`SlotContext`](crate::process::control::host::SlotContext) (including its
+/// [`ops::SourceScope`] and `DeviceRuntime`) into every spawned child thread so kernel resolution
+/// and model opening never lose their bound slot scope.
+fn map_in_slot<I, R, F>(items: I, panic_label: &str, work: F) -> Result<Vec<R>>
+where
+    I: IntoIterator,
+    I::Item: Send,
+    R: Send,
+    F: Fn(usize, I::Item) -> Result<R> + Sync,
+{
+    let slot_ctx = crate::process::control::host::SlotContext::current();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .into_iter()
+            .enumerate()
+            .map(|(rank, item)| {
+                let work = &work;
+                slot_ctx.spawn_scoped(scope, move || work(rank, item))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .enumerate()
+            .map(|(rank, handle)| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("{panic_label} for worker {rank} panicked"))?
+            })
+            .collect()
+    })
+}
+
 fn stage_modules(
     workers: &[Arc<Worker>],
     (held, serving_keys): (&[Arc<ops::Generation>], &BTreeMap<String, BTreeSet<String>>),
@@ -701,44 +738,26 @@ fn stage_modules(
     // Compile and read every missing module on the host before pausing any scheduler,
     // staging devices concurrently so single-flight coalescing shares host work across ranks.
     let compiler = crate::modules::kernels::compiler();
-    let prepared = std::thread::scope(|scope| {
-        let handles: Vec<_> = workers
-            .iter()
-            .zip(held)
-            .map(|(worker, kernels)| {
-                let wanted = &wanted;
-                scope.spawn(move || {
-                    let lacking: BTreeSet<builder::Key> = wanted
-                        .iter()
-                        .filter(|key| kernels.module(key).is_none())
-                        .cloned()
-                        .collect();
-                    match (worker.device(), compiler) {
-                        (Some(device), Some(compiler)) if !lacking.is_empty() => {
-                            let staged =
-                                compiler.prepare_load(device, &lacking).with_context(|| {
-                                    format!(
-                                        "staging the generation's modules for device {}",
-                                        device.0
-                                    )
-                                })?;
-                            Ok(Some((device, staged)))
-                        }
-                        _ => Ok(None),
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(rank, handle)| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow!("staging modules for worker {rank} panicked"))?
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
+    let prepared = map_in_slot(
+        workers.iter().zip(held),
+        "staging modules",
+        |_rank, (worker, kernels)| {
+            let lacking: BTreeSet<builder::Key> = wanted
+                .iter()
+                .filter(|key| kernels.module(key).is_none())
+                .cloned()
+                .collect();
+            match (worker.device(), compiler) {
+                (Some(device), Some(compiler)) if !lacking.is_empty() => {
+                    let staged = compiler.prepare_load(device, &lacking).with_context(|| {
+                        format!("staging the generation's modules for device {}", device.0)
+                    })?;
+                    Ok(Some((device, staged)))
+                }
+                _ => Ok(None),
+            }
+        },
+    )?;
     Ok(Some(prepared))
 }
 
@@ -756,30 +775,19 @@ pub(crate) fn profile(
     moved: bool,
     sources: Option<&Arc<ops::compute::Sources>>,
 ) -> Result<Vec<Vec<Option<Profiled>>>> {
-    std::thread::scope(|scope| {
-        let profiles: Vec<_> = workers
-            .iter()
-            .zip(models)
-            .map(|(worker, model)| {
-                scope.spawn(move || match model {
-                    Some(model) => worker.profile(model, moved, sources.cloned()),
-                    None => Ok(Vec::new()),
-                })
+    map_in_slot(
+        workers.iter().zip(models),
+        "profiling runners",
+        |rank, (worker, model)| {
+            match model {
+                Some(model) => worker.profile(model, moved, sources.cloned()),
+                None => Ok(Vec::new()),
+            }
+            .with_context(|| {
+                format!("profiling worker {rank}'s runners with the generation's model")
             })
-            .collect();
-        profiles
-            .into_iter()
-            .enumerate()
-            .map(|(rank, profiled)| {
-                profiled
-                    .join()
-                    .map_err(|_| anyhow!("profiling worker {rank}'s runners panicked"))?
-                    .with_context(|| {
-                        format!("profiling worker {rank}'s runners with the generation's model")
-                    })
-            })
-            .collect()
-    })
+        },
+    )
 }
 
 /// One device's loaded module images, keyed by compile key.
@@ -828,25 +836,9 @@ fn finish_prepared(
             })
             .collect();
     }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = prepared
-            .into_iter()
-            .map(|entry| {
-                scope.spawn(move || match entry {
-                    Some((device, staged)) => finish_one(device, staged),
-                    None => Ok(Vec::new()),
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .enumerate()
-            .map(|(rank, handle)| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow!("loading modules for worker {rank} panicked"))?
-            })
-            .collect()
+    map_in_slot(prepared, "loading modules", |_rank, entry| match entry {
+        Some((device, staged)) => finish_one(device, staged),
+        None => Ok(Vec::new()),
     })
 }
 
@@ -867,25 +859,10 @@ pub(crate) fn measure(
     options: &GraphOptions,
     sources: Option<&Arc<ops::compute::Sources>>,
 ) -> Result<Shapes> {
-    std::thread::scope(|scope| {
-        let measured: Vec<_> = workers
-            .iter()
-            .enumerate()
-            .map(|(index, worker)| {
-                let serving = held.and_then(|generations| generations.get(index));
-                scope.spawn(move || measure_one(worker, binding, serving, options, sources))
-            })
-            .collect();
-        measured
-            .into_iter()
-            .enumerate()
-            .map(|(rank, shapes)| {
-                shapes
-                    .join()
-                    .map_err(|_| anyhow!("measuring worker {rank}'s runners panicked"))?
-                    .with_context(|| format!("measuring the shapes of worker {rank}'s runners"))
-            })
-            .collect()
+    map_in_slot(workers.iter(), "measuring runners", |rank, worker| {
+        let serving = held.and_then(|generations| generations.get(rank));
+        measure_one(worker, binding, serving, options, sources)
+            .with_context(|| format!("measuring the shapes of worker {rank}'s runners"))
     })
 }
 
