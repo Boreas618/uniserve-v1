@@ -93,6 +93,10 @@ pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) reclaims: VecDeque<usize>,
     pub(super) demotes: VecDeque<(usize, Key)>,
     pub(super) pending: HashSet<Key>,
+    /// Classes whose host-tier store failed (e.g. `Completion::Shortage` on a full host region),
+    /// fast-circuiting remaining queued tail blocks of those classes directly to `Input::Reclaim`
+    /// instead of firing hundreds of doomed `Request::Store` waves.
+    pub(super) host_full_classes: HashSet<u8>,
     pub(super) blocks: u32,
     pub(super) bytes: u64,
     pub(super) by_class: Vec<u32>,
@@ -270,8 +274,9 @@ impl Scheduler {
                 asked,
                 seed,
             }) => {
-                self.catalogued(completion, forget, asked, seed);
-                self.switch_host_detach_catalogued();
+                if !self.catalogued(completion, forget, asked, seed) {
+                    self.switch_host_detach_catalogued();
+                }
                 if seed {
                     self.flush_serving_pending();
                     self.on_prefix_seed_listed();
@@ -351,9 +356,16 @@ impl Scheduler {
     /// refusal teaches nothing.
     ///
     /// Large live-serving listings (`> CATALOGUE_WAVE_KEYS` once `catalogue_known` is true and
-    /// neither prefix-seeding nor switch-host detach is awaiting synchronous completion) stream
-    /// across bounded waves via [`Self::advance_pending_catalogue`].
-    fn catalogued(&mut self, completion: Completion, forget: bool, asked: Instant, seed: bool) {
+    /// not awaiting synchronous prefix-seed completion) stream across bounded waves via
+    /// [`Self::advance_pending_catalogue`]. Returns `true` when deferred to wave streaming so
+    /// [`Self::switch_host_detach_catalogued`] fires only once the final wave completes.
+    fn catalogued(
+        &mut self,
+        completion: Completion,
+        forget: bool,
+        asked: Instant,
+        seed: bool,
+    ) -> bool {
         let Completion::Listing { keys } = completion else {
             tracing::warn!(
                 scheduler = self.policy.index,
@@ -361,13 +373,12 @@ impl Scheduler {
                 "the buffer pool did not list its catalogue: the scheduler's groups know only \
                  the blocks they publish"
             );
-            return;
+            return false;
         };
 
         let need_held = forget || self.has_evict_retries();
         if self.tier.catalogue_known
             && !seed
-            && self.tier.detaching_host.is_none()
             && keys.len() > CATALOGUE_WAVE_KEYS
             && !self.groups.is_empty()
         {
@@ -385,7 +396,7 @@ impl Scheduler {
                     held_keys: HashSet::with_capacity_and_hasher(cap, FastBuildHasher),
                 });
             self.advance_pending_catalogue();
-            return;
+            return true;
         }
 
         let mut learned = 0;
@@ -422,6 +433,7 @@ impl Scheduler {
             ms = asked.elapsed().as_secs_f64() * 1e3,
             "the scheduler learned the buffer pool's catalogue"
         );
+        false
     }
 
     /// Processes a single slice of `keys` for `group`, appending held device keys to `held_keys`
@@ -576,6 +588,7 @@ impl Scheduler {
                             ms = asked.elapsed().as_secs_f64() * 1e3,
                             "the scheduler learned the buffer pool's catalogue"
                         );
+                        self.switch_host_detach_catalogued();
                         return;
                     }
                 }

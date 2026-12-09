@@ -176,6 +176,11 @@ impl Scheduler {
             let demotes = store.demotes();
             let class = self.blocks.catalogue.class_of(block).unwrap_or(0);
             let was_eviction_demote = self.tier.eviction_demotes.remove(&key);
+            let was_demote_unheld = self
+                .tier
+                .demoting_unheld
+                .as_mut()
+                .is_some_and(|demote| demote.pending.remove(&key));
             let measured_bytes = if block_bytes > 0 {
                 block_bytes
             } else {
@@ -188,19 +193,21 @@ impl Scheduler {
                     self.tier.offered.remove(&key);
                 }
             }
-            if was_eviction_demote {
+            if was_eviction_demote || was_demote_unheld {
                 match end {
                     StoreEnd::Held if !demotes => {
                         // An async write-through store was already in flight when device eviction
-                        // pressure picked this block; now that the host holds it, synchronously
-                        // demote its device copy while keeping the host tier entry.
+                        // pressure or switch-reclaim tail offload picked this block; now that the
+                        // host holds it, synchronously demote its device copy while keeping the
+                        // host tier entry.
                         self.take(Input::Demote { block });
                     }
                     StoreEnd::Held => {}
                     StoreEnd::Skipped | StoreEnd::Failed => {
                         // Host tier skipped, is full, or refused the store; fall back to direct
-                        // reclaim so device eviction pressure always makes forward progress
-                        // without livelock.
+                        // GPU reclaim so device eviction pressure and switch-reclaim tail offloads
+                        // always make forward progress instead of leaving unheld blocks pinned in
+                        // the tail.
                         self.take(Input::Reclaim { block });
                     }
                 }
@@ -214,17 +221,22 @@ impl Scheduler {
             {
                 *demoted += 1;
             }
-            if let Some(demote) = self.tier.demoting_unheld.as_mut()
-                && demote.pending.remove(&key)
-                && end == StoreEnd::Held
-            {
-                demote.blocks += 1;
-                demote.bytes = demote.bytes.saturating_add(measured_bytes);
-                let idx = usize::from(class);
-                if demote.by_class.len() <= idx {
-                    demote.by_class.resize(idx + 1, 0);
+            if was_demote_unheld && let Some(demote) = self.tier.demoting_unheld.as_mut() {
+                match end {
+                    StoreEnd::Held => {
+                        demote.blocks += 1;
+                        demote.bytes = demote.bytes.saturating_add(measured_bytes);
+                        let idx = usize::from(class);
+                        if demote.by_class.len() <= idx {
+                            demote.by_class.resize(idx + 1, 0);
+                        }
+                        demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
+                    }
+                    StoreEnd::Failed => {
+                        demote.host_full_classes.insert(class);
+                    }
+                    StoreEnd::Skipped => {}
                 }
-                demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
             }
             offload_drained |= self.bounds_stored(&key, end == StoreEnd::Failed);
         }
@@ -452,6 +464,7 @@ impl Scheduler {
             reclaims,
             demotes,
             pending,
+            host_full_classes: HashSet::new(),
             blocks: 0,
             bytes: 0,
             by_class: Vec::new(),
@@ -469,20 +482,35 @@ impl Scheduler {
         let store_budget = DEMOTE_UNHELD_WAVE_BLOCKS.saturating_sub(self.tier.queued_store_count());
         let mut wave_reclaims = Vec::new();
         let mut wave_demotes = Vec::new();
+        let mut host_full_classes = HashSet::new();
         if let Some(demote) = self.tier.demoting_unheld.as_mut() {
+            host_full_classes = demote.host_full_classes.clone();
             while wave_reclaims.len() < DEMOTE_UNHELD_WAVE_BLOCKS {
                 let Some(block) = demote.reclaims.pop_front() else {
                     break;
                 };
                 wave_reclaims.push(block);
             }
-            let remaining = DEMOTE_UNHELD_WAVE_BLOCKS
-                .saturating_sub(wave_reclaims.len())
-                .min(store_budget);
-            while wave_demotes.len() < remaining {
+            let wave_remaining = DEMOTE_UNHELD_WAVE_BLOCKS.saturating_sub(wave_reclaims.len());
+            let mut stores_queued = 0usize;
+            while wave_demotes.len() < wave_remaining {
+                let Some(&(block, _)) = demote.demotes.front() else {
+                    break;
+                };
+                let is_full = self
+                    .blocks
+                    .catalogue
+                    .class_of(block)
+                    .is_some_and(|class| host_full_classes.contains(&class));
+                if !is_full && stores_queued >= store_budget {
+                    break;
+                }
                 let Some(item) = demote.demotes.pop_front() else {
                     break;
                 };
+                if !is_full {
+                    stores_queued += 1;
+                }
                 wave_demotes.push(item);
             }
         }
@@ -506,8 +534,17 @@ impl Scheduler {
                 {
                     continue;
                 }
-                self.tier.offered.insert(key);
-                self.take(Input::Demote { block });
+                let host_full = self
+                    .blocks
+                    .catalogue
+                    .class_of(block)
+                    .is_some_and(|class| host_full_classes.contains(&class));
+                if host_full {
+                    self.take(Input::Reclaim { block });
+                } else {
+                    self.tier.offered.insert(key);
+                    self.take(Input::Demote { block });
+                }
             }
             self.perform_into(Some(&mut issued));
             if let Some(demote) = self.tier.demoting_unheld.as_mut() {
