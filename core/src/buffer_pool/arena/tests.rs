@@ -1162,7 +1162,6 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
         bytes: MIB,
     };
     rw.take(Input::PinPages {
-        queue: PUBLISH_PIN,
         block: 1,
         pages: vec![src],
     });
@@ -1182,7 +1181,8 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
             copy_of: Some(Location::Page(src)),
         }],
     });
-    assert!(ro.has_external_publish_for(1));
+    assert!(ro.has_external_publish_for_page(src));
+    assert!(ro.has_publish_demand_for_page(src));
     let Some(Output::Allocate(pub_q)) = drain(&mut ro).into_iter().next() else {
         panic!("expected ro Publish Allocate");
     };
@@ -1191,13 +1191,15 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
         panic!("expected external Move");
     };
     assert!(ro.has_flight_from(src));
-    assert!(ro.has_external_publish_for(1));
+    assert!(ro.has_external_publish_for_page(src));
+    assert!(!ro.has_publish_demand_for_page(src));
 
     // Snapshot & restore while external flight is in flight (tag = 0 / tag = 1).
     let ro_snap = ro.stated(0).expect("ro snapshot");
     assert!(ro_snap.flights[0].external);
     let mut ro = Arenas::restore(&ro_snap).expect("restore ro with external flight");
     assert!(ro.has_flight_from(src));
+    assert!(ro.has_external_publish_for_page(src));
 
     // Release in flight -> finishing emits `Output::ExternalEnded` (released == true) and retires dst.
     ro.take(Input::Release {
@@ -1216,11 +1218,10 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
         .collect();
     assert_eq!(ended, vec![(1, src, true)]);
     assert!(!ro.has_flight_from(src));
-    assert!(!ro.has_external_publish_for(1));
+    assert!(!ro.has_external_publish_for_page(src));
 
-    // Unpin `PUBLISH_PIN` from `rw` emits `Fixed(false)` and makes `src` movable again.
-    rw.take(Input::Unpin {
-        queue: PUBLISH_PIN,
+    // Unpin `src` from `rw` emits `Fixed(false)` and makes `src` movable again.
+    rw.take(Input::UnpinPages {
         block: 1,
         pages: vec![src],
     });
@@ -1240,10 +1241,13 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
             copy_of: Some(Location::Page(src)),
         }],
     });
+    assert!(ro.has_publish_demand_for_page(src));
     let Some(Output::Allocate(cancel_q)) = drain(&mut ro).into_iter().next() else {
         panic!("expected second ro Publish Allocate");
     };
     ro.cancel_external_publish(src);
+    assert!(!ro.has_publish_demand_for_page(src));
+    assert!(!ro.has_external_publish_for_page(src));
     ro.take(cancel_q.answer(vec![Some(MIB)]));
     let outs = drain(&mut ro);
     assert!(
@@ -1251,5 +1255,227 @@ fn external_publish_pin_unpin_cancel_and_snapshot_roundtrip() {
         "cancelled external publish must not start a Move: {outs:?}"
     );
     assert_apart(&rw);
+    assert_apart(&ro);
+}
+
+#[test]
+fn per_page_publish_pin_keeps_sibling_pages_in_shared_set_movable() {
+    const MIB: u64 = 1 << 20;
+    let mut rw = Arenas::new(OWNER, &vec![(DEVICE, Medium::Device, 8 * MIB)]).expect("ledger");
+
+    // Place two pages under the same `Grow` page set (`block = 1`), modeling two context classes
+    // sharing one `set` id.
+    place(
+        &mut rw,
+        1,
+        vec![demand(1, DEVICE, MIB, MIB), demand(1, DEVICE, MIB, MIB)],
+        vec![Some(0), Some(MIB)],
+    );
+    let src_a = Page {
+        arena: DEVICE,
+        offset: 0,
+        bytes: MIB,
+    };
+    let src_b = Page {
+        arena: DEVICE,
+        offset: MIB,
+        bytes: MIB,
+    };
+    let dst_b = Page {
+        arena: DEVICE,
+        offset: 2 * MIB,
+        bytes: MIB,
+    };
+    let dst_a = Page {
+        arena: DEVICE,
+        offset: 3 * MIB,
+        bytes: MIB,
+    };
+
+    // Pin ONLY `src_a` -> emits `Output::Fixed(true)` ONLY for `src_a`, leaving `src_b` movable.
+    rw.take(Input::PinPages {
+        block: 1,
+        pages: vec![src_a],
+    });
+    assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![src_a], true)]);
+
+    // Open a step-end `Migrate` and propose moving sibling `src_b -> dst_b`: must succeed with 0
+    // refusals even though `src_a` in the same `set` is publish-pinned.
+    rw.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 1,
+    });
+    let Some(Output::Migrate(q_mig1)) = drain(&mut rw).into_iter().next() else {
+        panic!("expected Migrate question after Advance");
+    };
+    rw.take(q_mig1.answer(vec![(src_b, Location::Page(dst_b))]));
+    let outs = drain(&mut rw);
+    let mv_b = outs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Move(m) => Some(m),
+            _ => None,
+        })
+        .expect("sibling page src_b in same set must remain movable");
+    assert_eq!(mv_b.page(), src_b);
+    assert_eq!(mv_b.to(), Location::Page(dst_b));
+    assert_eq!(rw.refusals(), 0);
+    rw.take(mv_b.finished(true, vec![stamp(2)]));
+    let _ = drain(&mut rw);
+
+    // Proposing to move `src_a` while pinned before `Migrate` is refused; late-pinning `dst_b`
+    // while `Migrate` is already open drops its move with 0 extra refusals.
+    rw.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 2,
+    });
+    let Some(Output::Migrate(q_mig2)) = drain(&mut rw)
+        .into_iter()
+        .find(|o| matches!(o, Output::Migrate(_)))
+    else {
+        panic!("expected second Migrate question");
+    };
+    rw.take(Input::PinPages {
+        block: 1,
+        pages: vec![dst_b],
+    });
+    assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![dst_b], true)]);
+    rw.take(q_mig2.answer(vec![
+        (src_a, Location::Page(dst_a)),
+        (
+            dst_b,
+            Location::Page(Page {
+                arena: DEVICE,
+                offset: 4 * MIB,
+                bytes: MIB,
+            }),
+        ),
+    ]));
+    let outs = drain(&mut rw);
+    assert!(
+        !outs.iter().any(|o| matches!(o, Output::Move(_))),
+        "neither pinned page may move: {outs:?}"
+    );
+    // Only `src_a` (pinned prior to `Migrate`) is counted as a refusal; `dst_b` (late-pinned
+    // while `Migrate` was open) is dropped without refusal.
+    assert_eq!(rw.refusals(), 1);
+
+    // Unpin `src_a` -> emits `Output::Fixed(false)` ONLY for `src_a`, leaving `dst_b` pinned.
+    rw.take(Input::UnpinPages {
+        block: 1,
+        pages: vec![src_a],
+    });
+    assert_eq!(fixity(&drain(&mut rw)), [(OWNER, vec![src_a], false)]);
+
+    rw.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 3,
+    });
+    let Some(Output::Migrate(q_mig3)) = drain(&mut rw)
+        .into_iter()
+        .find(|o| matches!(o, Output::Migrate(_)))
+    else {
+        panic!("expected third Migrate question");
+    };
+    rw.take(q_mig3.answer(vec![(src_a, Location::Page(dst_a))]));
+    let mv_a = drain(&mut rw)
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Move(m) => Some(m),
+            _ => None,
+        })
+        .expect("unpinned src_a must become movable again");
+    assert_eq!(mv_a.page(), src_a);
+    assert_eq!(rw.refusals(), 1);
+    assert_apart(&rw);
+}
+
+#[test]
+fn advance_during_publish_defers_migrate_ahead_of_pending_publishes() {
+    const MIB: u64 = 1 << 20;
+    let mut ro = Arenas::new(OWNER, &vec![(0, Medium::Device, 4 * MIB)]).expect("shared ledger");
+    let src1 = Page {
+        arena: 2,
+        offset: 0,
+        bytes: MIB,
+    };
+    let src2 = Page {
+        arena: 2,
+        offset: MIB,
+        bytes: MIB,
+    };
+    let pub1 = Demand {
+        owner: OwnerId(1),
+        block: 1,
+        context: 0,
+        position: 0,
+        arena: 0,
+        bytes: MIB,
+        align: MIB,
+        optional: false,
+        copy_of: Some(Location::Page(src1)),
+    };
+    let pub2 = Demand {
+        owner: OwnerId(1),
+        block: 2,
+        context: 0,
+        position: 1,
+        arena: 0,
+        bytes: MIB,
+        align: MIB,
+        optional: false,
+        copy_of: Some(Location::Page(src2)),
+    };
+
+    // Open `Question::Publish` with `pub1` and queue `pub2` in `pending_publishes`.
+    ro.take(Input::Publish {
+        demands: vec![pub1],
+    });
+    let Some(Output::Allocate(q_pub1)) = drain(&mut ro).into_iter().next() else {
+        panic!("expected pub1 Allocate");
+    };
+    ro.take(Input::Publish {
+        demands: vec![pub2],
+    });
+    assert!(drain(&mut ro).is_empty());
+
+    // Step completes while `Question::Publish` occupies the question slot -> sets `pending_migrate`.
+    ro.take(Input::Advance {
+        client: OWNER.0,
+        group: GROUP,
+        completed: 1,
+    });
+    assert!(drain(&mut ro).is_empty());
+    assert!(ro.has_pending_migrate());
+
+    // Answering `pub1` must open `Output::Migrate` BEFORE draining queued `pub2` (`#1440` T3).
+    ro.take(q_pub1.answer(vec![Some(0)]));
+    let outs = drain(&mut ro);
+    assert!(!ro.has_pending_migrate());
+    assert!(
+        outs.iter().any(|o| matches!(o, Output::Move(_))),
+        "pub1 must start its move: {outs:?}"
+    );
+    let q_mig = outs
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Migrate(q) => Some(q),
+            _ => None,
+        })
+        .expect("deferred Migrate must preempt queued pending_publishes");
+
+    // Answering `Migrate` then drains queued `pub2` with zero publish starvation.
+    ro.take(q_mig.answer(Vec::new()));
+    let q_pub2 = drain(&mut ro)
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Allocate(q) => Some(q),
+            _ => None,
+        })
+        .expect("queued pub2 must open right after Migrate completes");
+    assert_eq!(q_pub2.demands(), &[pub2]);
     assert_apart(&ro);
 }

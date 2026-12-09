@@ -6352,3 +6352,474 @@ fn verified_composed_merges_chains_and_cancels_cycles() {
     assert_eq!(copies, vec![(p(0), Location::Page(p(2048)))]);
     assert_eq!(vacated, vec![p(1024), p(8192)]);
 }
+
+/// Regression for `#1433` A1 + `#1436` single-source v17 snapshot:
+/// When one `Grow` allocates multiple context classes into a shared page `set` in `kv_rw`,
+/// committing class A pins ONLY class A's page in `rw_ledger` (emits `Output::Fixed(true)` only
+/// for class A's page), leaving sibling class B's page in the same `set` movable (`0` refusals).
+/// Snapshotting and resuming while class A's cross-ledger publish is in flight keeps `FORMATS` at
+/// `17..=17` and reconstructs `rw_ledger`'s per-page publish pin from `ro_ledger`'s active
+/// external flight.
+#[test]
+fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_snapshot() {
+    const STATE: u8 = 2;
+    assert_eq!(
+        crate::buffer_pool::FORMATS,
+        crate::storage::Versions::new(17, 17),
+        "snapshot format must remain v17 (single-source pin reconstruction)"
+    );
+
+    let mut layout = paged_layout(vec![stated(
+        0,
+        "process a",
+        1,
+        vec![vec![0], vec![3], vec![0]],
+    )]);
+    layout.classes.push(Class {
+        units: 1,
+        host: Some((5, 1)),
+        tensors: [2; 32],
+        encoding: [0; 32],
+        context: Some(Context::Appended { positions: 1 }),
+        pages: vec![(PAGE, PAGE)],
+    });
+    layout.regions[0].reserved = 0;
+    layout.regions[0].units = 0;
+    layout.regions[0].limit = 16;
+    let mut ro = layout.regions[0].clone();
+    ro.name = "kv-ro".into();
+    ro.space = "kv-ro".into();
+    ro.reserved = 0;
+    ro.units = 0;
+    ro.limit = 16;
+    let ro_idx = layout.regions.len() as u8;
+    layout.regions.push(ro);
+    layout.groups[0].regions[0].push(ro_idx);
+    layout.groups[0].regions[2].push(ro_idx);
+
+    let mut pool = BufferPool::new((1000, 1000));
+    let opened = pool
+        .admit(SERVING, &layout)
+        .expect("2-class dual-arena admits");
+    let rw_num = opened[0].0;
+    let ro_num = opened[usize::from(ro_idx)].0;
+    let segs: Vec<(Segment, u32)> = (0..4)
+        .map(|ord| {
+            (
+                Segment {
+                    epoch: 1,
+                    ordinal: 200 + ord,
+                },
+                1,
+            )
+        })
+        .collect();
+    pool.grant_segments(ro_num, 0, &segs).unwrap();
+
+    let q = (SERVING, 0);
+    pool.take(
+        q,
+        RequestId(1),
+        Request::Resize {
+            arena: u32::from(rw_num),
+            bytes: 8 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q,
+        RequestId(2),
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: 4 * PAGE,
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    pool.take(
+        q,
+        RequestId(3),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Grow BOTH `KV` (class 0) and `STATE` (class 2) in ONE `Grow` item -> both blocks share `set`.
+    pool.take(
+        q,
+        RequestId(4),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1), (STATE, 1)])],
+        },
+    );
+    let alloc_rw = next_allocate(&mut pool).expect("grow allocates both classes in rw");
+    assert_eq!(alloc_rw.demands().len(), 2);
+    assert_eq!(
+        alloc_rw.demands()[0].block,
+        alloc_rw.demands()[1].block,
+        "both classes in one Grow item share a page set"
+    );
+    crate::machine::Machine::take(&mut pool, alloc_rw.answer(vec![Some(0), Some(PAGE)]));
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    let page_kv = Page {
+        arena: u32::from(rw_num),
+        offset: 0,
+        bytes: PAGE,
+    };
+    let page_state = Page {
+        arena: u32::from(rw_num),
+        offset: PAGE,
+        bytes: PAGE,
+    };
+
+    // Commit ONLY `KV`: must emit `Output::Fixed(true)` ONLY for `page_kv` (NOT `page_state`).
+    pool.take(
+        q,
+        RequestId(5),
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: key(201),
+            tokens: 16,
+            after: vec![],
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, RequestId(5), Completion::Committed))
+    );
+    let mut fixed_events = Vec::new();
+    let mut pub_alloc = None;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            Output::Fixed { pages, fixed, .. } => fixed_events.push((pages, fixed)),
+            Output::Allocate(a) => pub_alloc = Some(a),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        fixed_events,
+        vec![(vec![page_kv], true)],
+        "committing KV must publish-pin ONLY KV's page, never sibling STATE in same set"
+    );
+    let pub_alloc = pub_alloc.expect("commit emits cross-ledger publish Allocate in ro");
+    crate::machine::Machine::take(&mut pool, pub_alloc.answer(vec![Some(0)]));
+    let mut pub_mv = None;
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(m) = out {
+            pub_mv = Some(m);
+        }
+    }
+    assert!(pub_mv.is_some(), "cross-ledger publish Move started");
+
+    // Snapshot & resume while `KV` publish is in flight: `rw_ledger.page_pins` must be
+    // reconstructed from `ro_ledger`'s external flight without persisting `page_pins`.
+    let snap = pool.snapshot().expect("snapshot with in-flight publish");
+    let (mut resumed, outstanding) = BufferPool::resume(snap).expect("resume v17 snapshot");
+    assert!(resumed.check().is_ok());
+    let resumed_pub_mv = outstanding
+        .into_iter()
+        .find_map(|o| match o {
+            Output::Move(m) => Some(m),
+            _ => None,
+        })
+        .expect("resumed pool re-emits in-flight publish Move");
+
+    // Trigger `Migrate` on `rw`: moving sibling `page_state` MUST succeed with 0 refusals, while
+    // moving reconstructed-pinned `page_kv` MUST be refused.
+    resumed.advance(SERVING, GroupId(0), 1);
+    let mut rw_mig = None;
+    while let Some(out) = resumed.next_asked() {
+        if let Output::Migrate(m) = out {
+            if m.arena() == Some(u32::from(rw_num)) {
+                rw_mig = Some(m);
+            } else {
+                crate::machine::Machine::take(&mut resumed, m.answer(Vec::new()));
+            }
+        }
+    }
+    let rw_mig = rw_mig.expect("Advance opens rw Migrate");
+    let dst_state = Page {
+        arena: u32::from(rw_num),
+        offset: 2 * PAGE,
+        bytes: PAGE,
+    };
+    let dst_kv = Page {
+        arena: u32::from(rw_num),
+        offset: 3 * PAGE,
+        bytes: PAGE,
+    };
+    crate::machine::Machine::take(
+        &mut resumed,
+        rw_mig.answer(vec![
+            (page_state, Location::Page(dst_state)),
+            (page_kv, Location::Page(dst_kv)),
+        ]),
+    );
+    let mut moved_pages = Vec::new();
+    let mut refused_total: u64 = 0;
+    while let Some(out) = resumed.next_asked() {
+        match out {
+            Output::Move(m) => {
+                moved_pages.push(m.page());
+                crate::machine::Machine::take(&mut resumed, m.finished(true, vec![]));
+            }
+            Output::Refused { count, .. } => refused_total += count,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        moved_pages,
+        vec![page_state],
+        "sibling STATE page in shared set must remain movable; KV page pin must survive v17 snapshot"
+    );
+    assert_eq!(
+        refused_total, 1,
+        "only the reconstructed-pinned KV page may be refused"
+    );
+
+    // Complete the publish move and verify clean state.
+    crate::machine::Machine::take(&mut resumed, resumed_pub_mv.finished(true, vec![]));
+    while resumed.next_asked().is_some() {}
+    assert!(resumed.check().is_ok());
+}
+
+/// Regression for `#1433` A2 + `#1440` T3:
+/// 1. When `ro` has a backlog of parked `unpublished` items and 1 page is freed (`Effect::Freed`),
+///    `retry_unpublished` pops only `O(1)` work fitting `freed_bytes` instead of re-pinning and
+///    retrying the entire backlog.
+/// 2. When `Advance` arrives on `ro` while `Question::Publish` is open, `ro` records
+///    `pending_migrate`, skips speculative `Effect::Freed` retries that would consume freshly
+///    freed low-offset slots, and opens `Output::Migrate` immediately when `Publish` closes.
+#[test]
+fn dual_arena_freed_retry_unpublished_is_bounded_and_defers_to_pending_migrate() {
+    let (mut pool, _rw_num, ro_num) = dual_arena_pool(12, 2, 12, false);
+    let q = (SERVING, 0);
+    let mut req: u64 = 10;
+    let mut next_req = || {
+        let id = RequestId(req);
+        req += 1;
+        id
+    };
+
+    pool.take(
+        q,
+        next_req(),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Grow 8 blocks in `rw`.
+    pool.take(
+        q,
+        next_req(),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 8)])],
+        },
+    );
+    let grow_alloc = next_allocate(&mut pool).expect("grow asks 8 pages in rw");
+    let rw_offsets: Vec<Option<u64>> = (0..8).map(|i| Some(i * PAGE)).collect();
+    crate::machine::Machine::take(&mut pool, grow_alloc.answer(rw_offsets));
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Commit blocks 0 and 1 -> published into `ro` (fills `ro`'s 2 pages at offsets 0 and PAGE).
+    for i in 0u32..2 {
+        pool.take(
+            q,
+            next_req(),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: i,
+                key: key(200 + i as u8),
+                tokens: 16,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+        let pub_alloc = next_allocate(&mut pool).expect("ro publish allocate");
+        crate::machine::Machine::take(&mut pool, pub_alloc.answer(vec![Some(u64::from(i) * PAGE)]));
+        let mut mv = None;
+        while let Some(out) = pool.next_asked() {
+            if let Output::Move(m) = out {
+                mv = Some(m);
+            }
+        }
+        crate::machine::Machine::take(&mut pool, mv.expect("publish move").finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+    }
+
+    // Commit blocks 2..8 while `ro` is full -> all 6 park in `unpublished`.
+    for i in 2u32..8 {
+        pool.take(
+            q,
+            next_req(),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: i,
+                key: key(200 + i as u8),
+                tokens: 16,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+        let pub_alloc = next_allocate(&mut pool).expect("full ro publish allocate");
+        crate::machine::Machine::take(&mut pool, pub_alloc.answer(vec![None]));
+        while pool.next_asked().is_some() {}
+    }
+    // Detach OwnerId(1) so cached blocks in `ro` are unheld and evictable.
+    pool.take(
+        q,
+        next_req(),
+        Request::Detach {
+            owner: OwnerId(1),
+            after: vec![],
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // 1. A2 bounded `Effect::Freed`: evict 1 page (block 0) from `ro` -> `retry_unpublished` must
+    //    emit ONLY 1 demand (bounded to `freed_bytes == PAGE`), NOT all 6 parked items!
+    pool.take(
+        q,
+        next_req(),
+        Request::Evict {
+            keys: vec![key(200)],
+        },
+    );
+    let _ = pool.next_completion();
+    let mut ro_allocs = Vec::new();
+    while let Some(out) = pool.next_asked() {
+        match out {
+            Output::Allocate(a) if a.arena() == Some(u32::from(ro_num)) => ro_allocs.push(a),
+            Output::Migrate(m) => {
+                crate::machine::Machine::take(&mut pool, m.answer(Vec::new()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        ro_allocs.len(),
+        1,
+        "single-page eviction triggers 1 bounded retry Allocate"
+    );
+    let bounded_alloc = ro_allocs.remove(0);
+    assert_eq!(
+        bounded_alloc.demands().len(),
+        1,
+        "Effect::Freed(1 page) must retry strictly 1 page-sized demand, leaving the other 5 parked"
+    );
+
+    // 2. T3 deferred `Migrate` + `Effect::Freed` yield: while `bounded_alloc` (`Question::Publish`)
+    //    is open on `ro`, first advance step 1 -> `Advance` sees `Question::Publish` open and sets
+    //    `pending_migrate = true`. Next, evict block 1 -> `Effect::Freed` observes
+    //    `has_pending_migrate() == true` and skips speculative `retry_unpublished` so freshly freed
+    //    low-offset slots stay available for `Migrate`. Answering `bounded_alloc` must immediately
+    //    emit `Output::Migrate` on `ro` with zero `Allocate` queued behind it!
+    pool.advance(SERVING, GroupId(0), 1);
+    while let Some(out) = pool.next_asked() {
+        if let Output::Migrate(m) = out {
+            assert_ne!(
+                m.arena(),
+                Some(u32::from(ro_num)),
+                "ro Migrate must defer while Question::Publish is open"
+            );
+            crate::machine::Machine::take(&mut pool, m.answer(Vec::new()));
+        }
+    }
+    pool.take(
+        q,
+        next_req(),
+        Request::Evict {
+            keys: vec![key(201)],
+        },
+    );
+    let _ = pool.next_completion();
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Allocate(ref a) if a.arena() == Some(u32::from(ro_num))),
+            "Effect::Freed while pending_migrate is set must not emit ro Allocate: {out:?}"
+        );
+    }
+
+    crate::machine::Machine::take(&mut pool, bounded_alloc.answer(vec![Some(0)]));
+    let mut ro_mig = None;
+    let mut ro_next_alloc = None;
+    while let Some(out) = pool.next_asked() {
+        match out {
+            Output::Migrate(m) if m.arena() == Some(u32::from(ro_num)) => ro_mig = Some(m),
+            Output::Allocate(a) if a.arena() == Some(u32::from(ro_num)) => ro_next_alloc = Some(a),
+            Output::Move(mv) => {
+                crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        ro_next_alloc.is_none(),
+        "Effect::Freed while pending_migrate is set must not enqueue Allocate ahead of Migrate"
+    );
+    let ro_mig =
+        ro_mig.expect("closing Question::Publish must immediately emit deferred ro Migrate");
+    crate::machine::Machine::take(&mut pool, ro_mig.answer(Vec::new()));
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Allocate(ref a) if a.arena() == Some(u32::from(ro_num))),
+            "no speculative Allocate should have been queued during pending_migrate: {out:?}"
+        );
+    }
+
+    // 3. Grant additional segments to `ro` and grow via `Resize` (unbounded
+    //    `retry_unpublished(ro, None)`) -> drains all remaining 5 parked items cleanly in 1 batch.
+    let extra_segs: Vec<(Segment, u32)> = (0..6u32)
+        .map(|ord| {
+            (
+                Segment {
+                    epoch: 1,
+                    ordinal: 300 + ord,
+                },
+                1,
+            )
+        })
+        .collect();
+    pool.grant_segments(ro_num, 2, &extra_segs).unwrap();
+    let rid = next_req();
+    pool.take(
+        q,
+        rid,
+        Request::Resize {
+            arena: u32::from(ro_num),
+            bytes: 8 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion(),
+        Some((q, rid, Completion::Resized { bytes: 8 * PAGE }))
+    );
+    let resize_alloc = next_allocate(&mut pool).expect("growing ro retries all remaining 5 items");
+    assert_eq!(resize_alloc.demands().len(), 5);
+    let offsets: Vec<Option<u64>> = (1..=5).map(|i| Some(i * PAGE)).collect();
+    crate::machine::Machine::take(&mut pool, resize_alloc.answer(offsets));
+    while let Some(out) = pool.next_asked() {
+        if let Output::Move(mv) = out {
+            crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        }
+    }
+    assert!(pool.check().is_ok());
+}

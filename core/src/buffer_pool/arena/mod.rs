@@ -241,8 +241,6 @@ mod snapshot;
 mod types;
 
 pub(crate) use extents::Extents;
-#[cfg(not(verus_keep_ghost))]
-pub(crate) use invariants::PUBLISH_PIN;
 #[cfg(verus_keep_ghost)]
 pub use invariants::*;
 #[cfg(not(verus_keep_ghost))]
@@ -279,6 +277,18 @@ pub struct Arenas {
     /// lease it passes on, its pin or its step that does not hold the lease, until its session
     /// closes ([`Input::Close`]).
     pub(super) names: DenseMap<BlockId, Vec<QueueId>>,
+    /// Pages individually pinned against compaction while an active cross-ledger publish copy is
+    /// queued or in flight (`#1433` A1). Keyed by exact `(arena, offset, bytes)` so pinning one
+    /// block never pins sibling blocks sharing its `Grow` page set. Reconstructed on
+    /// `BufferPool::from_snapshot` from `ro_ledger` external publishes (`FORMATS` stays 17).
+    pub(super) page_pins: DenseMap<(u32, u64, u64), u8>,
+    /// Derived O(1) index of all active flight source pages (`all_flight_pages == { fl.from }`).
+    pub(super) all_flight_pages: DenseMap<(u32, u64, u64), u8>,
+    /// Derived O(1) index of active external-publish flight source pages.
+    pub(super) external_flight_pages: DenseMap<(u32, u64, u64), u8>,
+    /// Derived O(1) refcount of non-cancelled `copy_of = Page(src)` demands across
+    /// `Question::Publish` and `pending_publishes` (`#1433` A2).
+    pub(super) publish_demand_counts: DenseMap<(u32, u64, u64), u64>,
     /// Whether the lessee's session is open: a lease passed on while it is names every live
     /// block for it; once it closed, its tables are gone and a lease names nothing for it.
     pub(super) lessee_open: bool,
@@ -304,6 +314,10 @@ pub struct Arenas {
     /// Publish relocation demands that wait behind active step demands for the open question to
     /// close.
     pub(super) pending_publishes: FifoQueue<Vec<Demand>>,
+    /// Non-persisted flag recording that a step-end `Advance` arrived while another non-`Migrate`
+    /// question (such as `Question::Publish`) occupied the question slot, so the next question
+    /// closure opens a step-end `Migrate` ahead of queued `pending_publishes` (`#1440` T3).
+    pub(super) pending_migrate: bool,
     /// Whether the next question goes to an allocator instance that has answered none.
     pub(super) fresh: bool,
     /// The number of the next question, move or retirement.
@@ -319,6 +333,7 @@ impl Arenas {
             owner: self.owner,
             lessee: self.lessee,
             names: self.names.map_view(),
+            page_pins: self.page_pins.map_view(),
             lessee_open: self.lessee_open,
             arenas: Seq::new(self.arenas@.len(), |a: int| self.arenas@[a].view()),
             completed: self.completed@,
@@ -335,13 +350,33 @@ impl Arenas {
         }
     }
 
-    /// The invariant of the ledger: [`spec_inv`] of its abstraction, and well-formed queues.
+    /// Well-formedness of derived O(1) pin, flight, and publish-demand indices.
+    pub open(in crate::buffer_pool::arena) spec fn indices_wf(&self) -> bool {
+        &&& self.page_pins.wf()
+        &&& self.all_flight_pages.wf()
+        &&& self.external_flight_pages.wf()
+        &&& self.publish_demand_counts.wf()
+        &&& spec_flight_index_wf(
+            self.flights@,
+            self.all_flight_pages.map_view(),
+            self.external_flight_pages.map_view(),
+        )
+        &&& spec_publish_index_wf(
+            self.question,
+            self.pending_publishes.view(),
+            self.publish_demand_counts.map_view(),
+        )
+    }
+
+    /// The invariant of the ledger: [`spec_inv`] of its abstraction, well-formed queues, and
+    /// consistent derived O(1) page indices.
     pub open(in crate::buffer_pool::arena) spec fn wf(&self) -> bool {
         &&& spec_inv(self.view())
         &&& self.outputs.wf()
         &&& self.pending.wf()
         &&& self.pending_publishes.wf()
         &&& self.names.wf()
+        &&& self.indices_wf()
     }
 
     /// The ledger of `owner`'s arenas, each `(index, medium, bytes)`, all free: `None` when two
@@ -398,6 +433,10 @@ impl Arenas {
             owner,
             lessee: owner,
             names: DenseMap::new(),
+            page_pins: DenseMap::new(),
+            all_flight_pages: DenseMap::new(),
+            external_flight_pages: DenseMap::new(),
+            publish_demand_counts: DenseMap::new(),
             lessee_open: true,
             late: Vec::new(),
             late_retired: Vec::new(),
@@ -409,6 +448,7 @@ impl Arenas {
             question: Question::Idle,
             pending: FifoQueue::new(),
             pending_publishes: FifoQueue::new(),
+            pending_migrate: false,
             fresh: true,
             next_id: first_id,
             refusals: 0,
@@ -427,6 +467,8 @@ impl Arenas {
             } by {
                 assert(v.arenas[a] == m.arenas@[a].view());
             };
+            reveal(spec_flight_index_wf);
+            reveal(spec_publish_index_wf);
         }
         Some(m)
     }
@@ -667,6 +709,10 @@ impl Arenas {
             count > 0,
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts == old(self).publish_demand_counts,
             final(self).outputs.wf(),
             final(self).pending == old(self).pending,
             final(self).pending_publishes == old(self).pending_publishes,
@@ -708,13 +754,29 @@ impl Arenas {
 
     /// Asks `allocate(demands)` under the next number, and reports them short once numbers ran
     /// out.
-    pub(super) fn ask(&mut self, demands: Vec<Demand>, second: bool)
+    pub(in crate::buffer_pool::arena) fn ask(&mut self, demands: Vec<Demand>, second: bool)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
+            old(self).publish_demand_counts.wf(),
+            !is_publish_question(old(self).question),
+            spec_publish_index_wf(
+                old(self).question,
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
@@ -729,21 +791,42 @@ impl Arenas {
         }
         let id = self.next_id;
         let held = if self.fresh { Some(self.snapshot()) } else { None };
+        let ghost pre_q = self.question;
         self.question = Question::Allocate { id, demands: copy_demands(&demands), second };
         self.next_id = id + 1;
         self.fresh = false;
         self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.lessee, demands, held }));
+        proof {
+            reveal(spec_publish_index_wf);
+            assert forall|k: (u32, u64, u64)|
+                spec_question_page_count(self.question, k) == spec_question_page_count(pre_q, k) by {};
+        }
     }
 
     /// Asks publish relocation `allocate(demands)` under the next number, clearing queued
     /// publishes without destructive shortages if numbers ran out.
-    pub(super) fn ask_publish(&mut self, demands: Vec<Demand>)
+    pub(in crate::buffer_pool::arena) fn ask_publish(&mut self, demands: Vec<Demand>)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
+            old(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                Question::Publish { id: old(self).next_id, demands },
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
@@ -791,29 +874,49 @@ impl Arenas {
             {
                 let _ = self.pending_publishes.pop_front();
             }
+            self.publish_demand_counts = DenseMap::new();
+            self.pending_migrate = false;
             proof {
                 assert(self.view().pending =~= Seq::empty());
                 assert(self.view().pending_publishes =~= Seq::empty());
+                reveal(spec_publish_index_wf);
             }
             return;
         }
         let id = self.next_id;
         let held = if self.fresh { Some(self.snapshot()) } else { None };
-        self.question = Question::Publish { id, demands: copy_demands(&demands) };
+        let copied = copy_demands(&demands);
+        self.question = Question::Publish { id, demands: copied };
         self.next_id = id + 1;
         self.fresh = false;
         self.outputs.push_back(Output::Allocate(Allocate { id, owner: self.lessee, demands, held }));
+        proof {
+            reveal(spec_publish_index_wf);
+            assert(copied@ =~= demands@);
+            assert forall|k: (u32, u64, u64)|
+                spec_question_page_count(self.question, k)
+                    == spec_question_page_count(Question::Publish { id, demands }, k) by {};
+        }
     }
 
 
     /// Reports `demands` and every waiting demand short, and closes the question: numbers ran out.
-    pub(super) fn shorten(&mut self, demands: Vec<Demand>)
+    pub(in crate::buffer_pool::arena) fn shorten(&mut self, demands: Vec<Demand>)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
@@ -853,9 +956,12 @@ impl Arenas {
         {
             let _ = self.pending_publishes.pop_front();
         }
+        self.publish_demand_counts = DenseMap::new();
+        self.pending_migrate = false;
         proof {
             assert(self.view().pending =~= Seq::empty());
             assert(self.view().pending_publishes =~= Seq::empty());
+            reveal(spec_publish_index_wf);
         }
     }
 }
@@ -869,6 +975,130 @@ impl Arenas {
             yes == fixed(self.view(), b),
     {
         fixed_in(&self.names, self.lessee, b)
+    }
+
+    /// Whether page `p` is individually pinned against compaction for an active cross-ledger
+    /// publish copy (`page_pinned`).
+    pub(super) fn is_page_pinned(&self, p: Page) -> (yes: bool)
+        requires
+            self.page_pins.wf(),
+        ensures
+            yes == page_pinned(self.view(), p),
+    {
+        self.page_pins.find(&page_key(p)).is_some()
+    }
+
+    /// Whether a step-end `Migrate` is deferred behind an active non-`Migrate` question.
+    pub(crate) fn has_pending_migrate(&self) -> bool {
+        self.pending_migrate
+    }
+
+    /// Restores a single per-page publish pin on `page` during [`BufferPool::from_snapshot`]
+    /// without emitting outputs or changing [`ledger_state`].
+    pub(crate) fn restore_page_pin(&mut self, page: Page)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            ledger_state(final(self).view()) == ledger_state(old(self).view()),
+    {
+        let ghost pre = self.view();
+        if let Some(a) = position(&self.arenas, page.arena) {
+            proof {
+                assert(self.arenas@[a as int].view() == pre.arenas[a as int]);
+                assert(arena_wf(pre.arenas[a as int].held, pre.arenas[a as int].bytes));
+            }
+            if let Some(e) = self.arenas[a].held.find(page.offset) {
+                if e.bytes == page.bytes {
+                    if let Hold::Live(_) = e.hold {
+                        let _ = self.page_pins.insert(page_key(page), 1u8);
+                    }
+                }
+            }
+        }
+        proof {
+            let post = self.view();
+            assert(post.owner == pre.owner);
+            assert(post.lessee == pre.lessee);
+            assert(post.names == pre.names);
+            assert(post.lessee_open == pre.lessee_open);
+            assert(post.arenas == pre.arenas);
+            assert(post.completed == pre.completed);
+            assert(post.writers == pre.writers);
+            assert(post.retirements == pre.retirements);
+            assert(post.flights == pre.flights);
+            assert(post.question == pre.question);
+            assert(post.pending == pre.pending);
+            assert(post.pending_publishes == pre.pending_publishes);
+            assert(post.fresh == pre.fresh);
+            assert(post.next_id == pre.next_id);
+            assert(post.refusals == pre.refusals);
+            assert(ledger_state(post) == ledger_state(pre));
+        }
+    }
+
+    /// Collects every source page of an active cross-ledger publish (external flight, open
+    /// `Question::Publish`, or queued `pending_publishes` whose source arena lies outside this
+    /// ledger). Used by [`BufferPool::from_snapshot`] to reconstruct per-page publish pins on
+    /// sibling mutable ledgers without persisting redundant wire state.
+    pub(crate) fn active_external_publish_pages(&self) -> Vec<Page>
+        requires
+            self.wf(),
+    {
+        let mut pages: Vec<Page> = Vec::new();
+        let mut f: usize = 0;
+        while f < self.flights.len()
+            invariant
+                0 <= f <= self.flights@.len(),
+            decreases self.flights@.len() - f,
+        {
+            if self.flights[f].external {
+                pages.push(self.flights[f].from);
+            }
+            f = f + 1;
+        }
+        if let Question::Publish { demands, .. } = &self.question {
+            let mut i: usize = 0;
+            while i < demands.len()
+                invariant
+                    0 <= i <= demands@.len(),
+                decreases demands@.len() - i,
+            {
+                if let Some(Location::Page(src)) = demands[i].copy_of {
+                    if position(&self.arenas, src.arena).is_none() {
+                        pages.push(src);
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        let n = self.pending_publishes.len();
+        let mut p: usize = 0;
+        while p < n
+            invariant
+                self.pending_publishes.wf(),
+                0 <= p <= n,
+                n == self.pending_publishes.view().len(),
+            decreases n - p,
+        {
+            if let Some(batch) = self.pending_publishes.get(p) {
+                let mut i: usize = 0;
+                while i < batch.len()
+                    invariant
+                        0 <= i <= batch@.len(),
+                    decreases batch@.len() - i,
+                {
+                    if let Some(Location::Page(src)) = batch[i].copy_of {
+                        if position(&self.arenas, src.arena).is_none() {
+                            pages.push(src);
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            p = p + 1;
+        }
+        pages
     }
 
     /// Every live range of the arenas, as its block and its page.
@@ -1110,11 +1340,12 @@ impl Arenas {
         }
     }
 
-    /// The live pages of `live` split by fixity (names or moving source): the fixed, then the
-    /// movable.
+    /// The live pages of `live` split by fixity (names, moving source, or publish pin): the fixed,
+    /// then the movable.
     pub(super) fn fixity_of(&self, live: &Vec<(BlockId, Page)>) -> (split: (Vec<Page>, Vec<Page>))
         requires
             self.names.wf(),
+            self.page_pins.wf(),
             forall|n: int| 0 <= n < live@.len() ==> holds(self.view(), (#[trigger] live@[n]).1, Hold::Live(live@[n].0)),
         ensures
             forall|j: int| 0 <= j < split.0@.len() ==> stated_fixity(self.view(), #[trigger] split.0@[j], true),
@@ -1127,6 +1358,7 @@ impl Arenas {
             invariant
                 0 <= i <= live@.len(),
                 self.names.wf(),
+                self.page_pins.wf(),
                 forall|n: int| 0 <= n < live@.len() ==> holds(self.view(), (#[trigger] live@[n]).1, Hold::Live(live@[n].0)),
                 forall|j: int| 0 <= j < fixed_pages@.len() ==> stated_fixity(self.view(), #[trigger] fixed_pages@[j], true),
                 forall|j: int| 0 <= j < movable@.len() ==> stated_fixity(self.view(), #[trigger] movable@[j], false),
@@ -1134,7 +1366,7 @@ impl Arenas {
         {
             let (b, page) = live[i];
             let moving = self.flight_from(page).is_some();
-            let fixed = self.is_fixed(b) || moving;
+            let fixed = self.is_fixed(b) || moving || self.is_page_pinned(page);
             proof {
                 assert(holds(self.view(), live@[i as int].1, Hold::Live(live@[i as int].0)));
                 assert(stated_fixity(self.view(), page, fixed));
@@ -1176,6 +1408,10 @@ impl Arenas {
             final(self).pending == old(self).pending,
             final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts == old(self).publish_demand_counts,
             final(self).view() == (ArenasView { outputs: final(self).view().outputs, ..old(self).view() }),
             fixity_stated(old(self).view(), final(self).view(), s),
     {
@@ -1193,6 +1429,10 @@ impl Arenas {
             final(self).pending == old(self).pending,
             final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts == old(self).publish_demand_counts,
     {
         let migrating = match self.question {
             Question::Migrate { .. } => true,
@@ -1210,6 +1450,10 @@ impl Arenas {
                 self.pending == old(self).pending,
                 self.pending_publishes == old(self).pending_publishes,
                 self.names == old(self).names,
+                self.page_pins == old(self).page_pins,
+                self.all_flight_pages == old(self).all_flight_pages,
+                self.external_flight_pages == old(self).external_flight_pages,
+                self.publish_demand_counts == old(self).publish_demand_counts,
             decreases blocks@.len() - i,
         {
             if !contains_block(&self.late, blocks[i]) {
@@ -1218,9 +1462,9 @@ impl Arenas {
             i = i + 1;
         }
     }
-    /// Notes `pages` late-retired while a `migrate` question is open: its answer was given without
-    /// knowing they left `Hold::Live`, so a move from one of them is dropped without a refusal
-    /// ([`Arenas::migrated`]).
+    /// Notes `pages` late-retired or late-pinned while a `migrate` question is open: its answer
+    /// was given without knowing they became unmovable, so a move from one of them is dropped
+    /// without a refusal ([`Arenas::migrated`]).
     pub(super) fn note_late_retired(&mut self, pages: &Vec<Page>)
         ensures
             final(self).view() == old(self).view(),
@@ -1228,6 +1472,10 @@ impl Arenas {
             final(self).pending == old(self).pending,
             final(self).pending_publishes == old(self).pending_publishes,
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts == old(self).publish_demand_counts,
     {
         let migrating = match self.question {
             Question::Migrate { .. } => true,
@@ -1245,6 +1493,10 @@ impl Arenas {
                 self.pending == old(self).pending,
                 self.pending_publishes == old(self).pending_publishes,
                 self.names == old(self).names,
+                self.page_pins == old(self).page_pins,
+                self.all_flight_pages == old(self).all_flight_pages,
+                self.external_flight_pages == old(self).external_flight_pages,
+                self.publish_demand_counts == old(self).publish_demand_counts,
             decreases pages@.len() - i,
         {
             if !contains_page(&self.late_retired, pages[i]) {
@@ -1442,6 +1694,11 @@ impl Arenas {
                     self.outputs.push_back(Output::Unpublished(Unpublished { demands: waiting }));
                 }
             }
+        }
+        self.publish_demand_counts = DenseMap::new();
+        self.pending_migrate = false;
+        proof {
+            reveal(spec_publish_index_wf);
         }
         let ghost s1 = self.view();
         // The previous lessee names every block live now, and every block with a move in flight,
@@ -1655,140 +1912,208 @@ impl Arenas {
         }
     }
 
-    /// `PinPages`: like `pin`, but probes only the caller-supplied `pages` in O(pages.len() * log N)
-    /// to emit `Output::Fixed` instead of scanning every live extent across all arenas.
-    pub(super) fn pin_pages(&mut self, queue: QueueId, block: BlockId, pages: Vec<Page>)
+    /// `PinPages`: pins each live page of `block` in `pages` individually against compaction in
+    /// O(pages.len()), without naming `block` or fixing sibling blocks sharing the same `Grow`
+    /// page set. Emits `Output::Fixed(true)` strictly for pages transitioning `unfixed -> fixed`.
+    pub(super) fn pin_pages(&mut self, block: BlockId, pages: Vec<Page>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_take(old(self).view(), final(self).view(), Input::PinPages { queue, block, pages }),
+            spec_take(old(self).view(), final(self).view(), Input::PinPages { block, pages }),
     {
         let ghost pre = self.view();
-        let ghost input = Input::PinPages { queue, block, pages };
-        let lessee = queue.0 == self.lessee.0 && queue.1 == self.lessee.1;
-        if !lessee {
-            let was = self.is_fixed(block);
-            name_block(&mut self.names, block, queue);
-            let ghost named_view = self.view();
-            proof {
-                assert(queue != pre.lessee);
-                assert(names_has(named_view.names, block, queue));
-                assert(fixed(named_view, block));
+        let ghost input = Input::PinPages { block, pages };
+        let block_fixed = self.is_fixed(block);
+        let mut fixed_pages: Vec<Page> = Vec::new();
+        let mut i: usize = 0;
+        while i < pages.len()
+            invariant
+                0 <= i <= pages@.len(),
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                self.names.wf(),
+                self.indices_wf(),
+                spec_arenas_wf(self.view()),
+                self.view() == (ArenasView { page_pins: self.view().page_pins, ..pre }),
+                block_fixed == fixed(pre, block),
+                forall|p: Page| #[trigger] page_pinned(self.view(), p) <==> (
+                    page_pinned(pre, p) || (
+                        exists|k: int| 0 <= k < i && pages@[k] == p && holds(pre, p, Hold::Live(block))
+                    )
+                ),
+                forall|j: int| 0 <= j < fixed_pages@.len() ==> {
+                    &&& holds(pre, #[trigger] fixed_pages@[j], Hold::Live(block))
+                    &&& page_pinned(self.view(), fixed_pages@[j])
+                },
+            decreases pages@.len() - i,
+        {
+            let p = pages[i];
+            let ghost prev_v = self.view();
+            if self.holds_at(p, Hold::Live(block)) {
+                let was_pinned = self.is_page_pinned(p);
+                let _ = self.page_pins.insert(page_key(p), 1u8);
+                if !was_pinned && !block_fixed && self.flight_from(p).is_none() {
+                    fixed_pages.push(p);
+                }
             }
-            if !was {
-                let mut fixed_pages: Vec<Page> = Vec::new();
-                let mut i: usize = 0;
-                while i < pages.len()
-                    invariant
-                        0 <= i <= pages@.len(),
-                        self.view() == named_view,
-                        spec_arenas_wf(named_view),
-                        fixed(named_view, block),
-                        forall|j: int| 0 <= j < fixed_pages@.len() ==> stated_fixity(named_view, #[trigger] fixed_pages@[j], true),
-                    decreases pages@.len() - i,
-                {
-                    let p = pages[i];
-                    if self.holds_at(p, Hold::Live(block)) {
-                        let ghost before = fixed_pages@;
-                        proof {
-                            assert(stated_fixity(named_view, p, true));
+            proof {
+                let cur = self.view();
+                assert forall|q: Page| #[trigger] page_pinned(cur, q) <==> (
+                    page_pinned(pre, q) || (
+                        exists|k: int| 0 <= k < i + 1 && pages@[k] == q && holds(pre, q, Hold::Live(block))
+                    )
+                ) by {
+                    if q == p {
+                        assert(holds(prev_v, p, Hold::Live(block)) == holds(pre, p, Hold::Live(block)));
+                        if holds(pre, p, Hold::Live(block)) {
+                            assert(pages@[i as int] == q);
+                            assert(cur.page_pins.dom().contains(spec_page_key(p)));
+                            assert(page_pinned(cur, q));
+                        } else {
+                            assert(cur.page_pins == prev_v.page_pins);
+                            assert(page_pinned(cur, q) == page_pinned(prev_v, q));
+                            if exists|k: int| 0 <= k < i + 1 && pages@[k] == q && holds(pre, q, Hold::Live(block)) {
+                                assert(false);
+                            }
                         }
-                        fixed_pages.push(p);
-                        proof {
-                            assert forall|j: int| 0 <= j < fixed_pages@.len() implies stated_fixity(named_view, #[trigger] fixed_pages@[j], true) by {
-                                if j < before.len() {
-                                    assert(fixed_pages@[j] == before[j]);
-                                }
-                            };
+                    } else {
+                        if spec_page_key(q) == spec_page_key(p) {
+                            lemma_page_key_injective(q, p);
+                        }
+                        assert(page_pinned(cur, q) == page_pinned(prev_v, q));
+                        if exists|k: int| 0 <= k < i + 1 && pages@[k] == q && holds(pre, q, Hold::Live(block)) {
+                            let k = choose|k: int| 0 <= k < i + 1 && pages@[k] == q && holds(pre, q, Hold::Live(block));
+                            assert(k < i);
                         }
                     }
-                    i = i + 1;
-                }
-                let any = fixed_pages.len() > 0;
-                self.state_fixity(fixed_pages, true, Ghost(named_view));
-                if any {
-                    let mut blocks: Vec<BlockId> = Vec::new();
-                    blocks.push(block);
-                    self.note_late(&blocks);
-                }
+                };
             }
-            proof {
-                let post = self.view();
-                if was {
-                    assert(post == named_view);
-                }
-                assert(fixity_stated(named_view, post, named_view));
-                lemma_fixity_emitted(named_view, post, named_view, pre, post, input);
-            }
+            i = i + 1;
         }
+        let ghost pinned_view = self.view();
+        proof {
+            assert forall|j: int| 0 <= j < fixed_pages@.len() implies stated_fixity(pinned_view, #[trigger] fixed_pages@[j], true) by {
+                assert(holds(pinned_view, fixed_pages@[j], Hold::Live(block)));
+                assert(page_pinned(pinned_view, fixed_pages@[j]));
+            };
+        }
+        self.note_late_retired(&fixed_pages);
+        self.state_fixity(fixed_pages, true, Ghost(pinned_view));
         proof {
             let post = self.view();
-            assert(lessee <==> queue == pre.lessee);
-            reveal(pin_named);
-            assert(pin_named(pre, post, queue, block)) by {
-                assert forall|b: BlockId, q: QueueId| #[trigger] names_has(pre.names, b, q) implies names_has(post.names, b, q) by {};
+            reveal(pin_pages_updated);
+            assert(pin_pages_updated(pre, post, block, pages@)) by {
+                assert(post.page_pins == pinned_view.page_pins);
+                assert forall|q: Page| #[trigger] page_pinned(post, q) <==> (
+                    page_pinned(pre, q) || (pages@.contains(q) && holds(pre, q, Hold::Live(block)))
+                ) by {
+                    assert(page_pinned(post, q) == page_pinned(pinned_view, q));
+                    if pages@.contains(q) && holds(pre, q, Hold::Live(block)) {
+                        let k = choose|k: int| 0 <= k < pages@.len() && pages@[k] == q;
+                        assert(0 <= k < pages@.len());
+                    }
+                    if exists|k: int| 0 <= k < pages@.len() && pages@[k] == q && holds(pre, q, Hold::Live(block)) {
+                        let k = choose|k: int| 0 <= k < pages@.len() && pages@[k] == q && holds(pre, q, Hold::Live(block));
+                        assert(pages@[k] == q);
+                    }
+                };
             };
+            assert(fixity_stated(pinned_view, post, pinned_view));
             lemma_held_unchanged(pre, post, input);
             lemma_records_same(pre, post, input);
             lemma_inv_kept(pre, post);
+            lemma_fixity_emitted(pinned_view, post, pinned_view, pre, post, input);
         }
     }
 
-    /// `Unpin`: removes `queue`'s name from `block`; if `block` was fixed
-    /// and is no longer fixed, probes `pages` in O(pages.len() * log N) and states every live
-    /// non-moving page among them movable again.
-    pub(super) fn unpin(&mut self, queue: QueueId, block: BlockId, pages: Vec<Page>)
+    /// `UnpinPages`: removes per-page publish pins on `pages` in O(pages.len()); any live page of
+    /// `block` that transitioned `pinned -> unpinned` and is neither block-fixed nor moving is
+    /// stated movable again.
+    pub(super) fn unpin_pages(&mut self, block: BlockId, pages: Vec<Page>)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            spec_take(old(self).view(), final(self).view(), Input::Unpin { queue, block, pages }),
+            spec_take(old(self).view(), final(self).view(), Input::UnpinPages { block, pages }),
     {
         let ghost pre = self.view();
-        let ghost input = Input::Unpin { queue, block, pages };
-        let was = self.is_fixed(block);
-        unname_block(&mut self.names, block, queue);
-        let ghost s1 = self.view();
-        if was && !self.is_fixed(block) {
-            let mut movable: Vec<Page> = Vec::new();
-            let mut i: usize = 0;
-            while i < pages.len()
-                invariant
-                    0 <= i <= pages@.len(),
-                    self.names.wf(),
-                    self.view() == s1,
-                    spec_arenas_wf(s1),
-                    !fixed(s1, block),
-                    forall|j: int| 0 <= j < movable@.len() ==> stated_fixity(s1, #[trigger] movable@[j], false),
-                decreases pages@.len() - i,
-            {
-                let p = pages[i];
-                if self.holds_at(p, Hold::Live(block)) && self.flight_from(p).is_none() {
-                    let ghost before = movable@;
-                    proof {
-                        assert(stated_fixity(s1, p, false));
-                    }
-                    movable.push(p);
-                    proof {
-                        assert forall|j: int| 0 <= j < movable@.len() implies stated_fixity(s1, #[trigger] movable@[j], false) by {
-                            if j < before.len() {
-                                assert(movable@[j] == before[j]);
-                            }
-                        };
-                    }
-                }
-                i = i + 1;
+        let ghost input = Input::UnpinPages { block, pages };
+        let block_fixed = self.is_fixed(block);
+        let mut movable: Vec<Page> = Vec::new();
+        let mut i: usize = 0;
+        while i < pages.len()
+            invariant
+                0 <= i <= pages@.len(),
+                self.outputs.wf(),
+                self.pending.wf(),
+                self.pending_publishes.wf(),
+                self.names.wf(),
+                self.indices_wf(),
+                spec_arenas_wf(self.view()),
+                self.view() == (ArenasView { page_pins: self.view().page_pins, ..pre }),
+                block_fixed == fixed(pre, block),
+                forall|p: Page| #[trigger] page_pinned(self.view(), p) <==> (
+                    page_pinned(pre, p) && forall|k: int| 0 <= k < i ==> pages@[k] != p
+                ),
+                forall|j: int| 0 <= j < movable@.len() ==> {
+                    &&& holds(pre, #[trigger] movable@[j], Hold::Live(block))
+                    &&& !fixed(pre, block)
+                    &&& !moving_from(pre, movable@[j])
+                    &&& !page_pinned(self.view(), movable@[j])
+                },
+            decreases pages@.len() - i,
+        {
+            let p = pages[i];
+            let ghost prev_v = self.view();
+            let was_pinned = self.page_pins.remove(&page_key(p)).is_some();
+            if was_pinned && !block_fixed && self.holds_at(p, Hold::Live(block)) && self.flight_from(p).is_none() {
+                movable.push(p);
             }
-            self.state_fixity(movable, false, Ghost(s1));
+            proof {
+                let cur = self.view();
+                assert forall|q: Page| #[trigger] page_pinned(cur, q) <==> (
+                    page_pinned(pre, q) && forall|k: int| 0 <= k < i + 1 ==> pages@[k] != q
+                ) by {
+                    if q == p {
+                        assert(pages@[i as int] == q);
+                        assert(!page_pinned(cur, q));
+                    } else {
+                        if spec_page_key(q) == spec_page_key(p) {
+                            lemma_page_key_injective(q, p);
+                        }
+                        assert(page_pinned(cur, q) == page_pinned(prev_v, q));
+                    }
+                };
+            }
+            i = i + 1;
         }
+        let ghost s1 = self.view();
+        proof {
+            assert forall|j: int| 0 <= j < movable@.len() implies stated_fixity(s1, #[trigger] movable@[j], false) by {
+                assert(holds(s1, movable@[j], Hold::Live(block)));
+                assert(!fixed(s1, block));
+                assert(!moving_from(s1, movable@[j]));
+                assert(!page_pinned(s1, movable@[j]));
+            };
+        }
+        self.state_fixity(movable, false, Ghost(s1));
         proof {
             let post = self.view();
-            reveal(unpin_named);
-            assert(unpin_named(pre, post, queue, block));
-            if !(was && !fixed(s1, block)) {
-                assert(post == s1);
-            }
+            reveal(unpin_pages_updated);
+            assert(unpin_pages_updated(pre, post, pages@)) by {
+                assert(post.page_pins == s1.page_pins);
+                assert forall|q: Page| #[trigger] page_pinned(post, q) <==> (page_pinned(pre, q) && !pages@.contains(q)) by {
+                    assert(page_pinned(post, q) == page_pinned(s1, q));
+                    if pages@.contains(q) {
+                        let k = choose|k: int| 0 <= k < pages@.len() && pages@[k] == q;
+                        assert(pages@[k] == q);
+                    } else {
+                        assert forall|k: int| 0 <= k < pages@.len() implies pages@[k] != q by {};
+                    }
+                };
+            };
             assert(fixity_stated(s1, post, s1));
             lemma_held_unchanged(pre, post, input);
             lemma_records_same(pre, post, input);
@@ -1830,13 +2155,14 @@ impl Arenas {
                 0 <= i <= live@.len(),
                 names.wf(),
                 self.names.wf(),
+                self.page_pins.wf(),
                 self.view() == s1,
                 forall|n: int| 0 <= n < live@.len() ==> holds(s1, (#[trigger] live@[n]).1, Hold::Live(live@[n].0)),
                 forall|j: int| 0 <= j < movable@.len() ==> stated_fixity(s1, #[trigger] movable@[j], false),
             decreases live@.len() - i,
         {
             let (b, page) = live[i];
-            if fixed_in(&names, self.lessee, b) && !self.is_fixed(b) && self.flight_from(page).is_none() {
+            if fixed_in(&names, self.lessee, b) && !self.is_fixed(b) && self.flight_from(page).is_none() && !self.is_page_pinned(page) {
                 let ghost before = movable@;
                 proof {
                     assert(holds(s1, live@[i as int].1, Hold::Live(live@[i as int].0)));
@@ -1914,12 +2240,31 @@ impl Arenas {
         }
     }
 
-    /// Whether any move in flight in this ledger starts from `page`.
+    /// Whether any move in flight in this ledger starts from `page` in O(1).
     pub(crate) fn has_flight_from(&self, page: Page) -> (yes: bool)
+        requires
+            self.wf(),
         ensures
             yes == moving_from(self.view(), page),
     {
-        self.flight_from(page).is_some()
+        let k = page_key(page);
+        let yes = self.all_flight_pages.find(&k).is_some();
+        proof {
+            reveal(spec_flight_index_wf);
+            assert(yes == self.all_flight_pages.map_view().dom().contains(k));
+            if yes {
+                let j = choose|j: int| 0 <= j < self.flights@.len()
+                    && spec_page_key((#[trigger] self.flights@[j]).from) == k;
+                lemma_page_key_injective(self.flights@[j].from, page);
+                assert(self.flights@[j].from == page);
+            } else {
+                if moving_from(self.view(), page) {
+                    let j = choose|j: int| 0 <= j < self.flights@.len() && (#[trigger] self.flights@[j]).from == page;
+                    assert(spec_page_key(self.flights@[j].from) == k);
+                }
+            }
+        }
+        yes
     }
 
 
@@ -1966,8 +2311,8 @@ impl Machine for Arenas {
             Input::Instance => self.instance(),
             Input::Lease { lessee } => self.lease(lessee),
             Input::Pin { queue, block } => self.pin(queue, block),
-            Input::PinPages { queue, block, pages } => self.pin_pages(queue, block, pages),
-            Input::Unpin { queue, block, pages } => self.unpin(queue, block, pages),
+            Input::PinPages { block, pages } => self.pin_pages(block, pages),
+            Input::UnpinPages { block, pages } => self.unpin_pages(block, pages),
             Input::Close { client } => self.close(client),
             Input::Resize { arena, bytes } => self.resize(arena, bytes),
             Input::Publish { demands } => self.publish(demands),
