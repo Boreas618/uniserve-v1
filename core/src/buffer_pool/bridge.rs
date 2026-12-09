@@ -22,7 +22,7 @@
 //! - The memory the code places a run in, [`BufferPool::lies_in_spec`], is the one the model
 //!   names, [`spec::spec_lies_in`] (`lemma_lies_in_refines`).
 //!
-//! The projection states the regions and the memory of each region that lies in one, owners, slots, host copies, trial, `completed` words,
+//! The projection states the regions and the memory of each region that lies in one, owners, slots, host copies, trial,
 //! epochs, capacity words, owner tables, device copies with their makers, validity, and the
 //! region each named block lies in (`unit_region`: a paged block lies in its arena, which holds
 //! no units, so its device-cache pair is by its arena while a unit of its runs names it); it does
@@ -46,8 +46,9 @@ use super::BufferPool;
 use super::region::{Region, Run, lemma_runs_sum_bounds, runs_contains_unit, runs_sum, runs_wf};
 #[cfg(verus_keep_ghost)]
 use super::spec::{
-    self, SpecCopy, SpecDeferred, SpecGroup, SpecOwner, SpecOwnerState, SpecPoolState, SpecRole,
-    SpecTableEntry, SpecTask, SpecTrial, SpecUnit,
+    self, SpecCopy, SpecDeferred, SpecGroup, SpecInFlight, SpecOwner, SpecOwnerState,
+    SpecPoolState, SpecRole, SpecSessions, SpecTableEntry, SpecTask, SpecTopology, SpecTrial,
+    SpecUnit, SpecUnits,
 };
 #[cfg(verus_keep_ghost)]
 use super::{Block, BlockId, ClientId, Held, Memories, Owner, Validity, memories_indices_wf};
@@ -940,42 +941,42 @@ pub(crate) open spec fn spec_unit_block_exists(blocks: Seq<Option<Block>>, u: Sp
 /// and capacity bound, P2 device-cache region agreement and validity domain, and P1/P2
 /// liveness of all projected owner-table, slot, and cache units (`⊂ held`, disjoint from `free`).
 pub open spec fn spec_kv_conserved(s: SpecPoolState) -> bool {
-    &&& s.free.subset_of(s.member)
-    &&& s.held.subset_of(s.member)
-    &&& s.free.disjoint(s.held)
-    &&& forall|r: u8| #[trigger] s.region_cap.dom().contains(r) ==> {
-        &&& spec::spec_region_units(s.member, r).len() == s.region_cap[r]
-        &&& spec::spec_free_in(s, r).len() == s.cap_free[r]
-        &&& spec::spec_free_in(s, r).len() + spec::spec_held_in(s, r).len() <= s.region_cap[r]
+    &&& s.units.free.subset_of(s.units.member)
+    &&& s.units.held.subset_of(s.units.member)
+    &&& s.units.free.disjoint(s.units.held)
+    &&& forall|r: u8| #[trigger] s.topology.region_cap.dom().contains(r) ==> {
+        &&& spec::spec_region_units(s.units.member, r).len() == s.topology.region_cap[r]
+        &&& spec::spec_free_in(s, r).len() == s.topology.cap_free[r]
+        &&& spec::spec_free_in(s, r).len() + spec::spec_held_in(s, r).len() <= s.topology.region_cap[r]
     }
     &&& forall|k: Key, r: u8|
-        #[trigger] s.cache.dom().contains((k, r)) ==> {
-            let u = s.cache[(k, r)];
-            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
-            &&& s.valid.dom().contains(u)
+        #[trigger] s.sessions.cache.dom().contains((k, r)) ==> {
+            let u = s.sessions.cache[(k, r)];
+            &&& s.units.unit_region.dom().contains(u) && s.units.unit_region[u] == r
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
+            &&& s.units.valid.dom().contains(u)
         }
     &&& forall|k: Key|
-        #[trigger] s.hcache.dom().contains(k) ==> {
-            let u = s.hcache[k];
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
-            &&& s.valid.dom().contains(u)
+        #[trigger] s.sessions.hcache.dom().contains(k) ==> {
+            let u = s.sessions.hcache[k];
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
+            &&& s.units.valid.dom().contains(u)
         }
     &&& forall|o: SpecOwner|
-        #[trigger] s.oslot.dom().contains(o) ==> {
-            let u = s.oslot[o];
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
+        #[trigger] s.sessions.oslot.dom().contains(o) ==> {
+            let u = s.sessions.oslot[o];
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
         }
     &&& forall|o: SpecOwner, cls: u8, pos: u32|
-        #[trigger] s.table.dom().contains((o, cls, pos)) ==> match s.table[(o, cls, pos)] {
+        #[trigger] s.sessions.table.dom().contains((o, cls, pos)) ==> match s.sessions.table[(o, cls, pos)] {
             SpecTableEntry::Empty => true,
             SpecTableEntry::Private(u) | SpecTableEntry::Shared(u) => {
-                &&& s.held.contains(u)
-                &&& !s.free.contains(u)
-                &&& s.valid.dom().contains(u)
+                &&& s.units.held.contains(u)
+                &&& !s.units.free.contains(u)
+                &&& s.units.valid.dom().contains(u)
             }
         }
 }
@@ -1014,9 +1015,6 @@ impl BufferPool {
         let vis_h_dom = self.cache.dom_spec().filter(|k: Key|
             self.cache.map_view()[k].host.is_some()
         );
-        let group_epoch_dom = self.groups.dom_spec().filter(|g: SpecGroup|
-            self.sessions.dom_spec().contains(g.0)
-        );
         let owner_epoch_dom = self.owners.dom_spec().filter(|o: SpecOwner|
             self.sessions.dom_spec().contains(o.0)
         );
@@ -1026,171 +1024,167 @@ impl BufferPool {
                 && spec_block_first(self.blocks@, self.imported_sources.vals_spec()[i]) == u
         );
         SpecPoolState {
-            member,
-            free,
-            held,
-            role: Map::new(
+            units: SpecUnits {
                 member,
-                |u: SpecUnit| if free.contains(u) { SpecRole::Free } else { SpecRole::Retired },
-            ),
-            ostate: Map::new(
-                self.owners.dom_spec(),
-                |_o: SpecOwner| SpecOwnerState::Live,
-            ),
-            ogroup: Map::new(
-                self.owners.dom_spec(),
-                |o: SpecOwner| (o.0, self.owners.map_view()[o].group),
-            ),
-            oslot: Map::new(
-                oslot_dom,
-                |o: SpecOwner| {
-                    let r0 = self.blocks@[self.owners.map_view()[o].slot as int].unwrap().runs@[0];
-                    (r0.region, r0.first)
-                },
-            ),
-            table: Map::new(
-                table_dom,
-                |ocp: (SpecOwner, u8, u32)| {
-                    let (o, cls, pos) = ocp;
-                    match super::table_lookup_spec(self.owners.map_view()[o].tables@[cls as int]@, pos) {
-                        Some(super::Held::Private(bid)) => {
-                            let r0 = self.blocks@[bid as int].unwrap().runs@[0];
-                            SpecTableEntry::Private((r0.region, r0.first))
-                        }
-                        Some(super::Held::Shared(bid)) => {
-                            let r0 = self.blocks@[bid as int].unwrap().runs@[0];
-                            SpecTableEntry::Shared((r0.region, r0.first))
-                        }
-                        None => SpecTableEntry::Empty,
-                    }
-                },
-            ),
-            cache: Map::new(
-                cache_dom,
-                |kr: (Key, u8)| {
-                    let (k, r) = kr;
-                    let dev = self.cache.map_view()[k].device@;
-                    let d = choose|d: int|
-                        0 <= d < dev.len() && ({
-                            let bid = (#[trigger] dev[d]).0;
-                            (bid as int) < self.blocks@.len()
-                                && self.blocks@[bid as int].is_some()
-                                && self.blocks@[bid as int].unwrap().runs@.len() > 0
-                                && self.blocks@[bid as int].unwrap().region_spec() == r
-                        });
-                    let bid = dev[d].0;
-                    let r0 = self.blocks@[bid as int].unwrap().runs@[0];
-                    (r0.region, r0.first)
-                },
-            ),
-            imported: Map::new(
-                imported_dom,
-                |u: SpecUnit| {
-                    let i = choose|i: int| 0 <= i < self.imported_sources.vals_spec().len()
-                        && spec_block_live(self.blocks@, self.imported_sources.vals_spec()[i])
-                        && spec_block_first(self.blocks@, self.imported_sources.vals_spec()[i]) == u;
-                    self.imported_sources.keys_spec()[i].client
-                },
-            ),
-            hcache: Map::new(
-                hcache_dom,
-                |k: Key| {
-                    let bid = self.cache.map_view()[k].host.unwrap().0;
-                    let r0 = self.blocks@[bid as int].unwrap().runs@[0];
-                    (r0.region, r0.first)
-                },
-            ),
-            valid: Map::new(
+                free,
                 held,
-                |u: SpecUnit| {
-                    let bid = choose|bid: int|
-                        0 <= bid < self.blocks@.len()
-                            && (#[trigger] self.blocks@[bid]).is_some()
-                            && spec_runs_units(self.blocks@[bid].unwrap().runs@).contains(u);
-                    self.blocks@[bid].unwrap().valid.to_set_spec()
-                },
-            ),
-            vis_d: Map::new(
-                cache_dom,
-                |kr: (Key, u8)| {
-                    let (k, r) = kr;
-                    let dev = self.cache.map_view()[k].device@;
-                    let d = choose|d: int|
-                        0 <= d < dev.len() && ({
-                            let bid = (#[trigger] dev[d]).0;
-                            (bid as int) < self.blocks@.len()
-                                && self.blocks@[bid as int].is_some()
-                                && self.blocks@[bid as int].unwrap().runs@.len() > 0
-                                && self.blocks@[bid as int].unwrap().region_spec() == r
-                        });
-                    dev[d].1
-                },
-            ),
-            vis_h: Map::new(
-                vis_h_dom,
-                |k: Key| self.cache.map_view()[k].host.unwrap().1,
-            ),
-            trial: Map::new(
-                self.trial.dom_spec(),
-                |e: u64| if self.trial.map_view()[e] { SpecTrial::Yes } else { SpecTrial::No },
-            ),
-            completed: Map::new(
-                self.groups.dom_spec(),
-                |g: SpecGroup| self.groups.map_view()[g].completed,
-            ),
-            deferred: Set::<SpecDeferred>::empty(),
-            copies: Set::<SpecCopy>::empty(),
-            ncopy: 0,
-            tasks: Set::<SpecTask>::empty(),
-            next_id: 0,
-            remote: self.cache.dom_spec().filter(|k: Key| self.cache.map_view()[k].remote),
-            lost: Set::<u64>::empty(),
-            group_epoch: Map::new(
-                group_epoch_dom,
-                |g: SpecGroup| self.sessions.map_view()[g.0],
-            ),
-            group_memory: Map::new(
-                self.groups.dom_spec(),
-                |g: SpecGroup| self.groups.map_view()[g].memory,
-            ),
-            // The regions whose units exist once lie in their own memory; every other region's
-            // runs lie in the memory of the group that holds them, so it has no entry.
-            region_memory: Map::new(
-                reg_dom.filter(|r: u8| self.regions@[r as int].memory_spec().is_some()),
-                |r: u8| self.regions@[r as int].memory_spec().unwrap(),
-            ),
-            // The region the block a held unit belongs to lies in: a paged block's arena, the
-            // region of its first run for any other block.
-            unit_region: Map::new(
-                held,
-                |u: SpecUnit| {
-                    let bid = choose|bid: int|
-                        0 <= bid < self.blocks@.len()
-                            && (#[trigger] self.blocks@[bid]).is_some()
-                            && spec_runs_units(self.blocks@[bid].unwrap().runs@).contains(u);
-                    self.blocks@[bid].unwrap().region_spec()
-                },
-            ),
-            group_parts: Map::new(
-                self.groups.dom_spec(),
-                |g: SpecGroup| spec_group_parts_union(self.groups.map_view()[g].parts@),
-            ),
-            owner_epoch: Map::new(
-                owner_epoch_dom,
-                |o: SpecOwner| self.sessions.map_view()[o.0],
-            ),
-            region_cap: Map::new(
-                reg_dom,
-                |r: u8| self.regions@[r as int].units_spec() as nat,
-            ),
-            cap_free: Map::new(
-                reg_dom,
-                |r: u8| self.regions@[r as int].free_units_spec() as nat,
-            ),
-            // A region keeps no words of evictable or retired units: eviction is the schedule's
-            // `Evict`, and retired bytes are the arena ledgers'.
-            cap_evictable: Map::new(reg_dom, |r: u8| 0nat),
-            cap_retiring: Map::new(reg_dom, |r: u8| 0nat),
+                role: Map::new(
+                    member,
+                    |u: SpecUnit| if free.contains(u) { SpecRole::Free } else { SpecRole::Retired },
+                ),
+                valid: Map::new(
+                    held,
+                    |u: SpecUnit| {
+                        let bid = choose|bid: int|
+                            0 <= bid < self.blocks@.len()
+                                && (#[trigger] self.blocks@[bid]).is_some()
+                                && spec_runs_units(self.blocks@[bid].unwrap().runs@).contains(u);
+                        self.blocks@[bid].unwrap().valid.to_set_spec()
+                    },
+                ),
+                // The region the block a held unit belongs to lies in: a paged block's arena, the
+                // region of its first run for any other block.
+                unit_region: Map::new(
+                    held,
+                    |u: SpecUnit| {
+                        let bid = choose|bid: int|
+                            0 <= bid < self.blocks@.len()
+                                && (#[trigger] self.blocks@[bid]).is_some()
+                                && spec_runs_units(self.blocks@[bid].unwrap().runs@).contains(u);
+                        self.blocks@[bid].unwrap().region_spec()
+                    },
+                ),
+            },
+            topology: SpecTopology {
+                group_memory: Map::new(
+                    self.groups.dom_spec(),
+                    |g: SpecGroup| self.groups.map_view()[g].memory,
+                ),
+                group_parts: Map::new(
+                    self.groups.dom_spec(),
+                    |g: SpecGroup| spec_group_parts_union(self.groups.map_view()[g].parts@),
+                ),
+                // The regions whose units exist once lie in their own memory; every other region's
+                // runs lie in the memory of the group that holds them, so it has no entry.
+                region_memory: Map::new(
+                    reg_dom.filter(|r: u8| self.regions@[r as int].memory_spec().is_some()),
+                    |r: u8| self.regions@[r as int].memory_spec().unwrap(),
+                ),
+                region_cap: Map::new(
+                    reg_dom,
+                    |r: u8| self.regions@[r as int].units_spec() as nat,
+                ),
+                cap_free: Map::new(
+                    reg_dom,
+                    |r: u8| self.regions@[r as int].free_units_spec() as nat,
+                ),
+                // A region keeps no words of evictable or retired units: eviction is the
+                // schedule's `Evict`, and retired bytes are the arena ledgers'.
+                cap_evictable: Map::new(reg_dom, |r: u8| 0nat),
+                cap_retiring: Map::new(reg_dom, |r: u8| 0nat),
+            },
+            sessions: SpecSessions {
+                ostate: Map::new(
+                    self.owners.dom_spec(),
+                    |_o: SpecOwner| SpecOwnerState::Live,
+                ),
+                ogroup: Map::new(
+                    self.owners.dom_spec(),
+                    |o: SpecOwner| (o.0, self.owners.map_view()[o].group),
+                ),
+                oslot: Map::new(
+                    oslot_dom,
+                    |o: SpecOwner| {
+                        let r0 = self.blocks@[self.owners.map_view()[o].slot as int].unwrap().runs@[0];
+                        (r0.region, r0.first)
+                    },
+                ),
+                owner_epoch: Map::new(
+                    owner_epoch_dom,
+                    |o: SpecOwner| self.sessions.map_view()[o.0],
+                ),
+                table: Map::new(
+                    table_dom,
+                    |ocp: (SpecOwner, u8, u32)| {
+                        let (o, cls, pos) = ocp;
+                        match super::table_lookup_spec(self.owners.map_view()[o].tables@[cls as int]@, pos) {
+                            Some(super::Held::Private(bid)) => {
+                                let r0 = self.blocks@[bid as int].unwrap().runs@[0];
+                                SpecTableEntry::Private((r0.region, r0.first))
+                            }
+                            Some(super::Held::Shared(bid)) => {
+                                let r0 = self.blocks@[bid as int].unwrap().runs@[0];
+                                SpecTableEntry::Shared((r0.region, r0.first))
+                            }
+                            None => SpecTableEntry::Empty,
+                        }
+                    },
+                ),
+                cache: Map::new(
+                    cache_dom,
+                    |kr: (Key, u8)| {
+                        let (k, r) = kr;
+                        let dev = self.cache.map_view()[k].device@;
+                        let d = choose|d: int|
+                            0 <= d < dev.len() && ({
+                                let bid = (#[trigger] dev[d]).0;
+                                (bid as int) < self.blocks@.len()
+                                    && self.blocks@[bid as int].is_some()
+                                    && self.blocks@[bid as int].unwrap().runs@.len() > 0
+                                    && self.blocks@[bid as int].unwrap().region_spec() == r
+                            });
+                        let bid = dev[d].0;
+                        let r0 = self.blocks@[bid as int].unwrap().runs@[0];
+                        (r0.region, r0.first)
+                    },
+                ),
+                hcache: Map::new(
+                    hcache_dom,
+                    |k: Key| {
+                        let bid = self.cache.map_view()[k].host.unwrap().0;
+                        let r0 = self.blocks@[bid as int].unwrap().runs@[0];
+                        (r0.region, r0.first)
+                    },
+                ),
+                imported: Map::new(
+                    imported_dom,
+                    |u: SpecUnit| {
+                        let i = choose|i: int| 0 <= i < self.imported_sources.vals_spec().len()
+                            && spec_block_live(self.blocks@, self.imported_sources.vals_spec()[i])
+                            && spec_block_first(self.blocks@, self.imported_sources.vals_spec()[i]) == u;
+                        self.imported_sources.keys_spec()[i].client
+                    },
+                ),
+                vis_d: Map::new(
+                    cache_dom,
+                    |kr: (Key, u8)| {
+                        let (k, r) = kr;
+                        let dev = self.cache.map_view()[k].device@;
+                        let d = choose|d: int|
+                            0 <= d < dev.len() && ({
+                                let bid = (#[trigger] dev[d]).0;
+                                (bid as int) < self.blocks@.len()
+                                    && self.blocks@[bid as int].is_some()
+                                    && self.blocks@[bid as int].unwrap().runs@.len() > 0
+                                    && self.blocks@[bid as int].unwrap().region_spec() == r
+                            });
+                        dev[d].1
+                    },
+                ),
+                vis_h: Map::new(
+                    vis_h_dom,
+                    |k: Key| self.cache.map_view()[k].host.unwrap().1,
+                ),
+                trial: Map::new(
+                    self.trial.dom_spec(),
+                    |e: u64| if self.trial.map_view()[e] { SpecTrial::Yes } else { SpecTrial::No },
+                ),
+            },
+            in_flight: SpecInFlight {
+                deferred: Set::<SpecDeferred>::empty(),
+                copies: Set::<SpecCopy>::empty(),
+                tasks: Set::<SpecTask>::empty(),
+            },
             now: self.now,
         }
     }
@@ -1218,18 +1212,17 @@ impl BufferPool {
             spec::spec_p8_copy_validity(self.spec_view()),
     {
         let s = self.spec_view();
-        assert(s.member =~= Set::empty());
-        assert(s.free =~= Set::empty());
-        assert(s.held =~= Set::empty());
-        assert(s.ogroup.dom() =~= Set::empty());
-        assert(s.oslot.dom() =~= Set::empty());
-        assert(s.table.dom() =~= Set::empty());
-        assert(s.cache.dom() =~= Set::empty());
-        assert(s.hcache.dom() =~= Set::empty());
-        assert(s.valid.dom() =~= Set::empty());
-        assert(s.vis_d.dom() =~= Set::empty());
-        assert(s.remote =~= Set::empty());
-        assert(s.region_cap.dom() =~= Set::empty());
+        assert(s.units.member =~= Set::empty());
+        assert(s.units.free =~= Set::empty());
+        assert(s.units.held =~= Set::empty());
+        assert(s.sessions.ogroup.dom() =~= Set::empty());
+        assert(s.sessions.oslot.dom() =~= Set::empty());
+        assert(s.sessions.table.dom() =~= Set::empty());
+        assert(s.sessions.cache.dom() =~= Set::empty());
+        assert(s.sessions.hcache.dom() =~= Set::empty());
+        assert(s.units.valid.dom() =~= Set::empty());
+        assert(s.sessions.vis_d.dom() =~= Set::empty());
+        assert(s.topology.region_cap.dom() =~= Set::empty());
         assert(spec::spec_init(s));
         spec::lemma_spec_init_implies_inv(s);
         spec::lemma_spec_inv_implies_safety(s);
@@ -1314,15 +1307,15 @@ impl BufferPool {
         requires
             self.inv(),
         ensures
-            self.spec_view().free.union(self.spec_view().held) =~= self.spec_view().member,
+            self.spec_view().units.free.union(self.spec_view().units.held) =~= self.spec_view().units.member,
     {
         let s = self.spec_view();
         lemma_pool_regions_sets(self.regions@);
         lemma_blocks_units_contained_and_disjoint(self.blocks@, self.regions@);
-        assert forall|u: SpecUnit| s.member.contains(u) implies s.free.contains(u) || s.held.contains(u) by {
+        assert forall|u: SpecUnit| s.units.member.contains(u) implies s.units.free.contains(u) || s.units.held.contains(u) by {
             assert((u.0 as int) < self.regions@.len());
             assert(self.regions@[u.0 as int].member_set().contains(u.1 as int));
-            if !s.free.contains(u) {
+            if !s.units.free.contains(u) {
                 assert(!self.regions@[u.0 as int].free_set().contains(u.1 as int));
                 assert(!super::runs_hold_unit(Seq::empty(), u.0, u.1 as int));
                 let bid = choose|bid: int|
@@ -1373,17 +1366,17 @@ impl BufferPool {
         lemma_blocks_units_contained_and_disjoint(self.blocks@, self.regions@);
         self.lemma_free_union_held_eq_member();
 
-        assert forall|r: u8| #[trigger] s.region_cap.dom().contains(r) implies {
-            &&& spec::spec_region_units(s.member, r).len() == s.region_cap[r]
-            &&& spec::spec_free_in(s, r).len() == s.cap_free[r]
+        assert forall|r: u8| #[trigger] s.topology.region_cap.dom().contains(r) implies {
+            &&& spec::spec_region_units(s.units.member, r).len() == s.topology.region_cap[r]
+            &&& spec::spec_free_in(s, r).len() == s.topology.cap_free[r]
             &&& spec::spec_free_in(s, r).len() + spec::spec_held_in(s, r).len()
-                == s.region_cap[r]
+                == s.topology.region_cap[r]
         } by {
             let reg = self.regions@[r as int];
             lemma_region_units_props(reg, r);
             let ff = spec::spec_free_in(s, r);
             let fh = spec::spec_held_in(s, r);
-            let fm = spec::spec_region_units(s.member, r);
+            let fm = spec::spec_region_units(s.units.member, r);
             assert(ff =~= spec_region_free_units(reg));
             assert(fm =~= spec_region_member_units(reg));
             assert(ff.disjoint(fh));
@@ -1391,12 +1384,12 @@ impl BufferPool {
             vstd::set_lib::lemma_set_disjoint_lens(ff, fh);
         };
 
-        assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
-            let u = s.cache[(k, r)];
-            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
-            &&& s.valid.dom().contains(u)
+        assert forall|k: Key, r: u8| #[trigger] s.sessions.cache.dom().contains((k, r)) implies {
+            let u = s.sessions.cache[(k, r)];
+            &&& s.units.unit_region.dom().contains(u) && s.units.unit_region[u] == r
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
+            &&& s.units.valid.dom().contains(u)
         } by {
             assert(self.cache.keys_spec().subrange(0, self.cache.keys_spec().len() as int) =~= self.cache.keys_spec());
             assert(self.cache.vals_spec().subrange(0, self.cache.vals_spec().len() as int) =~= self.cache.vals_spec());
@@ -1415,32 +1408,32 @@ impl BufferPool {
             self.lemma_first_region(bid);
         };
 
-        assert forall|k: Key| #[trigger] s.hcache.dom().contains(k) implies {
-            let u = s.hcache[k];
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
-            &&& s.valid.dom().contains(u)
+        assert forall|k: Key| #[trigger] s.sessions.hcache.dom().contains(k) implies {
+            let u = s.sessions.hcache[k];
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
+            &&& s.units.valid.dom().contains(u)
         } by {
             let bid = self.cache.map_view()[k].host.unwrap().0;
             self.lemma_block_first_unit_in_held(bid);
         };
 
-        assert forall|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) implies {
-            let u = s.oslot[o];
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
+        assert forall|o: SpecOwner| #[trigger] s.sessions.oslot.dom().contains(o) implies {
+            let u = s.sessions.oslot[o];
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
         } by {
             let bid = self.owners.map_view()[o].slot;
             self.lemma_block_first_unit_in_held(bid);
         };
 
         assert forall|o: SpecOwner, cls: u8, pos: u32|
-            #[trigger] s.table.dom().contains((o, cls, pos)) implies match s.table[(o, cls, pos)] {
+            #[trigger] s.sessions.table.dom().contains((o, cls, pos)) implies match s.sessions.table[(o, cls, pos)] {
                 SpecTableEntry::Empty => true,
                 SpecTableEntry::Private(u) | SpecTableEntry::Shared(u) => {
-                    &&& s.held.contains(u)
-                    &&& !s.free.contains(u)
-                    &&& s.valid.dom().contains(u)
+                    &&& s.units.held.contains(u)
+                    &&& !s.units.free.contains(u)
+                    &&& s.units.valid.dom().contains(u)
                 }
             }
         by {
@@ -1473,37 +1466,37 @@ impl BufferPool {
 /// (a device-cache unit in at least one memory); deferred work holds its units until due.
 pub open spec fn spec_p2_integrity_except_pins(s: SpecPoolState) -> bool {
     &&& forall|k1: Key, r1: u8, k2: Key, r2: u8|
-        #![trigger s.cache[(k1, r1)], s.cache[(k2, r2)]]
-        s.cache.dom().contains((k1, r1)) && s.cache.dom().contains((k2, r2))
-            && s.cache[(k1, r1)] == s.cache[(k2, r2)]
+        #![trigger s.sessions.cache[(k1, r1)], s.sessions.cache[(k2, r2)]]
+        s.sessions.cache.dom().contains((k1, r1)) && s.sessions.cache.dom().contains((k2, r2))
+            && s.sessions.cache[(k1, r1)] == s.sessions.cache[(k2, r2)]
             ==> k1 == k2 && r1 == r2
     &&& forall|k1: Key, k2: Key|
-        #![trigger s.hcache[k1], s.hcache[k2]]
-        s.hcache.dom().contains(k1) && s.hcache.dom().contains(k2)
-            && s.hcache[k1] == s.hcache[k2]
+        #![trigger s.sessions.hcache[k1], s.sessions.hcache[k2]]
+        s.sessions.hcache.dom().contains(k1) && s.sessions.hcache.dom().contains(k2)
+            && s.sessions.hcache[k1] == s.sessions.hcache[k2]
             ==> k1 == k2
     &&& forall|k: Key, r: u8|
-        #[trigger] s.cache.dom().contains((k, r)) ==> {
-            let u = s.cache[(k, r)];
-            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
+        #[trigger] s.sessions.cache.dom().contains((k, r)) ==> {
+            let u = s.sessions.cache[(k, r)];
+            &&& s.units.unit_region.dom().contains(u) && s.units.unit_region[u] == r
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
             &&& !spec::spec_is_private_table(s, u)
             &&& !spec::spec_is_copy_target(s, u)
-            &&& s.valid.dom().contains(u) && !s.valid[u].is_empty()
+            &&& s.units.valid.dom().contains(u) && !s.units.valid[u].is_empty()
         }
     &&& forall|k: Key|
-        #[trigger] s.hcache.dom().contains(k) ==> {
-            let u = s.hcache[k];
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
+        #[trigger] s.sessions.hcache.dom().contains(k) ==> {
+            let u = s.sessions.hcache[k];
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
             &&& !spec::spec_is_private_table(s, u)
             &&& !spec::spec_is_copy_target(s, u)
-            &&& s.valid.dom().contains(u)
+            &&& s.units.valid.dom().contains(u)
         }
     &&& forall|d: SpecDeferred|
-        #[trigger] s.deferred.contains(d) ==> {
-            forall|u: SpecUnit| #[trigger] d.units.contains(u) ==> s.held.contains(u) && !s.free.contains(u)
+        #[trigger] s.in_flight.deferred.contains(d) ==> {
+            forall|u: SpecUnit| #[trigger] d.units.contains(u) ==> s.units.held.contains(u) && !s.units.free.contains(u)
         }
 }
 
@@ -1511,12 +1504,12 @@ pub open spec fn spec_p2_integrity_except_pins(s: SpecPoolState) -> bool {
 /// and its owner's group has a memory.
 pub open spec fn spec_p2_pins_except_validity(s: SpecPoolState) -> bool {
     forall|o: SpecOwner, c: u8, p: u32|
-        #[trigger] s.table.dom().contains((o, c, p)) ==> match s.table[(o, c, p)] {
+        #[trigger] s.sessions.table.dom().contains((o, c, p)) ==> match s.sessions.table[(o, c, p)] {
             SpecTableEntry::Shared(u) => {
                 &&& (spec::spec_is_cached(s, u)
-                    || (s.imported.dom().contains(u) && s.imported[u] == o.0))
-                &&& s.ogroup.dom().contains(o)
-                &&& s.group_memory.dom().contains(s.ogroup[o])
+                    || (s.sessions.imported.dom().contains(u) && s.sessions.imported[u] == o.0))
+                &&& s.sessions.ogroup.dom().contains(o)
+                &&& s.topology.group_memory.dom().contains(s.sessions.ogroup[o])
             }
             _ => true,
         }
@@ -1879,8 +1872,8 @@ impl BufferPool {
             self.inv(),
             spec_block_live(self.blocks@, b),
         ensures
-            self.spec_view().valid.dom().contains(spec_block_first(self.blocks@, b)),
-            self.spec_view().valid[spec_block_first(self.blocks@, b)]
+            self.spec_view().units.valid.dom().contains(spec_block_first(self.blocks@, b)),
+            self.spec_view().units.valid[spec_block_first(self.blocks@, b)]
                 == self.blocks@[b as int].unwrap().valid.to_set_spec(),
     {
         let u = spec_block_first(self.blocks@, b);
@@ -1901,8 +1894,8 @@ impl BufferPool {
             self.inv(),
             spec_block_live(self.blocks@, b),
         ensures
-            self.spec_view().unit_region.dom().contains(spec_block_first(self.blocks@, b)),
-            self.spec_view().unit_region[spec_block_first(self.blocks@, b)]
+            self.spec_view().units.unit_region.dom().contains(spec_block_first(self.blocks@, b)),
+            self.spec_view().units.unit_region[spec_block_first(self.blocks@, b)]
                 == self.blocks@[b as int].unwrap().region_spec(),
     {
         let u = spec_block_first(self.blocks@, b);
@@ -1921,12 +1914,12 @@ impl BufferPool {
     proof fn lemma_table_block(&self, o: SpecOwner, c: u8, p: u32) -> (bid: BlockId)
         requires
             self.inv(),
-            self.spec_view().table.dom().contains((o, c, p)),
+            self.spec_view().sessions.table.dom().contains((o, c, p)),
         ensures
             self.owners.dom_spec().contains(o),
             (c as int) < self.owners.map_view()[o].tables@.len(),
             spec_block_live(self.blocks@, bid),
-            match self.spec_view().table[(o, c, p)] {
+            match self.spec_view().sessions.table[(o, c, p)] {
                 SpecTableEntry::Private(u) => {
                     &&& u == spec_block_first(self.blocks@, bid)
                     &&& super::table_lookup_spec(self.owners.map_view()[o].tables@[c as int]@, p)
@@ -1955,11 +1948,11 @@ impl BufferPool {
     proof fn lemma_cache_block(&self, k: Key, r: u8) -> (bid: BlockId)
         requires
             self.inv(),
-            self.spec_view().cache.dom().contains((k, r)),
+            self.spec_view().sessions.cache.dom().contains((k, r)),
         ensures
             self.cache.dom_spec().contains(k),
             spec_block_live(self.blocks@, bid),
-            self.spec_view().cache[(k, r)] == spec_block_first(self.blocks@, bid),
+            self.spec_view().sessions.cache[(k, r)] == spec_block_first(self.blocks@, bid),
             self.blocks@[bid as int].unwrap().region_spec() == r,
             self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
             super::entry_device_refs(self.cache.map_view()[k], bid) >= 1,
@@ -1967,7 +1960,7 @@ impl BufferPool {
             exists|d: int|
                 0 <= d < self.cache.map_view()[k].device@.len()
                     && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
-                    && self.spec_view().vis_d[(k, r)] == self.cache.map_view()[k].device@[d].1,
+                    && self.spec_view().sessions.vis_d[(k, r)] == self.cache.map_view()[k].device@[d].1,
     {
         assert(self.cache.keys_spec().subrange(0, self.cache.keys_spec().len() as int) =~= self.cache.keys_spec());
         assert(self.cache.vals_spec().subrange(0, self.cache.vals_spec().len() as int) =~= self.cache.vals_spec());
@@ -1990,7 +1983,7 @@ impl BufferPool {
         let ci = choose|i: int| 0 <= i < self.cache.keys_spec().len() && self.cache.keys_spec()[i] == k;
         self.cache.lemma_map_view_at(ci);
         assert(self.cache.vals_spec()[ci].device@[d].0 == bid);
-        assert(self.spec_view().vis_d[(k, r)] == dev[d].1);
+        assert(self.spec_view().sessions.vis_d[(k, r)] == dev[d].1);
         bid
     }
 
@@ -1998,11 +1991,11 @@ impl BufferPool {
     proof fn lemma_hcache_block(&self, k: Key) -> (bid: BlockId)
         requires
             self.inv(),
-            self.spec_view().hcache.dom().contains(k),
+            self.spec_view().sessions.hcache.dom().contains(k),
         ensures
             self.cache.dom_spec().contains(k),
             spec_block_live(self.blocks@, bid),
-            self.spec_view().hcache[k] == spec_block_first(self.blocks@, bid),
+            self.spec_view().sessions.hcache[k] == spec_block_first(self.blocks@, bid),
             super::entry_host_refs(self.cache.map_view()[k], bid) >= 1,
     {
         self.cache.map_view()[k].host.unwrap().0
@@ -2077,10 +2070,10 @@ impl BufferPool {
     )
         requires
             self.inv(),
-            self.spec_view().table.dom().contains((o1, c1, p1)),
-            self.spec_view().table.dom().contains((o2, c2, p2)),
+            self.spec_view().sessions.table.dom().contains((o1, c1, p1)),
+            self.spec_view().sessions.table.dom().contains((o2, c2, p2)),
         ensures
-            match (self.spec_view().table[(o1, c1, p1)], self.spec_view().table[(o2, c2, p2)]) {
+            match (self.spec_view().sessions.table[(o1, c1, p1)], self.spec_view().sessions.table[(o2, c2, p2)]) {
                 (SpecTableEntry::Private(u1), SpecTableEntry::Private(u2)) =>
                     u1 == u2 ==> (o1 == o2 && c1 == c2 && p1 == p2),
                 (SpecTableEntry::Private(u1), SpecTableEntry::Shared(u2)) => u1 != u2,
@@ -2090,7 +2083,7 @@ impl BufferPool {
         let s = self.spec_view();
         let b1 = self.lemma_table_block(o1, c1, p1);
         let b2 = self.lemma_table_block(o2, c2, p2);
-        match (s.table[(o1, c1, p1)], s.table[(o2, c2, p2)]) {
+        match (s.sessions.table[(o1, c1, p1)], s.sessions.table[(o2, c2, p2)]) {
             (SpecTableEntry::Private(u1), SpecTableEntry::Private(u2)) => {
                 if u1 == u2 {
                     self.lemma_first_injective(b1, b2);
@@ -2114,9 +2107,9 @@ impl BufferPool {
     proof fn lemma_spec_oslot_injective(&self, o1: SpecOwner, o2: SpecOwner)
         requires
             self.inv(),
-            self.spec_view().oslot.dom().contains(o1),
-            self.spec_view().oslot.dom().contains(o2),
-            self.spec_view().oslot[o1] == self.spec_view().oslot[o2],
+            self.spec_view().sessions.oslot.dom().contains(o1),
+            self.spec_view().sessions.oslot.dom().contains(o2),
+            self.spec_view().sessions.oslot[o1] == self.spec_view().sessions.oslot[o2],
         ensures
             o1 == o2,
     {
@@ -2140,15 +2133,15 @@ impl BufferPool {
             self.spec_slot_refs(b) + self.spec_priv_refs(b) > 0,
     {
         let s = self.spec_view();
-        if exists|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) && s.oslot[o] == u {
-            let o = choose|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) && s.oslot[o] == u;
+        if exists|o: SpecOwner| #[trigger] s.sessions.oslot.dom().contains(o) && s.sessions.oslot[o] == u {
+            let o = choose|o: SpecOwner| #[trigger] s.sessions.oslot.dom().contains(o) && s.sessions.oslot[o] == u;
             let b = self.owners.map_view()[o].slot;
             lemma_dense_sum_at(&self.owners, o, super::f_owner_slot_refs(b));
             b
         } else {
             let (o, c, p) = choose|o: SpecOwner, c: u8, p: u32|
-                #[trigger] s.table.dom().contains((o, c, p))
-                    && s.table[(o, c, p)] == SpecTableEntry::Private(u);
+                #[trigger] s.sessions.table.dom().contains((o, c, p))
+                    && s.sessions.table[(o, c, p)] == SpecTableEntry::Private(u);
             let b = self.lemma_table_block(o, c, p);
             self.lemma_priv_refs_pair(o, c, p, o, c, p, b);
             b
@@ -2166,14 +2159,14 @@ impl BufferPool {
             self.spec_device_refs(b) + self.spec_host_refs(b) > 0,
     {
         let s = self.spec_view();
-        if exists|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u {
+        if exists|k: Key, r: u8| #[trigger] s.sessions.cache.dom().contains((k, r)) && s.sessions.cache[(k, r)] == u {
             let (k, r) = choose|k: Key, r: u8|
-                #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u;
+                #[trigger] s.sessions.cache.dom().contains((k, r)) && s.sessions.cache[(k, r)] == u;
             let b2 = self.lemma_cache_block(k, r);
             self.lemma_first_injective(b, b2);
             lemma_dense_sum_at(&self.cache, k, super::f_entry_device_refs(b));
         } else {
-            let k = choose|k: Key| #[trigger] s.hcache.dom().contains(k) && s.hcache[k] == u;
+            let k = choose|k: Key| #[trigger] s.sessions.hcache.dom().contains(k) && s.sessions.hcache[k] == u;
             let b2 = self.lemma_hcache_block(k);
             self.lemma_first_injective(b, b2);
             lemma_dense_sum_at(&self.cache, k, super::f_entry_host_refs(b));
@@ -2192,8 +2185,8 @@ impl BufferPool {
     {
         let s = self.spec_view();
         let (o, c, p) = choose|o: SpecOwner, c: u8, p: u32|
-            #[trigger] s.table.dom().contains((o, c, p))
-                && s.table[(o, c, p)] == SpecTableEntry::Shared(u);
+            #[trigger] s.sessions.table.dom().contains((o, c, p))
+                && s.sessions.table[(o, c, p)] == SpecTableEntry::Shared(u);
         let b2 = self.lemma_table_block(o, c, p);
         self.lemma_first_injective(b, b2);
         self.lemma_shared_ref(o, c, p, b);
@@ -2205,13 +2198,13 @@ impl BufferPool {
     proof fn lemma_spec_pin_cached(&self, o: SpecOwner, c: u8, p: u32)
         requires
             self.inv(),
-            self.spec_view().table.dom().contains((o, c, p)),
-            self.spec_view().table[(o, c, p)] is Shared,
+            self.spec_view().sessions.table.dom().contains((o, c, p)),
+            self.spec_view().sessions.table[(o, c, p)] is Shared,
         ensures
-            spec::spec_is_cached(self.spec_view(), self.spec_view().table[(o, c, p)]->Shared_0)
-                || (self.spec_view().imported.dom().contains(self.spec_view().table[(o, c, p)]->Shared_0)
-                    && self.spec_view().imported[self.spec_view().table[(o, c, p)]->Shared_0] == o.0),
-            self.spec_view().unit_region.dom().contains(self.spec_view().table[(o, c, p)]->Shared_0),
+            spec::spec_is_cached(self.spec_view(), self.spec_view().sessions.table[(o, c, p)]->Shared_0)
+                || (self.spec_view().sessions.imported.dom().contains(self.spec_view().sessions.table[(o, c, p)]->Shared_0)
+                    && self.spec_view().sessions.imported[self.spec_view().sessions.table[(o, c, p)]->Shared_0] == o.0),
+            self.spec_view().units.unit_region.dom().contains(self.spec_view().sessions.table[(o, c, p)]->Shared_0),
     {
         let s = self.spec_view();
         let b = self.lemma_table_block(o, c, p);
@@ -2248,14 +2241,14 @@ impl BufferPool {
             lemma_all_cache_dom_has(&self.cache, vals.len() as int, self.blocks@, ci, (k, r));
             assert(self.cache.keys_spec().subrange(0, vals.len() as int) =~= self.cache.keys_spec());
             assert(vals.subrange(0, vals.len() as int) =~= vals);
-            assert(s.cache.dom().contains((k, r)));
+            assert(s.sessions.cache.dom().contains((k, r)));
 
             // The projection's choice at `(k, r)` is `b`: every other block of the entry lies elsewhere.
             let b2 = self.lemma_cache_block(k, r);
             let d2 = choose|i: int|
                 0 <= i < self.cache.map_view()[k].device@.len()
                     && (#[trigger] self.cache.map_view()[k].device@[i]).0 == b2
-                    && s.vis_d[(k, r)] == self.cache.map_view()[k].device@[i].1;
+                    && s.sessions.vis_d[(k, r)] == self.cache.map_view()[k].device@[i].1;
             assert(dev[d2].0 == b2);
             if b2 != b {
                 assert(super::cache_entries_wf(vals, self.blocks@));
@@ -2267,8 +2260,8 @@ impl BufferPool {
                         != self.blocks@[dev[d].0 as int].unwrap().region_spec());
                 }
             }
-            assert(s.cache[(k, r)] == u);
-            assert(s.table[(o, c, p)]->Shared_0 == u);
+            assert(s.sessions.cache[(k, r)] == u);
+            assert(s.sessions.table[(o, c, p)]->Shared_0 == u);
         } else {
             // `b` is held via session-scoped `imported_sources` (`imp == 1`).
             let ivals = self.imported_sources.vals_spec();
@@ -2277,7 +2270,7 @@ impl BufferPool {
             assert(ivals[idx] == b);
             assert(spec_block_live(self.blocks@, b));
             self.lemma_block_first_unit_in_held(b);
-            assert(s.imported.dom().contains(u));
+            assert(s.sessions.imported.dom().contains(u));
             let chosen = choose|i: int| 0 <= i < ivals.len()
                 && spec_block_live(self.blocks@, ivals[i])
                 && spec_block_first(self.blocks@, ivals[i]) == u;
@@ -2290,8 +2283,8 @@ impl BufferPool {
                 lemma_owner_shared_ref(ow, c, p, b);
             };
             assert(self.imported_sources.keys_spec()[chosen].client == o.0);
-            assert(s.imported[u] == o.0);
-            assert(s.table[(o, c, p)]->Shared_0 == u);
+            assert(s.sessions.imported[u] == o.0);
+            assert(s.sessions.table[(o, c, p)]->Shared_0 == u);
         }
         self.lemma_first_region(b);
     }
@@ -2321,7 +2314,7 @@ impl BufferPool {
         requires
             self.inv(),
             spec_kv_conserved(self.spec_view()),
-            self.spec_view().free.contains(u),
+            self.spec_view().units.free.contains(u),
         ensures
             !spec::spec_is_private_table(self.spec_view(), u),
             !spec::spec_is_pinned(self.spec_view(), u),
@@ -2329,29 +2322,29 @@ impl BufferPool {
             !spec::spec_is_copy_target(self.spec_view(), u),
     {
         let s = self.spec_view();
-        if exists|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) && s.oslot[o] == u {
-            let o = choose|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) && s.oslot[o] == u;
-            assert(s.held.contains(s.oslot[o]));
+        if exists|o: SpecOwner| #[trigger] s.sessions.oslot.dom().contains(o) && s.sessions.oslot[o] == u {
+            let o = choose|o: SpecOwner| #[trigger] s.sessions.oslot.dom().contains(o) && s.sessions.oslot[o] == u;
+            assert(s.units.held.contains(s.sessions.oslot[o]));
         }
         if exists|o: SpecOwner, c: u8, p: u32|
-            #[trigger] s.table.dom().contains((o, c, p))
-                && (s.table[(o, c, p)] == SpecTableEntry::Private(u)
-                    || s.table[(o, c, p)] == SpecTableEntry::Shared(u))
+            #[trigger] s.sessions.table.dom().contains((o, c, p))
+                && (s.sessions.table[(o, c, p)] == SpecTableEntry::Private(u)
+                    || s.sessions.table[(o, c, p)] == SpecTableEntry::Shared(u))
         {
             let (o, c, p) = choose|o: SpecOwner, c: u8, p: u32|
-                #[trigger] s.table.dom().contains((o, c, p))
-                    && (s.table[(o, c, p)] == SpecTableEntry::Private(u)
-                        || s.table[(o, c, p)] == SpecTableEntry::Shared(u));
-            assert(s.held.contains(u));
+                #[trigger] s.sessions.table.dom().contains((o, c, p))
+                    && (s.sessions.table[(o, c, p)] == SpecTableEntry::Private(u)
+                        || s.sessions.table[(o, c, p)] == SpecTableEntry::Shared(u));
+            assert(s.units.held.contains(u));
         }
-        if exists|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u {
+        if exists|k: Key, r: u8| #[trigger] s.sessions.cache.dom().contains((k, r)) && s.sessions.cache[(k, r)] == u {
             let (k, r) = choose|k: Key, r: u8|
-                #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u;
-            assert(s.held.contains(s.cache[(k, r)]));
+                #[trigger] s.sessions.cache.dom().contains((k, r)) && s.sessions.cache[(k, r)] == u;
+            assert(s.units.held.contains(s.sessions.cache[(k, r)]));
         }
-        if exists|k: Key| #[trigger] s.hcache.dom().contains(k) && s.hcache[k] == u {
-            let k = choose|k: Key| #[trigger] s.hcache.dom().contains(k) && s.hcache[k] == u;
-            assert(s.held.contains(s.hcache[k]));
+        if exists|k: Key| #[trigger] s.sessions.hcache.dom().contains(k) && s.sessions.hcache[k] == u {
+            let k = choose|k: Key| #[trigger] s.sessions.hcache.dom().contains(k) && s.sessions.hcache[k] == u;
+            assert(s.units.held.contains(s.sessions.hcache[k]));
         }
     }
 
@@ -2360,17 +2353,17 @@ impl BufferPool {
     proof fn lemma_spec_cache_entry_integrity(&self, k: Key, r: u8)
         requires
             self.inv(),
-            self.spec_view().cache.dom().contains((k, r)),
+            self.spec_view().sessions.cache.dom().contains((k, r)),
         ensures
-            !spec::spec_is_private_table(self.spec_view(), self.spec_view().cache[(k, r)]),
-            !spec::spec_is_copy_target(self.spec_view(), self.spec_view().cache[(k, r)]),
-            self.spec_view().valid.dom().contains(self.spec_view().cache[(k, r)]),
-            !self.spec_view().valid[self.spec_view().cache[(k, r)]].is_empty(),
-            self.spec_view().unit_region.dom().contains(self.spec_view().cache[(k, r)]),
-            self.spec_view().unit_region[self.spec_view().cache[(k, r)]] == r,
+            !spec::spec_is_private_table(self.spec_view(), self.spec_view().sessions.cache[(k, r)]),
+            !spec::spec_is_copy_target(self.spec_view(), self.spec_view().sessions.cache[(k, r)]),
+            self.spec_view().units.valid.dom().contains(self.spec_view().sessions.cache[(k, r)]),
+            !self.spec_view().units.valid[self.spec_view().sessions.cache[(k, r)]].is_empty(),
+            self.spec_view().units.unit_region.dom().contains(self.spec_view().sessions.cache[(k, r)]),
+            self.spec_view().units.unit_region[self.spec_view().sessions.cache[(k, r)]] == r,
     {
         let s = self.spec_view();
-        let u = s.cache[(k, r)];
+        let u = s.sessions.cache[(k, r)];
         let b = self.lemma_cache_block(k, r);
         self.lemma_first_valid(b);
         self.lemma_first_region(b);
@@ -2385,13 +2378,13 @@ impl BufferPool {
     proof fn lemma_spec_hcache_entry_integrity(&self, k: Key)
         requires
             self.inv(),
-            self.spec_view().hcache.dom().contains(k),
+            self.spec_view().sessions.hcache.dom().contains(k),
         ensures
-            !spec::spec_is_private_table(self.spec_view(), self.spec_view().hcache[k]),
-            !spec::spec_is_copy_target(self.spec_view(), self.spec_view().hcache[k]),
+            !spec::spec_is_private_table(self.spec_view(), self.spec_view().sessions.hcache[k]),
+            !spec::spec_is_copy_target(self.spec_view(), self.spec_view().sessions.hcache[k]),
     {
         let s = self.spec_view();
-        let u = s.hcache[k];
+        let u = s.sessions.hcache[k];
         assert(spec::spec_is_cached(s, u));
         if spec::spec_is_private_table(s, u) {
             self.lemma_spec_private_exclusive(u);
@@ -2403,9 +2396,9 @@ impl BufferPool {
     proof fn lemma_spec_cache_injective(&self, k1: Key, r1: u8, k2: Key, r2: u8)
         requires
             self.inv(),
-            self.spec_view().cache.dom().contains((k1, r1)),
-            self.spec_view().cache.dom().contains((k2, r2)),
-            self.spec_view().cache[(k1, r1)] == self.spec_view().cache[(k2, r2)],
+            self.spec_view().sessions.cache.dom().contains((k1, r1)),
+            self.spec_view().sessions.cache.dom().contains((k2, r2)),
+            self.spec_view().sessions.cache[(k1, r1)] == self.spec_view().sessions.cache[(k2, r2)],
         ensures
             k1 == k2 && r1 == r2,
     {
@@ -2422,9 +2415,9 @@ impl BufferPool {
     proof fn lemma_spec_hcache_injective(&self, k1: Key, k2: Key)
         requires
             self.inv(),
-            self.spec_view().hcache.dom().contains(k1),
-            self.spec_view().hcache.dom().contains(k2),
-            self.spec_view().hcache[k1] == self.spec_view().hcache[k2],
+            self.spec_view().sessions.hcache.dom().contains(k1),
+            self.spec_view().sessions.hcache.dom().contains(k2),
+            self.spec_view().sessions.hcache[k1] == self.spec_view().sessions.hcache[k2],
         ensures
             k1 == k2,
     {
@@ -2448,39 +2441,39 @@ impl BufferPool {
         let s = self.spec_view();
         self.lemma_inv_refines_spec_conservation();
         assert forall|k1: Key, r1: u8, k2: Key, r2: u8|
-            #![trigger s.cache[(k1, r1)], s.cache[(k2, r2)]]
-            s.cache.dom().contains((k1, r1)) && s.cache.dom().contains((k2, r2))
-                && s.cache[(k1, r1)] == s.cache[(k2, r2)]
+            #![trigger s.sessions.cache[(k1, r1)], s.sessions.cache[(k2, r2)]]
+            s.sessions.cache.dom().contains((k1, r1)) && s.sessions.cache.dom().contains((k2, r2))
+                && s.sessions.cache[(k1, r1)] == s.sessions.cache[(k2, r2)]
             implies k1 == k2 && r1 == r2
         by {
             self.lemma_spec_cache_injective(k1, r1, k2, r2);
         };
         assert forall|k1: Key, k2: Key|
-            #![trigger s.hcache[k1], s.hcache[k2]]
-            s.hcache.dom().contains(k1) && s.hcache.dom().contains(k2)
-                && s.hcache[k1] == s.hcache[k2]
+            #![trigger s.sessions.hcache[k1], s.sessions.hcache[k2]]
+            s.sessions.hcache.dom().contains(k1) && s.sessions.hcache.dom().contains(k2)
+                && s.sessions.hcache[k1] == s.sessions.hcache[k2]
             implies k1 == k2
         by {
             self.lemma_spec_hcache_injective(k1, k2);
         };
-        assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
-            let u = s.cache[(k, r)];
-            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
+        assert forall|k: Key, r: u8| #[trigger] s.sessions.cache.dom().contains((k, r)) implies {
+            let u = s.sessions.cache[(k, r)];
+            &&& s.units.unit_region.dom().contains(u) && s.units.unit_region[u] == r
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
             &&& !spec::spec_is_private_table(s, u)
             &&& !spec::spec_is_copy_target(s, u)
-            &&& s.valid.dom().contains(u) && !s.valid[u].is_empty()
+            &&& s.units.valid.dom().contains(u) && !s.units.valid[u].is_empty()
         } by {
             self.lemma_spec_cache_entry_integrity(k, r);
         };
-        assert forall|k: Key| #[trigger] s.hcache.dom().contains(k) implies {
-            let u = s.hcache[k];
-            &&& s.held.contains(u)
-            &&& !s.free.contains(u)
+        assert forall|k: Key| #[trigger] s.sessions.hcache.dom().contains(k) implies {
+            let u = s.sessions.hcache[k];
+            &&& s.units.held.contains(u)
+            &&& !s.units.free.contains(u)
             &&& !spec::spec_is_private_table(s, u)
             &&& !spec::spec_is_copy_target(s, u)
-            &&& s.valid.dom().contains(u)
+            &&& s.units.valid.dom().contains(u)
         } by {
             self.lemma_spec_hcache_entry_integrity(k);
         };
@@ -2491,13 +2484,13 @@ impl BufferPool {
     proof fn lemma_spec_pin_visible(&self, k: Key, r: u8, o: SpecOwner, c: u8, p: u32)
         requires
             self.inv(),
-            self.spec_view().cache.dom().contains((k, r)),
-            self.spec_view().vis_d[(k, r)].is_some(),
-            self.spec_view().table.dom().contains((o, c, p)),
-            self.spec_view().table[(o, c, p)] == SpecTableEntry::Shared(self.spec_view().cache[(k, r)]),
+            self.spec_view().sessions.cache.dom().contains((k, r)),
+            self.spec_view().sessions.vis_d[(k, r)].is_some(),
+            self.spec_view().sessions.table.dom().contains((o, c, p)),
+            self.spec_view().sessions.table[(o, c, p)] == SpecTableEntry::Shared(self.spec_view().sessions.cache[(k, r)]),
         ensures
-            self.spec_view().owner_epoch.dom().contains(o),
-            self.spec_view().owner_epoch[o] == self.spec_view().vis_d[(k, r)].unwrap(),
+            self.spec_view().sessions.owner_epoch.dom().contains(o),
+            self.spec_view().sessions.owner_epoch[o] == self.spec_view().sessions.vis_d[(k, r)].unwrap(),
     {
         let s = self.spec_view();
         let b = self.lemma_cache_block(k, r);
@@ -2505,7 +2498,7 @@ impl BufferPool {
         self.lemma_first_injective(b, b2);
         let dev = self.cache.map_view()[k].device@;
         let d = choose|d: int|
-            0 <= d < dev.len() && (#[trigger] dev[d]).0 == b && s.vis_d[(k, r)] == dev[d].1;
+            0 <= d < dev.len() && (#[trigger] dev[d]).0 == b && s.sessions.vis_d[(k, r)] == dev[d].1;
         let owners = self.owners.map_view();
         assert(super::table_sorted(owners[o].tables@[c as int]@));
         lemma_owner_shared_ref(owners[o], c, p, b);
@@ -2528,24 +2521,24 @@ impl BufferPool {
     {
         let s = self.spec_view();
         assert forall|k: Key, r: u8|
-            #[trigger] s.cache.dom().contains((k, r))
-                && s.vis_d.dom().contains((k, r))
-                && s.vis_d[(k, r)].is_some()
+            #[trigger] s.sessions.cache.dom().contains((k, r))
+                && s.sessions.vis_d.dom().contains((k, r))
+                && s.sessions.vis_d[(k, r)].is_some()
         implies {
-            let u = s.cache[(k, r)];
-            let maker = s.vis_d[(k, r)].unwrap();
+            let u = s.sessions.cache[(k, r)];
+            let maker = s.sessions.vis_d[(k, r)].unwrap();
             &&& forall|o: SpecOwner, cls: u8, pos: u32|
-                #[trigger] s.table.dom().contains((o, cls, pos))
-                    && s.table[(o, cls, pos)] == SpecTableEntry::Shared(u)
-                    ==> s.owner_epoch.dom().contains(o) && s.owner_epoch[o] == maker
+                #[trigger] s.sessions.table.dom().contains((o, cls, pos))
+                    && s.sessions.table[(o, cls, pos)] == SpecTableEntry::Shared(u)
+                    ==> s.sessions.owner_epoch.dom().contains(o) && s.sessions.owner_epoch[o] == maker
             &&& forall|cp: SpecCopy|
-                #[trigger] s.copies.contains(cp) && cp.read == u ==> cp.epoch == maker
+                #[trigger] s.in_flight.copies.contains(cp) && cp.read == u ==> cp.epoch == maker
         } by {
-            let u = s.cache[(k, r)];
+            let u = s.sessions.cache[(k, r)];
             assert forall|o: SpecOwner, cls: u8, pos: u32|
-                #[trigger] s.table.dom().contains((o, cls, pos))
-                    && s.table[(o, cls, pos)] == SpecTableEntry::Shared(u)
-            implies s.owner_epoch.dom().contains(o) && s.owner_epoch[o] == s.vis_d[(k, r)].unwrap()
+                #[trigger] s.sessions.table.dom().contains((o, cls, pos))
+                    && s.sessions.table[(o, cls, pos)] == SpecTableEntry::Shared(u)
+            implies s.sessions.owner_epoch.dom().contains(o) && s.sessions.owner_epoch[o] == s.sessions.vis_d[(k, r)].unwrap()
             by {
                 self.lemma_spec_pin_visible(k, r, o, cls, pos);
             };
@@ -2568,12 +2561,12 @@ impl BufferPool {
         let m = spec::spec_lies_in(s, region, g);
         lemma_region_id_set_membership(self.regions@.len());
         if (region as int) < self.regions@.len() && self.regions@[region as int].memory_spec().is_some() {
-            assert(s.region_memory.dom().contains(region));
+            assert(s.topology.region_memory.dom().contains(region));
             assert(m == self.regions@[region as int].memory_spec().unwrap());
             // `memories_indices_wf` bounds a region's own memory like a group's.
             assert(m < 64);
         } else {
-            assert(!s.region_memory.dom().contains(region));
+            assert(!s.topology.region_memory.dom().contains(region));
             assert(m == g);
         }
         assert(self.lies_in_spec(region, Memories::one_spec(g)) == Memories::one_spec(m));
@@ -2592,18 +2585,18 @@ impl BufferPool {
             spec_p2_pins_except_validity(self.spec_view()),
     {
         let s = self.spec_view();
-        assert forall|o: SpecOwner, c: u8, p: u32| #[trigger] s.table.dom().contains((o, c, p))
-            implies match s.table[(o, c, p)] {
+        assert forall|o: SpecOwner, c: u8, p: u32| #[trigger] s.sessions.table.dom().contains((o, c, p))
+            implies match s.sessions.table[(o, c, p)] {
                 SpecTableEntry::Shared(u) => {
                     &&& (spec::spec_is_cached(s, u)
-                        || (s.imported.dom().contains(u) && s.imported[u] == o.0))
-                    &&& s.ogroup.dom().contains(o)
-                    &&& s.group_memory.dom().contains(s.ogroup[o])
+                        || (s.sessions.imported.dom().contains(u) && s.sessions.imported[u] == o.0))
+                    &&& s.sessions.ogroup.dom().contains(o)
+                    &&& s.topology.group_memory.dom().contains(s.sessions.ogroup[o])
                 }
                 _ => true,
             }
         by {
-            if s.table[(o, c, p)] is Shared {
+            if s.sessions.table[(o, c, p)] is Shared {
                 self.lemma_spec_pin_cached(o, c, p);
                 let _ = self.lemma_table_block(o, c, p);
                 assert(self.owners.map_view().dom().contains(o));
@@ -2625,7 +2618,7 @@ impl BufferPool {
         let s = self.spec_view();
         self.lemma_inv_refines_spec_conservation();
         self.lemma_inv_refines_spec_integrity();
-        assert forall|u: SpecUnit| #[trigger] s.free.contains(u) implies {
+        assert forall|u: SpecUnit| #[trigger] s.units.free.contains(u) implies {
             &&& !spec::spec_is_private_table(s, u)
             &&& !spec::spec_is_pinned(s, u)
             &&& !spec::spec_is_cached(s, u)
@@ -2634,9 +2627,9 @@ impl BufferPool {
             self.lemma_spec_free_unheld(u);
         };
         assert forall|o1: SpecOwner, c1: u8, p1: u32, o2: SpecOwner, c2: u8, p2: u32|
-            #![trigger s.table[(o1, c1, p1)], s.table[(o2, c2, p2)]]
-            s.table.dom().contains((o1, c1, p1)) && s.table.dom().contains((o2, c2, p2))
-            implies match (s.table[(o1, c1, p1)], s.table[(o2, c2, p2)]) {
+            #![trigger s.sessions.table[(o1, c1, p1)], s.sessions.table[(o2, c2, p2)]]
+            s.sessions.table.dom().contains((o1, c1, p1)) && s.sessions.table.dom().contains((o2, c2, p2))
+            implies match (s.sessions.table[(o1, c1, p1)], s.sessions.table[(o2, c2, p2)]) {
                 (SpecTableEntry::Private(u1), SpecTableEntry::Private(u2)) =>
                     u1 == u2 ==> (o1 == o2 && c1 == c2 && p1 == p2),
                 (SpecTableEntry::Private(u1), SpecTableEntry::Shared(u2)) => u1 != u2,
@@ -2646,8 +2639,8 @@ impl BufferPool {
             self.lemma_spec_table_pair_isolated(o1, c1, p1, o2, c2, p2);
         };
         assert forall|o1: SpecOwner, o2: SpecOwner|
-            #![trigger s.oslot[o1], s.oslot[o2]]
-            s.oslot.dom().contains(o1) && s.oslot.dom().contains(o2) && s.oslot[o1] == s.oslot[o2]
+            #![trigger s.sessions.oslot[o1], s.sessions.oslot[o2]]
+            s.sessions.oslot.dom().contains(o1) && s.sessions.oslot.dom().contains(o2) && s.sessions.oslot[o1] == s.sessions.oslot[o2]
             implies o1 == o2
         by {
             self.lemma_spec_oslot_injective(o1, o2);
