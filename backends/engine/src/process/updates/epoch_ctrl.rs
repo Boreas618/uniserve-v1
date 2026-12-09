@@ -23,6 +23,16 @@ use crate::process::sanitizer;
 use crate::process::topology::ranks;
 use crate::process::topology::start::Engine;
 
+/// Outcome of a refused cross-epoch sanitizer succession check.
+///
+/// Numerical or functional refusals (`poison_tampered_bytes == 0`) are non-sticky so only the
+/// candidate slot tears down while the serving predecessor continues inside `EngineHost`.
+/// Bystander poison memory tampering (`poison_tampered_bytes > 0`) escalates to a sticky fault.
+pub(super) struct SuccessionRefusal {
+    pub(super) reason: String,
+    pub(super) sticky_fault: bool,
+}
+
 /// Fire-and-forget detached job executing GPU switch reclaim off `Lane::Serial` so disjoint
 /// GPU/region groups reclaim concurrently without blocking serial storage jobs or each other.
 struct ReclaimJob<F>(F);
@@ -283,7 +293,10 @@ impl MainProcess {
     /// fails its start so the predecessor keeps serving; a target whose predecessor reference does
     /// not apply parks with the reason in `uncompared`. Any subsequent generation update runs
     /// [`sanitizer::Sanitizer::verify`] on demand.
-    pub(super) fn sanitized(&mut self, sanitized: Result<Option<sanitizer::Succession>>) {
+    pub(in crate::process) fn sanitized(
+        &mut self,
+        sanitized: Result<Option<sanitizer::Succession>>,
+    ) {
         let target = ranks::beside(&self.launch).filter(|_| self.lifecycle == Lifecycle::Starting);
         match (sanitized, target) {
             (Err(error), Some(predecessor)) => {
@@ -301,11 +314,16 @@ impl MainProcess {
                 "the sanitizer did not initialize at the engine's start"
             ),
             (Ok(Some(succession)), Some(predecessor)) => {
-                if let Err(reason) = self.succeeded(predecessor, succession) {
-                    return self.fail(
-                        reason.clone(),
-                        lifecycle::fault(proto::process::FaultKind::Start, reason, None),
+                if let Err(refusal) = self.succeeded(predecessor, succession) {
+                    let fault = lifecycle::fault(
+                        proto::process::FaultKind::Start,
+                        refusal.reason.clone(),
+                        None,
                     );
+                    if refusal.sticky_fault {
+                        return self.fail_sticky(refusal.reason, fault);
+                    }
+                    return self.fail(refusal.reason, fault);
                 }
             }
             (Ok(_), _) => {}
@@ -329,13 +347,16 @@ impl MainProcess {
     ///
     /// # Errors
     ///
-    /// The reason of a refused comparison, naming the bounds it failed and the probe step that
-    /// differed most: the target fails its start.
+    /// Returns [`SuccessionRefusal`] when the sanitizer refuses the candidate target. Numerical
+    /// or functional refusals (`poison_tampered_bytes == 0`) are non-sticky so only the candidate
+    /// slot tears down while the serving predecessor continues uninterrupted inside `EngineHost`;
+    /// bystander poison memory tampering (`poison_tampered_bytes > 0`) escalates to a sticky fault
+    /// because the candidate already ran warmup kernels inside the same host process.
     pub(super) fn succeeded(
         &mut self,
         predecessor: u64,
         succession: sanitizer::Succession,
-    ) -> std::result::Result<(), String> {
+    ) -> std::result::Result<(), SuccessionRefusal> {
         let (metrics, verdict, reordered) = match succession {
             sanitizer::Succession::Uncompared(reason) => {
                 tracing::warn!(
@@ -383,12 +404,15 @@ impl MainProcess {
         // A refusal across parallel layouts names the order of the reductions beside the bounds
         // it failed, the cause its record states.
         match verdict {
-            sanitizer::Verdict::Refused(reason) => Err(format_succession_refusal(
-                predecessor,
-                &metrics,
-                &reason,
-                reordered.as_deref(),
-            )),
+            sanitizer::Verdict::Refused(reason) => Err(SuccessionRefusal {
+                reason: format_succession_refusal(
+                    predecessor,
+                    &metrics,
+                    &reason,
+                    reordered.as_deref(),
+                ),
+                sticky_fault: metrics.poison_tampered_bytes > 0,
+            }),
             sanitizer::Verdict::Admitted => Ok(()),
         }
     }

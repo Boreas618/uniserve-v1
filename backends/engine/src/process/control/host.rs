@@ -15,10 +15,14 @@
 //! - Last active slot exit sets `exiting = true`, refuses any racing `SpawnEpoch` with a non-empty
 //!   error so the daemon falls back to spawning a fresh host, shuts down pooled resources, and
 //!   calls `DeviceRuntime::reset_devices_on_exit` cleanly.
-//! - Any sticky device fault (`Input::Faulted`, `FaultKind::Device`, unhealthy `DeviceRuntime`, or
-//!   a failed slot that already owned a started `Engine`) immediately sends `EpochExited {
-//!   sticky_fault: true }`, states shared memory for `/dev/shm/nccl-*` cleanup, and terminates the
-//!   host immediately without waiting on potentially wedged device threads.
+//! - Only a true sticky fault (`Input::Faulted`, `FaultKind::Device`, `Report::Stalled`,
+//!   `FaultKind::Operations`, unexpected peer loss while active, sanitizer memory-tampering
+//!   `poison_tampered_bytes > 0`, unhealthy `DeviceRuntime`, or failed slot teardown leaving a
+//!   wedged `Engine`) sends `EpochExited { sticky_fault: true }`, states shared memory for
+//!   `/dev/shm/nccl-*` cleanup, and terminates the host immediately without waiting on potentially
+//!   wedged device threads. Non-sticky failures (such as candidate sanitizer numerical refusal or
+//!   start/promotion quota failures) close only that slot cleanly so co-resident serving slots stay
+//!   live without interruption.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -227,6 +231,12 @@ pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
 /// reclaim discard to `EngineHost` on last-slot exit).
 pub(crate) fn has_runtime() -> bool {
     current_runtime().is_some()
+}
+
+/// Returns `true` when either no resident [`DeviceRuntime`] is bound to this thread or the bound
+/// runtime reports healthy status.
+pub(crate) fn runtime_healthy() -> bool {
+    current_runtime().is_none_or(|runtime| runtime.health().is_healthy())
 }
 
 /// Returns `true` when the calling thread belongs to an `EpochSlot` whose orderly shutdown
@@ -784,6 +794,16 @@ where
 
                 if let Some(handle) = removed {
                     let _ = handle.thread.join();
+                }
+                if done.code != 0 && !slots.is_empty() {
+                    tracing::warn!(
+                        engine = done.engine,
+                        epoch = done.epoch,
+                        remaining_slots = slots.len(),
+                        reason = %done.reason,
+                        "failed epoch slot retired cleanly without tainting EngineHost; active \
+                         sibling slots continue serving"
+                    );
                 }
                 send_from_host(
                     &mut control_writer,
@@ -1653,5 +1673,212 @@ mod tests {
             .expect("join host")
             .expect_err("sticky host fault");
         assert!(fault.sticky_fault);
+    }
+
+    /// End-to-end resident `EngineHost` regression for `#1466`: when a co-resident candidate slot
+    /// (`epoch=4`) has already installed its started `Engine` and is refused by the sanitizer with
+    /// a numerical bound failure (`poison_tampered_bytes == 0`), `MainProcess::sanitized` +
+    /// `MainProcess::end` closes only the candidate `Engine` cleanly, emits
+    /// `EpochExited { code: 1, sticky_fault: false }`, keeps the serving predecessor slot
+    /// (`epoch=3`) and `EngineHost` alive, and lets `EngineHost` accept a subsequent hot update.
+    #[test]
+    fn candidate_sanitizer_refusal_keeps_serving_slot_alive_and_accepts_next_update() {
+        let rt = mock_runtime();
+        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+        let host_conn = Connection::new(host_sock).expect("host Connection");
+
+        let candidate_closed = Arc::new(AtomicBool::new(false));
+        let candidate_closed_slot = Arc::clone(&candidate_closed);
+        let next_update_served = Arc::new(AtomicBool::new(false));
+        let next_update_slot = Arc::clone(&next_update_served);
+
+        let rt_host = Arc::clone(&rt_dyn);
+        let host_thread = std::thread::spawn(move || {
+            run_with_runtime(
+                rt_host,
+                test_launch(1, 3),
+                Some(host_conn),
+                false,
+                move |payload, runtime, scope, done_tx| {
+                    let (launch, _, _) = payload.into_parts();
+                    let engine = launch.engine;
+                    let epoch = launch.epoch;
+                    let (tx, rx) = crossbeam_channel::unbounded();
+                    let shutting_down = Arc::new(AtomicBool::new(false));
+                    let slot_ctx = SlotContext {
+                        source_scope: Some(scope),
+                        runtime: Some(runtime),
+                        shutting_down: Some(Arc::clone(&shutting_down)),
+                        ..SlotContext::default()
+                    };
+                    let candidate_closed = Arc::clone(&candidate_closed_slot);
+                    let next_update = Arc::clone(&next_update_slot);
+                    let thread = std::thread::spawn(move || {
+                        let _guard = slot_ctx.enter();
+                        if engine == 2 {
+                            // Exercise the real `MainProcess::sanitized` -> `MainProcess::end`
+                            // path with a started `Engine` installed on the candidate slot.
+                            let (eng_req, _dm_req) = UnixStream::pair().unwrap();
+                            let (eng_proc, _dm_proc) = UnixStream::pair().unwrap();
+                            let mut cand_launch = launch;
+                            cand_launch.predecessor = Some(proto::request::wire::Predecessor {
+                                epoch: 3,
+                                ..Default::default()
+                            });
+                            let mut main = super::super::MainProcess::new(
+                                Connection::new(eng_req).unwrap(),
+                                std::num::NonZeroU32::MIN,
+                                proto::Version(proto::ENGINE_INTERFACE.newest()),
+                                Connection::new(eng_proc).unwrap(),
+                                cand_launch.clone(),
+                            )
+                            .unwrap();
+                            main.engine = Some(super::super::tests::started_test_engine(
+                                &cand_launch.engine_config,
+                                Box::new(move || {
+                                    candidate_closed.store(true, Ordering::Release);
+                                    Ok(())
+                                }),
+                            ));
+                            main.sanitized(Ok(Some(super::super::tests::sanitizer_refusal(0))));
+                            let ending = main.shutdown.take_ending().expect("ending error");
+                            let failed = main.end(ending).expect_err("candidate refused");
+                            let sticky_fault = failed.sticky_fault || failed.engine.is_some();
+                            let _ = done_tx.send(SlotDone {
+                                engine,
+                                epoch,
+                                code: 1,
+                                reason: format!("{:#}", failed.error),
+                                sticky_fault,
+                                wedged_engine: failed.engine,
+                            });
+                            return;
+                        }
+                        if engine == 3 {
+                            next_update.store(true, Ordering::Release);
+                        }
+                        let _ = rx.recv();
+                        let _ = done_tx.send(SlotDone {
+                            engine,
+                            epoch,
+                            code: 0,
+                            reason: String::new(),
+                            sticky_fault: false,
+                            wedged_engine: None,
+                        });
+                    });
+                    Ok(SlotHandle {
+                        inbox: tx,
+                        shutting_down,
+                        thread,
+                    })
+                },
+            )
+        });
+
+        let _hello: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("recv HostHello")
+            .expect("HostHello");
+
+        // Spawn candidate Slot 2 (`epoch=4`), which hits a numerical sanitizer refusal.
+        let launch2 = test_launch(2, 4);
+        daemon
+            .deliver(&ToHost {
+                kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                    request_id: 201,
+                    engine: 2,
+                    inherited_count: 0,
+                    has_req_fd: false,
+                    has_proc_fd: false,
+                    launch: serde_json::to_vec(&launch2).expect("json"),
+                })),
+            })
+            .expect("send SpawnEpoch(2)");
+        let ack2: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("recv ack2")
+            .expect("ack2");
+        assert!(matches!(
+            ack2.kind,
+            Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
+        ));
+
+        let ex2: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("recv ex2")
+            .expect("ex2");
+        match ex2.kind {
+            Some(from_host::Kind::EpochExited(ex)) => {
+                assert_eq!(ex.engine, 2);
+                assert_eq!(ex.code, 1);
+                assert!(!ex.sticky_fault, "numerical refusal must be non-sticky");
+                assert!(ex.reason.contains("d_mean 0.011508"));
+            }
+            other => panic!("expected clean EpochExited(2), got {other:?}"),
+        }
+        assert!(
+            candidate_closed.load(Ordering::Acquire),
+            "candidate Engine::close must run before EpochExited"
+        );
+        assert!(
+            !rt.was_reset(),
+            "serving predecessor Slot 1 must keep EngineHost and DeviceRuntime alive"
+        );
+
+        // EngineHost remains healthy and immediately accepts a subsequent hot update (Slot 3).
+        let launch3 = test_launch(3, 5);
+        daemon
+            .deliver(&ToHost {
+                kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                    request_id: 202,
+                    engine: 3,
+                    inherited_count: 0,
+                    has_req_fd: false,
+                    has_proc_fd: false,
+                    launch: serde_json::to_vec(&launch3).expect("json"),
+                })),
+            })
+            .expect("send SpawnEpoch(3)");
+        let ack3: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("recv ack3")
+            .expect("ack3");
+        assert!(matches!(
+            ack3.kind,
+            Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
+        ));
+
+        // Stop Slot 3 and Slot 1 cleanly.
+        for engine in [3_u64, 1_u64] {
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                        engine,
+                        reason: "orderly stop".to_owned(),
+                    })),
+                })
+                .expect("send StopEpoch");
+            let ex: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv EpochExited")
+                .expect("EpochExited");
+            match ex.kind {
+                Some(from_host::Kind::EpochExited(ex)) => {
+                    assert_eq!(ex.engine, engine);
+                    assert_eq!(ex.code, 0);
+                    assert!(!ex.sticky_fault);
+                }
+                other => panic!("expected clean EpochExited({engine}), got {other:?}"),
+            }
+        }
+        assert!(next_update_served.load(Ordering::Acquire));
+        host_thread
+            .join()
+            .expect("join host")
+            .expect("clean host exit");
+        assert!(rt.was_reset());
     }
 }
