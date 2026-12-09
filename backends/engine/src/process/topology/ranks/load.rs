@@ -1416,7 +1416,7 @@ fn load_rank(
                 (device, *multiprocessors),
                 meta.as_ref(),
                 Arc::clone(group),
-                join_hook(Arc::clone(targets), *place),
+                join_hook(Arc::clone(group), Arc::clone(targets), *place),
             )?,
             None => None,
         };
@@ -1515,7 +1515,7 @@ fn load_rank(
                         (device, *multiprocessors),
                         meta.as_ref(),
                         Arc::clone(group),
-                        join_hook(Arc::clone(targets), *place),
+                        join_hook(Arc::clone(group), Arc::clone(targets), *place),
                     )?,
                     None => None,
                 };
@@ -2230,7 +2230,7 @@ fn plan_load(
             (device, *multiprocessors),
             model.as_ref(),
             Arc::clone(group),
-            join_hook(Arc::clone(targets), *place),
+            join_hook(Arc::clone(group), Arc::clone(targets), *place),
         )?,
         None => None,
     };
@@ -2630,15 +2630,17 @@ fn meta_owners(
 }
 
 /// The hook through which union member `place` asks every other member to join its step: a
-/// join batch to each one's worker, of the group that worker serves, once [`spawn`] set the
-/// members' workers in `targets`.
-pub(super) fn join_hook(targets: Members, place: usize) -> JoinHook {
+/// join batch to each unnotified member's worker, of the group that worker serves, once [`spawn`]
+/// set the members' workers in `targets`. Uses `group.claim_peer_join` so each peer receives at
+/// most one `expert_join` per union round and peers already entering the round receive none.
+pub(super) fn join_hook(group: Arc<HostGroup>, targets: Members, place: usize) -> JoinHook {
     Arc::new(move |batch: ScheduleOutput| {
         let members = targets.get().ok_or(crate::worker::Error::State(
             "the expert union's workers are not spawned",
         ))?;
+        let round = batch.id.0;
         for (index, worker) in members.iter().enumerate() {
-            if index == place {
+            if index == place || !group.claim_peer_join(index, round) {
                 continue;
             }
             let worker = worker.upgrade().ok_or(crate::worker::Error::State(

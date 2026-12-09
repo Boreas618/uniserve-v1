@@ -363,20 +363,27 @@ pub(crate) mod experts {
                 )));
             }
 
-            (self.join)(ScheduleOutput {
-                id: BatchId(self.round),
-                group: step.group,
-                function: step.function.clone(),
-                kernels: step.kernels,
-                schedule: step.schedule,
-                revision: step.revision,
-                copy_budget: proto::config::DEFAULT_COPY_BUDGET,
-                shape: BatchShape::expert_join_as(step.function.clone()),
-                requests: Vec::new(),
-                columns: Columns::default(),
-                media: Vec::new(),
-                new_slots: Vec::new(),
-            })?;
+            // Mark this member as already entering `self.round` before notifying peers so
+            // concurrent entering peers skip enqueueing a redundant `expert_join` for it, and
+            // skip broadcasting altogether when every peer has already entered or been notified.
+            self.group.mark_round_entered(self.round);
+            if self.group.any_peer_unnotified(self.round) {
+                (self.join)(ScheduleOutput {
+                    id: BatchId(self.round),
+                    group: step.group,
+                    function: step.function.clone(),
+                    kernels: step.kernels,
+                    schedule: step.schedule,
+                    revision: step.revision,
+                    copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+                    shape: BatchShape::expert_join_as(step.function.clone()),
+                    requests: Vec::new(),
+                    columns: Columns::default(),
+                    media: Vec::new(),
+                    new_slots: Vec::new(),
+                })?;
+                self.group.mark_all_peers_notified(self.round);
+            }
             self.agree(tokens, parts)
         }
 
@@ -398,6 +405,7 @@ pub(crate) mod experts {
                     self.round
                 )));
             }
+            self.group.mark_round_entered(self.round);
             self.agree(0, 0).map(Some)
         }
 
@@ -829,6 +837,187 @@ pub(crate) mod experts {
             assert_eq!(
                 attn_rounds.iter().map(|a| a.round).collect::<Vec<_>>(),
                 vec![0, 1, 2]
+            );
+        }
+
+        #[test]
+        fn deduplicated_union_joins_never_duplicate_per_peer_and_wake_idle_peers_across_rounds() {
+            use std::sync::Barrier;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let make_shape = |rank: u32, ranks: u32| TransportShape {
+                ranks,
+                rank,
+                experts: 4,
+                hidden: 16,
+                max_tokens: 32,
+                top: 2,
+                dtype: tensor::DType::BF16,
+                device: rank as i32,
+                multiprocessors: 8,
+                attention_ranks: 0,
+            };
+            let make_step = |batch_id: u64, group: u8| ScheduleOutput {
+                id: BatchId(batch_id),
+                group: storage::runtime::GroupId(group),
+                function: std::borrow::Cow::Borrowed("decode_greedy"),
+                kernels: 1,
+                schedule: 1,
+                revision: 1,
+                copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+                shape: BatchShape::step(
+                    "decode_greedy",
+                    crate::batch::StepMode::DECODE_GREEDY,
+                    1,
+                    1,
+                ),
+                requests: Vec::new(),
+                columns: Columns::default(),
+                media: Vec::new(),
+                new_slots: Vec::new(),
+            };
+
+            // Case 1: All 4 DEP4 ranks enter every round concurrently with peer-claimed join hooks
+            // (matching `load::join_hook`). Every peer receives at most 1 join per round (never
+            // `4 * 3 = 12`), and all 4 ranks agree on identical `(round, capacity, parts)`.
+            let groups: Vec<Arc<HostGroup>> = HostGroup::local(4)
+                .unwrap()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let per_peer_joins: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect());
+            let total_joins = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(Barrier::new(4));
+            const ROUNDS: u64 = 6;
+            let agreed_all: Vec<Vec<Agreed>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(4);
+                for (rank, group) in groups.into_iter().enumerate() {
+                    let hook_group = Arc::clone(&group);
+                    let per_peer = Arc::clone(&per_peer_joins);
+                    let total = Arc::clone(&total_joins);
+                    let barrier = Arc::clone(&barrier);
+                    let hook: JoinHook = Arc::new(move |batch| {
+                        let round = batch.id.0;
+                        for peer in 0..4 {
+                            if peer == rank || !hook_group.claim_peer_join(peer, round) {
+                                continue;
+                            }
+                            per_peer[peer].fetch_add(1, Ordering::Relaxed);
+                            total.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    });
+                    let mut member =
+                        Member::new(group, make_shape(rank as u32, 4), hook, 2).unwrap();
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(ROUNDS as usize);
+                        for r in 0..ROUNDS {
+                            barrier.wait();
+                            let step = make_step(100 + r, rank as u8);
+                            out.push(member.enter((rank as u32) + 1, 1, &step).unwrap());
+                        }
+                        out
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for rank in 0..4 {
+                assert_eq!(agreed_all[rank], agreed_all[0]);
+                assert!(
+                    per_peer_joins[rank].load(Ordering::Relaxed) <= ROUNDS as usize,
+                    "peer {rank} received duplicate joins: {}",
+                    per_peer_joins[rank].load(Ordering::Relaxed)
+                );
+            }
+            // At most `3` joins per round (and 0 whenever peers already entered), never `12`.
+            assert!(
+                total_joins.load(Ordering::Relaxed) <= (3 * ROUNDS) as usize,
+                "redundant joins exceeded bound: {}",
+                total_joins.load(Ordering::Relaxed)
+            );
+
+            // Case 2: 2 busy DEP4 ranks (0, 1) and 2 idle ranks (2, 3) across 5 rounds. Each idle
+            // rank must receive EXACTLY 1 `expert_join` per round (zero duplicates, zero missed
+            // wakeups) and all 4 ranks agree on identical monotonic rounds.
+            let groups: Vec<Arc<HostGroup>> = HostGroup::local(4)
+                .unwrap()
+                .into_iter()
+                .map(Arc::new)
+                .collect();
+            let channels: Vec<_> = (0..4)
+                .map(|_| crossbeam_channel::unbounded::<ScheduleOutput>())
+                .collect();
+            let senders: Arc<Vec<_>> =
+                Arc::new(channels.iter().map(|(tx, _)| tx.clone()).collect());
+            let mut receivers: Vec<Option<_>> =
+                channels.into_iter().map(|(_, rx)| Some(rx)).collect();
+            let per_peer_sent: Arc<Vec<AtomicUsize>> =
+                Arc::new((0..4).map(|_| AtomicUsize::new(0)).collect());
+            let busy_barrier = Arc::new(Barrier::new(2));
+            const MIXED_ROUNDS: u64 = 5;
+            let mixed: Vec<Vec<Agreed>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(4);
+                for (rank, group) in groups.into_iter().enumerate() {
+                    let hook_group = Arc::clone(&group);
+                    let senders = Arc::clone(&senders);
+                    let per_peer_sent = Arc::clone(&per_peer_sent);
+                    let hook: JoinHook = Arc::new(move |batch| {
+                        let round = batch.id.0;
+                        for peer in 0..4 {
+                            if peer == rank || !hook_group.claim_peer_join(peer, round) {
+                                continue;
+                            }
+                            per_peer_sent[peer].fetch_add(1, Ordering::Relaxed);
+                            senders[peer]
+                                .send(batch.clone())
+                                .map_err(|_| Error::State("join channel closed"))?;
+                        }
+                        Ok(())
+                    });
+                    let mut member =
+                        Member::new(group, make_shape(rank as u32, 4), hook, 2).unwrap();
+                    let rx = receivers[rank].take().unwrap();
+                    let busy_barrier = Arc::clone(&busy_barrier);
+                    handles.push(scope.spawn(move || {
+                        let mut out = Vec::with_capacity(MIXED_ROUNDS as usize);
+                        if rank < 2 {
+                            for r in 0..MIXED_ROUNDS {
+                                busy_barrier.wait();
+                                let step = make_step(200 + r, rank as u8);
+                                out.push(member.enter((rank as u32) + 2, 1, &step).unwrap());
+                            }
+                        } else {
+                            for r in 0..MIXED_ROUNDS {
+                                let join = rx.recv().unwrap();
+                                assert_eq!(join.id, BatchId(r));
+                                out.push(
+                                    member
+                                        .join(&join)
+                                        .unwrap()
+                                        .expect("idle peer must join each round"),
+                                );
+                            }
+                            assert!(
+                                rx.try_recv().is_err(),
+                                "idle peer {rank} must receive zero duplicate joins"
+                            );
+                        }
+                        out
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            for agreed in &mixed {
+                assert_eq!(agreed, &mixed[0]);
+            }
+            assert_eq!(
+                per_peer_sent[2].load(Ordering::Relaxed),
+                MIXED_ROUNDS as usize
+            );
+            assert_eq!(
+                per_peer_sent[3].load(Ordering::Relaxed),
+                MIXED_ROUNDS as usize
             );
         }
     }

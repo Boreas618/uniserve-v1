@@ -460,7 +460,7 @@ fn open_rank(
             (device, *multiprocessors),
             rank.model.as_ref(),
             Arc::clone(group),
-            join_hook(Arc::clone(targets), *place),
+            join_hook(Arc::clone(group), Arc::clone(targets), *place),
         )?,
         None => None,
     };
