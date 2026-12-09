@@ -23,7 +23,6 @@ mod blocks;
 mod bridge;
 mod cache;
 mod copies;
-pub mod expand;
 mod handoffs;
 mod holds;
 mod image;
@@ -66,7 +65,6 @@ use crate::storage::{GroupId, OwnerId, RequestId};
 /// its host region by the pool's number of that region.
 pub use crate::storage::Class;
 
-pub use expand::{DualExpandPolicy, DualSide, ExpandInput, ExpandOutput, ExpandRule};
 pub use image::{FORMATS, Snapshot};
 pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
 #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
