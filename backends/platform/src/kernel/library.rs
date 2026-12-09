@@ -11,12 +11,56 @@
 //! library is unloaded.
 
 use std::ffi::{CString, c_void};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::launch::{FunctionAttribute, LaunchConfig, build_launch_attributes};
 use crate::driver::{self, Handle};
+use crate::driver_gate::{DriverOpGuard, PlanGuard};
 use crate::sys::cuda as sys;
-use crate::{Device, Error, Result, Stream, reclaim};
+use crate::{Device, DeviceGuard, Error, Result, Stream, lock, reclaim};
+
+/// Process-wide serializer for heavy CUDA library module loads, unloads, and attribute mutations
+/// (`cuLibraryLoadData`, `cuLibraryUnload`, `cuFuncSetAttribute`).
+///
+/// Lock order is strictly acyclic:
+/// `background_lane < LIBRARY_DRIVER_LOCK < capture_plan_gate < private::lock_device_window(device) < driver_gate < CUDA driver locks`.
+///
+/// Serializing outside `enter_plan` and `enter_driver_op` prevents multiple rank threads and
+/// `cuda-reclaim` from entering `driver_gate` simultaneously and piling up inside the global CUDA
+/// driver module lock (which previously caused ~80 ms `cuLibraryLoadData` / `cuLibraryUnload`
+/// stalls blocking foreground `worker.execute`), while dropping `_gate` and `_plan` BEFORE
+/// `_serial` ensures waiting foreground collectives and stream captures wake first.
+/// `LoadedLibrary::drop` never acquires `background_lane` so reclaim cannot deadlock against
+/// allocation paths.
+static LIBRARY_DRIVER_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII guard for one serialized library driver operation.
+///
+/// Field drop order is load-bearing: `_gate` drops first (waking foreground `collective_submit`),
+/// then `_plan` (waking waiting `enter_capture`), then `_context`, and finally `_serial`
+/// (releasing the next queued library load/unload).
+struct LibraryDriverOp {
+    _gate: DriverOpGuard,
+    _plan: PlanGuard,
+    _context: DeviceGuard,
+    _serial: MutexGuard<'static, ()>,
+}
+
+impl LibraryDriverOp {
+    #[track_caller]
+    fn enter(device: &Device, tag: &'static str) -> Result<Self> {
+        let serial = lock(&LIBRARY_DRIVER_LOCK);
+        let context = device.enter()?;
+        let plan = crate::driver_gate::enter_plan(tag);
+        let gate = crate::driver_gate::enter_driver_op(tag);
+        Ok(Self {
+            _gate: gate,
+            _plan: plan,
+            _context: context,
+            _serial: serial,
+        })
+    }
+}
 
 /// Owning driver handle for a loaded `CUlibrary`, shared between a [`Library`]
 /// and every [`Function`] resolved from it so `CUfunction` handles never
@@ -46,14 +90,18 @@ impl Drop for LoadedLibrary {
                 return Ok(());
             }
             let driver = driver::driver()?;
-            let _context = device.enter()?;
-            let _plan_gate = crate::driver_gate::enter_plan("cuLibraryUnload");
-            let _gate = crate::driver_gate::enter_driver_op("cuLibraryUnload");
-            driver.check(
-                // SAFETY: the library is owned and unloaded once.
-                unsafe { driver.library_unload(raw as Handle) },
-                "cuLibraryUnload",
-            )
+            let result = {
+                let _op = LibraryDriverOp::enter(&device, "cuLibraryUnload")?;
+                driver.check(
+                    // SAFETY: the library is owned and unloaded once.
+                    unsafe { driver.library_unload(raw as Handle) },
+                    "cuLibraryUnload",
+                )
+            };
+            // Yield after releasing `driver_gate`, `capture_plan_gate`, and `LIBRARY_DRIVER_LOCK`
+            // so bursts of retiring epoch libraries interleave cleanly with live serving.
+            std::thread::yield_now();
+            result
         });
     }
 }
@@ -88,16 +136,16 @@ impl Library {
         code.push(0);
 
         let driver = driver::driver()?;
-        let _context = device.enter()?;
-        let _plan_gate = crate::driver_gate::enter_plan("cuLibraryLoadData");
-        let _gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
         let mut raw = std::ptr::null_mut();
-        driver.check(
-            // SAFETY: the image is live for the call and NUL-terminated; the driver writes the
-            // library handle to the local `raw`.
-            unsafe { driver.library_load_data(&mut raw, code.as_ptr().cast()) },
-            "cuLibraryLoadData",
-        )?;
+        {
+            let _op = LibraryDriverOp::enter(device, "cuLibraryLoadData")?;
+            driver.check(
+                // SAFETY: the image is live for the call and NUL-terminated; the driver writes the
+                // library handle to the local `raw`.
+                unsafe { driver.library_load_data(&mut raw, code.as_ptr().cast()) },
+                "cuLibraryLoadData",
+            )?;
+        }
 
         Ok(Self {
             loaded: Arc::new(LoadedLibrary {
@@ -252,9 +300,7 @@ impl Function {
     /// shared-memory size it may be launched with.
     pub fn set_attribute(&self, attribute: FunctionAttribute, value: i32) -> Result<()> {
         let driver = driver::driver()?;
-        let _context = self.device.enter()?;
-        let _plan_gate = crate::driver_gate::enter_plan("cuFuncSetAttribute");
-        let _gate = crate::driver_gate::enter_driver_op("cuFuncSetAttribute");
+        let _op = LibraryDriverOp::enter(&self.device, "cuFuncSetAttribute")?;
         driver.check(
             // SAFETY: the function is live while its library is; the value is
             // passed by value.
@@ -263,5 +309,53 @@ impl Function {
             },
             "cuFuncSetAttribute",
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::LIBRARY_DRIVER_LOCK;
+    use crate::lock;
+
+    #[test]
+    fn library_driver_lock_order_matches_plan_and_driver_gate_without_convoy() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..40 {
+                    let serial = lock(&LIBRARY_DRIVER_LOCK);
+                    let plan = crate::driver_gate::enter_plan("cuLibraryLoadData");
+                    let gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
+                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(now, Ordering::AcqRel);
+                    std::thread::yield_now();
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    drop(gate);
+                    drop(plan);
+                    drop(serial);
+                }
+            }));
+        }
+        for w in workers {
+            w.join().ok();
+        }
+        assert_eq!(peak.load(Ordering::Acquire), 1);
+
+        // Acquiring inside `enter_background` obeys `background_lane < LIBRARY_DRIVER_LOCK <
+        // capture_plan_gate < driver_gate`.
+        let _bg = crate::driver_gate::enter_background("test_library_bg");
+        let serial = lock(&LIBRARY_DRIVER_LOCK);
+        let plan = crate::driver_gate::enter_plan("cuLibraryLoadData");
+        let gate = crate::driver_gate::enter_driver_op("cuLibraryLoadData");
+        drop(gate);
+        drop(plan);
+        drop(serial);
     }
 }

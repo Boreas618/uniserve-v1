@@ -5,6 +5,7 @@ use std::ffi::c_void;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{LazyLock, Mutex};
 
+use super::release::enter_vmm_driver_op;
 use crate::driver::{Driver, driver, reserve_addresses};
 use crate::sys::cuda as sys;
 use crate::{DeviceGuard, DeviceId, Error, PrimaryContext, Result, lock, reclaim};
@@ -13,7 +14,15 @@ use crate::{DeviceGuard, DeviceId, Error, PrimaryContext, Result, lock, reclaim}
 const PARALLEL_IMPORT_MIN_BATCH: usize = 128;
 
 /// Upper bound on concurrent host threads used by [`default_import_workers`].
-const MAX_IMPORT_WORKERS: usize = 4;
+///
+/// Capped at 2 per rank so multi-rank opens never launch 16 simultaneous descriptor-import
+/// threads storming `driver_gate` beside live serving collectives while preserving parallel cold
+/// startup.
+const MAX_IMPORT_WORKERS: usize = 2;
+
+/// Number of imported descriptors per worker before cooperatively yielding so waiting foreground
+/// collectives preempt background segment imports promptly.
+const IMPORT_YIELD_INTERVAL: usize = 4;
 
 /// Cached per-device [`HandleType`] probe results, cleared on [`PrimaryContext::reset_all`].
 static PROBED: LazyLock<Mutex<BTreeMap<i32, HandleType>>> = LazyLock::new(|| {
@@ -58,7 +67,7 @@ impl Drop for OwnedAllocationHandle {
         let raw = self.0;
         self.0 = 0;
         if let Ok(driver) = driver() {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+            let _op = enter_vmm_driver_op("cuMemRelease");
             // SAFETY: this wrapper owns one `cuMemRelease` reference exclusively, and
             // `cuMemRelease` requires no current context.
             let _ = unsafe { driver.mem_release(raw) };
@@ -99,7 +108,7 @@ impl Drop for ReservedAddress {
         let address = self.address;
         self.address = 0;
         if let Ok(driver) = driver() {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+            let _op = enter_vmm_driver_op("cuMemAddressFree");
             // SAFETY: this reservation was never mapped or was unmapped before dropping.
             let _ = unsafe { driver.mem_address_free(address, self.bytes) };
         }
@@ -219,7 +228,7 @@ fn fabric_usable(device: DeviceId) -> Result<bool> {
     let mut handle = 0;
 
     let status = {
-        let _gate = crate::driver_gate::enter_driver_op("cuMemCreate");
+        let _op = enter_vmm_driver_op("cuMemCreate");
         // SAFETY: the driver reads the properties and writes one handle.
         unsafe { driver.mem_create(&mut handle, granularity, &properties, 0) }
     };
@@ -231,11 +240,12 @@ fn fabric_usable(device: DeviceId) -> Result<bool> {
     }
     // SAFETY: `cuMemCreate` created a fresh unmapped probe allocation owned solely here.
     let owned = unsafe { OwnedAllocationHandle::from_raw(handle) };
+    let raw = owned.into_raw();
     {
-        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+        let _op = enter_vmm_driver_op("cuMemRelease");
         driver.check(
             // SAFETY: transfers ownership of the unmapped probe allocation to `cuMemRelease`.
-            unsafe { driver.mem_release(owned.into_raw()) },
+            unsafe { driver.mem_release(raw) },
             "cuMemRelease",
         )?;
     }
@@ -280,7 +290,7 @@ impl ShareableHandle {
     /// Exports one reference of `handle`, a `CUmemGenericAllocationHandle`.
     pub(crate) fn export(handle: u64, handle_type: HandleType) -> Result<Self> {
         let driver = driver()?;
-        let _gate = crate::driver_gate::enter_driver_op("cuMemExportToShareableHandle");
+        let _op = enter_vmm_driver_op("cuMemExportToShareableHandle");
         match handle_type {
             HandleType::Fabric => {
                 let mut bytes = [0_u8; 64];
@@ -416,10 +426,16 @@ pub(super) fn import_descriptors(
                                     .collect();
                             }
                         };
-                        slice
-                            .iter()
-                            .map(|descriptor| import_descriptor(descriptor.as_fd()))
-                            .collect()
+                        let mut imported = Vec::with_capacity(slice.len());
+                        for (idx, descriptor) in slice.iter().enumerate() {
+                            imported.push(import_descriptor(descriptor.as_fd()));
+                            if (idx + 1).is_multiple_of(IMPORT_YIELD_INTERVAL)
+                                && idx + 1 < slice.len()
+                            {
+                                std::thread::yield_now();
+                            }
+                        }
+                        imported
                     })
                 })
                 .collect();
@@ -435,10 +451,14 @@ pub(super) fn import_descriptors(
             out
         })
     } else {
-        descriptors
-            .iter()
-            .map(|descriptor| import_descriptor(descriptor.as_fd()))
-            .collect()
+        let mut imported = Vec::with_capacity(descriptors.len());
+        for (idx, descriptor) in descriptors.iter().enumerate() {
+            imported.push(import_descriptor(descriptor.as_fd()));
+            if (idx + 1).is_multiple_of(IMPORT_YIELD_INTERVAL) && idx + 1 < descriptors.len() {
+                std::thread::yield_now();
+            }
+        }
+        imported
     };
 
     // Fail before mapping any segment if any descriptor import failed; `OwnedAllocationHandle`
@@ -500,6 +520,8 @@ mod tests {
 
     #[test]
     fn default_import_workers_scales_only_for_large_batches() {
+        assert_eq!(MAX_IMPORT_WORKERS, 2);
+        assert_eq!(IMPORT_YIELD_INTERVAL, 4);
         assert_eq!(default_import_workers(0), 1);
         assert_eq!(default_import_workers(PARALLEL_IMPORT_MIN_BATCH - 1), 1);
         let large = default_import_workers(PARALLEL_IMPORT_MIN_BATCH);
