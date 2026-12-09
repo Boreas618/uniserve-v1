@@ -842,7 +842,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         let name = format!("units of replica {session}");
         let units = fixture
             .pool
-            .open_region(&name, Medium::Device, space, (PAGE, PAGE), 0, 2, 2);
+            .open_region(&name, Medium::Device, space, (PAGE, PAGE), (0, 2, 2));
         let regions = vec![vec![units], Vec::new(), vec![5, 6], vec![5]];
         fixture.pool.open(
             session,
@@ -2257,16 +2257,17 @@ fn shortage_reclaims_unheld_imported_sources_without_disturbing_live_owners_or_p
     let q2 = (2u32, 0u16);
     let q3 = (3u32, 0u16);
     let mut seq = 0u64;
+    type AskOut = (
+        RequestId,
+        Vec<((ClientId, u16), RequestId, Completion)>,
+        Vec<((ClientId, u16), Vec<crate::storage::Page>)>,
+    );
     let ask = |pool: &mut BufferPool,
                free: &mut BTreeMap<u32, BTreeSet<u64>>,
                seq: &mut u64,
                q: (ClientId, u16),
                req: Request|
-     -> (
-        RequestId,
-        Vec<((ClientId, u16), RequestId, Completion)>,
-        Vec<((ClientId, u16), Vec<crate::storage::Page>)>,
-    ) {
+     -> AskOut {
         *seq += 1;
         let rid = RequestId(*seq);
         pool.take(q, rid, req);

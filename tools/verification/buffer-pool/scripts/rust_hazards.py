@@ -58,7 +58,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="TaskIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/owners.rs",
                     old="            self.disown_block(writes[wi]);\n            wi = wi + 1;",
                     new="            self.disown_block(writes[wi]);\n            self.reclaim(writes[wi]);\n            wi = wi + 1;",
                 ),
@@ -100,12 +100,12 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="CopyIsolation|FreeUnheld",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/owners.rs",
                     old="""        self.orphan(queue.0, owner);
-        let ghost pre_rem_gh = self.ghost_held@;""",
+        let ghost pre_rem_gh = self._ghost_held@;""",
                     new="""        self.orphan(queue.0, owner);
-        let mut drop_tasks: Vec<(QueueId, RequestId)> = Vec::new();
-        for (&task, list) in self.copies.iter() {
+        let mut drop_tasks: Vec<(QueueId, crate::storage::RequestId)> = Vec::new();
+        for (&task, list) in self.workload.copies.iter() {
             if task.0.0 == queue.0
                 && list.iter().any(|c| matches!(c.to, Target::Owner { owner: t, .. } if t.0 == owner.0))
             {
@@ -119,7 +119,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 }
             }
         }
-        let ghost pre_rem_gh = self.ghost_held@;""",
+        let ghost pre_rem_gh = self._ghost_held@;""",
                 ),
             ),
         ),
@@ -143,14 +143,14 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="WriteIsolation|ReadIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/workload.rs",
                     old="        self.owners.find(&(client, owner))",
                     new="        let _ = client;\n        (0..self.owners.len()).find(|&i| self.owners.key_at(i).1.0 == owner.0)",
                 ),
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
-                    old="        let res = self.owners.remove(&(client, owner));",
-                    new="        let _ = client;\n        let res = self.owners_find(client, owner).and_then(|i| { let k = *self.owners.key_at(i); self.owners.remove(&k) });",
+                    rel_path="core/src/buffer_pool/owners.rs",
+                    old="        let res = self.workload.owners.remove(&(client, owner));",
+                    new="        let _ = client;\n        let res = self.workload.owners_find(client, owner).and_then(|i| { let k = *self.workload.owners.key_at(i); self.workload.owners.remove(&k) });",
                 ),
             ),
         ),
@@ -159,11 +159,11 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="WriteIsolation|ReadIsolation",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
-                    old="""            if let Some(gidx) = self.groups_find(client, group) {
-                if self.groups.val_at(gidx).completed < stamp {""",
-                    new="""            if let Some(gidx) = self.groups_find(client, group) {
-                if false && self.groups.val_at(gidx).completed < stamp {""",
+                    rel_path="core/src/buffer_pool/owners.rs",
+                    old="""            if let Some(gidx) = self.workload.groups_find(client, group) {
+                if self.workload.groups.val_at(gidx).completed < stamp {""",
+                    new="""            if let Some(gidx) = self.workload.groups_find(client, group) {
+                if false && self.workload.groups.val_at(gidx).completed < stamp {""",
                 ),
             ),
         ),
@@ -172,7 +172,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="WriteIsolation|SharedUnwritten",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/workload.rs",
                     old="                        self.defer(queue.0, after, commit);",
                     new="                        self.defer(queue.0, Vec::new(), commit);",
                 ),
@@ -194,7 +194,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="NoLeak",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/cache.rs",
                     old="        self.set_block_cached(left, None);\n        self.reclaim(left);",
                     new="        self.set_block_cached(left, None);\n        let _ = left;",
                 ),
@@ -228,8 +228,8 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             mutations=(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/pages.rs",
-                    old="                            if (prev.0 != lessee.0 || prev.1 != lessee.1) && self.sessions_find(prev.0).is_some() {",
-                    new="                            if false && (prev.0 != lessee.0 || prev.1 != lessee.1) && self.sessions_find(prev.0).is_some() {",
+                    old="                            if (prev.0 != lessee.0 || prev.1 != lessee.1) && self.topology.sessions_find(prev.0).is_some() {",
+                    new="                            if false && (prev.0 != lessee.0 || prev.1 != lessee.1) && self.topology.sessions_find(prev.0).is_some() {",
                 ),
             ),
         ),
@@ -324,7 +324,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                     "                completion,\n"
                     "            });\n"
                     "        }",
-                    new="        if let Some(asked) = self.asked.pop_front() {\n"
+                    new="        if let Some(asked) = self.outbox.asked.pop_front() {\n"
                     "            return Some(asked);\n"
                     "        }\n"
                     "        if let Some((queue, id, completion)) = self.next_completion() {\n"
@@ -342,7 +342,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="SessionScopedImportDedup",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/handoffs.rs",
                     old="        let res = self.imported_sources.find(key);",
                     new="        let res = (0..self.imported_sources.len()).find(|&i| {\n"
                     "            let k = self.imported_sources.key_at(i);\n"
@@ -392,7 +392,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             expected_prop="DualMutablePrivate",
             mutations=(
                 shared_hazards.Mutation(
-                    rel_path="core/src/buffer_pool/mod.rs",
+                    rel_path="core/src/buffer_pool/cache.rs",
                     old="                && !self.block_in_foreign_dual_mutable(client, bid)",
                     new="                && true",
                 ),
@@ -495,8 +495,8 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/pages.rs",
-                    old="                    if self.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {",
-                    new="                    if false && self.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {",
+                    old="                    if self.paging.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {",
+                    new="                    if false && self.paging.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {",
                 ),
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/pages.rs",
@@ -537,13 +537,13 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                     old="                if key.is_some()\n"
                     "                    && !cp.fill\n"
                     "                    && matches!(held, Held::Shared(_))\n"
-                    "                    && self.made_by(client).is_none()\n"
+                    "                    && self.topology.made_by(client).is_none()\n"
                     "                {",
                     new="                if false\n"
                     "                    && key.is_some()\n"
                     "                    && !cp.fill\n"
                     "                    && matches!(held, Held::Shared(_))\n"
-                    "                    && self.made_by(client).is_none()\n"
+                    "                    && self.topology.made_by(client).is_none()\n"
                     "                {",
                 ),
             ),
@@ -582,12 +582,12 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
             mutations=(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/lends.rs",
-                    old="        let bid = match table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {\n"
+                    old="        let bid = match table_get(self.workload.owners.val_at(oidx).tables[class as usize].as_slice(), at) {\n"
                     "            Some(Held::Private(_)) => return Ok(None),\n"
                     "            Some(Held::Shared(id)) => id,\n"
                     "            None => return Err(Cause::Position),\n"
                     "        };",
-                    new="        let bid = match table_get(self.owners.val_at(oidx).tables[class as usize].as_slice(), at) {\n"
+                    new="        let bid = match table_get(self.workload.owners.val_at(oidx).tables[class as usize].as_slice(), at) {\n"
                     "            Some(Held::Private(_)) => return Ok(None),\n"
                     "            Some(Held::Shared(_)) => return Err(Cause::Position),\n"
                     "            None => return Err(Cause::Position),\n"

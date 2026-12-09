@@ -199,26 +199,24 @@ impl Fixture {
                 Medium::Device,
                 0,
                 (PAGE, PAGE),
-                0,
-                units + 1,
-                units + 1
+                (0, units + 1, units + 1),
             ),
             UNITS
         );
-        pool.open_region("prefill rows", Medium::Device, 1, (8, 8), 1, 2, 3);
-        pool.open_region("decode rows", Medium::Device, 2, (8, 8), 1, 2, 3);
+        pool.open_region("prefill rows", Medium::Device, 1, (8, 8), (1, 2, 3));
+        pool.open_region("decode rows", Medium::Device, 2, (8, 8), (1, 2, 3));
         assert_eq!(
-            pool.open_region("host", Medium::Host, 3, (64, 64), 0, host, host),
+            pool.open_region("host", Medium::Host, 3, (64, 64), (0, host, host)),
             HOST
         );
         assert_eq!(
-            pool.open_region("latents", Medium::Host, 4, (16, 16), 0, 8, 8),
+            pool.open_region("latents", Medium::Host, 4, (16, 16), (0, 8, 8)),
             LATENTS
         );
-        pool.open_region("products 0", Medium::Device, 5, (256, 256), 0, 4, 4);
-        pool.open_region("products 1", Medium::Device, 6, (256, 256), 0, 4, 4);
+        pool.open_region("products 0", Medium::Device, 5, (256, 256), (0, 4, 4));
+        pool.open_region("products 1", Medium::Device, 6, (256, 256), (0, 4, 4));
         assert_eq!(
-            pool.open_region("encoders", Medium::Host, 7, (256, 128), 0, 16, 16),
+            pool.open_region("encoders", Medium::Host, 7, (256, 128), (0, 16, 16)),
             ENCODERS
         );
         if apart {
@@ -228,9 +226,7 @@ impl Fixture {
                     Medium::Device,
                     8,
                     (PAGE, PAGE),
-                    0,
-                    units + 1,
-                    units + 1
+                    (0, units + 1, units + 1),
                 ),
                 APART
             );

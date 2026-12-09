@@ -26,7 +26,7 @@ mod copies;
 pub mod expand;
 mod handoffs;
 mod holds;
-pub mod image;
+mod image;
 mod invariants;
 mod lends;
 mod machine;
@@ -69,11 +69,12 @@ pub use crate::storage::Class;
 pub use expand::{DualExpandPolicy, DualSide, ExpandInput, ExpandOutput, ExpandRule};
 pub use image::{FORMATS, Snapshot};
 pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
+#[cfg(any(verus_keep_ghost, test, feature = "verification"))]
+pub use state::TailReclaimPlan;
 pub use state::{
-    TailReclaimEntry, TailReclaimPlan, allows_switch_reclaim_bound, reclaimable_tail_order,
-    safe_reclaim_bound,
+    TailReclaimEntry, allows_switch_reclaim_bound, reclaimable_tail_order, safe_reclaim_bound,
 };
-pub use types::{Block, ClientId, Encoding, Group, ImportSourceKey, Memories, QueueId, Validity};
+pub use types::{ClientId, Memories, QueueId, Validity};
 
 pub(crate) use invariants::sync_immutable_partners;
 #[cfg(verus_keep_ghost)]
@@ -81,9 +82,9 @@ pub(crate) use invariants::*;
 #[cfg(verus_keep_ghost)]
 pub(crate) use proofs::*;
 pub(crate) use types::{
-    BlockId, Copy, Deadline, Deferred, Entry, Held, ImportSourceTuple, LEDGER_MUTABLE,
-    LEDGER_SHARED, LedgerId, MUTABLE_LEDGER_FIRST_ID, Owner, Taken, Target, table_get,
-    table_insert, table_remove,
+    Block, BlockId, Copy, Deadline, Deferred, Encoding, Entry, Group, Held, ImportSourceKey,
+    LEDGER_MUTABLE, LEDGER_SHARED, LedgerId, MUTABLE_LEDGER_FIRST_ID, Owner, Taken, Target,
+    table_get, table_insert, table_remove,
 };
 #[cfg(verus_keep_ghost)]
 pub(crate) use types::{table_has_pos, table_lookup_spec, table_sorted};
@@ -384,6 +385,7 @@ impl BufferPool {
     }
 
     /// Bounds every task that starts from now on by `transfer_ns` and `put_ns` in nanoseconds.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn set_deadlines_ns(&mut self, transfer_ns: u64, put_ns: u64)
         requires
             old(self).inv(),
@@ -399,6 +401,7 @@ impl BufferPool {
     }
 
     /// Whether deferred work waits for a group's `completed` word.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn deferred(&self) -> bool
         requires
             self.inv(),
@@ -425,7 +428,7 @@ impl BufferPool {
     pub fn set_deadlines(&mut self, transfer: Duration, put: Duration) {
         let transfer_ns = u64::try_from(transfer.as_nanos()).unwrap_or(u64::MAX);
         let put_ns = u64::try_from(put.as_nanos()).unwrap_or(u64::MAX);
-        self.set_deadlines_ns(transfer_ns, put_ns);
+        self.workload.limits = (transfer_ns, put_ns);
     }
 }
 

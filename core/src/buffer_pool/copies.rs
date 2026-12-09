@@ -37,6 +37,15 @@ use super::{
 
 verus! {
 
+/// One key planned for `load`: `(key, cached_host_block, optional_existing_device_block_to_fill)`.
+type LoadSource = (Key, BlockId, Option<BlockId>);
+
+/// Planned `load` sources paired with the host/target encoding pair (if any key was planned).
+type LoadPlan = (Vec<LoadSource>, Option<(Encoding, Option<Encoding>)>);
+
+/// One key planned for `store`: `(key, device_id, host_region, units, fill_host_or_none, write_parts, class)`.
+type StoreSource = (Key, BlockId, u8, u32, Option<BlockId>, Memories, u8);
+
 /// Weight function counting `None` fill entries in `load`'s `sources` list.
 #[cfg(verus_keep_ghost)]
 spec fn f_is_none_fill() -> spec_fn((Key, BlockId, Option<BlockId>)) -> nat {
@@ -1119,7 +1128,7 @@ impl BufferPool {
         region: u8,
         memory: Memories,
         keys: &[Key],
-    ) -> (res: Result<(Vec<(Key, BlockId, Option<BlockId>)>, Option<(Encoding, Option<Encoding>)>), Cause>)
+    ) -> (res: Result<LoadPlan, Cause>)
         requires
             self.inv(),
         ensures
@@ -1557,16 +1566,11 @@ impl BufferPool {
 
         // Any other class's new blocks are units of its region.
         self.load_units(
-            queue,
-            id,
+            (queue, id),
             (owner, group, class, at),
-            region,
-            memory,
+            (region, memory, new_count),
             &sources,
-            new_count,
-            stated,
-            from,
-            encodings,
+            (stated, from, encodings),
         )
     }
 
@@ -1576,16 +1580,11 @@ impl BufferPool {
     #[verifier::spinoff_prover]
     fn load_units(
         &mut self,
-        queue: QueueId,
-        id: RequestId,
+        (queue, id): (QueueId, RequestId),
         (owner, group, class, at): (OwnerId, GroupId, u8, u32),
-        region: u8,
-        memory: Memories,
-        sources: &Vec<(Key, BlockId, Option<BlockId>)>,
-        new_count: u32,
-        stated: Vec<Key>,
-        from: Vec<Page>,
-        encodings: Option<Encoding>,
+        (region, memory, new_count): (u8, Memories, u32),
+        sources: &Vec<LoadSource>,
+        (stated, from, encodings): (Vec<Key>, Vec<Page>, Option<Encoding>),
     ) -> (res: Taken)
         requires
             old(self).inv(),
@@ -2100,7 +2099,7 @@ impl BufferPool {
         memory: Memories,
         maker: Option<u64>,
         keys: &[Key],
-    ) -> (sources: Vec<(Key, BlockId, u8, u32, Option<BlockId>, Memories, u8)>)
+    ) -> (sources: Vec<StoreSource>)
         requires
             self.inv(),
             gidx < self.workload.groups.keys_spec().len(),
@@ -2129,7 +2128,7 @@ impl BufferPool {
                 },
     {
         // `(key, device_id, host_region, units, fill_host_or_none, write_parts, class)`
-        let mut sources: Vec<(Key, BlockId, u8, u32, Option<BlockId>, Memories, u8)> = Vec::new();
+        let mut sources: Vec<StoreSource> = Vec::new();
         let mut ki: usize = 0;
         while ki < keys.len()
             invariant

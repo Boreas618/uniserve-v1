@@ -269,6 +269,7 @@ impl Workload {
     }
 
     /// Whether deferred work waits for any group's `completed` word.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub(crate) fn has_deferred(&self) -> bool
         requires
             self.groups.wf(),
@@ -1962,7 +1963,7 @@ impl BufferPool {
                 class,
                 at,
                 count,
-            } => self.take_lent(queue, owner, session, lent, class, at, count),
+            } => self.take_lent(queue, owner, (session, lent), (class, at, count)),
             Request::Pin {
                 owner,
                 class,
@@ -1983,7 +1984,7 @@ impl BufferPool {
                 key,
                 tokens,
                 after,
-            } => match self.commit_imported(queue, owner, class, at, key, tokens, &after) {
+            } => match self.commit_imported(queue, (owner, class, at), key, tokens, &after) {
                 Ok(Some(completion)) => Ok(Some(completion)),
                 Err(cause) => Err(cause),
                 Ok(None) => match self.committed(queue, owner, class, at, &after) {
@@ -2059,7 +2060,7 @@ impl BufferPool {
                 units,
                 keys,
                 deadline,
-            } => self.prefetch(queue, id, group, class, units, keys.as_slice(), deadline),
+            } => self.prefetch((queue, id), group, class, units, keys.as_slice(), deadline),
             Request::Replicate {
                 owner,
                 class,

@@ -242,6 +242,7 @@ impl BlockStore {
         }
     }
 
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub(crate) fn owned(&self, id: BlockId) -> u32 {
         if id < self.blocks.len() {
             match &self.blocks[id] {

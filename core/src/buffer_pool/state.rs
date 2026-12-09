@@ -2,6 +2,7 @@
 //! as ([`BlockState`], the first row that applies), what waits, and whether
 //! its tables are consistent.
 
+#[cfg(any(test, feature = "verification"))]
 use std::collections::BTreeMap;
 use vstd::prelude::*;
 
@@ -14,13 +15,21 @@ use crate::storage::{
     Waiting,
 };
 
+#[cfg(any(verus_keep_ghost, test, feature = "verification"))]
+use super::util::{block_state_eq, push_u64, sort_u64_pairs};
 use super::util::{
-    block_state_eq, block_state_min, block_state_rank, contains_u8, medium_eq, push_u64,
-    sat_add_u32, sat_add_u64, sort_u32_pairs, sort_u64_pairs,
+    block_state_min, block_state_rank, contains_u8, medium_eq, sat_add_u32, sat_add_u64,
+    sort_u32_pairs,
 };
 use super::{BlockId, BufferPool, ClientId, Copy, Deferred, Held, Target};
 
 verus! {
+
+/// Triple of per-block role reference counts returned by snapshot/role verification scans.
+type RoleCounts = (Vec<u32>, Vec<u32>, Vec<u32>);
+
+/// One aggregated row of [`BufferPool::counts_vec`]: `((region, class, observed_state), count)`.
+type BlockCountRow = ((u8, Option<u8>, BlockState), u32);
 
 /// Whether a copy writes a block that its holders keep reading: one more
 /// memory of a block, or the remote store.
@@ -193,32 +202,31 @@ proof fn lemma_counts_match_ext(
 }
 
 /// Adds every `BlockId` in `ids` into `counts`, proving exact `bid_seq_count` contribution.
-#[allow(unused_variables)]
 fn count_bids(
     counts: &mut Vec<u32>,
     ids: &Vec<BlockId>,
-    base: Ghost<spec_fn(BlockId) -> nat>,
+    _base: Ghost<spec_fn(BlockId) -> nat>,
 ) -> (res: Result<(), String>)
     requires
-        counts_match(old(counts)@, base@),
+        counts_match(old(counts)@, _base@),
     ensures
         match res {
             Ok(()) => {
                 &&& final(counts)@.len() == old(counts)@.len()
                 &&& counts_match(
                     final(counts)@,
-                    |bid: BlockId| base@(bid) + super::bid_seq_count(ids@, bid),
+                    |bid: BlockId| _base@(bid) + super::bid_seq_count(ids@, bid),
                 )
             },
             Err(_) => true,
         },
 {
     proof {
-        let f0 = |bid: BlockId| base@(bid) + super::bid_seq_count(ids@.subrange(0, 0), bid);
-        assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+        let f0 = |bid: BlockId| _base@(bid) + super::bid_seq_count(ids@.subrange(0, 0), bid);
+        assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
             assert(ids@.subrange(0, 0) =~= Seq::<BlockId>::empty());
         };
-        lemma_counts_match_ext(counts@, base@, f0);
+        lemma_counts_match_ext(counts@, _base@, f0);
     }
     let mut i: usize = 0;
     while i < ids.len()
@@ -227,16 +235,16 @@ fn count_bids(
             counts@.len() == old(counts)@.len(),
             counts_match(
                 counts@,
-                |bid: BlockId| base@(bid) + super::bid_seq_count(ids@.subrange(0, i as int), bid),
+                |bid: BlockId| _base@(bid) + super::bid_seq_count(ids@.subrange(0, i as int), bid),
             ),
         decreases ids@.len() - i,
     {
         let bid = ids[i];
         let ghost pre_counts = counts@;
         let ghost pre_f =
-            |b: BlockId| base@(b) + super::bid_seq_count(ids@.subrange(0, i as int), b);
+            |b: BlockId| _base@(b) + super::bid_seq_count(ids@.subrange(0, i as int), b);
         let ghost next_f =
-            |b: BlockId| base@(b) + super::bid_seq_count(ids@.subrange(0, (i + 1) as int), b);
+            |b: BlockId| _base@(b) + super::bid_seq_count(ids@.subrange(0, (i + 1) as int), b);
         count_inc(counts, bid)?;
         proof {
             assert(ids@.subrange(0, i as int).push(bid) =~= ids@.subrange(0, (i + 1) as int));
@@ -251,8 +259,8 @@ fn count_bids(
     }
     proof {
         let f_end =
-            |b: BlockId| base@(b) + super::bid_seq_count(ids@.subrange(0, ids@.len() as int), b);
-        let f_full = |b: BlockId| base@(b) + super::bid_seq_count(ids@, b);
+            |b: BlockId| _base@(b) + super::bid_seq_count(ids@.subrange(0, ids@.len() as int), b);
+        let f_full = |b: BlockId| _base@(b) + super::bid_seq_count(ids@, b);
         assert(ids@.subrange(0, ids@.len() as int) =~= ids@);
         lemma_counts_match_ext(counts@, f_end, f_full);
     }
@@ -323,7 +331,8 @@ impl BufferPool {
     /// The bytes of one rank's part of a unit of region `region`, by the number the pool gave it:
     /// a block of a unit region lies at a multiple of them. 0 for a number the pool gives no
     /// region.
-    pub fn part_bytes(&self, region: u8) -> u64
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
+    pub(crate) fn part_bytes(&self, region: u8) -> u64
         requires
             self.inv(),
     {
@@ -732,15 +741,14 @@ impl BufferPool {
     }
 
     /// Accumulates all references from `self.store.cache` into `counts`.
-    #[allow(unused_variables)]
     fn count_cache(
         &self,
         counts: &mut Vec<u32>,
-        base: Ghost<spec_fn(BlockId) -> nat>,
+        _base: Ghost<spec_fn(BlockId) -> nat>,
     ) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
-            counts_match(old(counts)@, base@),
+            counts_match(old(counts)@, _base@),
         ensures
             match res {
                 Ok(()) => {
@@ -748,7 +756,7 @@ impl BufferPool {
                     &&& counts_match(
                         final(counts)@,
                         |bid: BlockId| {
-                            base@(bid) + seq_sum(self.store.cache.vals_spec(), super::f_entry_refs(bid))
+                            _base@(bid) + seq_sum(self.store.cache.vals_spec(), super::f_entry_refs(bid))
                         },
                     )
                 },
@@ -758,12 +766,12 @@ impl BufferPool {
         proof {
             self.store.cache.lemma_wf_lens();
             let f0 = |bid: BlockId| {
-                base@(bid) + seq_sum(self.store.cache.vals_spec().subrange(0, 0), super::f_entry_refs(bid))
+                _base@(bid) + seq_sum(self.store.cache.vals_spec().subrange(0, 0), super::f_entry_refs(bid))
             };
-            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
                 assert(self.store.cache.vals_spec().subrange(0, 0) =~= Seq::<super::Entry>::empty());
             };
-            lemma_counts_match_ext(counts@, base@, f0);
+            lemma_counts_match_ext(counts@, _base@, f0);
         }
         let mut ci: usize = 0;
         while ci < self.store.cache.len()
@@ -774,7 +782,7 @@ impl BufferPool {
                 counts_match(
                     counts@,
                     |bid: BlockId| {
-                        base@(bid)
+                        _base@(bid)
                             + seq_sum(
                                 self.store.cache.vals_spec().subrange(0, ci as int),
                                 super::f_entry_refs(bid),
@@ -785,7 +793,7 @@ impl BufferPool {
         {
             let entry = self.store.cache.val_at(ci);
             let ghost prefix_f = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(
                         self.store.cache.vals_spec().subrange(0, ci as int),
                         super::f_entry_refs(bid),
@@ -866,7 +874,7 @@ impl BufferPool {
                 lemma_counts_match_ext(counts@, d_end, after_dev_f);
             }
             let ghost next_ci_f = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.store.cache.vals_spec().subrange(0, (ci + 1) as int),
                         super::f_entry_refs(b),
@@ -908,14 +916,14 @@ impl BufferPool {
         proof {
             self.store.cache.lemma_wf_lens();
             let f_end = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.store.cache.vals_spec().subrange(0, self.store.cache.vals_spec().len() as int),
                         super::f_entry_refs(b),
                     )
             };
             let f_full =
-                |b: BlockId| base@(b) + seq_sum(self.store.cache.vals_spec(), super::f_entry_refs(b));
+                |b: BlockId| _base@(b) + seq_sum(self.store.cache.vals_spec(), super::f_entry_refs(b));
             assert(self.store.cache.vals_spec().subrange(0, self.store.cache.vals_spec().len() as int)
                 =~= self.store.cache.vals_spec());
             lemma_counts_match_ext(counts@, f_end, f_full);
@@ -924,15 +932,14 @@ impl BufferPool {
     }
 
     /// Accumulates all references from `self.workload.owners` into `counts`.
-    #[allow(unused_variables)]
     fn count_owners(
         &self,
         counts: &mut Vec<u32>,
-        base: Ghost<spec_fn(BlockId) -> nat>,
+        _base: Ghost<spec_fn(BlockId) -> nat>,
     ) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
-            counts_match(old(counts)@, base@),
+            counts_match(old(counts)@, _base@),
         ensures
             match res {
                 Ok(()) => {
@@ -940,7 +947,7 @@ impl BufferPool {
                     &&& counts_match(
                         final(counts)@,
                         |bid: BlockId| {
-                            base@(bid) + seq_sum(self.workload.owners.vals_spec(), super::f_owner_refs(bid))
+                            _base@(bid) + seq_sum(self.workload.owners.vals_spec(), super::f_owner_refs(bid))
                         },
                     )
                 },
@@ -949,13 +956,13 @@ impl BufferPool {
     {
         proof {
             let f0 = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(self.workload.owners.vals_spec().subrange(0, 0), super::f_owner_refs(bid))
             };
-            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
                 assert(self.workload.owners.vals_spec().subrange(0, 0) =~= Seq::<super::Owner>::empty());
             };
-            lemma_counts_match_ext(counts@, base@, f0);
+            lemma_counts_match_ext(counts@, _base@, f0);
         }
         let mut oi: usize = 0;
         while oi < self.workload.owners.len()
@@ -966,7 +973,7 @@ impl BufferPool {
                 counts_match(
                     counts@,
                     |bid: BlockId| {
-                        base@(bid)
+                        _base@(bid)
                             + seq_sum(
                                 self.workload.owners.vals_spec().subrange(0, oi as int),
                                 super::f_owner_refs(bid),
@@ -977,7 +984,7 @@ impl BufferPool {
         {
             let owner = self.workload.owners.val_at(oi);
             let ghost prefix_f = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.workload.owners.vals_spec().subrange(0, oi as int),
                         super::f_owner_refs(b),
@@ -1116,7 +1123,7 @@ impl BufferPool {
                         )
                 };
                 let next_oi = |b: BlockId| {
-                    base@(b)
+                    _base@(b)
                         + seq_sum(
                             self.workload.owners.vals_spec().subrange(0, (oi + 1) as int),
                             super::f_owner_refs(b),
@@ -1139,14 +1146,14 @@ impl BufferPool {
         proof {
             self.workload.owners.lemma_wf_lens();
             let f_end = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.workload.owners.vals_spec().subrange(0, self.workload.owners.vals_spec().len() as int),
                         super::f_owner_refs(b),
                     )
             };
             let f_full =
-                |b: BlockId| base@(b) + seq_sum(self.workload.owners.vals_spec(), super::f_owner_refs(b));
+                |b: BlockId| _base@(b) + seq_sum(self.workload.owners.vals_spec(), super::f_owner_refs(b));
             assert(self.workload.owners.vals_spec().subrange(0, self.workload.owners.vals_spec().len() as int)
                 =~= self.workload.owners.vals_spec());
             lemma_counts_match_ext(counts@, f_end, f_full);
@@ -1155,15 +1162,14 @@ impl BufferPool {
     }
 
     /// Accumulates all references from `self.workload.groups` deferred queues into `counts`.
-    #[allow(unused_variables)]
     fn count_groups(
         &self,
         counts: &mut Vec<u32>,
-        base: Ghost<spec_fn(BlockId) -> nat>,
+        _base: Ghost<spec_fn(BlockId) -> nat>,
     ) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
-            counts_match(old(counts)@, base@),
+            counts_match(old(counts)@, _base@),
         ensures
             match res {
                 Ok(()) => {
@@ -1171,7 +1177,7 @@ impl BufferPool {
                     &&& counts_match(
                         final(counts)@,
                         |bid: BlockId| {
-                            base@(bid) + seq_sum(self.workload.groups.vals_spec(), super::f_group_refs(bid))
+                            _base@(bid) + seq_sum(self.workload.groups.vals_spec(), super::f_group_refs(bid))
                         },
                     )
                 },
@@ -1180,13 +1186,13 @@ impl BufferPool {
     {
         proof {
             let f0 = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(self.workload.groups.vals_spec().subrange(0, 0), super::f_group_refs(bid))
             };
-            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
                 assert(self.workload.groups.vals_spec().subrange(0, 0) =~= Seq::<super::Group>::empty());
             };
-            lemma_counts_match_ext(counts@, base@, f0);
+            lemma_counts_match_ext(counts@, _base@, f0);
         }
         let mut gi: usize = 0;
         while gi < self.workload.groups.len()
@@ -1197,7 +1203,7 @@ impl BufferPool {
                 counts_match(
                     counts@,
                     |bid: BlockId| {
-                        base@(bid)
+                        _base@(bid)
                             + seq_sum(
                                 self.workload.groups.vals_spec().subrange(0, gi as int),
                                 super::f_group_refs(bid),
@@ -1209,7 +1215,7 @@ impl BufferPool {
             let grp = self.workload.groups.val_at(gi);
             let deferred = &grp.deferred;
             let ghost prefix_f = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.workload.groups.vals_spec().subrange(0, gi as int),
                         super::f_group_refs(b),
@@ -1340,7 +1346,7 @@ impl BufferPool {
                         )
                 };
                 let next_gi = |b: BlockId| {
-                    base@(b)
+                    _base@(b)
                         + seq_sum(
                             self.workload.groups.vals_spec().subrange(0, (gi + 1) as int),
                             super::f_group_refs(b),
@@ -1363,14 +1369,14 @@ impl BufferPool {
         proof {
             self.workload.groups.lemma_wf_lens();
             let f_end = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.workload.groups.vals_spec().subrange(0, self.workload.groups.vals_spec().len() as int),
                         super::f_group_refs(b),
                     )
             };
             let f_full =
-                |b: BlockId| base@(b) + seq_sum(self.workload.groups.vals_spec(), super::f_group_refs(b));
+                |b: BlockId| _base@(b) + seq_sum(self.workload.groups.vals_spec(), super::f_group_refs(b));
             assert(self.workload.groups.vals_spec().subrange(0, self.workload.groups.vals_spec().len() as int)
                 =~= self.workload.groups.vals_spec());
             lemma_counts_match_ext(counts@, f_end, f_full);
@@ -1379,15 +1385,14 @@ impl BufferPool {
     }
 
     /// Accumulates all references from `self.store.holds` into `counts`.
-    #[allow(unused_variables)]
     fn count_holds(
         &self,
         counts: &mut Vec<u32>,
-        base: Ghost<spec_fn(BlockId) -> nat>,
+        _base: Ghost<spec_fn(BlockId) -> nat>,
     ) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
-            counts_match(old(counts)@, base@),
+            counts_match(old(counts)@, _base@),
         ensures
             match res {
                 Ok(()) => {
@@ -1395,7 +1400,7 @@ impl BufferPool {
                     &&& counts_match(
                         final(counts)@,
                         |bid: BlockId| {
-                            base@(bid)
+                            _base@(bid)
                                 + seq_sum(self.store.holds.vals_spec(), super::f_vec_bid_refs(bid))
                         },
                     )
@@ -1405,13 +1410,13 @@ impl BufferPool {
     {
         proof {
             let f0 = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(self.store.holds.vals_spec().subrange(0, 0), super::f_vec_bid_refs(bid))
             };
-            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
                 assert(self.store.holds.vals_spec().subrange(0, 0) =~= Seq::<Vec<BlockId>>::empty());
             };
-            lemma_counts_match_ext(counts@, base@, f0);
+            lemma_counts_match_ext(counts@, _base@, f0);
         }
         let mut hi: usize = 0;
         while hi < self.store.holds.len()
@@ -1422,7 +1427,7 @@ impl BufferPool {
                 counts_match(
                     counts@,
                     |bid: BlockId| {
-                        base@(bid)
+                        _base@(bid)
                             + seq_sum(
                                 self.store.holds.vals_spec().subrange(0, hi as int),
                                 super::f_vec_bid_refs(bid),
@@ -1433,7 +1438,7 @@ impl BufferPool {
         {
             let blks = self.store.holds.val_at(hi);
             let ghost pre_f = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.store.holds.vals_spec().subrange(0, hi as int),
                         super::f_vec_bid_refs(b),
@@ -1443,7 +1448,7 @@ impl BufferPool {
             proof {
                 let post_f = |b: BlockId| pre_f(b) + super::bid_seq_count(blks@, b);
                 let next_f = |b: BlockId| {
-                    base@(b)
+                    _base@(b)
                         + seq_sum(
                             self.store.holds.vals_spec().subrange(0, (hi + 1) as int),
                             super::f_vec_bid_refs(b),
@@ -1465,14 +1470,14 @@ impl BufferPool {
         proof {
             self.store.holds.lemma_wf_lens();
             let f_end = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.store.holds.vals_spec().subrange(0, self.store.holds.vals_spec().len() as int),
                         super::f_vec_bid_refs(b),
                     )
             };
             let f_full =
-                |b: BlockId| base@(b) + seq_sum(self.store.holds.vals_spec(), super::f_vec_bid_refs(b));
+                |b: BlockId| _base@(b) + seq_sum(self.store.holds.vals_spec(), super::f_vec_bid_refs(b));
             assert(self.store.holds.vals_spec().subrange(0, self.store.holds.vals_spec().len() as int)
                 =~= self.store.holds.vals_spec());
             lemma_counts_match_ext(counts@, f_end, f_full);
@@ -1481,15 +1486,14 @@ impl BufferPool {
     }
 
     /// Accumulates all references from `self.handoffs.borrows` into `counts`.
-    #[allow(unused_variables)]
     fn count_borrows(
         &self,
         counts: &mut Vec<u32>,
-        base: Ghost<spec_fn(BlockId) -> nat>,
+        _base: Ghost<spec_fn(BlockId) -> nat>,
     ) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
-            counts_match(old(counts)@, base@),
+            counts_match(old(counts)@, _base@),
         ensures
             match res {
                 Ok(()) => {
@@ -1497,7 +1501,7 @@ impl BufferPool {
                     &&& counts_match(
                         final(counts)@,
                         |bid: BlockId| {
-                            base@(bid)
+                            _base@(bid)
                                 + seq_sum(self.handoffs.borrows.vals_spec(), super::f_vec_bid_refs(bid))
                         },
                     )
@@ -1507,13 +1511,13 @@ impl BufferPool {
     {
         proof {
             let f0 = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(self.handoffs.borrows.vals_spec().subrange(0, 0), super::f_vec_bid_refs(bid))
             };
-            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
                 assert(self.handoffs.borrows.vals_spec().subrange(0, 0) =~= Seq::<Vec<BlockId>>::empty());
             };
-            lemma_counts_match_ext(counts@, base@, f0);
+            lemma_counts_match_ext(counts@, _base@, f0);
         }
         let mut bi: usize = 0;
         while bi < self.handoffs.borrows.len()
@@ -1524,7 +1528,7 @@ impl BufferPool {
                 counts_match(
                     counts@,
                     |bid: BlockId| {
-                        base@(bid)
+                        _base@(bid)
                             + seq_sum(
                                 self.handoffs.borrows.vals_spec().subrange(0, bi as int),
                                 super::f_vec_bid_refs(bid),
@@ -1535,7 +1539,7 @@ impl BufferPool {
         {
             let blks = self.handoffs.borrows.val_at(bi);
             let ghost pre_f = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.handoffs.borrows.vals_spec().subrange(0, bi as int),
                         super::f_vec_bid_refs(b),
@@ -1545,7 +1549,7 @@ impl BufferPool {
             proof {
                 let post_f = |b: BlockId| pre_f(b) + super::bid_seq_count(blks@, b);
                 let next_f = |b: BlockId| {
-                    base@(b)
+                    _base@(b)
                         + seq_sum(
                             self.handoffs.borrows.vals_spec().subrange(0, (bi + 1) as int),
                             super::f_vec_bid_refs(b),
@@ -1567,14 +1571,14 @@ impl BufferPool {
         proof {
             self.handoffs.borrows.lemma_wf_lens();
             let f_end = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.handoffs.borrows.vals_spec().subrange(0, self.handoffs.borrows.vals_spec().len() as int),
                         super::f_vec_bid_refs(b),
                     )
             };
             let f_full =
-                |b: BlockId| base@(b) + seq_sum(self.handoffs.borrows.vals_spec(), super::f_vec_bid_refs(b));
+                |b: BlockId| _base@(b) + seq_sum(self.handoffs.borrows.vals_spec(), super::f_vec_bid_refs(b));
             assert(self.handoffs.borrows.vals_spec().subrange(0, self.handoffs.borrows.vals_spec().len() as int)
                 =~= self.handoffs.borrows.vals_spec());
             lemma_counts_match_ext(counts@, f_end, f_full);
@@ -1583,15 +1587,14 @@ impl BufferPool {
     }
 
     /// Accumulates all references from `self.paging.placing` into `counts`.
-    #[allow(unused_variables)]
     fn count_placing(
         &self,
         counts: &mut Vec<u32>,
-        base: Ghost<spec_fn(BlockId) -> nat>,
+        _base: Ghost<spec_fn(BlockId) -> nat>,
     ) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
-            counts_match(old(counts)@, base@),
+            counts_match(old(counts)@, _base@),
         ensures
             match res {
                 Ok(()) => {
@@ -1599,7 +1602,7 @@ impl BufferPool {
                     &&& counts_match(
                         final(counts)@,
                         |bid: BlockId| {
-                            base@(bid)
+                            _base@(bid)
                                 + seq_sum(self.paging.placing.vals_spec(), super::f_placing_refs(bid))
                         },
                     )
@@ -1609,13 +1612,13 @@ impl BufferPool {
     {
         proof {
             let f0 = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(self.paging.placing.vals_spec().subrange(0, 0), super::f_placing_refs(bid))
             };
-            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
                 assert(self.paging.placing.vals_spec().subrange(0, 0) =~= Seq::<super::pages::Placing>::empty());
             };
-            lemma_counts_match_ext(counts@, base@, f0);
+            lemma_counts_match_ext(counts@, _base@, f0);
         }
         let mut pi: usize = 0;
         while pi < self.paging.placing.len()
@@ -1626,7 +1629,7 @@ impl BufferPool {
                 counts_match(
                     counts@,
                     |bid: BlockId| {
-                        base@(bid)
+                        _base@(bid)
                             + seq_sum(
                                 self.paging.placing.vals_spec().subrange(0, pi as int),
                                 super::f_placing_refs(bid),
@@ -1638,7 +1641,7 @@ impl BufferPool {
             let p = self.paging.placing.val_at(pi);
             let listed = &p.blocks;
             let ghost prefix_f = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.paging.placing.vals_spec().subrange(0, pi as int),
                         super::f_placing_refs(b),
@@ -1709,7 +1712,7 @@ impl BufferPool {
                         )
                 };
                 let next_pi = |b: BlockId| {
-                    base@(b)
+                    _base@(b)
                         + seq_sum(
                             self.paging.placing.vals_spec().subrange(0, (pi + 1) as int),
                             super::f_placing_refs(b),
@@ -1732,14 +1735,14 @@ impl BufferPool {
         proof {
             self.paging.placing.lemma_wf_lens();
             let f_end = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.paging.placing.vals_spec().subrange(0, self.paging.placing.vals_spec().len() as int),
                         super::f_placing_refs(b),
                     )
             };
             let f_full =
-                |b: BlockId| base@(b) + seq_sum(self.paging.placing.vals_spec(), super::f_placing_refs(b));
+                |b: BlockId| _base@(b) + seq_sum(self.paging.placing.vals_spec(), super::f_placing_refs(b));
             assert(self.paging.placing.vals_spec().subrange(0, self.paging.placing.vals_spec().len() as int)
                 =~= self.paging.placing.vals_spec());
             lemma_counts_match_ext(counts@, f_end, f_full);
@@ -1748,15 +1751,14 @@ impl BufferPool {
     }
 
     /// Accumulates all references from `self.handoffs.imported_sources` into `counts`.
-    #[allow(unused_variables)]
     fn count_imported_sources(
         &self,
         counts: &mut Vec<u32>,
-        base: Ghost<spec_fn(BlockId) -> nat>,
+        _base: Ghost<spec_fn(BlockId) -> nat>,
     ) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
-            counts_match(old(counts)@, base@),
+            counts_match(old(counts)@, _base@),
         ensures
             match res {
                 Ok(()) => {
@@ -1764,7 +1766,7 @@ impl BufferPool {
                     &&& counts_match(
                         final(counts)@,
                         |bid: BlockId| {
-                            base@(bid)
+                            _base@(bid)
                                 + seq_sum(
                                     self.handoffs.imported_sources.vals_spec(),
                                     super::f_bid_count(bid),
@@ -1777,19 +1779,19 @@ impl BufferPool {
     {
         proof {
             let f0 = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(
                         self.handoffs.imported_sources.vals_spec().subrange(0, 0),
                         super::f_bid_count(bid),
                     )
             };
-            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
                 assert(
                     self.handoffs.imported_sources.vals_spec().subrange(0, 0)
                         =~= Seq::<BlockId>::empty()
                 );
             };
-            lemma_counts_match_ext(counts@, base@, f0);
+            lemma_counts_match_ext(counts@, _base@, f0);
         }
         let mut ii: usize = 0;
         while ii < self.handoffs.imported_sources.len()
@@ -1800,7 +1802,7 @@ impl BufferPool {
                 counts_match(
                     counts@,
                     |bid: BlockId| {
-                        base@(bid)
+                        _base@(bid)
                             + seq_sum(
                                 self.handoffs.imported_sources.vals_spec().subrange(0, ii as int),
                                 super::f_bid_count(bid),
@@ -1812,7 +1814,7 @@ impl BufferPool {
             let b_val = *self.handoffs.imported_sources.val_at(ii);
             let ghost pre_counts = counts@;
             let ghost pre_f = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(
                         self.handoffs.imported_sources.vals_spec().subrange(0, ii as int),
                         super::f_bid_count(bid),
@@ -1822,7 +1824,7 @@ impl BufferPool {
             proof {
                 self.handoffs.imported_sources.lemma_wf_lens();
                 let next_f = |bid: BlockId| {
-                    base@(bid)
+                    _base@(bid)
                         + seq_sum(
                             self.handoffs.imported_sources.vals_spec().subrange(0, (ii + 1) as int),
                             super::f_bid_count(bid),
@@ -1846,7 +1848,7 @@ impl BufferPool {
         proof {
             self.handoffs.imported_sources.lemma_wf_lens();
             let f_end = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(
                         self.handoffs.imported_sources
                             .vals_spec()
@@ -1855,7 +1857,7 @@ impl BufferPool {
                     )
             };
             let f_full = |bid: BlockId| {
-                base@(bid) + seq_sum(self.handoffs.imported_sources.vals_spec(), super::f_bid_count(bid))
+                _base@(bid) + seq_sum(self.handoffs.imported_sources.vals_spec(), super::f_bid_count(bid))
             };
             assert(
                 self.handoffs.imported_sources
@@ -1869,15 +1871,14 @@ impl BufferPool {
     }
 
     /// Accumulates all references from `self.workload.copies` into `counts`.
-    #[allow(unused_variables)]
     fn count_copies(
         &self,
         counts: &mut Vec<u32>,
-        base: Ghost<spec_fn(BlockId) -> nat>,
+        _base: Ghost<spec_fn(BlockId) -> nat>,
     ) -> (res: Result<(), String>)
         requires
             self.struct_inv(),
-            counts_match(old(counts)@, base@),
+            counts_match(old(counts)@, _base@),
         ensures
             match res {
                 Ok(()) => {
@@ -1885,7 +1886,7 @@ impl BufferPool {
                     &&& counts_match(
                         final(counts)@,
                         |bid: BlockId| {
-                            base@(bid)
+                            _base@(bid)
                                 + seq_sum(self.workload.copies.vals_spec(), super::f_copy_list_refs(bid))
                         },
                     )
@@ -1895,13 +1896,13 @@ impl BufferPool {
     {
         proof {
             let f0 = |bid: BlockId| {
-                base@(bid)
+                _base@(bid)
                     + seq_sum(self.workload.copies.vals_spec().subrange(0, 0), super::f_copy_list_refs(bid))
             };
-            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert forall|bid: BlockId| #[trigger] _base@(bid) == f0(bid) by {
                 assert(self.workload.copies.vals_spec().subrange(0, 0) =~= Seq::<Vec<Copy>>::empty());
             };
-            lemma_counts_match_ext(counts@, base@, f0);
+            lemma_counts_match_ext(counts@, _base@, f0);
         }
         let mut cpi: usize = 0;
         while cpi < self.workload.copies.len()
@@ -1912,7 +1913,7 @@ impl BufferPool {
                 counts_match(
                     counts@,
                     |bid: BlockId| {
-                        base@(bid)
+                        _base@(bid)
                             + seq_sum(
                                 self.workload.copies.vals_spec().subrange(0, cpi as int),
                                 super::f_copy_list_refs(bid),
@@ -1923,7 +1924,7 @@ impl BufferPool {
         {
             let list = self.workload.copies.val_at(cpi);
             let ghost prefix_f = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.workload.copies.vals_spec().subrange(0, cpi as int),
                         super::f_copy_list_refs(b),
@@ -1988,7 +1989,7 @@ impl BufferPool {
                         + seq_sum(list@.subrange(0, list@.len() as int), super::f_copy_refs(b))
                 };
                 let next_cpi = |b: BlockId| {
-                    base@(b)
+                    _base@(b)
                         + seq_sum(
                             self.workload.copies.vals_spec().subrange(0, (cpi + 1) as int),
                             super::f_copy_list_refs(b),
@@ -2011,14 +2012,14 @@ impl BufferPool {
         proof {
             self.workload.copies.lemma_wf_lens();
             let f_end = |b: BlockId| {
-                base@(b)
+                _base@(b)
                     + seq_sum(
                         self.workload.copies.vals_spec().subrange(0, self.workload.copies.vals_spec().len() as int),
                         super::f_copy_list_refs(b),
                     )
             };
             let f_full = |b: BlockId| {
-                base@(b) + seq_sum(self.workload.copies.vals_spec(), super::f_copy_list_refs(b))
+                _base@(b) + seq_sum(self.workload.copies.vals_spec(), super::f_copy_list_refs(b))
             };
             assert(self.workload.copies.vals_spec().subrange(0, self.workload.copies.vals_spec().len() as int)
                 =~= self.workload.copies.vals_spec());
@@ -2554,7 +2555,7 @@ impl BufferPool {
     }
 
     /// Counts owner slot (`sl`), private table (`pr`), and shared pin (`sh`) references across `self.workload.owners`.
-    fn count_owners_roles(&self) -> (res: Result<(Vec<u32>, Vec<u32>, Vec<u32>), String>)
+    fn count_owners_roles(&self) -> (res: Result<RoleCounts, String>)
         requires
             self.struct_inv(),
         ensures
@@ -3017,7 +3018,7 @@ impl BufferPool {
 
     /// Counts per-block worker-copy read refs (`wrd`), remote-put write refs (`put`), and fill-copy
     /// write refs (`cfl`) across `self.workload.copies`.
-    fn count_copies_extra_roles(&self) -> (res: Result<(Vec<u32>, Vec<u32>, Vec<u32>), String>)
+    fn count_copies_extra_roles(&self) -> (res: Result<RoleCounts, String>)
         requires
             self.struct_inv(),
         ensures
@@ -4922,12 +4923,12 @@ impl BufferPool {
     }
 
     /// Verified sorted vector of block counts per `(region, class, observed_state)`.
-    pub fn counts_vec(&self) -> Vec<((u8, Option<u8>, BlockState), u32)>
+    pub(crate) fn counts_vec(&self) -> Vec<BlockCountRow>
         requires
             self.inv(),
     {
         let blocks = self.blocks_scan();
-        let mut out: Vec<((u8, Option<u8>, BlockState), u32)> = Vec::new();
+        let mut out: Vec<BlockCountRow> = Vec::new();
         let mut i: usize = 0;
         while i < blocks.len()
             invariant
@@ -5104,6 +5105,7 @@ impl BufferPool {
     }
 
     /// Checks all pool tables and counts against a full linear scan.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn check(&self) -> Result<(), String>
         requires
             self.inv(),
@@ -5580,6 +5582,7 @@ impl BufferPool {
 
     /// Checks that the pages a paged block records are live pages of its page set in their
     /// owning ledgers.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     fn check_paged(&self, bid: BlockId, paged: &super::pages::PageTable) -> Result<(), String>
         requires
             self.inv(),
@@ -5619,6 +5622,7 @@ impl BufferPool {
     }
 
     /// Checks the blocks' holders and the regions' free words against the linear scan.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     fn check_counts(
         &self,
         blocks: &[(BlockId, BlockState, u32)],
@@ -5743,7 +5747,8 @@ impl BufferPool {
 
     /// Whether `region` is the immutable (`ro`) half of any `[rw, ro]` dual-arena pair declared by
     /// an open group.
-    pub fn region_is_immutable(&self, region: u8) -> (yes: bool)
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
+    pub(crate) fn region_is_immutable(&self, region: u8) -> (yes: bool)
         requires
             self.inv(),
     {
@@ -6028,6 +6033,7 @@ impl BufferPool {
 
     /// Computes the authoritative safe tail-reclaim plan for `region`: `safe_bound_bytes` is never
     /// below [`Self::running_reach`] (`TailReclaimSafe` / `NoReclaimBelowReach`).
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn plan_tail_reclaim(&self, region: u8, retained: bool, target_bytes: u64) -> (plan: TailReclaimPlan)
         requires
             self.inv(),
@@ -6070,6 +6076,7 @@ pub struct TailReclaimEntry {
 }
 
 /// Authoritative tail-reclaim plan computed directly from [`BufferPool`].
+#[cfg(any(verus_keep_ghost, test, feature = "verification"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TailReclaimPlan {
     pub region: u8,
@@ -6450,6 +6457,7 @@ fn copy_listing_le(a: &CopyListing, b: &CopyListing) -> bool {
 
 } // verus!
 
+#[cfg(any(test, feature = "verification"))]
 impl BufferPool {
     /// The number of blocks in each observed state, per region and class.
     pub fn counts(&self) -> BTreeMap<(u8, Option<u8>, BlockState), u32> {

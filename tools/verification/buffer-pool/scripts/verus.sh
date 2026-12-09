@@ -5,5 +5,5 @@
 set -euo pipefail
 source "$(dirname "$0")/../../scripts/env.sh"
 verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/buffer-pool}/verus-buffer-pool.log" \
-    --verify-only-module buffer_pool \
+    --verify-module buffer_pool \
     "$@"

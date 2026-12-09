@@ -849,11 +849,8 @@ impl BufferPool {
         &mut self,
         queue: QueueId,
         owner: OwnerId,
-        session: ClientId,
-        lent: OwnerId,
-        class: u8,
-        at: u32,
-        count: u32,
+        (session, lent): (ClientId, OwnerId),
+        (class, at, count): (u8, u32, u32),
     ) -> (res: Taken)
         requires
             old(self).inv(),

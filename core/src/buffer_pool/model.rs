@@ -12,19 +12,17 @@ use crate::storage::{GroupId, Medium, OwnerId, Request, Segments, Stamps};
 
 use super::{BlockId, BufferPool, ClientId, Copy, Deferred, Memories, QueueId, Target};
 
+/// Snapshot of every space's held memory, segment table, and region metadata for `Grants::restart`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantsSnapshot {
+    pub memory: BTreeMap<String, Vec<(u64, u64)>>,
+    pub segments: BTreeMap<String, Segments>,
+    pub regions: BTreeMap<String, (String, u64, u32)>,
+}
+
 impl BufferPool {
     /// Snapshots every space's held memory, segment table, and region metadata for `Grants::restart`.
-    #[expect(
-        clippy::type_complexity,
-        reason = "mirrors Grants' three tables without introducing a one-off snapshot struct"
-    )]
-    pub fn snapshot_grants(
-        &self,
-    ) -> (
-        BTreeMap<String, Vec<(u64, u64)>>,
-        BTreeMap<String, Segments>,
-        BTreeMap<String, (String, u64, u32)>,
-    ) {
+    pub fn snapshot_grants(&self) -> GrantsSnapshot {
         let mut memory = BTreeMap::new();
         let mut segments = BTreeMap::new();
         for (number, name) in self.topology.spaces.iter().enumerate() {
@@ -43,7 +41,11 @@ impl BufferPool {
             let entry = (space, region.unit_bytes, region.span().0);
             regions.insert(region.name.clone(), entry);
         }
-        (memory, segments, regions)
+        GrantsSnapshot {
+            memory,
+            segments,
+            regions,
+        }
     }
 
     /// Checks every space's held memory and segment table against recorded grant responses.
@@ -1037,20 +1039,27 @@ pub type PlaneOwner = (String, u8, Vec<PlaneOwnerEntry>);
 /// Cache record in a [`PlaneSnapshot`]: `(key_hex, class, device_units, host_unit, remote)`.
 pub type PlaneCacheEntry = (String, u8, Vec<String>, Option<String>, bool);
 
-/// Import copy record in a [`PlaneSnapshot`]: `(class, position, write_unit, read_units)`.
-pub type PlaneImportCopy = (u8, u32, String, Vec<String>);
+/// Import copy record in a [`PlaneSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaneImportCopy {
+    pub class: u8,
+    pub at: u32,
+    pub write: String,
+    pub reads: Vec<String>,
+}
 
 /// In-flight import record in a [`PlaneSnapshot`].
-pub type PlaneImport = (
-    String,
-    String,
-    Option<String>,
-    u32,
-    u64,
-    bool,
-    Option<u64>,
-    Vec<PlaneImportCopy>,
-);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaneImport {
+    pub id: String,
+    pub owner: String,
+    pub endpoint: Option<String>,
+    pub session: u32,
+    pub lender_owner: u64,
+    pub push: bool,
+    pub trace: Option<u64>,
+    pub copies: Vec<PlaneImportCopy>,
+}
 
 /// Snapshot of a [`BufferPool`] for data-plane verification (`plane.rs`), without external crates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1240,21 +1249,26 @@ impl BufferPool {
                             .iter()
                             .map(|&bid| self.block_unit_str(bid))
                             .collect();
-                        Some((class, at, self.block_unit_str(copy.write), reads))
+                        Some(PlaneImportCopy {
+                            class,
+                            at,
+                            write: self.block_unit_str(copy.write),
+                            reads,
+                        })
                     }
                     _ => None,
                 })
                 .collect();
-            imports.push((
-                format!("{}.{}.{}", queue.0, queue.1, request.0),
-                format!("{}.{}", queue.0, importing.owner.0),
-                importing.lender.endpoint.clone(),
-                importing.lender.session,
-                importing.lender.owner.0,
-                importing.push,
-                self.handoffs.traces_get((queue, request)),
+            imports.push(PlaneImport {
+                id: format!("{}.{}.{}", queue.0, queue.1, request.0),
+                owner: format!("{}.{}", queue.0, importing.owner.0),
+                endpoint: importing.lender.endpoint.clone(),
+                session: importing.lender.session,
+                lender_owner: importing.lender.owner.0,
+                push: importing.push,
+                trace: self.handoffs.traces_get((queue, request)),
                 copies,
-            ));
+            });
         }
         PlaneSnapshot {
             owners,

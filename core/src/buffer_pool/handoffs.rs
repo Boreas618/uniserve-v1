@@ -203,6 +203,7 @@ impl Handoffs {
     }
 
     /// Number of active session-scoped import deduplication entries across all open sessions.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub(crate) fn imported_source_count(&self) -> usize
         requires
             self.imported_sources.wf(),
@@ -211,6 +212,7 @@ impl Handoffs {
     }
 
     /// Number of active session-scoped import deduplication entries owned by session `client`.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub(crate) fn imported_sources_for(&self, client: ClientId) -> usize
         requires
             self.imported_sources.wf(),
@@ -280,6 +282,7 @@ impl BufferPool {
 
     /// Number of active session-scoped cross-layout import deduplication entries across all open
     /// sessions (read-only observability for tests and verification harnesses).
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn imported_source_count(&self) -> usize
         requires
             self.inv(),
@@ -289,6 +292,7 @@ impl BufferPool {
 
     /// Number of active session-scoped cross-layout import deduplication entries owned by
     /// destination session `client`.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn imported_sources_for(&self, client: ClientId) -> usize
         requires
             self.inv(),

@@ -847,7 +847,7 @@ impl BufferPool {
     /// Minimum mapped units across all open active-writer peers of `caller` sharing segmented
     /// device region `region`, or `None` when `region` is unsegmented or no active-writer peer
     /// maps it.
-    pub fn active_peer_cap(&self, caller: ClientId, region: u8) -> (res: Option<u32>)
+    pub(crate) fn active_peer_cap(&self, caller: ClientId, region: u8) -> (res: Option<u32>)
         requires
             self.inv(),
         ensures
@@ -1620,17 +1620,15 @@ impl BufferPool {
         None
     }
 
-    /// Opens a region named `name` of `limit` units over a memory space.
-    #[allow(clippy::too_many_arguments)]
+    /// Opens a region named `name` of `limit` units over a memory space (`bounds = (reserved, units, limit)`).
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn open_region(
         &mut self,
         name: &str,
         tier: Medium,
         space: u8,
         bytes: (u64, u64),
-        reserved: u32,
-        units: u32,
-        limit: u32,
+        bounds: (u32, u32, u32),
     ) -> (id: u8)
         requires
             old(self).inv(),
@@ -1641,19 +1639,16 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() >= old(self).num_regions_spec(),
     {
-        self.open_region_with(name, tier, space, bytes, reserved, units, limit, None)
+        self.open_region_with(name, tier, space, bytes, bounds, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn open_region_with(
         &mut self,
         name: &str,
         tier: Medium,
         space: u8,
         (unit_bytes, part_bytes): (u64, u64),
-        reserved: u32,
-        units: u32,
-        limit: u32,
+        (reserved, units, limit): (u32, u32, u32),
         memory: Option<u8>,
     ) -> (id: u8)
         requires
@@ -1714,9 +1709,7 @@ impl BufferPool {
             tier,
             space,
             (unit_bytes, part_bytes),
-            safe_reserved,
-            0,
-            limit,
+            (safe_reserved, 0, limit),
             memory,
         );
         if (space as usize) < self.topology.quota.len()
@@ -1894,7 +1887,7 @@ impl BufferPool {
 
     /// Closes a region that no session names any more: its copies leave
     /// their entries and its memory returns to the quota.
-    pub fn close_region(&mut self, region: u8)
+    pub(crate) fn close_region(&mut self, region: u8)
         requires
             old(self).inv(),
         ensures
@@ -1907,7 +1900,7 @@ impl BufferPool {
         if (region as usize) >= self.topology.regions.len() {
             return;
         }
-        let _ = self.evict_region_slice(region, 0, true, false, 0, usize::MAX, false);
+        let _ = self.evict_region_slice((region, 0, true), (false, 0), usize::MAX, false);
         self.close_region_and_return_quota(region);
     }
 
@@ -2173,9 +2166,7 @@ impl BufferPool {
                     Medium::Host,
                     space,
                     (region.unit_bytes, region.part_bytes),
-                    region.reserved,
-                    region.units,
-                    region.limit,
+                    (region.reserved, region.units, region.limit),
                     None,
                 )
             }
@@ -2523,9 +2514,7 @@ impl BufferPool {
                 stated.tier,
                 space,
                 (stated.unit_bytes, stated.part_bytes),
-                stated.reserved,
-                stated.units,
-                eff_limit,
+                (stated.reserved, stated.units, eff_limit),
                 memory,
             );
             numbers.push(number);

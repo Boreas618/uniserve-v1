@@ -338,10 +338,8 @@ impl Arenas {
     /// slot `qa`, appending the fixed pages to `move_fixed`.
     pub(super) fn start_publish_move(
         &mut self,
-        src: Page,
-        dst: Page,
-        block: BlockId,
-        align: u64,
+        (src, dst): (Page, Page),
+        (block, align): (BlockId, u64),
         qa: usize,
         external: bool,
         move_fixed: &mut Vec<Page>,
@@ -571,33 +569,34 @@ impl Arenas {
     #[verifier::spinoff_prover]
     pub(super) fn finish_answered_publish(
         &mut self,
-        Ghost(ans): Ghost<Answered>,
-        Ghost(demands): Ghost<Seq<Demand>>,
+        Ghost(ctx): Ghost<(Answered, Seq<Demand>, ArenasView)>,
         move_fixed: Vec<Page>,
         candidates_dealloc: Vec<Page>,
         unplaced: Vec<Demand>,
         refused: u64,
-        Ghost(pre): Ghost<ArenasView>,
     )
         requires
-            spec_inv(pre),
+            spec_inv(ctx.2),
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
             old(self).names.wf(),
-            match pre.question {
-                Question::Publish { id, demands: ds } => id == ans.spec_id() && ds@ == demands,
+            match ctx.2.question {
+                Question::Publish { id, demands: ds } => id == ctx.0.spec_id() && ds@ == ctx.1,
                 _ => false,
             },
-            migrating(pre, old(self).view()),
+            migrating(ctx.2, old(self).view()),
             forall|j: int| 0 <= j < move_fixed@.len() ==> stated_fixity(old(self).view(), #[trigger] move_fixed@[j], true),
             forall|k: int|
-                0 <= k < demands.len() && k < ans.offsets@.len()
-                    && breaks(pre, #[trigger] demands[k], ans.offsets@[k]) ==> refused > 0,
+                0 <= k < ctx.1.len() && k < ctx.0.offsets@.len()
+                    && breaks(ctx.2, #[trigger] ctx.1[k], ctx.0.offsets@[k]) ==> refused > 0,
         ensures
             final(self).wf(),
-            spec_take(pre, final(self).view(), Input::Answered(ans)),
+            spec_take(ctx.2, final(self).view(), Input::Answered(ctx.0)),
     {
+        let ghost ans = ctx.0;
+        let ghost demands = ctx.1;
+        let ghost pre = ctx.2;
         let ghost c = self.view();
         let mut dealloc_pages: Vec<Page> = Vec::new();
         let mut ci: usize = 0;
@@ -720,10 +719,8 @@ impl Arenas {
                                 if let Some((block, align, qa)) = self.check_move(src, to) {
                                     if block == d.block && !self.is_fixed(block) {
                                         self.start_publish_move(
-                                            src,
-                                            dst,
-                                            block,
-                                            align,
+                                            (src, dst),
+                                            (block, align),
                                             qa,
                                             false,
                                             &mut move_fixed,
@@ -734,10 +731,8 @@ impl Arenas {
                                 } else if let Some(qa) = self.check_external_publish(src, d, o) {
                                     if !self.is_fixed(d.block) {
                                         self.start_publish_move(
-                                            src,
-                                            dst,
-                                            d.block,
-                                            d.align,
+                                            (src, dst),
+                                            (d.block, d.align),
                                             qa,
                                             true,
                                             &mut move_fixed,
@@ -776,13 +771,11 @@ impl Arenas {
             x = x + 1;
         }
         self.finish_answered_publish(
-            Ghost(ans),
-            Ghost(demands@),
+            Ghost((ans, demands@, pre)),
             move_fixed,
             candidates_dealloc,
             unplaced,
             refused,
-            Ghost(pre),
         );
     }
 
