@@ -590,7 +590,8 @@ impl Slot {
         mut acquire_context: impl FnMut(
             DeviceId,
             bool,
-        ) -> Result<(Arc<Session>, u64, u64, u64), (String, bool)>,
+        )
+            -> Result<(Arc<Session>, u64, u64, u64), (String, bool)>,
     ) -> Result<Arc<Session>, String> {
         const INITIAL_RECLAIM_BYTES: u64 = 256 << 20;
         const MAX_OOM_ATTEMPTS: usize = 6;
