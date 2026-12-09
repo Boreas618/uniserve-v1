@@ -112,7 +112,7 @@ impl Scheduler {
     /// Starts either a full pre-copy (`PrecopyReply::Run`) or a demand-only probe
     /// (`PrecopyReply::Demand`), cancelling any superseded pre-copy first.
     fn begin_precopy(&mut self, reply: PrecopyReply) {
-        if let Some(earlier) = self.precopy.take() {
+        if let Some(earlier) = self.handoff.precopy.take() {
             self.release_importing_holders();
             match earlier.reply {
                 PrecopyReply::Run(tx) => {
@@ -125,7 +125,7 @@ impl Scheduler {
         }
         let now = self.clock.now();
         self.pair.submit(runtime::Request::Owners);
-        self.precopy = Some(Precopy {
+        self.handoff.precopy = Some(Precopy {
             reply,
             began: now,
             round: 0,
@@ -156,13 +156,14 @@ impl Scheduler {
 
     /// When the active pre-copy round times out, for the scheduler loop's wake-up.
     pub(in crate::scheduler) fn precopy_due(&self) -> Option<Instant> {
-        self.precopy.as_ref().map(Precopy::deadline)
+        self.handoff.precopy.as_ref().map(Precopy::deadline)
     }
 
     /// Detaches any pre-copy holder whose round import is still in flight so an aborted or timed
     /// out pre-copy leaks neither temporary owners nor `groups[home].held` slots.
     fn release_importing_holders(&mut self) {
         let in_flight: Vec<(u32, u64)> = self
+            .handoff
             .holders
             .iter()
             .filter(|(_, holder)| !holder.importing.is_empty())
@@ -178,13 +179,14 @@ impl Scheduler {
     pub(in crate::scheduler) fn expire_precopy(&mut self) {
         let now = self.clock.now();
         let expired = self
+            .handoff
             .precopy
             .as_ref()
             .is_some_and(|precopy| now >= precopy.deadline());
         if !expired {
             return;
         }
-        let Some(precopy) = self.precopy.take() else {
+        let Some(precopy) = self.handoff.precopy.take() else {
             return;
         };
         let elapsed_ms = now.saturating_duration_since(precopy.began).as_millis() as u64;
@@ -231,6 +233,7 @@ impl Scheduler {
             .map(|(session, owner, ..)| (*session, owner.0))
             .collect();
         let gone: Vec<(u32, u64)> = self
+            .handoff
             .holders
             .keys()
             .filter(|lender| !listed.contains(lender))
@@ -245,10 +248,11 @@ impl Scheduler {
             // An overwritten class's value moves at the switch: its live page is written by
             // every step, and the checkpoints the admission would map are not read by a request
             // that imports its state.
-            if self.overwritten.contains(&class) || !self.contexts.contains(&class) {
+            if self.arenas.overwritten.contains(&class) || !self.arenas.contexts.contains(&class) {
                 continue;
             }
             let held = self
+                .handoff
                 .holders
                 .get(&(session, owner.0))
                 .and_then(|holder| holder.held.get(&class));
@@ -266,7 +270,7 @@ impl Scheduler {
     /// runs do not fit in the target arena's remaining free bytes so pre-copy never triggers
     /// doomed `Shortage` round-trips when `rw` is still small before the switch.
     fn import_missing(&mut self, missing: Missing) {
-        let Some(&transport) = self.transports.first() else {
+        let Some(&transport) = self.handoff.transports.first() else {
             tracing::warn!("the Storage Server states no transport: nothing is pre-copied");
             return;
         };
@@ -274,9 +278,9 @@ impl Scheduler {
         // Seed Round 0 with a single holder when multiple predecessor owners are listed so the
         // pool populates session-scoped `imported_sources` on its completion before Round 1
         // submits the remaining holders for zero-copy shared-prefix deduplication.
-        let seed_only = self.holders.is_empty() && missing.len() > 1;
+        let seed_only = self.handoff.holders.is_empty() && missing.len() > 1;
         for ((session, lent), runs) in missing {
-            let home = match self.holders.get(&(session, lent)) {
+            let home = match self.handoff.holders.get(&(session, lent)) {
                 Some(holder) => holder.home,
                 None => match self.holder_home() {
                     Some(home) => home,
@@ -306,12 +310,12 @@ impl Scheduler {
             for (arena, bytes) in needs {
                 *reserved.entry(arena).or_insert(0) += bytes;
             }
-            if !self.holders.contains_key(&(session, lent)) {
+            if !self.handoff.holders.contains_key(&(session, lent)) {
                 let owner = self.alloc_owner();
                 let group = self.groups[home].id();
                 self.groups[home].held += 1;
                 self.pair.submit(runtime::Request::Attach { owner, group });
-                self.holders.insert(
+                self.handoff.holders.insert(
                     (session, lent),
                     Holder {
                         owner,
@@ -321,7 +325,7 @@ impl Scheduler {
                     },
                 );
             }
-            let Some(holder) = self.holders.get_mut(&(session, lent)) else {
+            let Some(holder) = self.handoff.holders.get_mut(&(session, lent)) else {
                 continue;
             };
             holder.importing.clone_from(&runs);
@@ -346,7 +350,8 @@ impl Scheduler {
 
     /// The bytes every holder holds, in this session's representation.
     fn held_bytes(&self) -> u64 {
-        self.holders
+        self.handoff
+            .holders
             .values()
             .flat_map(|holder| holder.held.iter())
             .map(|(&class, positions)| positions.len() as u64 * self.class_block_bytes(class))
@@ -363,8 +368,8 @@ impl Scheduler {
     /// Detaches the holder of the lent `(session, owner)`: its group takes another owner once the
     /// pool answered the detach.
     fn release_holder(&mut self, lender: (u32, u64)) {
-        if let Some(holder) = self.holders.remove(&lender) {
-            self.detaching.insert(holder.owner, holder.home);
+        if let Some(holder) = self.handoff.holders.remove(&lender) {
+            self.exec.detaching.insert(holder.owner, holder.home);
             self.pair.submit(runtime::Request::Detach {
                 owner: holder.owner,
                 after: Vec::new(),
@@ -377,14 +382,14 @@ impl Scheduler {
     /// predecessor's drain that can still import has arrived by then, and a holder left copied a
     /// request that finished before the drain.
     pub(in crate::scheduler) fn release_stale_holders(&mut self) {
-        let Some(until) = self.holders_until else {
+        let Some(until) = self.handoff.holders_until else {
             return;
         };
         if self.clock.now() < until {
             return;
         }
-        self.holders_until = None;
-        let lenders: Vec<(u32, u64)> = self.holders.keys().copied().collect();
+        self.handoff.holders_until = None;
+        let lenders: Vec<(u32, u64)> = self.handoff.holders.keys().copied().collect();
         if !lenders.is_empty() {
             tracing::info!(
                 holders = lenders.len(),
@@ -399,7 +404,7 @@ impl Scheduler {
     /// The pool's answer to an `Owners` listing: computes what each running owner lacks and
     /// submits the round's holder imports, or ends the pre-copy once converged or refused.
     pub(super) fn owners_answered(&mut self, completion: Completion) {
-        let Some(mut precopy) = self.precopy.take() else {
+        let Some(mut precopy) = self.handoff.precopy.take() else {
             return;
         };
         let runs = match completion {
@@ -447,6 +452,7 @@ impl Scheduler {
                     let free = capacity.saturating_sub(held);
                     let deficit = needed.saturating_sub(free);
                     let region_num = self
+                        .arenas
                         .region_numbers
                         .get(usize::from(region))
                         .copied()
@@ -493,6 +499,7 @@ impl Scheduler {
         let before = self.held_bytes();
         self.import_missing(missing);
         if self
+            .handoff
             .holders
             .values()
             .all(|holder| holder.importing.is_empty())
@@ -515,12 +522,13 @@ impl Scheduler {
             stated,
             before,
         };
-        self.precopy = Some(precopy);
+        self.handoff.precopy = Some(precopy);
     }
 
     /// Whether `owner` is a holder whose import is under way.
     pub(super) fn holder_importing(&self, owner: OwnerId) -> bool {
-        self.holders
+        self.handoff
+            .holders
             .values()
             .any(|holder| holder.owner == owner && !holder.importing.is_empty())
     }
@@ -530,6 +538,7 @@ impl Scheduler {
     /// pre-copy round is answered, starts the next round or ends the pre-copy at [`ROUNDS`].
     pub(super) fn holder_imported(&mut self, owner: OwnerId, completion: &Completion) {
         let Some(holder) = self
+            .handoff
             .holders
             .values_mut()
             .find(|holder| holder.owner == owner)
@@ -554,16 +563,17 @@ impl Scheduler {
         }
 
         let round_done = matches!(
-            self.precopy.as_ref().map(|precopy| &precopy.phase),
+            self.handoff.precopy.as_ref().map(|precopy| &precopy.phase),
             Some(Phase::Importing { .. })
         ) && self
+            .handoff
             .holders
             .values()
             .all(|holder| holder.importing.is_empty());
         if !round_done {
             return;
         }
-        let Some(mut precopy) = self.precopy.take() else {
+        let Some(mut precopy) = self.handoff.precopy.take() else {
             return;
         };
         let Phase::Importing {
@@ -601,7 +611,7 @@ impl Scheduler {
         precopy.phase = Phase::Listing {
             deadline: now + ROUND_WAIT,
         };
-        self.precopy = Some(precopy);
+        self.handoff.precopy = Some(precopy);
     }
 
     /// The holder of the owner `lend` names, taken for the continuation that arrives with that
@@ -612,16 +622,16 @@ impl Scheduler {
         if !self.lent_here(lend) {
             return None;
         }
-        self.holders.remove(&(lend.session, lend.owner))
+        self.handoff.holders.remove(&(lend.session, lend.owner))
     }
 
     /// Releases the positions the continuation's owner `owner` holds from the holder it took,
     /// once its import failed: the request then computes its prompt from position 0, and its
     /// steps' `Grow`s, which follow these releases on the queue pair, place those positions anew.
     pub(super) fn release_adopted(&mut self, owner: OwnerId) {
-        self.in_place.remove(&owner);
-        self.adoptions_done.remove(&owner);
-        let Some(held) = self.adopted.remove(&owner) else {
+        self.handoff.in_place.remove(&owner);
+        self.handoff.adoptions_done.remove(&owner);
+        let Some(held) = self.handoff.adopted.remove(&owner) else {
             return;
         };
         for (class, positions) in held {

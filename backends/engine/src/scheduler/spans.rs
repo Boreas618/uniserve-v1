@@ -7,13 +7,12 @@
 //! The driver calls these at the points it performs (`super::serving`); a request nothing traces
 //! (trace id 0, such as a warm-up request) records nothing.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
-use proto::request::RequestId;
 use service::span::{self, Stage};
 
 use super::entry::Entry;
+use super::requests::RequestRegistry;
 use crate::batch::ScheduleOutput;
 
 /// The request of `entry` leaves the waiting queue for a group's slot: its admission begins.
@@ -95,10 +94,10 @@ pub(super) fn answered(question: u64, demands: &[storage::runtime::Demand], read
 /// `batch` was formed from `began` (nanoseconds of [`span::now`]) until now, of the requests
 /// `cache` holds: its formation, and a membership record of each traced request in it, which a
 /// reader joins to the formation by the batch's id (`span::spans`).
-pub(super) fn formed(batch: &ScheduleOutput, began: u64, cache: &HashMap<RequestId, Entry>) {
+pub(super) fn formed(batch: &ScheduleOutput, began: u64, requests: &RequestRegistry) {
     let id = batch.id.0;
     for request in &batch.requests {
-        let trace = cache.get(request).map_or(0, |entry| entry.input.trace);
+        let trace = requests.get(request).map_or(0, |entry| entry.input.trace);
         if trace != 0 {
             span::member(trace, id);
         }

@@ -40,6 +40,16 @@ enum Entry {
     Ready(Option<Chained>),
 }
 
+/// Immutable prompt-hashing inputs passed to [`Chains::hash`].
+pub(super) struct HashJob {
+    pub(super) id: RequestId,
+    pub(super) salt: Vec<u8>,
+    pub(super) prompt: Vec<u32>,
+    pub(super) block_size: usize,
+    pub(super) version: usize,
+    pub(super) decls: Arc<[ContextDecl]>,
+}
+
 /// The chains of the waiting requests, hashed or under way.
 pub(super) struct Chains {
     jobs: Option<crossbeam_channel::Sender<Job>>,
@@ -128,22 +138,17 @@ impl Chains {
         }
     }
 
-    /// Hashes the chain of request `id`'s prompt `prompt` (with no input) under `salt`, in
-    /// blocks of `block_size` positions, and the digests of its blocks in each context of
-    /// `decls` that appends, as the machine's declaration `version` keys them. The chains of
-    /// requests `held` no longer names are cancelled and dropped first, so a request that ended
-    /// before its admission leaves nothing behind.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn hash(
-        &mut self,
-        id: RequestId,
-        salt: Vec<u8>,
-        prompt: Vec<u32>,
-        block_size: usize,
-        version: usize,
-        decls: Arc<[ContextDecl]>,
-        held: impl Fn(&RequestId) -> bool,
-    ) {
+    /// Hashes the prompt chain described by `request`, cancelling and dropping any pending hashes
+    /// for requests `held` no longer names so ended requests leave nothing behind.
+    pub(super) fn hash(&mut self, request: HashJob, held: impl Fn(&RequestId) -> bool) {
+        let HashJob {
+            id,
+            salt,
+            prompt,
+            block_size,
+            version,
+            decls,
+        } = request;
         self.pending.retain(|existing, entry| {
             if held(existing) {
                 true
@@ -251,7 +256,7 @@ mod tests {
     use hlse_core::contexts::{ContextDecl, Kind};
     use proto::request::RequestId;
 
-    use super::{Chains, threads};
+    use super::{Chains, HashJob, threads};
 
     #[test]
     fn hashing_takes_the_cpus_the_dedicated_threads_leave_shared_among_the_schedulers() {
@@ -268,12 +273,14 @@ mod tests {
         let decls: Arc<[ContextDecl]> = vec![ContextDecl::new("kv", Kind::Append, 0, true)].into();
         let req = RequestId(7);
         chains.hash(
-            req,
-            vec![1, 2, 3],
-            vec![10, 20, 30, 40],
-            2,
-            1,
-            Arc::clone(&decls),
+            HashJob {
+                id: req,
+                salt: vec![1, 2, 3],
+                prompt: vec![10, 20, 30, 40],
+                block_size: 2,
+                version: 1,
+                decls: Arc::clone(&decls),
+            },
             |_| true,
         );
 
@@ -289,7 +296,17 @@ mod tests {
 
         // Cancel drops the pending entry cleanly; Drop joins worker threads.
         let cancelled = RequestId(8);
-        chains.hash(cancelled, vec![4, 5, 6], vec![1; 64], 2, 1, decls, |_| true);
+        chains.hash(
+            HashJob {
+                id: cancelled,
+                salt: vec![4, 5, 6],
+                prompt: vec![1; 64],
+                block_size: 2,
+                version: 1,
+                decls,
+            },
+            |_| true,
+        );
         chains.cancel(cancelled);
         assert!(!chains.is_hashing(cancelled));
         assert!(chains.try_take(cancelled).is_none());

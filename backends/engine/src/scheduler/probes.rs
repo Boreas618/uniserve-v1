@@ -34,7 +34,8 @@ const RUN: &str = "Runner::run";
 impl Scheduler {
     /// Whether a probe attached to `Schedule::pick`: the step then records its decision's span.
     pub(super) fn picks_observed(&self) -> bool {
-        self.probing
+        self.obs
+            .probing
             .as_ref()
             .is_some_and(|probing| probing.attached(PICK))
     }
@@ -45,24 +46,24 @@ impl Scheduler {
     pub(super) fn close_pick(&self, start: u64) {
         let end = registry::clock::now();
         let view = |id: &RequestId| {
-            let entry = self.cache.get(id)?;
-            let group = self.homes.get(id).copied();
+            let entry = self.requests.get(id)?;
+            let group = self.requests.homes.get(id).copied();
             Some((
                 View::new(ViewId(id.0), group),
                 self.record(*id, entry, None),
             ))
         };
-        let mut held: Vec<RequestId> = self.homes.keys().copied().collect();
+        let mut held: Vec<RequestId> = self.requests.homes.keys().copied().collect();
         held.sort_unstable();
         let running: Vec<(View, Record)> = held.iter().filter_map(view).collect();
-        let waiting: Vec<(View, Record)> = self.waiting.iter().filter_map(view).collect();
+        let waiting: Vec<(View, Record)> = self.requests.waiting.iter().filter_map(view).collect();
         let groups = self
             .groups
             .iter()
             .map(|group| Group::new(usize::from(group.id().0), 0, Vec::new()))
             .collect();
 
-        let mut closed = Closed::new(Function::new(PICK, false), start, end, self.step);
+        let mut closed = Closed::new(Function::new(PICK, false), start, end, self.exec.step);
         closed.records = running
             .iter()
             .chain(&waiting)
@@ -74,7 +75,7 @@ impl Scheduler {
             groups,
             At::from_nanos(start),
         ));
-        if let Some(probing) = &self.probing {
+        if let Some(probing) = &self.obs.probing {
             probing.close(closed);
         }
     }
@@ -82,7 +83,7 @@ impl Scheduler {
     /// Closes the span of `batch`'s execution, which `output` ended now: from its submission, its
     /// output's roundtrip before now, to now, with the batch's work.
     pub(super) fn close_run(&self, batch: &ScheduleOutput, output: &BatchOutput) {
-        let Some(probing) = &self.probing else {
+        let Some(probing) = &self.obs.probing else {
             return;
         };
         if !probing.attached(RUN) {
@@ -126,7 +127,7 @@ impl Scheduler {
             .iter()
             .enumerate()
             .filter_map(|(index, id)| {
-                let entry = self.cache.get(id)?;
+                let entry = self.requests.get(id)?;
                 let emitted = output.calls.get(index).and_then(|call| {
                     (call.status == CallStatus::Ok && !call.tokens.is_empty())
                         .then_some((end, u32::try_from(call.tokens.len()).unwrap_or(u32::MAX)))
@@ -145,8 +146,9 @@ impl Scheduler {
     /// What the base records of request `id`, as a probe reads it: its clocks from its entry, its
     /// counts from the machine's view of it, with `newly_emitted` tokens at that instant.
     fn record(&self, id: RequestId, entry: &Entry, newly_emitted: Option<(u64, u32)>) -> Record {
-        let arrived = registry::clock::at(entry.arrival);
+        let arrived = registry::clock::at(entry.timing.arrival);
         let admitted = entry
+            .timing
             .admitted
             .map_or(arrived, |at| registry::clock::at(at).max(arrived));
         let view = self.serving.view(id.0);
@@ -154,7 +156,7 @@ impl Scheduler {
         let generated = view.map_or(0, |view| count(view.generated));
         let (emitted_at, added) = match newly_emitted {
             Some((at, tokens)) => (at.max(admitted), tokens),
-            None => (registry::clock::at(entry.emitted).max(arrived), 0),
+            None => (registry::clock::at(entry.timing.emitted).max(arrived), 0),
         };
         Record {
             id: id.0,
@@ -252,8 +254,9 @@ impl Scheduler {
     /// `kv_events_config.endpoint` and a probe attached to `kv.block_event`, so a deployment
     /// that asks for no KV events spends nothing on them.
     pub(super) fn block_events_observed(&self) -> bool {
-        self.kv_events.is_some()
+        self.blocks.kv_events.is_some()
             && self
+                .obs
                 .probing
                 .as_ref()
                 .is_some_and(|probing| probing.attached(crate::probes::BLOCK_EVENT))
@@ -261,7 +264,7 @@ impl Scheduler {
 
     /// Closes the span of `event`, now.
     pub(super) fn close_block_event(&self, event: &BlockEvent) {
-        let Some(probing) = &self.probing else {
+        let Some(probing) = &self.obs.probing else {
             return;
         };
         let now = registry::clock::now();
@@ -269,9 +272,9 @@ impl Scheduler {
             Function::new(crate::probes::BLOCK_EVENT, false),
             now,
             now,
-            self.step,
+            self.exec.step,
         );
-        closed.record = event.record(self.ordinal, self.kv_events.as_ref());
+        closed.record = event.record(self.policy.ordinal, self.blocks.kv_events.as_ref());
         probing.close(closed);
     }
 }

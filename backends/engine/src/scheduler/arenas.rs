@@ -1,0 +1,725 @@
+//! Context layout metadata, arena sizing, dual-arena expansion policy, mapped-segment ceilings,
+//! and resize/bound tracking.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Sender;
+use hlse_core::Machine as _;
+use hlse_core::buffer_pool::expand::{low_watermark_units, steady_rw_headroom_units};
+use hlse_core::buffer_pool::{DualExpandPolicy, ExpandInput, ExpandOutput};
+use storage::runtime;
+
+use super::allocator::Allocator;
+use super::lifecycle::DRAIN_TICK;
+use super::serving::Bound;
+use super::types::Output;
+use super::{Scheduler, WorkerGroup};
+
+/// Maximum number of `Request::Lease` + `Request::Resize` retries when the buffer pool refuses a
+/// `Resize` with `Cause::Class` (transient lease contention on a shared region during promotion).
+pub(super) const MAX_RESIZE_LEASE_RETRIES: u8 = 4;
+
+/// What the `Resized` of a `Resize` the scheduler submitted is owed to.
+pub(super) enum Owed {
+    /// A `Message::Resize`'s reply: the units the arena reached; with the bytes the resize asked
+    /// for, past which, and past the bytes the allocator was given, a shrink the pool took short
+    /// holds the allocator (`Scheduler::hold_shrink`).
+    Reply(Sender<u32>, u64),
+    /// A shrinking drain's give-back or final shrink (`Scheduler::give_back`), carrying the
+    /// target bytes requested so a shrink (`asked < given`) triggers `Scheduler::relist_shrunk`.
+    Drain { asked: u64 },
+    /// A bound's shrink toward it (`Scheduler::approach_bounds`); `evicts` when cached blocks
+    /// lay past the bound as it was asked, which the shrink evicts.
+    Bound { evicts: bool },
+}
+
+/// An unanswered `Request::Resize` submitted to the buffer pool, tracked in submission FIFO order.
+pub(super) struct PendingResize {
+    pub(super) arena: u32,
+    pub(super) bytes: u64,
+    pub(super) retries: u8,
+    pub(super) owed: Owed,
+}
+
+/// Owns the session's context/region layout metadata, mapped-segment ceilings, dual-arena
+/// expansion state machine, in-flight resizes, and active shrink bounds.
+pub(super) struct ArenaState {
+    /// The session layout's classes.
+    pub(super) layout_classes: Vec<runtime::Class>,
+    /// The context class of each of the model's contexts, by declaration index.
+    pub(super) contexts: Vec<u8>,
+    /// The classes of the overwritten contexts.
+    pub(super) overwritten: Vec<u8>,
+    /// The sliding window of each context, in positions (0 for full contexts).
+    pub(super) windows: Vec<usize>,
+    /// The positions of a block of the appended contexts.
+    pub(super) block_size: usize,
+    /// The medium of each region of the session, by its position in the session layout.
+    pub(super) layout_regions: Vec<runtime::Medium>,
+    /// The number the buffer pool gave each region of the session layout.
+    pub(super) region_numbers: Vec<u8>,
+    /// The part bytes of each region, by number: what a region's units are stated in.
+    pub(super) part_bytes: HashMap<u32, u64>,
+    /// The bytes each region's numbering spans, by number (`limit - reserved` units of its part
+    /// bytes): the most its arena ever holds in this epoch.
+    pub(super) numbered_bytes: HashMap<u32, u64>,
+    /// Physical rank-mapped byte ceiling per segmented device KV arena.
+    pub(super) mapped_limit: HashMap<u32, u64>,
+    /// Next wall-clock retry for an active `hold_shrink` bound whose arena still exceeds
+    /// `mapped_limit`.
+    pub(super) mapped_shrink_retry_at: Option<Instant>,
+    /// Active session count per region number reported via `Message::RegionSessions`.
+    pub(super) region_sessions: HashMap<u32, u32>,
+    /// Bytes each arena with growth outstanding reaches through it (`Message::Growing`).
+    pub(super) growth: HashMap<u32, u64>,
+    /// Verified dual-arena expansion policy (`[MutableArena, ImmutableArena]`).
+    pub(super) expand: DualExpandPolicy,
+    /// Exact most-recent unsatisfied byte demand observed for each writable dual-arena (`kv_rw`).
+    pub(super) rw_shortage_bytes: HashMap<u32, u64>,
+    /// Each `Resize` the pool has not answered, in submission FIFO order.
+    pub(super) resizing: Vec<PendingResize>,
+    /// Bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
+    pub(super) bounds: Vec<Bound>,
+}
+
+/// Derived context-class declarations passed from [`super::group::declarations`] into
+/// [`ArenaState::from_layout`].
+pub(super) struct ContextDecls {
+    pub(super) contexts: Vec<u8>,
+    pub(super) overwritten: Vec<u8>,
+    pub(super) windows: Vec<usize>,
+    pub(super) block_size: usize,
+}
+
+impl ArenaState {
+    /// Derives arena capacities, mapped-segment ceilings, and dual-arena expansion pairs from the
+    /// opened session layout and worker groups, configuring `allocator`'s mapped limits in lockstep.
+    pub(super) fn from_layout(
+        layout: &runtime::Open,
+        opened: &runtime::Opened,
+        workers: &[WorkerGroup],
+        decls: ContextDecls,
+        region_numbers: Vec<u8>,
+        allocator: &mut Allocator,
+    ) -> Self {
+        let ContextDecls {
+            contexts,
+            overwritten,
+            windows,
+            block_size,
+        } = decls;
+        let number = |region: u8| {
+            u32::from(
+                region_numbers
+                    .get(usize::from(region))
+                    .copied()
+                    .unwrap_or(region),
+            )
+        };
+        let part_bytes: HashMap<u32, u64> = layout
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| (number(index as u8), region.part_bytes))
+            .collect();
+        let numbered_bytes = layout
+            .regions
+            .iter()
+            .enumerate()
+            .map(|(index, region)| {
+                let units = region.limit.saturating_sub(region.reserved);
+                (
+                    number(index as u8),
+                    u64::from(units).saturating_mul(region.part_bytes),
+                )
+            })
+            .collect();
+        let mut mapped_limit = HashMap::new();
+        for (index, region) in layout.regions.iter().enumerate() {
+            if region.tier != runtime::Medium::Device {
+                continue;
+            }
+            let Some(segs) = opened.segments.get(index) else {
+                continue;
+            };
+            if segs.is_empty() {
+                continue;
+            }
+            let mapped_units = segs
+                .iter()
+                .map(|&(_, first, units)| first.saturating_add(units))
+                .max()
+                .unwrap_or(0)
+                .saturating_sub(region.reserved);
+            let bytes = u64::from(mapped_units).saturating_mul(region.part_bytes);
+            let arena = number(index as u8);
+            mapped_limit.insert(arena, bytes);
+            allocator.set_mapped_limit(arena, bytes);
+        }
+        let mut expand = DualExpandPolicy::new();
+        for group in workers {
+            for &class in &contexts {
+                let regs = group.regions(class);
+                if regs.len() == 2 {
+                    let rw = number(regs[0]);
+                    let ro = number(regs[1]);
+                    if rw != ro && expand.dual_pair(rw).is_none() && expand.dual_pair(ro).is_none()
+                    {
+                        let rw_part = part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+                        let ro_part = part_bytes.get(&ro).copied().unwrap_or(0).max(1);
+                        let rw_mapped =
+                            u32::try_from(allocator.bytes(rw) / rw_part).unwrap_or(u32::MAX);
+                        let ro_mapped =
+                            u32::try_from(allocator.bytes(ro) / ro_part).unwrap_or(u32::MAX);
+                        let pool_units = rw_mapped.saturating_add(ro_mapped);
+                        expand.take(ExpandInput::RegisterPair {
+                            rw_arena: rw,
+                            ro_arena: ro,
+                            rw_mapped,
+                            ro_mapped,
+                            pool_units,
+                        });
+                        while expand.next().is_some() {}
+                    }
+                }
+            }
+        }
+        Self {
+            layout_classes: layout.classes.clone(),
+            contexts,
+            overwritten,
+            windows,
+            block_size,
+            layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
+            region_numbers,
+            part_bytes,
+            numbered_bytes,
+            mapped_limit,
+            mapped_shrink_retry_at: None,
+            region_sessions: HashMap::new(),
+            growth: HashMap::new(),
+            expand,
+            rw_shortage_bytes: HashMap::new(),
+            resizing: Vec::new(),
+            bounds: Vec::new(),
+        }
+    }
+
+    /// The arena the buffer pool numbers layout region `region`.
+    pub(super) fn arena(&self, region: u8) -> u32 {
+        u32::from(
+            self.region_numbers
+                .get(usize::from(region))
+                .copied()
+                .unwrap_or(region),
+        )
+    }
+
+    /// Active session count sharing `arena`, defaulting to `1` (unshared) when unreported.
+    pub(super) fn region_sessions(&self, arena: u32) -> u32 {
+        self.region_sessions.get(&arena).copied().unwrap_or(1)
+    }
+
+    /// Whether a `Resize` of `arena` is still unanswered.
+    pub(super) fn is_resizing(&self, arena: u32) -> bool {
+        self.resizing.iter().any(|entry| entry.arena == arena)
+    }
+
+    /// Feeds one control input into the verified [`DualExpandPolicy`] and drains any refusal
+    /// diagnostics.
+    pub(super) fn expand_take(&mut self, input: ExpandInput) {
+        self.expand.take(input);
+        while self.expand.next().is_some() {}
+    }
+
+    /// Reduces recorded unsatisfied writable-arena demand after `arena` grows by `gained` bytes.
+    pub(super) fn consume_rw_shortage_gain(&mut self, arena: u32, gained: u64) {
+        if let Some(shortage) = self.rw_shortage_bytes.get_mut(&arena) {
+            *shortage = shortage.saturating_sub(gained);
+            if *shortage == 0 {
+                self.rw_shortage_bytes.remove(&arena);
+            }
+        }
+    }
+}
+
+impl Scheduler {
+    /// The arenas the scheduler's groups take context pages from, by number, each once.
+    pub(super) fn context_arenas(&self) -> Vec<u32> {
+        let mut arenas: Vec<u32> = Vec::new();
+        for group in &self.groups {
+            for &class in &self.arenas.contexts {
+                for &region in group.regions(class) {
+                    let arena = self.arena(region);
+                    if !arenas.contains(&arena) {
+                        arenas.push(arena);
+                    }
+                }
+            }
+        }
+        arenas
+    }
+
+    /// Feeds one control input into the verified [`DualExpandPolicy`] and drains any refusal
+    /// diagnostics.
+    pub(in crate::scheduler) fn expand_take(&mut self, input: ExpandInput) {
+        self.arenas.expand_take(input);
+    }
+
+    /// Sets [`DualExpandPolicy`]'s physical pool capacity to `rw_mapped + ro_mapped + free_units`
+    /// using the scheduler's authoritative `BufferPool`-reached arena extents, eliminating phantom
+    /// `free_units` whenever `DualPool` holds mapped segments past a peer-capped region extent.
+    pub(super) fn sync_free_pool(&mut self, region: u8, free_units: u32) {
+        let Some((rw, ro)) = self.dual_pair(u32::from(region)) else {
+            return;
+        };
+        let rw_part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let ro_part = self.arenas.part_bytes.get(&ro).copied().unwrap_or(0).max(1);
+        let rw_mapped = u32::try_from(self.allocator.bytes(rw) / rw_part).unwrap_or(u32::MAX);
+        let ro_mapped = u32::try_from(self.allocator.bytes(ro) / ro_part).unwrap_or(u32::MAX);
+        let pool_units = rw_mapped
+            .saturating_add(ro_mapped)
+            .saturating_add(free_units);
+        self.expand_take(ExpandInput::SetPoolCapacity {
+            rw_arena: rw,
+            pool_units,
+        });
+    }
+
+    /// Deterministic wake event: pages or cached blocks were freed/unheld in `arena`, clearing
+    /// its pinned-donor bit inside [`DualExpandPolicy`] without wall-clock timers.
+    pub(in crate::scheduler) fn expand_donor_freed(&mut self, arena: u32) {
+        self.expand_take(ExpandInput::DonorFreed { arena });
+    }
+
+    /// Returns `Some((rw, ro))` when `arena` is either half of a dual-arena context class
+    /// (`[rw, ro]`) on any worker group of this scheduler, or `None` for single-arena classes.
+    pub(in crate::scheduler) fn dual_pair(&self, arena: u32) -> Option<(u32, u32)> {
+        self.arenas.expand.dual_pair(arena)
+    }
+
+    /// Joint `(held_bytes, capacity_bytes)` across `arena` and its dual-arena partner (if any),
+    /// including unmapped segments held in the shared physical pool.
+    pub(in crate::scheduler) fn joint_usage(&self, arena: u32) -> (u64, u64) {
+        let Some((rw, ro)) = self.dual_pair(arena) else {
+            return self.allocator.usage(arena);
+        };
+        let (rw_held, rw_size) = self.allocator.usage(rw);
+        let (ro_held, ro_size) = self.allocator.usage(ro);
+        let mapped = rw_size.saturating_add(ro_size);
+        let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let total = self
+            .arenas
+            .expand
+            .pool_units(rw)
+            .map_or(0, |units| u64::from(units).saturating_mul(part))
+            .max(mapped);
+        (rw_held.saturating_add(ro_held), total)
+    }
+
+    /// Unmapped physical bytes remaining in the shared pool of dual-arena pair `(rw, ro)`.
+    pub(in crate::scheduler) fn free_pool_bytes(&self, rw: u32, _ro: u32) -> u64 {
+        let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        u64::from(self.arenas.expand.free_units(rw)).saturating_mul(part)
+    }
+
+    /// Proactive lookahead low-watermark (in bytes) for dual-arena pair keyed by `rw`, computed by
+    /// the verified [`low_watermark_units`] formula.
+    pub(in crate::scheduler) fn dual_low_watermark_bytes(&self, rw: u32) -> u64 {
+        let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let pool_units = self.arenas.expand.pool_units(rw).unwrap_or(0);
+        u64::from(low_watermark_units(pool_units)).saturating_mul(part)
+    }
+
+    /// Steady-state `kv_rw` headroom cushion (in bytes) for dual-arena pair keyed by `rw` when
+    /// `free_pool == 0`, computed by the verified [`steady_rw_headroom_units`] formula.
+    pub(in crate::scheduler) fn dual_steady_rw_headroom_bytes(&self, rw: u32) -> u64 {
+        let part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let pool_units = self.arenas.expand.pool_units(rw).unwrap_or(0);
+        u64::from(steady_rw_headroom_units(pool_units)).saturating_mul(part)
+    }
+
+    /// Delegates dual-arena expansion admission and coarse batch sizing to the verified
+    /// [`DualExpandPolicy`] and emits `Output::ExpandArena` iff it outputs `ExpandOutput::Expand`.
+    pub(in crate::scheduler) fn request_arena_expansion(
+        &mut self,
+        target: u32,
+        missing_bytes: u64,
+        ro_has_reclaimable: bool,
+        rw_reserve_bytes: u64,
+    ) -> bool {
+        // Mutual exclusion with active drain (`NoExpandDuringDrain`), enforced by `core::Serving`.
+        if !self.serving.allows_arena_expansion() {
+            return false;
+        }
+        let Some((rw, _)) = self.dual_pair(target) else {
+            return false;
+        };
+        if target == rw && missing_bytes > 0 {
+            self.arenas
+                .rw_shortage_bytes
+                .entry(rw)
+                .and_modify(|current| *current = (*current).max(missing_bytes))
+                .or_insert(missing_bytes);
+        }
+        let target_part = self
+            .arenas
+            .part_bytes
+            .get(&target)
+            .copied()
+            .unwrap_or(0)
+            .max(1);
+        let missing_units =
+            u32::try_from(missing_bytes.div_ceil(target_part).max(1)).unwrap_or(u32::MAX);
+        let rw_part = self.arenas.part_bytes.get(&rw).copied().unwrap_or(0).max(1);
+        let (rw_held, _) = self.allocator.usage(rw);
+        let rw_held_units = u32::try_from(rw_held.div_ceil(rw_part)).unwrap_or(u32::MAX);
+        let rw_reserve_units =
+            u32::try_from(rw_reserve_bytes.div_ceil(rw_part)).unwrap_or(u32::MAX);
+
+        self.arenas.expand.take(ExpandInput::RequestExpand {
+            target_arena: target,
+            missing_units,
+            ro_has_reclaimable,
+            rw_held_units,
+            rw_reserve_units,
+        });
+        let mut emitted = false;
+        while let Some(out) = self.arenas.expand.next() {
+            if let ExpandOutput::Expand {
+                target_arena,
+                donor_arena,
+                units,
+                ..
+            } = out
+                && let (Ok(target_u8), Ok(donor_u8)) =
+                    (u8::try_from(target_arena), u8::try_from(donor_arena))
+            {
+                self.emit(Output::ExpandArena {
+                    target: target_u8,
+                    donor: donor_u8,
+                    units,
+                });
+                emitted = true;
+            }
+        }
+        emitted
+    }
+
+    /// The arena the buffer pool numbers the layout's region `region`.
+    pub(super) fn arena(&self, region: u8) -> u32 {
+        self.arenas.arena(region)
+    }
+
+    /// Active session count sharing `arena` (`Message::RegionSessions`), defaulting to `1`
+    /// (unshared) when not yet reported.
+    pub(super) fn region_sessions(&self, arena: u32) -> u32 {
+        self.arenas.region_sessions(arena)
+    }
+
+    /// Whether any segmented device KV arena of `class` currently holds active `BufferPool` bytes
+    /// exceeding what this engine's ranks actually map (`mapped_limit`).
+    pub(super) fn class_exceeds_mapped(&self, class: u8) -> bool {
+        for worker in &self.groups {
+            for &region in worker.regions(class) {
+                if let Some(&num) = self.arenas.region_numbers.get(usize::from(region)) {
+                    let arena = u32::from(num);
+                    if self
+                        .arenas
+                        .mapped_limit
+                        .get(&arena)
+                        .is_some_and(|&limit| self.allocator.bytes(arena) > limit)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Periodically retries an active `hold_shrink` bound whose shared arena still exceeds this
+    /// engine's `mapped_limit`.
+    pub(super) fn retry_mapped_shrink(&mut self) {
+        const MAPPED_SHRINK_RETRY: Duration = Duration::from_millis(50);
+
+        let needs_shrink = !self.arenas.bounds.is_empty()
+            && self
+                .arenas
+                .mapped_limit
+                .iter()
+                .any(|(&arena, &lim)| self.allocator.bytes(arena) > lim);
+        if !needs_shrink {
+            self.arenas.mapped_shrink_retry_at = None;
+            return;
+        }
+        let now = self.clock.now();
+        match self.arenas.mapped_shrink_retry_at {
+            None => {
+                self.arenas.mapped_shrink_retry_at = Some(now + MAPPED_SHRINK_RETRY);
+                return;
+            }
+            Some(due) if now < due => return,
+            Some(_) => {
+                self.arenas.mapped_shrink_retry_at = Some(now + MAPPED_SHRINK_RETRY);
+            }
+        }
+        self.approach_bounds(None);
+    }
+
+    /// `Resize`: the region's arena takes `units` of its part bytes; the reply is the units it
+    /// reached, at its `Resized`.
+    pub(super) fn resize(&mut self, region: u8, units: u32, reply: Sender<u32>) {
+        let arena = u32::from(region);
+        let part = self.arenas.part_bytes.get(&arena).copied().unwrap_or(0);
+        let bytes = u64::from(units).saturating_mul(part);
+        if let Some(limit) = self.arenas.mapped_limit.get_mut(&arena)
+            && bytes > *limit
+        {
+            *limit = bytes;
+            self.allocator.set_mapped_limit(arena, bytes);
+        }
+        if self.context_arenas().contains(&arena) {
+            self.pair.submit(runtime::Request::Lease { arena });
+        }
+        self.submit_resize(arena, bytes, Owed::Reply(reply, bytes));
+    }
+
+    /// Submits `Resize { arena, bytes }` to the pool, its `Resized` owed to `owed`.
+    pub(super) fn submit_resize(&mut self, arena: u32, bytes: u64, owed: Owed) {
+        self.pair.submit(runtime::Request::Resize { arena, bytes });
+        self.arenas.resizing.push(PendingResize {
+            arena,
+            bytes,
+            retries: 0,
+            owed,
+        });
+        self.expand_take(ExpandInput::SetResizing {
+            arena,
+            resizing: true,
+        });
+    }
+
+    /// Whether a `Resize` of `arena` is still unanswered.
+    pub(super) fn resizing(&self, arena: u32) -> bool {
+        self.arenas.is_resizing(arena)
+    }
+
+    /// Handles `Completion::Refused { cause }` for an in-flight `Request::Resize { arena, bytes }`.
+    pub(super) fn resize_refused(&mut self, arena: u32, bytes: u64, cause: runtime::Cause) {
+        let Some(position) = self
+            .arenas
+            .resizing
+            .iter()
+            .position(|entry| entry.arena == arena)
+        else {
+            tracing::warn!(
+                arena,
+                bytes,
+                ?cause,
+                "the buffer pool refused an untracked Resize request"
+            );
+            return;
+        };
+        let mut pending = self.arenas.resizing.remove(position);
+        let retry_relevant = match &pending.owed {
+            Owed::Reply(..) => true,
+            Owed::Drain { .. } => self
+                .lifecycle
+                .draining
+                .as_ref()
+                .is_some_and(|drain| drain.shrink),
+            Owed::Bound { .. } => self.arenas.bounds.iter().any(|bound| bound.arena == arena),
+        };
+        if cause == runtime::Cause::Class
+            && retry_relevant
+            && self.context_arenas().contains(&arena)
+            && pending.retries < MAX_RESIZE_LEASE_RETRIES
+        {
+            pending.retries += 1;
+            tracing::warn!(
+                arena,
+                bytes,
+                retries = pending.retries,
+                ?cause,
+                "the buffer pool refused a Resize after a lost lease; re-acquiring lease and \
+                 retrying"
+            );
+            self.pair.submit(runtime::Request::Lease { arena });
+            self.pair.submit(runtime::Request::Resize {
+                arena,
+                bytes: pending.bytes,
+            });
+            self.arenas.resizing.push(pending);
+            self.expand_take(ExpandInput::SetResizing {
+                arena,
+                resizing: true,
+            });
+            return;
+        }
+
+        tracing::warn!(
+            arena,
+            bytes,
+            retries = pending.retries,
+            ?cause,
+            "the buffer pool refused a Resize request; settling waiter with current arena units"
+        );
+        let cur_bytes = self.allocator.bytes(arena);
+        let part = self
+            .arenas
+            .part_bytes
+            .get(&arena)
+            .copied()
+            .unwrap_or(0)
+            .max(1);
+        let cur_units = u32::try_from(cur_bytes / part).unwrap_or(u32::MAX);
+        let still_resizing = self.resizing(arena);
+        let was_expanding = self.arenas.expand.is_expanding(arena);
+        self.expand_take(ExpandInput::SetResizing {
+            arena,
+            resizing: still_resizing,
+        });
+        self.expand_take(ExpandInput::CancelInFlight { arena });
+        if was_expanding && !self.arenas.expand.is_expanding(arena) {
+            self.wake_short_imports();
+        }
+        match pending.owed {
+            Owed::Reply(reply, _) => {
+                let _ = reply.send(cur_units);
+            }
+            Owed::Drain { .. } => {
+                if let Some(drain) = self
+                    .lifecycle
+                    .draining
+                    .as_mut()
+                    .filter(|drain| drain.shrink)
+                {
+                    if let Some(pos) = drain.giving.iter().position(|known| *known == arena) {
+                        drain.giving.remove(pos);
+                    } else if let Some(pending_shrink) = drain.shrinking.as_mut()
+                        && pending_shrink.contains(&arena)
+                    {
+                        if !drain.retry_shrink.contains(&arena) {
+                            drain.retry_shrink.push(arena);
+                        }
+                        drain.retry_shrink_at = Some(self.clock.now() + DRAIN_TICK);
+                    }
+                    self.give_back();
+                    self.respond_to_drain();
+                }
+            }
+            Owed::Bound { .. } => {
+                self.bound_resized(arena, cur_bytes);
+            }
+        }
+    }
+
+    /// The `Resized` of the first unanswered `Resize` of `arena`, which takes `bytes`.
+    pub(super) fn resized(&mut self, arena: u32, bytes: u64, given: u64) {
+        let part = self
+            .arenas
+            .part_bytes
+            .get(&arena)
+            .copied()
+            .unwrap_or(0)
+            .max(1);
+        let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
+        let given_units = u32::try_from(given / part).unwrap_or(u32::MAX);
+        let owed = self
+            .arenas
+            .resizing
+            .iter()
+            .position(|entry| entry.arena == arena)
+            .map(|position| self.arenas.resizing.remove(position).owed);
+        let still_resizing = self.resizing(arena);
+        let was_expanding = self.arenas.expand.is_expanding(arena);
+        self.expand_take(ExpandInput::SetResizing {
+            arena,
+            resizing: still_resizing,
+        });
+        self.expand_take(ExpandInput::Resized {
+            arena,
+            units,
+            given_units,
+        });
+        if bytes > given {
+            self.arenas.consume_rw_shortage_gain(arena, bytes - given);
+        }
+        if bytes > given || (was_expanding && !self.arenas.expand.is_expanding(arena)) {
+            self.wake_short_imports();
+        }
+        match owed {
+            Some(Owed::Reply(reply, asked)) => {
+                let _ = reply.send(units);
+                if asked < given
+                    && self.context_arenas().contains(&arena)
+                    && self.has_cached_evictables()
+                {
+                    self.relist_shrunk();
+                }
+                let mapped = self
+                    .arenas
+                    .mapped_limit
+                    .get(&arena)
+                    .copied()
+                    .unwrap_or(u64::MAX);
+                let kept = asked.max(given).min(mapped);
+                if bytes > kept && self.context_arenas().contains(&arena) {
+                    self.hold_shrink(arena, kept);
+                    return;
+                }
+                if asked < given
+                    && bytes <= asked
+                    && let Some(limit) = self.arenas.mapped_limit.get_mut(&arena)
+                    && bytes < *limit
+                {
+                    *limit = bytes;
+                    self.allocator.set_mapped_limit(arena, bytes);
+                }
+            }
+            Some(Owed::Drain { asked }) => {
+                if let Some(drain) = self
+                    .lifecycle
+                    .draining
+                    .as_mut()
+                    .filter(|drain| drain.shrink)
+                {
+                    if let Some(position) = drain.giving.iter().position(|known| *known == arena) {
+                        drain.giving.remove(position);
+                    } else if let Some(pending) = drain.shrinking.as_mut()
+                        && let Some(position) = pending.iter().position(|known| *known == arena)
+                    {
+                        if bytes == 0 {
+                            pending.remove(position);
+                            drain.retry_shrink.retain(|&known| known != arena);
+                            if drain.retry_shrink.is_empty() {
+                                drain.retry_shrink_at = None;
+                            }
+                        } else {
+                            if !drain.retry_shrink.contains(&arena) {
+                                drain.retry_shrink.push(arena);
+                            }
+                            drain.retry_shrink_at = Some(self.clock.now() + DRAIN_TICK);
+                        }
+                    }
+                    if let Ok(region) = u8::try_from(arena) {
+                        self.emit(Output::Shrunk(region, units));
+                    }
+                    self.give_back();
+                    self.respond_to_drain();
+                    if asked < given
+                        && self.lifecycle.draining.is_some()
+                        && self.has_cached_evictables()
+                    {
+                        self.relist_shrunk();
+                    }
+                }
+            }
+            Some(Owed::Bound { evicts: true }) => self.relist_shrunk(),
+            Some(Owed::Bound { evicts: false }) | None => {}
+        }
+        self.bound_resized(arena, bytes);
+    }
+}
