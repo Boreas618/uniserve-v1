@@ -17,14 +17,13 @@ use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity,
     Put, Refusal, TensorAccess,
 };
+use hlse_core::executor::{Rank, Sequencer, Word, merge};
 use hlse_core::fault::{GroupId, RequestId};
 use hlse_core::handles::{Access, Extent, Handles};
 use hlse_core::ledger::Term;
 use hlse_core::registry::{Binding, Registry};
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
-use hlse_core::scheduler::{
-    Budget, Input as SchedInput, Output as SchedOutput, Rank, Scheduler, Sequencer, Word, merge,
-};
+use hlse_core::scheduler::{Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
 use hlse_core::serving::{
     Arrival, End, Event, Input as ServInput, Launch as ServLaunch, Output as ServOutput,
     RowOutcome, Serving,

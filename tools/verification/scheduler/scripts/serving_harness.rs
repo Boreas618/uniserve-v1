@@ -15,7 +15,7 @@ use hlse_core::replay::violate;
 use hlse_core::requests::Stop;
 use hlse_core::scheduler::Budget;
 use hlse_core::serving::{
-    Answer, ArenaRole, Arrival, Input, Output, ReliefCandidate, Serving,
+    Answer, ArenaRole, Arrival, Input, Output, ReliefCandidate, Serving, ShortageContext,
     cache_role_reclaimable, plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
 };
 
@@ -102,17 +102,17 @@ fn check_dual_arena_relief_isolation() {
             waiting_room: true,
         },
     ];
-    let plan = plan_shortage_relief(
-        1,
-        false,
-        ArenaRole::Mutable,
-        ArenaRole::Immutable,
-        &cands,
-        true,
-        false,
-        false,
-        false,
-    );
+    let plan = plan_shortage_relief(&ShortageContext {
+        short_req: 1,
+        short_is_continuation: false,
+        shortage_role: ArenaRole::Mutable,
+        cache_role: ArenaRole::Immutable,
+        candidates: &cands,
+        growing: true,
+        import_deadlock: false,
+        alone: false,
+        returning: false,
+    });
     if plan.evict_cache {
         violate(
             "DualArenaReliefIsolation",

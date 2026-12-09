@@ -1,5 +1,5 @@
 // TLC -> Rust: behaviours of `KvExecutor.tla` (`MC_Executor`) drive the executor's parties
-// (`hlse_core::scheduler::{Sequencer, Rank, merge, Word}`) the way the engine runs them: the
+// (`hlse_core::executor::{Sequencer, Rank, merge, Word}`) the way the engine runs them: the
 // route draws a batch's number from the `Sequencer`, each rank's worker thread launches and ends
 // its numbered jobs on its `Rank` and stamps a release with the rank's last launched batch, a
 // release's stamps over the ranks fold through `merge`, and each rank's ended number is reported
@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hlse_core::replay::{JsonValue, ReplayDriver, StepAction, TraceReplay, TraceStep};
-use hlse_core::scheduler::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
+use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
 
 /// A stamp job's index in the model's `stamps` sequence (from 1).
 type StampId = u64;

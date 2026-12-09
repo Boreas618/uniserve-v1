@@ -658,31 +658,44 @@ pub open spec fn spec_valid_victim(
         && !(alone && candidates[j].request == short_req)
 }
 
-/// Computes the authoritative shortage-relief plan for `short_req`, enforcing:
+/// Inputs describing a shortage episode for [`plan_shortage_relief`].
+#[derive(Clone, Copy, Debug)]
+pub struct ShortageContext<'a> {
+    pub short_req: RequestId,
+    pub short_is_continuation: bool,
+    pub shortage_role: ArenaRole,
+    pub cache_role: ArenaRole,
+    pub candidates: &'a Vec<ReliefCandidate>,
+    pub growing: bool,
+    pub import_deadlock: bool,
+    pub alone: bool,
+    pub returning: bool,
+}
+
+/// Computes the authoritative shortage-relief plan for `ctx.short_req`, enforcing:
 /// - `DualArenaReliefIsolation`: an `rw` (`Mutable`) shortage never evicts or credits `ro`
 ///   (`Immutable`) cached blocks, and preemption never wipes `ro` via `reclaim_unheld`;
 /// - `NoZeroPagePreemption`: every selected preemption victim holds strictly positive `rw` pages
 ///   (`held_rw > 0`) and never self-preempts when running `alone`.
-pub fn plan_shortage_relief(
-    short_req: RequestId,
-    short_is_continuation: bool,
-    shortage_role: ArenaRole,
-    cache_role: ArenaRole,
-    candidates: &Vec<ReliefCandidate>,
-    growing: bool,
-    import_deadlock: bool,
-    alone: bool,
-    returning: bool,
-) -> (plan: ShortagePlan)
+pub fn plan_shortage_relief(ctx: &ShortageContext<'_>) -> (plan: ShortagePlan)
     ensures
-        plan.evict_cache == spec_cache_role_reclaimable(shortage_role, cache_role),
-        (shortage_role == ArenaRole::Mutable && cache_role == ArenaRole::Immutable)
+        plan.evict_cache == spec_cache_role_reclaimable(ctx.shortage_role, ctx.cache_role),
+        (ctx.shortage_role == ArenaRole::Mutable && ctx.cache_role == ArenaRole::Immutable)
             ==> !plan.evict_cache,
-        plan.reclaim_unheld_after_preempt == spec_reclaim_unheld_after_preempt_allowed(cache_role),
-        cache_role == ArenaRole::Immutable ==> !plan.reclaim_unheld_after_preempt,
+        plan.reclaim_unheld_after_preempt == spec_reclaim_unheld_after_preempt_allowed(ctx.cache_role),
+        ctx.cache_role == ArenaRole::Immutable ==> !plan.reclaim_unheld_after_preempt,
         forall|i: int| 0 <= i < plan.victims@.len() ==>
-            spec_valid_victim(candidates@, short_req, alone, #[trigger] plan.victims@[i]),
+            spec_valid_victim(ctx.candidates@, ctx.short_req, ctx.alone, #[trigger] plan.victims@[i]),
 {
+    let short_req = ctx.short_req;
+    let short_is_continuation = ctx.short_is_continuation;
+    let shortage_role = ctx.shortage_role;
+    let cache_role = ctx.cache_role;
+    let candidates = ctx.candidates;
+    let growing = ctx.growing;
+    let import_deadlock = ctx.import_deadlock;
+    let alone = ctx.alone;
+    let returning = ctx.returning;
     let evict_cache = cache_role_reclaimable(shortage_role, cache_role);
     let reclaim_unheld_after_preempt = reclaim_unheld_after_preempt_allowed(cache_role);
 

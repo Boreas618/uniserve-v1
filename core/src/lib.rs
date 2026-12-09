@@ -25,6 +25,7 @@ pub mod decision;
 pub mod device;
 pub mod device_storage;
 pub mod dual_pool;
+pub mod executor;
 pub mod fault;
 pub mod handles;
 #[cfg(any(test, feature = "verification"))]

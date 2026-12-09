@@ -150,7 +150,8 @@ mod frames;
 mod links;
 mod ops;
 pub use ops::{
-    Answer, cache_role_reclaimable, plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
+    Answer, ShortageContext, cache_role_reclaimable, plan_shortage_relief,
+    reclaim_unheld_after_preempt_allowed,
 };
 #[cfg(test)]
 mod tests;

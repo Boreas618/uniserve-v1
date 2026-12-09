@@ -169,10 +169,11 @@
 //! assert_eq!(scheduler.refusals(), 0);
 //! ```
 //!
-//! The executor (`scheduler/executor.rs`) runs the group job/stamp/completed-word protocol of
-//! `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool) as its parties: [`Sequencer`],
-//! one [`Rank`] per rank, [`merge`] and the [`Word`], each where it runs on the serving path, and
-//! their ghost composition [`Group`].
+//! The executor (`crate::executor`) runs the group job/stamp/completed-word protocol of
+//! `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool) as its parties:
+//! [`crate::executor::Sequencer`], one [`crate::executor::Rank`] per rank,
+//! [`crate::executor::merge`] and [`crate::executor::Word`], each where it runs on the serving
+//! path, and their ghost composition [`crate::executor::Group`].
 //!
 //! [`Scheduler`] and the executor are verified in place by Verus against 1-to-1 TLA+ action
 //! specifications (`Scheduler.tla` and `KvExecutor.tla` in `tools/verification/scheduler/model/`)
@@ -191,13 +192,11 @@ use crate::fault::{Fault, GroupId, RequestId};
 use crate::machine::Machine;
 
 mod check;
-mod executor;
 mod handlers;
 mod launch;
 mod observers;
 mod safety;
 
-pub use executor::*;
 // Globs: the specification items are erased outside Verus.
 pub use safety::*;
 #[cfg(verus_keep_ghost)]
