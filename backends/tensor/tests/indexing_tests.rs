@@ -66,7 +66,10 @@ fn range_index() -> Result<()> {
     assert_eq!(result.to_vec2::<u32>()?, &empty);
 
     // Similar to PyTorch, allow empty ranges when the computed length is negative.
-    #[allow(clippy::reversed_empty_ranges)]
+    #[expect(
+        clippy::reversed_empty_ranges,
+        reason = "verifies PyTorch-compatible empty slice for reversed ranges"
+    )]
     let result = tensor.i(1..0)?;
     assert_eq!(result.dims(), &[0, 3]);
     let empty: [[u32; 3]; 0] = [];

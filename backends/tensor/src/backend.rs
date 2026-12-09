@@ -108,6 +108,24 @@ pub trait Recording: Debug + Send + Sync + 'static {
     fn segments(&self) -> usize;
 }
 
+/// Dimensions, row strides, and element offsets for a 2D strided copy (`rows` rows of `cols`
+/// contiguous elements, in element units).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Copy2d {
+    /// Number of rows to copy.
+    pub rows: usize,
+    /// Number of contiguous elements per row.
+    pub cols: usize,
+    /// Distance in elements between consecutive source rows.
+    pub src_stride: usize,
+    /// Distance in elements between consecutive destination rows.
+    pub dst_stride: usize,
+    /// Starting element offset in the source storage.
+    pub src_offset: usize,
+    /// Starting element offset in the destination storage.
+    pub dst_offset: usize,
+}
+
 /// The elements of a tensor on a [`BackendDevice`], and the primitives tensor operations are
 /// built from.
 pub trait BackendStorage: Debug + Send + Sync + 'static {
@@ -259,19 +277,10 @@ pub trait BackendStorage: Debug + Send + Sync + 'static {
         src_layout: &Layout,
     ) -> Result<()>;
 
-    /// Copies `d1` rows of `d2` elements. Row `i` starts at `src_offset + i * src_stride1` in
-    /// `self` and at `dst_offset + i * dst_stride1` in `dst`; all values are in elements.
-    #[allow(clippy::too_many_arguments)]
-    fn copy2d(
-        &self,
-        dst: &mut dyn BackendStorage,
-        d1: usize,
-        d2: usize,
-        src_stride1: usize,
-        dst_stride1: usize,
-        src_offset: usize,
-        dst_offset: usize,
-    ) -> Result<()>;
+    /// Copies `copy.rows` rows of `copy.cols` elements. Row `i` starts at
+    /// `copy.src_offset + i * copy.src_stride` in `self` and at
+    /// `copy.dst_offset + i * copy.dst_stride` in `dst`; all values are in elements.
+    fn copy2d(&self, dst: &mut dyn BackendStorage, copy: Copy2d) -> Result<()>;
 
     /// Sets every element `layout` views to `value`.
     fn const_set(&mut self, value: Scalar, layout: &Layout) -> Result<()>;

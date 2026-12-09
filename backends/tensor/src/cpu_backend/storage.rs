@@ -722,48 +722,20 @@ impl CpuStorage {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy2d(
-        &self,
-        dst: &mut Self,
-        d1: usize,
-        d2: usize,
-        src_s: usize,
-        dst_s: usize,
-        src_o: usize,
-        dst_o: usize,
-    ) -> Result<()> {
+    pub fn copy2d(&self, dst: &mut Self, copy: crate::backend::Copy2d) -> Result<()> {
         match (self, dst) {
-            (Self::U8(src), Self::U8(dst)) => copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o),
-            (Self::U32(src), Self::U32(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
-            (Self::I16(src), Self::I16(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
-            (Self::I32(src), Self::I32(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
-            (Self::I64(src), Self::I64(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
-            (Self::BF16(src), Self::BF16(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
-            (Self::F16(src), Self::F16(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
-            (Self::F32(src), Self::F32(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
-            (Self::F64(src), Self::F64(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
-            (Self::F8E4M3(src), Self::F8E4M3(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
-            }
+            (Self::U8(src), Self::U8(dst)) => copy2d_(src, dst, copy),
+            (Self::U32(src), Self::U32(dst)) => copy2d_(src, dst, copy),
+            (Self::I16(src), Self::I16(dst)) => copy2d_(src, dst, copy),
+            (Self::I32(src), Self::I32(dst)) => copy2d_(src, dst, copy),
+            (Self::I64(src), Self::I64(dst)) => copy2d_(src, dst, copy),
+            (Self::BF16(src), Self::BF16(dst)) => copy2d_(src, dst, copy),
+            (Self::F16(src), Self::F16(dst)) => copy2d_(src, dst, copy),
+            (Self::F32(src), Self::F32(dst)) => copy2d_(src, dst, copy),
+            (Self::F64(src), Self::F64(dst)) => copy2d_(src, dst, copy),
+            (Self::F8E4M3(src), Self::F8E4M3(dst)) => copy2d_(src, dst, copy),
             (Self::I8(src), Self::I8(dst)) | (Self::F8E8M0(src), Self::F8E8M0(dst)) => {
-                copy2d_(src, dst, d1, d2, src_s, dst_s, src_o, dst_o)
+                copy2d_(src, dst, copy)
             }
             (Self::F4(_), Self::F4(_)) => {
                 return Err(Error::UnsupportedDTypeForOp(DType::F4, "copy2d").bt());

@@ -4,7 +4,7 @@
 //!
 //! cargo test -p ops --test comparison
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![cfg(test)]
 
 use std::sync::{Arc, Mutex};
 

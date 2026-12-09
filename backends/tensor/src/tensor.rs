@@ -312,7 +312,6 @@ where
     }
 }
 
-#[allow(non_snake_case)]
 impl<A, B> IndexOp<(A, B)> for Tensor
 where
     A: Into<TensorIndexer>,
@@ -340,24 +339,23 @@ where
 }
 
 macro_rules! index_op_tuple {
-    ($($t:ident),+) => {
-        #[allow(non_snake_case)]
+    ($($t:ident : $v:ident),+) => {
         impl<$($t),*> IndexOp<($($t,)*)> for Tensor
         where
             $($t: Into<TensorIndexer>,)*
         {
-            fn i(&self, ($($t,)*): ($($t,)*)) -> Result<Tensor> {
-                self.index(&[$($t.into(),)*])
+            fn i(&self, ($($v,)*): ($($t,)*)) -> Result<Tensor> {
+                self.index(&[$($v.into(),)*])
             }
         }
     };
 }
 
-index_op_tuple!(A, B, C);
-index_op_tuple!(A, B, C, D);
-index_op_tuple!(A, B, C, D, E);
-index_op_tuple!(A, B, C, D, E, F);
-index_op_tuple!(A, B, C, D, E, F, G);
+index_op_tuple!(A: a, B: b, C: c);
+index_op_tuple!(A: a, B: b, C: c, D: d);
+index_op_tuple!(A: a, B: b, C: c, D: d, E: e);
+index_op_tuple!(A: a, B: b, C: c, D: d, E: e, F: f);
+index_op_tuple!(A: a, B: b, C: c, D: d, E: e, F: f, G: g);
 
 impl Tensor {
     /// Resolves `self`'s view dtype against a locked backing storage guard.
@@ -1417,11 +1415,10 @@ impl std::ops::Div<Tensor> for f64 {
 impl std::ops::Div<&Tensor> for f64 {
     type Output = Result<Tensor>;
 
-    #[allow(clippy::suspicious_arithmetic_impl)]
     fn div(self, rhs: &Tensor) -> Self::Output {
         if rhs.dtype().is_int() {
             return Tensor::div(&rhs.integer_scalar(self, "div")?, rhs);
         }
-        rhs.recip()? * self
+        rhs.recip()?.affine(self, 0.0)
     }
 }

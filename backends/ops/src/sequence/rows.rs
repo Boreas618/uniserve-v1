@@ -277,8 +277,6 @@ impl Op for CopyPages {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use tensor::DType;
 
     use super::*;
