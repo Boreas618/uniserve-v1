@@ -13,7 +13,7 @@
 //!   `eps_nat_mean`) with the exact same sample count as the candidate comparison.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(test)]
 use std::sync::{Condvar, Mutex};
 #[cfg(test)]
@@ -354,6 +354,14 @@ impl ReplayPlan {
     /// Number of scored steps in this plan (captured step(s) + `D = 4` follow-up decodes).
     pub(crate) fn scored_step_count(&self) -> usize {
         self.steps.iter().filter(|step| step.scored).count()
+    }
+
+    /// Maps a 1-based step column `slot` back to its 0-based row index in the full `B`-row batch.
+    pub(crate) fn slot_full_row(&self, slot: i32) -> Option<usize> {
+        usize::try_from(slot)
+            .ok()?
+            .checked_sub(1)
+            .and_then(|idx| self.slot_to_full_row.get(idx).copied())
     }
 
     /// Builds a replay plan for `rows` (with their original indices in the full batch
@@ -752,15 +760,20 @@ impl CalibratedPlan {
         }
 
         // Multi-row case (`B >= 2`): each scored step of `full` receives rows from `half_0`
-        // (`0..mid`) and `half_1` (`mid..B`), placed at the exact row positions matching `full`'s
-        // `logical_rows`.
+        // (even rows) and `half_1` (odd rows), placed at the exact row positions matching `full`'s
+        // `logical_rows` and exact per-slot `futures`/`lengths` matching `step.columns.slots` (so
+        // speculative accepted-length divergence filtering matches the `B == 1` path).
         let mut assembled = Vec::with_capacity(self.full.steps.len());
 
-        // Collect all scored rows from each half, grouped into:
-        // - per-row captured prefill logits (for `Prefill` rows)
-        // - batched captured decode + `D = 4` follow-up decode logits (by decode step ordinal).
+        // Collect all scored rows and per-slot speculative state from each half, grouped into:
+        // - per-row captured prefill outputs (for `Prefill` rows)
+        // - batched captured decode + `D = 4` follow-up decode outputs (by decode step ordinal).
         let mut prefill_by_row: Vec<Option<(Vec<f32>, u32)>> = vec![None; self.batch.rows.len()];
+        let mut prefill_futures_by_row: Vec<Option<Vec<u32>>> = vec![None; self.batch.rows.len()];
+        let mut prefill_lengths_by_row: Vec<Option<u32>> = vec![None; self.batch.rows.len()];
         let mut decode_steps_by_ordinal: Vec<Vec<(usize, Vec<f32>, u32)>> = Vec::new();
+        let mut decode_futures_by_ordinal: Vec<BTreeMap<usize, Vec<u32>>> = Vec::new();
+        let mut decode_lengths_by_ordinal: Vec<BTreeMap<usize, u32>> = Vec::new();
 
         for (half_plan, half_out) in self.halves.iter().zip(&unwrapped) {
             if half_plan.steps.len() != half_out.steps.len() {
@@ -779,12 +792,24 @@ impl CalibratedPlan {
                 if is_decode {
                     if decode_steps_by_ordinal.len() <= decode_ordinal {
                         decode_steps_by_ordinal.push(Vec::new());
+                        decode_futures_by_ordinal.push(BTreeMap::new());
+                        decode_lengths_by_ordinal.push(BTreeMap::new());
                     }
                     for (local_row, &logical_row) in step.logical_rows.iter().enumerate() {
                         let start = local_row * width;
                         let logits = out.logits[start..start + width].to_vec();
                         let chosen = out.chosen.get(local_row).copied().unwrap_or(0);
                         decode_steps_by_ordinal[decode_ordinal].push((logical_row, logits, chosen));
+                    }
+                    for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
+                        let full_row = half_plan.slot_full_row(slot)?;
+                        if let Some(future) = out.futures.get(slot_pos) {
+                            decode_futures_by_ordinal[decode_ordinal]
+                                .insert(full_row, future.clone());
+                        }
+                        if let Some(&len) = out.lengths.get(slot_pos) {
+                            decode_lengths_by_ordinal[decode_ordinal].insert(full_row, len);
+                        }
                     }
                     decode_ordinal += 1;
                 } else {
@@ -794,8 +819,53 @@ impl CalibratedPlan {
                         let chosen = out.chosen.get(local_row).copied().unwrap_or(0);
                         prefill_by_row[logical_row] = Some((logits, chosen));
                     }
+                    for (slot_pos, &slot) in step.columns.slots.iter().enumerate() {
+                        let full_row = half_plan.slot_full_row(slot)?;
+                        if let Some(future) = out.futures.get(slot_pos) {
+                            *prefill_futures_by_row.get_mut(full_row)? = Some(future.clone());
+                        }
+                        if let Some(&len) = out.lengths.get(slot_pos) {
+                            *prefill_lengths_by_row.get_mut(full_row)? = Some(len);
+                        }
+                    }
                 }
             }
+        }
+
+        fn collect_slot_state<'a>(
+            plan: &ReplayPlan,
+            slots: &[i32],
+            mut future_for: impl FnMut(usize) -> Option<&'a [u32]>,
+            mut length_for: impl FnMut(usize) -> Option<u32>,
+        ) -> Option<(Vec<Vec<u32>>, Vec<u32>)> {
+            let mut futures = Vec::with_capacity(slots.len());
+            let mut lengths = Vec::with_capacity(slots.len());
+            let mut any_futures = false;
+            let mut any_lengths = false;
+            for &slot in slots {
+                let full_row = plan.slot_full_row(slot)?;
+                if let Some(future) = future_for(full_row) {
+                    if !future.is_empty() {
+                        any_futures = true;
+                    }
+                    futures.push(future.to_vec());
+                }
+                if let Some(len) = length_for(full_row) {
+                    any_lengths = true;
+                    lengths.push(len);
+                }
+            }
+            if !any_futures {
+                futures.clear();
+            } else if futures.len() != slots.len() {
+                return None;
+            }
+            if !any_lengths {
+                lengths.clear();
+            } else if lengths.len() != slots.len() {
+                return None;
+            }
+            Some((futures, lengths))
         }
 
         let mut decode_ordinal = 0_usize;
@@ -807,13 +877,13 @@ impl CalibratedPlan {
             let is_decode = self.full.buckets[step.bucket].is_decode();
             if is_decode {
                 let pool = decode_steps_by_ordinal.get(decode_ordinal)?;
+                let step_futures = decode_futures_by_ordinal.get(decode_ordinal)?;
+                let step_lengths = decode_lengths_by_ordinal.get(decode_ordinal)?;
                 decode_ordinal += 1;
                 // Reorder rows to match `step.logical_rows` 1-to-1 (handling stride > 1 where
                 // the same logical row appears `stride` consecutive times).
-                let mut per_row_queues: std::collections::BTreeMap<
-                    usize,
-                    VecDeque<(Vec<f32>, u32)>,
-                > = std::collections::BTreeMap::new();
+                let mut per_row_queues: BTreeMap<usize, VecDeque<(Vec<f32>, u32)>> =
+                    BTreeMap::new();
                 for (logical_row, logits, chosen) in pool {
                     per_row_queues
                         .entry(*logical_row)
@@ -827,12 +897,18 @@ impl CalibratedPlan {
                     logits.extend_from_slice(&row_logits);
                     chosen.push(tok);
                 }
+                let (futures, lengths) = collect_slot_state(
+                    &self.full,
+                    &step.columns.slots,
+                    |row| step_futures.get(&row).map(Vec::as_slice),
+                    |row| step_lengths.get(&row).copied(),
+                )?;
                 assembled.push(StepOutputs {
                     rows: step.logical_rows.len(),
                     chosen,
                     logits,
-                    futures: Vec::new(),
-                    lengths: Vec::new(),
+                    futures,
+                    lengths,
                     scored: true,
                 });
             } else {
@@ -843,12 +919,18 @@ impl CalibratedPlan {
                     logits.extend_from_slice(row_logits);
                     chosen.push(*tok);
                 }
+                let (futures, lengths) = collect_slot_state(
+                    &self.full,
+                    &step.columns.slots,
+                    |row| prefill_futures_by_row.get(row).and_then(|v| v.as_deref()),
+                    |row| prefill_lengths_by_row.get(row).copied().flatten(),
+                )?;
                 assembled.push(StepOutputs {
                     rows: step.logical_rows.len(),
                     chosen,
                     logits,
-                    futures: Vec::new(),
-                    lengths: Vec::new(),
+                    futures,
+                    lengths,
                     scored: true,
                 });
             }

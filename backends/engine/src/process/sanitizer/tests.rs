@@ -3090,3 +3090,232 @@ fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity(
         non_union_plan.all_buckets
     );
 }
+
+#[test]
+fn reassemble_halves_preserves_speculative_lengths_and_filters_diverged_multi_row_slots() {
+    use super::numeric_gate::GateTally;
+    use super::replay::SuiteOutputs;
+
+    let shape = ReplayShape {
+        drafts: 2,
+        ..test_shape(8)
+    };
+    let batch = sample_multi_row_batch(901, 4);
+    let plan = CalibratedPlan::build(&batch, &shape, 16).expect("build 4-row speculative plan");
+    assert!(plan.full.speculates());
+    assert_eq!(plan.halves.len(), 2);
+
+    let vocab = 4_usize;
+    let build_suite = |replay_plan: &ReplayPlan, is_half: bool| -> SuiteOutputs {
+        let mut decode_ord = 0_usize;
+        let steps = replay_plan
+            .steps
+            .iter()
+            .map(|step| {
+                if !step.scored {
+                    return StepOutputs::default();
+                }
+                let ord = decode_ord;
+                decode_ord += 1;
+
+                let mut logits = Vec::with_capacity(step.logical_rows.len() * vocab);
+                let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                for (pos, &full_row) in step.logical_rows.iter().enumerate() {
+                    let row_logits = if is_half && full_row == 1 && ord >= 1 {
+                        // Shifted-position logits after speculative accepted-length divergence on
+                        // row 1 (slot 2) at step 0; must be filtered out by `GateTally`.
+                        [0.0_f32, 0.0, 0.0, 12.0]
+                    } else if is_half {
+                        // Small benign FP perturbation on all non-diverged rows.
+                        let shift = 0.02_f32 * ((pos % 3) as f32 + 1.0);
+                        [8.0 - shift, 1.0 + shift, 0.5, 0.2]
+                    } else {
+                        [8.0_f32, 1.0, 0.5, 0.2]
+                    };
+                    logits.extend_from_slice(&row_logits);
+                    chosen.push(if is_half && full_row == 1 && ord >= 1 {
+                        3
+                    } else {
+                        0
+                    });
+                }
+
+                let mut futures = Vec::with_capacity(step.columns.slots.len());
+                let mut lengths = Vec::with_capacity(step.columns.slots.len());
+                for &slot in &step.columns.slots {
+                    let full_row = replay_plan.slot_full_row(slot).unwrap();
+                    let base_len = 20_u32 + (ord as u32) * 3 + (full_row as u32);
+                    // Slot 2 (`full_row == 1`) accepts 1 fewer draft token in `half_1` at step 0.
+                    let accepted_len = if is_half && full_row == 1 {
+                        base_len - 1
+                    } else {
+                        base_len
+                    };
+                    futures.push(vec![
+                        full_row as u32,
+                        (ord as u32) * 10 + full_row as u32 + 1,
+                        (ord as u32) * 10 + full_row as u32 + 2,
+                    ]);
+                    lengths.push(accepted_len);
+                }
+
+                StepOutputs {
+                    rows: step.logical_rows.len(),
+                    chosen,
+                    logits,
+                    futures,
+                    lengths,
+                    scored: true,
+                }
+            })
+            .collect();
+        SuiteOutputs { steps }
+    };
+
+    let golden_full = build_suite(&plan.full, false);
+    let half_outputs: Vec<Option<SuiteOutputs>> = plan
+        .halves
+        .iter()
+        .map(|half| Some(build_suite(half, true)))
+        .collect();
+    let reassembled = plan
+        .reassemble_halves(&half_outputs)
+        .expect("reassemble multi-row speculative halves");
+
+    // Verify exact `step.columns.slots` ordering of `lengths` and `futures` on every scored step.
+    let mut decode_ord = 0_usize;
+    for (step, out) in plan.full.steps.iter().zip(&reassembled.steps) {
+        if !step.scored {
+            continue;
+        }
+        let expected_lengths: Vec<u32> = (0..4_u32)
+            .map(|r| {
+                let base = 20 + (decode_ord as u32) * 3 + r;
+                if r == 1 { base - 1 } else { base }
+            })
+            .collect();
+        let expected_futures: Vec<Vec<u32>> = (0..4_u32)
+            .map(|r| {
+                vec![
+                    r,
+                    (decode_ord as u32) * 10 + r + 1,
+                    (decode_ord as u32) * 10 + r + 2,
+                ]
+            })
+            .collect();
+        assert_eq!(out.lengths, expected_lengths);
+        assert_eq!(out.futures, expected_futures);
+        decode_ord += 1;
+    }
+
+    // `GateTally` must mark slot 2 (`full_row == 1`) diverged after step 0 and skip its shifted
+    // follow-up logits on steps 1..=4, keeping `eps_nat_max` within the benign FP perturbation.
+    let tally = GateTally::of(&plan.full, &[Some(&golden_full)], &[Some(reassembled)]);
+    assert_eq!(
+        tally.diverged_rows,
+        FOLLOWUP_DECODE_STEPS * shape.stride() as usize,
+        "diverged slot must be excluded on all {FOLLOWUP_DECODE_STEPS} follow-up decode steps"
+    );
+    let cal = tally.into_calibration();
+    assert!(
+        cal.eps_nat_max < 1e-3,
+        "diverged slot's shifted logits leaked into multi-row eps_nat_max: {}",
+        cal.eps_nat_max
+    );
+
+    // Also verify prefill-kind multi-row halves preserve prefill `lengths` and `futures`.
+    let prefill_batch = ReplayBatch {
+        seq: 902,
+        rows: (0..4_u64)
+            .map(|i| {
+                let toks: Vec<u32> = (0..12)
+                    .map(|t| ((i as usize * 3 + t) % 15 + 1) as u32)
+                    .collect();
+                sample_row(i + 1, &[], &toks, &[], ReplayKind::Prefill)
+            })
+            .collect(),
+    };
+    let prefill_plan =
+        CalibratedPlan::build(&prefill_batch, &shape, 16).expect("build 4-row prefill plan");
+    let prefill_halves: Vec<Option<SuiteOutputs>> = prefill_plan
+        .halves
+        .iter()
+        .map(|half| Some(build_suite(half, true)))
+        .collect();
+    let reassembled_prefill = prefill_plan
+        .reassemble_halves(&prefill_halves)
+        .expect("reassemble multi-row prefill speculative halves");
+    let first_scored = prefill_plan
+        .full
+        .steps
+        .iter()
+        .zip(&reassembled_prefill.steps)
+        .find(|(s, _)| s.scored && !prefill_plan.full.buckets[s.bucket].is_decode())
+        .map(|(_, o)| o)
+        .expect("scored prefill step");
+    assert_eq!(first_scored.lengths, vec![20, 20, 22, 23]);
+    assert_eq!(first_scored.futures.len(), 4);
+}
+
+#[test]
+fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() {
+    use std::num::NonZeroUsize;
+
+    use proto::config::WorkerGroupConfig;
+
+    let make_identity = |tp: usize, dp: usize, expert_parallel: bool| -> Identity {
+        let mut cfg = testkit::serving::launch().engine_config;
+        cfg.device.devices = (0..(tp * dp) as u32).collect();
+        cfg.parallel.tensor_parallel_size = NonZeroUsize::new(tp).unwrap();
+        cfg.parallel.data_parallel_size = NonZeroUsize::new(dp).unwrap();
+        cfg.parallel.worker_groups =
+            WorkerGroupConfig::shorthand("host-0", &cfg.device, tp, dp).unwrap();
+        cfg.moe.expert_parallel = expert_parallel;
+        Identity {
+            checkpoint: "/models/qwen36".to_owned(),
+            format: "auto:BF16".to_owned(),
+            batch_digest: [7; 32],
+            layout: super::published::layout(&cfg),
+        }
+    };
+
+    let tp8 = make_identity(8, 1, false);
+    let tep8 = make_identity(8, 1, true);
+    let dp2_tp4 = make_identity(4, 2, false);
+    let dp2_tep4 = make_identity(4, 2, true);
+    let dp4 = make_identity(1, 4, false);
+    let dep4 = make_identity(1, 4, true);
+    let dep8 = make_identity(1, 8, true);
+
+    // Identical topologies stay un-reordered (`None`).
+    assert!(tp8.reordered(&tp8, 1).is_none());
+    assert!(tep8.reordered(&tep8, 1).is_none());
+    assert!(dp2_tep4.reordered(&dp2_tep4, 1).is_none());
+    assert!(dep4.reordered(&dep4, 1).is_none());
+
+    // Toggling `moe.expert_parallel` or changing expert-union width marks `reordered = Some(...)`.
+    assert!(
+        tep8.reordered(&tp8, 1).is_some(),
+        "TP8 -> TEP8 must report cross-layout reduction order: tp8={}, tep8={}",
+        tp8.layout,
+        tep8.layout
+    );
+    assert!(
+        dp2_tep4.reordered(&dp2_tp4, 1).is_some(),
+        "DP2xTP4 -> DP2xTEP4 must report cross-layout reduction order: dp2_tp4={}, dp2_tep4={}",
+        dp2_tp4.layout,
+        dp2_tep4.layout
+    );
+    assert!(
+        dep4.reordered(&dp4, 1).is_some(),
+        "DP4 -> DEP4 must report cross-layout reduction order: dp4={}, dep4={}",
+        dp4.layout,
+        dep4.layout
+    );
+    assert!(
+        dep8.reordered(&dep4, 1).is_some(),
+        "DEP4 -> DEP8 must report cross-layout reduction order: dep4={}, dep8={}",
+        dep4.layout,
+        dep8.layout
+    );
+}
