@@ -357,21 +357,13 @@ async fn a_video_deployment_states_its_job_bounds_as_capabilities() {
     assert!(chat.capabilities().is_empty());
 
     let (video, _engine) = engine(1, Vec::new());
-    let options = Config {
-        model: Some(SERVED_MODEL.to_owned()),
-        video_config: proto::config::VideoConfig {
-            max_seconds: Some(5.0),
-            ..proto::config::VideoConfig::default()
-        },
-        server_config: proto::config::ServerConfig {
-            video_jobs: VideoJobs {
-                max_jobs: 7,
-                max_retained_bytes: 1 << 20,
-                retention: Duration::from_secs(90),
-            },
-            ..proto::config::ServerConfig::default()
-        },
-        ..Config::default()
+    let mut options = Config::default();
+    options.checkpoint.model = Some(SERVED_MODEL.to_owned());
+    options.checkpoint.video.max_seconds = Some(5.0);
+    options.service.server.video_jobs = VideoJobs {
+        max_jobs: 7,
+        max_retained_bytes: 1 << 20,
+        retention: Duration::from_secs(90),
     };
     let video = leader_serving(options, crate::config::ModelKind::Video, vec![video]);
     let capabilities: serde_json::Value = serde_json::from_slice(&video.capabilities()).unwrap();

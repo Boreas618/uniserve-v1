@@ -19,8 +19,8 @@ pub(crate) const STEERED: [&str; 2] = ["update_config.in_flight", "update_config
 /// `config` with the steered options of `update` ([`STEERED`]) and every other option its own.
 fn with_steered(config: &Config, update: &UpdateConfig) -> Config {
     let mut next = config.clone();
-    next.update_config.in_flight = update.in_flight;
-    next.update_config.share = update.share;
+    next.service.update.in_flight = update.in_flight;
+    next.service.update.share = update.share;
     next
 }
 
@@ -46,14 +46,14 @@ pub(crate) fn steering(updating: &Package, submitted: &Package) -> Option<Update
         return None;
     }
     let mut expected = updating.clone();
-    expected.config = with_steered(&updating.config, &submitted.config.update_config);
+    expected.config = with_steered(&updating.config, &submitted.config.service.update);
     expected.stated = submitted.stated.clone();
     expected.files = submitted.files.clone();
-    let differs = updating.config.update_config != expected.config.update_config;
+    let differs = updating.config.service.update != expected.config.service.update;
     (differs
         && unsteered(updating) == unsteered(submitted)
         && crate::package::same(&expected, submitted))
-    .then(|| submitted.config.update_config.clone())
+    .then(|| submitted.config.service.update.clone())
 }
 
 #[cfg(test)]
@@ -87,8 +87,8 @@ mod tests {
     fn the_update_s_own_options_steer_it() {
         let updating = package(Config::default(), &["model"]);
         let mut config = Config::default();
-        config.update_config.share = 0.25;
-        config.update_config.in_flight = InFlight::Recompute;
+        config.service.update.share = 0.25;
+        config.service.update.in_flight = InFlight::Recompute;
         let submitted = package(
             config,
             &["model", "update_config.share", "update_config.in_flight"],
@@ -107,8 +107,8 @@ mod tests {
         assert!(steering(&updating, &updating).is_none());
 
         let mut config = Config::default();
-        config.update_config.share = 0.5;
-        config.update_config.trial = std::time::Duration::from_secs(5);
+        config.service.update.share = 0.5;
+        config.service.update.trial = std::time::Duration::from_secs(5);
         let submitted = package(
             config,
             &["model", "update_config.share", "update_config.trial"],
@@ -116,8 +116,8 @@ mod tests {
         assert!(steering(&updating, &submitted).is_none());
 
         let mut config = Config::default();
-        config.update_config.share = 0.5;
-        config.max_model_len = std::num::NonZeroU32::new(1024);
+        config.service.update.share = 0.5;
+        config.checkpoint.max_model_len = std::num::NonZeroU32::new(1024);
         let submitted = package(config, &["model", "update_config.share", "max_model_len"]);
         assert!(steering(&updating, &submitted).is_none());
     }

@@ -89,9 +89,10 @@ pub fn request_socket(instance: &std::path::Path) -> PathBuf {
 /// Transfer Servers read their storage. Each server keeps a staging for each of the other
 /// hosts (`peer_hosts`), whose room every GPU's quota states.
 pub fn storage_settings(config: &crate::config::Config) -> storage::Settings {
-    let mut server = config.storage_config.clone();
-    server.peer_hosts = u32::try_from(config.hosts.len().saturating_sub(1)).unwrap_or(u32::MAX);
-    if server.tcp.is_none() && config.hosts.len() > 1 {
+    let mut server = config.service.storage.clone();
+    server.peer_hosts =
+        u32::try_from(config.placement.hosts.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    if server.tcp.is_none() && config.placement.hosts.len() > 1 {
         server.tcp = Some(::service::Endpoint::Tcp {
             host: std::net::Ipv4Addr::UNSPECIFIED.to_string(),
             port: 0,
@@ -99,7 +100,7 @@ pub fn storage_settings(config: &crate::config::Config) -> storage::Settings {
     }
     storage::Settings {
         server,
-        connector: config.kv_cache_config.mooncake.clone(),
+        connector: config.engine.kv_cache.mooncake.clone(),
     }
 }
 
@@ -126,7 +127,7 @@ pub fn daemon_options(
         socket: instance.join("process.sock"),
         join_timeout: JOIN_TIMEOUT,
         join_wait: JOIN_WAIT,
-        node_lease: config.admin_config.node_lease,
+        node_lease: config.service.admin.node_lease,
         storage: storage_settings(config),
         image: PathBuf::from(RUNNING_IMAGE),
     }

@@ -17,6 +17,7 @@
 
 mod args;
 pub mod node;
+mod wire;
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -63,24 +64,38 @@ enum Scope {
     Shorthand,
 }
 
-/// Classifies every field of a struct of the configuration, by its path: it expands to an
+/// Classifies every field of a struct of the configuration, by its wire path: it expands to an
 /// exhaustive pattern of the struct, so a field added to it does not compile until it is
-/// classified here, and to each field's path (`prefix` and its name) with its scope.
+/// classified here, and to each field's path (`prefix` and its wire key) with its scope.
 macro_rules! classified {
-    ($type:path, $prefix:literal, { $($field:ident: $scope:expr),* $(,)? }) => {{
+    ($type:path, $prefix:literal, { $($field:ident $(=> $wire:literal)? : $scope:expr),* $(,)? }) => {{
         const _: fn(&$type) = |value: &$type| {
             let $type { $($field: _),* } = value;
         };
-        [$((concat!($prefix, stringify!($field)), $scope)),*]
+        [$((classified!(@path $prefix, $field $(, $wire)?), $scope)),*]
     }};
+    (@path $prefix:literal, $field:ident) => {
+        concat!($prefix, stringify!($field))
+    };
+    (@path $prefix:literal, $field:ident, $wire:literal) => {
+        concat!($prefix, $wire)
+    };
 }
 
 /// The scope of every option that is not every deployment's, by configuration path: the
-/// classification of every field of the configuration, and of the tables classified field
-/// by field.
+/// classification of every field of the configuration's domain structs, and of the nested tables
+/// classified field by field.
 fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
     use Scope::{Every, Kind as Of, Shorthand};
-    let top = classified!(Config, "", {
+    let sections = classified!(Config, "", {
+        checkpoint: Every,
+        placement: Every,
+        engine: Every,
+        service: Every,
+        diagnostics: Every,
+        controls: Every,
+    });
+    let checkpoint = classified!(CheckpointOptions, "", {
         model: Every,
         model_dir: Every,
         served_model_name: Every,
@@ -89,41 +104,51 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         lora_dir: Of(Kind::Video),
         dtype: Every,
         load_format: Every,
+        load => "load_config": Every,
         mm_processor_kwargs: Every,
+        chat => "chat_config": Of(Kind::Chat),
+        video => "video_config": Of(Kind::Video),
+        media => "media_config": Of(Kind::Video),
+    });
+    let placement = classified!(PlacementOptions, "", {
+        tensor_parallel_size: Shorthand,
+        data_parallel_size: Every,
+        worker_groups: Every,
+        hosts: Every,
+        engine_host: Every,
+        // Classified field by field below.
+        device => "device_config": Every,
+    });
+    let engine = classified!(EngineOptions, "", {
         package: Every,
         builtins: Every,
         max_running_requests: Every,
         max_num_batched_tokens: Of(Kind::Chat),
         max_logprobs: Every,
         mem_fraction_static: Every,
-        tensor_parallel_size: Shorthand,
-        data_parallel_size: Every,
-        worker_groups: Every,
-        hosts: Every,
-        engine_host: Every,
-        server_config: Every,
-        admin_config: Every,
-        storage_config: Every,
-        load_config: Every,
-        kv_cache_config: Every,
+        kv_cache => "kv_cache_config": Every,
         // Classified field by field below.
-        scheduler_config: Every,
-        speculative_config: Of(Kind::Chat),
-        migration_config: Every,
-        update_config: Every,
-        // Classified field by field below.
-        device_config: Every,
-        moe_config: Of(Kind::Chat),
-        cuda_graph_config: Every,
-        builder_config: Every,
-        worker_config: Every,
-        sanitizer_config: Every,
-        profiling_config: Every,
-        kv_events_config: Of(Kind::Chat),
-        logging_config: Every,
-        chat_config: Of(Kind::Chat),
-        video_config: Of(Kind::Video),
-        media_config: Of(Kind::Video),
+        scheduler => "scheduler_config": Every,
+        speculative => "speculative_config": Of(Kind::Chat),
+        moe => "moe_config": Of(Kind::Chat),
+        cuda_graph => "cuda_graph_config": Every,
+        builder => "builder_config": Every,
+        worker => "worker_config": Every,
+    });
+    let service = classified!(ServiceOptions, "", {
+        server => "server_config": Every,
+        admin => "admin_config": Every,
+        storage => "storage_config": Every,
+        migration => "migration_config": Every,
+        update => "update_config": Every,
+        logging => "logging_config": Every,
+    });
+    let diagnostics = classified!(DiagnosticsOptions, "", {
+        sanitizer => "sanitizer_config": Every,
+        profiling => "profiling_config": Every,
+        kv_events => "kv_events_config": Of(Kind::Chat),
+    });
+    let controls = classified!(ServingControls, "", {
         paused: Every,
         asleep: Every,
         flush: Every,
@@ -143,7 +168,14 @@ fn scoped_options() -> impl Iterator<Item = (&'static str, Scope)> {
         worker_hosts: Shorthand,
         queue_depth: Shorthand,
     });
-    top.into_iter()
+    let _ = sections;
+    checkpoint
+        .into_iter()
+        .chain(placement)
+        .chain(engine)
+        .chain(service)
+        .chain(diagnostics)
+        .chain(controls)
         .chain(scheduler)
         .chain(devices)
         .filter(|(_, scope)| *scope != Every)
@@ -204,10 +236,33 @@ pub fn refuse_foreign_options(
     Ok(())
 }
 
-/// Every serving option.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Reload)]
-#[serde(default, deny_unknown_fields)]
+/// Every serving option, grouped into six domain sections whose external `[package.metadata.hlse]`
+/// TOML representation remains flat (implemented in [`wire`]).
+#[derive(Debug, Clone, Default, PartialEq, Reload)]
 pub struct Config {
+    /// Checkpoint identity, model dtype/loading format, and modality-specific options.
+    #[reload(flatten)]
+    pub checkpoint: CheckpointOptions,
+    /// Cluster hosts, rank placement, worker groups, and device ordering.
+    #[reload(flatten)]
+    pub placement: PlacementOptions,
+    /// Engine build provenance, request/token/KV capacity budgets, scheduler, and graph execution.
+    #[reload(flatten)]
+    pub engine: EngineOptions,
+    /// Daemon HTTP/admin listeners, Storage Server settings, migration, update, and logging.
+    #[reload(flatten)]
+    pub service: ServiceOptions,
+    /// Pre-switch sanitizer, CUPTI profiling, and external KV-event publication.
+    #[reload(flatten)]
+    pub diagnostics: DiagnosticsOptions,
+    /// Live operator control state updated at step boundaries without restarting engines.
+    #[reload(flatten)]
+    pub controls: ServingControls,
+}
+
+/// Checkpoint identity, weight loading format, and modality-specific model options.
+#[derive(Debug, Clone, PartialEq, Reload)]
+pub struct CheckpointOptions {
     /// The Hugging Face checkpoint the deployment serves, `<owner>/<name>[@<revision>][/<folder>]`:
     /// a repository at its default branch or at a branch, tag or commit, and the folder of it that
     /// holds the checkpoint when it is not the root, read from the standard cache's snapshot of
@@ -216,7 +271,6 @@ pub struct Config {
     pub model: Option<String>,
     /// A local checkpoint directory the deployment serves, read in place, instead of a
     /// repository (`model`).
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(epoch)]
     pub model_dir: Option<PathBuf>,
     /// The single model name the API serves; `model` when unset. A change renames the
@@ -235,11 +289,9 @@ pub struct Config {
     /// folder of one (`<owner>/<name>[@<revision>][/<folder>]`, as `model`),
     /// that holds the adapter in its family's declared file beside the
     /// contract of the student it is. Video families only.
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(epoch)]
     pub lora: Option<String>,
     /// The adapter (`lora`) as a local directory holding it, read in place.
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(epoch)]
     pub lora_dir: Option<PathBuf>,
     /// Element type of parameters and activations.
@@ -247,21 +299,109 @@ pub struct Config {
     pub dtype: ModelDtype,
     /// Weight load format selecting `load/<load_format>/<dtype>` (`"safetensors"`, `"dummy"`,
     /// etc.). Overrides `load_config.format` when set.
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(epoch)]
     pub load_format: Option<String>,
+    /// Weight loader options (`load_config`).
+    #[reload(epoch, rename = "load_config")]
+    pub load: LoadConfig,
     /// Options of the model's multimodal processor; the processor refuses
     /// one it does not take. The engines' processor sizes requests by them, and an engine
     /// profiles the largest requests they admit at its start.
     #[reload(epoch)]
     pub mm_processor_kwargs: serde_json::Map<String, Value>,
+    /// Chat template and reasoning parser options (`chat_config`).
+    #[reload(epoch, rename = "chat_config")]
+    pub chat: ChatConfig,
+    /// Video generation sizing and capacity options (`video_config`).
+    #[reload(epoch, rename = "video_config")]
+    pub video: VideoConfig,
+    /// Media codec subprocess options (`media_config`).
+    #[reload(daemon, rename = "media_config")]
+    pub media: MediaConfig,
+}
+
+impl Default for CheckpointOptions {
+    fn default() -> Self {
+        Self {
+            model: None,
+            model_dir: None,
+            served_model_name: None,
+            max_model_len: None,
+            lora: None,
+            lora_dir: None,
+            dtype: ModelDtype::BFloat16,
+            load_format: None,
+            load: LoadConfig::default(),
+            mm_processor_kwargs: serde_json::Map::new(),
+            chat: ChatConfig::default(),
+            video: VideoConfig::default(),
+            media: MediaConfig::default(),
+        }
+    }
+}
+
+/// Cluster topology, host membership, and rank placement options.
+#[derive(Debug, Clone, PartialEq, Reload)]
+pub struct PlacementOptions {
+    /// Tensor-parallel workers of each scheduler's group when the
+    /// configuration states no `worker_groups`.
+    #[reload(epoch)]
+    pub tensor_parallel_size: NonZeroUsize,
+    /// Schedulers, each with its own scheduler, KV cache and worker
+    /// groups. With `worker_groups`, its model groups form the engine
+    /// cores as equal consecutive blocks.
+    #[reload(epoch)]
+    pub data_parallel_size: NonZeroUsize,
+    /// The deployment layout: one `[[worker_groups]]` table per group of
+    /// workers, placing its ranks on devices and hosts and naming the blocks
+    /// it runs. Unset, the rank-layout shorthand (`tensor_parallel_size`,
+    /// `data_parallel_size`, `device_config`) places the ranks. A change of the groups' queue
+    /// depths alone takes effect at the next step; any other is a new epoch ([`groups_effect`]).
+    #[reload(by = groups_effect)]
+    pub worker_groups: Option<Vec<proto::config::WorkerGroupConfig>>,
+    /// The deployment's nodes, the leader first, each by its address: a DNS name or an IP
+    /// literal that every other node resolves to reach it, which also names the node in the
+    /// deployment (the ranks a layout places on it, `engine_host`). Each node runs `hlse
+    /// serve` with the same package, finds itself as the entry that resolves to an address of
+    /// its own, or as the entry it is started as (`--node`) ([`node`]), and joins the leader at
+    /// `admin_config.join` of the first entry. Empty, the deployment is one node on whichever
+    /// host serves it. A change that makes the node serving the API the leader of several nodes
+    /// takes the daemon's exec, whose next image accepts the other nodes; any other change is a
+    /// new epoch ([`hosts_effect`]).
+    #[reload(by = hosts_effect)]
+    pub hosts: Vec<String>,
+    /// Host running the engine and ranks whose configuration omits a host.
+    /// Unset uses the leader's host. The engine can move to another
+    /// node of `hosts` through an epoch change; the daemon stays on its node.
+    #[reload(epoch)]
+    pub engine_host: Option<String>,
+    /// Rank device kind and ordering shorthand (`device_config`).
+    #[reload(fields, rename = "device_config")]
+    pub device: DeviceConfig,
+}
+
+impl Default for PlacementOptions {
+    fn default() -> Self {
+        Self {
+            tensor_parallel_size: NonZeroUsize::MIN,
+            data_parallel_size: NonZeroUsize::MIN,
+            worker_groups: None,
+            hosts: Vec::new(),
+            engine_host: None,
+            device: DeviceConfig::default(),
+        }
+    }
+}
+
+/// Engine module provenance, capacity budgets, scheduling, and runtime execution options.
+#[derive(Debug, Clone, PartialEq, Reload)]
+pub struct EngineOptions {
     /// The deployment's root package as the engines build it, set by the base when it reads
     /// the package ([`crate::package::Package`]) and never stated: its directory and the digest
     /// of its source. A package that does not depend on the interface crate has none. Another
     /// digest is a kernel generation: the serving engines open the model in the new module
     /// beside the serving one, capture every graph with it, and switch to it whole at a step
     /// boundary.
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(generation)]
     pub package: Option<proto::config::Package>,
     /// The built-in packages the engines serve beside the deployment's
@@ -271,7 +411,6 @@ pub struct Config {
     /// kernel, is a kernel generation, as another digest of the deployment's package is. None
     /// for a configuration no package was read for: its engines run the built-in packages their
     /// executable compiled in.
-    #[serde(skip_serializing_if = "Option::is_none")]
     #[reload(generation)]
     pub builtins: Option<proto::config::Package>,
     /// Concurrently running requests, clamped to what the workers hold.
@@ -298,94 +437,99 @@ pub struct Config {
     /// divide the larger share ([`fraction_effect`]).
     #[reload(by = fraction_effect)]
     pub mem_fraction_static: f64,
-    /// Tensor-parallel workers of each scheduler's group when the
-    /// configuration states no `worker_groups`.
-    #[reload(epoch)]
-    pub tensor_parallel_size: NonZeroUsize,
-    /// Schedulers, each with its own scheduler, KV cache and worker
-    /// groups. With `worker_groups`, its model groups form the engine
-    /// cores as equal consecutive blocks.
-    #[reload(epoch)]
-    pub data_parallel_size: NonZeroUsize,
-    /// The deployment layout: one `[[worker_groups]]` table per group of
-    /// workers, placing its ranks on devices and hosts and naming the blocks
-    /// it runs. Unset, the rank-layout shorthand (`tensor_parallel_size`,
-    /// `data_parallel_size`, `device_config`) places the ranks. A change of the groups' queue
-    /// depths alone takes effect at the next step; any other is a new epoch ([`groups_effect`]).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[reload(by = groups_effect)]
-    pub worker_groups: Option<Vec<proto::config::WorkerGroupConfig>>,
-    /// The deployment's nodes, the leader first, each by its address: a DNS name or an IP
-    /// literal that every other node resolves to reach it, which also names the node in the
-    /// deployment (the ranks a layout places on it, `engine_host`). Each node runs `hlse
-    /// serve` with the same package, finds itself as the entry that resolves to an address of
-    /// its own, or as the entry it is started as (`--node`) ([`node`]), and joins the leader at
-    /// `admin_config.join` of the first entry. Empty, the deployment is one node on whichever
-    /// host serves it. A change that makes the node serving the API the leader of several nodes
-    /// takes the daemon's exec, whose next image accepts the other nodes; any other change is a
-    /// new epoch ([`hosts_effect`]).
-    #[reload(by = hosts_effect)]
-    pub hosts: Vec<String>,
-    /// Host running the engine and ranks whose configuration omits a host.
-    /// Unset uses the leader's host. The engine can move to another
-    /// node of `hosts` through an epoch change; the daemon stays on its node.
-    #[reload(epoch)]
-    pub engine_host: Option<String>,
-    #[reload(step)]
-    pub server_config: ServerConfig,
+    /// KV cache tiering and prefix caching options (`kv_cache_config`).
+    #[reload(fields, rename = "kv_cache_config")]
+    pub kv_cache: KvCacheConfig,
+    /// Scheduler batching and admission options (`scheduler_config`).
+    #[reload(fields, rename = "scheduler_config")]
+    pub scheduler: SchedulerOptions,
+    /// Speculative decoding options (`speculative_config`).
+    #[reload(fields, rename = "speculative_config")]
+    pub speculative: SpeculativeConfig,
+    /// Mixture-of-experts parallelism options (`moe_config`).
+    #[reload(fields, rename = "moe_config")]
+    pub moe: MoeConfig,
+    /// CUDA graph capture ladder options (`cuda_graph_config`).
+    #[reload(generation, rename = "cuda_graph_config")]
+    pub cuda_graph: CudaGraphConfig,
+    /// The kernel and module builder every engine process compiles and finds its kernels' modules
+    /// through (`builder_config`): its read-only roots, its writable root and the bounds of its
+    /// build jobs. An engine reads it once, at its start.
+    #[reload(epoch, rename = "builder_config")]
+    pub builder: proto::config::BuilderConfig,
+    /// Worker watchdog, reporting, and device-check options (`worker_config`).
+    #[reload(fields, rename = "worker_config")]
+    pub worker: WorkerConfig,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            package: None,
+            builtins: None,
+            max_running_requests: positive(128),
+            max_num_batched_tokens: None,
+            // The most the OpenAI API admits per position (`top_logprobs` lies in 0..=20), so
+            // every request of that API is served.
+            max_logprobs: 20,
+            mem_fraction_static: 0.7,
+            kv_cache: KvCacheConfig::default(),
+            scheduler: SchedulerOptions::default(),
+            speculative: SpeculativeConfig::default(),
+            moe: MoeConfig::default(),
+            cuda_graph: CudaGraphConfig::default(),
+            builder: proto::config::BuilderConfig::default(),
+            worker: WorkerConfig::default(),
+        }
+    }
+}
+
+/// Daemon HTTP/admin listeners, Storage Server settings, update policy, and logging options.
+#[derive(Debug, Clone, Default, PartialEq, Reload)]
+pub struct ServiceOptions {
+    /// Client HTTP server behavior (`server_config`).
+    #[reload(step, rename = "server_config")]
+    pub server: ServerConfig,
     /// The daemon's listeners (`admin_config`): the client API's address and
     /// the admin API's Unix sockets. How the HTTP server responds is
     /// `server_config`'s.
-    #[reload(daemon)]
-    pub admin_config: AdminConfig,
+    #[reload(daemon, rename = "admin_config")]
+    pub admin: AdminConfig,
     /// The settings of the deployment's Storage Server on every node it serves on
     /// (`storage_config`). A change of the settings a running server reads when it acts takes
     /// effect at the next step, in the running servers; one of the settings fixed when a server's
     /// processes start replaces every node's server, and the engines follow as an epoch
     /// ([`storage_effect`]).
-    #[reload(by = storage_effect)]
-    pub storage_config: storage::ServerSettings,
-    #[reload(epoch)]
-    pub load_config: LoadConfig,
-    #[reload(fields)]
-    pub kv_cache_config: KvCacheConfig,
-    #[reload(fields)]
-    pub scheduler_config: SchedulerOptions,
-    #[reload(fields)]
-    pub speculative_config: SpeculativeConfig,
-    #[reload(step)]
-    pub migration_config: MigrationConfig,
-    #[reload(step)]
-    pub update_config: UpdateConfig,
-    #[reload(fields)]
-    pub device_config: DeviceConfig,
-    #[reload(fields)]
-    pub moe_config: MoeConfig,
-    #[reload(generation)]
-    pub cuda_graph_config: CudaGraphConfig,
-    /// The kernel and module builder every engine process compiles and finds its kernels' modules
-    /// through (`builder_config`): its read-only roots, its writable root and the bounds of its
-    /// build jobs. An engine reads it once, at its start.
-    #[reload(epoch)]
-    pub builder_config: proto::config::BuilderConfig,
-    #[reload(fields)]
-    pub worker_config: WorkerConfig,
+    #[reload(by = storage_effect, rename = "storage_config")]
+    pub storage: storage::ServerSettings,
+    /// In-flight request migration options (`migration_config`).
+    #[reload(step, rename = "migration_config")]
+    pub migration: MigrationConfig,
+    /// Update trial, transfer throttling, and switchover options (`update_config`).
+    #[reload(step, rename = "update_config")]
+    pub update: UpdateConfig,
+    /// Daemon and engine log verbosity options (`logging_config`).
+    #[reload(daemon, rename = "logging_config")]
+    pub logging: LoggingConfig,
+}
+
+/// Pre-switch sanitizer, CUPTI profiling, and external KV-event telemetry options.
+#[derive(Debug, Clone, Default, PartialEq, Reload)]
+pub struct DiagnosticsOptions {
     /// Pre-switch colocated sanitizer configuration (`sanitizer_config`).
-    #[reload(fields)]
-    pub sanitizer_config: proto::config::SanitizerConfig,
-    #[reload(fields)]
-    pub profiling_config: ProfilingConfig,
+    #[reload(fields, rename = "sanitizer_config")]
+    pub sanitizer: proto::config::SanitizerConfig,
+    /// CUPTI counters and kernel-record profiling options (`profiling_config`).
+    #[reload(fields, rename = "profiling_config")]
+    pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish in SGLang's ZMQ format (`kv_events_config`).
-    #[reload(fields)]
-    pub kv_events_config: proto::config::KvEventsConfig,
-    #[reload(daemon)]
-    pub logging_config: LoggingConfig,
-    #[reload(epoch)]
-    pub chat_config: ChatConfig,
-    #[reload(epoch)]
-    pub video_config: VideoConfig,
-    #[reload(daemon)]
-    pub media_config: MediaConfig,
+    #[reload(fields, rename = "kv_events_config")]
+    pub kv_events: proto::config::KvEventsConfig,
+}
+
+/// Live operator control state applied at step boundaries without restarting engines.
+#[derive(Debug, Clone, Default, PartialEq, Reload)]
+pub struct ServingControls {
     /// Whether new requests wait in the daemon instead of reaching an engine; the requests in
     /// flight go on. A change takes effect from the next request on.
     #[reload(step)]
@@ -405,63 +549,8 @@ pub struct Config {
     /// under the name a request states as its model to compute with it. A change loads the
     /// adapters it adds into free slots of the workers' adapter pool and unloads the ones it
     /// removes, from the next request on; an engine that starts later loads every one of them.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     #[reload(step)]
     pub adapters: std::collections::BTreeMap<String, String>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            model: None,
-            model_dir: None,
-            served_model_name: None,
-            max_model_len: None,
-            lora: None,
-            lora_dir: None,
-            dtype: ModelDtype::BFloat16,
-            load_format: None,
-            mm_processor_kwargs: serde_json::Map::new(),
-            package: None,
-            builtins: None,
-            max_running_requests: positive(128),
-            max_num_batched_tokens: None,
-            // The most the OpenAI API admits per position (`top_logprobs` lies in 0..=20), so
-            // every request of that API is served.
-            max_logprobs: 20,
-            mem_fraction_static: 0.7,
-            tensor_parallel_size: NonZeroUsize::MIN,
-            data_parallel_size: NonZeroUsize::MIN,
-            worker_groups: None,
-            hosts: Vec::new(),
-            engine_host: None,
-            server_config: ServerConfig::default(),
-            admin_config: AdminConfig::default(),
-            storage_config: storage::ServerSettings::default(),
-            load_config: LoadConfig::default(),
-            kv_cache_config: KvCacheConfig::default(),
-            scheduler_config: SchedulerOptions::default(),
-            speculative_config: SpeculativeConfig::default(),
-            migration_config: MigrationConfig::default(),
-            update_config: UpdateConfig::default(),
-            device_config: DeviceConfig::default(),
-            moe_config: MoeConfig::default(),
-            cuda_graph_config: CudaGraphConfig::default(),
-            builder_config: proto::config::BuilderConfig::default(),
-            worker_config: WorkerConfig::default(),
-            sanitizer_config: proto::config::SanitizerConfig::default(),
-            profiling_config: ProfilingConfig::default(),
-            kv_events_config: proto::config::KvEventsConfig::default(),
-            logging_config: LoggingConfig::default(),
-            chat_config: ChatConfig::default(),
-            video_config: VideoConfig::default(),
-            media_config: MediaConfig::default(),
-            paused: false,
-            asleep: false,
-            flush: 0,
-            adapters: std::collections::BTreeMap::new(),
-        }
-    }
 }
 
 /// The daemon's listeners (`admin_config`): the address its HTTP server serves the client API
@@ -641,10 +730,12 @@ fn chat(config: &ChatConfig) -> anyhow::Result<hlse::processor::ChatOptions> {
 /// engines reported, so a configuration of this build differs from it (`epoch::change`).
 pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineConfig> {
     let engine_host = config
+        .placement
         .engine_host
         .clone()
         .or_else(|| {
             config
+                .placement
                 .worker_groups
                 .as_ref()
                 .and_then(|groups| groups.iter().flat_map(|group| group.ranks.iter()).next())
@@ -653,14 +744,14 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| leader_host(config));
-    let worker_groups = match &config.worker_groups {
+    let worker_groups = match &config.placement.worker_groups {
         Some(stated) => proto::config::WorkerGroupConfig::place(stated.clone(), &engine_host)
             .context("placing `worker_groups`")?,
         None => proto::config::WorkerGroupConfig::shorthand(
             &engine_host,
-            &config.device_config,
-            config.tensor_parallel_size.get(),
-            config.data_parallel_size.get(),
+            &config.placement.device,
+            config.placement.tensor_parallel_size.get(),
+            config.placement.data_parallel_size.get(),
         )?,
     };
     let engine = proto::config::EngineConfig {
@@ -672,51 +763,54 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
             root: None,
             locks: proto::checkpoint::Locks::default(),
             base: None,
-            lora_path: stated(config.lora.as_deref(), config.lora_dir.as_deref())
-                .map(str::to_owned),
-            max_model_len: config.max_model_len.map_or(0, NonZeroU32::get),
-            dtype: config.dtype,
+            lora_path: stated(
+                config.checkpoint.lora.as_deref(),
+                config.checkpoint.lora_dir.as_deref(),
+            )
+            .map(str::to_owned),
+            max_model_len: config.checkpoint.max_model_len.map_or(0, NonZeroU32::get),
+            dtype: config.checkpoint.dtype,
             generation_limits: Default::default(),
             bos: 0,
             eos: Vec::new(),
         },
         parallel: proto::config::ParallelConfig {
-            tensor_parallel_size: config.tensor_parallel_size,
-            data_parallel_size: config.data_parallel_size,
+            tensor_parallel_size: config.placement.tensor_parallel_size,
+            data_parallel_size: config.placement.data_parallel_size,
             engine_host,
             worker_groups,
         },
-        max_running_requests: config.max_running_requests,
-        max_num_batched_tokens: config.max_num_batched_tokens,
-        max_logprobs: config.max_logprobs,
-        device: config.device_config.clone(),
-        scheduler: config.scheduler_config.clone().into(),
-        media: config.media_config.clone(),
-        mem_fraction_static: config.mem_fraction_static,
+        max_running_requests: config.engine.max_running_requests,
+        max_num_batched_tokens: config.engine.max_num_batched_tokens,
+        max_logprobs: config.engine.max_logprobs,
+        device: config.placement.device.clone(),
+        scheduler: config.engine.scheduler.clone().into(),
+        media: config.checkpoint.media.clone(),
+        mem_fraction_static: config.engine.mem_fraction_static,
         load: {
-            let mut load = config.load_config.clone();
-            if let Some(format) = &config.load_format {
+            let mut load = config.checkpoint.load.clone();
+            if let Some(format) = &config.checkpoint.load_format {
                 load.format = format.clone();
             }
             load
         },
-        kv_cache: config.kv_cache_config.clone(),
-        moe: config.moe_config.clone(),
-        cuda_graph: config.cuda_graph_config.clone(),
-        builder: config.builder_config.clone(),
-        worker: config.worker_config.clone(),
-        sanitizer: config.sanitizer_config,
-        speculative: config.speculative_config.clone(),
-        video: config.video_config.clone(),
-        processor_options: config.mm_processor_kwargs.clone(),
-        chat: chat(&config.chat_config)?,
-        profiling: config.profiling_config.clone(),
-        kv_events: config.kv_events_config.clone(),
-        package: config.package.clone(),
+        kv_cache: config.engine.kv_cache.clone(),
+        moe: config.engine.moe.clone(),
+        cuda_graph: config.engine.cuda_graph.clone(),
+        builder: config.engine.builder.clone(),
+        worker: config.engine.worker.clone(),
+        sanitizer: config.diagnostics.sanitizer,
+        speculative: config.engine.speculative.clone(),
+        video: config.checkpoint.video.clone(),
+        processor_options: config.checkpoint.mm_processor_kwargs.clone(),
+        chat: chat(&config.checkpoint.chat)?,
+        profiling: config.diagnostics.profiling.clone(),
+        kv_events: config.diagnostics.kv_events.clone(),
+        package: config.engine.package.clone(),
         // A configuration no package was read for (one an earlier executable handed over, whose
         // engines run the built-in packages it compiled in, or a test's) names no built-in
         // packages: the empty package, which differs from every package read from a source tree.
-        builtins: config.builtins.clone().unwrap_or_default(),
+        builtins: config.engine.builtins.clone().unwrap_or_default(),
     };
     refuse_split_union(&engine)?;
     Ok(engine)
@@ -765,17 +859,22 @@ fn refuse_split_union(engine: &proto::config::EngineConfig) -> anyhow::Result<()
 ///
 /// Empty while unstated; [`validate`] refuses that.
 pub fn model(config: &Config) -> &str {
-    stated(config.model.as_deref(), config.model_dir.as_deref()).unwrap_or_default()
+    stated(
+        config.checkpoint.model.as_deref(),
+        config.checkpoint.model_dir.as_deref(),
+    )
+    .unwrap_or_default()
 }
 
 /// Whether the configuration states a model, as a repository or a directory.
 fn states_model(config: &Config) -> bool {
-    config.model.is_some() || config.model_dir.is_some()
+    config.checkpoint.model.is_some() || config.checkpoint.model_dir.is_some()
 }
 
 /// The single model name the API serves: `served_model_name`, else the model.
 pub fn served_model_name(config: &Config) -> &str {
     config
+        .checkpoint
         .served_model_name
         .as_deref()
         .unwrap_or_else(|| model(config))
@@ -813,8 +912,16 @@ fn validate_checkpoints_and_adapters(config: &Config) -> anyhow::Result<()> {
     // A checkpoint is stated once; the resolver checks a repository's name when it resolves
     // the checkpoint (`api::model::assets::model_source`).
     for (name, repository, directory) in [
-        ("model", config.model.is_some(), config.model_dir.is_some()),
-        ("lora", config.lora.is_some(), config.lora_dir.is_some()),
+        (
+            "model",
+            config.checkpoint.model.is_some(),
+            config.checkpoint.model_dir.is_some(),
+        ),
+        (
+            "lora",
+            config.checkpoint.lora.is_some(),
+            config.checkpoint.lora_dir.is_some(),
+        ),
     ] {
         anyhow::ensure!(
             !(repository && directory),
@@ -822,7 +929,7 @@ fn validate_checkpoints_and_adapters(config: &Config) -> anyhow::Result<()> {
         );
     }
     // An adapter is named as a request's model, which the served model's name already is.
-    for (name, path) in &config.adapters {
+    for (name, path) in &config.controls.adapters {
         anyhow::ensure!(
             !name.is_empty(),
             "`adapters` names an adapter by an empty name"
@@ -843,7 +950,7 @@ fn validate_checkpoints_and_adapters(config: &Config) -> anyhow::Result<()> {
 /// outbound egress/auth rules.
 fn validate_network_and_hosts(config: &Config) -> anyhow::Result<()> {
     // Every scheduler binds the KV events' endpoints offset by its number from the first's.
-    let events = &config.kv_events_config;
+    let events = &config.diagnostics.kv_events;
     for (name, endpoint) in [
         ("endpoint", &events.endpoint),
         ("replay_endpoint", &events.replay_endpoint),
@@ -856,17 +963,17 @@ fn validate_network_and_hosts(config: &Config) -> anyhow::Result<()> {
         }
     }
     let mut hosts = std::collections::BTreeSet::new();
-    for host in &config.hosts {
+    for host in &config.placement.hosts {
         anyhow::ensure!(!host.trim().is_empty(), "`hosts` names an empty host");
         anyhow::ensure!(hosts.insert(host), "`hosts` names {host} twice");
     }
     anyhow::ensure!(
-        config.hosts.len() < 2 || config.admin_config.join != 0,
+        config.placement.hosts.len() < 2 || config.service.admin.join != 0,
         "`admin_config.join` is the port the other nodes reach the leader at: a deployment of \
          several nodes states a fixed one"
     );
     // A dial names one destination of the allowlist exactly, so an entry is one address.
-    for address in &config.server_config.egress {
+    for address in &config.service.server.egress {
         anyhow::ensure!(
             proto::config::dialable(address),
             "`server_config.egress` entry {address:?} is no `<host>:<port>` or `unix:<path>` address"
@@ -875,14 +982,15 @@ fn validate_network_and_hosts(config: &Config) -> anyhow::Result<()> {
     // A stated key is the token itself: an empty one would admit an empty bearer token.
     anyhow::ensure!(
         config
-            .server_config
+            .service
+            .server
             .api_key
             .as_ref()
             .is_none_or(|key| !key.is_empty()),
         "`server_config.api_key` must not be empty"
     );
     // The daemon binds `admin_config`'s address, so an empty one fails here rather than at bind.
-    let admin = &config.admin_config;
+    let admin = &config.service.admin;
     anyhow::ensure!(
         admin.node_lease >= MIN_NODE_LEASE,
         "`admin_config.node_lease` must be at least {:?}: a node ends its processes a third of the \
@@ -909,13 +1017,13 @@ fn validate_network_and_hosts(config: &Config) -> anyhow::Result<()> {
 /// speculative decoding configuration.
 fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Result<()> {
     // A kernel's records are CUPTI's, which a process whose counters are off never loads.
-    let profiling = &config.profiling_config;
+    let profiling = &config.diagnostics.profiling;
     anyhow::ensure!(
         profiling.counters || profiling.kernel_records.is_none(),
         "`profiling_config.kernel_records` is recorded by CUPTI, which `profiling_config.counters \
          = false` keeps unloaded: switch the counters on or leave the records unset"
     );
-    let graphs = &config.cuda_graph_config;
+    let graphs = &config.engine.cuda_graph;
     increasing(
         "cuda_graph_config.decode_batch_sizes",
         &graphs.decode_batch_sizes,
@@ -926,17 +1034,18 @@ fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Resu
     )?;
     increasing(
         "video_config.text_capacities",
-        &config.video_config.text_capacities,
+        &config.checkpoint.video.text_capacities,
     )?;
     // The shorthand puts its ranks, in rank order, on the CUDA devices
     // the order names (the engine refuses two ranks of a host on one).
-    let devices = &config.device_config.devices;
+    let devices = &config.placement.device.devices;
     if !devices.is_empty() {
-        let ranks = config.tensor_parallel_size.get() * config.data_parallel_size.get();
+        let ranks =
+            config.placement.tensor_parallel_size.get() * config.placement.data_parallel_size.get();
         anyhow::ensure!(
-            config.device_config.device == proto::config::DeviceKind::Cuda,
+            config.placement.device.device == proto::config::DeviceKind::Cuda,
             "`device_config.devices` orders CUDA devices: `device_config.device` is `{}`",
-            config.device_config.device
+            config.placement.device.device
         );
         anyhow::ensure!(
             devices.len() == ranks,
@@ -946,19 +1055,20 @@ fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Resu
         );
     }
     config
-        .speculative_config
+        .engine
+        .speculative
         .check()
         .map_err(anyhow::Error::msg)?;
     // Each rank grants itself this share of every device's total
     // storage, so any finite value in (0, 1] is meaningful.
     anyhow::ensure!(
-        config.mem_fraction_static.is_finite()
-            && config.mem_fraction_static > 0.0
-            && config.mem_fraction_static <= 1.0,
+        config.engine.mem_fraction_static.is_finite()
+            && config.engine.mem_fraction_static > 0.0
+            && config.engine.mem_fraction_static <= 1.0,
         "invalid `mem_fraction_static`: {} must be finite and in (0, 1]",
-        config.mem_fraction_static
+        config.engine.mem_fraction_static
     );
-    if config.worker_groups.is_some()
+    if config.placement.worker_groups.is_some()
         && let Some((option, _)) = scoped_options()
             .find(|(path, scope)| *scope == Scope::Shorthand && stated.contains(path))
     {
@@ -969,7 +1079,7 @@ fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Resu
     }
     // The model holds the capacity to its own bounds when its processor
     // is bound; a duration that is no positive number admits nothing.
-    if let Some(seconds) = config.video_config.max_seconds {
+    if let Some(seconds) = config.checkpoint.video.max_seconds {
         anyhow::ensure!(
             seconds.is_finite() && seconds > 0.0,
             "`video_config.max_seconds` must be a positive number of seconds, got {seconds}"
@@ -982,25 +1092,25 @@ fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Resu
 fn validate_timeouts_and_updates(config: &Config) -> anyhow::Result<()> {
     // Zero worker bounds would trip watchdogs, rendezvous, or control-loop reports immediately.
     for (name, value) in [
-        ("watchdog_timeout", config.worker_config.watchdog_timeout),
-        ("report_period", config.worker_config.report_period),
-        ("join_timeout", config.worker_config.join_timeout),
+        ("watchdog_timeout", config.engine.worker.watchdog_timeout),
+        ("report_period", config.engine.worker.report_period),
+        ("join_timeout", config.engine.worker.join_timeout),
     ] {
         anyhow::ensure!(
             !value.is_zero(),
             "invalid `worker_config.{name}`: it must be positive"
         );
     }
-    if let Some(request_timeout) = config.server_config.request_timeout {
+    if let Some(request_timeout) = config.service.server.request_timeout {
         anyhow::ensure!(
             !request_timeout.is_zero(),
             "invalid `server_config.request_timeout`: it must be positive when set"
         );
     }
     for (name, value) in [
-        ("timeout", config.media_config.timeout),
-        ("connect_timeout", config.media_config.connect_timeout),
-        ("probe_timeout", config.media_config.probe_timeout),
+        ("timeout", config.checkpoint.media.timeout),
+        ("connect_timeout", config.checkpoint.media.connect_timeout),
+        ("probe_timeout", config.checkpoint.media.probe_timeout),
     ] {
         anyhow::ensure!(
             !value.is_zero(),
@@ -1008,23 +1118,23 @@ fn validate_timeouts_and_updates(config: &Config) -> anyhow::Result<()> {
         );
     }
     anyhow::ensure!(
-        config.media_config.connect_timeout <= config.media_config.timeout,
+        config.checkpoint.media.connect_timeout <= config.checkpoint.media.timeout,
         "invalid `media_config.connect_timeout` ({:?}): it must not exceed `media_config.timeout` \
          ({:?})",
-        config.media_config.connect_timeout,
-        config.media_config.timeout
+        config.checkpoint.media.connect_timeout,
+        config.checkpoint.media.timeout
     );
-    if let Some(slowdown) = config.update_config.transfer_slowdown {
+    if let Some(slowdown) = config.service.update.transfer_slowdown {
         anyhow::ensure!(
             slowdown.is_finite() && slowdown > 0.0,
             "invalid `update_config.transfer_slowdown`: {slowdown} must be positive"
         );
     }
     anyhow::ensure!(
-        !config.update_config.baseline.is_zero(),
+        !config.service.update.baseline.is_zero(),
         "invalid `update_config.baseline`: a baseline spans some time"
     );
-    let share = config.update_config.share;
+    let share = config.service.update.share;
     anyhow::ensure!(
         (0.0..=1.0).contains(&share),
         "invalid `update_config.share`: {share} must be in [0, 1]"
@@ -1042,17 +1152,17 @@ fn validate_timeouts_and_updates(config: &Config) -> anyhow::Result<()> {
 /// and it was started as none; when it was started as an entry of a deployment that lists no
 /// hosts; and when the entry of a node of several resolves to no address.
 pub fn identity(config: &Config, stated: Option<&str>) -> anyhow::Result<Identity> {
-    if config.hosts.is_empty() {
+    if config.placement.hosts.is_empty() {
         anyhow::ensure!(
             stated.is_none(),
             "this node was started as {}, and the deployment lists no `hosts`: a node is started \
              as one of its deployment's hosts",
             stated.unwrap_or_default()
         );
-        return Identity::of(&[], &this_host(), config.admin_config.join);
+        return Identity::of(&[], &this_host(), config.service.admin.join);
     }
     let interfaces = node::Interfaces::of_host()?;
-    let entry = node::find(&config.hosts, stated, node::resolve, &interfaces)?;
+    let entry = node::find(&config.placement.hosts, stated, node::resolve, &interfaces)?;
     Identity::placed(config, &entry, &interfaces)
 }
 
@@ -1063,7 +1173,7 @@ pub fn identity(config: &Config, stated: Option<&str>) -> anyhow::Result<Identit
 ///
 /// Fails when the first host of a deployment of several nodes resolves to no address.
 pub fn leader_identity(config: &Config) -> anyhow::Result<Identity> {
-    let interfaces = if config.hosts.len() > 1 {
+    let interfaces = if config.placement.hosts.len() > 1 {
         node::Interfaces::of_host()?
     } else {
         node::Interfaces::default()
@@ -1074,7 +1184,12 @@ pub fn leader_identity(config: &Config) -> anyhow::Result<Identity> {
 /// The leader's name in the deployment: the first of `hosts`, or this host's for a deployment
 /// that lists none.
 pub fn leader_host(config: &Config) -> String {
-    config.hosts.first().cloned().unwrap_or_else(this_host)
+    config
+        .placement
+        .hosts
+        .first()
+        .cloned()
+        .unwrap_or_else(this_host)
 }
 
 /// How a change of `storage_config` from `previous` to `next` takes effect: at the next step when
@@ -1215,7 +1330,7 @@ impl Identity {
     /// Fails when `entry` is not one of `hosts`, or the entry of a node of several resolves to
     /// no address.
     fn placed(config: &Config, entry: &str, interfaces: &node::Interfaces) -> anyhow::Result<Self> {
-        let mut identity = Self::of(&config.hosts, entry, config.admin_config.join)?;
+        let mut identity = Self::of(&config.placement.hosts, entry, config.service.admin.join)?;
         if identity.nodes > 1 {
             identity.address = Some(node::address(entry, &node::resolve(entry), interfaces)?);
         }
@@ -1255,10 +1370,9 @@ mod tests {
     use super::*;
 
     fn valid_config() -> Config {
-        Config {
-            model: Some("org/model".to_owned()),
-            ..Config::default()
-        }
+        let mut config = Config::default();
+        config.checkpoint.model = Some("org/model".to_owned());
+        config
     }
 
     #[test]
@@ -1267,23 +1381,23 @@ mod tests {
         validate(&valid_config(), &stated).expect("default config with model is valid");
 
         let mut zero_join = valid_config();
-        zero_join.worker_config.join_timeout = Duration::ZERO;
+        zero_join.engine.worker.join_timeout = Duration::ZERO;
         let err = validate(&zero_join, &stated).unwrap_err().to_string();
         assert!(err.contains("worker_config.join_timeout"), "{err}");
 
         let mut zero_request = valid_config();
-        zero_request.server_config.request_timeout = Some(Duration::ZERO);
+        zero_request.service.server.request_timeout = Some(Duration::ZERO);
         let err = validate(&zero_request, &stated).unwrap_err().to_string();
         assert!(err.contains("server_config.request_timeout"), "{err}");
 
         let mut zero_probe = valid_config();
-        zero_probe.media_config.probe_timeout = Duration::ZERO;
+        zero_probe.checkpoint.media.probe_timeout = Duration::ZERO;
         let err = validate(&zero_probe, &stated).unwrap_err().to_string();
         assert!(err.contains("media_config.probe_timeout"), "{err}");
 
         let mut connect_gt_total = valid_config();
-        connect_gt_total.media_config.timeout = Duration::from_secs(5);
-        connect_gt_total.media_config.connect_timeout = Duration::from_secs(10);
+        connect_gt_total.checkpoint.media.timeout = Duration::from_secs(5);
+        connect_gt_total.checkpoint.media.connect_timeout = Duration::from_secs(10);
         let err = validate(&connect_gt_total, &stated)
             .unwrap_err()
             .to_string();
