@@ -39,53 +39,35 @@ fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> weights::Error {
 /// process that built it, or installed it from another engine's build: a reader takes the bytes
 /// and the slice beside them only once their seals verify, and builds otherwise.
 fn cached_wasm_path(cache: &Path, digest: &str) -> Option<PathBuf> {
-    if !digest.is_empty() && digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        Some(
-            cache
-                .join("wasm")
-                .join(format!("{digest}-{}.wasm", hlse::abi::IDENTITY)),
-        )
-    } else {
-        None
-    }
+    builder::package::wasm::cached_path(cache, digest, hlse::abi::IDENTITY)
 }
 
 /// The file beside a cached `.wasm` artifact `wasm` that records the digest of its module's
 /// device slice (`registry::Module::slice`), which a process that reads the artifact instead of
 /// building it takes the slice from.
 fn slice_path(wasm: &Path) -> PathBuf {
-    wasm.with_extension("slice")
+    builder::package::wasm::slice_path(wasm)
 }
 
 /// What the cached artifact `wasm` is sealed as: the module of the source its name states.
 fn wasm_context(wasm: &Path) -> String {
-    format!(
-        "module {}",
-        wasm.file_name().unwrap_or_default().to_string_lossy()
-    )
+    builder::package::wasm::wasm_context(wasm)
 }
 
 /// What the device slice beside the cached artifact `wasm` is sealed as.
 fn slice_context(wasm: &Path) -> String {
-    format!(
-        "device slice {}",
-        wasm.file_name().unwrap_or_default().to_string_lossy()
-    )
+    builder::package::wasm::slice_context(wasm)
 }
 
 /// The bytes of the cached artifact `wasm`, when a base process sealed them.
 fn sealed_wasm(wasm: &Path) -> Option<Vec<u8>> {
-    builder::seal::read_file(wasm, &wasm_context(wasm)).ok()
+    builder::package::wasm::read_sealed_wasm(wasm)
 }
 
 /// The device slice the build recorded beside the cached artifact `wasm`, when a base process
 /// sealed one there.
 fn sealed_slice(wasm: &Path) -> Option<String> {
-    let path = slice_path(wasm);
-    builder::seal::read_file(&path, &slice_context(wasm))
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map(|slice| slice.trim().to_owned())
+    builder::package::wasm::read_sealed_slice(wasm)
 }
 
 /// `module` with the device slice its build recorded beside the cached artifact `wasm`, when one
@@ -523,28 +505,28 @@ fn held(package: &proto::config::Package) -> weights::Result<bool> {
 
 /// The key of `package`'s build lock, staging root and Cargo target directory: the SHA-256, as
 /// 32 hexadecimal digits, of where the build reads its source (this node's copy of it or the
-/// package's directory), the root crate's name and the source directories of its dependencies
-/// ([`dependency_roots`]), read from the copy when the node holds one and else from the
-/// directory. A copy's directories are named as they are staged ([`place::Placement`]): by the
-/// crates they hold, not the checkout the leader read them from, since staging writes every file
-/// whose bytes changed and keeps the modification time of every other, so Cargo judges every
-/// unit of the staged tree by the copy it was staged from. Copies of the same crates from any
-/// checkout then share a key and every unchanged unit; a build from a directory, which is not
-/// staged, keeps the key of its checkout, as below.
+/// package's directory) and the source directories of its dependencies ([`dependency_roots`]),
+/// read from the copy when the node holds one and else from the directory. A copy's directories
+/// are named as they are staged ([`place::Placement`]): by the crates they hold, not the checkout
+/// the leader read them from, since staging writes every file whose bytes changed and keeps the
+/// modification time of every other, so Cargo judges every unit of the staged tree by the copy it
+/// was staged from. Copies of the same crates from any checkout then share a key and every
+/// unchanged unit; a build from a directory, which is not staged, keeps the key of its checkout,
+/// as below.
 ///
-/// Every package directory whose root crate builds on one checkout of its dependencies (one SDK
-/// tree, say) shares their key, so a live operator's candidates, each a directory of its own,
-/// compile the dependencies once and each candidate after the first compiles its root crate
-/// alone: the build removes the root crate's units before it compiles ([`registry::clean_root`]),
-/// as a unit another directory's root crate left passes for this one's. Two checkouts built
-/// from their directories never share a key: Cargo names a path package's units by its path
-/// relative to its workspace's root and judges them fresh by the modification times of the files
-/// their dep-info lists, so a target directory two checkouts shared would serve units of one as
-/// the other's, a module built from one checkout's SDK macros and another's types. A copy staged on this node and the
-/// directory it was read from are two checkouts too, of one layout. The directories name the
-/// trees the build reads, not their contents: an edit leaves the key as it is, and Cargo
-/// rebuilds what changed. The built-in packages and a deployment's package, on other
-/// dependencies or of other names, compile concurrently under locks of their own.
+/// The root crate's own package name is intentionally excluded so deployments with different
+/// `[package] name` values on the same SDK/dependency crates reuse the already-compiled dependency
+/// units (`hlse`, `schedules`, `hlse-core`, `serde`, etc.) instead of cold-recompiling dozens of
+/// crates per deployment name. Every package directory whose root crate builds on one checkout of
+/// its dependencies shares their key, so a live operator's candidates compile the dependencies
+/// once and each candidate after the first compiles its root crate alone: the build removes the
+/// root crate's units before it compiles ([`registry::clean_root`]), as a unit another directory's
+/// root crate left passes for this one's. Two checkouts built from their directories never share a
+/// key: Cargo names a path package's units by its path relative to its workspace's root and judges
+/// them fresh by the modification times of the files their dep-info lists, so a target directory
+/// two checkouts shared would serve units of one as the other's. The built-in packages and a
+/// deployment's package have distinct dependency sets and compile concurrently under locks of
+/// their own.
 fn package_key(package: &proto::config::Package) -> String {
     let directory = Path::new(&package.directory);
     let manifest = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
@@ -598,18 +580,12 @@ fn build_key(
 ) -> String {
     use sha2::Digest as _;
 
-    let name = read(&place(directory).join("Cargo.toml"))
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|table| Some(table.get("package")?.get("name")?.as_str()?.to_owned()))
-        .unwrap_or_default();
-
-    // Each field ends in a zero byte, which no path or crate name holds.
+    // Each field ends in a zero byte, which no path holds. Excluding the root crate's name allows
+    // distinct deployment packages sharing the same dependency roots to reuse compiled dependency
+    // units while `registry::clean_root` keeps the root crate's own units isolated.
     let mut hash = sha2::Sha256::new();
-    for field in [source.as_bytes(), name.as_bytes()] {
-        hash.update(field);
-        hash.update([0]);
-    }
+    hash.update(source.as_bytes());
+    hash.update([0]);
     let roots: BTreeSet<PathBuf> = dependency_roots(directory, read, place)
         .iter()
         .map(|root| named(root))
@@ -795,7 +771,7 @@ fn load_cached_wasm(
 /// builds nor compiles a module an earlier one loaded. A module built here is built with its
 /// device slice (`registry::Module::slice`), at once, and the slice's digest is kept beside the
 /// cached `.wasm`. Each package builds under the lock, staging root and Cargo target directory of
-/// its root crate's name and its dependencies' checkout ([`package_key`]), its root crate's units
+/// its dependencies' checkout ([`package_key`]), its root crate's units
 /// removed first, so `builtins` and a deployment package build concurrently, the candidates of
 /// one checkout compile its dependencies once, and no two checkouts share a build.
 ///
@@ -1347,9 +1323,11 @@ mod tests {
                 target.join("release/deps"),
                 target.join("slice/release/deps"),
             ] {
-                for entry in fs::read_dir(&deps).unwrap().flatten() {
-                    let modified = entry.metadata().unwrap().modified().unwrap();
-                    units.push((entry.path(), modified));
+                if let Ok(entries) = fs::read_dir(&deps) {
+                    for entry in entries.flatten() {
+                        let modified = entry.metadata().unwrap().modified().unwrap();
+                        units.push((entry.path(), modified));
+                    }
                 }
             }
             units.sort();
@@ -1358,6 +1336,7 @@ mod tests {
 
         let built = module(&first).expect("the first candidate builds");
         assert!(carries(&built, b"candidate-1") && carries(&built, b"checkout1"));
+        assert_eq!(built.slice(), Some(""));
         let units = dependency_units();
         assert!(!units.is_empty());
 
@@ -1366,6 +1345,28 @@ mod tests {
             carries(&built, b"candidate-2") && !carries(&built, b"candidate-1"),
             "the second candidate's module is built from its own root crate"
         );
+        assert_eq!(units, dependency_units());
+
+        // A third deployment package with a different `[package] name` on the exact same
+        // dependency checkout shares the target key and reuses the compiled dependency units.
+        let renamed_dir = host.path().join("renamed");
+        let dependency = format!(
+            "[dependencies]\nmarker = {{ path = \"{}\" }}\n[workspace]\n",
+            macros.display()
+        );
+        let section = "#[used]\n#[unsafe(link_section = \"candidate\")]\n\
+                       static CANDIDATE: [u8; 11] = *b\"candidate-3\";\n";
+        write_tree(
+            &renamed_dir,
+            &[
+                ("Cargo.toml", &manifest("other-deployment", &dependency)),
+                ("src/main.rs", &marker_main(section)),
+            ],
+        );
+        let renamed = package_in(&renamed_dir);
+        assert_eq!(key, package_key(&renamed));
+        let built = module(&renamed).expect("the renamed deployment builds");
+        assert!(carries(&built, b"candidate-3") && carries(&built, b"checkout1"));
         assert_eq!(units, dependency_units());
     }
 

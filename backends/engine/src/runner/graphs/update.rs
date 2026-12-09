@@ -1252,13 +1252,22 @@ impl Graphs {
             state.serving = kept;
         }
         state.settle();
+        let mut dropped_graphs = Vec::with_capacity(plan.evict.len());
         for (bid, generation) in plan.evict {
-            if let Some(bucket) = state.ids.get(bid).cloned() {
-                state.graphs.remove(&(bucket, generation));
+            if let Some(bucket) = state.ids.get(bid).cloned()
+                && let Some(graph) = state.graphs.remove(&(bucket, generation))
+            {
+                dropped_graphs.push(graph);
             }
         }
-        state.generations.remove(&number);
+        let dropped_generation = state.generations.remove(&number);
         drop(state);
+        if !dropped_graphs.is_empty() || dropped_generation.is_some() {
+            // `self.settle()` has already synchronized the device stream, so tearing down the
+            // rolled-back graphs and generation handle on the low-priority reaper avoids blocking
+            // the serving worker thread on `cuGraphExecDestroy` or host teardown.
+            crate::reaper::reap((dropped_graphs, dropped_generation));
+        }
         Ok(())
     }
 
@@ -1384,12 +1393,25 @@ impl Graphs {
             .collect();
 
         let mut evicted = Vec::with_capacity(candidates.len());
+        let mut dropped = Vec::with_capacity(candidates.len());
         for (bucket, gid) in candidates {
             if state.lifecycle.drop_graph(gid).is_ok() {
                 let _ = state.lifecycle.return_leases(gid);
-                state.graphs.remove(&(bucket.clone(), serving));
+                if let Some(graph) = state.graphs.remove(&(bucket.clone(), serving)) {
+                    dropped.push(graph);
+                }
                 evicted.push(bucket);
             }
+        }
+        drop(state);
+        if !dropped.is_empty() {
+            // Evicted unused graphs were never launched (`!rec.launched`), so deferring their
+            // `cuGraphExecDestroy` / capture-arena teardown to the low-priority reaper thread
+            // prevents `hlse.worker.prepare` from burning tens of milliseconds on the worker loop.
+            crate::reaper::run(move || {
+                drop(dropped);
+                crate::heap::release();
+            });
         }
         evicted
     }
