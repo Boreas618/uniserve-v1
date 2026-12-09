@@ -92,13 +92,9 @@ impl Drop for Core {
             if reclaim::discarding() {
                 return Ok(());
             }
-            // Defer `cuGraphDestroy` outside `GRAPH_DRIVER_LOCK` and `driver_gate` while a heavy
-            // GPU step is executing on this device.
-            crate::driver_gate::wait_heavy_step_idle(context.device());
-            if reclaim::discarding() {
-                return Ok(());
-            }
             let result = driver::in_context(context.raw(), |driver| {
+                // `enter_graph_op` defers across active process-wide heavy GPU steps outside
+                // `GRAPH_DRIVER_LOCK` and `driver_gate` using one atomic `HeavyDeferBudget`.
                 let _op = enter_graph_op("cuGraphDestroy");
                 driver.check(
                     // SAFETY: the graph is owned and destroyed once.
@@ -399,10 +395,14 @@ impl GraphExec {
         // The launch resolves the executable in the stream's context; the
         // calling thread may have none.
         let _context = stream.enter()?;
+        // Hold `driver_gate` Side A across `arm_pending_heavy_step()` + `cuGraphLaunch` so
+        // single-rank (`TP=1`, e.g. `2P2D` disaggregation) launches cannot race into an active
+        // Side-B implicit-sync driver op and Side-B waiters waking on Side-A exit observe the
+        // armed `HeavyStepGuard` with zero ARM64 TOCTOU window (identical to multi-rank
+        // `LaunchBarrier` launches).
+        let _submit = crate::driver_gate::enter_graph_launch();
         // Arm any pending heavy GPU step on this thread strictly AFTER lazy graph refresh /
-        // `MeasuredWindow` and strictly BEFORE `cuGraphLaunch` + `exit_collective_submit()`,
-        // closing the race where a Side-B waiter wakes on `exit_collective_submit` into a freshly
-        // launched heavy prefill.
+        // `MeasuredWindow` and strictly BEFORE `cuGraphLaunch` + Side-A exit.
         crate::driver_gate::arm_pending_heavy_step();
         driver.check(
             // SAFETY: the executable is live while this value is, and the
@@ -460,15 +460,10 @@ impl Drop for GraphExec {
             if reclaim::discarding() {
                 return Ok(());
             }
-            // Defer `cuGraphExecDestroy` outside `GRAPH_DRIVER_LOCK` and `driver_gate` while a
-            // heavy GPU step is executing on `core.device`.
-            crate::driver_gate::wait_heavy_step_idle(core.device);
-            if reclaim::discarding() {
-                return Ok(());
-            }
             // Destroy the executable inside an inner scope BEFORE `core: Arc<Core>` drops at
             // closure exit, so an inline `Core::drop` on `cuda-reclaim` never re-enters
-            // `GRAPH_DRIVER_LOCK`.
+            // `GRAPH_DRIVER_LOCK`. `enter_graph_op` defers across active heavy GPU steps outside
+            // `GRAPH_DRIVER_LOCK` and `driver_gate` with one atomic `HeavyDeferBudget`.
             let result = driver::in_context(core.context.raw(), |driver| {
                 let _op = enter_graph_op("cuGraphExecDestroy");
                 driver.check(
