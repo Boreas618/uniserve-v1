@@ -27,7 +27,7 @@ hlse-core = { path = ".", features = ["verification"] }
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = "allow"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(verus_only)', 'cfg(hlse_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

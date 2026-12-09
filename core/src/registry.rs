@@ -12,9 +12,6 @@
 //! Verified in place with Verus (zero `assume`, `admit`, `external_body`, or `unsafe`) against
 //! the 1-to-1 TLA+ specification of `Registry.tla` and safety properties R3, R4, and R5.
 
-// Verus specifies `str::as_bytes` rather than `String::as_bytes`.
-#![allow(clippy::redundant_as_str)]
-
 use core::cmp::Ordering;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
@@ -31,6 +28,14 @@ mod unregister;
 pub use spec::*;
 
 verus! {
+
+/// Views a `String` as UTF-8 bytes through `str::as_bytes` (the specification Verus binds).
+fn str_bytes(s: &str) -> (res: &[u8])
+    ensures
+        res@ == encode_utf8(s@),
+{
+    s.as_bytes()
+}
 
 /// Byte-sequence path key (UTF-8 encoding of a `/`-separated path).
 pub type SpecPath = Seq<u8>;
@@ -775,7 +780,7 @@ impl<I> Registry<I> {
                 },
             decreases n - i,
         {
-            let cand = paths[i].path.as_str().as_bytes();
+            let cand = str_bytes(paths[i].path.as_str());
             let clen = cand.len();
             let worth_checking = match best {
                 None => true,
@@ -815,7 +820,7 @@ impl<I> Registry<I> {
             decreases hi - lo,
         {
             let mid = lo + (hi - lo) / 2;
-            match bytes_cmp(self.table[mid].interface.as_str().as_bytes(), iface_bytes) {
+            match bytes_cmp(str_bytes(self.table[mid].interface.as_str()), iface_bytes) {
                 Ordering::Less => {
                     proof {
                         assert forall|k: int| 0 <= k < mid + 1 implies
@@ -888,7 +893,7 @@ impl<I> Registry<I> {
             decreases hi - lo,
         {
             let mid = lo + (hi - lo) / 2;
-            match bytes_cmp(paths[mid].path.as_str().as_bytes(), key_bytes) {
+            match bytes_cmp(str_bytes(paths[mid].path.as_str()), key_bytes) {
                 Ordering::Less => {
                     proof {
                         assert forall|k: int| 0 <= k < mid + 1 implies

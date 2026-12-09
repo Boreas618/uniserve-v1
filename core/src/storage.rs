@@ -583,6 +583,12 @@ pub struct Region {
     pub memory: String,
 }
 
+/// Host part `(host, part)` pairs belonging to one block class.
+pub type ClassHostParts = (u8, Vec<(String, u32)>);
+
+/// Per-group host part attachment: `(group, [(class, [(host, part), ...]), ...])`.
+pub type GroupHostParts = (GroupId, Vec<ClassHostParts>);
+
 /// A host region attached to an open session after [`Open`], with the class bindings and
 /// per-group host parts that copy into it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -593,7 +599,7 @@ pub struct HostAttachment {
     /// `(class, host_units)` pairs to bind to `region`.
     pub bindings: Vec<(u8, u32)>,
     /// Per group of the session, `(group, [(class, [(host, part), ...]), ...])`.
-    pub parts: Vec<(GroupId, Vec<(u8, Vec<(String, u32)>)>)>,
+    pub parts: Vec<GroupHostParts>,
 }
 
 /// A kind of block declared by a session layout.
