@@ -115,6 +115,19 @@ pub const SLAB: u64 = allocator::GRANULARITY;
 /// the room one step's admissions take of a size.
 pub const COMPACTION_CELLS: usize = 2;
 
+/// Maximum bytes of live pages evacuated past a lowered arena bound in a single periodic
+/// `migrate(&[])` call: large enough to drain multi-gigabyte switch-reclaim tails in well under a
+/// second at HBM bandwidth while bounding per-step copy work (~64 µs on 8 TB/s HBM3e).
+pub const TAIL_EVACUATION_BYTES: u64 = 512 << 20;
+
+/// Maximum individual pages moved (evacuated from tail or compacted below a lowered bound) in a
+/// single periodic `migrate(&[])` call, keeping `BufferPool::migrated` and WASM fuel bounded.
+pub const TAIL_EVACUATION_PAGES: usize = 2048;
+
+/// Maximum one-cell runs below a lowered bound compacted in one `migrate(&[])` call to create
+/// free whole cells for tail pages whose own class has no vacant slots below `end`.
+pub const TAIL_COMPACTION_CELLS: usize = 8;
+
 /// Default recurrent-state checkpoint interval (in sequence positions) used by built-in packages.
 pub const DEFAULT_CHECKPOINT_INTERVAL: u32 = 256;
 
@@ -1191,15 +1204,18 @@ impl Slabs {
         }
 
         // Evacuate live movable pages past any lowered arena bound (`limit_bytes`) into free or
-        // open slots strictly below `end`, so non-preempting bounds shrink in milliseconds rather
-        // than waiting for long-running requests to finish.
-        let mut tail_budget = budget.max(COMPACTION_CELLS);
+        // open slots strictly below `end`, and compact partially-vacant runs of other classes
+        // below `end` whenever a tail class has no room below `end` so cross-class fragmentation
+        // cannot deadlock tail shrinking.
+        let mut rem_bytes = TAIL_EVACUATION_BYTES;
+        let mut rem_pages = TAIL_EVACUATION_PAGES;
         for mirror in self.arenas.iter_mut() {
-            if tail_budget == 0 {
+            if rem_bytes == 0 || rem_pages == 0 {
                 break;
             }
-            let (moved, closed) = mirror.evacuate_tail(tail_budget);
-            tail_budget = tail_budget.saturating_sub(closed);
+            let (moved, bytes_used, pages_used) = mirror.evacuate_tail(rem_bytes, rem_pages);
+            rem_bytes = rem_bytes.saturating_sub(bytes_used);
+            rem_pages = rem_pages.saturating_sub(pages_used);
             moves.extend(moved);
         }
 

@@ -16,16 +16,35 @@ use super::jobs::{
 use super::verify::format_succession_refusal;
 use super::{epoch, operations};
 use crate::executor::messages::RankOperation;
-use crate::process::control::jobs::SilentJob;
+use crate::process::control::jobs::{Job, Lane, SilentJob};
 use crate::process::control::lifecycle::{self, Lifecycle, Update};
 use crate::process::control::{Input, MainProcess, state_shared_memory};
 use crate::process::sanitizer;
 use crate::process::topology::ranks;
 use crate::process::topology::start::Engine;
 
+/// Fire-and-forget detached job executing GPU switch reclaim off `Lane::Serial` so disjoint
+/// GPU/region groups reclaim concurrently without blocking serial storage jobs or each other.
+struct ReclaimJob<F>(F);
+
+impl<F: FnOnce() + Send + 'static> Job for ReclaimJob<F> {
+    type Output = ();
+    const NOTIFY: bool = false;
+
+    fn lane(&self) -> Lane {
+        Lane::Detached("reclaim")
+    }
+
+    fn run(self) {
+        (self.0)();
+    }
+
+    fn finish((): (), _proc: &mut MainProcess) {}
+}
+
 impl MainProcess {
-    /// Handles an unsolicited Storage Server `Event::Reclaim { gpu, bytes }` on the serial
-    /// operations thread without blocking the control thread.
+    /// Handles an unsolicited Storage Server `Event::Reclaim { gpu, bytes }` on a detached
+    /// reclaim worker without blocking the control thread or `Lane::Serial`.
     fn on_reclaim(&mut self, gpu: [u8; 16], bytes: u64) {
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -40,7 +59,7 @@ impl MainProcess {
         let binding = Arc::clone(&engine.execution.binding);
         let switch_host = Arc::clone(&self.storage.switch_host);
         let config = self.launch.engine_config.clone();
-        self.dispatch(SilentJob::serial(move || {
+        self.dispatch(ReclaimJob(move || {
             if let Err(error) = operations::reclaim::reclaim_queued_gpu(
                 &schedulers,
                 &head,
@@ -60,19 +79,30 @@ impl MainProcess {
         }));
     }
 
-    /// Handles an unsolicited Storage Server `Event::LiftReclaim { gpu }`: cancels any active
-    /// scheduler bound immediately on the control thread (`Message::LiftBound`) so a waiting
-    /// `reclaim_gpu` unblocks at once, then queues KV regrow and temporary host detach on the
-    /// serial operations thread.
+    /// Handles an unsolicited Storage Server `Event::LiftReclaim { gpu }`: cancels only the
+    /// scheduler bounds whose owning GPUs are all lifted (never disturbing sibling GPUs still
+    /// actively reclaiming disjoint regions), then queues KV regrow and temporary host detach on
+    /// the serial operations thread.
     fn on_lift_reclaim(&mut self, gpu: [u8; 16]) {
-        let lift_gen = lock(&self.storage.switch_host).clear_pending(gpu);
+        let (lift_gen, cancelled_regions, all_clear) =
+            lock(&self.storage.switch_host).clear_pending_with_regions(gpu);
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
-        for scheduler in &engine.schedulers.threads {
-            let _ = scheduler
-                .inbox
-                .send(crate::scheduler::Message::LiftBound(None));
+        if all_clear {
+            for scheduler in &engine.schedulers.threads {
+                let _ = scheduler
+                    .inbox
+                    .send(crate::scheduler::Message::LiftBound(None));
+            }
+        } else {
+            for region in cancelled_regions {
+                for scheduler in &engine.schedulers.threads {
+                    let _ = scheduler
+                        .inbox
+                        .send(crate::scheduler::Message::LiftBound(Some(region)));
+                }
+            }
         }
         // While a generation update is in flight (`Prepare`/`Prepared`/`Trial`/`Committing`),
         // old and new generation graphs coexist and `grow_after_update()` will regrow the KV
@@ -716,6 +746,13 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
+        if lock(&self.storage.switch_host).clear_all_pending() {
+            for scheduler in &engine.schedulers.threads {
+                let _ = scheduler
+                    .inbox
+                    .send(crate::scheduler::Message::LiftBound(None));
+            }
+        }
         // The drain stops the requests at the next step boundary; a complete drain has no
         // deadline, its requests continuing nowhere else.
         let deadline = (!drain.complete).then(Instant::now);

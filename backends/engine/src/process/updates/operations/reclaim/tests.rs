@@ -1,8 +1,9 @@
-use super::host::{apply_switch_host_plans, take_attached_for_detach};
+use super::host::{apply_switch_host_plans, shared_host_needed_by_class, take_attached_for_detach};
 use super::peer_return::{MAX_RECLAIM_RELEASE_CHUNK, reclaim_release_steps};
-use super::state::TemporaryHost;
+use super::state::{GroupClaim, TemporaryHost};
 use super::watch::{execute_local_copy_with, run_local_copy_pipeline};
 use super::*;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[test]
@@ -431,11 +432,13 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
             region_number: 3,
             limit_units: 9388,
             active_units: 368,
+            owned_units: 368,
             limit_bytes: 9388 * 4 * 655360,
         }];
         state
     });
     let attached_regions = lock(&switch_host).attached_region_numbers();
+    let empty_server = BTreeMap::new();
     let events: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     apply_switch_host_plans(
         vec![
@@ -443,6 +446,7 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
             make_plan(2, "host kv 2 def", 992, 14154, false),
         ],
         &attached_regions,
+        &empty_server,
         &switch_host,
         (
             |attach| {
@@ -498,6 +502,7 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
     let failed = apply_switch_host_plans(
         vec![make_plan(0, "host kv 0 abc", 700, 9388, true)],
         &attached_regions,
+        &empty_server,
         &switch_host,
         (
             |_| {
@@ -529,6 +534,7 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
     apply_switch_host_plans(
         vec![make_plan(0, "host kv 0 abc", 700, 9388, true)],
         &attached_regions,
+        &empty_server,
         &switch_host,
         (|_| Ok((3, 768)), |_| {}),
         (
@@ -555,6 +561,7 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
     let phase4_err = apply_switch_host_plans(
         vec![make_plan(3, "host kv 3 ghi", 512, 4096, false)],
         &attached_regions,
+        &empty_server,
         &switch_host,
         (
             |attach| Ok((9, attach.region.units)),
@@ -599,6 +606,7 @@ fn take_attached_for_detach_preserves_concurrent_active_gpus_unless_forced() {
             region_number: 4,
             limit_units: 1024,
             active_units: 256,
+            owned_units: 256,
             limit_bytes: 1024 * 65536,
         }];
         state.active_gpus = BTreeSet::from([gpu_a]);
@@ -632,6 +640,7 @@ fn clear_all_pending_aborts_in_flight_reclaim_and_enables_host_detach() {
             region_number: 3,
             limit_units: 1024,
             active_units: 256,
+            owned_units: 256,
             limit_bytes: 1024 * 65536,
         }];
         state
@@ -720,4 +729,150 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
         "ask_bound must abort promptly on cancellation, took {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn shared_region_group_coalesces_tp_gpus_and_isolates_disjoint_lifts() {
+    let gpu_0 = [0x01_u8; 16];
+    let gpu_1 = [0x02_u8; 16];
+    let gpu_2 = [0x03_u8; 16];
+    let gpu_3 = [0x04_u8; 16];
+    let gpu_disjoint = [0x05_u8; 16];
+    let mut state = SwitchHostState::default();
+
+    // All four TP GPUs receive `Event::Reclaim`, plus one disjoint GPU on region 2.
+    assert!(state.enqueue_reclaim(gpu_0, 2 << 30));
+    assert!(state.enqueue_reclaim(gpu_1, 4 << 30));
+    assert!(state.enqueue_reclaim(gpu_2, 3 << 30));
+    assert!(state.enqueue_reclaim(gpu_disjoint, 1 << 30));
+
+    // GPU 0 claims shared TP region 1 and eagerly sweeps queued siblings GPU 1 and GPU 2,
+    // taking the maximum demand (`4 GiB`).
+    let (bytes_0, epoch_0) = state.take_queued(gpu_0).expect("gpu_0 queued");
+    let GroupClaim::Owner {
+        gid: tp_gid,
+        demand_bytes,
+    } = state.claim_or_coalesce_group(gpu_0, bytes_0, epoch_0, &[1], &[gpu_0, gpu_1, gpu_2, gpu_3])
+    else {
+        panic!("expected gpu_0 to own shared TP region group");
+    };
+    assert_eq!(demand_bytes, 4 << 30);
+    // Already swept siblings return `None` from `take_queued` so their spawned threads exit fast.
+    assert_eq!(state.take_queued(gpu_1), None);
+    assert_eq!(state.take_queued(gpu_2), None);
+
+    // Late-arriving sibling GPU 3 on the same shared region 1 coalesces into `tp_gid` and raises
+    // its demand to `6 GiB` instead of launching a competing `Message::Bound` on region 1.
+    assert!(state.enqueue_reclaim(gpu_3, 6 << 30));
+    let (bytes_3, epoch_3) = state.take_queued(gpu_3).expect("gpu_3 queued");
+    assert!(matches!(
+        state
+            .claim_or_coalesce_group(gpu_3, bytes_3, epoch_3, &[1], &[gpu_0, gpu_1, gpu_2, gpu_3],),
+        GroupClaim::Coalesced
+    ));
+    assert_eq!(state.group_demand_bytes(tp_gid), 6 << 30);
+
+    // Disjoint GPU on region 2 claims its own group concurrently without waiting on region 1.
+    let (bytes_d, epoch_d) = state.take_queued(gpu_disjoint).expect("disjoint queued");
+    let GroupClaim::Owner { gid: dis_gid, .. } =
+        state.claim_or_coalesce_group(gpu_disjoint, bytes_d, epoch_d, &[2], &[gpu_disjoint])
+    else {
+        panic!("expected disjoint GPU on region 2 to run concurrently");
+    };
+    assert_ne!(tp_gid, dis_gid);
+
+    // Lifting the disjoint GPU cancels ONLY region 2 and leaves `tp_gid` untouched (`all_clear = false`).
+    let (_, cancelled_regions, all_clear) = state.clear_pending_with_regions(gpu_disjoint);
+    assert_eq!(cancelled_regions, vec![2]);
+    assert!(!all_clear);
+    assert!(state.is_group_cancelled(dis_gid));
+    assert!(!state.is_group_cancelled(tp_gid));
+    assert!(state.finish_group(dis_gid).is_empty());
+
+    // Lifting GPU 0 alone must NOT cancel `tp_gid` while GPUs 1, 2, 3 remain active.
+    let (_, cancelled_regions, all_clear) = state.clear_pending_with_regions(gpu_0);
+    assert!(cancelled_regions.is_empty());
+    assert!(!all_clear);
+    assert!(!state.is_group_cancelled(tp_gid));
+
+    // Finishing `tp_gid` returns all remaining non-cancelled sibling GPUs (`gpu_1`, `gpu_2`, `gpu_3`).
+    let mut reported = state.finish_group(tp_gid);
+    reported.sort();
+    assert_eq!(reported, vec![gpu_1, gpu_2, gpu_3]);
+}
+
+#[test]
+fn shared_host_needed_by_class_accounts_for_sibling_session_units_and_local_slack() {
+    // Sibling DP session 1 already created 665 units on Storage Server (`server_units = 665`).
+    // Session 2 arrives with zero owned units and needs 665 tail blocks -> MUST request 1330
+    // units so Storage Server grows by +665 instead of attaching with `missing = 0`.
+    let server_units = BTreeMap::from([(0u8, 665u32)]);
+    let empty_owned = BTreeMap::new();
+    assert_eq!(
+        shared_host_needed_by_class(&[665, 0], &[0, 0], &empty_owned, &server_units),
+        vec![1330, 0]
+    );
+
+    // Session 1 previously added 672 units and filled 660 of them (local_slack = 12). Meanwhile
+    // session 2 grew the canonical region to 1344 units. When session 1 now needs 200 more blocks,
+    // it only needs 188 new units past 1344 (`target = 1532`).
+    let server_after_s2 = BTreeMap::from([(0u8, 1344u32)]);
+    let s1_owned = BTreeMap::from([(0u8, 672u32)]);
+    assert_eq!(
+        shared_host_needed_by_class(&[200], &[660], &s1_owned, &server_after_s2),
+        vec![1532]
+    );
+
+    // If session 1 only used 200 of its 672 owned units (local_slack = 472 >= tail 200),
+    // `extra_needed = 0` so `target = 1344` (registers session 2's prefix without extra growth).
+    assert_eq!(
+        shared_host_needed_by_class(&[200], &[200], &s1_owned, &server_after_s2),
+        vec![1344]
+    );
+}
+
+#[test]
+fn apply_switch_host_plans_records_only_self_added_units_as_owned() {
+    use crate::process::topology::ranks::SwitchHostAttachment;
+
+    let switch_host = Mutex::new(SwitchHostState::default());
+    let plan = SwitchHostAttachment {
+        class: 0,
+        attachment: storage::runtime::HostAttachment {
+            region: storage::runtime::Region {
+                name: "host kv 0 dp4".to_owned(),
+                tier: storage::runtime::Medium::Host,
+                space: "host kv 0 dp4".to_owned(),
+                unit_bytes: 655360,
+                part_bytes: 655360,
+                reserved: 0,
+                units: 1344,
+                limit: 4096,
+                memory: String::new(),
+                segments: Vec::new(),
+            },
+            bindings: vec![(0, 1)],
+            parts: Vec::new(),
+        },
+        limit_bytes: 4096 * 655360,
+        is_growth: false,
+    };
+
+    // Session 1 already had 672 units on the Storage Server before Session 2 attached and grew
+    // to 1344. Session 2 must record `active_units = 1344` and `owned_units = 672`.
+    let pre_server = BTreeMap::from([(0u8, 672u32)]);
+    apply_switch_host_plans(
+        vec![plan],
+        &BTreeMap::new(),
+        &pre_server,
+        &switch_host,
+        (|attach| Ok((5, attach.region.units)), |_| {}),
+        (|_, _| Ok(()), |_| {}),
+        |_| Ok(()),
+    )
+    .expect("session 2 attach succeeds");
+
+    let state = lock(&switch_host);
+    assert_eq!(state.attached_units().get(&0), Some(&(1344, 4096)));
+    assert_eq!(state.owned_units().get(&0), Some(&672));
 }

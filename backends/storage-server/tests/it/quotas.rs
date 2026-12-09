@@ -3859,3 +3859,333 @@ fn unretain_drops_subset_of_segments_with_exact_quota_accounting() {
     assert_eq!(q.usage(), initial_usage - 3 * seg_bytes);
     assert_eq!(reserved(&q, StorageTag::CacheSegment, &[2]), 0);
 }
+
+/// Regression test: multi-GPU `Request::Derive` enqueues ALL target GPUs simultaneously in
+/// ascending `LocationId` order under one `MultiGpuGroup`, emitting `Event::Reclaim` for every
+/// shortfall GPU in parallel on submission, holding an early-cleared GPU's standing reclaim until
+/// all sibling GPUs clear (preventing predecessor KV regrow oscillation), and lifting every GPU
+/// together once the derive fires.
+#[test]
+fn multi_gpu_derive_reclaims_all_gpus_in_parallel_and_holds_cleared_gpu_until_siblings_ready() {
+    use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{Event, Location, Region, Rounds, Span, StorageRecord, TensorRecord};
+
+    const GPU_0: [u8; 16] = GPU;
+    const GPU_1: [u8; 16] = [0x42; 16];
+
+    let server = crate::server::with_stand_in_gpus(&[GPU_0, GPU_1]);
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+
+    // Epoch 1 publishes one 10-byte source weight on GPU_0 and fills 970 B on GPU_0 (980/1000,
+    // 20 B free) and 980 B on GPU_1 (980/1000, 20 B free).
+    pred_worker
+        .reserve(GPU_0, 2000, Some(1000), vec![(StorageTag::Private, 970)])
+        .unwrap();
+    pred_worker
+        .reserve(GPU_1, 2000, Some(1000), vec![(StorageTag::Private, 980)])
+        .unwrap();
+    let src_fd = memfd(&[0x5a; 10]);
+    let mut src_tensor = tensor(key(1), "src", 0, 0, Sharing::Shared);
+    src_tensor.bytes = 10;
+    src_tensor.shape = vec![10];
+    let _ = publish(
+        &mut pred_worker,
+        vec![src_tensor],
+        &[(
+            StorageRecord {
+                location: Location::Device { gpu: GPU_0 },
+                bytes: 10,
+                segment: None,
+                fabric: None,
+            },
+            src_fd.as_fd(),
+        )],
+    );
+
+    // Epoch 2 submits ONE multi-GPU Derive requesting 30 B (3 * 10 B) on GPU_0 and 30 B on GPU_1
+    // -> exact shortfall = 10 B on BOTH GPU_0 and GPU_1 simultaneously.
+    let loc_0 = Location::Device { gpu: GPU_0 };
+    let loc_1 = Location::Device { gpu: GPU_1 };
+    let socket = server.socket.clone();
+    let target_thread = std::thread::spawn(move || {
+        let mut target_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+        let (found, _) = target_worker
+            .get(vec![key(1)], Mode::Read, vec![loc_0])
+            .unwrap();
+        assert_eq!(found.tensors.len(), 1);
+
+        let mut derived_tensors = Vec::new();
+        let mut spans = Vec::new();
+        for (gpu_idx, loc) in [loc_0, loc_1].into_iter().enumerate() {
+            for idx in 0..3u8 {
+                let k = key(20 + (gpu_idx as u8) * 10 + idx);
+                derived_tensors.push((
+                    loc,
+                    TensorRecord {
+                        key: k,
+                        name: format!("derived_{gpu_idx}_{idx}"),
+                        storage: 0,
+                        offset: 0,
+                        bytes: 7,
+                        dtype: "uint8".to_owned(),
+                        shape: vec![7],
+                        strides: vec![1],
+                        access: Sharing::Shared,
+                    },
+                ));
+                spans.push(Span {
+                    source: Region::Tensor {
+                        key: key(1),
+                        at: Some(loc_0),
+                    },
+                    source_offset: 0,
+                    source_pitch: 7,
+                    destination: Region::Tensor {
+                        key: k,
+                        at: Some(loc),
+                    },
+                    destination_offset: 0,
+                    destination_pitch: 7,
+                    bytes: 7,
+                    rows: 1,
+                });
+            }
+        }
+        let observed_bytes = target_worker
+            .derive(derived_tensors, spans, Rounds::default())
+            .unwrap();
+        assert_eq!(observed_bytes, 60);
+        target_worker
+    });
+
+    // Both GPUs must emit `Event::Reclaim { bytes: 10 }` immediately in parallel BEFORE either
+    // GPU frees any memory.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reclaimed_gpus = BTreeSet::new();
+    while reclaimed_gpus.len() < 2 {
+        match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+                assert_eq!(bytes, 10);
+                reclaimed_gpus.insert(gpu);
+            }
+            other => panic!("expected parallel Event::Reclaim(10), got {other:?}"),
+        }
+    }
+    assert_eq!(reclaimed_gpus, BTreeSet::from([GPU_0, GPU_1]));
+
+    // Predecessor frees 10 B on GPU_0 ONLY and reports `Reclaimed(GPU_0, false)`. Because GPU_1
+    // still has a 10 B shortfall, GPU_0 MUST NOT receive `Event::LiftReclaim` prematurely.
+    pred_worker
+        .reserve(GPU_0, 2000, Some(1000), vec![(StorageTag::Private, 960)])
+        .unwrap();
+    pred_head.reclaimed(GPU_0, false).unwrap();
+    match pred_head
+        .wait_next_event(None, Some(Instant::now() + Duration::from_millis(100)))
+        .unwrap()
+    {
+        ::storage::client::Wait::TimedOut => {}
+        other => panic!("GPU_0 must stay held while GPU_1 still reclaims, got {other:?}"),
+    }
+
+    // Now predecessor frees 10 B on GPU_1 and reports `Reclaimed(GPU_1, false)`. Both GPUs lift
+    // together and the multi-GPU Derive completes atomically.
+    pred_worker
+        .reserve(GPU_1, 2000, Some(1000), vec![(StorageTag::Private, 970)])
+        .unwrap();
+    pred_head.reclaimed(GPU_1, false).unwrap();
+
+    let mut lifted_gpus = BTreeSet::new();
+    let lift_deadline = Instant::now() + Duration::from_secs(5);
+    while lifted_gpus.len() < 2 {
+        match pred_head
+            .wait_next_event(None, Some(lift_deadline))
+            .unwrap()
+        {
+            ::storage::client::Wait::Done((Event::LiftReclaim { gpu }, _)) => {
+                lifted_gpus.insert(gpu);
+            }
+            other => panic!("expected Event::LiftReclaim for both GPUs, got {other:?}"),
+        }
+    }
+    assert_eq!(lifted_gpus, BTreeSet::from([GPU_0, GPU_1]));
+
+    let _target_worker = target_thread.join().unwrap();
+}
+
+/// Regression test: if one GPU in a multi-GPU `Request::Derive` reports `exhausted = true`,
+/// Storage Server immediately cancels all sibling GPU entries in the group (emitting
+/// `Event::LiftReclaim` for sibling GPUs) and sends exactly one error reply to the client.
+#[test]
+fn multi_gpu_derive_exhaustion_on_one_gpu_cancels_siblings_and_replies_once() {
+    use std::collections::BTreeSet;
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{Event, Location, Region, Rounds, Span, StorageRecord, TensorRecord};
+
+    const GPU_0: [u8; 16] = GPU;
+    const GPU_1: [u8; 16] = [0x43; 16];
+
+    let server = crate::server::with_stand_in_gpus(&[GPU_0, GPU_1]);
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(Claimant::Head, 2, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+
+    let mut pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    pred_worker
+        .reserve(GPU_0, 2000, Some(1000), vec![(StorageTag::Private, 970)])
+        .unwrap();
+    pred_worker
+        .reserve(GPU_1, 2000, Some(1000), vec![(StorageTag::Private, 980)])
+        .unwrap();
+    let src_fd = memfd(&[0x5a; 10]);
+    let mut src_tensor = tensor(key(1), "src", 0, 0, Sharing::Shared);
+    src_tensor.bytes = 10;
+    src_tensor.shape = vec![10];
+    let _ = publish(
+        &mut pred_worker,
+        vec![src_tensor],
+        &[(
+            StorageRecord {
+                location: Location::Device { gpu: GPU_0 },
+                bytes: 10,
+                segment: None,
+                fabric: None,
+            },
+            src_fd.as_fd(),
+        )],
+    );
+
+    let loc_0 = Location::Device { gpu: GPU_0 };
+    let loc_1 = Location::Device { gpu: GPU_1 };
+    let socket = server.socket.clone();
+    let target_thread = std::thread::spawn(move || {
+        let mut target_worker = epoch_worker(&socket, scope("text", 0), 2, claim);
+        let (found, _) = target_worker
+            .get(vec![key(1)], Mode::Read, vec![loc_0])
+            .unwrap();
+        assert_eq!(found.tensors.len(), 1);
+
+        let mut derived_tensors = Vec::new();
+        let mut spans = Vec::new();
+        for (gpu_idx, loc) in [loc_0, loc_1].into_iter().enumerate() {
+            for idx in 0..3u8 {
+                let k = key(40 + (gpu_idx as u8) * 10 + idx);
+                derived_tensors.push((
+                    loc,
+                    TensorRecord {
+                        key: k,
+                        name: format!("derived_ex_{gpu_idx}_{idx}"),
+                        storage: 0,
+                        offset: 0,
+                        bytes: 7,
+                        dtype: "uint8".to_owned(),
+                        shape: vec![7],
+                        strides: vec![1],
+                        access: Sharing::Shared,
+                    },
+                ));
+                spans.push(Span {
+                    source: Region::Tensor {
+                        key: key(1),
+                        at: Some(loc_0),
+                    },
+                    source_offset: 0,
+                    source_pitch: 7,
+                    destination: Region::Tensor {
+                        key: k,
+                        at: Some(loc),
+                    },
+                    destination_offset: 0,
+                    destination_pitch: 7,
+                    bytes: 7,
+                    rows: 1,
+                });
+            }
+        }
+        let err = target_worker
+            .derive(derived_tensors, spans, Rounds::default())
+            .expect_err("exhausted GPU_1 must refuse the multi-GPU Derive");
+        match err {
+            Error::Server { kind, message } => {
+                assert_eq!(kind, ErrorKind::Quota);
+                assert!(
+                    message.contains("all reclaimable epochs exhausted"),
+                    "unexpected refusal message: {message}"
+                );
+            }
+            other => panic!("expected Error::Server refusal, got {other:?}"),
+        }
+        // Verify client connection remains synchronized after single group error reply.
+        let (found_again, _) = target_worker
+            .get(vec![key(1)], Mode::Read, vec![loc_0])
+            .unwrap();
+        assert_eq!(found_again.tensors.len(), 1);
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut reclaimed_gpus = BTreeSet::new();
+    while reclaimed_gpus.len() < 2 {
+        match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+                assert_eq!(bytes, 10);
+                reclaimed_gpus.insert(gpu);
+            }
+            other => panic!("expected parallel Event::Reclaim(10), got {other:?}"),
+        }
+    }
+
+    // Exhaust GPU_1 -> sibling GPU_0 must also lift immediately and client fails cleanly once.
+    pred_head.reclaimed(GPU_1, true).unwrap();
+    let mut lifted_gpus = BTreeSet::new();
+    let lift_deadline = Instant::now() + Duration::from_secs(5);
+    while lifted_gpus.len() < 2 {
+        match pred_head
+            .wait_next_event(None, Some(lift_deadline))
+            .unwrap()
+        {
+            ::storage::client::Wait::Done((Event::LiftReclaim { gpu }, _)) => {
+                lifted_gpus.insert(gpu);
+            }
+            other => panic!("expected Event::LiftReclaim for both GPUs, got {other:?}"),
+        }
+    }
+    assert_eq!(lifted_gpus, BTreeSet::from([GPU_0, GPU_1]));
+
+    target_thread.join().unwrap();
+}

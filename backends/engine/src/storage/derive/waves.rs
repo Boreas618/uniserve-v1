@@ -135,6 +135,13 @@ impl Drop for ReusableStaging {
     }
 }
 
+/// Whether a Storage Server refusal text indicates the pending reclaim already timed out or the
+/// update was explicitly cancelled (`ReclaimRefusal::Deadline`), so halving optional wave staging
+/// and re-submitting would only waste another full 30 s reclaim deadline rather than fitting.
+fn is_reclaim_terminal_refusal(reason: &str) -> bool {
+    reason.contains("reclaim deadline expired") || reason.contains("update cancelled")
+}
+
 /// Bin-packs a rank's small direct weights (`< granularity`) into `gran`-sized pack storages
 /// matching [`WeightStore::pack`]'s alignment so `WeightStore::rebind` stays compatible.
 fn plan_small_packs(blob: &SmallBlob, gran: u64) -> Vec<Vec<(usize, u64, u64, u64)>> {
@@ -474,8 +481,19 @@ pub(super) fn convert_host_waves(
             );
             let refusal = match attempt {
                 Ok(Ok(batch)) => break (batch, Some(cap)),
-                Ok(Err(reason)) => reason,
-                Err(error) if is_resource_refusal(&error) => crate::error::report(&error),
+                Ok(Err(reason)) => {
+                    if is_reclaim_terminal_refusal(&reason) {
+                        return Err(Error::Unsupported(reason));
+                    }
+                    reason
+                }
+                Err(error) if is_resource_refusal(&error) => {
+                    let report = crate::error::report(&error);
+                    if is_reclaim_terminal_refusal(&report) {
+                        return Err(error);
+                    }
+                    report
+                }
                 Err(error) => return Err(error),
             };
             let next_budget = (try_budget / 2).max(min_staging);
@@ -1112,8 +1130,29 @@ fn derive_conversion_wave(
                     slices,
                 )));
             }
-            Ok(Err(reason)) => reason,
-            Err(error) if is_resource_refusal(&error) => crate::error::report(&error),
+            Ok(Err(reason)) => {
+                if is_reclaim_terminal_refusal(&reason) {
+                    return Err(Error::Invalid(format!(
+                        "deriving conversion wave staging ({} tensors): {}; sources: {}",
+                        wave_tensors.len(),
+                        reason,
+                        held(store, &ordered_spans)
+                    )));
+                }
+                reason
+            }
+            Err(error) if is_resource_refusal(&error) => {
+                let report = crate::error::report(&error);
+                if is_reclaim_terminal_refusal(&report) {
+                    return Err(Error::Invalid(format!(
+                        "deriving conversion wave staging ({} tensors): {}; sources: {}",
+                        wave_tensors.len(),
+                        report,
+                        held(store, &ordered_spans)
+                    )));
+                }
+                report
+            }
             Err(error) => {
                 return Err(Error::Invalid(format!(
                     "deriving conversion wave staging ({} tensors): {}; sources: {}",
@@ -1140,5 +1179,26 @@ fn derive_conversion_wave(
                 held(store, &ordered_spans)
             )));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_reclaim_terminal_refusal;
+
+    #[test]
+    fn reclaim_deadline_and_cancellation_stop_staging_halving_while_capacity_refusals_retry() {
+        assert!(is_reclaim_terminal_refusal(
+            "allocating batch of 52 storages (40 GiB) (reclaim deadline expired or update cancelled)"
+        ));
+        assert!(is_reclaim_terminal_refusal(
+            "deriving 4 tensors (update cancelled)"
+        ));
+        assert!(!is_reclaim_terminal_refusal(
+            "allocating batch of 52 storages (40 GiB) (all reclaimable epochs exhausted)"
+        ));
+        assert!(!is_reclaim_terminal_refusal(
+            "device memory exceeded on GPU 0"
+        ));
     }
 }
