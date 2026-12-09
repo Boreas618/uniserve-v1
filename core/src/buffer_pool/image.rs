@@ -16,7 +16,7 @@ use vstd::prelude::*;
 
 use crate::collections::{DenseMap, FifoQueue, TableKey};
 use crate::key::Key;
-use crate::storage::{Class, Completion, GroupId, OwnerId, RequestId, Segments};
+use crate::storage::{Class, Completion, GroupId, OwnerId, Page, RequestId, Segments};
 #[cfg(verus_keep_ghost)]
 use crate::storage::{Location, Medium};
 
@@ -1518,6 +1518,111 @@ fn blocks_fit(blocks: &Vec<Option<Block>>, regions: &Vec<Region>) -> (ok: bool)
     true
 }
 
+/// Reconstructs per-page cross-ledger publish pins on mutable ledgers from every sibling ledger's
+/// active external publish flights and open/pending publish demands during
+/// [`BufferPool::from_snapshot`]. Preserves [`ledgers_state`] identically so `FORMATS` stays 17.
+fn restore_cross_ledger_publish_pins(ledgers: &mut DenseMap<LedgerId, Arenas>)
+    requires
+        old(ledgers).wf(),
+        forall|q: LedgerId|
+            #[trigger] old(ledgers).dom_spec().contains(q) ==> old(ledgers).map_view()[q].wf(),
+    ensures
+        final(ledgers).wf(),
+        forall|q: LedgerId|
+            #[trigger] final(ledgers).dom_spec().contains(q) ==> final(ledgers).map_view()[q].wf(),
+        ledgers_state(final(ledgers).map_view()) == ledgers_state(old(ledgers).map_view()),
+{
+    let ghost orig = old(ledgers).map_view();
+    let mut pins: Vec<(LedgerId, Page)> = Vec::new();
+    let n = ledgers.len();
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            ledgers.wf(),
+            ledgers.map_view() == orig,
+            forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q) ==> ledgers.map_view()[q].wf(),
+            n == ledgers.keys_spec().len(),
+            0 <= i <= n,
+        decreases n - i,
+    {
+        proof {
+            ledgers.lemma_map_view_at(i as int);
+        }
+        let ro_key = *ledgers.key_at(i);
+        let pages = ledgers.val_at(i).active_external_publish_pages();
+        let mut p: usize = 0;
+        while p < pages.len()
+            invariant
+                0 <= p <= pages@.len(),
+            decreases pages@.len() - p,
+        {
+            pins.push((ro_key, pages[p]));
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+    let mut pi: usize = 0;
+    while pi < pins.len()
+        invariant
+            ledgers.wf(),
+            forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q) ==> ledgers.map_view()[q].wf(),
+            ledgers_state(ledgers.map_view()) == ledgers_state(orig),
+            0 <= pi <= pins@.len(),
+        decreases pins@.len() - pi,
+    {
+        let (ro_key, page) = pins[pi];
+        let mut target_key: Option<LedgerId> = None;
+        let len = ledgers.len();
+        let mut li: usize = 0;
+        while li < len
+            invariant
+                ledgers.wf(),
+                len == ledgers.keys_spec().len(),
+                0 <= li <= len,
+            decreases len - li,
+        {
+            let k = *ledgers.key_at(li);
+            if (k.0.0 != ro_key.0.0 || k.0.1 != ro_key.0.1 || k.1 != ro_key.1)
+                && ledgers.val_at(li).arena_bytes(page.arena).is_some()
+            {
+                target_key = Some(k);
+                break;
+            }
+            li = li + 1;
+        }
+        if let Some(rw_key) = target_key {
+            let ghost pre_map = ledgers.map_view();
+            if let Some(mut rw_ledger) = ledgers.remove(&rw_key) {
+                proof {
+                    assert(pre_map.dom().contains(rw_key));
+                    assert(rw_ledger == pre_map[rw_key]);
+                }
+                rw_ledger.restore_page_pin(page);
+                let _ = ledgers.insert(rw_key, rw_ledger);
+                proof {
+                    let post_map = ledgers.map_view();
+                    assert forall|q: LedgerId| #[trigger] ledgers.dom_spec().contains(q)
+                        implies ledgers.map_view()[q].wf() by {
+                        if q != rw_key {
+                            assert(pre_map.dom().contains(q));
+                        }
+                    };
+                    assert(ledgers_state(post_map) =~= ledgers_state(pre_map)) by {
+                        assert(post_map.dom() =~= pre_map.dom());
+                        assert forall|q: LedgerId| #[trigger] post_map.dom().contains(q)
+                            implies ledger_state(post_map[q].view()) == ledger_state(pre_map[q].view()) by {
+                            if q != rw_key {
+                                assert(post_map[q] == pre_map[q]);
+                            }
+                        };
+                    };
+                }
+            }
+        }
+        pi = pi + 1;
+    }
+}
+
 /// Validates that every persisted unpublished publish-retry entry names a valid block index.
 fn check_unpublished(
     entries: &Vec<(UnpublishedKey, UnpublishedItem)>,
@@ -1968,7 +2073,8 @@ impl BufferPool {
         let imported_sources = pairs_into_map(raw_imported_sources);
         let imported_by_block = build_imported_by_block(&imported_sources)?;
         let borrows = pairs_into_map(raw_borrows);
-        let ledgers = ledgers_from_snapshot(&raw_ledgers)?;
+        let mut ledgers = ledgers_from_snapshot(&raw_ledgers)?;
+        restore_cross_ledger_publish_pins(&mut ledgers);
         let mut dirty_ledgers: DenseMap<LedgerId, ()> = DenseMap::new();
         let mut dl_i: usize = 0;
         while dl_i < ledgers.len()
@@ -1987,6 +2093,7 @@ impl BufferPool {
         let places = pairs_into_map(raw_places);
         let mapped = pairs_into_map(raw_mapped);
         let unpublished = pairs_into_map(raw_unpublished);
+        let unpublished_queues = super::pages::Paging::build_unpublished_queues(&unpublished);
 
         let completions = vec_into_queue(raw_completions);
         let started = vec_into_queue(raw_started);
@@ -2135,6 +2242,7 @@ impl BufferPool {
                 places,
                 next_set: raw_next_set,
                 unpublished,
+                unpublished_queues,
             },
             outbox: super::outbox::Outbox {
                 completions,

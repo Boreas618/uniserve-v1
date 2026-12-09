@@ -2,7 +2,7 @@
 
 use vstd::prelude::*;
 
-use crate::collections::FifoQueue;
+use crate::collections::{DenseMap, FifoQueue};
 use crate::storage::{Location, Page};
 
 #[cfg(verus_keep_ghost)]
@@ -57,6 +57,7 @@ pub(super) proof fn lemma_answered_publish_done(
         post.owner == s1.owner,
         post.lessee == s1.lessee,
         post.names == s1.names,
+        post.page_pins == s1.page_pins,
         post.lessee_open == s1.lessee_open,
         s1.refusals <= post.refusals,
         s1.next_id <= post.next_id,
@@ -104,6 +105,7 @@ pub(super) proof fn lemma_answered_publish_done(
     };
     assert forall|k: int| 0 <= k < post.flights.len() implies pre.flights.contains(#[trigger] post.flights[k]) || (
     post.flights[k].id >= pre.next_id && post.flights[k].released.is_none() && !fixed(pre, post.flights[k].block)
+        && !page_pinned(pre, post.flights[k].from)
         && post.flights[k].owner == pre.lessee) by {
         if k < pre.flights.len() {
             assert(post.flights[k] == pre.flights[k]);
@@ -229,6 +231,221 @@ impl Arenas {
         ok
     }
 
+    /// Adds `demands`'s `copy_of = Page(src)` entries into `self.publish_demand_counts` in
+    /// O(demands.len()) without mutating `self.view()`.
+    pub(super) fn index_publish_demands(&mut self, demands: &Vec<Demand>, Ghost(base_q): Ghost<Question>, Ghost(base_pp): Ghost<Seq<Vec<Demand>>>)
+        requires
+            old(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(base_q, base_pp, old(self).publish_demand_counts.map_view()),
+        ensures
+            final(self).view() == old(self).view(),
+            final(self).outputs == old(self).outputs,
+            final(self).pending == old(self).pending,
+            final(self).pending_publishes == old(self).pending_publishes,
+            final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            forall|k: (u32, u64, u64)| {
+                let c = spec_question_page_count(base_q, k) + spec_batches_page_count(base_pp, k)
+                    + spec_demands_page_count(demands@, k);
+                &&& (c > 0 ==> #[trigger] final(self).publish_demand_counts.map_view().dom().contains(k))
+                &&& (final(self).publish_demand_counts.map_view().dom().contains(k) ==> final(self).publish_demand_counts.map_view()[k] > 0)
+                &&& (final(self).publish_demand_counts.map_view().dom().contains(k) && final(self).publish_demand_counts.map_view()[k] < u64::MAX ==> final(self).publish_demand_counts.map_view()[k] as nat == c)
+                &&& (!final(self).publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+            },
+    {
+        proof {
+            reveal(spec_publish_index_wf);
+            assert(demands@.subrange(0, 0) =~= Seq::<Demand>::empty());
+        }
+        let mut i: usize = 0;
+        while i < demands.len()
+            invariant
+                0 <= i <= demands@.len(),
+                self.view() == old(self).view(),
+                self.outputs == old(self).outputs,
+                self.pending == old(self).pending,
+                self.pending_publishes == old(self).pending_publishes,
+                self.names == old(self).names,
+                self.page_pins == old(self).page_pins,
+                self.all_flight_pages == old(self).all_flight_pages,
+                self.external_flight_pages == old(self).external_flight_pages,
+                self.publish_demand_counts.wf(),
+                forall|k: (u32, u64, u64)| {
+                    let c = spec_question_page_count(base_q, k) + spec_batches_page_count(base_pp, k)
+                        + spec_demands_page_count(demands@.subrange(0, i as int), k);
+                    &&& (c > 0 ==> #[trigger] self.publish_demand_counts.map_view().dom().contains(k))
+                    &&& (self.publish_demand_counts.map_view().dom().contains(k) ==> self.publish_demand_counts.map_view()[k] > 0)
+                    &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
+                    &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                },
+            decreases demands@.len() - i,
+        {
+            let ghost prev_map = self.publish_demand_counts.map_view();
+            let ghost prefix = demands@.subrange(0, i as int);
+            let ghost next_prefix = demands@.subrange(0, i as int + 1);
+            if let Some(Location::Page(src)) = demands[i].copy_of {
+                let k = page_key(src);
+                match self.publish_demand_counts.find(&k) {
+                    Some(idx) => {
+                        let cur = *self.publish_demand_counts.val_at(idx);
+                        proof {
+                            self.publish_demand_counts.lemma_map_view_at(idx as int);
+                        }
+                        if cur < u64::MAX {
+                            self.publish_demand_counts.set_val(idx, cur + 1);
+                        }
+                    }
+                    None => {
+                        let _ = self.publish_demand_counts.insert(k, 1u64);
+                    }
+                }
+            }
+            proof {
+                assert(next_prefix.drop_last() =~= prefix);
+                assert(next_prefix.last() == demands@[i as int]);
+                assert forall|k: (u32, u64, u64)| {
+                    let c = spec_question_page_count(base_q, k) + spec_batches_page_count(base_pp, k)
+                        + spec_demands_page_count(next_prefix, k);
+                    &&& (c > 0 ==> #[trigger] self.publish_demand_counts.map_view().dom().contains(k))
+                    &&& (self.publish_demand_counts.map_view().dom().contains(k) ==> self.publish_demand_counts.map_view()[k] > 0)
+                    &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
+                    &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                } by {
+                    let hit: nat = match demands@[i as int].copy_of {
+                        Some(Location::Page(p)) if spec_page_key(p) == k => 1,
+                        _ => 0,
+                    };
+                    assert(spec_demands_page_count(next_prefix, k) == spec_demands_page_count(prefix, k) + hit);
+                    if hit == 0 {
+                        assert(self.publish_demand_counts.map_view().dom().contains(k) == prev_map.dom().contains(k));
+                        if prev_map.dom().contains(k) {
+                            assert(self.publish_demand_counts.map_view()[k] == prev_map[k]);
+                        }
+                    }
+                };
+            }
+            i = i + 1;
+        }
+        proof {
+            assert(demands@.subrange(0, demands@.len() as int) =~= demands@);
+        }
+    }
+
+    /// Removes `demands`'s `copy_of = Page(src)` entries from `self.publish_demand_counts` in
+    /// O(demands.len()) when closing `Question::Publish { demands, .. }`.
+    pub(super) fn unindex_publish_demands(&mut self, demands: &Vec<Demand>, Ghost(rem_pp): Ghost<Seq<Vec<Demand>>>)
+        requires
+            old(self).publish_demand_counts.wf(),
+            forall|k: (u32, u64, u64)| {
+                let c = spec_demands_page_count(demands@, k) + spec_batches_page_count(rem_pp, k);
+                &&& (c > 0 ==> #[trigger] old(self).publish_demand_counts.map_view().dom().contains(k))
+                &&& (old(self).publish_demand_counts.map_view().dom().contains(k) ==> old(self).publish_demand_counts.map_view()[k] > 0)
+                &&& (old(self).publish_demand_counts.map_view().dom().contains(k) && old(self).publish_demand_counts.map_view()[k] < u64::MAX ==> old(self).publish_demand_counts.map_view()[k] as nat == c)
+                &&& (!old(self).publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+            },
+        ensures
+            final(self).view() == old(self).view(),
+            final(self).outputs == old(self).outputs,
+            final(self).pending == old(self).pending,
+            final(self).pending_publishes == old(self).pending_publishes,
+            final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                Question::Idle,
+                rem_pp,
+                final(self).publish_demand_counts.map_view(),
+            ),
+    {
+        let mut i: usize = demands.len();
+        proof {
+            assert(demands@.subrange(0, demands@.len() as int) =~= demands@);
+        }
+        while i > 0
+            invariant
+                0 <= i <= demands@.len(),
+                self.view() == old(self).view(),
+                self.outputs == old(self).outputs,
+                self.pending == old(self).pending,
+                self.pending_publishes == old(self).pending_publishes,
+                self.names == old(self).names,
+                self.page_pins == old(self).page_pins,
+                self.all_flight_pages == old(self).all_flight_pages,
+                self.external_flight_pages == old(self).external_flight_pages,
+                self.publish_demand_counts.wf(),
+                forall|k: (u32, u64, u64)| {
+                    let c = spec_demands_page_count(demands@.subrange(0, i as int), k)
+                        + spec_batches_page_count(rem_pp, k);
+                    &&& (c > 0 ==> #[trigger] self.publish_demand_counts.map_view().dom().contains(k))
+                    &&& (self.publish_demand_counts.map_view().dom().contains(k) ==> self.publish_demand_counts.map_view()[k] > 0)
+                    &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
+                    &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                },
+            decreases i,
+        {
+            i = i - 1;
+            let ghost prev_map = self.publish_demand_counts.map_view();
+            let ghost full = demands@.subrange(0, i as int + 1);
+            let ghost prefix = demands@.subrange(0, i as int);
+            if let Some(Location::Page(src)) = demands[i].copy_of {
+                let k = page_key(src);
+                if let Some(idx) = self.publish_demand_counts.find(&k) {
+                    let cur = *self.publish_demand_counts.val_at(idx);
+                    proof {
+                        self.publish_demand_counts.lemma_map_view_at(idx as int);
+                    }
+                    if cur == 1 {
+                        let _ = self.publish_demand_counts.remove(&k);
+                    } else if cur < u64::MAX {
+                        self.publish_demand_counts.set_val(idx, cur - 1);
+                    }
+                }
+            }
+            proof {
+                assert(full.drop_last() =~= prefix);
+                assert(full.last() == demands@[i as int]);
+                assert forall|k: (u32, u64, u64)| {
+                    let c = spec_demands_page_count(prefix, k) + spec_batches_page_count(rem_pp, k);
+                    &&& (c > 0 ==> #[trigger] self.publish_demand_counts.map_view().dom().contains(k))
+                    &&& (self.publish_demand_counts.map_view().dom().contains(k) ==> self.publish_demand_counts.map_view()[k] > 0)
+                    &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
+                    &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                } by {
+                    let hit: nat = match demands@[i as int].copy_of {
+                        Some(Location::Page(p)) if spec_page_key(p) == k => 1,
+                        _ => 0,
+                    };
+                    assert(spec_demands_page_count(full, k) == spec_demands_page_count(prefix, k) + hit);
+                    if hit == 0 {
+                        assert(self.publish_demand_counts.map_view().dom().contains(k) == prev_map.dom().contains(k));
+                        if prev_map.dom().contains(k) {
+                            assert(self.publish_demand_counts.map_view()[k] == prev_map[k]);
+                        }
+                    }
+                };
+            }
+        }
+        proof {
+            assert(demands@.subrange(0, 0) =~= Seq::<Demand>::empty());
+            reveal(spec_publish_index_wf);
+            assert forall|k: (u32, u64, u64)| {
+                let c = spec_question_page_count(Question::Idle, k) + spec_batches_page_count(rem_pp, k);
+                &&& (c > 0 ==> #[trigger] self.publish_demand_counts.map_view().dom().contains(k))
+                &&& (self.publish_demand_counts.map_view().dom().contains(k) ==> self.publish_demand_counts.map_view()[k] > 0)
+                &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
+                &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+            } by {
+                assert(spec_question_page_count(Question::Idle, k) == 0);
+                assert(spec_demands_page_count(demands@.subrange(0, 0), k) == 0);
+            };
+        }
+    }
+
     /// Queues publish relocation demands: asked immediately if idle, otherwise behind active step
     /// demands.
     #[verifier::spinoff_prover]
@@ -246,10 +463,42 @@ impl Arenas {
                 Question::Idle => true,
                 _ => false,
             };
+            self.index_publish_demands(&demands, Ghost(self.question), Ghost(self.pending_publishes.view()));
             if idle {
+                proof {
+                    reveal(spec_publish_index_wf);
+                    assert(pre.question == Question::Idle);
+                    assert(pre.pending_publishes.len() == 0);
+                    let q_next = Question::Publish { id: self.next_id, demands };
+                    assert forall|k: (u32, u64, u64)| {
+                        let c = spec_question_page_count(q_next, k)
+                            + spec_batches_page_count(self.pending_publishes.view(), k);
+                        &&& (c > 0 ==> #[trigger] self.publish_demand_counts.map_view().dom().contains(k))
+                        &&& (self.publish_demand_counts.map_view().dom().contains(k) ==> self.publish_demand_counts.map_view()[k] > 0)
+                        &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
+                        &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                    } by {
+                        assert(spec_question_page_count(pre.question, k) == 0);
+                        assert(spec_question_page_count(q_next, k) == spec_demands_page_count(demands@, k));
+                    };
+                }
                 self.ask_publish(demands);
             } else {
+                let ghost pre_pp = self.pending_publishes.view();
                 self.pending_publishes.push_back(demands);
+                proof {
+                    reveal(spec_publish_index_wf);
+                    assert forall|k: (u32, u64, u64)| {
+                        let c = spec_question_page_count(self.question, k)
+                            + spec_batches_page_count(self.pending_publishes.view(), k);
+                        &&& (c > 0 ==> #[trigger] self.publish_demand_counts.map_view().dom().contains(k))
+                        &&& (self.publish_demand_counts.map_view().dom().contains(k) ==> self.publish_demand_counts.map_view()[k] > 0)
+                        &&& (self.publish_demand_counts.map_view().dom().contains(k) && self.publish_demand_counts.map_view()[k] < u64::MAX ==> self.publish_demand_counts.map_view()[k] as nat == c)
+                        &&& (!self.publish_demand_counts.map_view().dom().contains(k) ==> c == 0)
+                    } by {
+                        lemma_batches_page_count_push(pre_pp, demands, k);
+                    };
+                }
             }
         }
         proof {
@@ -350,9 +599,24 @@ impl Arenas {
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
             old(self).names.wf(),
+            old(self).page_pins.wf(),
+            old(self).all_flight_pages.wf(),
+            old(self).external_flight_pages.wf(),
+            old(self).publish_demand_counts.wf(),
+            spec_flight_index_wf(
+                old(self).flights@,
+                old(self).all_flight_pages.map_view(),
+                old(self).external_flight_pages.map_view(),
+            ),
+            spec_publish_index_wf(
+                old(self).question,
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
             migrating(pre, old(self).view()),
             old(self).next_id < u64::MAX,
             !fixed(old(self).view(), block),
+            !page_pinned(old(self).view(), src),
             !moving_from(old(self).view(), src),
             !external ==> holds(old(self).view(), src, Hold::Live(block)),
             external ==> external_arena(old(self).view(), src.arena),
@@ -376,6 +640,20 @@ impl Arenas {
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
             final(self).names.wf(),
+            final(self).page_pins.wf(),
+            final(self).all_flight_pages.wf(),
+            final(self).external_flight_pages.wf(),
+            final(self).publish_demand_counts.wf(),
+            spec_flight_index_wf(
+                final(self).flights@,
+                final(self).all_flight_pages.map_view(),
+                final(self).external_flight_pages.map_view(),
+            ),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
             migrating(pre, final(self).view()),
             forall|j: int| 0 <= j < final(move_fixed)@.len() ==> stated_fixity(final(self).view(), #[trigger] final(move_fixed)@[j], true),
     {
@@ -387,7 +665,15 @@ impl Arenas {
         );
         self.next_id = fid + 1;
         let owner = self.lessee;
-        self.flights.push(Flight { id: fid, block, from: src, to, align, released: None, owner, external });
+        let ghost pre_all = self.all_flight_pages.map_view();
+        let ghost pre_ext = self.external_flight_pages.map_view();
+        let fl = Flight { id: fid, block, from: src, to, align, released: None, owner, external };
+        self.flights.push(fl);
+        let src_key = page_key(src);
+        let _ = self.all_flight_pages.insert(src_key, 1u8);
+        if external {
+            let _ = self.external_flight_pages.insert(src_key, 1u8);
+        }
         let after = copy_stamps(&self.writers);
         self.outputs.push_back(Output::Move(Move { id: fid, owner, block, page: src, to, after }));
         let ghost c1 = self.view();
@@ -397,6 +683,15 @@ impl Arenas {
         }
         move_fixed.push(dst);
         proof {
+            lemma_flight_index_push(
+                c0.flights,
+                self.flights@,
+                pre_all,
+                self.all_flight_pages.map_view(),
+                pre_ext,
+                self.external_flight_pages.map_view(),
+                fl,
+            );
             lemma_move_started(pre, c0, c1, src, to, block, align, qa as int, fid, external);
             if !external {
                 assert(c1.flights.last().from == src);
@@ -474,6 +769,10 @@ impl Arenas {
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
             final(self).names.wf(),
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts == old(self).publish_demand_counts,
             final(self).view() == (ArenasView {
                 outputs: final(self).view().outputs,
                 refusals: final(self).view().refusals,
@@ -581,6 +880,7 @@ impl Arenas {
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
             old(self).names.wf(),
+            old(self).indices_wf(),
             match ctx.2.question {
                 Question::Publish { id, demands: ds } => id == ctx.0.spec_id() && ds@ == ctx.1,
                 _ => false,
@@ -617,7 +917,7 @@ impl Arenas {
         let had_unstarted = candidates_dealloc.len() > 0;
         self.emit_publish_outputs(move_fixed, dealloc_pages, unplaced, refused);
         let ghost s1 = self.view();
-        if had_unstarted {
+        if had_unstarted && self.pending.len() > 0 {
             // A publish demand whose source moved during compaction could not start: drain the
             // refreshed publish right behind it before a retrying `Step` triggers another move.
             self.finish_question_prefer_publish();
@@ -650,6 +950,20 @@ impl Arenas {
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
             old(self).names.wf(),
+            old(self).page_pins.wf(),
+            old(self).all_flight_pages.wf(),
+            old(self).external_flight_pages.wf(),
+            old(self).publish_demand_counts.wf(),
+            spec_flight_index_wf(
+                old(self).flights@,
+                old(self).all_flight_pages.map_view(),
+                old(self).external_flight_pages.map_view(),
+            ),
+            spec_publish_index_wf(
+                pre.question,
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
             match pre.question {
                 Question::Publish { id, demands: ds } => id == ans.spec_id() && ds@ == demands@,
                 _ => false,
@@ -659,6 +973,10 @@ impl Arenas {
             final(self).wf(),
             spec_take(pre, final(self).view(), Input::Answered(ans)),
     {
+        proof {
+            reveal(spec_publish_index_wf);
+        }
+        self.unindex_publish_demands(&demands, Ghost(self.pending_publishes.view()));
         proof {
             let c = self.view();
             assert(c.arenas == pre.arenas);
@@ -688,6 +1006,7 @@ impl Arenas {
                 self.pending.wf(),
                 self.pending_publishes.wf(),
                 self.names.wf(),
+                self.indices_wf(),
                 migrating(pre, self.view()),
                 forall|j: int| 0 <= j < move_fixed@.len() ==> stated_fixity(self.view(), #[trigger] move_fixed@[j], true),
                 forall|k: int| 0 <= k < i && k < ans.offsets@.len()
@@ -717,7 +1036,7 @@ impl Arenas {
                         if let Some(Location::Page(src)) = d.copy_of {
                             if self.next_id < u64::MAX {
                                 if let Some((block, align, qa)) = self.check_move(src, to) {
-                                    if block == d.block && !self.is_fixed(block) {
+                                    if block == d.block && !self.is_fixed(block) && !self.is_page_pinned(src) {
                                         self.start_publish_move(
                                             (src, dst),
                                             (block, align),
@@ -729,7 +1048,7 @@ impl Arenas {
                                         started = true;
                                     }
                                 } else if let Some(qa) = self.check_external_publish(src, d, o) {
-                                    if !self.is_fixed(d.block) {
+                                    if !self.is_fixed(d.block) && !self.is_page_pinned(src) {
                                         self.start_publish_move(
                                             (src, dst),
                                             (d.block, d.align),
@@ -780,193 +1099,39 @@ impl Arenas {
     }
 
 
-    /// Whether this ledger still tracks any in-flight external move or open/pending publish demand
-    /// referencing `block` with a non-cancelled source page.
-    pub(crate) fn has_external_publish_for(&self, block: BlockId) -> bool
-        requires
-            self.wf(),
-    {
-        let mut f: usize = 0;
-        while f < self.flights.len()
-            invariant
-                0 <= f <= self.flights@.len(),
-            decreases self.flights@.len() - f,
-        {
-            if self.flights[f].external && self.flights[f].block == block {
-                return true;
-            }
-            f = f + 1;
-        }
-        if let Question::Publish { demands, .. } = &self.question {
-            let mut i: usize = 0;
-            while i < demands.len()
-                invariant
-                    0 <= i <= demands@.len(),
-                decreases demands@.len() - i,
-            {
-                if demands[i].block == block && demands[i].copy_of.is_some() {
-                    return true;
-                }
-                i = i + 1;
-            }
-        }
-        let n = self.pending_publishes.len();
-        let mut p: usize = 0;
-        while p < n
-            invariant
-                self.pending_publishes.wf(),
-                0 <= p <= n,
-                n == self.pending_publishes.view().len(),
-            decreases n - p,
-        {
-            if let Some(batch) = self.pending_publishes.get(p) {
-                let mut i: usize = 0;
-                while i < batch.len()
-                    invariant
-                        0 <= i <= batch@.len(),
-                    decreases batch@.len() - i,
-                {
-                    if batch[i].block == block && batch[i].copy_of.is_some() {
-                        return true;
-                    }
-                    i = i + 1;
-                }
-            }
-            p = p + 1;
-        }
-        false
-    }
-
-    /// Whether this ledger still tracks any in-flight external move or open/pending publish demand
-    /// whose source is `page`.
+    /// O(1) check whether this ledger still tracks any in-flight external move or open/pending
+    /// publish demand whose source is `page` (`#1433` A2).
     pub(crate) fn has_external_publish_for_page(&self, page: Page) -> bool
         requires
             self.wf(),
     {
-        let mut f: usize = 0;
-        while f < self.flights.len()
-            invariant
-                0 <= f <= self.flights@.len(),
-            decreases self.flights@.len() - f,
-        {
-            if self.flights[f].external && page_eq(self.flights[f].from, page) {
-                return true;
-            }
-            f = f + 1;
-        }
-        if let Question::Publish { demands, .. } = &self.question {
-            let mut i: usize = 0;
-            while i < demands.len()
-                invariant
-                    0 <= i <= demands@.len(),
-                decreases demands@.len() - i,
-            {
-                if let Some(Location::Page(src)) = demands[i].copy_of {
-                    if page_eq(src, page) {
-                        return true;
-                    }
-                }
-                i = i + 1;
-            }
-        }
-        let n = self.pending_publishes.len();
-        let mut p: usize = 0;
-        while p < n
-            invariant
-                self.pending_publishes.wf(),
-                0 <= p <= n,
-                n == self.pending_publishes.view().len(),
-            decreases n - p,
-        {
-            if let Some(batch) = self.pending_publishes.get(p) {
-                let mut i: usize = 0;
-                while i < batch.len()
-                    invariant
-                        0 <= i <= batch@.len(),
-                    decreases batch@.len() - i,
-                {
-                    if let Some(Location::Page(src)) = batch[i].copy_of {
-                        if page_eq(src, page) {
-                            return true;
-                        }
-                    }
-                    i = i + 1;
-                }
-            }
-            p = p + 1;
-        }
-        false
+        let k = page_key(page);
+        self.external_flight_pages.find(&k).is_some() || self.publish_demand_counts.find(&k).is_some()
     }
 
-    /// Whether this ledger still tracks any in-flight move or open/pending publish demand whose
-    /// source is `page`.
+    /// O(1) check whether this ledger still tracks any in-flight move or open/pending publish
+    /// demand whose source is `page`.
     pub(crate) fn has_publish_from_page(&self, page: Page) -> bool
         requires
             self.wf(),
     {
-        if self.has_flight_from(page) {
-            return true;
-        }
-        if let Question::Publish { demands, .. } = &self.question {
-            let mut i: usize = 0;
-            while i < demands.len()
-                invariant
-                    0 <= i <= demands@.len(),
-                decreases demands@.len() - i,
-            {
-                if let Some(Location::Page(src)) = demands[i].copy_of {
-                    if page_eq(src, page) {
-                        return true;
-                    }
-                }
-                i = i + 1;
-            }
-        }
-        let n = self.pending_publishes.len();
-        let mut p: usize = 0;
-        while p < n
-            invariant
-                self.pending_publishes.wf(),
-                0 <= p <= n,
-                n == self.pending_publishes.view().len(),
-            decreases n - p,
-        {
-            if let Some(batch) = self.pending_publishes.get(p) {
-                let mut i: usize = 0;
-                while i < batch.len()
-                    invariant
-                        0 <= i <= batch@.len(),
-                    decreases batch@.len() - i,
-                {
-                    if let Some(Location::Page(src)) = batch[i].copy_of {
-                        if page_eq(src, page) {
-                            return true;
-                        }
-                    }
-                    i = i + 1;
-                }
-            }
-            p = p + 1;
-        }
-        false
+        let k = page_key(page);
+        self.all_flight_pages.find(&k).is_some() || self.publish_demand_counts.find(&k).is_some()
     }
 
-    /// O(1) check whether any open or queued cross-ledger `Publish` question exists on this
-    /// ledger, letting callers skip [`Self::cancel_external_publish`] without mutating maps.
-    pub(crate) fn has_publish_work(&self) -> bool
+    /// O(1) check whether any open or queued `Publish` demand on this ledger references `page`,
+    /// letting callers skip [`Self::cancel_external_publish`] without mutating maps.
+    pub(crate) fn has_publish_demand_for_page(&self, page: Page) -> bool
         requires
             self.wf(),
     {
-        let open_publish = match self.question {
-            Question::Publish { .. } => true,
-            _ => false,
-        };
-        open_publish || !self.pending_publishes.is_empty()
+        self.publish_demand_counts.find(&page_key(page)).is_some()
     }
 
     /// Clears `copy_of` on any open or pending `Publish` demand whose source is `page`, so an
     /// unstarted cross-ledger publish cannot launch from a source page that its owning ledger is
-    /// releasing.
+    /// releasing. Skips scanning in O(1) when `publish_demand_counts` proves no demand names
+    /// `page`.
     pub(crate) fn cancel_external_publish(&mut self, page: Page)
         requires
             old(self).wf(),
@@ -978,27 +1143,56 @@ impl Arenas {
             final(self).view().flights == old(self).view().flights,
             final(self).view().retirements == old(self).view().retirements,
     {
-        if !self.has_publish_work() {
+        let k = page_key(page);
+        if self.publish_demand_counts.find(&k).is_none() {
             return;
         }
         let ghost pre = self.view();
+        let ghost pre_counts = self.publish_demand_counts.map_view();
         let mut q = Question::Idle;
         core::mem::swap(&mut self.question, &mut q);
         let q = match q {
             Question::Publish { id, mut demands } => {
+                let ghost orig_ds = demands@;
                 let mut i: usize = 0;
                 while i < demands.len()
                     invariant
                         0 <= i <= demands@.len(),
+                        k == spec_page_key(page),
+                        demands@.len() == orig_ds.len(),
+                        forall|m: int| 0 <= m < i ==> match (#[trigger] demands@[m]).copy_of {
+                            Some(Location::Page(p)) => spec_page_key(p) != k,
+                            _ => true,
+                        },
+                        forall|m: int| 0 <= m < demands@.len() ==> (
+                            demands@[m] == orig_ds[m] || (
+                                orig_ds[m].copy_of == Some(Location::Page(page))
+                                    && demands@[m].copy_of.is_none()
+                            )
+                        ),
+                        forall|m: int| i <= m < demands@.len() ==> demands@[m] == orig_ds[m],
                     decreases demands@.len() - i,
                 {
                     if let Some(Location::Page(src)) = demands[i].copy_of {
                         if page_eq(src, page) {
                             let d = demands[i];
                             demands.set(i, Demand { copy_of: None, ..d });
+                        } else {
+                            proof {
+                                if spec_page_key(src) == k {
+                                    lemma_page_key_injective(src, page);
+                                }
+                            }
                         }
                     }
                     i = i + 1;
+                }
+                proof {
+                    lemma_demands_cleared_zero(demands@, k);
+                    assert forall|other: (u32, u64, u64)| other != k implies
+                        spec_demands_page_count(demands@, other) == spec_demands_page_count(orig_ds, other) by {
+                        lemma_demands_cleared_other(orig_ds, demands@, page, other);
+                    };
                 }
                 Question::Publish { id, demands }
             },
@@ -1008,38 +1202,82 @@ impl Arenas {
         let n = self.pending_publishes.len();
         if n > 0 {
             let mut rebuilt: FifoQueue<Vec<Demand>> = FifoQueue::new();
-            let mut k: usize = 0;
-            while k < n
+            let mut idx: usize = 0;
+            while idx < n
                 invariant
-                    0 <= k <= n,
+                    0 <= idx <= n,
+                    k == spec_page_key(page),
                     n == pre.pending_publishes.len(),
                     self.pending_publishes.wf(),
-                    self.pending_publishes.view().len() == n - k,
+                    self.pending_publishes.view() =~= pre.pending_publishes.subrange(idx as int, n as int),
                     rebuilt.wf(),
-                    rebuilt.view().len() == k,
-                decreases n - k,
+                    rebuilt.view().len() == idx,
+                    spec_batches_page_count(rebuilt.view(), k) == 0,
+                    forall|other: (u32, u64, u64)| other != k ==>
+                        spec_batches_page_count(rebuilt.view(), other)
+                            + spec_batches_page_count(self.pending_publishes.view(), other)
+                        == spec_batches_page_count(pre.pending_publishes, other),
+                decreases n - idx,
             {
+                let ghost prev_rem = self.pending_publishes.view();
+                let ghost prev_reb = rebuilt.view();
                 if let Some(mut batch) = self.pending_publishes.pop_front() {
+                    let ghost orig_b = batch@;
                     let mut j: usize = 0;
                     while j < batch.len()
                         invariant
                             0 <= j <= batch@.len(),
+                            k == spec_page_key(page),
+                            batch@.len() == orig_b.len(),
+                            forall|m: int| 0 <= m < j ==> match (#[trigger] batch@[m]).copy_of {
+                                Some(Location::Page(p)) => spec_page_key(p) != k,
+                                _ => true,
+                            },
+                            forall|m: int| 0 <= m < batch@.len() ==> (
+                                batch@[m] == orig_b[m] || (
+                                    orig_b[m].copy_of == Some(Location::Page(page))
+                                        && batch@[m].copy_of.is_none()
+                                )
+                            ),
+                            forall|m: int| j <= m < batch@.len() ==> batch@[m] == orig_b[m],
                         decreases batch@.len() - j,
                     {
                         if let Some(Location::Page(src)) = batch[j].copy_of {
                             if page_eq(src, page) {
                                 let d = batch[j];
                                 batch.set(j, Demand { copy_of: None, ..d });
+                            } else {
+                                proof {
+                                    if spec_page_key(src) == k {
+                                        lemma_page_key_injective(src, page);
+                                    }
+                                }
                             }
                         }
                         j = j + 1;
                     }
                     rebuilt.push_back(batch);
+                    proof {
+                        lemma_demands_cleared_zero(batch@, k);
+                        lemma_batches_page_count_push(prev_reb, batch, k);
+                        assert(self.pending_publishes.view() =~= pre.pending_publishes.subrange(idx as int + 1, n as int));
+                        assert forall|other: (u32, u64, u64)| other != k implies
+                            spec_batches_page_count(rebuilt.view(), other)
+                                + spec_batches_page_count(self.pending_publishes.view(), other)
+                            == spec_batches_page_count(pre.pending_publishes, other) by {
+                            assert(k == spec_page_key(page));
+                            lemma_demands_cleared_other(orig_b, batch@, page, other);
+                            lemma_batches_page_count_push(prev_reb, batch, other);
+                            assert(prev_rem[0]@ == orig_b);
+                            assert(prev_rem.subrange(1, prev_rem.len() as int) =~= self.pending_publishes.view());
+                        };
+                    }
                 }
-                k = k + 1;
+                idx = idx + 1;
             }
             self.pending_publishes = rebuilt;
         }
+        let _ = self.publish_demand_counts.remove(&k);
         proof {
             let post = self.view();
             assert(post.arenas == pre.arenas);
@@ -1049,11 +1287,186 @@ impl Arenas {
             assert(is_idle(post.question) == is_idle(pre.question));
             assert(question_below(post.question, post.next_id));
             assert(post.pending_publishes.len() == pre.pending_publishes.len());
+            reveal(spec_publish_index_wf);
+            assert(spec_publish_index_wf(
+                self.question,
+                self.pending_publishes.view(),
+                self.publish_demand_counts.map_view(),
+            )) by {
+                assert forall|other: (u32, u64, u64)| {
+                    let c = spec_question_page_count(self.question, other)
+                        + spec_batches_page_count(self.pending_publishes.view(), other);
+                    &&& (c > 0 ==> #[trigger] self.publish_demand_counts.dom_spec().contains(other))
+                    &&& (self.publish_demand_counts.dom_spec().contains(other) ==> self.publish_demand_counts.map_view()[other] > 0)
+                    &&& (self.publish_demand_counts.dom_spec().contains(other) && self.publish_demand_counts.map_view()[other] < u64::MAX ==> self.publish_demand_counts.map_view()[other] as nat == c)
+                    &&& (!self.publish_demand_counts.dom_spec().contains(other) ==> c == 0)
+                } by {
+                    if other == k {
+                        assert(spec_question_page_count(self.question, k) == 0);
+                        assert(spec_batches_page_count(self.pending_publishes.view(), k) == 0);
+                    } else {
+                        assert(self.publish_demand_counts.dom_spec().contains(other) == pre_counts.dom().contains(other));
+                        if pre_counts.dom().contains(other) {
+                            assert(self.publish_demand_counts.map_view()[other] == pre_counts[other]);
+                        }
+                        assert(spec_question_page_count(self.question, other) == spec_question_page_count(pre.question, other));
+                        if n == 0 {
+                            assert(self.pending_publishes.view() =~= pre.pending_publishes);
+                        } else {
+                            assert(pre.pending_publishes.subrange(n as int, n as int) =~= Seq::<Vec<Demand>>::empty());
+                        }
+                    }
+                };
+            };
             lemma_inv_kept(pre, post);
         }
     }
+}
 
+/// If no element of `ds` references page key `k`, then `spec_demands_page_count(ds, k) == 0`.
+proof fn lemma_demands_cleared_zero(ds: Seq<Demand>, k: (u32, u64, u64))
+    requires
+        forall|m: int| 0 <= m < ds.len() ==> match (#[trigger] ds[m]).copy_of {
+            Some(Location::Page(p)) => spec_page_key(p) != k,
+            _ => true,
+        },
+    ensures
+        spec_demands_page_count(ds, k) == 0,
+    decreases ds.len(),
+{
+    if ds.len() > 0 {
+        let last = ds.len() - 1;
+        assert(ds[last] == ds.last());
+        assert forall|m: int| 0 <= m < ds.drop_last().len() implies match (#[trigger] ds.drop_last()[m]).copy_of {
+            Some(Location::Page(p)) => spec_page_key(p) != k,
+            _ => true,
+        } by {
+            assert(ds.drop_last()[m] == ds[m]);
+        };
+        lemma_demands_cleared_zero(ds.drop_last(), k);
+    }
+}
 
+/// Clearing `copy_of` only on demands targeting `page` preserves counts for every other key `other`.
+proof fn lemma_demands_cleared_other(orig: Seq<Demand>, cleared: Seq<Demand>, page: Page, other: (u32, u64, u64))
+    requires
+        orig.len() == cleared.len(),
+        other != spec_page_key(page),
+        forall|m: int| 0 <= m < orig.len() ==> (
+            cleared[m] == orig[m] || (
+                orig[m].copy_of == Some(Location::Page(page)) && cleared[m].copy_of.is_none()
+            )
+        ),
+    ensures
+        spec_demands_page_count(cleared, other) == spec_demands_page_count(orig, other),
+    decreases orig.len(),
+{
+    if orig.len() > 0 {
+        let last = orig.len() - 1;
+        assert(orig[last] == orig.last());
+        assert(cleared[last] == cleared.last());
+        assert forall|m: int| 0 <= m < orig.drop_last().len() implies (
+            cleared.drop_last()[m] == orig.drop_last()[m] || (
+                orig.drop_last()[m].copy_of == Some(Location::Page(page))
+                    && cleared.drop_last()[m].copy_of.is_none()
+            )
+        ) by {
+            assert(orig.drop_last()[m] == orig[m]);
+            assert(cleared.drop_last()[m] == cleared[m]);
+        };
+        lemma_demands_cleared_other(orig.drop_last(), cleared.drop_last(), page, other);
+    }
+}
+
+/// Helper used by [`Arenas::restore`] to accumulate a demand slice into a fresh count map.
+pub(super) fn index_demands_into(
+    counts: &mut DenseMap<(u32, u64, u64), u64>,
+    demands: &Vec<Demand>,
+    Ghost(base_q): Ghost<Question>,
+    Ghost(base_pp): Ghost<Seq<Vec<Demand>>>,
+)
+    requires
+        old(counts).wf(),
+        spec_publish_index_wf(base_q, base_pp, old(counts).map_view()),
+    ensures
+        final(counts).wf(),
+        forall|k: (u32, u64, u64)| {
+            let c = spec_question_page_count(base_q, k) + spec_batches_page_count(base_pp, k)
+                + spec_demands_page_count(demands@, k);
+            &&& (c > 0 ==> #[trigger] final(counts).map_view().dom().contains(k))
+            &&& (final(counts).map_view().dom().contains(k) ==> final(counts).map_view()[k] > 0)
+            &&& (final(counts).map_view().dom().contains(k) && final(counts).map_view()[k] < u64::MAX ==> final(counts).map_view()[k] as nat == c)
+            &&& (!final(counts).map_view().dom().contains(k) ==> c == 0)
+        },
+{
+    proof {
+        reveal(spec_publish_index_wf);
+        assert(demands@.subrange(0, 0) =~= Seq::<Demand>::empty());
+    }
+    let mut i: usize = 0;
+    while i < demands.len()
+        invariant
+            0 <= i <= demands@.len(),
+            counts.wf(),
+            forall|k: (u32, u64, u64)| {
+                let c = spec_question_page_count(base_q, k) + spec_batches_page_count(base_pp, k)
+                    + spec_demands_page_count(demands@.subrange(0, i as int), k);
+                &&& (c > 0 ==> #[trigger] counts.map_view().dom().contains(k))
+                &&& (counts.map_view().dom().contains(k) ==> counts.map_view()[k] > 0)
+                &&& (counts.map_view().dom().contains(k) && counts.map_view()[k] < u64::MAX ==> counts.map_view()[k] as nat == c)
+                &&& (!counts.map_view().dom().contains(k) ==> c == 0)
+            },
+        decreases demands@.len() - i,
+    {
+        let ghost prev_map = counts.map_view();
+        let ghost prefix = demands@.subrange(0, i as int);
+        let ghost next_prefix = demands@.subrange(0, i as int + 1);
+        if let Some(Location::Page(src)) = demands[i].copy_of {
+            let k = page_key(src);
+            match counts.find(&k) {
+                Some(idx) => {
+                    let cur = *counts.val_at(idx);
+                    proof {
+                        counts.lemma_map_view_at(idx as int);
+                    }
+                    if cur < u64::MAX {
+                        counts.set_val(idx, cur + 1);
+                    }
+                }
+                None => {
+                    let _ = counts.insert(k, 1u64);
+                }
+            }
+        }
+        proof {
+            assert(next_prefix.drop_last() =~= prefix);
+            assert(next_prefix.last() == demands@[i as int]);
+            assert forall|k: (u32, u64, u64)| {
+                let c = spec_question_page_count(base_q, k) + spec_batches_page_count(base_pp, k)
+                    + spec_demands_page_count(next_prefix, k);
+                &&& (c > 0 ==> #[trigger] counts.map_view().dom().contains(k))
+                &&& (counts.map_view().dom().contains(k) ==> counts.map_view()[k] > 0)
+                &&& (counts.map_view().dom().contains(k) && counts.map_view()[k] < u64::MAX ==> counts.map_view()[k] as nat == c)
+                &&& (!counts.map_view().dom().contains(k) ==> c == 0)
+            } by {
+                let hit: nat = match demands@[i as int].copy_of {
+                    Some(Location::Page(p)) if spec_page_key(p) == k => 1,
+                    _ => 0,
+                };
+                assert(spec_demands_page_count(next_prefix, k) == spec_demands_page_count(prefix, k) + hit);
+                if hit == 0 {
+                    assert(counts.map_view().dom().contains(k) == prev_map.dom().contains(k));
+                    if prev_map.dom().contains(k) {
+                        assert(counts.map_view()[k] == prev_map[k]);
+                    }
+                }
+            };
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(demands@.subrange(0, demands@.len() as int) =~= demands@);
+    }
 }
 
 } // verus!
