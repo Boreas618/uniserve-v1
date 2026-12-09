@@ -26,6 +26,7 @@
 
 use std::io::Write as _;
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -88,6 +89,10 @@ pub(super) enum Peers {
 /// The leader's links to the members, in rank order.
 pub(super) struct Leader {
     members: Vec<Link>,
+    /// Set before relaying [`SanitizerRequest::Shutdown`] so member reader threads treat the
+    /// subsequent TCP EOF from members completing orderly teardown as normal rather than a lost
+    /// peer, while still reporting explicit [`Up::Failed`] frames.
+    closing: Arc<AtomicBool>,
 }
 
 /// The leader's link to one member.
@@ -179,11 +184,14 @@ impl Leader {
         }
         accepted.sort_by_key(|(first_rank, ..)| *first_rank);
 
+        let closing = Arc::new(AtomicBool::new(false));
         let members = accepted
             .into_iter()
-            .map(|(first_rank, host, stream)| Link::serve(first_rank, host, stream, lost))
+            .map(|(first_rank, host, stream)| {
+                Link::serve(first_rank, host, stream, Arc::clone(&closing), lost)
+            })
             .collect::<Result<Vec<_>>>()?;
-        Ok(Self { members })
+        Ok(Self { members, closing })
     }
 
     /// Relays `request`, the engine's, to every member.
@@ -192,9 +200,24 @@ impl Leader {
     ///
     /// A link that cannot be written.
     pub(super) fn relay(&self, request: SanitizerRequest) -> Result<()> {
+        let shutting_down = matches!(request, SanitizerRequest::Shutdown);
+        if shutting_down {
+            // Disarm EOF-as-loss before writing `Shutdown` to any member so a member that finishes
+            // orderly teardown and closes its TCP link before the leader never triggers `lost`.
+            self.closing.store(true, Ordering::Release);
+        }
         let frame = Down::Request(Box::new(request));
+        let mut first_error = None;
         for member in &self.members {
-            member.send(&frame)?;
+            if let Err(error) = member.send(&frame) {
+                if !shutting_down {
+                    return Err(error);
+                }
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }
@@ -227,8 +250,15 @@ impl Leader {
 
 impl Link {
     /// Serves the link `stream` to the member of first rank `first_rank` on host `host`: a thread
-    /// reads its frames until it fails or closes, which `lost` reports.
-    fn serve(first_rank: u32, host: String, stream: TcpStream, lost: &Lost) -> Result<Self> {
+    /// reads its frames until it fails or closes, which `lost` reports (suppressing normal EOF
+    /// once `closing` is set for an orderly [`SanitizerRequest::Shutdown`]).
+    fn serve(
+        first_rank: u32,
+        host: String,
+        stream: TcpStream,
+        closing: Arc<AtomicBool>,
+        lost: &Lost,
+    ) -> Result<Self> {
         let mut reader = stream
             .try_clone()
             .context("sharing a sandbox member's link with its reader")?;
@@ -257,6 +287,9 @@ impl Link {
                             );
                         }
                         Err(error) => {
+                            if closing.load(Ordering::Acquire) {
+                                return;
+                            }
                             break format!(
                                 "the sandbox's process on host {named} ended: {error:#}"
                             );
@@ -455,9 +488,157 @@ impl Peers {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
 
     use super::*;
+
+    fn connect_pair(
+        instance: u64,
+    ) -> (
+        Leader,
+        Member,
+        Receiver<SanitizerRequest>,
+        Receiver<String>,
+        Receiver<String>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (leader_lost_tx, leader_lost_rx) = std::sync::mpsc::channel();
+        let (member_lost_tx, member_lost_rx) = std::sync::mpsc::channel();
+        let lost_leader: Lost = Arc::new(move |reason| {
+            let _ = leader_lost_tx.send(reason);
+        });
+        let lost_member: Lost = Arc::new(move |reason| {
+            let _ = member_lost_tx.send(reason);
+        });
+        let progress = Arc::new(Progress::default());
+
+        let accept_thread = std::thread::spawn(move || {
+            Leader::accept(&listener, (1, instance), deadline, &lost_leader).unwrap()
+        });
+        let (member, requests) = Member::connect(
+            &endpoint,
+            (instance, 1, "member-host"),
+            deadline,
+            &progress,
+            &lost_member,
+        )
+        .unwrap();
+        let leader = accept_thread.join().unwrap();
+        (leader, member, requests, leader_lost_rx, member_lost_rx)
+    }
+
+    /// An unexpected member disconnect before `SanitizerRequest::Shutdown` must fire the leader's
+    /// `lost` callback so the engine poisons and tears down the broken cross-host sandbox.
+    #[test]
+    fn member_disconnect_before_shutdown_triggers_lost() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (lost_tx, lost_rx) = std::sync::mpsc::channel();
+        let lost: Lost = Arc::new(move |reason| {
+            let _ = lost_tx.send(reason);
+        });
+
+        let accept_thread = std::thread::spawn(move || {
+            Leader::accept(&listener, (1, 11), deadline, &lost).unwrap()
+        });
+        let mut member_stream = TcpStream::connect(&endpoint).unwrap();
+        write_frame(
+            &mut member_stream,
+            &Up::Hello {
+                instance: 11,
+                build: proto::ENGINE_BUILD.to_owned(),
+                first_rank: 1,
+                host: "member-host".to_owned(),
+            },
+        )
+        .unwrap();
+        let leader = accept_thread.join().unwrap();
+
+        // Close the member TCP connection before any `Shutdown` is relayed.
+        drop(member_stream);
+
+        let reason = lost_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("unexpected member EOF before Shutdown must trigger leader lost");
+        assert!(
+            reason.contains("member-host") && reason.contains("ended"),
+            "unexpected lost reason: {reason}"
+        );
+        assert!(matches!(
+            service::lock(&leader.members[0].reports).recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    /// Once `Leader::relay(SanitizerRequest::Shutdown)` runs, a member that completes orderly
+    /// teardown and closes its TCP link before the leader finishes must NOT trigger `lost`.
+    #[test]
+    fn member_eof_after_shutdown_does_not_trigger_lost() {
+        let (leader, member, requests, leader_lost_rx, member_lost_rx) = connect_pair(12);
+
+        leader.relay(SanitizerRequest::Shutdown).unwrap();
+        let request = requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("member must receive relayed Shutdown");
+        assert!(matches!(request, SanitizerRequest::Shutdown));
+
+        // Member's reader exited on `Shutdown`; dropping `member` closes the TCP link (EOF).
+        drop(member);
+        drop(requests);
+
+        // Wait deterministically for both reader threads to exit (dropping `reported` and both
+        // `lost` closures without ever sending a loss notification).
+        assert!(matches!(
+            service::lock(&leader.members[0].reports).recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+        assert!(
+            matches!(
+                leader_lost_rx.recv_timeout(Duration::from_secs(5)),
+                Err(RecvTimeoutError::Disconnected)
+            ),
+            "member EOF after Shutdown must exit reader without firing leader lost"
+        );
+        assert!(
+            matches!(
+                member_lost_rx.recv_timeout(Duration::from_secs(5)),
+                Err(RecvTimeoutError::Disconnected)
+            ),
+            "member must exit reader without firing lost on orderly Shutdown"
+        );
+    }
+
+    /// Even after `Leader::relay(SanitizerRequest::Shutdown)` arms `closing`, an explicit
+    /// `Up::Failed` frame sent by a member during teardown must still trigger `lost`.
+    #[test]
+    fn member_explicit_failure_during_shutdown_still_triggers_lost() {
+        let (leader, member, requests, leader_lost_rx, _member_lost_rx) = connect_pair(13);
+
+        leader.relay(SanitizerRequest::Shutdown).unwrap();
+        let request = requests
+            .recv_timeout(Duration::from_secs(5))
+            .expect("member must receive relayed Shutdown");
+        assert!(matches!(request, SanitizerRequest::Shutdown));
+
+        member.failed("teardown fault");
+        drop(member);
+        drop(requests);
+
+        let reason = leader_lost_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("explicit Up::Failed during shutdown must still trigger leader lost");
+        assert!(
+            reason.contains("member-host") && reason.contains("teardown fault"),
+            "unexpected lost reason: {reason}"
+        );
+        assert!(matches!(
+            service::lock(&leader.members[0].reports).recv_timeout(Duration::from_secs(5)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
+    }
 
     /// Concurrent `Leader::diagnose` (causing the member reader thread to write
     /// `Up::Diagnosis`) and `Peers::agree` (writing large `Up::Report` frames from the member's
