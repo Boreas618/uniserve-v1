@@ -21,6 +21,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context as _, Result, bail};
@@ -37,6 +38,41 @@ use proto::config::EngineArgs;
 /// unloads the oldest beyond it, and every one once the process holds more device memory than it
 /// reserved ([`Compiler::reclaim_unused_images`]).
 const MAX_UNUSED_IMAGES: usize = 128;
+
+/// Number of co-resident engine epochs in this process currently serving live requests (non-idle).
+/// While positive, background kernel compilation caps its concurrency so compiling for a hot-update
+/// or successor epoch never starves live serving worker or scheduler threads.
+static ACTIVE_SERVING_SLOTS: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII token held by a `WeightBinding` while its epoch is actively serving requests.
+pub(crate) struct ServingTrafficGuard;
+
+impl ServingTrafficGuard {
+    /// Marks one epoch as actively serving live requests until the returned guard is dropped.
+    pub(crate) fn enter() -> Self {
+        ACTIVE_SERVING_SLOTS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ServingTrafficGuard {
+    fn drop(&mut self) {
+        ACTIVE_SERVING_SLOTS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Optional compile concurrency ceiling applied when at least one epoch in this process is
+/// actively serving requests (`None` during cold start or idle windows so cold compiles use the
+/// full configured `max_jobs`).
+fn live_compile_concurrency() -> Option<usize> {
+    if ACTIVE_SERVING_SLOTS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(8);
+    Some((cpus / 8).clamp(2, 4))
+}
 
 /// The launch table keys recorded by a profile run: `(operator, entry)` pairs naming the path,
 /// kernel identity, and module keys reached by each launch.
@@ -309,12 +345,13 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
     }
 }
 
-/// Evicts oldest unreferenced entries (`Arc::strong_count == 1`) above `max_unused`, returning
-/// the evicted image handles (to be dropped inside a quiescent batch boundary outside the lock)
-/// and keys no longer cached on any device.
+/// Evicts oldest unreferenced entries (`Arc::strong_count == 1`) above `max_unused` (at most
+/// `max_evict` entries when bounded), returning the evicted image handles (to be dropped inside a
+/// quiescent batch boundary outside the lock) and keys no longer cached on any device.
 fn prune_unused_entries<T>(
     entries: &mut HashMap<(DeviceId, Key), (Arc<T>, u64)>,
     max_unused: usize,
+    max_evict: Option<usize>,
 ) -> (Vec<Arc<T>>, Vec<Key>) {
     let mut unused: Vec<((DeviceId, Key), u64)> = entries
         .iter()
@@ -326,7 +363,13 @@ fn prune_unused_entries<T>(
     }
 
     unused.sort_by_key(|(_, last_used)| *last_used);
-    let evict_count = unused.len() - max_unused;
+    let mut evict_count = unused.len() - max_unused;
+    if let Some(limit) = max_evict {
+        evict_count = evict_count.min(limit);
+    }
+    if evict_count == 0 {
+        return (Vec::new(), Vec::new());
+    }
     let mut dropped = Vec::with_capacity(evict_count);
     let mut candidate_keys = HashSet::with_capacity(evict_count);
     for ((device, key), _) in unused.into_iter().take(evict_count) {
@@ -977,8 +1020,22 @@ impl Compiler {
     /// `platform::reclaim::flush()`: dropping a native image closes its library here
     /// (`dlclose`, which runs its static destructors), and a cubin's `cuLibraryUnload` is
     /// deferred to the flush.
-    pub(crate) fn reclaim_unused_images(&self, exceeded: bool) -> usize {
-        self.unload_unused_images(if exceeded { 0 } else { MAX_UNUSED_IMAGES })
+    /// Unloads up to `max_evict` (or all, when `None`) excess unreferenced images that a quiescent
+    /// batch boundary does not keep for a re-attach, and forgets their remembered compile requests.
+    pub(crate) fn reclaim_unused_images(&self, exceeded: bool, max_evict: Option<usize>) -> usize {
+        self.unload_unused_images(if exceeded { 0 } else { MAX_UNUSED_IMAGES }, max_evict)
+    }
+
+    /// How many unreferenced images currently exceed the boundary retention target (`0` when
+    /// `exceeded`, otherwise [`MAX_UNUSED_IMAGES`]).
+    pub(crate) fn excess_unused_images(&self, exceeded: bool) -> usize {
+        let kept = if exceeded { 0 } else { MAX_UNUSED_IMAGES };
+        let unused = service::lock(&self.images)
+            .1
+            .values()
+            .filter(|(image, _)| Arc::strong_count(image) == 1)
+            .count();
+        unused.saturating_sub(kept)
     }
 
     /// Whether any loaded image is referenced by no generation: what a boundary may unload.
@@ -992,16 +1049,16 @@ impl Compiler {
     /// Unloads every image no generation references any more, between requests where no forward
     /// runs and no image is kept for a re-attach. Returns the number of images unloaded.
     pub(crate) fn release_unused_images(&self) -> usize {
-        self.unload_unused_images(0)
+        self.unload_unused_images(0, None)
     }
 
-    /// Unloads the oldest unreferenced images above `kept`, outside the cache lock, and forgets
-    /// their remembered compile requests unless another thread concurrently re-staged or reloaded
-    /// the same key.
-    fn unload_unused_images(&self, kept: usize) -> usize {
+    /// Unloads the oldest unreferenced images above `kept` (capped at `max_evict`), outside the
+    /// cache lock, and forgets their remembered compile requests unless another thread
+    /// concurrently re-staged or reloaded the same key.
+    fn unload_unused_images(&self, kept: usize, max_evict: Option<usize>) -> usize {
         let (evicted_images, evicted_keys) = {
             let mut guard = service::lock(&self.images);
-            prune_unused_entries(&mut guard.1, kept)
+            prune_unused_entries(&mut guard.1, kept, max_evict)
         };
         let unloaded = evicted_images.len();
         drop(evicted_images);
@@ -1162,7 +1219,8 @@ impl Compiler {
 
         let compiled = missing_requests.len();
         if !missing_requests.is_empty() {
-            let built = self.jobs.ensure(&missing_requests)?;
+            let live_cap = live_compile_concurrency();
+            let built = self.jobs.ensure_bounded(&missing_requests, live_cap)?;
             for (index, directory) in missing_indices.into_iter().zip(built) {
                 directories[index] = Some(directory);
             }
@@ -1222,25 +1280,57 @@ mod tests {
         entries.insert((dev0, k4.clone()), (Arc::new(4), 4));
 
         // Retaining 1 unused image keeps k1 (active) + k2 (most recently used unused), evicts k3 & k4.
-        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 1);
+        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 1, None);
         assert_eq!(dropped.len(), 2);
         assert_eq!(evicted_keys.len(), 2);
         assert!(entries.contains_key(&(dev0, k1.clone())));
         assert!(entries.contains_key(&(dev0, k2.clone())));
         assert!(!entries.contains_key(&(dev0, k3)));
         assert!(!entries.contains_key(&(dev0, k4)));
-        assert!(prune_unused_entries(&mut entries, 1).0.is_empty());
+        assert!(prune_unused_entries(&mut entries, 1, None).0.is_empty());
 
         // A boundary whose process exceeds its reservation keeps no unused image: dropping
         // active_k1 makes k1 unused, and it goes with k2 while a referenced image stays.
         drop(active_k1);
         let held_k3 = Arc::new(3);
         entries.insert((dev0, key('3')), (Arc::clone(&held_k3), 6));
-        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0);
+        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0, None);
         assert_eq!(dropped.len(), 2);
         assert_eq!(evicted_keys.len(), 2);
         assert_eq!(entries.len(), 1);
         assert!(entries.contains_key(&(dev0, key('3'))));
+    }
+
+    #[test]
+    fn prune_unused_entries_respects_per_boundary_eviction_cap() {
+        let mut entries: HashMap<(DeviceId, Key), (Arc<u64>, u64)> = HashMap::new();
+        let dev0 = DeviceId(0);
+        for index in 0..10_usize {
+            entries.insert(
+                (dev0, key_index(index)),
+                (Arc::new(index as u64), index as u64),
+            );
+        }
+
+        // First bounded wave evicts only the 3 oldest unused entries.
+        let (dropped_first, _) = prune_unused_entries(&mut entries, 2, Some(3));
+        assert_eq!(dropped_first.len(), 3);
+        assert_eq!(entries.len(), 7);
+        assert!(!entries.contains_key(&(dev0, key_index(0))));
+        assert!(!entries.contains_key(&(dev0, key_index(2))));
+        assert!(entries.contains_key(&(dev0, key_index(3))));
+
+        // Second bounded wave evicts the next 3 oldest, leaving 4.
+        let (dropped_second, _) = prune_unused_entries(&mut entries, 2, Some(3));
+        assert_eq!(dropped_second.len(), 3);
+        assert_eq!(entries.len(), 4);
+
+        // Final wave evicts the remaining 2 excess entries to reach `max_unused = 2`.
+        let (dropped_third, _) = prune_unused_entries(&mut entries, 2, Some(3));
+        assert_eq!(dropped_third.len(), 2);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains_key(&(dev0, key_index(8))));
+        assert!(entries.contains_key(&(dev0, key_index(9))));
     }
 
     #[test]
@@ -1262,7 +1352,7 @@ mod tests {
             }
             // Previous generation retires at commit/rollback; boundary prune runs.
             active = next_active;
-            let _ = prune_unused_entries(&mut entries, MAX_UNUSED_IMAGES);
+            let _ = prune_unused_entries(&mut entries, MAX_UNUSED_IMAGES, None);
             assert!(entries.len() <= MAX_UNUSED_IMAGES + active.len());
         }
         assert_eq!(entries.len(), MAX_UNUSED_IMAGES + active.len());
@@ -1280,7 +1370,7 @@ mod tests {
         entries.insert((DeviceId(1), shared.clone()), (Arc::clone(&held_dev1), 2));
         entries.insert((DeviceId(0), only_dev0.clone()), (Arc::new(20), 3));
 
-        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0);
+        let (dropped, evicted_keys) = prune_unused_entries(&mut entries, 0, None);
         assert_eq!(dropped.len(), 2);
         // `shared` is still cached on dev1, so only `only_dev0` is fully evicted.
         assert_eq!(evicted_keys, vec![only_dev0]);
@@ -1578,5 +1668,22 @@ mod tests {
             super::require_generation(7).is_err(),
             "leaving SourceScope must restore fail-fast behavior"
         );
+    }
+
+    #[test]
+    fn serving_traffic_guard_caps_live_compile_concurrency_and_restores_on_drop() {
+        let g1 = super::ServingTrafficGuard::enter();
+        let cap = super::live_compile_concurrency()
+            .expect("active serving traffic must cap background compile concurrency");
+        assert!((2..=4).contains(&cap));
+
+        let g2 = super::ServingTrafficGuard::enter();
+        drop(g1);
+        assert_eq!(
+            super::live_compile_concurrency(),
+            Some(cap),
+            "remaining co-resident serving guard must keep live compile cap active"
+        );
+        drop(g2);
     }
 }

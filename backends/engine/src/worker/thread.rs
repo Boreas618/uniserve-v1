@@ -13,7 +13,7 @@ use platform::{Completed, DeviceId, Event, Pending};
 use storage::runtime::{Request, RequestId};
 
 use super::capture::{self, Capturer, Key, Readiness, Work};
-use super::completion::{Status, Waker, add_stamp};
+use super::completion::{Status, SubmissionState, Waker, add_stamp};
 use super::queue::{Entry, Queue};
 use super::{
     COUNT_PERIOD, Change, Counters, Error, Fault, Job, PassGate, PassGuard, Profiled, Reshape,
@@ -114,17 +114,40 @@ struct Carried {
     copies: Vec<Event<Pending>>,
 }
 
+/// Outcome of one worker turn: continue with a parked/requeued remainder, complete the submission
+/// immediately, or leave completion to an asynchronous tail handed off to the capture thread.
+enum Turn {
+    Continue(Job),
+    Complete((BatchOutput, Vec<Request>)),
+    Detached,
+}
+
 /// What a turn returns when its job ended: the job's value, and for a numbered job that
 /// succeeded, the observed end of its device work carrying the sequence number ([`Thread::end`]).
 struct Ended {
     value: (BatchOutput, Vec<Request>),
     end: Option<Event<Completed, u64>>,
+    detached: bool,
 }
 
 impl Ended {
     /// The value of a job that is no numbered job, or of one whose end the rank states otherwise.
     fn value(value: (BatchOutput, Vec<Request>)) -> Self {
-        Self { value, end: None }
+        Self {
+            value,
+            end: None,
+            detached: false,
+        }
+    }
+
+    /// A control job whose tail renewal/teardown was handed off to the capture thread so the
+    /// worker thread resumes serving batches immediately while the submission awaits that tail.
+    fn detached() -> Self {
+        Self {
+            value: (BatchOutput::default(), Vec::new()),
+            end: None,
+            detached: true,
+        }
     }
 }
 
@@ -267,7 +290,11 @@ impl Thread {
                 job_range,
                 job.batch().map(|batch| batch.id.0),
             );
-            let turn = self.turn(job, started.saturating_duration_since(submitted));
+            let turn = self.turn(
+                job,
+                &submission,
+                started.saturating_duration_since(submitted),
+            );
             drop(range);
             let turn_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
             if turn_wall_us >= service::loop_stall_threshold_us() {
@@ -291,7 +318,7 @@ impl Thread {
             }
 
             match turn {
-                Ok(ControlFlow::Continue(job)) => {
+                Ok(Turn::Continue(job)) => {
                     let waits = job.waits();
                     let entry = Entry {
                         job,
@@ -305,7 +332,8 @@ impl Thread {
                         None => self.queue.requeue(entry),
                     }
                 }
-                Ok(ControlFlow::Break(returned)) => self.queue.complete(submission, Ok(returned)),
+                Ok(Turn::Complete(returned)) => self.queue.complete(submission, Ok(returned)),
+                Ok(Turn::Detached) => {}
                 Err(error) => {
                     tracing::warn!(
                         device = ?self.device,
@@ -431,8 +459,9 @@ impl Thread {
     fn turn(
         &mut self,
         job: Job,
+        submission: &Arc<SubmissionState>,
         queued: Duration,
-    ) -> Result<ControlFlow<(BatchOutput, Vec<Request>), Job>> {
+    ) -> Result<Turn> {
         // The number of a numbered job, whether this turn is its first, and the step id of any
         // forward batch so an error before `Graphs::replay` wakes peer ranks immediately.
         let (sequence, first, forward_step) = match &job {
@@ -461,7 +490,7 @@ impl Thread {
             let _traced = sequence.map(|sequence| {
                 platform::trace::batch(self.watermark.trace_rank(self.rank), sequence)
             });
-            self.perform(job, queued)
+            self.perform(job, submission, queued)
         };
         if turn.is_err() {
             // Wake peer TP or expert-union ranks waiting at the collective launch barrier for this
@@ -473,20 +502,21 @@ impl Thread {
         }
 
         match (turn, sequence) {
-            (Ok(ControlFlow::Continue(job)), _) => Ok(ControlFlow::Continue(job)),
+            (Ok(ControlFlow::Continue(job)), _) => Ok(Turn::Continue(job)),
+            (Ok(ControlFlow::Break(ended)), None) if ended.detached => Ok(Turn::Detached),
             (Ok(ControlFlow::Break(mut ended)), None) => {
                 if is_batch {
                     self.collect_counts(&mut ended.value.0);
                 }
-                Ok(ControlFlow::Break(ended.value))
+                Ok(Turn::Complete(ended.value))
             }
-            (Ok(ControlFlow::Break(Ended { mut value, end })), Some(sequence)) => match end {
+            (Ok(ControlFlow::Break(Ended { mut value, end, .. })), Some(sequence)) => match end {
                 Some(end) => {
                     self.end(end);
                     if is_batch {
                         self.collect_counts(&mut value.0);
                     }
-                    Ok(ControlFlow::Break(value))
+                    Ok(Turn::Complete(value))
                 }
                 None => {
                     // Every numbered job that succeeds states its observed end; one that does
@@ -555,7 +585,12 @@ impl Thread {
     /// Performs one turn of `job`, which waited `queued` in the queue: the job's value when it
     /// ended, with the observed end of a numbered job's device work, or the job's remainder,
     /// which goes back to the tail of the queue.
-    fn perform(&mut self, job: Job, queued: Duration) -> Result<ControlFlow<Ended, Job>> {
+    fn perform(
+        &mut self,
+        job: Job,
+        submission: &Arc<SubmissionState>,
+        queued: Duration,
+    ) -> Result<ControlFlow<Ended, Job>> {
         let done = ControlFlow::Break(Ended::value((BatchOutput::default(), Vec::new())));
 
         match job {
@@ -586,6 +621,7 @@ impl Thread {
                 Ok(ControlFlow::Break(Ended {
                     value: (BatchOutput::default(), Vec::new()),
                     end: Some(end),
+                    detached: false,
                 }))
             }
             Job::Map {
@@ -640,8 +676,11 @@ impl Thread {
                 Ok(done)
             }
             Job::Commit(number) => {
-                self.commit(number)?;
-                Ok(done)
+                if self.commit(number, submission)? {
+                    Ok(ControlFlow::Break(Ended::detached()))
+                } else {
+                    Ok(done)
+                }
             }
             Job::Rollback(number) => {
                 self.rollback(number)?;
@@ -913,6 +952,7 @@ impl Thread {
         Ok(Ended {
             value: (output, finished),
             end: Some(end),
+            detached: false,
         })
     }
 
@@ -1414,6 +1454,7 @@ impl Thread {
             buckets,
             retargets: Vec::new(),
             instances: capture::Instances::new(),
+            promoted_runners: BTreeSet::new(),
             extra_capturers: BTreeMap::new(),
             recapture: false,
             force_replan: false,
@@ -1915,6 +1956,7 @@ impl Thread {
             buckets,
             retargets,
             instances,
+            promoted_runners: BTreeSet::new(),
             extra_capturers,
             recapture,
             force_replan,
@@ -2098,14 +2140,25 @@ impl Thread {
     }
 
     /// Commits the trial of generation `number` on every runner, converges worker metadata, and
-    /// renews capture-thread instances for any runner whose shape or model changed.
-    fn commit(&mut self, number: u64) -> Result<()> {
+    /// hands capture-instance promotion/renewal and superseded model/shape teardown off to the
+    /// capture thread so the serving worker thread immediately resumes batches.
+    ///
+    /// Returns `Ok(true)` when `submission` was detached for asynchronous completion on the
+    /// capture thread, or `Ok(false)` when no renewal or teardown was required.
+    fn commit(&mut self, number: u64, submission: &Arc<SubmissionState>) -> Result<bool> {
         let mut committed = Ok(());
         let mut renew = Vec::new();
+        let mut kept_models = Vec::new();
         for index in 0..self.runners.len() {
             match self.commit_runner(index, number) {
-                Ok(true) => renew.push(index),
-                Ok(false) => {}
+                Ok((needs_renew, kept)) => {
+                    if needs_renew {
+                        renew.push(index);
+                    }
+                    if let Some(model) = kept {
+                        kept_models.push(model);
+                    }
+                }
                 Err(error) => {
                     if committed.is_ok() {
                         committed = Err(error);
@@ -2122,23 +2175,58 @@ impl Thread {
         }
         self.queue.set_functions(self.served_functions());
 
+        let mut actions = Vec::with_capacity(renew.len());
         for index in renew {
-            let renewed = (|| -> Result<()> {
+            let built = (|| -> Result<capture::RenewAction> {
                 let runner = self.runners.get(index).ok_or_else(|| {
                     Error::Invariant(format!("the worker holds no runner {index}"))
                 })?;
                 let graphs = runner.graphs();
-                let instances = (
-                    runner.capturer(graphs.beside()?)?,
-                    runner.capturer(super::planning(runner.as_ref())?)?,
-                );
-                self.capturer()?.renew(index, number, instances)
+                if self.readiness.has_trial_instance(number, index) {
+                    Ok(capture::RenewAction::Promote {
+                        runner: index,
+                        serving: graphs.kernels(),
+                        profiles: graphs.profiles(),
+                    })
+                } else {
+                    let pair = (
+                        runner.capturer(graphs.beside()?)?,
+                        runner.capturer(super::planning(runner.as_ref())?)?,
+                    );
+                    Ok(capture::RenewAction::Install {
+                        runner: index,
+                        pair,
+                    })
+                }
             })();
-            if committed.is_ok() {
-                committed = renewed;
+            match built {
+                Ok(action) => actions.push(action),
+                Err(error) => {
+                    if committed.is_ok() {
+                        committed = Err(error);
+                    }
+                }
             }
         }
-        committed
+
+        if actions.is_empty() && kept_models.is_empty() {
+            return committed.map(|()| false);
+        }
+
+        let capturer = match self.capturer() {
+            Ok(capturer) => capturer,
+            Err(error) => {
+                crate::reaper::reap(kept_models);
+                return match committed {
+                    Err(prior) => Err(prior),
+                    Ok(()) => Err(error),
+                };
+            }
+        };
+        let in_flight = self.queue.take_in_flight();
+        let completion = capture::CommitCompletion::new(Arc::clone(submission), in_flight);
+        capturer.finish_commit(number, actions, kept_models, committed.err(), completion);
+        Ok(true)
     }
 
     /// The function names the runners' serving shapes serve, in the runners' order.
@@ -2150,8 +2238,13 @@ impl Thread {
     }
 
     /// Commits generation `number` on runner `index` ([`Thread::commit`]), returning whether the
-    /// capture thread must renew its forward instances for this runner.
-    fn commit_runner(&mut self, index: usize, number: u64) -> Result<bool> {
+    /// capture thread must renew its forward instances for this runner and any superseded model
+    /// or shape handle to drop off the serving worker thread.
+    fn commit_runner(
+        &mut self,
+        index: usize,
+        number: u64,
+    ) -> Result<(bool, Option<Box<dyn std::any::Any + Send>>)> {
         let runner = self
             .runners
             .get_mut(index)
@@ -2159,12 +2252,12 @@ impl Thread {
         // Complete fallible trial write-protection commit before irreversibly dropping the kept
         // shape/generation so a refusal leaves the kept generation intact for rollback.
         runner.commit_trial_protection(number)?;
-        let reshaped = runner.commit_shape(number)?;
+        let (reshaped, kept_shape) = runner.take_committed_shape(number)?;
         if reshaped {
-            return Ok(true);
+            return Ok((true, kept_shape));
         }
         runner.graphs().commit(number)?;
-        Ok(runner.commit_model(number))
+        Ok(runner.take_committed_model(number))
     }
 
     /// Rolls generation `number` back on every runner: the capture thread examines no further
