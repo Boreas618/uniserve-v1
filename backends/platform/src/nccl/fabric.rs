@@ -44,7 +44,7 @@ use crate::driver::{
 };
 use crate::memory::copy::{copy_from_host, copy_to_host, memset_d8};
 use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
-use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
+use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress, VirtualRange};
 use crate::sys::cuda as sys;
 use crate::{
     DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, Point, PrimaryContext,
@@ -76,18 +76,19 @@ fn process_tag() -> u64 {
 /// interleave collective launches without stalls.
 const FABRIC_SETUP_CHUNK: usize = 4;
 
-/// Maximum granules coalesced into one `cuMemUnmap` call under `driver_gate` (16 × 2 MiB = 32 MiB),
-/// bounding each driver-gate hold while cutting TLB shootdowns by 16× vs per-granule unmaps.
-const UNMAP_CHUNK_GRANULES: usize = 16;
+/// Maximum granules coalesced into one `cuMemUnmap` or `cuMulticastUnbind` call under `driver_gate`
+/// (4 × 2 MiB = 8 MiB), bounding each cross-GPU MNNVL fabric TLB shootdown so live collective
+/// launches interleave cleanly without ~90 ms stalls.
+const UNMAP_CHUNK_GRANULES: usize = 4;
 
 /// Number of `cuMemRelease` calls batched per `driver_gate` entry during fabric arena teardown.
-const RELEASE_BATCH_HANDLES: usize = 16;
+const RELEASE_BATCH_HANDLES: usize = 2;
 
 /// Export a 64-byte `CUmemFabricHandle` for `handle` (either a multicast object or a physical
 /// allocation created with `CU_MEM_HANDLE_TYPE_FABRIC`).
 fn export_fabric(driver: &Driver, handle: u64) -> Result<[u8; FABRIC_HANDLE_BYTES]> {
     let mut bytes = [0_u8; FABRIC_HANDLE_BYTES];
-    let _gate = crate::driver_gate::enter_driver_op("cuMemExportToShareableHandle");
+    let _op = VirtualRange::enter_vmm_op("cuMemExportToShareableHandle");
     driver.check(
         // SAFETY: `CU_MEM_HANDLE_TYPE_FABRIC` writes a 64-byte `CUmemFabricHandle` into `bytes`.
         unsafe {
@@ -383,17 +384,25 @@ fn defer_retired_carved(
             let runs = unmap_chunk_runs(carved.team, total_granules, gran, UNMAP_CHUNK_GRANULES);
             let step = |driver: &'static Driver| {
                 let mut local = Ok(());
-                for (addr, bytes) in runs {
+                let run_count = runs.len();
+                for (run_idx, (addr, bytes)) in runs.into_iter().enumerate() {
                     if reclaim::discarding() {
                         return local;
                     }
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                    // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside `carved.team`.
-                    local = local
-                        .and(driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"));
+                    {
+                        let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
+                        // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside
+                        // `carved.team`.
+                        local = local.and(
+                            driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
+                        );
+                    }
+                    if run_idx + 1 < run_count {
+                        std::thread::yield_now();
+                    }
                 }
                 if !reclaim::discarding() {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    let _op = VirtualRange::enter_vmm_op("cuMemAddressFree");
                     // SAFETY: all slices of `carved.team` were unmapped above.
                     local = local.and(driver.check(
                         unsafe { driver.mem_address_free(carved.team, ranks * carved.bytes) },
@@ -736,21 +745,39 @@ impl FabricTeam {
         let mut mapped_addrs: Vec<u64> = Vec::with_capacity(self.ranks * granules);
         let map_result = in_context(first_ctx, |driver| {
             for (r, rank_handles) in handles.iter().enumerate() {
-                let _background = crate::driver_gate::enter_background("fabric_vmm_setup");
-                for (j, &handle) in rank_handles.iter().enumerate() {
-                    let addr = team + (r * bytes + j * gran) as u64;
-                    map_and_grant_at(driver, addr, gran, 0, handle, &self.local_access)?;
-                    mapped_addrs.push(addr);
+                for chunk_start in (0..rank_handles.len()).step_by(FABRIC_SETUP_CHUNK) {
+                    let chunk_end = (chunk_start + FABRIC_SETUP_CHUNK).min(rank_handles.len());
+                    {
+                        let _background = crate::driver_gate::enter_background("fabric_vmm_setup");
+                        for (j, &handle) in rank_handles
+                            .iter()
+                            .enumerate()
+                            .take(chunk_end)
+                            .skip(chunk_start)
+                        {
+                            let addr = team + (r * bytes + j * gran) as u64;
+                            map_and_grant_at(driver, addr, gran, 0, handle, &self.local_access)?;
+                            mapped_addrs.push(addr);
+                        }
+                    }
+                    if chunk_end < rank_handles.len() {
+                        std::thread::yield_now();
+                    }
                 }
             }
             Ok(())
         });
         let unmap_all = |addrs: &[u64]| {
             let _ = in_context(first_ctx, |driver| {
-                for &addr in addrs {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                    // SAFETY: every address in `addrs` was mapped for `gran` bytes above.
-                    let _ = unsafe { driver.mem_unmap(addr, gran) };
+                for (idx, &addr) in addrs.iter().enumerate() {
+                    {
+                        let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
+                        // SAFETY: every address in `addrs` was mapped for `gran` bytes above.
+                        let _ = unsafe { driver.mem_unmap(addr, gran) };
+                    }
+                    if idx + 1 < addrs.len() {
+                        std::thread::yield_now();
+                    }
                 }
                 Ok(())
             });
@@ -905,8 +932,9 @@ impl Drop for FabricTeam {
             let mut result = Ok(());
             let first_ctx = local_slices.first().map(|s| s.context.raw());
 
-            // 1. Unmap every carved buffer's contiguous `peers` range in bounded chunks under
-            // `enter_background()` + `driver_gate` and free its virtual address reservation.
+            // 1. Unmap every carved buffer's contiguous `peers` range in bounded 8 MiB chunks
+            // serialized through `VMM_DRIVER_LOCK` + `driver_gate` (never `BACKGROUND_LANE`), then
+            // free its virtual address reservation.
             for carved in buffers.into_values().flatten() {
                 if reclaim::discarding() {
                     return result;
@@ -916,19 +944,26 @@ impl Drop for FabricTeam {
                     unmap_chunk_runs(carved.team, total_granules, gran, UNMAP_CHUNK_GRANULES);
                 let step = |driver: &'static Driver| {
                     let mut local = Ok(());
-                    for (addr, bytes) in runs {
+                    let run_count = runs.len();
+                    for (run_idx, (addr, bytes)) in runs.into_iter().enumerate() {
                         if reclaim::discarding() {
                             return local;
                         }
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                        // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside
-                        // `carved.team` mapped in `carve_unlocked`.
-                        local = local.and(
-                            driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
-                        );
+                        {
+                            let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
+                            // SAFETY: `[addr, addr + bytes)` is a contiguous mapped run inside
+                            // `carved.team` mapped in `carve_unlocked`.
+                            local = local.and(
+                                driver
+                                    .check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
+                            );
+                        }
+                        if run_idx + 1 < run_count {
+                            std::thread::yield_now();
+                        }
                     }
                     if !reclaim::discarding() {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                        let _op = VirtualRange::enter_vmm_op("cuMemAddressFree");
                         // SAFETY: all slices of `carved.team` were unmapped above.
                         local = local.and(driver.check(
                             unsafe { driver.mem_address_free(carved.team, ranks * carved.bytes) },
@@ -943,7 +978,7 @@ impl Drop for FabricTeam {
                 });
             }
 
-            // 2. Unmap multicast views and unbind local devices in bounded <= 32 MiB chunks.
+            // 2. Unmap multicast views and unbind local devices in bounded <= 8 MiB chunks.
             for slice in &local_slices {
                 if reclaim::discarding() {
                     return result;
@@ -951,24 +986,32 @@ impl Drop for FabricTeam {
                 let step = in_context(slice.context.raw(), |driver| {
                     let mut local = Ok(());
                     if slice.mc_base != 0 {
-                        for (addr, bytes) in unmap_chunk_runs(
+                        let mc_runs = unmap_chunk_runs(
                             slice.mc_base,
                             num_granules,
                             gran,
                             UNMAP_CHUNK_GRANULES,
-                        ) {
+                        );
+                        let mc_count = mc_runs.len();
+                        for (run_idx, (addr, bytes)) in mc_runs.into_iter().enumerate() {
                             if reclaim::discarding() {
                                 return local;
                             }
-                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                            // SAFETY: `[addr, addr + bytes)` is a mapped chunk of `mc_base`.
-                            local = local.and(
-                                driver
-                                    .check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap"),
-                            );
+                            {
+                                let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
+                                // SAFETY: `[addr, addr + bytes)` is a mapped chunk of `mc_base`.
+                                local =
+                                    local.and(driver.check(
+                                        unsafe { driver.mem_unmap(addr, bytes) },
+                                        "cuMemUnmap",
+                                    ));
+                            }
+                            if run_idx + 1 < mc_count {
+                                std::thread::yield_now();
+                            }
                         }
                         if !reclaim::discarding() {
-                            let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                            let _op = VirtualRange::enter_vmm_op("cuMemAddressFree");
                             // SAFETY: `mc_base` was reserved for `arena_bytes`.
                             local = local.and(driver.check(
                                 unsafe { driver.mem_address_free(slice.mc_base, arena_bytes) },
@@ -976,25 +1019,30 @@ impl Drop for FabricTeam {
                             ));
                         }
                     }
-                    for (offset, bytes) in
-                        unmap_chunk_runs(0, num_granules, gran, UNMAP_CHUNK_GRANULES)
-                    {
+                    let unbind_runs = unmap_chunk_runs(0, num_granules, gran, UNMAP_CHUNK_GRANULES);
+                    let unbind_count = unbind_runs.len();
+                    for (run_idx, (offset, bytes)) in unbind_runs.into_iter().enumerate() {
                         if reclaim::discarding() {
                             return local;
                         }
-                        let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
-                        // SAFETY: this device bound `[offset, offset + bytes)` onto `mc_handle`.
-                        local = local.and(driver.check(
-                            unsafe {
-                                driver.multicast_unbind(
-                                    mc_handle.raw(),
-                                    slice.dev_handle,
-                                    offset as usize,
-                                    bytes,
-                                )
-                            },
-                            "cuMulticastUnbind",
-                        ));
+                        {
+                            let _op = VirtualRange::enter_vmm_op("cuMulticastUnbind");
+                            // SAFETY: this device bound `[offset, offset + bytes)` onto `mc_handle`.
+                            local = local.and(driver.check(
+                                unsafe {
+                                    driver.multicast_unbind(
+                                        mc_handle.raw(),
+                                        slice.dev_handle,
+                                        offset as usize,
+                                        bytes,
+                                    )
+                                },
+                                "cuMulticastUnbind",
+                            ));
+                        }
+                        if run_idx + 1 < unbind_count {
+                            std::thread::yield_now();
+                        }
                     }
                     local
                 });
@@ -1002,9 +1050,9 @@ impl Drop for FabricTeam {
             }
 
             // 3. Release all physical handles (local + imported remote references) in bounded
-            // batches under `driver_gate::enter_driver_op` (never `BACKGROUND_LANE` so teardown
-            // cannot deadlock against allocators), then drop `mc_handle` so
-            // `OwnedAllocationHandle::drop` releases it after every unbind.
+            // batches under `VMM_DRIVER_LOCK` + `driver_gate::enter_driver_op` (never
+            // `BACKGROUND_LANE` so teardown cannot deadlock against allocators), then drop
+            // `mc_handle` so `OwnedAllocationHandle::drop` releases it after every unbind.
             if !reclaim::discarding() {
                 let all_handles: Vec<u64> = phys_handles
                     .into_iter()
@@ -1013,16 +1061,25 @@ impl Drop for FabricTeam {
                     .collect();
                 let release_all = |driver: &'static Driver| {
                     let mut local = Ok(());
-                    for chunk in all_handles.chunks(RELEASE_BATCH_HANDLES) {
+                    let chunks = all_handles.chunks(RELEASE_BATCH_HANDLES);
+                    let chunk_count = chunks.len();
+                    for (chunk_idx, chunk) in chunks.enumerate() {
                         if reclaim::discarding() {
                             return local;
                         }
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-                        for &handle in chunk {
-                            // SAFETY: owned by this process and unbound/unmapped above.
-                            local = local.and(
-                                driver.check(unsafe { driver.mem_release(handle) }, "cuMemRelease"),
-                            );
+                        {
+                            let _op = VirtualRange::enter_vmm_op("cuMemRelease");
+                            for &handle in chunk {
+                                // SAFETY: owned by this process and unbound/unmapped above.
+                                local =
+                                    local.and(driver.check(
+                                        unsafe { driver.mem_release(handle) },
+                                        "cuMemRelease",
+                                    ));
+                            }
+                        }
+                        if chunk_idx + 1 < chunk_count {
+                            std::thread::yield_now();
                         }
                     }
                     local
@@ -1086,37 +1143,50 @@ impl Drop for BoundLocal {
         let _ = in_context(self.context.raw(), |driver| {
             if self.mc_base != 0 {
                 let total_granules = self.arena_bytes / self.gran;
-                for (addr, bytes) in unmap_chunk_runs(
+                let mc_runs = unmap_chunk_runs(
                     self.mc_base,
                     total_granules,
                     self.gran,
                     UNMAP_CHUNK_GRANULES,
-                ) {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                    // SAFETY: `[addr, addr + bytes)` was mapped inside `mc_base`.
-                    let _ = unsafe { driver.mem_unmap(addr, bytes) };
+                );
+                let mc_count = mc_runs.len();
+                for (run_idx, (addr, bytes)) in mc_runs.into_iter().enumerate() {
+                    {
+                        let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
+                        // SAFETY: `[addr, addr + bytes)` was mapped inside `mc_base`.
+                        let _ = unsafe { driver.mem_unmap(addr, bytes) };
+                    }
+                    if run_idx + 1 < mc_count {
+                        std::thread::yield_now();
+                    }
                 }
                 {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    let _op = VirtualRange::enter_vmm_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `arena_bytes`.
                     let _ = unsafe { driver.mem_address_free(self.mc_base, self.arena_bytes) };
                 }
                 self.mc_base = 0;
             }
             if self.bound_granules > 0 {
-                for (offset, bytes) in
-                    unmap_chunk_runs(0, self.bound_granules, self.gran, UNMAP_CHUNK_GRANULES)
-                {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
-                    // SAFETY: granules `[0 .. bound_granules)` were bound onto `mc_handle`.
-                    let _ = unsafe {
-                        driver.multicast_unbind(
-                            self.mc_handle.raw(),
-                            self.dev_handle,
-                            offset as usize,
-                            bytes,
-                        )
-                    };
+                let unbind_runs =
+                    unmap_chunk_runs(0, self.bound_granules, self.gran, UNMAP_CHUNK_GRANULES);
+                let unbind_count = unbind_runs.len();
+                for (run_idx, (offset, bytes)) in unbind_runs.into_iter().enumerate() {
+                    {
+                        let _op = VirtualRange::enter_vmm_op("cuMulticastUnbind");
+                        // SAFETY: granules `[0 .. bound_granules)` were bound onto `mc_handle`.
+                        let _ = unsafe {
+                            driver.multicast_unbind(
+                                self.mc_handle.raw(),
+                                self.dev_handle,
+                                offset as usize,
+                                bytes,
+                            )
+                        };
+                    }
+                    if run_idx + 1 < unbind_count {
+                        std::thread::yield_now();
+                    }
                 }
                 self.bound_granules = 0;
             }
@@ -1527,18 +1597,25 @@ fn rendezvous_fabric(
             unsafe { memset_d8(init_uc.address(), 0, arena_bytes, &zero_stream)? };
             Point::record_blocking(&zero_stream)?.wait().map(|_| ())
         })();
-        // Coalesce `cuMemUnmap` into bounded chunks through the serving-priority background lane
-        // and `driver_gate`, releasing both between chunks so live collective graph launches on
-        // co-resident slots interleave without driver-lock deadlocks or multi-hundred-ms stalls.
-        for (addr, bytes) in unmap_chunk_runs(
+        // Coalesce `cuMemUnmap` into bounded 8 MiB chunks serialized through `VMM_DRIVER_LOCK` +
+        // `driver_gate`, releasing both and yielding between chunks so live collective graph
+        // launches on co-resident slots interleave cleanly.
+        let init_runs = unmap_chunk_runs(
             init_uc.address(),
             mapped_init,
             global_gran,
             UNMAP_CHUNK_GRANULES,
-        ) {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-            // SAFETY: `[addr, addr + bytes)` is a contiguous prefix mapped immediately above.
-            let _ = unsafe { driver.mem_unmap(addr, bytes) };
+        );
+        let init_count = init_runs.len();
+        for (run_idx, (addr, bytes)) in init_runs.into_iter().enumerate() {
+            {
+                let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
+                // SAFETY: `[addr, addr + bytes)` is a contiguous prefix mapped immediately above.
+                let _ = unsafe { driver.mem_unmap(addr, bytes) };
+            }
+            if run_idx + 1 < init_count {
+                std::thread::yield_now();
+            }
         }
         drop(init_uc);
         map_init_res?;
@@ -1900,6 +1977,18 @@ mod tests {
             simulate_carve(&sorted_a, gran),
             simulate_carve(&sorted_b, gran)
         );
+    }
+
+    #[test]
+    fn fabric_teardown_chunk_and_release_constants_are_tightly_bounded() {
+        let gran = 2 * 1024 * 1024;
+        assert_eq!(super::UNMAP_CHUNK_GRANULES, 4);
+        assert_eq!(super::RELEASE_BATCH_HANDLES, 2);
+
+        // 192 × 2 MiB (384 MiB arena) slices into 48 × 8 MiB chunks rather than 12 × 32 MiB.
+        let runs = unmap_chunk_runs(0x4000_0000, 192, gran, super::UNMAP_CHUNK_GRANULES);
+        assert_eq!(runs.len(), 48);
+        assert!(runs.iter().all(|&(_, bytes)| bytes == 8 * 1024 * 1024));
     }
 
     #[test]
