@@ -31,6 +31,11 @@ fn enter_host_pin_op(tag: &'static str) -> impl Drop {
     VirtualRange::enter_serialized(&HOST_PIN_DRIVER_LOCK, tag)
 }
 
+#[track_caller]
+fn enter_host_pin_op_defer_heavy(tag: &'static str) -> impl Drop {
+    crate::driver_gate::enter_serialized_defer_heavy(&HOST_PIN_DRIVER_LOCK, tag)
+}
+
 /// Non-destructively faults physical pages and installs PTEs for `[pointer, pointer + len)`
 /// BEFORE entering `background_lane`, `HOST_PIN_DRIVER_LOCK`, or `driver_gate`.
 ///
@@ -138,6 +143,12 @@ impl Drop for LinearMemory {
         }
         let (context, address) = (self.context.clone(), self.address);
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
+            // Defer `cuMemFree_v2` (which implicitly synchronizes in-flight GPU work inside
+            // `libcuda.so`) outside `VMM_DRIVER_LOCK` and `driver_gate` across heavy GPU steps.
+            crate::driver_gate::wait_heavy_step_idle(context.device());
             if reclaim::discarding() {
                 return Ok(());
             }
@@ -388,7 +399,7 @@ impl PinnedBuffer {
 
         let mut pointer = std::ptr::null_mut();
         {
-            let _op = enter_host_pin_op("cuMemHostAlloc");
+            let _op = enter_host_pin_op_defer_heavy("cuMemHostAlloc");
             driver.check(
                 // SAFETY: the driver writes the base of a new host allocation to the
                 // local `pointer`.
@@ -493,15 +504,15 @@ impl Drop for PinnedBuffer {
             if reclaim::discarding() {
                 return Ok(());
             }
-            // Defer `cuMemFreeHost` (which implicitly synchronizes in-flight GPU work inside
-            // `libcuda.so`) outside `HOST_PIN_DRIVER_LOCK` and `driver_gate` while a heavy GPU
-            // step (e.g. a large prefill) is executing on this device.
+            // Defer `cuMemFreeHost` (`CU_MEMHOSTALLOC_PORTABLE`, which implicitly synchronizes
+            // across CUDA contexts inside `libcuda.so`) outside `HOST_PIN_DRIVER_LOCK` and
+            // `driver_gate` while any heavy GPU step is executing in this process.
             crate::driver_gate::wait_heavy_step_idle(context.device());
             if reclaim::discarding() {
                 return Ok(());
             }
             let result = in_context(context.raw(), |driver| {
-                let _op = enter_host_pin_op("cuMemFreeHost");
+                let _op = enter_host_pin_op_defer_heavy("cuMemFreeHost");
                 // SAFETY: `pointer.0` is owned and freed once without stripping pointer provenance.
                 driver.check(
                     unsafe { driver.mem_free_host(pointer.0.as_ptr().cast()) },
@@ -603,16 +614,27 @@ impl HostRegistration {
         // `driver_gate` so sparse memfd allocations never hold `driver_gate` across OS page faults.
         prefault_host_range(pointer.as_ptr(), bytes, read_only);
 
-        let _bg = crate::driver_gate::enter_background("cuMemHostRegister_v2");
-        let _op = enter_host_pin_op("cuMemHostRegister_v2");
-        driver.check(
-            // SAFETY: the caller guarantees `[pointer, pointer + bytes)` is mapped and stays
-            // mapped until unregistered. Pinning the whole range in one `cuMemHostRegister_v2`
-            // call preserves the single-UVA-allocation contract of `DeviceRange` (CUDA refuses
-            // single `cuMemcpy*Async` calls spanning separate host registrations).
-            unsafe { driver.mem_host_register(pointer.as_ptr().cast(), bytes, flags) },
-            "cuMemHostRegister_v2",
-        )?;
+        // Defer `cuMemHostRegister_v2` (`CU_MEMHOSTREGISTER_PORTABLE`) across process-wide heavy
+        // GPU steps while releasing both `HOST_PIN_DRIVER_LOCK` and `BACKGROUND_LANE` on retry so
+        // live prefills on any device never turn host-region registration into ~50-60 ms stalls.
+        {
+            let _op = crate::driver_gate::enter_background_serialized_defer_heavy(
+                "cuMemHostRegister_v2",
+                &HOST_PIN_DRIVER_LOCK,
+                "cuMemHostRegister_v2",
+            );
+            driver.check(
+                // SAFETY: the caller guarantees `[pointer, pointer + bytes)` is mapped and stays
+                // mapped until unregistered. Pinning the whole range in one `cuMemHostRegister_v2`
+                // call preserves the single-UVA-allocation contract of `DeviceRange` (CUDA refuses
+                // single `cuMemcpy*Async` calls spanning separate host registrations).
+                unsafe { driver.mem_host_register(pointer.as_ptr().cast(), bytes, flags) },
+                "cuMemHostRegister_v2",
+            )?;
+        }
+        // Cooperatively yield after releasing `driver_gate`, `HOST_PIN_DRIVER_LOCK`, and
+        // `BACKGROUND_LANE` so multi-slice host registrations interleave cleanly with serving.
+        std::thread::yield_now();
 
         Ok(Self {
             context,
@@ -641,16 +663,17 @@ impl Drop for HostRegistration {
         if reclaim::discarding() {
             return;
         }
-        // Defer `cuMemHostUnregister` (which holds `libcuda.so` context locks while implicitly
-        // synchronizing in-flight GPU work) outside `HOST_PIN_DRIVER_LOCK` and `driver_gate`
-        // whenever a heavy GPU step (e.g. an 8K prefill) is executing on `self.context.device()`.
+        // Defer `cuMemHostUnregister` (`CU_MEMHOSTREGISTER_PORTABLE`, which holds `libcuda.so`
+        // context locks while implicitly synchronizing across devices) outside
+        // `HOST_PIN_DRIVER_LOCK` and `driver_gate` while any heavy GPU step is active in this
+        // process, re-checking atomically before committing `driver_gate` Side B.
         crate::driver_gate::wait_heavy_step_idle(self.context.device());
         if reclaim::discarding() {
             return;
         }
         let pointer = self.pointer.as_ptr();
         let _ = in_context(self.context.raw(), |driver| {
-            let _op = enter_host_pin_op("cuMemHostUnregister");
+            let _op = enter_host_pin_op_defer_heavy("cuMemHostUnregister");
             // SAFETY: `pointer` was registered by this owner and is still mapped.
             driver.check(
                 unsafe { driver.mem_host_unregister(pointer.cast()) },

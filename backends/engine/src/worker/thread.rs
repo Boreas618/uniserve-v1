@@ -47,14 +47,15 @@ type PreparedRunner = (
 );
 
 /// Minimum token count for a prefill forward to count as a heavy GPU step across which background
-/// implicit-sync CUDA driver calls (`cuMemHostUnregister`, `cuMemFreeHost`, `cuLibraryLoadData`,
-/// `cuLibraryUnload`, background `cuGraphInstantiateWithFlags`, `cuGraphExecDestroy`,
-/// `cuGraphDestroy`) defer outside `driver_gate`.
+/// implicit-sync CUDA driver calls (`cuMemHostRegister_v2`, `cuMemHostUnregister`,
+/// `cuMemHostAlloc`, `cuMemFreeHost`, `cuLibraryLoadData`, `cuLibraryUnload`, background
+/// `cuGraphInstantiateWithFlags`, `cuGraphExecDestroy`, `cuGraphDestroy`, multicast VMM ops) defer
+/// outside `driver_gate`.
 ///
 /// Small tail prefill chunks (`< 512` tokens) execute in roughly the same ~5 ms window as decode
-/// steps, whereas larger prefills (`>= 512` tokens, e.g. 4K–8K chunks taking 38–85 ms) and device
-/// media forwards occupy the GPU long enough to turn an implicit driver sync into an ~80–97 ms
-/// foreground serving stall.
+/// steps, whereas larger prefills (`>= 512` tokens, e.g. 4K–8K chunks taking 38–155 ms) and device
+/// media forwards occupy the GPU long enough to turn an implicit driver sync into a multi-tens-of-
+/// milliseconds foreground serving stall across the process.
 const HEAVY_STEP_MIN_TOKENS: u32 = 512;
 
 /// Whether `batch` runs a heavy device forward (large prefill or device media step) that should
@@ -75,54 +76,10 @@ fn is_heavy_gpu_step(batch: &ScheduleOutput) -> bool {
     ) && batch.shape.tokens >= HEAVY_STEP_MIN_TOKENS
 }
 
-/// Lifecycle state of an overlapped heavy GPU step's [`platform::driver_gate::HeavyStepGuard`],
-/// coordinating post-`Runner::start` arming on the worker thread with asynchronous release on the
-/// runner's completion lander thread.
-enum HeavyStepState {
-    Pending,
-    Armed(platform::driver_gate::HeavyStepGuard),
-    Released,
-}
-
-/// Thread-safe handoff slot ensuring an overlapped heavy GPU step arms its
-/// [`platform::driver_gate::HeavyStepGuard`] strictly AFTER `Runner::start` returns (once any
-/// lazy `refresh_for_replay` / `lock_device_window` and `cuGraphLaunch` have already completed)
-/// and drops it the instant the completion waker fires or drops, even if the GPU finishes before
-/// `arm` runs or the runner tears down without firing the waker.
-struct HeavyStepSlot {
-    state: Mutex<HeavyStepState>,
-}
-
-impl HeavyStepSlot {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(HeavyStepState::Pending),
-        }
-    }
-
-    fn arm(&self, device: DeviceId) {
-        let mut state = service::lock(&self.state);
-        if matches!(*state, HeavyStepState::Pending) {
-            *state = HeavyStepState::Armed(platform::driver_gate::enter_heavy_step(device));
-        }
-    }
-
-    fn release(&self) {
-        let guard = {
-            let mut state = service::lock(&self.state);
-            match std::mem::replace(&mut *state, HeavyStepState::Released) {
-                HeavyStepState::Armed(guard) => Some(guard),
-                HeavyStepState::Pending | HeavyStepState::Released => None,
-            }
-        };
-        drop(guard);
-    }
-}
-
-/// RAII release wrapper captured by the async completion [`Waker`] so dropping the waker without
-/// invoking it (for example on runner error, panic, or `Thread::retire` before `reclaim::flush`)
-/// still releases the [`HeavyStepSlot`] deterministically.
-struct HeavyStepRelease(Arc<HeavyStepSlot>);
+/// RAII release wrapper around [`platform::driver_gate::HeavyStepHandle`] so dropping an async
+/// completion [`Waker`] without invoking it (or returning from a synchronous `execute()` on error
+/// or unwind) still releases the heavy-step guard deterministically before `reclaim::flush()`.
+struct HeavyStepRelease(platform::driver_gate::HeavyStepHandle);
 
 impl Drop for HeavyStepRelease {
     fn drop(&mut self) {
@@ -1004,10 +961,8 @@ impl Thread {
             && !empty(&batch)
         {
             let queue = Arc::clone(&self.queue);
-            let heavy_slot = heavy_device.map(|_| Arc::new(HeavyStepSlot::new()));
-            let resume_release = heavy_slot
-                .as_ref()
-                .map(|slot| HeavyStepRelease(Arc::clone(slot)));
+            let heavy_handle = heavy_device.map(platform::driver_gate::HeavyStepHandle::new);
+            let resume_release = heavy_handle.clone().map(HeavyStepRelease);
             let resume: Waker = Arc::new(move || {
                 if let Some(release) = &resume_release {
                     release.0.release();
@@ -1015,16 +970,23 @@ impl Thread {
                 queue.resume(ParkKey::Batch(sequence));
             });
 
-            match self.runners[index].start(&batch, &self.tables, &mut copies.copied, resume) {
+            // Arm `heavy_handle` automatically on the `GraphExec::launch` boundary inside
+            // `Runner::start` — strictly AFTER any lazy `refresh_for_replay` / `MeasuredWindow` /
+            // `reclaim::flush()` and strictly BEFORE `cuGraphLaunch` + `exit_collective_submit()`.
+            let started = {
+                let _arm_on_launch = heavy_handle
+                    .as_ref()
+                    .map(platform::driver_gate::HeavyStepHandle::arm_on_launch);
+                self.runners[index].start(&batch, &self.tables, &mut copies.copied, resume)
+            };
+            match started {
                 Ok(false) => {}
                 Ok(true) => {
-                    // Arm `HeavyStepGuard` strictly AFTER `start()` returned `Ok(true)`: any
-                    // lazy `refresh_for_replay` / `lock_device_window` and `cuGraphLaunch` have
-                    // already completed, and the completion lander thread owns `resume_release`
-                    // and drops the guard the instant the GPU finishes without acquiring any
-                    // driver/window lock.
-                    if let (Some(device), Some(slot)) = (heavy_device, heavy_slot) {
-                        slot.arm(device);
+                    // Fallback arm for any overlapped eager heavy step that bypassed
+                    // `GraphExec::launch`. Idempotent if `GraphExec::launch` already armed it or
+                    // if the lander thread already released it.
+                    if let Some(handle) = heavy_handle {
+                        handle.arm();
                     }
                     self.last_renewals = profiling::graph_renewals();
                     return Ok(ControlFlow::Continue(Job::Resume {
@@ -1039,17 +1001,26 @@ impl Thread {
             }
         }
 
-        // Synchronous non-overlapped path (e.g. `TEP`/`DEP` expert unions). Skip arming
-        // `HeavyStepGuard` on the single step after an on-demand cold capture or global graph
-        // renewal when `execute()` may enter `refresh_for_replay` / `lock_device_window`; every
-        // warm steady-state prefill is already instantiated and never touches `lock_device_window`.
+        // Synchronous non-overlapped path (e.g. `DEP` expert unions and device media). Arming via
+        // `arm_on_launch` defers arming until `GraphExec::launch` so even post-capture /
+        // post-renewal `DEP` prefills protect the GPU without ever holding `HeavyStepGuard` across
+        // `refresh_for_replay` / `MeasuredWindow` / `reclaim::flush()`.
         let renewals = profiling::graph_renewals();
-        let sync_heavy_device =
-            heavy_device.filter(|_| !captured_any && renewals == self.last_renewals);
-        let output = {
-            let _heavy = sync_heavy_device.map(platform::driver_gate::enter_heavy_step);
-            self.runners[index].execute(&batch, &self.tables)
-        };
+        let sync_heavy = heavy_device.map(platform::driver_gate::HeavyStepHandle::new);
+        let _sync_release = sync_heavy.clone().map(HeavyStepRelease);
+        let _sync_arm_on_launch = sync_heavy
+            .as_ref()
+            .map(platform::driver_gate::HeavyStepHandle::arm_on_launch);
+        if !batch.media.is_empty()
+            && !captured_any
+            && renewals == self.last_renewals
+            && let Some(handle) = &sync_heavy
+        {
+            handle.arm();
+        }
+        let output = self.runners[index].execute(&batch, &self.tables);
+        drop(_sync_arm_on_launch);
+        drop(_sync_release);
         self.last_renewals = profiling::graph_renewals();
         let result = self.ended(
             &batch,
@@ -2703,7 +2674,7 @@ mod tests {
     use proto::request::RequestId;
     use storage::runtime::GroupId;
 
-    use super::{HEAVY_STEP_MIN_TOKENS, HeavyStepRelease, HeavyStepSlot, is_heavy_gpu_step};
+    use super::{HEAVY_STEP_MIN_TOKENS, HeavyStepRelease, is_heavy_gpu_step};
     use crate::batch::{BatchId, Columns, ScheduleOutput, Shape, StepMode};
 
     fn batch_with(mode: StepMode, tokens: u32, with_request: bool) -> ScheduleOutput {
@@ -2779,18 +2750,19 @@ mod tests {
 
     #[test]
     fn heavy_step_slot_handles_normal_early_and_uninvoked_raii_release() {
-        // 1. Normal flow: arm after start, background thread defers, lander invokes release.
+        // 1. Normal flow: arm, background thread on a sibling device defers, lander invokes release.
         let dev1 = DeviceId(56);
-        let slot1 = Arc::new(HeavyStepSlot::new());
-        let rel1 = HeavyStepRelease(Arc::clone(&slot1));
-        slot1.arm(dev1);
+        let dev_sibling = DeviceId(55);
+        let handle1 = platform::driver_gate::HeavyStepHandle::new(dev1);
+        let rel1 = HeavyStepRelease(handle1.clone());
+        handle1.arm();
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let woke = Arc::new(AtomicBool::new(false));
         let woke_bg = Arc::clone(&woke);
         let bg = std::thread::spawn(move || {
             entered_tx.send(()).unwrap();
-            platform::driver_gate::wait_heavy_step_idle(dev1);
+            platform::driver_gate::wait_heavy_step_idle(dev_sibling);
             woke_bg.store(true, Ordering::Release);
         });
         entered_rx.recv().unwrap();
@@ -2810,11 +2782,11 @@ mod tests {
         assert!(woke.load(Ordering::Acquire));
         assert!(release_at.elapsed() < Duration::from_millis(200));
 
-        // 2. Fast-completion race: lander calls release BEFORE worker calls arm().
+        // 2. Fast-completion race: lander calls release BEFORE fallback arm().
         let dev2 = DeviceId(57);
-        let slot2 = Arc::new(HeavyStepSlot::new());
-        slot2.release();
-        slot2.arm(dev2);
+        let handle2 = platform::driver_gate::HeavyStepHandle::new(dev2);
+        handle2.release();
+        handle2.arm();
         let t2 = Instant::now();
         let check2 = std::thread::spawn(move || {
             platform::driver_gate::wait_heavy_step_idle(dev2);
@@ -2822,14 +2794,14 @@ mod tests {
         check2.join().unwrap();
         assert!(
             t2.elapsed() < Duration::from_millis(50),
-            "early-released HeavyStepSlot must not arm a leaked HeavyStepGuard"
+            "early-released HeavyStepHandle must not arm a leaked HeavyStepGuard"
         );
 
         // 3. Uninvoked waker drop: dropping HeavyStepRelease without calling release() wakes waiter.
         let dev3 = DeviceId(58);
-        let slot3 = Arc::new(HeavyStepSlot::new());
-        let rel3 = HeavyStepRelease(Arc::clone(&slot3));
-        slot3.arm(dev3);
+        let handle3 = platform::driver_gate::HeavyStepHandle::new(dev3);
+        let rel3 = HeavyStepRelease(handle3.clone());
+        handle3.arm();
         let (entered3_tx, entered3_rx) = std::sync::mpsc::channel::<()>();
         let woke3 = Arc::new(AtomicBool::new(false));
         let woke3_bg = Arc::clone(&woke3);

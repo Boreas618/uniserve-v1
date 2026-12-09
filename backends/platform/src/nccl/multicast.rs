@@ -265,8 +265,8 @@ impl SharedMulticast {
             if *mc_base == 0 || reclaim::discarding() {
                 continue;
             }
-            // Defer multicast VMM teardown outside `VMM_DRIVER_LOCK` and `driver_gate` while a
-            // heavy GPU step is running on this device so implicit driver syncs do not stall
+            // Defer multicast VMM teardown outside `VMM_DRIVER_LOCK` and `driver_gate` while any
+            // heavy GPU step is running in this process so implicit driver syncs do not stall
             // foreground serving launches.
             crate::driver_gate::wait_heavy_step_idle(context.device());
             if reclaim::discarding() {
@@ -477,9 +477,12 @@ impl Drop for StagingMulticast {
         // 3. Release the multicast object handle, then drop entries (lowering `PrivateReservation`s
         //    after every `cuMemRelease` completed).
         if !reclaim::discarding() {
-            let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
-            // SAFETY: all device bindings were unbound above.
-            let _ = unsafe { driver.mem_release(mc_handle) };
+            crate::driver_gate::wait_heavy_step_idle(DeviceId(0));
+            if !reclaim::discarding() {
+                let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
+                // SAFETY: all device bindings were unbound above.
+                let _ = unsafe { driver.mem_release(mc_handle) };
+            }
         }
         drop(entries);
     }
@@ -689,8 +692,10 @@ impl MulticastBuffer {
                     .next()
                     .ok_or_else(|| Error::invalid("missing multicast physical allocation"))?;
                 in_context(context.raw(), |driver| {
-                    let _background = crate::driver_gate::enter_background("multicast_vmm_setup");
-                    let _gate = crate::driver_gate::enter_driver_op("cuMulticastBindMem");
+                    let _op = crate::driver_gate::enter_background_driver_op_defer_heavy(
+                        "multicast_vmm_setup",
+                        "cuMulticastBindMem",
+                    );
                     driver.check(
                         // SAFETY: all devices were added above; `mc_offset` and `bytes` meet granularity.
                         unsafe {
@@ -706,6 +711,7 @@ impl MulticastBuffer {
                         "cuMulticastBindMem",
                     )
                 })?;
+                std::thread::yield_now();
                 entry.slices.push(DeviceSlice {
                     context: context.clone(),
                     dev_handle: *dev_handle,
@@ -881,7 +887,7 @@ impl Drop for MulticastBuffer {
                     return result;
                 }
                 // Defer retiring multicast buffer VMM teardown outside `VMM_DRIVER_LOCK` and
-                // `driver_gate` while a heavy GPU step is running on `slice.context.device()`.
+                // `driver_gate` while any heavy GPU step is running in this process.
                 crate::driver_gate::wait_heavy_step_idle(slice.context.device());
                 if reclaim::discarding() {
                     return result;
