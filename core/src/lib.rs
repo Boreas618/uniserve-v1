@@ -52,7 +52,7 @@ pub use contexts::Contexts;
 pub use decision::{Brand, Candidates, Pick};
 pub use device::DeviceModel;
 pub use device_storage::DeviceStorage;
-pub use dual_pool::{DualPool, TableRingModel};
+pub use dual_pool::DualPool;
 pub use fault::Fault;
 pub use handles::{Access, Extent, Handle, HandleInfo, Handles};
 pub use key::Key;
