@@ -12,9 +12,9 @@ verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/scheduler}/verus-sc
     --verify-module scheduler::launch \
     --verify-module scheduler::observers \
     --verify-module scheduler::safety \
-    --verify-module scheduler::executor \
-    --verify-module scheduler::executor::rank \
-    --verify-module scheduler::executor::word \
-    --verify-module scheduler::executor::group \
-    --verify-module scheduler::executor::safety \
+    --verify-module executor \
+    --verify-module executor::rank \
+    --verify-module executor::word \
+    --verify-module executor::group \
+    --verify-module executor::safety \
     "$@"

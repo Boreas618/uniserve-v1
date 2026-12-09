@@ -1945,34 +1945,34 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
             oversized: false,
         },
     ];
-    let plan = plan_shortage_relief(
-        1,
-        false,
-        ArenaRole::Mutable,
-        ArenaRole::Immutable,
-        &candidates,
-        true,
-        false,
-        false,
-        false,
-    );
+    let plan = plan_shortage_relief(&ShortageContext {
+        short_req: 1,
+        short_is_continuation: false,
+        shortage_role: ArenaRole::Mutable,
+        cache_role: ArenaRole::Immutable,
+        candidates: &candidates,
+        growing: true,
+        import_deadlock: false,
+        alone: false,
+        returning: false,
+    });
     assert!(!plan.evict_cache);
     assert!(!plan.reclaim_unheld_after_preempt);
     assert_eq!(plan.victims, vec![2]);
 
     // Under `growing && import_deadlock`, non-continuation holders yield while zero-page
     // candidates and continuations are excluded.
-    let plan_import = plan_shortage_relief(
-        3,
-        true,
-        ArenaRole::Mutable,
-        ArenaRole::Immutable,
-        &candidates,
-        true,
-        true,
-        false,
-        false,
-    );
+    let plan_import = plan_shortage_relief(&ShortageContext {
+        short_req: 3,
+        short_is_continuation: true,
+        shortage_role: ArenaRole::Mutable,
+        cache_role: ArenaRole::Immutable,
+        candidates: &candidates,
+        growing: true,
+        import_deadlock: true,
+        alone: false,
+        returning: false,
+    });
     assert_eq!(plan_import.victims, vec![2]);
 }
 

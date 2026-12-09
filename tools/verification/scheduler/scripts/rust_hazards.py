@@ -60,9 +60,9 @@ CHECK_RS = "core/src/scheduler/check.rs"
 LAUNCH_RS = "core/src/scheduler/launch.rs"
 HANDLERS_RS = "core/src/scheduler/handlers.rs"
 SAFETY_RS = "core/src/scheduler/safety.rs"
-EXECUTOR_RS = "core/src/scheduler/executor.rs"
-RANK_RS = "core/src/scheduler/executor/rank.rs"
-WORD_RS = "core/src/scheduler/executor/word.rs"
+EXECUTOR_RS = "core/src/executor.rs"
+RANK_RS = "core/src/executor/rank.rs"
+WORD_RS = "core/src/executor/word.rs"
 SERVING_PREEMPT_RS = "core/src/serving/ops/preemption.rs"
 SERVING_DECISION_RS = "core/src/serving/ops/decision.rs"
 SERVING_MOD_RS = "core/src/serving/ops.rs"
@@ -90,7 +90,7 @@ def guard(
 
 MODEL = shared_hazards.ModelSpec(
     name="scheduler",
-    roots=("scheduler",),
+    roots=("scheduler", "executor"),
     harness_rs=HARNESS_RS,
     hazards=(
         # The core scheduler (`Scheduler.tla`'s hazards, and the core's half of `PastEnd`).

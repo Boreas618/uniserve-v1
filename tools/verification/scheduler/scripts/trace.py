@@ -437,7 +437,7 @@ def main() -> int:
         name="scheduler-trace",
         model_dir="tools/verification/scheduler",
         configs=(),
-        roots=("scheduler",),
+        roots=("scheduler", "executor"),
         driver_rs=EXPORTER_RS,
     )
 

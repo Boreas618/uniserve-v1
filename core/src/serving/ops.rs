@@ -57,7 +57,8 @@ mod migration;
 mod preemption;
 
 pub use preemption::{
-    cache_role_reclaimable, plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
+    ShortageContext, cache_role_reclaimable, plan_shortage_relief,
+    reclaim_unheld_after_preempt_allowed,
 };
 
 // The parts' specification items and lemmas, which the other parts use; erased outside Verus.

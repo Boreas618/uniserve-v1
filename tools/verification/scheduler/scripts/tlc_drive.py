@@ -462,7 +462,13 @@ def run_replay(
     name: str, deps_tuple: tuple[Path, Path, Path, Path], seed: int
 ) -> int:
     driver_rs, configs, payload = REPLAYS[name]
-    roots = ("serving",) if name == "drain_wave" else ("scheduler",)
+    roots = (
+        ("serving",)
+        if name == "drain_wave"
+        else ("executor",)
+        if name == "executor"
+        else ("scheduler",)
+    )
     spec = shared_tlc_drive.ReplaySpec(
         name=name,
         model_dir="tools/verification/scheduler",
