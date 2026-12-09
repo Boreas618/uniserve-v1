@@ -1113,8 +1113,9 @@ class Replay:
     def on_unallocate(self, pre: Tla, post: Tla, s: int) -> Any:
         how = "move" if pre.sto[s]["holder"] == "move" else "allocate"
         rust = self.smap[s]
+        reason = "CopyFailed" if how == "move" else "NotAllocated"
         return self.ex.send(f"answer {how} {rust} failed"), lambda r: [
-            ("Refused", "NotAllocated"),
+            ("Refused", reason),
             ("Release", frozenset([rust])),
         ]
 

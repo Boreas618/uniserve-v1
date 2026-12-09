@@ -15,7 +15,6 @@ use super::actions::*;
 #[cfg(verus_keep_ghost)]
 use super::ledger::*;
 use super::ops::*;
-use super::spec::item_outside_exec;
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
 use super::types::*;

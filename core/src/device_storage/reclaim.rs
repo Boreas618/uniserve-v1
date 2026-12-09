@@ -280,26 +280,26 @@ pub struct ReclaimQueue {
 // Specification helpers
 // ---------------------------------------------------------------------------
 
-pub open spec fn live_contains(live: Seq<(ProcId, DeploymentId, EpochId)>, p: ProcId) -> bool {
+spec fn live_contains(live: Seq<(ProcId, DeploymentId, EpochId)>, p: ProcId) -> bool {
     exists|i: int| 0 <= i < live.len() && live[i].0 == p
 }
 
-pub open spec fn owner_live(live: Seq<(ProcId, DeploymentId, EpochId)>, owner: WindowOwner) -> bool {
+spec fn owner_live(live: Seq<(ProcId, DeploymentId, EpochId)>, owner: WindowOwner) -> bool {
     match owner {
         WindowOwner::Proc(p) => live_contains(live, p),
         WindowOwner::TransferServer => true,
     }
 }
 
-pub open spec fn windows_has(windows: Seq<(LocationId, WindowOwner, u64)>, gpu: LocationId) -> bool {
+spec fn windows_has(windows: Seq<(LocationId, WindowOwner, u64)>, gpu: LocationId) -> bool {
     exists|i: int| 0 <= i < windows.len() && windows[i].0 == gpu
 }
 
-pub open spec fn targets_has(targets: Seq<(DeploymentId, EpochId)>, d: DeploymentId, e: EpochId) -> bool {
+spec fn targets_has(targets: Seq<(DeploymentId, EpochId)>, d: DeploymentId, e: EpochId) -> bool {
     exists|i: int| 0 <= i < targets.len() && targets[i] == (d, e)
 }
 
-pub open spec fn targets_unique(targets: Seq<(DeploymentId, EpochId)>) -> bool {
+spec fn targets_unique(targets: Seq<(DeploymentId, EpochId)>) -> bool {
     forall|i: int, j: int| 0 <= i < j < targets.len() ==> targets[i] != targets[j]
 }
 
@@ -310,7 +310,7 @@ pub open spec fn targets_unique(targets: Seq<(DeploymentId, EpochId)>) -> bool {
 /// - Physical driver overruns (`allow_self == true`) may target self or older epochs of the same
 ///   deployment (`e > 0 && tgt.0 == d ==> tgt.1 <= e`), never a starting successor.
 /// - Targets in other deployments (`tgt.0 != d`) are unrestricted.
-pub open spec fn target_monotone(
+spec fn target_monotone(
     self_dep: Option<DeploymentId>,
     self_ep: Option<EpochId>,
     allow_self: bool,
@@ -336,7 +336,7 @@ pub open spec fn target_monotone(
     }
 }
 
-pub open spec fn targets_monotone(
+spec fn targets_monotone(
     targets: Seq<(DeploymentId, EpochId)>,
     self_dep: Option<DeploymentId>,
     self_ep: Option<EpochId>,
@@ -347,7 +347,7 @@ pub open spec fn targets_monotone(
 }
 
 /// Same-deployment epoch monotonicity for an overrun owned by `owner` against `live_procs`.
-pub open spec fn overrun_targets_monotone(
+spec fn overrun_targets_monotone(
     live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
     owner: WindowOwner,
     targets: Seq<(DeploymentId, EpochId)>,
@@ -357,7 +357,7 @@ pub open spec fn overrun_targets_monotone(
             targets_monotone(targets, Some(live_procs[pi].1), Some(live_procs[pi].2), true)
 }
 
-pub open spec fn demands_has(
+spec fn demands_has(
     demands: Seq<ReclaimDemand>,
     gpu: LocationId,
     d: DeploymentId,
@@ -370,7 +370,7 @@ pub open spec fn demands_has(
         && demands[i].epoch == e
 }
 
-pub open spec fn demand_covers(
+spec fn demand_covers(
     demands: Seq<ReclaimDemand>,
     gpu: LocationId,
     d: DeploymentId,
@@ -709,7 +709,7 @@ proof fn lemma_demand_covers_monotone(
     assert(next[di].gpu == gpu);
 }
 
-pub open spec fn spec_wf_windows(
+spec fn spec_wf_windows(
     live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
     windows: Seq<(LocationId, WindowOwner, u64)>,
     window_waiters: Seq<(LocationId, Vec<(WindowOwner, u64)>)>,
@@ -740,7 +740,7 @@ pub open spec fn spec_wf_windows(
     })
 }
 
-pub open spec fn spec_wf_core(
+spec fn spec_wf_core(
     live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
     windows: Seq<(LocationId, WindowOwner, u64)>,
     window_waiters: Seq<(LocationId, Vec<(WindowOwner, u64)>)>,
@@ -760,7 +760,7 @@ pub open spec fn spec_wf_core(
     })
 }
 
-pub open spec fn spec_wf_overruns(
+spec fn spec_wf_overruns(
     live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
     overruns: Seq<OverrunEntry>,
 ) -> bool {
@@ -777,11 +777,11 @@ pub open spec fn spec_wf_overruns(
     })
 }
 
-pub open spec fn spec_wf_reclaimable(reclaimable: Seq<(DeploymentId, EpochId)>) -> bool {
+spec fn spec_wf_reclaimable(reclaimable: Seq<(DeploymentId, EpochId)>) -> bool {
     forall|i: int, j: int| 0 <= i < j < reclaimable.len() ==> reclaimable[i] != reclaimable[j]
 }
 
-pub open spec fn demand_backed(
+spec fn demand_backed(
     pending: Seq<PendingEntry>,
     overruns: Seq<OverrunEntry>,
     gpu: LocationId,
@@ -798,7 +798,7 @@ pub open spec fn demand_backed(
         && targets_has(overruns[oi].targets@, d, e))
 }
 
-pub open spec fn spec_wf_demands(
+spec fn spec_wf_demands(
     pending: Seq<PendingEntry>,
     overruns: Seq<OverrunEntry>,
     demands: Seq<ReclaimDemand>,
@@ -830,7 +830,7 @@ pub open spec fn spec_wf_demands(
 
 /// Anti-circular-wait invariant: no pending entry of `(deployment, epoch)` on `gpu` waits while
 /// a standing reclaim demand on `gpu` targets that same `(deployment, epoch)`.
-pub open spec fn spec_wf_no_self_demand(
+spec fn spec_wf_no_self_demand(
     pending: Seq<PendingEntry>,
     demands: Seq<ReclaimDemand>,
 ) -> bool {
@@ -3973,7 +3973,7 @@ impl ReclaimQueue {
     }
 
     /// Whether `w` appears in some GPU's window wait queue in `queues`.
-    pub open spec fn waiter_in_queues(
+    spec fn waiter_in_queues(
         queues: Seq<(LocationId, Vec<(WindowOwner, u64)>)>,
         w: (WindowOwner, u64),
     ) -> bool {

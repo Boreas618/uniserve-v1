@@ -951,8 +951,14 @@ pub enum Refusal {
     NotStandby,
     UnknownProcess,
     /// A put names a storage that is not an allocation the caller holds, at the wrong location,
-    /// or a range past its end, or puts an exclusive tensor beside another.
+    /// or a range past its end, or puts an exclusive tensor beside another; or an allocation's
+    /// allocator failed or returned fewer bytes than asked.
     NotAllocated,
+    /// A calibration or outside-quota cap named a location that is not a GPU.
+    NotGpu,
+    /// A batch allocation asked for zero storages, or its observed sizes did not match the batch
+    /// length.
+    InvalidBatch,
     /// A fence the request waits for failed: the process kept its GPU.
     ShootDownFailed,
     /// A response to an output that is not outstanding.
@@ -966,7 +972,7 @@ pub enum Refusal {
     /// A derivation names no source, or a source that is not a read-only tensor the caller's
     /// scope and epoch retains (at its request, or when its copies landed).
     NotDerivable,
-    /// A derivation's copy did not complete, or made a storage smaller than asked.
+    /// A move or derivation copy did not complete, or made a storage smaller than asked.
     CopyFailed,
 }
 
@@ -1059,6 +1065,35 @@ pub struct DeviceStorage {
     pub(crate) changes: ChangeLog,
 }
 
+/// The reservation slot id of [`QuotaClass::DeviceRoomOnly`] ([`StorageTag::Sanitizer`]):
+/// counted against the GPU's calibrated whole-device room and its deployment's outside-quota cap,
+/// never against its deployment's quota.
+pub const SANITIZER_ITEM: ItemId = 4;
+
+/// Projects a process reservation slot id onto its 3-class [`QuotaClass`].
+///
+/// Verus quota inequalities (`QuotaBound` and `DeviceBound`) inspect only whether a slot maps to
+/// [`QuotaClass::DeviceRoomOnly`], never diagnostic [`StorageTag`] labels.
+pub fn item_quota_class(item: ItemId) -> (res: QuotaClass)
+    ensures
+        (res == QuotaClass::DeviceRoomOnly) == (item == SANITIZER_ITEM),
+        res != QuotaClass::ServerRetained,
+{
+    if item == SANITIZER_ITEM {
+        QuotaClass::DeviceRoomOnly
+    } else {
+        QuotaClass::ProcessQuota
+    }
+}
+
+/// Whether `item` is accounted outside its deployment's quota (`QuotaClass::DeviceRoomOnly`).
+pub(crate) fn item_outside_exec(item: ItemId) -> (res: bool)
+    ensures
+        res == (item == SANITIZER_ITEM),
+{
+    !item_quota_class(item).in_quota()
+}
+
 } // verus!
 
 /// Diagnostic storage tag for logs, `/metrics`, and per-subsystem reservation slots.
@@ -1115,7 +1150,7 @@ impl StorageTag {
             Self::Process => Some(1),
             Self::Staging => Some(2),
             Self::TransferContext => Some(3),
-            Self::Sanitizer => Some(super::spec::SANITIZER_ITEM),
+            Self::Sanitizer => Some(SANITIZER_ITEM),
             Self::Private => Some(5),
             Self::Weights | Self::CacheSegment | Self::Exclusive => None,
         }

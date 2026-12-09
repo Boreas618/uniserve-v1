@@ -12,7 +12,6 @@ use super::actions::*;
 #[cfg(verus_keep_ghost)]
 use super::ledger::*;
 use super::ops::*;
-use super::queries::Quota;
 use super::retention::*;
 use super::spec::*;
 use super::types::*;
@@ -1048,86 +1047,6 @@ impl DeviceStorage {
         }
     }
 
-    /// The deployment of `proc_id` and its quota on `gpu` as `Input::Reserve { proc_id, gpu,
-    /// limit, items }` would leave it, computed as [`Self::do_reserve`] weighs it against the
-    /// limit: the limit the reservation states with the others, and the usage once the
-    /// process's items are set and what a lost process of its scope and epoch left for them is
-    /// taken over. A backend weighs it against room the ledger does not count before it asks
-    /// for the reservation. `None` when the machine refuses the reservation before it weighs the
-    /// quota: repeated items, or a process that is unknown or no longer current. Changes
-    /// nothing.
-    pub fn reserve_quota(
-        &self,
-        proc_id: ProcId,
-        gpu: LocationId,
-        limit: Option<u64>,
-        items_in: &Vec<(ItemId, u64)>,
-    ) -> (res: Option<(DeploymentId, Quota)>)
-        requires
-            self.inv(),
-    {
-        proof {
-            self.lemma_inv();
-        }
-        if !keys_unique(items_in) {
-            return None;
-        }
-        if !self.is_connected(proc_id) || !self.is_current(proc_id) {
-            return None;
-        }
-        let p_idx = match self.find_proc(proc_id) {
-            Some(i) => i,
-            None => return None,
-        };
-        let d = self.procs[p_idx].1.identity.deployment;
-        let scope = self.procs[p_idx].1.identity.scope;
-        let ep = self.procs[p_idx].1.epoch;
-        let retainer: Retainer = (d, scope, ep);
-
-        let lim_ov: Option<(EpochId, u64)> = match limit {
-            Some(nv) if nv > 0 => Some((ep, nv)),
-            _ => None,
-        };
-        let proc_ov = (p_idx, Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, items_in));
-        let lost_ov: Option<(usize, SlotMap)> = match self.find_lost(retainer) {
-            Some(li) => Some((li, Self::filter_lost_slots(&self.lost[li].1, gpu, items_in))),
-            None => None,
-        };
-        let lost_ref = match &lost_ov {
-            Some(p) => Some(p),
-            None => None,
-        };
-
-        let ghost cand_spec = DeviceStorageSpec {
-            limits: match lim_ov {
-                Some((ov_ep, nv)) => self.spec_view().limits.insert((d, gpu, ov_ep), nv as nat),
-                None => self.spec_view().limits,
-            },
-            procs: Self::spec_procs_with_ov(self.procs@, Self::ov_view(Some(&proc_ov))),
-            lost: Self::spec_lost_with_ov(self.lost@, Self::ov_view(lost_ref)),
-            ..self.spec_view()
-        };
-        proof {
-            let pre_s = self.spec_view();
-            lemma_kv_dom_finite(self.procs@);
-            lemma_kv_dom_finite(self.lost@);
-            assert(pre_s.deployments.contains_key(d)) by {
-                if !pre_s.deployments.contains_key(d) {
-                    assert(pre_s.dep_of(d).claim == 0);
-                }
-            };
-            assert(cand_spec.proc_inv());
-            assert(cand_spec.dep_and_quota_inv());
-        }
-
-        Some((d, Quota {
-            limit: Self::limit_with_override(&self.limits, d, gpu, lim_ov),
-            storages: self.storage_bytes_of(d, gpu),
-            reservations: self.worker_bytes_checked(Some(&proc_ov), lost_ref, Ghost(cand_spec), d, gpu, false),
-            transfer: Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), gpu),
-        }))
-    }
-
     /// Proves a `TransferServerReserve` step's invariant and effects from pure spec states.
     proof fn lemma_do_ts_reserve_step(
         pre_s: DeviceStorageSpec,
@@ -1672,7 +1591,7 @@ impl DeviceStorage {
             stepped(*old(self), *final(self), Input::Calibrate { gpu, bytes }),
     {
         if !vec_set_contains(&self.devices.gpu_locations, gpu) {
-            self.refuse(Refusal::NotAllocated);
+            self.refuse(Refusal::NotGpu);
             return;
         }
         if self.room_of(gpu).is_some() {
@@ -1720,7 +1639,7 @@ impl DeviceStorage {
             stepped(*old(self), *final(self), Input::SetOutsideLimit { deployment, gpu, bytes }),
     {
         if !vec_set_contains(&self.devices.gpu_locations, gpu) {
-            self.refuse(Refusal::NotAllocated);
+            self.refuse(Refusal::NotGpu);
             return;
         }
         let ghost pre_s = self.spec_view();

@@ -365,40 +365,11 @@ pub ghost struct DeviceStorageSpec {
     pub outside_limits: Map<(DeploymentId, LocationId), nat>,
 }
 
-/// The reservation slot id of [`QuotaClass::DeviceRoomOnly`] ([`StorageTag::Sanitizer`]):
-/// counted against the GPU's calibrated whole-device room and its deployment's outside-quota cap,
-/// never against its deployment's quota.
-pub const SANITIZER_ITEM: ItemId = 4;
-
 /// `OutsideItems` in `DeviceStorage.tla`: whether an item lies outside its deployment's quota on
 /// the device (`QuotaClass::DeviceRoomOnly`). A quota counts the items inside it; the device
 /// counts both.
 pub open spec fn item_outside(item: ItemId) -> bool {
     item == SANITIZER_ITEM
-}
-
-/// Projects a process reservation slot id onto its 3-class [`QuotaClass`].
-///
-/// Verus quota inequalities (`QuotaBound` and `DeviceBound`) inspect only whether a slot maps to
-/// [`QuotaClass::DeviceRoomOnly`] (`item_outside`), never diagnostic [`StorageTag`] labels.
-pub fn item_quota_class_exec(item: ItemId) -> (res: QuotaClass)
-    ensures
-        (res == QuotaClass::DeviceRoomOnly) == item_outside(item),
-        res != QuotaClass::ServerRetained,
-{
-    if item == SANITIZER_ITEM {
-        QuotaClass::DeviceRoomOnly
-    } else {
-        QuotaClass::ProcessQuota
-    }
-}
-
-/// [`item_outside`], computed.
-pub fn item_outside_exec(item: ItemId) -> (res: bool)
-    ensures
-        res == item_outside(item),
-{
-    !item_quota_class_exec(item).in_quota()
 }
 
 /// Whether tensor `t` names `p` as its writer, a standby or a process that wrote it.

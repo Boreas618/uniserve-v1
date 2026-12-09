@@ -1206,8 +1206,11 @@ impl DeviceStorage {
             }
             None => return Err(Refusal::NotAllocated),
         };
-        if from == loc || observed < ssize {
+        if from == loc {
             return Err(Refusal::NotAllocated);
+        }
+        if observed < ssize {
+            return Err(Refusal::CopyFailed);
         }
         let ids = self.member_ids(source);
         let mut moves = false;
@@ -1491,7 +1494,7 @@ impl DeviceStorage {
             }
         };
         match m.bytes {
-            None => self.unallocate_move(target, Refusal::NotAllocated),
+            None => self.unallocate_move(target, Refusal::CopyFailed),
             Some(observed) => match self.relocation(source, target, loc, d, tsize, observed) {
                 Err(reason) => self.unallocate_move(target, reason),
                 Ok((ids, moves)) => self.complete_move((source, target, loc), Ghost((d, tsize)), observed, &ids, moves, m.tag),
