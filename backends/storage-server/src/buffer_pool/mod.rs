@@ -325,4 +325,27 @@ mod image_tests {
         answer(&mut pool, vec![Some(0)]);
         assert!(serde_image::to_vec(&pool).is_ok());
     }
+
+    /// `restore_format` accepts the current snapshot format and rejects older formats (such as
+    /// format 16) at the format check before touching MessagePack decoding.
+    #[test]
+    fn restore_format_accepts_current_format_and_rejects_older_format() {
+        let pool = roundtrip_pool();
+        let image = serde_image::to_vec(&pool).unwrap();
+        let (restored, _) = log::restore_format(&image, FORMATS.newest(), (0, 0)).unwrap();
+        restored.check().unwrap();
+
+        let older = FORMATS.oldest() - 1;
+        for bytes in [&[][..], image.as_slice()] {
+            let reason = log::restore_format(bytes, older, (0, 0)).err().unwrap();
+            assert!(
+                reason.contains(&format!("format {older}")),
+                "expected format mismatch naming {older}, got: {reason}"
+            );
+            assert!(
+                reason.contains(&format!("reads formats {FORMATS}")),
+                "expected supported range {FORMATS}, got: {reason}"
+            );
+        }
+    }
 }
