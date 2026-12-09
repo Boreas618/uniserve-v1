@@ -11,7 +11,7 @@
 //!
 //! [`ClaimClient`] is the daemon's: one deployment's claim at this host's
 //! server, which lasts while the client lives and crosses a daemon's restart
-//! in place with its connection ([`ClaimClient::handoff`]).
+//! in place with its connection (via `service::Checkpointable`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;

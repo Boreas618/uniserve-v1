@@ -29,7 +29,7 @@
 //! Each path's [`Cost`] is its bandwidth and the fixed cost of one copy over it as the host
 //! observes it. The Transfer Server cuts a link's copies into chunks of the configured chunk time
 //! at its bandwidth, and of at least its fixed cost, and keeps as many chunks in flight as that
-//! fixed cost lasts chunks, plus the one copying ([`Sizing`]); its byte budget is a share of the
+//! fixed cost lasts chunks, plus the one copying (`Sizing`); its byte budget is a share of the
 //! bandwidth. Every cost is measured: a copy over a path the record does not state fails, naming
 //! the path, and the Transfer Server never measures a path itself nor assumes a cost for one.
 //!
@@ -196,7 +196,7 @@ impl Calibration {
     /// calibration step (`storage-server calibrate`) times the same paths the stale record
     /// states (host storage alone when it states no GPU, READs, Transfer Engine READs and
     /// fabric copies when it states their rates) with its sample and copies, in chunks of the
-    /// server's `chunk` time, and replaces the record ([`Calibration::measure`]); so is a record
+    /// server's `chunk` time, and replaces the record (`Calibration::measure`); so is a record
     /// that times none of the paths from other hosts in `required` (the paths the server's
     /// deployment copies over, [`Calibration::required`]), with those paths added. The step
     /// needs the host's GPUs idle to time them faithfully; a named record is measured however
@@ -374,7 +374,7 @@ impl Calibration {
     /// deployment now copies over, [`Calibration::required`]) that the chosen calibration does not
     /// time, as a deployment that grows onto another host first copies over it: `program`'s
     /// step times that path alone, with bounded copies, into every end here
-    /// ([`Calibration::probe`]), and the calibration copies by that rate.
+    /// (`Calibration::probe`), and the calibration copies by that rate.
     ///
     /// # Errors
     ///

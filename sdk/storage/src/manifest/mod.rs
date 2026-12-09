@@ -28,7 +28,7 @@
 //!    the copies finish earliest: the least time in which every link carries
 //!    its bytes at its bandwidth and every end its outgoing and incoming
 //!    bytes at its egress and ingress ([`Request::ends`]), a source on the
-//!    same GPU being a link of its own ([`sources`]).
+//!    same GPU being a link of its own (`sources`).
 //! 4. Each block becomes byte copies through both sides' encodings
 //!    ([`Copy`](struct@Copy), strided rows where a dimension repeats with a constant
 //!    pitch, merged where adjacent). A field whose encoding is not affine
@@ -579,7 +579,7 @@ pub struct Manifest {
     /// The rounds the copies run in, in their order ([`crate::transfer::Rounds`], over the
     /// copies): permutation rounds of the copies between GPUs, each GPU sending to one GPU and
     /// receiving from one in a round, the other copies cut across the rounds by their durations
-    /// ([`rounds`]).
+    /// (`rounds`).
     #[serde(default)]
     pub rounds: crate::transfer::Rounds,
     /// Conversions of target groups from canonical, after the copies.
@@ -592,17 +592,17 @@ pub struct Manifest {
     /// each link's time ([`LinkLoad::seconds`]), each end's outgoing, incoming, and outgoing and
     /// incoming bytes together over its egress, ingress and duplex ([`Request::ends`]), and each
     /// pool's bytes over its rate ([`Request::pools`]); zero when nothing is copied. No division of the blocks among their sources finishes earlier,
-    /// but by the rounding of the division to whole rows ([`sources`]).
+    /// but by the rounding of the division to whole rows (`sources`).
     pub makespan: f64,
     /// The least seconds any division of the blocks among their sources takes over the measured
-    /// links, ends and pools: the optimum of the division's linear program ([`sources`]), before
+    /// links, ends and pools: the optimum of the division's linear program (`sources`), before
     /// the task's fixed cost, the cut of the division at whole rows and the rounds' order. What a
     /// migration's measured time is compared with.
     #[serde(default)]
     pub bound: f64,
     /// The seconds the plan predicts its copies take as it orders them: the task's fixed cost,
     /// then the longer of the division's time over every link, end and pool (the makespan
-    /// without the fixed cost) and the rounds' durations in sum ([`rounds`]); zero when nothing
+    /// without the fixed cost) and the rounds' durations in sum (`rounds`); zero when nothing
     /// is copied.
     #[serde(default)]
     pub predicted: f64,
@@ -625,9 +625,9 @@ pub struct Planning {
     /// the conversions and the blocks the copies divide.
     #[serde(default)]
     pub regions_seconds: f64,
-    /// Dividing the blocks among their sources: the linear programs of [`sources`].
+    /// Dividing the blocks among their sources: the linear programs of `sources`.
     pub sources_seconds: f64,
-    /// Decomposing the copies between GPUs into permutation rounds ([`rounds`]).
+    /// Decomposing the copies between GPUs into permutation rounds (`rounds`).
     #[serde(default)]
     pub rounds_seconds: f64,
     /// Cutting the divided blocks into copies at chunk bounds and whole rows.

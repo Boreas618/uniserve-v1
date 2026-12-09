@@ -107,11 +107,11 @@ impl Server {
         // When restoring host-offloaded weights back to GPUs (`!to_host`), compute each target
         // GPU's exact hardware-granularity-aligned demand first and reclaim older epochs' KV cache
         // through `ReclaimQueue` rather than refusing immediately on `QuotaExceeded`/`DeviceExceeded`.
-        if !to_host && let Some(dep_id) = self.names.find_deployment(deployment) {
+        if !to_host && let Some(dep_id) = self.store.names.find_deployment(deployment) {
             let mut seen = std::collections::BTreeSet::new();
             let mut per_gpu_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64> =
                 BTreeMap::new();
-            for ((_, loc), tensor) in self.ledger.list_tensors() {
+            for ((_, loc), tensor) in self.store.ledger.list_tensors() {
                 if *loc < super::ledger::GPUS {
                     continue;
                 }
@@ -125,11 +125,12 @@ impl Server {
                 if !seen.insert(tensor.storage) {
                     continue;
                 }
-                if let Some(storage) = self.ledger.storage(tensor.storage)
+                if let Some(storage) = self.store.ledger.storage(tensor.storage)
                     && let Some(origin) = storage.origin
                     && origin < super::ledger::GPUS
                 {
                     let gran = self
+                        .store
                         .names
                         .gpu(origin)
                         .map_or(1, |gpu| self.gpu_granularity(gpu));
@@ -139,20 +140,19 @@ impl Server {
                 }
             }
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
-            // `Request::Restore` is a daemon control-plane head (`epoch == 0`) restoring weights
+            // `Request::Restore` is an unepoched daemon control-plane operation restoring weights
             // (which may belong to an older epoch being woken or rolled back to), not an engine
-            // epoch fighting a starting successor.
-            let caller_dep_epoch = Some((dep_id, 0));
+            // epoch fighting a starting successor (`epoch: None` in `ReclaimQueue`).
+            let caller = super::reclaim::Caller::Deployment(dep_id);
             for (&loc, &needed_bytes) in &per_gpu_bytes {
-                let shortfall =
-                    self.compute_shortfall(caller_dep_epoch, loc, needed_bytes, true, None);
+                let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
                 let must_queue = Some(loc) != dequeued_from && self.must_queue_on(loc, owner);
                 if (shortfall > 0 || must_queue)
                     && Some(loc) != dequeued_from
                     && let Some(held) = self.try_enqueue_admission(
                         (id, request),
                         owner,
-                        caller_dep_epoch,
+                        caller,
                         loc,
                         (needed_bytes, true),
                         super::reclaim::Waiter::Restore {
@@ -170,7 +170,10 @@ impl Server {
         let tag = self.moves.next;
         self.moves.next += 1;
         let input = if to_host {
-            let host = self.names.location_id(Location::Host { numa_node: None })?;
+            let host = self
+                .store
+                .names
+                .location_id(Location::Host { numa_node: None })?;
             Input::Offload {
                 head: id,
                 epoch,
@@ -253,7 +256,7 @@ impl Server {
     /// the copy starts into at once, or device storage the Transfer Server makes first
     /// ([`Self::target_allocated`]).
     fn create_target(&mut self, tag: u64, index: usize, copy: Move) {
-        let Some(location) = self.names.location(copy.location()) else {
+        let Some(location) = self.store.names.location(copy.location()) else {
             self.end_copy(
                 tag,
                 copy,
@@ -284,7 +287,7 @@ impl Server {
                     self.end_copy(tag, copy, None, Some(super::transfers::unavailable().1));
                     return;
                 };
-                self.events.push((
+                self.connections.push_event(
                     transfer_server,
                     Event::Allocate {
                         request: copy.target(),
@@ -292,7 +295,7 @@ impl Server {
                         bytes: copy.bytes(),
                     },
                     Vec::new(),
-                ));
+                );
                 self.moves
                     .allocating
                     .insert(copy.target(), (tag, index, copy));
@@ -317,7 +320,7 @@ impl Server {
             }
             return;
         };
-        let gpu = self.names.gpu(copy.location());
+        let gpu = self.store.names.gpu(copy.location());
         match (failure, descriptor, gpu) {
             (None, Some(descriptor), Some(gpu)) => {
                 let record = StorageRecord {
@@ -400,7 +403,7 @@ impl Server {
             .is_some_and(|moving| moving.to_host);
         if failure.is_none()
             && to_host
-            && let Some(backing) = self.storages.get(&copy.target())
+            && let Some(backing) = self.store.storages.get(&copy.target())
             && let Err(error) = crate::memory::seal_read_only(&backing.descriptor)
         {
             failure = Some(format!("sealing the host copy read-only: {error}"));

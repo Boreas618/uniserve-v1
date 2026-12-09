@@ -161,6 +161,16 @@ pub(super) struct PendingPoolTransfer {
     pub(super) remote: super::sessions::RemoteTransfers,
 }
 
+/// An in-flight same-PID device-to-device buffer-pool import delegated to the importing engine
+/// head ([`Event::LocalCopy`]), retained until [`::storage::protocol::Request::LocalCopyDone`] or
+/// head disconnect so fallback to the Transfer Server or clean failure always settles the pool
+/// task.
+pub(super) struct PendingLocalCopy {
+    pub(super) head: ClientId,
+    pub(super) session: (String, u64),
+    pub(super) spans: Vec<Span>,
+}
+
 /// The Transfer Server's state as a switchover checkpoint passes it to the successor, nothing of
 /// it in flight ([`Transfers::checkpoint_ref`]).
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -219,6 +229,18 @@ struct HostCalibration {
     measured: bool,
 }
 
+/// Borrowed view of a Transfer Server `Request::Measured` report.
+struct MeasuredReport<'a> {
+    links: &'a [LinkBandwidth],
+    ends: &'a [EndBandwidth],
+    reads: &'a [::storage::protocol::ReadBandwidth],
+    contexts: &'a [ContextBytes],
+    platform: &'a Option<::storage::protocol::Platform>,
+    pools: &'a [::storage::protocol::PoolBandwidth],
+    rows: &'a [::storage::protocol::RowBandwidth],
+    granularities: &'a [([u8; 16], u64)],
+}
+
 impl HostCalibration {
     fn with_contexts(contexts: Vec<ContextBytes>) -> Self {
         Self {
@@ -259,18 +281,17 @@ impl HostCalibration {
 
     /// Merges a Transfer Server `Request::Measured` report; returns `true` if the host-to-host
     /// link arrived for the first time and the server should time fixed task overhead now.
-    #[allow(clippy::too_many_arguments)]
-    fn record_measured(
-        &mut self,
-        links: &[LinkBandwidth],
-        ends: &[EndBandwidth],
-        reads: &[::storage::protocol::ReadBandwidth],
-        contexts: &[ContextBytes],
-        platform: &Option<::storage::protocol::Platform>,
-        pools: &[::storage::protocol::PoolBandwidth],
-        rows: &[::storage::protocol::RowBandwidth],
-        granularities: &[([u8; 16], u64)],
-    ) -> bool {
+    fn record_measured(&mut self, report: MeasuredReport<'_>) -> bool {
+        let MeasuredReport {
+            links,
+            ends,
+            reads,
+            contexts,
+            platform,
+            pools,
+            rows,
+            granularities,
+        } = report;
         self.measured = true;
         for measured in links {
             match self
@@ -391,6 +412,15 @@ pub(super) struct Transfers {
     /// Buffer pool transfers that arrived while the Transfer Server was still starting up after
     /// server launch or exec, dispatched once it connects or fails to start.
     pub(super) pending_pool_transfers: Vec<PendingPoolTransfer>,
+    /// In-flight device allocations the Transfer Server is creating for workers, keyed by ledger
+    /// storage id.
+    pub(super) allocating: BTreeMap<StorageId, super::tensors::Pending>,
+    /// Same-PID local device-to-device buffer-pool imports delegated directly to the importing
+    /// engine head (`Event::LocalCopy`), keyed by pool task `number`.
+    pub(super) local_copies: BTreeMap<u64, PendingLocalCopy>,
+    /// Delegated local copies whose engine head requested Transfer Server fallback while the
+    /// Transfer Server was still starting up.
+    pub(super) fallback_local_copies: Vec<((String, u64), u64, Vec<Span>)>,
     /// Peers' RDMA exposures, landings, staging, and borrow revocations.
     exposures: Exposures,
     /// The tasks whose copies with another host the Transfer Server did not see end
@@ -475,6 +505,9 @@ impl Transfers {
             mapped: BTreeSet::new(),
             calibration: HostCalibration::with_contexts(contexts),
             pending_pool_transfers: Vec::new(),
+            allocating: BTreeMap::new(),
+            local_copies: BTreeMap::new(),
+            fallback_local_copies: Vec::new(),
             exposures: Exposures::new(),
             lingering: BTreeMap::new(),
             freeing: None,
@@ -518,12 +551,16 @@ impl Transfers {
             .collect()
     }
 
-    /// Whether nothing of the Transfer Server is in flight: no task runs or lingers, no pool
-    /// transfer waits for it, no freed storage waits for its release, and no exposure waits for
-    /// its registration, landing or deregistration, nor a revocation for its readers.
+    /// Whether nothing of the Transfer Server is in flight: no task runs or lingers, no worker
+    /// allocation, pool transfer, or delegated local copy waits for it, no freed storage waits
+    /// for its release, and no exposure waits for its registration, landing or deregistration,
+    /// nor a revocation for its readers.
     pub(super) fn quiescent(&self) -> bool {
         self.tasks.is_empty()
             && self.pending_pool_transfers.is_empty()
+            && self.allocating.is_empty()
+            && self.local_copies.is_empty()
+            && self.fallback_local_copies.is_empty()
             && self.lingering.is_empty()
             && self.freeing.is_none()
             && self.unsent.is_empty()
@@ -695,7 +732,11 @@ impl Server {
         if let Role::Worker { scope, claim, .. } = role
             && !self.claimed_by(&scope.deployment, *claim)
         {
-            let pid = self.clients.get(&id).map_or(0, |client| client.pid);
+            let pid = self
+                .connections
+                .clients
+                .get(&id)
+                .map_or(0, |client| client.pid);
             return Err(stale_claim(pid, scope));
         }
         match request {
@@ -711,8 +752,7 @@ impl Server {
                 let task = self.submit_for(
                     owner,
                     &deployment,
-                    spans,
-                    &Rounds::default(),
+                    (spans, &Rounds::default()),
                     *priority,
                     Some(*update),
                     &[],
@@ -733,14 +773,14 @@ impl Server {
                 let session = self.transfers.next_session;
                 self.transfers.next_session += 1;
                 self.transfers.sessions.insert(session, id);
-                self.events.push((
+                self.connections.push_event(
                     transfer,
                     Event::Session {
                         session,
                         gpus: gpus.clone(),
                     },
                     Vec::new(),
-                ));
+                );
                 Ok(Handling::Response(
                     Response::SessionOpened { session },
                     Vec::new(),
@@ -797,7 +837,7 @@ impl Server {
                 rows,
                 granularities,
             } => {
-                if self.transfers.calibration.record_measured(
+                if self.transfers.calibration.record_measured(MeasuredReport {
                     links,
                     ends,
                     reads,
@@ -806,7 +846,7 @@ impl Server {
                     pools,
                     rows,
                     granularities,
-                ) {
+                }) {
                     self.time_task();
                 }
                 Ok(Handling::Response(Response::Noted, Vec::new()))
@@ -887,13 +927,15 @@ impl Server {
             // A storage's creator may have recorded its fabric handle, which a reader of the
             // same fabric prefers to a READ.
             fabric.push(match &mapping.allocation {
-                Allocation::Storage { storage } => self.storages.get(storage).and_then(|entry| {
-                    entry.record.fabric.map(|handle| FabricExport {
-                        handle,
-                        bytes: entry.record.bytes,
-                        offset: first,
+                Allocation::Storage { storage } => {
+                    self.store.storages.get(storage).and_then(|entry| {
+                        entry.record.fabric.map(|handle| FabricExport {
+                            handle,
+                            bytes: entry.record.bytes,
+                            offset: first,
+                        })
                     })
-                }),
+                }
                 _ => None,
             });
             exposed.push(Exposed {
@@ -938,7 +980,7 @@ impl Server {
             self.respond(client, request, error_reply(unavailable()), &[]);
             return;
         };
-        if let Some(entry) = self.clients.get_mut(&client)
+        if let Some(entry) = self.connections.clients.get_mut(&client)
             && !entry.is_multiplexed()
         {
             entry.held = true;
@@ -951,7 +993,7 @@ impl Server {
             write,
             "registering ranges for another host"
         );
-        self.events.push((
+        self.connections.push_event(
             transfer_server,
             Event::Register {
                 request: number,
@@ -961,7 +1003,7 @@ impl Server {
                 write,
             },
             Vec::new(),
-        ));
+        );
     }
 
     /// The Transfer Server registered the ranges of exposure `number`, or failed to: the peer's
@@ -1027,14 +1069,14 @@ impl Server {
     /// its ranges when `land`, which it reports ([`Self::deregistered`]).
     fn deregister(&mut self, number: u64, land: bool) {
         if let Some(transfer_server) = self.transfers.client {
-            self.events.push((
+            self.connections.push_event(
                 transfer_server,
                 Event::Deregister {
                     request: number,
                     land,
                 },
                 Vec::new(),
-            ));
+            );
         }
     }
 
@@ -1042,7 +1084,7 @@ impl Server {
     /// `request` of `client`, waits for the Transfer Server's copy, holding its connection.
     pub(super) fn begin_landing(&mut self, client: ClientId, request: u64, number: u64) {
         if self.transfers.exposures.begin_landing(number, request) {
-            if let Some(entry) = self.clients.get_mut(&client) {
+            if let Some(entry) = self.connections.clients.get_mut(&client) {
                 entry.held = true;
             }
         } else {
@@ -1079,9 +1121,7 @@ impl Server {
     /// Respond to a peer's exposure with `reply` and serve its connection on.
     fn release_exposure(&mut self, client: ClientId, request: u64, reply: Response) {
         self.respond(client, request, reply, &[]);
-        if let Some(entry) = self.clients.get_mut(&client) {
-            entry.held = false;
-        }
+        self.connections.clear_held(client);
         self.serve_queue(client);
     }
 
@@ -1156,16 +1196,11 @@ impl Server {
     /// `targets`, for a derivation: the storages it fills, which no tensor lies in yet, each as
     /// the region the spans' destinations name (a derived key at its location); a span with any
     /// other destination is refused. Empty for any other transfer.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a task's owner, scope, spans, rounds, priority, update and targets are each its own"
-    )]
     pub(super) fn submit_for(
         &mut self,
         owner: Owner,
         deployment: &str,
-        spans: &[Span],
-        rounds: &Rounds,
+        (spans, rounds): (&[Span], &Rounds),
         priority: Priority,
         update: Option<u64>,
         targets: &[(Region, StorageId)],
@@ -1390,6 +1425,7 @@ impl Server {
         storage: StorageId,
     ) -> Result<(Mapping, u64, u64), (ErrorKind, String)> {
         let backing = self
+            .store
             .storages
             .get(&storage)
             .ok_or_else(|| invalid("a derivation's storage was released"))?;
@@ -1418,8 +1454,10 @@ impl Server {
         let Some(transfer_server) = self.transfers.client else {
             return Err(unavailable());
         };
-        let (Some(from), Some(to)) = (self.storages.get(&source), self.storages.get(&target))
-        else {
+        let (Some(from), Some(to)) = (
+            self.store.storages.get(&source),
+            self.store.storages.get(&target),
+        ) else {
             return Err(invalid("a moved storage was released"));
         };
         let mapping = |storage: StorageId, record: &::storage::protocol::StorageRecord| Mapping {
@@ -1493,28 +1531,22 @@ impl Server {
         for _ in 0..2 {
             match crate::memory::shared_memory("hlse-task-timing", page, None, false) {
                 Ok((descriptor, _)) => {
-                    let storage = self.next_part;
-                    self.next_part += 1;
-                    self.note_ledger_change();
-                    self.storages.insert(
-                        storage,
-                        super::ledger::Backing {
-                            record: ::storage::protocol::StorageRecord {
-                                location: ::storage::protocol::Location::Host { numa_node: None },
-                                bytes: page,
-                                segment: None,
-                                fabric: None,
-                            },
-                            descriptor,
+                    let storage = self.store.alloc_part(super::ledger::Backing {
+                        record: ::storage::protocol::StorageRecord {
+                            location: ::storage::protocol::Location::Host { numa_node: None },
+                            bytes: page,
+                            segment: None,
+                            fabric: None,
                         },
-                    );
+                        descriptor,
+                    });
                     storages.push(storage);
                 }
                 Err(error) => {
                     tracing::warn!(%error, "no host storage to time a task by: its cost is unknown");
                     for storage in storages {
-                        if self.storages.remove(&storage).is_some() {
-                            self.note_ledger_change();
+                        if self.store.storages.remove(&storage).is_some() {
+                            self.store.note_change();
                         }
                     }
                     return;
@@ -1583,8 +1615,8 @@ impl Server {
             tracing::warn!(?status, "the task timing a task's cost did not complete");
         }
         for storage in [storages.0, storages.1] {
-            if self.storages.remove(&storage).is_some() {
-                self.note_ledger_change();
+            if self.store.storages.remove(&storage).is_some() {
+                self.store.note_change();
             }
             self.allocation_released(Allocation::Storage { storage });
             self.mapped_freed(storage);
@@ -1675,7 +1707,7 @@ impl Server {
             "forwarding a transfer task"
         );
         self.transfers.insert(number, task);
-        self.events.push((
+        self.connections.push_event(
             transfer_server,
             Event::Task {
                 task: number,
@@ -1685,7 +1717,7 @@ impl Server {
                 pre_copy,
             },
             Vec::new(),
-        ));
+        );
         number
     }
 
@@ -1702,7 +1734,7 @@ impl Server {
         let Some(attachment) = mapping.attachment else {
             return;
         };
-        self.events.push((
+        self.connections.push_event(
             transfer_server,
             Event::Allocation {
                 allocation,
@@ -1711,7 +1743,7 @@ impl Server {
                 writable: mapping.writable,
             },
             vec![attachment],
-        ));
+        );
     }
 
     /// The allocation `region` names, for the caller's `deployment`, with the
@@ -1748,6 +1780,7 @@ impl Server {
                     )));
                 }
                 let storage = self
+                    .store
                     .storages
                     .get(&tensor.storage)
                     .ok_or_else(|| invalid(&format!("{} has no storage", tensor.name)))?;
@@ -1837,8 +1870,11 @@ impl Server {
             task.cancelled = true;
             cancelled += 1;
             if let Some(transfer_server) = self.transfers.client {
-                self.events
-                    .push((transfer_server, Event::Cancel { task: id }, Vec::new()));
+                self.connections.push_event(
+                    transfer_server,
+                    Event::Cancel { task: id },
+                    Vec::new(),
+                );
             }
         }
         cancelled
@@ -1871,7 +1907,7 @@ impl Server {
         } else {
             Vec::new()
         };
-        self.events.push((
+        self.connections.push_event(
             transfer_server,
             Event::Throttle {
                 links: links.to_vec(),
@@ -1879,7 +1915,7 @@ impl Server {
                 tasks,
             },
             Vec::new(),
-        ));
+        );
         Ok(())
     }
 
@@ -1922,14 +1958,14 @@ impl Server {
     fn close_transfer(&mut self, session: u64) {
         self.transfers.sessions.remove(&session);
         if let Some(transfer) = self.transfers.client {
-            self.events.push((
+            self.connections.push_event(
                 transfer,
                 Event::Session {
                     session,
                     gpus: Vec::new(),
                 },
                 Vec::new(),
-            ));
+            );
         }
     }
 
@@ -1952,8 +1988,8 @@ impl Server {
         }
         // Its staging goes once no exposure holds it.
         if had_staging && let Some(transfer_server) = self.transfers.client {
-            self.events
-                .push((transfer_server, Event::PeerEnded { peer: id }, Vec::new()));
+            self.connections
+                .push_event(transfer_server, Event::PeerEnded { peer: id }, Vec::new());
         }
         let cancelled = self.cancel_where(|_, task| task.owner == Owner::Client(id));
         if cancelled > 0 {
@@ -2083,11 +2119,11 @@ impl Server {
         }
         self.transfers.given_version += 1;
         if let Some(transfer_server) = self.transfers.client {
-            self.events.push((
+            self.connections.push_event(
                 transfer_server,
                 Event::AllocationReleased { allocation },
                 Vec::new(),
-            ));
+            );
         }
     }
 
@@ -2134,11 +2170,11 @@ impl Server {
             return;
         }
         if let Some(transfer_server) = self.transfers.client {
-            self.events.push((
+            self.connections.push_event(
                 transfer_server,
                 Event::StoragesReleased { storages },
                 Vec::new(),
-            ));
+            );
         }
     }
 
@@ -2157,7 +2193,7 @@ impl Server {
             .into_iter()
             .filter(|storage| self.transfers.releasing.contains(storage))
             .collect();
-        if let Some(entry) = self.clients.get_mut(&client)
+        if let Some(entry) = self.connections.clients.get_mut(&client)
             && !entry.is_multiplexed()
         {
             entry.held = true;
@@ -2201,9 +2237,7 @@ impl Server {
 
         for held in ready {
             self.respond(held.client, held.request, held.reply, &held.attachments);
-            if let Some(entry) = self.clients.get_mut(&held.client) {
-                entry.held = false;
-            }
+            self.connections.clear_held(held.client);
             self.serve_queue(held.client);
         }
     }
@@ -2213,7 +2247,7 @@ impl Server {
     /// a reader READs the storage instead. Its successor creates the storage of later
     /// allocations, and exports their handles, afresh.
     pub(super) fn fabric_handles_ended(&mut self) {
-        for backing in self.storages.values_mut() {
+        for backing in self.store.storages.values_mut() {
             backing.record.fabric = None;
         }
     }
@@ -2226,7 +2260,7 @@ impl Server {
 
     /// The Transfer Server in a listing, while it is connected.
     pub(super) fn listed_transfer(&self) -> Option<TransferListing> {
-        let client = self.clients.get(&self.transfers.client?)?;
+        let client = self.connections.clients.get(&self.transfers.client?)?;
         let cal = &self.transfers.calibration;
         Some(TransferListing {
             pid: client.pid,

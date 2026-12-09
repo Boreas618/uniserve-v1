@@ -24,8 +24,8 @@
 //! with its deployment's buffer pool outside the ledger, is numbered from [`PARTS`] on, a range
 //! the ledger's numbers never reach.
 
-use std::collections::BTreeSet;
-use std::os::fd::OwnedFd;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
 use ::storage::protocol::{
@@ -40,8 +40,9 @@ use serde::{Deserialize, Serialize};
 
 pub(super) use hlse_core::device_storage::{DeviceStorage, Input};
 
-use super::Server;
+use super::connections::Attachment;
 use super::holders::SegmentHolders;
+use super::{Server, quota};
 
 /// How many GPUs a host's ledger holds quotas on: the location numbers below it are GPUs, each
 /// given to a GPU's UUID as the server first sees it.
@@ -56,6 +57,98 @@ pub(super) const PARTS: StorageId = 1 << 63;
 pub(super) struct Backing {
     pub(super) record: StorageRecord,
     pub(super) descriptor: OwnedFd,
+}
+
+/// Authoritative storage ledger, backing descriptors, interned names, quota tallies, GPU total
+/// capacities, and monotonic change version.
+pub(super) struct Store {
+    /// The descriptor of every storage the server holds, with its record: the ledger's storages
+    /// by the ledger's numbers, and the parts of host regions from [`PARTS`] on.
+    pub(super) storages: HashMap<StorageId, Backing>,
+    /// The number the next part of a host region takes.
+    pub(super) next_part: StorageId,
+    /// The only record of the storage the server retains, its claims, epochs, writers, quotas,
+    /// weight moves and session authority ([`DeviceStorage`]).
+    pub(super) ledger: DeviceStorage,
+    /// Monotonic counter incremented on every ledger, storage-table, or GPU-total mutation so a
+    /// switchover's pre-copied ledger snapshot stays valid across the boundary without re-encoding.
+    pub(super) ledger_version: u64,
+    /// What the ledger's numbers of deployments, scopes, locations and claimants stand for.
+    pub(super) names: Names,
+    /// The storage part of every quota, kept as the ledger's storages change ([`quota::Tally`]).
+    pub(super) tally: quota::Tally,
+    /// Each GPU's total storage, as the last process that reserved on it stated it.
+    pub(super) totals: BTreeMap<[u8; 16], u64>,
+}
+
+impl Store {
+    /// Initializes an empty store with quota slots `0..GPUS`.
+    pub(super) fn new() -> Self {
+        Self {
+            storages: HashMap::new(),
+            next_part: PARTS,
+            // The location numbers below `GPUS` are the GPUs the quotas hold on, each given to
+            // a GPU's UUID as the server first sees it.
+            ledger: DeviceStorage::new((0..GPUS).collect()),
+            ledger_version: 0,
+            names: Names::default(),
+            tally: quota::Tally::default(),
+            totals: BTreeMap::new(),
+        }
+    }
+
+    /// Reconstructs store state restored across a live server switchover.
+    pub(super) fn from_parts(
+        storages: HashMap<StorageId, Backing>,
+        next_part: StorageId,
+        ledger: DeviceStorage,
+        names: Names,
+        tally: quota::Tally,
+        totals: BTreeMap<[u8; 16], u64>,
+    ) -> Self {
+        Self {
+            storages,
+            next_part,
+            ledger,
+            ledger_version: 0,
+            names,
+            tally,
+            totals,
+        }
+    }
+
+    /// Marks the ledger, storage table, or GPU totals changed since the last switchover snapshot.
+    pub(super) fn note_change(&mut self) {
+        self.ledger_version = self.ledger_version.wrapping_add(1);
+    }
+
+    /// Inserts a host-region part outside the ledger's storage namespace ([`PARTS`] and up).
+    pub(super) fn alloc_part(&mut self, backing: Backing) -> StorageId {
+        let storage = self.next_part;
+        self.next_part += 1;
+        self.note_change();
+        self.storages.insert(storage, backing);
+        storage
+    }
+
+    /// Records the latest reported total capacity for `gpu` and bumps the ledger version.
+    pub(super) fn record_total(&mut self, gpu: [u8; 16], total: u64) {
+        self.totals.insert(gpu, total);
+        self.note_change();
+    }
+
+    /// Resolves outbound storage attachments into borrowed descriptors in order.
+    pub(super) fn resolve_attachments(&self, attachments: &[Attachment]) -> Vec<BorrowedFd<'_>> {
+        attachments
+            .iter()
+            .filter_map(|attachment| match attachment {
+                Attachment::Storage(storage) => self
+                    .storages
+                    .get(storage)
+                    .map(|entry| entry.descriptor.as_fd()),
+            })
+            .collect()
+    }
 }
 
 /// What the ledger's numbers stand for, interned as the server first sees each name; carried
@@ -471,15 +564,15 @@ impl Server {
     /// what is left for the request that fed it: its response, or the allocations and copies it
     /// performs itself ([`Answer`]).
     pub(super) fn take(&mut self, input: Input) -> Answer {
-        self.note_ledger_change();
+        self.store.note_change();
         self.trace_input(&input);
-        self.ledger.take(input);
+        self.store.ledger.take(input);
         // The quotas' storages are recounted before any output is carried out: carrying one out
         // may feed the ledger an input of its own, and answer from the quotas.
         self.count_changes();
         // Every output of this input is drained before any is carried out: carrying one out
         // may feed the ledger an input of its own, whose outputs follow these.
-        let outputs = machine::drain(&mut self.ledger);
+        let outputs = machine::drain(&mut self.store.ledger);
         let mut answer = Answer::Taken;
         let mut moves = Vec::new();
         for output in outputs {
@@ -510,8 +603,8 @@ impl Server {
     /// Keeps `backing` for the ledger's storage `storage` and counts the storage again: its
     /// record states the KV cache segment it is for, which its quota entry names.
     pub(super) fn back(&mut self, storage: StorageId, backing: Backing) {
-        self.note_ledger_change();
-        self.storages.insert(storage, backing);
+        self.store.note_change();
+        self.store.storages.insert(storage, backing);
         self.count(storage);
     }
 
@@ -569,18 +662,18 @@ impl Server {
     /// [`SegmentIndex`]: super::holders::SegmentIndex
     pub(super) fn segment_holders(&mut self, deployment: &str) -> SegmentHolders {
         let mut live = self.sessions.session_epochs(deployment);
-        let deployment_id = self.names.deployment_id(deployment);
-        if let Some(state) = self.ledger.deployment(deployment_id) {
+        let deployment_id = self.store.names.deployment_id(deployment);
+        if let Some(state) = self.store.ledger.deployment(deployment_id) {
             live.extend(state.epochs.iter().copied());
         }
-        SegmentHolders::new(live, deployment_id, Arc::clone(&self.tally.segments))
+        SegmentHolders::new(live, deployment_id, Arc::clone(&self.store.tally.segments))
     }
 
     /// Starts the fence of process `kill` names: it is killed with its process group, and its
     /// fence ends once it exited and left every GPU it held storage on ([`super::shoot`]).
     fn fence(&mut self, kill: Kill) {
         let proc_id = kill.proc_id();
-        let Some((pid, pidfd)) = self.peers.get(&proc_id).cloned() else {
+        let Some((pid, pidfd)) = self.connections.peers.get(&proc_id).cloned() else {
             // Every process the ledger knows connected on the host with its pidfd: one the
             // server cannot name is one whose leaving it cannot tell.
             tracing::error!(proc_id, "a process to fence has no pidfd");
@@ -595,22 +688,22 @@ impl Server {
     /// writes, holds in standby or wrote, and of the allocations it was granted and not put.
     fn gpus_held_by(&self, proc_id: ProcId) -> Vec<[u8; 16]> {
         let mut gpus = BTreeSet::new();
-        for ((_, location), tensor) in self.ledger.list_tensors() {
+        for ((_, location), tensor) in self.store.ledger.list_tensors() {
             let holds = tensor.writer == Some(proc_id)
                 || tensor.standby.contains(&proc_id)
                 || tensor.wrote.contains(&proc_id);
-            if holds && let Some(gpu) = self.names.gpu(*location) {
+            if holds && let Some(gpu) = self.store.names.gpu(*location) {
                 gpus.insert(gpu);
             }
         }
-        for (_, storage) in self.ledger.list_storages() {
+        for (_, storage) in self.store.ledger.list_storages() {
             let held = matches!(
                 storage.state,
                 StorageState::Allocating(StorageHolder::Proc(holder))
                     | StorageState::Allocated(StorageHolder::Proc(holder))
                     if holder == proc_id
             );
-            if held && let Some(gpu) = self.names.gpu(storage.location) {
+            if held && let Some(gpu) = self.store.names.gpu(storage.location) {
                 gpus.insert(gpu);
             }
         }
@@ -623,7 +716,7 @@ impl Server {
     fn close_session(&mut self, close: Close) {
         let (deployment, epoch, generation) = close.session();
         let engine = (
-            self.names.deployment(deployment).to_owned(),
+            self.store.names.deployment(deployment).to_owned(),
             epoch,
             generation,
         );
@@ -634,7 +727,7 @@ impl Server {
         }
         let mut processes = Vec::new();
         for proc_id in close.procs().iter().chain([&close.head()]) {
-            if let Some((pid, pidfd)) = self.peers.get(proc_id) {
+            if let Some((pid, pidfd)) = self.connections.peers.get(proc_id) {
                 processes.push((*pid, std::sync::Arc::clone(pidfd)));
             }
         }
@@ -647,7 +740,7 @@ impl Server {
         let gpus: Vec<[u8; 16]> = close
             .locations()
             .iter()
-            .filter_map(|location| self.names.gpu(*location))
+            .filter_map(|location| self.store.names.gpu(*location))
             .collect();
         tracing::info!(
             deployment = engine.0,
@@ -670,7 +763,7 @@ impl Server {
                 super::shoot::Ended::Follow(close) => {
                     let (deployment, epoch, generation) = close.session();
                     let engine = (
-                        self.names.deployment(deployment).to_owned(),
+                        self.store.names.deployment(deployment).to_owned(),
                         epoch,
                         generation,
                     );
@@ -691,10 +784,7 @@ impl Server {
     /// no connection and no ledger record names.
     pub(super) fn prune(&mut self) {
         self.report(Input::Prune);
-        let clients = &self.clients;
-        let ledger = &self.ledger;
-        self.peers
-            .retain(|id, _| clients.contains_key(id) || ledger.proc(*id).is_some());
+        self.connections.prune_peers(&self.store.ledger);
     }
 
     /// Sets the whole-device room of `gpu` to `bytes` (`Input::Calibrate`): accepted once per GPU
@@ -706,7 +796,7 @@ impl Server {
     /// counted usage already exceeds `bytes`.
     pub fn calibrate_gpu(&mut self, gpu: [u8; 16], bytes: u64) -> Result<(), (ErrorKind, String)> {
         let what = format!("calibrating GPU {}", ::storage::protocol::gpu_name(&gpu));
-        let location = self.names.location_id(Location::Device { gpu })?;
+        let location = self.store.names.location_id(Location::Device { gpu })?;
         match self.take(Input::Calibrate {
             gpu: location,
             bytes,
@@ -724,16 +814,17 @@ impl Server {
     /// What the ledger counts on `gpu` across every deployment and the Transfer Server, and its
     /// calibrated room, if the server has seen `gpu`.
     pub fn device_usage(&self, gpu: [u8; 16]) -> Option<hlse_core::device_storage::Device> {
-        let location = self.names.find_gpu(&gpu)?;
-        Some(self.ledger.device(location))
+        let location = self.store.names.find_gpu(&gpu)?;
+        Some(self.store.ledger.device(location))
     }
 
     /// Whether `token` is the claim token of `deployment`'s current claim: a worker's request
     /// reaches the deployment's storage, its quota and its Transfer Server only under it.
     pub(super) fn claimed_by(&self, deployment: &str, claim: ::storage::protocol::Claim) -> bool {
-        self.names
+        self.store
+            .names
             .find_deployment(deployment)
-            .and_then(|id| self.ledger.deployment(id))
+            .and_then(|id| self.store.ledger.deployment(id))
             .is_some_and(|entry| entry.claim > 0 && entry.secret == token(claim))
     }
 
@@ -742,26 +833,32 @@ impl Server {
     /// tensors such an epoch published to its own processes alone; a deployment the ledger does
     /// not know has no private epoch.
     pub(super) fn private_epoch(&self, deployment: DeploymentId, epoch: u64) -> bool {
-        self.ledger.deployment(deployment).is_some_and(|entry| {
-            (entry.epochs.contains(&epoch) && !entry.published.contains(&epoch))
-                || entry.discarded.contains(&epoch)
-        })
+        self.store
+            .ledger
+            .deployment(deployment)
+            .is_some_and(|entry| {
+                (entry.epochs.contains(&epoch) && !entry.published.contains(&epoch))
+                    || entry.discarded.contains(&epoch)
+            })
     }
 
     /// Whether the head connection `head` holds `deployment`'s current claim on this host.
     pub(super) fn claim_held_by(&self, deployment: &str, head: crate::ClientId) -> bool {
-        self.names
+        self.store
+            .names
             .find_deployment(deployment)
-            .and_then(|id| self.ledger.deployment(id))
+            .and_then(|id| self.store.ledger.deployment(id))
             .is_some_and(|entry| entry.claim > 0 && entry.head == Some(head))
     }
 
     /// The deployment of the worker `id`, as the ledger knows it.
     pub(super) fn deployment_of_proc(&self, id: crate::ClientId) -> String {
-        self.ledger
+        self.store
+            .ledger
             .proc(id)
             .map(|process| {
-                self.names
+                self.store
+                    .names
                     .deployment(process.identity.deployment)
                     .to_owned()
             })
@@ -776,9 +873,10 @@ impl Server {
         epoch: u64,
         claim: ::storage::protocol::Claim,
     ) -> bool {
-        self.names
+        self.store
+            .names
             .find_deployment(deployment)
-            .and_then(|id| self.ledger.deployment(id))
+            .and_then(|id| self.store.ledger.deployment(id))
             .is_some_and(|entry| {
                 entry.claim > 0 && entry.secret == token(claim) && entry.epochs.contains(&epoch)
             })
@@ -792,18 +890,19 @@ impl Server {
         key: &Key,
         at: &[Location],
     ) -> Vec<Copy> {
-        let Some(deployment) = self.names.find_deployment(deployment) else {
+        let Some(deployment) = self.store.names.find_deployment(deployment) else {
             return Vec::new();
         };
-        self.ledger
+        self.store
+            .ledger
             .copies(*key)
             .into_iter()
             .filter_map(|location| {
-                let named = self.names.location(location)?;
+                let named = self.store.names.location(location)?;
                 if !at.is_empty() && !at.contains(&named) {
                     return None;
                 }
-                let tensor = self.ledger.tensor(*key, location)?;
+                let tensor = self.store.ledger.tensor(*key, location)?;
                 tensor
                     .retainers
                     .iter()
@@ -823,11 +922,15 @@ impl Server {
     /// Read-only tensors are immutable, so a storage of read-only tensors alone is mapped
     /// read-only.
     pub(super) fn holds_exclusive(&self, storage: StorageId) -> bool {
-        self.ledger.storage_tensors(storage).any(|(key, location)| {
-            self.ledger
-                .tensor(*key, *location)
-                .is_some_and(|tensor| tensor.access == TensorAccess::Private)
-        })
+        self.store
+            .ledger
+            .storage_tensors(storage)
+            .any(|(key, location)| {
+                self.store
+                    .ledger
+                    .tensor(*key, *location)
+                    .is_some_and(|tensor| tensor.access == TensorAccess::Private)
+            })
     }
 }
 

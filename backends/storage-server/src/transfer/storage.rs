@@ -263,14 +263,39 @@ impl Mapping {
         self.readers().contains(&reader)
     }
 
-    /// The address of byte 0 of a host allocation in this process, for the
-    /// CPU's copies and NIXL.
-    pub(super) fn host_address(&self) -> Result<u64, String> {
+    fn host_map(&self) -> Result<&HostMap, String> {
         let host = self.host.get_or_init(|| {
             HostMap::new(&self.descriptor, self.length()?, self.writable)
                 .map_err(|error| format!("mapping host storage: {error}"))
         });
-        host.as_ref().map(HostMap::address).map_err(Clone::clone)
+        host.as_ref().map_err(Clone::clone)
+    }
+
+    /// The address of byte 0 of a host allocation in this process, for the CPU's copies and NIXL.
+    pub(super) fn host_address(&self) -> Result<u64, String> {
+        Ok(self.host_map()?.address())
+    }
+
+    /// Bounds- and permission-checked host pointer for `[offset, offset + bytes)` inside this host
+    /// allocation, used before every CPU `ptr::copy` / `ptr::copy_nonoverlapping`.
+    pub(super) fn host_ptr(&self, offset: u64, bytes: u64, write: bool) -> Result<*mut u8, String> {
+        if write && !self.writable {
+            return Err("refusing to write through a read-only host allocation".into());
+        }
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| "a host copy range overflows".to_owned())?;
+        if end > self.bytes {
+            return Err(format!(
+                "a host copy range [{offset}, {end}) exceeds the allocation's {} bytes",
+                self.bytes
+            ));
+        }
+        let offset = usize::try_from(offset)
+            .map_err(|_| "a host copy offset exceeds the address space".to_owned())?;
+        let bytes = usize::try_from(bytes)
+            .map_err(|_| "a host copy length exceeds the address space".to_owned())?;
+        self.host_map()?.ptr_at(offset, bytes)
     }
 
     /// The host NUMA node a host allocation lies on: the node of its first
@@ -419,6 +444,9 @@ impl HostMap {
 
         let size = usize::try_from(rustix::fs::fstat(descriptor)?.st_size)
             .map_err(|_| io::Error::other("a memfd's size is negative"))?;
+        if size == 0 {
+            return Err(io::Error::other("a host storage memfd cannot be empty"));
+        }
         if size < bytes {
             return Err(io::Error::other(format!(
                 "a memfd of {size} bytes holds no allocation of {bytes} bytes"
@@ -447,6 +475,23 @@ impl HostMap {
 
     pub(super) fn address(&self) -> u64 {
         self.address as u64
+    }
+
+    /// Returns a pointer to `offset` after validating `[offset, offset + bytes)` lies within the
+    /// mapped memfd length.
+    pub(super) fn ptr_at(&self, offset: usize, bytes: usize) -> Result<*mut u8, String> {
+        let end = offset
+            .checked_add(bytes)
+            .ok_or_else(|| "a host mapping range overflows".to_owned())?;
+        if end > self.bytes {
+            return Err(format!(
+                "a host mapping range [{offset}, {end}) exceeds the mapping's {} bytes",
+                self.bytes
+            ));
+        }
+        // SAFETY: `offset <= end <= self.bytes`, so adding `offset` stays within the `mmap`
+        // allocation (or one-past-the-end when `bytes == 0`).
+        Ok(unsafe { self.address.cast::<u8>().add(offset) })
     }
 }
 
@@ -489,5 +534,39 @@ mod tests {
         let mut woken = [0_u8; 8];
         assert_eq!(rustix::io::read(&reader, &mut woken).unwrap(), 2);
         drop(other);
+    }
+
+    #[test]
+    fn host_ptr_rejects_out_of_bounds_overflow_and_readonly_writes() {
+        let (fd, _) = crate::memory::shared_memory("test-host-ptr", 4096, None, false).unwrap();
+        let gpus = Gpus::of(&[]).unwrap();
+        let readonly = Mapping::new(
+            LinkEnd::Host,
+            4096,
+            false,
+            fd,
+            &gpus,
+            Arc::new(|_| {}),
+            None,
+        );
+
+        assert!(readonly.host_ptr(0, 4096, false).is_ok());
+        assert!(readonly.host_ptr(0, 1, true).is_err());
+        assert!(readonly.host_ptr(4096, 1, false).is_err());
+        assert!(readonly.host_ptr(u64::MAX, 1, false).is_err());
+
+        let (fd_rw, _) =
+            crate::memory::shared_memory("test-host-ptr-rw", 4096, None, false).unwrap();
+        let writable = Mapping::new(
+            LinkEnd::Host,
+            4096,
+            true,
+            fd_rw,
+            &gpus,
+            Arc::new(|_| {}),
+            None,
+        );
+        assert!(writable.host_ptr(1024, 3072, true).is_ok());
+        assert!(writable.host_ptr(1024, 3073, true).is_err());
     }
 }

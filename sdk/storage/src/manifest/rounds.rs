@@ -309,7 +309,7 @@ fn split(copy: Copy, bytes: u64) -> (Option<Copy>, Copy) {
 }
 
 /// Schedules contiguous transfer [`TransferSpan`]s across local GPUs into permutation [`Rounds`]
-/// using the same Birkhoff-von Neumann decomposition as [`schedule`], so multi-GPU conversion
+/// using the same Birkhoff-von Neumann decomposition as `schedule`, so multi-GPU conversion
 /// waves do not contend at shared NVLink ingress/egress ports.
 pub fn schedule_spans(
     spans: Vec<TransferSpan>,
