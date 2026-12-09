@@ -13,9 +13,64 @@
 
 mod common;
 
-use common::{Embedded, difference, image_cases};
+use common::{Embedded, cases, difference};
 use media::probe::{ImageFacts, probe_image, readable};
 use media::{Error, ImageTransform, read_image};
+
+/// The image case `$name`: its media file `$media` and its expected RGB24 rows
+/// `$name.out`.
+macro_rules! image_case {
+    ($name:literal, $media:literal) => {
+        (
+            $name,
+            include_bytes!(concat!("fixtures/read/images/", $media)).as_slice(),
+            include_bytes!(concat!("fixtures/read/images/", $name, ".out")).as_slice(),
+        )
+    };
+}
+
+const IMAGE_MANIFEST: &str = include_str!("fixtures/read/images/cases.txt");
+const IMAGES: &[Embedded] = &[
+    image_case!("pattern", "pattern.png"),
+    image_case!("crop", "crop.png"),
+    image_case!("same", "same.png"),
+    image_case!("rotated", "rotated.jpeg"),
+    image_case!("upside", "upside.jpeg"),
+    image_case!("mirrored", "mirrored.jpeg"),
+];
+
+/// An image case: its media, the transform it is read with, the per-channel
+/// bound of a lossy decoder (zero for a lossless one) and Pillow's rows.
+struct ImageCase {
+    name: &'static str,
+    media: &'static [u8],
+    transform: ImageTransform,
+    tolerance: u8,
+    expected: &'static [u8],
+}
+
+/// The image cases of the manifest:
+/// `name file resized_w resized_h left top width height tolerance`.
+fn image_cases() -> Vec<ImageCase> {
+    cases(IMAGE_MANIFEST, IMAGES)
+        .into_iter()
+        .map(|((name, media, expected), values)| ImageCase {
+            name,
+            media,
+            transform: ImageTransform {
+                resized: (values[0] as u32, values[1] as u32),
+                window: (
+                    values[2] as u32,
+                    values[3] as u32,
+                    values[4] as u32,
+                    values[5] as u32,
+                ),
+            },
+            tolerance: values[6] as u8,
+            expected,
+        })
+        .collect()
+}
 
 /// The PNG container case `$name` under `fixtures/read/images/png/`: its PNG
 /// file and the expected RGB24 rows, `[height, width, 3]` (`$name.in`).

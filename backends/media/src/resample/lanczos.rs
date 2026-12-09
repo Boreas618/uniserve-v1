@@ -126,23 +126,19 @@ fn quantize(weight: f64) -> i32 {
 
 /// Applies one axis' filter to 8-bit samples.
 ///
-/// `horizontal` resamples each row of an `input_width`-wide image into
-/// `output_width`; otherwise each column of an `input_height`-tall image into
-/// `output_height`. `channels` samples are interleaved per position.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one pass needs both extents, the channel count and the axis"
-)]
+/// `horizontal` resamples each row of an `input.0`-wide image into
+/// `output.0`; otherwise each column of an `input.1`-tall image into
+/// `output.1`. `channels` samples are interleaved per position.
 fn pass(
     filter: &Filter,
     source: &[u8],
-    input_width: usize,
-    input_height: usize,
-    output_width: usize,
-    output_height: usize,
+    input: (usize, usize),
+    output: (usize, usize),
     channels: usize,
     horizontal: bool,
 ) -> Vec<u8> {
+    let (input_width, input_height) = input;
+    let (output_width, output_height) = output;
     if horizontal {
         let mut out = vec![0u8; output_width * input_height * channels];
         over_rows(&mut out, output_width * channels, |row, out_row| {
@@ -276,10 +272,8 @@ pub(super) fn lanczos_resize(
         pass(
             &filter(width, out_width)?,
             source,
-            width,
-            height,
-            out_width,
-            height,
+            (width, height),
+            (out_width, height),
             3,
             true,
         )
@@ -290,10 +284,8 @@ pub(super) fn lanczos_resize(
         Ok(pass(
             &filter(height, out_height)?,
             &horizontal,
-            out_width,
-            height,
-            out_width,
-            out_height,
+            (out_width, height),
+            (out_width, out_height),
             3,
             false,
         ))
