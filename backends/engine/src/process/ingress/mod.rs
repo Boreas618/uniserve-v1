@@ -8,7 +8,7 @@ pub(in crate::process) mod router;
 pub(in crate::process) mod video;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, bail};
 use proto::request::{ArtifactMedia, RequestId, wire};
@@ -33,6 +33,49 @@ enum FormatSession {
     Video(Box<handlers::VideoSession>),
 }
 
+/// Lock-free bounded channel of idle `HandlerHost` instances belonging to one program epoch.
+///
+/// Swapping the active `Arc<PoolSlot>` inside an `RwLock` lets concurrent `WorkPool` checkouts
+/// share read access and pop/return hosts via lock-free MPMC channel operations without ever
+/// serializing behind an exclusive `Mutex` or reallocating a `Vec` under a lock.
+struct PoolSlot {
+    epoch: u64,
+    tx: crossbeam_channel::Sender<handlers::HandlerHost>,
+    rx: crossbeam_channel::Receiver<handlers::HandlerHost>,
+}
+
+impl PoolSlot {
+    fn new(epoch: u64, capacity: usize, initial: Vec<handlers::HandlerHost>) -> Arc<Self> {
+        let cap = capacity.max(initial.len()).max(1);
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        for host in initial {
+            if let Err(full) = tx.try_send(host) {
+                crate::reaper::reap(full.into_inner());
+            }
+        }
+        Arc::new(Self { epoch, tx, rx })
+    }
+
+    fn drain(&self) -> Vec<handlers::HandlerHost> {
+        let mut drained = Vec::new();
+        while let Ok(host) = self.rx.try_recv() {
+            drained.push(host);
+        }
+        drained
+    }
+}
+
+/// Acquires a read guard matching [`service::lock`]'s poison-panic contract.
+fn read_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|_| panic!("a lock is poisoned"))
+}
+
+/// Acquires a write guard matching [`service::lock`]'s poison-panic contract.
+fn write_lock<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    lock.write()
+        .unwrap_or_else(|_| panic!("a lock is poisoned"))
+}
+
 /// Pool of engine-hosted wasm protocol `HandlerHost` instances, split into:
 /// - a pooled set for concurrent inference `HandleBytes` / `FormatEvents` calls,
 /// - a pooled set of [`QUERY_POOL_THREADS`] for `/admin/query` statements, and
@@ -47,16 +90,19 @@ enum FormatSession {
 /// update replaced may still come back (or be built for a request accepted before the update)
 /// after the update, and its faults are not the new program's.
 pub(in crate::process) struct HandlerPool {
-    pool: std::sync::Mutex<Vec<handlers::HandlerHost>>,
-    queries: std::sync::Mutex<Vec<handlers::HandlerHost>>,
+    pool: std::sync::RwLock<Arc<PoolSlot>>,
+    queries: std::sync::RwLock<Arc<PoolSlot>>,
     admin: std::sync::Mutex<Option<handlers::HandlerHost>>,
     epoch: AtomicU64,
+    /// Fast-path guard avoiding any lock acquisition in `disable_faulted` when no handler has
+    /// faulted in the current program epoch.
+    has_disabled: AtomicBool,
     /// Each key whose deployment handler faulted in an instance of the current epoch, with the
     /// deployment module of that instance.
     disabled: std::sync::Mutex<Vec<(registry::Module, String)>>,
     store: Arc<crate::stats::Store>,
     egress: Arc<dyn registry::Egress>,
-    probing: std::sync::Mutex<Option<Arc<crate::probes::Probing>>>,
+    probing: std::sync::RwLock<Option<Arc<crate::probes::Probing>>>,
 }
 
 impl HandlerPool {
@@ -65,24 +111,25 @@ impl HandlerPool {
         egress: Arc<dyn registry::Egress>,
     ) -> Self {
         Self {
-            pool: std::sync::Mutex::new(Vec::new()),
-            queries: std::sync::Mutex::new(Vec::new()),
+            pool: std::sync::RwLock::new(PoolSlot::new(0, WORK_POOL_THREADS, Vec::new())),
+            queries: std::sync::RwLock::new(PoolSlot::new(0, QUERY_POOL_THREADS, Vec::new())),
             admin: std::sync::Mutex::new(None),
             epoch: AtomicU64::new(0),
+            has_disabled: AtomicBool::new(false),
             disabled: std::sync::Mutex::new(Vec::new()),
             store,
             egress,
-            probing: std::sync::Mutex::new(None),
+            probing: std::sync::RwLock::new(None),
         }
     }
 
     pub(in crate::process) fn set_probing(&self, probing: Option<Arc<crate::probes::Probing>>) {
-        *service::lock(&self.probing) = probing;
+        *write_lock(&self.probing) = probing;
         self.reset();
     }
 
     fn probing(&self) -> Option<Arc<crate::probes::Probing>> {
-        service::lock(&self.probing).clone()
+        read_lock(&self.probing).clone()
     }
 
     /// Invalidates all cached handler instances (inference, query, and admin) after a package or
@@ -94,24 +141,44 @@ impl HandlerPool {
 
     /// Serves the next calls with `hosts`, instances of a program's modules prepared beside
     /// serving, in place of every cached instance across inference, `/admin/query`, and admin
-    /// slots: a host checked out before is dropped when it returns ([`PooledHandler`]).
-    /// All replaced instances are reaped asynchronously outside locks (`crate::reaper`).
+    /// slots: a host checked out before is dropped asynchronously when it returns
+    /// ([`PooledHandler`]). All replaced instances are reaped asynchronously outside locks
+    /// (`crate::reaper`).
     pub(in crate::process) fn install(&self, hosts: Vec<handlers::HandlerHost>) {
         self.replace_all(hosts);
     }
 
     fn replace_all(&self, hosts: Vec<handlers::HandlerHost>) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        let replaced_pool = std::mem::replace(&mut *service::lock(&self.pool), hosts);
-        let replaced_queries = std::mem::take(&mut *service::lock(&self.queries));
+        let next_epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let next_pool = PoolSlot::new(next_epoch, WORK_POOL_THREADS, hosts);
+        let next_queries = PoolSlot::new(next_epoch, QUERY_POOL_THREADS, Vec::new());
+
+        let old_pool = std::mem::replace(&mut *write_lock(&self.pool), next_pool);
+        let old_queries = std::mem::replace(&mut *write_lock(&self.queries), next_queries);
         let replaced_admin = service::lock(&self.admin).take();
-        service::lock(&self.disabled).clear();
-        crate::reaper::reap((replaced_pool, replaced_queries, replaced_admin));
+        {
+            let mut disabled = service::lock(&self.disabled);
+            disabled.clear();
+            self.has_disabled.store(false, Ordering::Release);
+        }
+
+        let replaced_pool = old_pool.drain();
+        let replaced_queries = old_queries.drain();
+        crate::reaper::reap((
+            replaced_pool,
+            replaced_queries,
+            replaced_admin,
+            old_pool,
+            old_queries,
+        ));
     }
 
     /// Disables in `host` every deployment handler that faulted in another instance of its
     /// deployment module.
     fn disable_faulted(&self, host: &mut handlers::HandlerHost) {
+        if !self.has_disabled.load(Ordering::Acquire) {
+            return;
+        }
         let Some(module) = host.deployment().cloned() else {
             return;
         };
@@ -128,6 +195,10 @@ impl HandlerPool {
     /// Learns the deployment handlers `host`, checked out in `epoch`, disabled: an instance
     /// checked out before the current program's instances replaced the pool teaches nothing.
     fn learn_disabled(&self, epoch: u64, host: &handlers::HandlerHost) {
+        let mut faulted_keys = host.disabled().peekable();
+        if faulted_keys.peek().is_none() {
+            return;
+        }
         let Some(module) = host.deployment() else {
             return;
         };
@@ -135,12 +206,13 @@ impl HandlerPool {
         if self.epoch.load(Ordering::Acquire) != epoch {
             return;
         }
-        for key in host.disabled() {
+        for key in faulted_keys {
             let known = disabled
                 .iter()
                 .any(|(faulted, known)| known == key && faulted.same_bytes(module));
             if !known {
                 disabled.push((module.clone(), key.to_owned()));
+                self.has_disabled.store(true, Ordering::Release);
             }
         }
     }
@@ -148,7 +220,7 @@ impl HandlerPool {
     /// The instances idle in the pool: how many calls ran at once lately, which a program
     /// update prepares as many instances for.
     pub(in crate::process) fn idle(&self) -> usize {
-        service::lock(&self.pool).len()
+        read_lock(&self.pool).rx.len()
     }
 
     fn build(
@@ -181,7 +253,7 @@ impl HandlerPool {
         package: Option<&proto::config::Package>,
         context: handlers::HandlerContext,
     ) -> Result<PooledHandler<'_>> {
-        self.checkout_from(&self.pool, WORK_POOL_THREADS, builtins, package, context)
+        self.checkout_from(&self.pool, builtins, package, context)
     }
 
     /// Checks out a `HandlerHost` of the statements' pool (creating one on demand if none are
@@ -192,39 +264,29 @@ impl HandlerPool {
         package: Option<&proto::config::Package>,
         context: handlers::HandlerContext,
     ) -> Result<PooledHandler<'_>> {
-        self.checkout_from(
-            &self.queries,
-            QUERY_POOL_THREADS,
-            builtins,
-            package,
-            context,
-        )
+        self.checkout_from(&self.queries, builtins, package, context)
     }
 
-    /// Checks out a `HandlerHost` of `hosts`, which keeps `capacity` idle ones at most.
+    /// Checks out a `HandlerHost` from the lock-free `PoolSlot` behind `slot_lock`.
     fn checkout_from<'a>(
         &'a self,
-        hosts: &'a std::sync::Mutex<Vec<handlers::HandlerHost>>,
-        capacity: usize,
+        slot_lock: &std::sync::RwLock<Arc<PoolSlot>>,
         builtins: &proto::config::Package,
         package: Option<&proto::config::Package>,
         context: handlers::HandlerContext,
     ) -> Result<PooledHandler<'a>> {
-        let epoch = self.epoch.load(Ordering::Acquire);
-        let existing = service::lock(hosts).pop();
-        let mut host = match existing {
-            Some(host) => {
+        let slot = Arc::clone(&*read_lock(slot_lock));
+        let mut host = match slot.rx.try_recv() {
+            Ok(host) => {
                 host.set_context(context);
                 host
             }
-            None => self.build(builtins, package, context)?,
+            Err(_) => self.build(builtins, package, context)?,
         };
         self.disable_faulted(&mut host);
         Ok(PooledHandler {
             pool: self,
-            hosts,
-            capacity,
-            epoch,
+            slot,
             host: Some(host),
         })
     }
@@ -254,8 +316,10 @@ impl HandlerPool {
         match result {
             Ok(value) => Ok(value),
             Err(err) => {
-                if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_)) {
-                    *guard = None;
+                if matches!(err, registry::Error::Fault(_) | registry::Error::Ended(_))
+                    && let Some(faulted) = guard.take()
+                {
+                    crate::reaper::reap(faulted);
                 }
                 Err(anyhow::anyhow!("{err}"))
             }
@@ -267,10 +331,8 @@ impl HandlerPool {
 /// discarded after a wasm fault or invalidated by a generation change.
 pub(in crate::process) struct PooledHandler<'a> {
     pool: &'a HandlerPool,
-    /// The set the host returns to, which keeps `capacity` idle hosts at most.
-    hosts: &'a std::sync::Mutex<Vec<handlers::HandlerHost>>,
-    capacity: usize,
-    epoch: u64,
+    /// The lock-free slot this host was checked out from.
+    slot: Arc<PoolSlot>,
     host: Option<handlers::HandlerHost>,
 }
 
@@ -286,11 +348,12 @@ impl PooledHandler<'_> {
             .ok_or_else(|| anyhow::anyhow!("the pooled handler host was already given back"))
     }
 
-    /// Drops the instance after a fault its fallback did not answer; the handlers it disabled
-    /// stay disabled in the others.
+    /// Drops the instance asynchronously after a fault its fallback did not answer; the handlers
+    /// it disabled stay disabled in the others.
     fn discard(&mut self) {
         if let Some(host) = self.host.take() {
-            self.pool.learn_disabled(self.epoch, &host);
+            self.pool.learn_disabled(self.slot.epoch, &host);
+            crate::reaper::reap(host);
         }
     }
 }
@@ -300,13 +363,23 @@ impl Drop for PooledHandler<'_> {
         let Some(host) = self.host.take() else {
             return;
         };
-        self.pool.learn_disabled(self.epoch, &host);
-        if self.pool.epoch.load(Ordering::Acquire) != self.epoch {
+        self.pool.learn_disabled(self.slot.epoch, &host);
+        if self.pool.epoch.load(Ordering::Acquire) != self.slot.epoch {
+            crate::reaper::reap(host);
             return;
         }
-        let mut hosts = service::lock(self.hosts);
-        if self.pool.epoch.load(Ordering::Acquire) == self.epoch && hosts.len() < self.capacity {
-            hosts.push(host);
+        if let Err(full) = self.slot.tx.try_send(host) {
+            crate::reaper::reap(full.into_inner());
+            return;
+        }
+        // If `replace_all` advanced the epoch concurrently with `try_send`, drain the stale slot
+        // and hand its hosts to the asynchronous reaper so no serving thread synchronously drops
+        // Wasmtime stores.
+        if self.pool.epoch.load(Ordering::Acquire) != self.slot.epoch {
+            let stale = self.slot.drain();
+            if !stale.is_empty() {
+                crate::reaper::reap(stale);
+            }
         }
     }
 }
@@ -1531,13 +1604,57 @@ mod tests {
         let query_host = pool
             .build(&builtins, None, handlers::HandlerContext::default())
             .expect("building builtins handler host");
-        service::lock(&pool.queries).push(query_host);
-        assert_eq!(service::lock(&pool.queries).len(), 1);
+        read_lock(&pool.queries)
+            .tx
+            .try_send(query_host)
+            .expect("seeding query pool slot");
+        assert_eq!(read_lock(&pool.queries).rx.len(), 1);
 
         pool.install(Vec::new());
         assert!(
-            service::lock(&pool.queries).is_empty(),
+            read_lock(&pool.queries).rx.is_empty(),
             "HandlerPool::install must clear cached query handler instances"
+        );
+    }
+
+    /// Concurrent `HandlerPool::checkout` + `Drop` return healthy hosts to the lock-free slot,
+    /// while hosts checked out before `HandlerPool::install` never re-enter the newly installed
+    /// epoch's slot.
+    #[test]
+    fn handler_pool_reuses_lock_free_slot_and_discards_stale_epoch_returns() {
+        let pool = HandlerPool::new(
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        );
+        let builtins = testkit::serving::launch().engine_config.builtins;
+        let seeded = pool
+            .build(&builtins, None, handlers::HandlerContext::default())
+            .expect("building seeded handler host");
+        pool.install(vec![seeded]);
+        assert_eq!(pool.idle(), 1);
+
+        // Checking out pops the seeded host; dropping returns it to the same epoch's slot.
+        {
+            let checked = pool
+                .checkout(&builtins, None, handlers::HandlerContext::default())
+                .expect("checkout seeded host");
+            assert_eq!(pool.idle(), 0);
+            drop(checked);
+        }
+        assert_eq!(pool.idle(), 1);
+
+        // Checking out, swapping via `install`, then dropping the old handle must not leak the
+        // stale-epoch host into the fresh slot.
+        let stale = pool
+            .checkout(&builtins, None, handlers::HandlerContext::default())
+            .expect("checkout before install");
+        pool.install(Vec::new());
+        assert_eq!(pool.idle(), 0);
+        drop(stale);
+        assert_eq!(
+            pool.idle(),
+            0,
+            "returning a stale-epoch handler must not enter the new slot"
         );
     }
 

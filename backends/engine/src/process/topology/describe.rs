@@ -61,7 +61,7 @@ pub fn describe(describing: &Describing) -> Result<Description> {
             .flat_map(manifest::stated_fingerprints)
             .collect();
         phases.ended("fingerprints");
-        let (retained, read_phases) = reading
+        let (retained_state, read_phases) = reading
             .join()
             .unwrap_or_else(|_| Err(anyhow!("reading the host's retained weights panicked")))?;
         phases.ended("joined");
@@ -72,9 +72,9 @@ pub fn describe(describing: &Describing) -> Result<Description> {
             seconds: vec![vec![0.0; devices.len()]; rows],
             devices,
         };
-        let sources = retained
+        let sources = retained_state
             .as_ref()
-            .and_then(|retained| retained.sources(&fingerprints));
+            .and_then(|(_, retained)| retained.sources(&fingerprints));
         // The ranks' storages move into the request below; the fingerprints that borrow them
         // end here.
         drop(fingerprints);
@@ -82,7 +82,7 @@ pub fn describe(describing: &Describing) -> Result<Description> {
         let Some(sources) = sources else {
             tracing::info!("no epoch of this host retains weights the target reads");
             phases.log(began, &read_phases);
-            release((retained, plan.ranks));
+            release((retained_state, plan.ranks, plan.records));
             return Ok(unplaced(plan.devices));
         };
 
@@ -119,8 +119,21 @@ pub fn describe(describing: &Describing) -> Result<Description> {
         let costs = Manifest::costs(&request)
             .map_err(|error| anyhow!("the costs of placing the target's ranks: {error}"));
         phases.ended("costs");
-        release((retained, request));
+        let verified = match (&costs, retained_state.as_ref()) {
+            (Ok(costs), Some((listing, retained))) => verify_placed_manifest(
+                &describing.launch.deployment,
+                listing,
+                retained,
+                &request,
+                &plan.records,
+                costs,
+            ),
+            _ => Ok(()),
+        };
+        phases.ended("manifest");
+        release((retained_state, request, plan.records));
         let costs = costs?;
+        verified?;
         phases.log(began, &read_phases);
         tracing::info!(
             devices = ?plan.devices,
@@ -133,6 +146,87 @@ pub fn describe(describing: &Describing) -> Result<Description> {
             seconds: costs.seconds,
         })
     })
+}
+
+/// Verifies the copy manifest for the target's exact post-placement GPU assignment BEFORE any
+/// target engine spawns or triggers `SwitchReclaim` on serving GPUs.
+///
+/// Mirrors both `placement::solve`'s placement rule and `derive::plan_host`'s exclusion of
+/// weights already retained on each target GPU so an invalid transfer plan (such as an
+/// `OverlappingWrite` on one DP replica) fails the entire epoch update cleanly in `describe`
+/// without evicting a single byte of serving KV cache.
+fn verify_placed_manifest(
+    deployment: &str,
+    listing: &storage::protocol::Listing,
+    retained: &Retained,
+    request: &Request,
+    records: &[Vec<storage::Key>],
+    costs: &storage::manifest::Costs,
+) -> Result<()> {
+    let rows = request.target.ranks.len();
+    if rows == 0 || request.gpus.len() != rows {
+        return Ok(());
+    }
+    let numbered: Vec<usize> = (0..rows).collect();
+    let solved = storage::manifest::place(costs)
+        .map_err(|error| anyhow!("solving placement for manifest verification: {error}"))?;
+    let (kept, held) = (costs.local_bytes(&numbered), costs.local_bytes(&solved));
+    let better = held > kept || (held == kept && costs.seconds(&solved) < costs.seconds(&numbered));
+    let placed = if better { solved } else { numbered };
+
+    let mut placed_ranks = Vec::with_capacity(rows);
+    for (rank_idx, rank) in request.target.ranks.iter().enumerate() {
+        let gpu = request.gpus[placed[rank_idx]];
+        let already = storage::manifest::weights::retained_on(listing, deployment, None, gpu);
+        let rank_records = records.get(rank_idx).map(Vec::as_slice).unwrap_or(&[]);
+        let storages: Vec<Storage> = rank
+            .storages
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| {
+                rank_records
+                    .get(idx)
+                    .is_none_or(|record| !already.contains(record))
+            })
+            .map(|(_, storage)| storage.clone())
+            .collect();
+        if !storages.is_empty() {
+            placed_ranks.push(Rank {
+                gpu: Some(gpu),
+                storages,
+            });
+        }
+    }
+    if placed_ranks.is_empty() {
+        return Ok(());
+    }
+
+    let fingerprints: Fingerprints = placed_ranks
+        .iter()
+        .flat_map(|rank| rank.storages.iter())
+        .flat_map(manifest::stated_fingerprints)
+        .collect();
+    let Some(sources) = retained.sources(&fingerprints) else {
+        return Ok(());
+    };
+    drop(fingerprints);
+
+    let verify_request = Request {
+        source: sources.epoch,
+        target: Epoch {
+            ranks: placed_ranks,
+        },
+        gpus: request.gpus.clone(),
+        links: sources.links,
+        ends: sources.ends,
+        task_ns: sources.task_ns,
+        pools: sources.pools,
+        rows: sources.rows,
+    };
+    Manifest::compute(&verify_request).map_err(|error| {
+        anyhow!("verifying the host's weights' copy manifest before spawn: {error}")
+    })?;
+    Ok(())
 }
 
 /// Frees `working`, a description's working state, on a thread of its own. It holds every field
@@ -156,6 +250,7 @@ fn release<T: Send + 'static>(working: T) {
 struct DescribePlan {
     devices: Vec<u32>,
     ranks: Vec<Vec<Storage>>,
+    records: Vec<Vec<storage::Key>>,
 }
 
 /// Opens the target's model on the meta device for each of the host's ranks, as a rank's start
@@ -194,7 +289,7 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
         );
     }
 
-    let ranks = std::thread::scope(|scope| {
+    let planned = std::thread::scope(|scope| {
         let planning: Vec<_> = runners
             .iter()
             .map(|runner| {
@@ -214,20 +309,29 @@ fn plan(describing: &Describing) -> Result<(DescribePlan, Phases)> {
             })
             .collect::<Result<Vec<_>>>()
     })?;
+    let (ranks, records): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
     phases.ended("ranks");
-    Ok((DescribePlan { devices, ranks }, phases))
+    Ok((
+        DescribePlan {
+            devices,
+            ranks,
+            records,
+        },
+        phases,
+    ))
 }
 
 /// The weights of `runner`'s rank as a load of them on its device asks for them, each once, as
-/// copy-manifest storages; a table the model writes after its load is no weight another epoch
-/// retains.
-fn rank_storages(runner: &ModelRunner) -> Result<Vec<Storage>> {
+/// copy-manifest storages alongside their retention record keys; a table the model writes after
+/// its load is no weight another epoch retains.
+fn rank_storages(runner: &ModelRunner) -> Result<(Vec<Storage>, Vec<storage::Key>)> {
     let planned = MetaWeights::new();
     runner
         .open_text(&planned, &runner.experts())
         .with_context(|| format!("opening rank {}'s model on the meta device", runner.rank()))?;
     let mut seen = BTreeSet::new();
     let mut storages = Vec::new();
+    let mut records = Vec::new();
     for (key, writable, _) in planned.into_loads() {
         let record = storage_key(&key);
         if writable || !seen.insert(record) {
@@ -237,16 +341,20 @@ fn rank_storages(runner: &ModelRunner) -> Result<Vec<Storage>> {
         // whatever its GPU holds, so no GPU holds bytes of it a placement keeps.
         if let Ok(storage) = manifest::storage(&key, record) {
             storages.push(storage);
+            records.push(record);
         }
     }
-    Ok(storages)
+    Ok((storages, records))
 }
 
 /// The weights manifests the epochs of the launch's deployment retain on this host, read and
-/// parsed for a process of the target's epoch ([`Retained`]); `None` on a host where no Storage
-/// Server serves. Read as an operator of the host's Storage Server, which retains nothing for
-/// the reader. Returns the time of each of its phases beside.
-fn read_retained(describing: &Describing) -> Result<(Option<Retained>, Phases)> {
+/// parsed for a process of the target's epoch ([`Retained`]), alongside the filtered Storage
+/// Server listing; `None` on a host where no Storage Server serves. Read as an operator of the
+/// host's Storage Server, which retains nothing for the reader. Returns the time of each of its
+/// phases beside.
+fn read_retained(
+    describing: &Describing,
+) -> Result<(Option<(storage::protocol::Listing, Retained)>, Phases)> {
     let mut phases = Phases::new();
     let launch = &describing.launch;
     let Some(socket) = &describing.socket else {
@@ -277,7 +385,7 @@ fn read_retained(describing: &Describing) -> Result<(Option<Retained>, Phases)> 
         Ok::<_, anyhow::Error>(texts.remove(&key))
     })?;
     phases.ended("parse");
-    Ok((Some(retained), phases))
+    Ok((Some((listing, retained)), phases))
 }
 
 /// The wall time each phase of one path of a description took, so its cost within an epoch
