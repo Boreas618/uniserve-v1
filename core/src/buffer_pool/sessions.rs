@@ -1663,7 +1663,8 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() >= old(self).topology.regions@.len(),
     {
-        // A closed region with zero held units leaves its number to a new one.
+        // A closed region with zero held units, no live arena ledger, and no pending bounded
+        // close eviction leaves its number to a new one.
         let mut reused: Option<usize> = None;
         let mut idx: usize = 0;
         while idx < self.topology.regions.len()
@@ -1685,7 +1686,7 @@ impl BufferPool {
                 },
             decreases self.topology.regions@.len() - idx,
         {
-            if self.topology.regions[idx].is_closed() && self.topology.regions[idx].units() == 0 {
+            if self.region_reusable(idx) {
                 reused = Some(idx);
                 break;
             }
@@ -1884,6 +1885,24 @@ impl BufferPool {
         id
     }
 
+    /// Whether region slot `idx` is closed, holds zero units, has no pending bounded close
+    /// eviction, and is no longer referenced by any arena ledger, so its region number may be
+    /// safely reassigned to a newly opened region.
+    pub(crate) fn region_reusable(&self, idx: usize) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res ==> idx < self.topology.regions@.len()
+                && self.topology.regions@[idx as int].closed_spec()
+                && self.topology.regions@[idx as int].units_spec() == 0,
+    {
+        idx < self.topology.regions.len()
+            && self.topology.regions[idx].is_closed()
+            && self.topology.regions[idx].units() == 0
+            && !self.has_pending_close_region(idx as u8)
+            && self.arena_ledger(idx as u8).is_none()
+    }
+
     /// Closes a region that no session names any more: its copies leave
     /// their entries and its memory returns to the quota.
     pub(crate) fn close_region(&mut self, region: u8)
@@ -1924,6 +1943,24 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
+        self.retire_region_budgeted(region, usize::MAX)
+    }
+
+    /// Bounded variant of [`Self::retire_region`]: marks the unnamed host region closed
+    /// immediately (so its copies become invisible to foreground lookups and its free units
+    /// return to quota), advances eviction by up to `budget` entries inline (`usize::MAX` runs
+    /// synchronously; smaller budgets drain the remainder through [`Self::step_maintenance`]),
+    /// and returns whether the region is already fully retired ([`Self::retired`]).
+    pub fn retire_region_budgeted(&mut self, region: u8, budget: usize) -> (res: bool)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
         if (region as usize) >= self.topology.regions.len()
             || !medium_eq(self.topology.regions[region as usize].tier, Medium::Host)
         {
@@ -1933,7 +1970,7 @@ impl BufferPool {
         if contains_u8(named.as_slice(), region) {
             return false;
         }
-        self.close_region(region);
+        let _ = self.close_region_budgeted(region, budget);
         self.retired(region)
     }
 
@@ -2013,7 +2050,7 @@ impl BufferPool {
                     reusable <= rk,
                 decreases self.topology.regions@.len() - rk,
             {
-                if self.topology.regions[rk].is_closed() && self.topology.regions[rk].units() == 0 {
+                if self.region_reusable(rk) {
                     reusable = reusable + 1;
                 }
                 rk = rk + 1;
@@ -2152,6 +2189,9 @@ impl BufferPool {
         // Open or reopen the host region.
         let num = match known {
             Some(found_num) => {
+                if self.topology.regions[found_num as usize].is_closed() {
+                    self.drain_close_region_for(found_num);
+                }
                 self.region_reopen(found_num as usize);
                 let cur = self.topology.regions[found_num as usize].units();
                 let missing = sat_sub_u32(region.units, cur);
@@ -2275,8 +2315,28 @@ impl BufferPool {
     /// Returns `(retired, unnamed)`: `unnamed` is `true` when no open session names `region` any
     /// longer; `retired` is `true` when the region is closed with zero live blocks so its host
     /// parts can be released at once.
-    #[verifier::spinoff_prover]
     pub fn detach_host(&mut self, client: ClientId, region: u8) -> (res: (bool, bool))
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs(*old(self), *final(self)),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        self.detach_host_budgeted(client, region, usize::MAX)
+    }
+
+    /// Bounded variant of [`Self::detach_host`]: if `region` becomes unnamed, retires it with
+    /// inline eviction budget `budget` ([`Self::retire_region_budgeted`]).
+    #[verifier::spinoff_prover]
+    pub fn detach_host_budgeted(
+        &mut self,
+        client: ClientId,
+        region: u8,
+        budget: usize,
+    ) -> (res: (bool, bool))
         requires
             old(self).inv(),
         ensures
@@ -2372,12 +2432,13 @@ impl BufferPool {
         if contains_u8(named.as_slice(), region) {
             return (false, false);
         }
-        let retired = self.retire_region(region);
+        let retired = self.retire_region_budgeted(region, budget);
         (retired, true)
     }
 
-    /// Whether region `region` is retired: closed, and no live block holds a unit of it, so
-    /// nothing reads or writes its memory and the pool may give its number to another region.
+    /// Whether region `region` is retired: closed, no live block holds a unit of it, and no
+    /// bounded close eviction remains queued for it, so nothing reads or writes its memory and
+    /// the pool may give its number to another region.
     pub fn retired(&self, region: u8) -> bool
         requires
             self.inv(),
@@ -2385,6 +2446,7 @@ impl BufferPool {
         (region as usize) < self.topology.regions.len()
             && self.topology.regions[region as usize].is_closed()
             && self.topology.regions[region as usize].units() == 0
+            && !self.has_pending_close_region(region)
     }
 
     /// Admits session `client` with layout `open`.
@@ -2404,6 +2466,30 @@ impl BufferPool {
             msg.push_str(" is open");
             return Err(msg);
         }
+        // Drain any pending bounded close eviction for closed regions explicitly named again by
+        // `open` before validating `fits(open)`, so a reopened region's draining ledger and stale
+        // blocks retire before admission checks slot capacity and dual-arena ledger privacy.
+        let mut dr: usize = 0;
+        while dr < open.regions.len()
+            invariant
+                self.topology.sessions == old(self).topology.sessions,
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() >= old(self).topology.regions@.len(),
+                0 <= dr <= open.regions@.len(),
+            decreases open.regions@.len() - dr,
+        {
+            if let Some(num) = self.region_number(open.regions[dr].name.as_str()) {
+                if self.topology.regions[num as usize].is_closed() {
+                    self.drain_close_region_for(num);
+                }
+            }
+            dr = dr + 1;
+        }
         if let Err(msg) = self.fits(open) {
             return Err(msg);
         }
@@ -2414,9 +2500,9 @@ impl BufferPool {
             invariant
                 self.topology.sessions == old(self).topology.sessions,
                 self.inv(),
-                self._ghost_held@ == old(self)._ghost_held@,
-                self._ghost_priv@ == old(self)._ghost_priv@,
-                self._ghost_commit@ == old(self)._ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
                 super::keeps_outputs(*old(self), *self),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() >= old(self).topology.regions@.len(),
@@ -3865,8 +3951,7 @@ impl BufferPool {
                 reusable <= rk,
             decreases self.topology.regions@.len() - rk,
         {
-            if self.topology.regions[rk].is_closed()
-                && self.topology.regions[rk].units() == 0
+            if self.region_reusable(rk)
                 && !contains_str(names.as_slice(), self.topology.regions[rk].name.as_str())
             {
                 reusable = reusable + 1;
@@ -4418,20 +4503,45 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
+        self.end_budgeted(client, usize::MAX);
+    }
+
+    /// Bounded variant of [`Self::end`]: closes `client` and immediately marks every unshared
+    /// non-retained device region (and private dual-arena `kv_rw`) closed so its blocks become
+    /// invisible to foreground lookups and its free units return to quota at once, then evicts at
+    /// most `budget` entries inline across all closing regions (`usize::MAX` runs synchronously;
+    /// smaller budgets drain remaining blocks across [`Self::step_maintenance`] turns).
+    pub fn end_budgeted(&mut self, client: ClientId, budget: usize)
+        requires
+            old(self).inv(),
+            old(self).closing_idle(),
+        ensures
+            final(self).closing_idle(),
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs_of_others(*old(self), *final(self), client),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
         let named = self.named(client);
         let retained_ro = self.retained_dual_immutable_of(client);
-        self.close(client);
+        let dual_rw = if budget < usize::MAX {
+            self.dual_mutable_regions_for_client(client)
+        } else {
+            Vec::new()
+        };
+        self.close_inner(client, budget == usize::MAX);
         let ghost closed = *self;
         let still = self.named_by_sessions();
+        let mut rem_budget = budget;
         let mut i: usize = 0;
         while i < named.len()
             invariant
                 self.inv(),
-                held_eq(self._ghost_held@, old(self)._ghost_held@),
-                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
-                held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                super::keeps_held(*old(self), *self),
                 super::keeps_outputs_of_others(*old(self), closed, client),
                 super::keeps_outputs(closed, *self),
+                closed.closing_idle(),
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= i <= named@.len(),
@@ -4445,10 +4555,38 @@ impl BufferPool {
                 if contains_u8(retained_ro.as_slice(), region) {
                     // Retain `kv_ro` open while its segments stay backed by `StorageServer`.
                 } else {
-                    self.close_region(region);
+                    let used = self.close_region_budgeted(region, rem_budget);
+                    if rem_budget < usize::MAX {
+                        rem_budget = rem_budget - used;
+                    }
                 }
             }
             i = i + 1;
+        }
+        let mut d: usize = 0;
+        while d < dual_rw.len()
+            invariant
+                self.inv(),
+                super::keeps_held(*old(self), *self),
+                super::keeps_outputs_of_others(*old(self), closed, client),
+                super::keeps_outputs(closed, *self),
+                closed.closing_idle(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                0 <= d <= dual_rw@.len(),
+            decreases dual_rw@.len() - d,
+        {
+            let region = dual_rw[d];
+            if !contains_u8(named.as_slice(), region)
+                && !contains_u8(still.as_slice(), region)
+                && (region as usize) < self.topology.regions.len()
+            {
+                let used = self.close_region_budgeted(region, rem_budget);
+                if rem_budget < usize::MAX {
+                    rem_budget = rem_budget - used;
+                }
+            }
+            d = d + 1;
         }
         // The pages the session's end gave up that no step reads return with it.
         self.return_due();
@@ -4456,6 +4594,25 @@ impl BufferPool {
 
     /// Closes a session (A7, R9).
     pub fn close(&mut self, client: ClientId)
+        requires
+            old(self).inv(),
+            old(self).closing_idle(),
+        ensures
+            final(self).closing_idle(),
+            final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
+            super::keeps_outputs_of_others(*old(self), *final(self), client),
+            final(self).now_spec() == old(self).now_spec(),
+            final(self).num_regions_spec() == old(self).num_regions_spec(),
+    {
+        self.close_inner(client, true);
+    }
+
+    /// Shared session-close implementation: when `sync_evict` is `true`, evicts epoch-private
+    /// `kv_rw` and trial copies synchronously; when `false` (called from [`Self::end_budgeted`]),
+    /// leaves `kv_rw` eviction to bounded [`Self::close_region_budgeted`] and enqueues any trial
+    /// sweep in bounded maintenance.
+    fn close_inner(&mut self, client: ClientId, sync_evict: bool)
         requires
             old(self).inv(),
             old(self).closing_idle(),
@@ -4917,7 +5074,9 @@ impl BufferPool {
         self.sessions_remove(client);
         self.mapped_remove_client(client);
         self.notify_cap_lifted(&caps_before);
-        self.evict_dual_mutable_for_client(client);
+        if sync_evict {
+            self.evict_dual_mutable_for_client(client);
+        }
         self.close_ledgers(client, &group_ids);
         self.numbers_remove_client(client);
         self.lends_remove_client(client);
@@ -4933,7 +5092,11 @@ impl BufferPool {
         }
         let ghost dropped = *self;
         self.classes_remove(client);
-        self.sweep();
+        if sync_evict {
+            self.sweep();
+        } else {
+            self.enqueue_rollback_sweep(0);
+        }
         self.settle();
         proof {
             assert(super::keeps_outputs(dropped, *self));

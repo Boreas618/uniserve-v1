@@ -544,3 +544,196 @@ fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
         "replayed pool after maintenance differs from predecessor"
     );
 }
+
+/// Closing a session with more cached blocks than `MAINTENANCE_BUDGET_PER_TURN` returns in one
+/// bounded slice, keeps the polling thread awake (`has_pending_maintenance()`, `!arm_queues()`,
+/// `!is_quiet()`), serves sibling sessions' online requests immediately on subsequent turns while
+/// hiding closed-region blocks, and runs synchronously under `watching() == true` so switchover
+/// log replay reproduces the exact predecessor image.
+#[test]
+fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_replay_identical() {
+    let custom_layout = |epoch: u64, kv_name: &str, rows_name: &str, units: u32| -> Open {
+        let mut open = log_layout();
+        open.epoch = epoch;
+        open.regions[0].name = kv_name.into();
+        open.regions[0].space = kv_name.into();
+        open.regions[0].units = units;
+        open.regions[0].limit = units;
+        open.regions[1].name = rows_name.into();
+        open.regions[1].space = rows_name.into();
+        open.classes[0].context = Some(Context::Appended { positions: 1 });
+        open
+    };
+    let open_with = |hosted: &mut Deployment, layout: &Open| -> (ClientId, Engine) {
+        let (client, opened, descriptors) = hosted.open(DEPLOYMENT, layout).unwrap();
+        let mut descriptors = descriptors.into_iter();
+        let pair =
+            QueuePair::open(QueueDescriptors::take(&mut descriptors).unwrap(), true).unwrap();
+        let completed = opened.registers[0].completed[0] as usize;
+        (client, Engine { pair, completed })
+    };
+    let populate_blocks =
+        |hosted: &mut Deployment, engine: &mut Engine, count: u32, key_tag: u8| {
+            let mut req = 1u64;
+            let mut next = || {
+                let n = req;
+                req += 1;
+                n
+            };
+            engine.submit(
+                next(),
+                Request::Attach {
+                    owner: OwnerId(1),
+                    group: GroupId(0),
+                },
+            );
+            settle(hosted, 10);
+            assert!(matches!(
+                engine.completion(),
+                (_, Completion::Attached { .. })
+            ));
+            engine.submit(
+                next(),
+                Request::Grow {
+                    group: GroupId(0),
+                    stamp: 1,
+                    items: vec![(OwnerId(1), vec![(0, count)])],
+                },
+            );
+            settle(hosted, 20);
+            let q = engine.question();
+            let offsets: Vec<Option<u64>> = (0..count).map(|i| Some(u64::from(i) * 64)).collect();
+            engine.submit(
+                next(),
+                Request::Reply {
+                    question: q,
+                    offsets,
+                    moves: Vec::new(),
+                },
+            );
+            settle(hosted, 30);
+            assert!(matches!(engine.completion(), (_, Completion::Place { .. })));
+            let batch_keys = keys(count as usize, key_tag);
+            for (pos, k) in batch_keys.into_iter().enumerate() {
+                engine.submit(
+                    next(),
+                    Request::Commit {
+                        owner: OwnerId(1),
+                        class: 0,
+                        at: pos as u32,
+                        key: k,
+                        tokens: 16,
+                        after: Vec::new(),
+                    },
+                );
+                if pos % 64 == 63 || pos + 1 == count as usize {
+                    settle(hosted, 40);
+                    let mut record = Vec::new();
+                    while engine.pair.next_completion(&mut record).unwrap() {}
+                }
+            }
+            engine.submit(
+                next(),
+                Request::Detach {
+                    owner: OwnerId(1),
+                    after: Vec::new(),
+                },
+            );
+            settle(hosted, 50);
+            let mut record = Vec::new();
+            while engine.pair.next_completion(&mut record).unwrap() {}
+        };
+
+    let block_count = (MAINTENANCE_BUDGET_PER_TURN * 2 + 40) as u32;
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
+    let (client1, mut engine1) = open_with(
+        &mut hosted,
+        &custom_layout(1, "kv-e1", "rows-e1", block_count),
+    );
+    populate_blocks(&mut hosted, &mut engine1, block_count, 0x11);
+
+    let (_client2, mut engine2) = open_with(&mut hosted, &custom_layout(2, "kv-e2", "rows-e2", 16));
+
+    // Close session 1 while not watching: runs one bounded slice inline and leaves remainder in
+    // pending maintenance so polling thread stays awake and serves sibling session 2 immediately.
+    let (closed, _) = hosted.close(DEPLOYMENT, client1);
+    assert!(closed);
+    assert!(hosted.pool.has_pending_maintenance());
+    assert!(!hosted.arm_queues());
+    assert!(!hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+
+    // Sibling session 2 submits Attach + Pin (for closed session 1 keys) + Detach mid-drain.
+    let closed_keys = keys(block_count as usize, 0x11);
+    engine2.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine2.submit(
+        2,
+        Request::Pin {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            keys: vec![closed_keys[0], closed_keys[block_count as usize - 1]],
+        },
+    );
+    engine2.submit(
+        3,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+
+    // Turn 1 serves all 3 online sibling requests immediately and advances one maintenance wave.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 60);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
+    assert_eq!(
+        engine2.completion(),
+        (RequestId(1), Completion::Attached { slot: 1 })
+    );
+    match engine2.completion() {
+        (RequestId(2), Completion::Pinned { blocks, .. }) => {
+            assert!(
+                blocks.is_empty(),
+                "closed session 1 blocks must be immediately invisible to sibling session 2"
+            );
+        }
+        other => panic!("expected empty Pinned completion, got {other:?}"),
+    }
+    assert_eq!(engine2.completion(), (RequestId(3), Completion::Done));
+
+    // Final turn finishes draining the remaining 40 blocks cleanly.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 70);
+    assert!(!busy);
+    assert!(!hosted.pool.has_pending_maintenance());
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+
+    // Take a snapshot (enters `watching() == true`) and verify closing a >budget session executes
+    // synchronously so `log::replay` reproduces the exact predecessor pool image.
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let watch_blocks = (MAINTENANCE_BUDGET_PER_TURN + 32) as u32;
+    let (client3, mut engine3) = open_with(
+        &mut hosted,
+        &custom_layout(3, "kv-e3", "rows-e3", watch_blocks),
+    );
+    populate_blocks(&mut hosted, &mut engine3, watch_blocks, 0x33);
+    let (closed3, _) = hosted.close(DEPLOYMENT, client3);
+    assert!(closed3);
+    assert!(
+        !hosted.pool.has_pending_maintenance(),
+        "watching close must run synchronously for deterministic log replay"
+    );
+
+    let rest = hosted.close_log(DEPLOYMENT).unwrap();
+    let (mut pool, mut held) = log::restore(&snapshot, LIMITS).unwrap();
+    log::replay(&mut pool, &mut held, &rest).unwrap();
+    assert!(
+        image(&pool) == image(&hosted.pool),
+        "replayed pool after synchronous watching close differs from predecessor"
+    );
+}
