@@ -383,13 +383,50 @@ enum Resumption {
     Refused,
 }
 
-/// Runs `during` with the process's soft descriptor limit at zero, so no new descriptor can be
-/// allocated meanwhile regardless of sparse inherited descriptors, and restores the limit after.
+/// Runs `during` with every descriptor slot below a lowered positive soft limit occupied, so no
+/// new descriptor can be allocated meanwhile (guaranteeing `EMFILE` regardless of sparse inherited
+/// descriptors) while keeping `RLIMIT_NOFILE` above the service thread's `poll(2)` `nfds` so
+/// `poll(2)` does not fail with `EINVAL`. Restores the limit and closes the filler descriptors
+/// afterwards, even on unwind.
 fn without_descriptors<T>(during: impl FnOnce() -> T) -> T {
+    use std::os::fd::AsRawFd as _;
+
+    struct Restore {
+        soft: Option<u64>,
+        hard: Option<u64>,
+        fillers: Vec<std::os::fd::OwnedFd>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = ::service::set_nofile_limit(self.soft, self.hard);
+            self.fillers.clear();
+        }
+    }
+
+    // Linux's `poll(2)` fails with `EINVAL` whenever `nfds > RLIMIT_NOFILE.rlim_cur`, so setting
+    // the soft limit to 0 breaks the running service thread's `poll` instead of exercising
+    // `EMFILE` during `checkpoint()`. Keep a small positive limit well above `nfds` and fill every
+    // remaining free slot below it until the kernel itself returns `EMFILE`.
+    const LOWERED_NOFILE: u64 = 64;
+    let (seed, _peer) = ::service::pipe_cloexec().unwrap();
     let (soft, hard) = ::service::get_nofile_limit();
-    ::service::set_nofile_limit(Some(0), hard).unwrap();
+    let target = (u64::try_from(seed.as_raw_fd()).unwrap() + 16).max(LOWERED_NOFILE);
+    let lowered = soft.map_or(target, |cur| cur.min(target));
+    let mut guard = Restore {
+        soft,
+        hard,
+        fillers: Vec::new(),
+    };
+    ::service::set_nofile_limit(Some(lowered), hard).unwrap();
+    loop {
+        match ::service::dup_fd_cloexec(seed.as_raw_fd()) {
+            Ok(fd) => guard.fillers.push(fd),
+            Err(err) if err.raw_os_error() == Some(libc::EMFILE) => break,
+            Err(err) => panic!("filling descriptor slots to EMFILE: {err}"),
+        }
+    }
     let result = during();
-    ::service::set_nofile_limit(soft, hard).unwrap();
+    drop(guard);
     result
 }
 
@@ -451,7 +488,13 @@ fn resumed_service(network: bool, resumption: Resumption) {
 
     if let Resumption::Refused = resumption {
         let refused = without_descriptors(|| daemon.checkpoint());
-        assert!(refused.is_err(), "the checkpoint made its descriptors");
+        let Err(error) = refused else {
+            panic!("the checkpoint made its descriptors");
+        };
+        assert!(
+            format!("{error:#}").contains("did not checkpoint and goes on serving"),
+            "expected a refused checkpoint that keeps serving, got: {error:#}"
+        );
     }
     let mut next = match resumption {
         Resumption::Refused => daemon,

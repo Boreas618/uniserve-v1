@@ -646,3 +646,76 @@ fn a_selective_take_leaves_the_other_frames_in_order() {
     };
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
 }
+
+/// Under descriptor exhaustion (`EMFILE`), an idle non-blocking listener must report `Ok(None)`
+/// rather than surfacing Linux's pre-queue `accept4(2)` `EMFILE`, while a genuinely pending
+/// connection still surfaces `EMFILE` and becomes acceptable once descriptors are freed.
+#[test]
+fn idle_listener_reports_none_under_emfile_while_pending_peer_surfaces_emfile() {
+    const OWN_PROCESS: &str = "HLSE_TEST_TRY_ACCEPT_EMFILE";
+    if std::env::var_os(OWN_PROCESS).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "connection::tests::idle_listener_reports_none_under_emfile_while_pending_peer_surfaces_emfile",
+                "--test-threads=1",
+            ])
+            .env(OWN_PROCESS, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "subprocess failed: {status}");
+        return;
+    }
+
+    struct Restore {
+        soft: Option<u64>,
+        hard: Option<u64>,
+        fillers: Vec<OwnedFd>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = crate::set_nofile_limit(self.soft, self.hard);
+            self.fillers.clear();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accept.sock");
+    let listener = Listener::bind(&Endpoint::Unix(path.clone())).unwrap();
+    let (seed, _peer) = crate::pipe_cloexec().unwrap();
+    let (soft, hard) = crate::get_nofile_limit();
+    let target = (u64::try_from(seed.as_raw_fd()).unwrap() + 16).max(64);
+    let lowered = soft.map_or(target, |cur| cur.min(target));
+    let mut guard = Restore {
+        soft,
+        hard,
+        fillers: Vec::new(),
+    };
+    crate::set_nofile_limit(Some(lowered), hard).unwrap();
+    loop {
+        match crate::dup_fd_cloexec(seed.as_raw_fd()) {
+            Ok(fd) => guard.fillers.push(fd),
+            Err(err) if err.raw_os_error() == Some(libc::EMFILE) => break,
+            Err(err) => panic!("filling descriptor slots to EMFILE: {err}"),
+        }
+    }
+
+    // Idle listener: Linux `accept4` hits `EMFILE`, but zero-timeout `poll` confirms no peer waits.
+    assert!(listener.try_accept().unwrap().is_none());
+
+    // Free exactly one descriptor slot so `UnixStream::connect` takes it, re-saturating the FD
+    // table with one real peer queued in `listener`'s backlog.
+    guard
+        .fillers
+        .pop()
+        .expect("at least one filler descriptor to trade for the client socket");
+    let _client = UnixStream::connect(&path).unwrap();
+    let Err(err) = listener.try_accept() else {
+        panic!("pending peer under EMFILE must surface EMFILE");
+    };
+    assert_eq!(err.raw_os_error(), Some(libc::EMFILE));
+
+    // Once descriptor headroom returns, the queued peer is accepted cleanly.
+    drop(guard);
+    assert!(listener.try_accept().unwrap().is_some());
+}
