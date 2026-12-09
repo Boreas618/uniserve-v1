@@ -146,7 +146,7 @@ impl DeviceStorage {
 
         let mut pub1: Vec<EpochId> = Vec::new();
         let mut disc1: Vec<EpochId> = Vec::new();
-        let mut named1: Vec<(EpochId, Vec<(ClaimantId, Vec<ScopeId>)>)> = Vec::new();
+        let mut named1: NamedScopes = Vec::new();
         let claim_now: u64;
         if held {
             claim_now = dep.claim;
@@ -294,7 +294,7 @@ impl DeviceStorage {
     }
 
     pub(crate) fn set_named_scopes(
-        named: &mut Vec<(EpochId, Vec<(ClaimantId, Vec<ScopeId>)>)>,
+        named: &mut NamedScopes,
         epoch: EpochId,
         claimant: ClaimantId,
         scopes: Vec<ScopeId>,
@@ -505,7 +505,7 @@ impl DeviceStorage {
                 ..old(self).spec_view()
             }),
     {
-        let mut kept: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)> = Vec::new();
+        let mut kept: Vec<(Retainer, SlotMap)> = Vec::new();
         let mut i: usize = 0;
         while i < self.lost.len()
             invariant
@@ -584,7 +584,7 @@ impl DeviceStorage {
     }
 
     pub(crate) fn unclaim_named_epoch(
-        named: &mut Vec<(EpochId, Vec<(ClaimantId, Vec<ScopeId>)>)>,
+        named: &mut NamedScopes,
         epoch: EpochId,
         scopes: &Vec<ScopeId>,
     )
@@ -737,9 +737,9 @@ impl DeviceStorage {
                 && tensor_refers(self.spec_view().tensors[x], p),
     {
         proof {
-            assert(self.refs.map_view().dom() =~= self.refs.dom_spec());
+            assert(self.indexes.refs.map_view().dom() =~= self.indexes.refs.dom_spec());
         }
-        match self.refs.get(&p) {
+        match self.indexes.refs.get(&p) {
             Some(set) => {
                 let res = !set.is_empty();
                 proof {
@@ -750,9 +750,9 @@ impl DeviceStorage {
                         let x = set.keys_spec()[0];
                         assert(set.keys_spec().contains(x));
                         assert(set.dom_spec().contains(x));
-                        assert(self.refs.dom_spec().contains(p));
-                        assert(index_view(self.refs)[p] == set.dom_spec());
-                        assert(index_has(index_view(self.refs), p, x));
+                        assert(self.indexes.refs.dom_spec().contains(p));
+                        assert(index_view(self.indexes.refs)[p] == set.dom_spec());
+                        assert(index_has(index_view(self.indexes.refs), p, x));
                         assert(tensors_view(self.tensors).contains_key(x) && tensor_refers(tensors_view(self.tensors)[x], p));
                         assert(self.spec_view().tensors.contains_key(x) && tensor_refers(self.spec_view().tensors[x], p));
                     } else {
@@ -760,7 +760,7 @@ impl DeviceStorage {
                         assert forall|x: TensorId| #[trigger] self.spec_view().tensors.contains_key(x)
                             implies !tensor_refers(self.spec_view().tensors[x], p) by {
                             if tensor_refers(self.spec_view().tensors[x], p) {
-                                assert(index_has(index_view(self.refs), p, x));
+                                assert(index_has(index_view(self.indexes.refs), p, x));
                             }
                         };
                     }
@@ -772,7 +772,7 @@ impl DeviceStorage {
                     assert forall|x: TensorId| #[trigger] self.spec_view().tensors.contains_key(x)
                         implies !tensor_refers(self.spec_view().tensors[x], p) by {
                         if tensor_refers(self.spec_view().tensors[x], p) {
-                            assert(index_has(index_view(self.refs), p, x));
+                            assert(index_has(index_view(self.indexes.refs), p, x));
                         }
                     };
                 }
@@ -1055,10 +1055,10 @@ impl DeviceStorage {
             final(self).same_small_but_outputs(old(self)),
             final(self).tensors == old(self).tensors,
             final(self).storages == old(self).storages,
-            final(self).retained == old(self).retained,
-            final(self).refs == old(self).refs,
-            final(self).bytes == old(self).bytes,
-            final(self).pending == old(self).pending,
+            final(self).indexes.retained == old(self).indexes.retained,
+            final(self).indexes.refs == old(self).indexes.refs,
+            final(self).indexes.bytes == old(self).indexes.bytes,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             released@.len() == 0 ==> final(self).queued() == old(self).queued(),
             released@.len() > 0 ==> final(self).queued() == old(self).queued().push(Output::Release(Release { storages: released })),
@@ -1175,7 +1175,7 @@ impl DeviceStorage {
                 self.sessions.set(i, (key, (head, true)));
                 if !closing {
                     let procs = self.engine_procs(key);
-                    let locations = copy_vec(&self.gpu_locations);
+                    let locations = copy_vec(&self.devices.gpu_locations);
                     let ghost before = self.queued();
                     let close = Close { head, session: key, follow: true, procs, locations };
                     let ghost closed = Output::Close(close);
@@ -1298,24 +1298,24 @@ impl DeviceStorage {
     /// Fences the live writers blocking a head takeover (`spec_claim_wait`).
     fn do_claim_fence_wait(
         &mut self,
-        _head: HeadId,
         d: DeploymentId,
         victims: &Vec<ProcId>,
-        _claimant: ClaimantId,
-        _scopes_set: &Vec<ScopeId>,
-        _epoch: EpochId,
-        _retire_set: &Vec<EpochId>,
-        _secret: u128,
+        Ghost(head): Ghost<HeadId>,
+        Ghost(input): Ghost<Input>,
     )
         requires
             old(self).wf_struct(),
             old(self).spec_view().spec_inv(),
-            old(self).spec_view().heads.contains_key(_head),
-            old(self).spec_view().heads[_head].1,
-            old(self).spec_view().heads[_head].0 == d,
-            old(self).spec_view().claimable(_head),
-            old(self).spec_view().dep_of(d).head != Some(_head),
-            !_retire_set@.to_set().contains(_epoch),
+            old(self).spec_view().heads.contains_key(head),
+            old(self).spec_view().heads[head].1,
+            old(self).spec_view().heads[head].0 == d,
+            old(self).spec_view().claimable(head),
+            old(self).spec_view().dep_of(d).head != Some(head),
+            match input {
+                Input::Claim { head: h, epoch, retire, .. } =>
+                    h == head && !retire@.to_set().contains(epoch),
+                _ => false,
+            },
             seq_unique(victims@),
             victims@.len() > 0,
             victims@.to_set() =~= old(self).spec_view().claim_victims(d),
@@ -1323,14 +1323,7 @@ impl DeviceStorage {
                 old(self).spec_view().procs.contains_key(p)
                 && old(self).spec_view().procs[p].shoot != ShootState::Failed,
         ensures
-            stepped(*old(self), *final(self), Input::Claim {
-                head: _head,
-                claimant: _claimant,
-                scopes: *_scopes_set,
-                epoch: _epoch,
-                retire: *_retire_set,
-                secret: _secret,
-            }),
+            stepped(*old(self), *final(self), input),
     {
         let _ = self.ensure_deployment(d);
         let ghost after_ensure = self.spec_view();
@@ -1339,7 +1332,7 @@ impl DeviceStorage {
             let pre = old(self).spec_view();
             let post = self.spec_view();
             assert(victims@.to_set().contains(victims@[0]));
-            assert(spec_claim_wait(pre, post, _head));
+            assert(spec_claim_wait(pre, post, head));
             lemma_step_misc_preserves(pre, post);
             lemma_effects_frame(after_ensure, pre, post, appended(old(self).queued(), self.queued()));
         }
@@ -1552,7 +1545,19 @@ impl DeviceStorage {
                     self.refuse(Refusal::ShootDownFailed);
                     return;
                 }
-                self.do_claim_fence_wait(head, d, &victims, claimant, scopes_set, epoch, retire_set, secret);
+                self.do_claim_fence_wait(
+                    d,
+                    &victims,
+                    Ghost(head),
+                    Ghost(Input::Claim {
+                        head,
+                        claimant,
+                        scopes: *scopes_set,
+                        epoch,
+                        retire: *retire_set,
+                        secret,
+                    }),
+                );
                 return;
             }
         }

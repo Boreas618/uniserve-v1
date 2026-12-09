@@ -558,10 +558,10 @@ impl DeviceStorage {
             final(self).same_small_but_outputs(old(self)),
             final(self).tensors == old(self).tensors,
             final(self).storages == old(self).storages,
-            final(self).retained == old(self).retained,
-            final(self).refs == old(self).refs,
-            final(self).bytes == old(self).bytes,
-            final(self).pending == old(self).pending,
+            final(self).indexes.retained == old(self).indexes.retained,
+            final(self).indexes.refs == old(self).indexes.refs,
+            final(self).indexes.bytes == old(self).indexes.bytes,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             final(self).queued() == old(self).queued().push(Output::Done(done)),
             grew(old(self).queued(), final(self).queued()),
@@ -626,23 +626,26 @@ impl DeviceStorage {
             procs: Vec::new(),
             tensors: DenseMap::new(),
             storages: DenseMap::new(),
-            retained: DenseMap::new(),
-            refs: DenseMap::new(),
-            bytes: DenseMap::new(),
-            pending: DenseMap::new(),
+            indexes: LedgerIndexes {
+                retained: DenseMap::new(),
+                refs: DenseMap::new(),
+                bytes: DenseMap::new(),
+                pending: DenseMap::new(),
+            },
             limits: Vec::new(),
             lost: Vec::new(),
             weights_only: Vec::new(),
             ts_reservations: Vec::new(),
-            gpu_locations: gpus,
-            device_room: Vec::new(),
-            outside_limits: DenseMap::new(),
-            locations,
+            devices: DeviceTopology {
+                gpu_locations: gpus,
+                locations,
+                device_room: Vec::new(),
+                outside_limits: DenseMap::new(),
+            },
             sessions: Vec::new(),
             next_storage: 0,
             outputs: FifoQueue::new(),
-            tracking: false,
-            changed: Vec::new(),
+            changes: ChangeLog::new(),
         };
         proof {
             reveal(outside_limits_wf);
@@ -654,7 +657,7 @@ impl DeviceStorage {
             assert(kv_map(res.procs@) =~= Map::empty());
             assert(kv_map(res.limits@) =~= Map::empty());
             assert(kv_map(res.lost@) =~= Map::empty());
-            assert(kv_map(res.device_room@) =~= Map::empty());
+            assert(kv_map(res.devices.device_room@) =~= Map::empty());
             assert(kv_map(res.sessions@) =~= Map::empty());
             assert(sv.heads =~= Map::empty());
             assert(sv.deployments =~= Map::empty());
@@ -668,23 +671,23 @@ impl DeviceStorage {
             assert(sv.device_room =~= Map::empty());
             assert(sv.outside_limits =~= Map::empty());
             assert(sv.sessions =~= Map::empty());
-            assert(retained_view(res.retained) =~= Map::empty()) by {
-                assert forall|k: (Retainer, u8)| !retained_view(res.retained).contains_key(k) by {
-                    lemma_retained_dom_iff(res.retained, k);
+            assert(retained_view(res.indexes.retained) =~= Map::empty()) by {
+                assert forall|k: (Retainer, u8)| !retained_view(res.indexes.retained).contains_key(k) by {
+                    lemma_retained_dom_iff(res.indexes.retained, k);
                 };
             };
-            assert(index_view(res.refs) =~= Map::empty());
+            assert(index_view(res.indexes.refs) =~= Map::empty());
             assert(members_view(res.storages) =~= Map::empty());
             assert forall|d: DeploymentId, g: LocationId|
-                #![trigger count_of(res.bytes.map_view(), (d, g))]
+                #![trigger count_of(res.indexes.bytes.map_view(), (d, g))]
                 #![trigger owned_bytes(storages_view(res.storages), d, g)]
-                count_of(res.bytes.map_view(), (d, g)) == owned_bytes(storages_view(res.storages), d, g) by {
+                count_of(res.indexes.bytes.map_view(), (d, g)) == owned_bytes(storages_view(res.storages), d, g) by {
                 assert(owned(storages_view(res.storages), d, g) =~= Set::empty());
                 lemma_set_sum_empty(|s: StorageId| storages_view(res.storages)[s].size);
             };
             assert(spec_init(sv));
             lemma_spec_init_implies_inv(sv);
-            assert forall|g: LocationId| #[trigger] res.gpu_locations@.contains(g) implies res.locations@.contains(g) by {};
+            assert forall|g: LocationId| #[trigger] res.devices.gpu_locations@.contains(g) implies res.devices.locations@.contains(g) by {};
             assert(res.queued() =~= Seq::<Output>::empty());
         }
         res
@@ -737,7 +740,7 @@ impl Machine for DeviceStorage {
             Input::Restore { head, epoch, tag } => self.do_move(head, epoch, None, tag),
             Input::Moved(m) => self.do_moved(m),
             Input::Derive { proc_id, key, location, bytes, sources, meta, tag } =>
-                self.do_derive(proc_id, key, location, bytes, sources, meta, tag),
+                self.do_derive(proc_id, (key, location, bytes), sources, meta, tag),
             Input::Derived(dv) => self.do_derived(dv),
             Input::OpenSession { head, epoch, generation, token } =>
                 self.do_open_session(head, epoch, generation, token),

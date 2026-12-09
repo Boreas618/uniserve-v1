@@ -181,16 +181,16 @@ impl DeviceStorage {
         let ghost sv = self.spec_view();
         let mut out: Vec<LocationId> = Vec::new();
         let mut i: usize = 0;
-        while i < self.locations.len()
+        while i < self.devices.locations.len()
             invariant
                 self.wf_struct(),
                 sv == self.spec_view(),
-                0 <= i <= self.locations@.len(),
+                0 <= i <= self.devices.locations@.len(),
                 forall|g: LocationId| #[trigger] out@.contains(g) <==> (
-                    sv.tensors.contains_key((key, g)) && exists|j: int| 0 <= j < i && self.locations@[j] == g),
-            decreases self.locations@.len() - i,
+                    sv.tensors.contains_key((key, g)) && exists|j: int| 0 <= j < i && self.devices.locations@[j] == g),
+            decreases self.devices.locations@.len() - i,
         {
-            let g = self.locations[i];
+            let g = self.devices.locations[i];
             proof {
                 assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
             }
@@ -200,7 +200,7 @@ impl DeviceStorage {
             }
             proof {
                 assert forall|h: LocationId| #[trigger] out@.contains(h) <==> (
-                    sv.tensors.contains_key((key, h)) && exists|j: int| 0 <= j < i + 1 && self.locations@[j] == h) by {
+                    sv.tensors.contains_key((key, h)) && exists|j: int| 0 <= j < i + 1 && self.devices.locations@[j] == h) by {
                     if out@.contains(h) && h != g {
                         let m = choose|m: int| 0 <= m < out@.len() && out@[m] == h;
                         assert(out0[m] == h);
@@ -212,10 +212,10 @@ impl DeviceStorage {
                     if h == g && sv.tensors.contains_key((key, h)) {
                         assert(out@[out@.len() - 1] == h);
                     }
-                    if exists|j: int| 0 <= j < i + 1 && self.locations@[j] == h {
-                        let j = choose|j: int| 0 <= j < i + 1 && self.locations@[j] == h;
+                    if exists|j: int| 0 <= j < i + 1 && self.devices.locations@[j] == h {
+                        let j = choose|j: int| 0 <= j < i + 1 && self.devices.locations@[j] == h;
                         if j < i {
-                            assert(exists|j: int| 0 <= j < i && self.locations@[j] == h);
+                            assert(exists|j: int| 0 <= j < i && self.devices.locations@[j] == h);
                         }
                     }
                 };
@@ -227,8 +227,8 @@ impl DeviceStorage {
             assert forall|g: LocationId| #[trigger] out@.contains(g) <==> sv.tensors.contains_key((key, g)) by {
                 if sv.tensors.contains_key((key, g)) {
                     assert(tensors_view(self.tensors).contains_key((key, g)));
-                    assert(self.locations@.contains(g));
-                    let j = choose|j: int| 0 <= j < self.locations@.len() && self.locations@[j] == g;
+                    assert(self.devices.locations@.contains(g));
+                    let j = choose|j: int| 0 <= j < self.devices.locations@.len() && self.devices.locations@[j] == g;
                 }
             };
         }
@@ -325,14 +325,14 @@ impl DeviceStorage {
         proof {
             self.lemma_inv();
             self.lemma_abstract_state();
-            lemma_kv_dom_finite(self.device_room@);
+            lemma_kv_dom_finite(self.devices.device_room@);
             assert forall|g: LocationId| #[trigger] self.abstract_state().device_room.contains_key(g) implies
-                exists|j: int| 0 <= j < self.device_room@.len() && self.device_room@[j].0 == g
+                exists|j: int| 0 <= j < self.devices.device_room@.len() && self.devices.device_room@[j].0 == g
             by {
-                assert(kv_dom(self.device_room@).contains(g));
+                assert(kv_dom(self.devices.device_room@).contains(g));
             };
         }
-        &self.device_room
+        &self.devices.device_room
     }
 
     /// The declared outside-quota reservation cap (`StorageTag::Sanitizer`) for `(deployment, gpu)`,
@@ -395,26 +395,26 @@ impl DeviceStorage {
         let mut out: Vec<((DeploymentId, LocationId), u64)> = Vec::new();
         let mut i: usize = 0;
         proof {
-            self.bytes.lemma_wf_facts();
+            self.indexes.bytes.lemma_wf_facts();
         }
-        while i < self.bytes.len()
+        while i < self.indexes.bytes.len()
             invariant
                 self.wf_struct(),
-                0 <= i <= self.bytes.keys_spec().len(),
+                0 <= i <= self.indexes.bytes.keys_spec().len(),
                 forall|j: int| 0 <= j < out@.len() ==>
                     (#[trigger] out@[j]).1 > 0
                     && out@[j].1 as nat == self.spec_view().storage_bytes(out@[j].0.0, out@[j].0.1),
-            decreases self.bytes.keys_spec().len() - i,
+            decreases self.indexes.bytes.keys_spec().len() - i,
         {
-            let key = *self.bytes.key_at(i);
-            let b = *self.bytes.val_at(i);
+            let key = *self.indexes.bytes.key_at(i);
+            let b = *self.indexes.bytes.val_at(i);
             proof {
-                self.bytes.lemma_map_view_at(i as int);
-                assert(self.bytes.map_view().contains_key(key));
+                self.indexes.bytes.lemma_map_view_at(i as int);
+                assert(self.indexes.bytes.map_view().contains_key(key));
                 assert(b > 0);
-                assert(count_of(self.bytes.map_view(), key) == b as nat);
+                assert(count_of(self.indexes.bytes.map_view(), key) == b as nat);
                 assert(self.spec_view().storages_of(key.0, key.1) =~= owned(storages_view(self.storages), key.0, key.1));
-                assert(count_of(self.bytes.map_view(), (key.0, key.1)) == owned_bytes(storages_view(self.storages), key.0, key.1));
+                assert(count_of(self.indexes.bytes.map_view(), (key.0, key.1)) == owned_bytes(storages_view(self.storages), key.0, key.1));
             }
             out.push((key, b));
             i += 1;
@@ -507,7 +507,7 @@ impl DeviceStorage {
             self.lemma_inv();
             self.lemma_abstract_state();
         }
-        &self.gpu_locations
+        &self.devices.gpu_locations
     }
 }
 
@@ -545,7 +545,7 @@ impl DeviceStorage {
 
     /// What each lost process left reserved for its relaunch, by its retainer: its reservations
     /// by GPU and item.
-    pub fn list_lost(&self) -> impl Iterator<Item = &(Retainer, Vec<((LocationId, ItemId), u64)>)> {
+    pub fn list_lost(&self) -> impl Iterator<Item = &(Retainer, SlotMap)> {
         self.lost.iter()
     }
 
@@ -563,15 +563,17 @@ impl DeviceStorage {
     /// backend that keeps figures derived from the storages and their tensors calls it once, with
     /// those figures counted from the ledger as it stands.
     pub fn track_changes(&mut self) {
-        self.tracking = true;
+        self.changes.tracking = true;
     }
 
-    /// The storages changed since the last call (or since [`Self::track_changes`]): each storage
-    /// added, resized, given another state or taken out, and the storage of each tensor put,
-    /// changed or taken out, in the order of the changes, a storage once per change. A storage
-    /// named here may no longer be in the ledger. Empty while changes are not tracked.
+    /// The distinct storages changed since the last call (or since [`Self::track_changes`]): each
+    /// storage added, resized, given another state or taken out, and the storage of each tensor
+    /// put, changed or taken out, deduplicated per storage. A storage named here may no longer be
+    /// in the ledger. Empty while changes are not tracked.
     pub fn take_changed(&mut self) -> Vec<StorageId> {
-        std::mem::take(&mut self.changed)
+        let out = self.changes.changed.keys().to_vec();
+        self.changes.changed.clear();
+        out
     }
 
     /// Every distinct `(deployment, epoch)` currently holding any storage or reservation (live
