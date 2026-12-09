@@ -21,7 +21,7 @@ use hlse::tensor::Element;
 use layers::nn::token_history;
 use layers::prelude::*;
 
-use crate::config::Config;
+use crate::config::{Config, EngramConfig};
 use crate::kernels::{
     ENGRAM_FUSED_WKV_MAX_ROWS, ENGRAM_MAX_LAYERS, ENGRAM_PREFETCH_MAX_ROWS,
     ENGRAM_SHARDED_MAX_ROWS, EngramGate, EngramGateArgs, EngramHash, EngramHashArgs, EngramLookup,
@@ -48,13 +48,13 @@ pub struct Hashing {
 }
 
 impl Hashing {
-    /// The hashing of `config`'s engram layers, its constants derived from `checkpoint`'s
-    /// `tokenizer.json` and `config` ([`Tables::derive`]) and moved to the device.
-    pub fn new(config: &Config, checkpoint: &Checkpoint) -> Result<Self> {
-        let tables = Tables::derive(config, &checkpoint.file("tokenizer.json")?)?;
-        let layers = config.engram_layer_ids.len();
-        let ngram = config.engram_max_ngram_size;
-        let heads = config.engram_n_heads;
+    /// The hashing of `engram`'s layers, its constants derived from `checkpoint`'s
+    /// `tokenizer.json` and `engram` ([`Tables::derive`]) and moved to the device.
+    pub fn new(engram: &EngramConfig, vocab_size: usize, checkpoint: &Checkpoint) -> Result<Self> {
+        let tables = Tables::derive(engram, vocab_size, &checkpoint.file("tokenizer.json")?)?;
+        let layers = engram.engram_layer_ids.len();
+        let ngram = engram.engram_max_ngram_size;
+        let heads = engram.engram_n_heads;
 
         // The hash kernel reads each I64 multiplier as two U32 words, low word first.
         let words: Vec<u32> = tables
@@ -64,11 +64,11 @@ impl Hashing {
             .collect();
 
         Ok(Self {
-            map: device(&tables.token_map, &[config.vocab_size])?,
+            map: device(&tables.token_map, &[vocab_size])?,
             multipliers: device(&words, &[layers, ngram, 2])?,
             primes: device(&tables.primes, &[layers, ngram - 1, heads])?,
             starts: device(&tables.starts, &[layers, (ngram - 1) * heads])?,
-            pad: config.engram_pad_token_id,
+            pad: engram.engram_pad_token_id,
             ngram,
         })
     }
@@ -169,13 +169,14 @@ impl Engram {
         mesh: &DeviceMesh,
         index: usize,
     ) -> Result<Self> {
-        let rows = config.engram_num_embeddings[index];
+        let engram = &config.engram;
+        let rows = engram.engram_num_embeddings[index];
         let split = mesh.tensor;
         let held = split.range(rows);
         let embed = weights.at("embed");
-        let head_dim = config.engram_head_dim;
-        let wkv_in = (config.engram_max_ngram_size - 1) * config.engram_n_heads * head_dim;
-        let wkv_out = (config.hc_mult + 1) * config.hidden_size;
+        let head_dim = engram.engram_head_dim;
+        let wkv_in = (engram.engram_max_ngram_size - 1) * engram.engram_n_heads * head_dim;
+        let wkv_out = (config.hyper.hc_mult + 1) * config.hidden_size;
         let wkv = BlockScaled::new(
             weights.with_dtype(DType::Fp8).at("wkv"),
             wkv_in,
@@ -218,10 +219,10 @@ impl Engram {
             wkv_out,
             q_weight: weights
                 .at("q_weight")
-                .tensor(&[config.hc_mult, config.hidden_size], Parallel::None)?,
+                .tensor(&[config.hyper.hc_mult, config.hidden_size], Parallel::None)?,
             k_weight: weights
                 .at("k_weight")
-                .tensor(&[config.hc_mult, config.hidden_size], Parallel::None)?,
+                .tensor(&[config.hyper.hc_mult, config.hidden_size], Parallel::None)?,
             index,
             eps: config.rms_norm_eps,
             reduces: split.parts > 1,

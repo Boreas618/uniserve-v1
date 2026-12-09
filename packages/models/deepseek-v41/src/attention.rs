@@ -19,7 +19,7 @@ use layers::nn::RmsNorm;
 use layers::ops::{Gemm, GemmArgs, InvFreq, InvFreqArgs};
 use layers::prelude::*;
 
-use crate::config::Config;
+use crate::config::{AttentionConfig, Config, RopeConfig};
 use crate::hyper::{NormQuant, Partial};
 use crate::kernels::indexer::{
     IndexScoreCandidatesSharded, IndexScoreCandidatesShardedArgs, IndexScoreFullBlkmaxSharded,
@@ -103,13 +103,16 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// Builds the 16-plane compact layout for `config`.
-    pub fn new(config: &Config) -> Result<Self> {
-        let positions = config.positions();
-        if config.num_hidden_layers > 40 {
+    /// Builds the 16-plane compact layout for `attention` across `num_hidden_layers` layers and
+    /// `positions` maximum sequence positions.
+    pub fn new(
+        attention: &AttentionConfig,
+        num_hidden_layers: usize,
+        positions: usize,
+    ) -> Result<Self> {
+        if num_hidden_layers > 40 {
             return Err(Error::new(format!(
-                "compact 16-plane layout supports at most 40 layers, got {}",
-                config.num_hidden_layers
+                "compact 16-plane layout supports at most 40 layers, got {num_hidden_layers}"
             )));
         }
 
@@ -117,19 +120,19 @@ impl Layout {
         let mut layers = Vec::new();
         let mut pool_pair = 0usize;
 
-        for layer in 0..config.num_hidden_layers {
+        for layer in 0..num_hidden_layers {
             let win_plane = layer / 4;
             let win_off = (layer % 4) * WIN_STRIDE_BF16;
-            let ratio = config.ratio(layer);
+            let ratio = attention.ratio(layer);
             let source = match ratio {
                 0 => None,
                 _ => {
-                    let Some(owner) = Config::source(&config.kv_source_layer_ids, layer) else {
+                    let Some(owner) = attention.kv_source(layer) else {
                         return Err(Error::new(format!(
                             "layer {layer} has entries of no source"
                         )));
                     };
-                    if config.ratio(owner) != ratio {
+                    if attention.ratio(owner) != ratio {
                         return Err(Error::new(format!(
                             "layer {layer} of ratio {ratio} reads layer {owner}'s entries"
                         )));
@@ -189,7 +192,7 @@ impl Layout {
         Ok(Self {
             layers,
             sources,
-            window: config.sliding_window,
+            window: attention.sliding_window,
             planes: PLANES,
             plane_width: PLANE_WIDTH,
         })
@@ -204,12 +207,12 @@ pub struct Rope {
 }
 
 impl Rope {
-    pub fn new(config: &Config) -> Result<Self> {
+    pub fn new(rope: &RopeConfig, qk_rope_head_dim: usize) -> Result<Self> {
         let frequencies = |theta: f32| -> Result<Tensor> {
             let mut out = Tensor::unbound();
             call::<InvFreq>(InvFreqArgs {
                 theta,
-                dim: config.qk_rope_head_dim,
+                dim: qk_rope_head_dim,
                 axes: 1,
                 out: &mut out,
             })?;
@@ -217,9 +220,9 @@ impl Rope {
         };
 
         Ok(Self {
-            plain: frequencies(config.rope_theta)?,
-            compressed: frequencies(config.compress_rope_theta)?,
-            yarn: config.yarn(),
+            plain: frequencies(rope.rope_theta)?,
+            compressed: frequencies(rope.compress_rope_theta)?,
+            yarn: rope.yarn(qk_rope_head_dim),
         })
     }
 
@@ -293,14 +296,14 @@ impl Attention {
         layer: usize,
         layout: &Layout,
     ) -> Result<Self> {
+        let attn = &config.attention;
+        let idx = &config.indexer;
         let split = mesh.tensor;
         let parts = split.parts as usize;
-        if !config.num_attention_heads.is_multiple_of(parts)
-            || !config.o_groups.is_multiple_of(parts)
-        {
+        if !attn.num_attention_heads.is_multiple_of(parts) || !attn.o_groups.is_multiple_of(parts) {
             return Err(Error::new(format!(
                 "{} heads in {} groups over {parts} ranks",
-                config.num_attention_heads, config.o_groups
+                attn.num_attention_heads, attn.o_groups
             )));
         }
         let (column, row) = match parts {
@@ -310,15 +313,15 @@ impl Attention {
         let eps = config.rms_norm_eps;
         let rows = layout.layers[layer];
         let source = rows.source.map(|index| layout.sources[index]);
-        let owns = config.kv_source_layer_ids.contains(&layer) && rows.ratio > 0;
-        let indexes = config.index_source_layer_ids.contains(&layer) && rows.ratio > 0;
+        let owns = attn.kv_source_layer_ids.contains(&layer) && rows.ratio > 0;
+        let indexes = idx.index_source_layer_ids.contains(&layer) && rows.ratio > 0;
 
         let hidden = config.hidden_size;
-        let dim = config.head_dim;
-        let q_lora_rank = config.q_lora_rank;
-        let total_heads = config.num_attention_heads;
-        let total_groups = config.o_groups;
-        let o_lora_rank = config.o_lora_rank;
+        let dim = attn.head_dim;
+        let q_lora_rank = attn.q_lora_rank;
+        let total_heads = attn.num_attention_heads;
+        let total_groups = attn.o_groups;
+        let o_lora_rank = attn.o_lora_rank;
         let fp8 = weights.with_dtype(DType::Fp8);
         let scales = weights.with_dtype(DType::E8m0);
 
@@ -343,18 +346,18 @@ impl Attention {
                     wk: indexer
                         .at("wk")
                         .at("weight")
-                        .tensor(&[config.index_head_dim, dim], Parallel::None)?,
+                        .tensor(&[idx.index_head_dim, dim], Parallel::None)?,
                     k_norm: indexer
                         .at("k_norm")
                         .at("weight")
-                        .tensor(&[config.index_head_dim], Parallel::None)?,
+                        .tensor(&[idx.index_head_dim], Parallel::None)?,
                     rows: source,
                 })
             }
             _ => None,
         };
 
-        let cand_layer = config.candidate_source_layer_id;
+        let cand_layer = idx.candidate_source_layer_id;
         let indexer = match indexes {
             true => {
                 let indexer = weights.at("indexer");
@@ -362,20 +365,20 @@ impl Attention {
                     wq_b: BlockScaled::new(
                         indexer.with_dtype(DType::Fp8).at("wq_b"),
                         q_lora_rank,
-                        config.index_n_heads * config.index_head_dim,
+                        idx.index_n_heads * idx.index_head_dim,
                         Parallel::None,
                     )?,
                     weights_proj: indexer
                         .at("weights_proj")
                         .at("weight")
-                        .tensor(&[config.index_n_heads, hidden], Parallel::None)?,
-                    heads: config.index_n_heads,
-                    dim: config.index_head_dim,
-                    topk: config.index_topk,
+                        .tensor(&[idx.index_n_heads, hidden], Parallel::None)?,
+                    heads: idx.index_n_heads,
+                    dim: idx.index_head_dim,
+                    topk: idx.index_topk,
                     is_candidate_source: cand_layer == layer,
                     uses_candidates: layer > cand_layer,
-                    candidate_topk_blocks: config.candidate_topk_blocks,
-                    candidate_block_size: config.candidate_block_size,
+                    candidate_topk_blocks: idx.candidate_topk_blocks,
+                    candidate_block_size: idx.candidate_block_size,
                     rank: split.index as usize,
                     ranks: parts,
                 })
@@ -426,10 +429,10 @@ impl Attention {
             rows,
             source,
             window: layout.window,
-            heads: config.num_attention_heads / parts,
-            groups: config.o_groups / parts,
-            head_dim: config.head_dim,
-            q_lora_rank: config.q_lora_rank,
+            heads: total_heads / parts,
+            groups: total_groups / parts,
+            head_dim: dim,
+            q_lora_rank,
             eps,
         })
     }
