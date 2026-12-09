@@ -93,6 +93,12 @@ impl Drop for Core {
             if reclaim::discarding() {
                 return Ok(());
             }
+            // Defer `cuGraphDestroy` outside `GRAPH_DRIVER_LOCK` and `driver_gate` while a heavy
+            // GPU step is executing on this device.
+            crate::driver_gate::wait_heavy_step_idle(context.device());
+            if reclaim::discarding() {
+                return Ok(());
+            }
             let result = driver::in_context(context.raw(), |driver| {
                 let _op = enter_graph_op("cuGraphDestroy");
                 driver.check(
@@ -129,6 +135,10 @@ impl Graph {
     /// to stay alive for the executable's node parameters to be updatable,
     /// which the returned value guarantees by holding it.
     pub fn instantiate(&self) -> Result<GraphExec> {
+        // Defer background warm-up/capture graph instantiation outside `GRAPH_DRIVER_LOCK` and
+        // `driver_gate` while a heavy GPU step is running on this device. Foreground serving
+        // threads (e.g. `refresh_for_replay`) hold `ForegroundServingGuard` and bypass deferral.
+        crate::driver_gate::wait_heavy_step_idle(self.core.device);
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
@@ -187,6 +197,7 @@ impl Graph {
     /// The driver's refusal of the copy, of a node's parameters, or of a function of another
     /// context than the template's.
     pub fn with_functions(&self, functions: &[(&Function, Retarget<'_>)]) -> Result<(Self, usize)> {
+        crate::driver_gate::wait_heavy_step_idle(self.core.device);
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
@@ -409,6 +420,7 @@ impl GraphExec {
     ///
     /// The driver's refusal, with the update's result code when it states one.
     pub fn update(&self, graph: &Graph) -> Result<()> {
+        crate::driver_gate::wait_heavy_step_idle(self.core.device);
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut info = driver::ExecUpdateInfo {
@@ -444,6 +456,12 @@ impl Drop for GraphExec {
         // Queued before the template's own release, which the `core` clone
         // keeps from happening first.
         reclaim::defer(move || {
+            if reclaim::discarding() {
+                return Ok(());
+            }
+            // Defer `cuGraphExecDestroy` outside `GRAPH_DRIVER_LOCK` and `driver_gate` while a
+            // heavy GPU step is executing on `core.device`.
+            crate::driver_gate::wait_heavy_step_idle(core.device);
             if reclaim::discarding() {
                 return Ok(());
             }

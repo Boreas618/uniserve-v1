@@ -493,6 +493,13 @@ impl Drop for PinnedBuffer {
             if reclaim::discarding() {
                 return Ok(());
             }
+            // Defer `cuMemFreeHost` (which implicitly synchronizes in-flight GPU work inside
+            // `libcuda.so`) outside `HOST_PIN_DRIVER_LOCK` and `driver_gate` while a heavy GPU
+            // step (e.g. a large prefill) is executing on this device.
+            crate::driver_gate::wait_heavy_step_idle(context.device());
+            if reclaim::discarding() {
+                return Ok(());
+            }
             let result = in_context(context.raw(), |driver| {
                 let _op = enter_host_pin_op("cuMemFreeHost");
                 // SAFETY: `pointer.0` is owned and freed once without stripping pointer provenance.
@@ -631,6 +638,13 @@ impl HostRegistration {
 
 impl Drop for HostRegistration {
     fn drop(&mut self) {
+        if reclaim::discarding() {
+            return;
+        }
+        // Defer `cuMemHostUnregister` (which holds `libcuda.so` context locks while implicitly
+        // synchronizing in-flight GPU work) outside `HOST_PIN_DRIVER_LOCK` and `driver_gate`
+        // whenever a heavy GPU step (e.g. an 8K prefill) is executing on `self.context.device()`.
+        crate::driver_gate::wait_heavy_step_idle(self.context.device());
         if reclaim::discarding() {
             return;
         }

@@ -8,22 +8,31 @@
 //! single-lane serving-priority background gate ([`enter_background`] / [`try_enter_background`]).
 //!
 //! Lock ordering across the crate is strictly acyclic:
-//! `background_lane < capture_plan_gate < private::lock_device_window(device) < driver_gate < CUDA driver locks`.
+//! `background_lane < LIBRARY_DRIVER_LOCK < capture_plan_gate < private::lock_device_window(device) < {VMM_DRIVER_LOCK, GRAPH_DRIVER_LOCK, HOST_PIN_DRIVER_LOCK} < driver_gate < CUDA driver locks`.
 //! Never hold `background_lane` or `driver_gate` across `reclaim::flush()`, `MeasuredWindow`, or
 //! any blocking Storage Server RPC (`reserve*` / `request_reclaim`) that can trigger in-process
 //! reclaim. Conversely, resource teardown and reclaim paths (`cuMemUnmap`, `cuMemAddressFree`,
 //! `cuMemRelease`, `cuMemHostUnregister`, `cuMulticastUnbind`, `VirtualPool` teardown) never
 //! acquire `background_lane`; they defer strictly to live serving collectives through
 //! [`enter_driver_op`] alone, making allocation-vs-reclaim AB-BA deadlock structurally impossible.
+//!
+//! Background/teardown implicit-sync CUDA driver calls (`cuMemHostUnregister`, `cuMemFreeHost`,
+//! `cuLibraryLoadData`, `cuLibraryUnload`, background `cuGraphInstantiateWithFlags`,
+//! `cuGraphExecDestroy`, `cuGraphDestroy`) also call [`wait_heavy_step_idle`] outside
+//! `driver_gate` and leaf driver serializer locks so they do not enter `libcuda.so` while a heavy
+//! GPU step (such as a large prefill) is executing on the same device.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use hlse_core::graph_lease::{BipartiteGate, ThreadLockState};
+
+use crate::DeviceId;
 
 /// Default wall-time threshold (`5 ms`) for slow Layer 1 CUDA driver FFI calls
 /// (`HLSE_STALL_CUDA_US`).
@@ -588,15 +597,266 @@ impl BackgroundLane {
     }
 }
 
+/// Maximum concurrent CUDA devices tracked inline with lock-free atomic fast paths in
+/// [`HeavyStepGate`] (covers up to 64 local GPUs per process without heap allocation; higher
+/// ordinals hash modulo the table size).
+const HEAVY_STEP_DEVICE_SLOTS: usize = 64;
+
+/// Maximum concurrent active heavy-step creator threads tracked inline per device slot.
+const HEAVY_STEP_CREATOR_SLOTS: usize = 16;
+
+/// Maximum completed heavy GPU steps a background driver-syncing op defers across when a
+/// dedicated prefill worker pipelines heavy steps back-to-back without ever draining to zero
+/// (`active > 0` continuously), guaranteeing bounded liveness and zero starvation.
+const MAX_DEFERRED_HEAVY_STEPS: u64 = 2;
+
+/// Bounded safety ceiling for one [`wait_heavy_step_idle`] condvar wait so an unexpectedly slow
+/// or stalled GPU step can never block background teardown or `reclaim::flush()` indefinitely.
+const HEAVY_STEP_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Per-device heavy GPU step tracking state guarded by [`HeavyStepSlot::state`].
+struct DeviceHeavyState {
+    active: usize,
+    completed: u64,
+    next_token: u64,
+    /// Creator thread IDs of currently active heavy steps on this device, keyed by monotonic
+    /// token, so a thread holding a [`HeavyStepGuard`] never self-blocks in
+    /// [`wait_heavy_step_idle`] even if the guard is later moved and dropped on a completion
+    /// thread.
+    creators: [Option<(u64, ThreadId)>; HEAVY_STEP_CREATOR_SLOTS],
+}
+
+impl DeviceHeavyState {
+    const fn new() -> Self {
+        Self {
+            active: 0,
+            completed: 0,
+            next_token: 1,
+            creators: [None; HEAVY_STEP_CREATOR_SLOTS],
+        }
+    }
+
+    fn alloc_token(&mut self) -> u64 {
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        token
+    }
+
+    fn insert_creator(&mut self, token: u64, tid: ThreadId) {
+        for slot in &mut self.creators {
+            if slot.is_none() {
+                *slot = Some((token, tid));
+                return;
+            }
+        }
+    }
+
+    fn remove_creator(&mut self, token: u64) {
+        for slot in &mut self.creators {
+            if slot.is_some_and(|(t, _)| t == token) {
+                *slot = None;
+                return;
+            }
+        }
+    }
+
+    fn has_creator(&self, tid: ThreadId) -> bool {
+        self.creators
+            .iter()
+            .any(|slot| slot.is_some_and(|(_, owner)| owner == tid))
+    }
+}
+
+/// Per-device condvar slot for deferring background implicit-sync CUDA driver calls while a heavy
+/// GPU step (e.g. a large prefill) is executing on that device.
+struct HeavyStepSlot {
+    /// Lock-free mirror of `state.active` so [`wait_heavy_step_idle`] takes zero mutex locks when
+    /// no heavy step is active on this device.
+    active_fast: AtomicUsize,
+    state: Mutex<DeviceHeavyState>,
+    wake: Condvar,
+}
+
+impl HeavyStepSlot {
+    const fn new() -> Self {
+        Self {
+            active_fast: AtomicUsize::new(0),
+            state: Mutex::new(DeviceHeavyState::new()),
+            wake: Condvar::new(),
+        }
+    }
+}
+
+/// Process-wide per-device heavy GPU step tracker.
+struct HeavyStepGate {
+    slots: [HeavyStepSlot; HEAVY_STEP_DEVICE_SLOTS],
+}
+
+impl HeavyStepGate {
+    const fn new() -> Self {
+        Self {
+            slots: [const { HeavyStepSlot::new() }; HEAVY_STEP_DEVICE_SLOTS],
+        }
+    }
+
+    fn slot(&self, device: DeviceId) -> &HeavyStepSlot {
+        let index = usize::try_from(device.0).map_or(0, |id| id % HEAVY_STEP_DEVICE_SLOTS);
+        &self.slots[index]
+    }
+
+    fn enter(&self, device: DeviceId) -> u64 {
+        let tid = std::thread::current().id();
+        let slot = self.slot(device);
+        let mut state = crate::lock(&slot.state);
+        assert!(
+            state.active < usize::MAX,
+            "heavy GPU step count overflowed on {device}"
+        );
+        let token = state.alloc_token();
+        state.active += 1;
+        state.insert_creator(token, tid);
+        slot.active_fast.store(state.active, Ordering::Release);
+        token
+    }
+
+    fn exit(&self, device: DeviceId, token: u64) {
+        let slot = self.slot(device);
+        let mut state = crate::lock(&slot.state);
+        debug_assert!(state.active > 0);
+        state.remove_creator(token);
+        state.active = state.active.saturating_sub(1);
+        state.completed = state.completed.wrapping_add(1);
+        slot.active_fast.store(state.active, Ordering::Release);
+        // Notify on every completion (even when `active` stays `> 0` under pipelined prefills) so
+        // waiters bounded by `max_deferred` observe `completed` advancing immediately.
+        slot.wake.notify_all();
+    }
+
+    fn wait_idle_with(&self, device: DeviceId, max_deferred: u64, timeout: Duration) {
+        let slot = self.slot(device);
+        if slot.active_fast.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let tid = std::thread::current().id();
+        let mut state = crate::lock(&slot.state);
+        if state.active == 0 || state.has_creator(tid) {
+            return;
+        }
+        let start_completed = state.completed;
+        let deadline = Instant::now() + timeout;
+        while state.active > 0
+            && state.completed.wrapping_sub(start_completed) < max_deferred
+            && !crate::reclaim::discarding()
+        {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, result) = slot
+                .wake
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if state.has_creator(tid) || result.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
 static BACKGROUND_LANE: BackgroundLane = BackgroundLane::new();
 static GATE: Gate = Gate::new("collective_submit", "driver_op");
 static CAPTURE_PLAN_GATE: Gate = Gate::new("capture", "plan");
+static HEAVY_STEP_GATE: HeavyStepGate = HeavyStepGate::new();
 
 thread_local! {
     /// Per-thread verified lock-order and re-entrancy state (`core::graph_lease::ThreadLockState`).
     static LOCK_STATE: Cell<ThreadLockState> = const { Cell::new(ThreadLockState::new()) };
     /// Per-thread re-entrancy depth for the single-lane serving-priority background gate.
     static BG_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// Per-thread re-entrancy depth for foreground serving worker execution
+    /// ([`enter_foreground_serving`]), ensuring foreground critical paths never wait in
+    /// [`wait_heavy_step_idle`].
+    static FOREGROUND_SERVING_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard marking the calling thread as executing a foreground serving critical path (such as
+/// worker step execution or on-demand graph refresh), guaranteeing [`wait_heavy_step_idle`]
+/// returns immediately without blocking even when another co-resident epoch has a heavy GPU step
+/// in flight on the same device.
+///
+/// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it.
+pub struct ForegroundServingGuard {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for ForegroundServingGuard {
+    fn drop(&mut self) {
+        let depth = FOREGROUND_SERVING_DEPTH.get();
+        debug_assert!(depth > 0);
+        FOREGROUND_SERVING_DEPTH.set(depth.saturating_sub(1));
+    }
+}
+
+/// Marks the calling thread as inside a foreground serving critical path until the returned guard
+/// drops. Re-entrant on the same thread.
+pub fn enter_foreground_serving() -> ForegroundServingGuard {
+    let depth = FOREGROUND_SERVING_DEPTH.get();
+    assert!(
+        depth < usize::MAX,
+        "foreground serving guard re-entrancy overflow"
+    );
+    FOREGROUND_SERVING_DEPTH.set(depth + 1);
+    ForegroundServingGuard {
+        _not_send: PhantomData,
+    }
+}
+
+/// RAII guard marking an in-flight heavy GPU step (such as a large prefill or media forward) on
+/// one device so background/teardown implicit-sync CUDA driver calls defer outside `driver_gate`
+/// until the heavy step completes.
+///
+/// `Send + Sync`: may be created on the submitting worker thread and dropped on a completion
+/// lander thread the instant the GPU finishes. Must never be held across `reclaim::flush()`.
+pub struct HeavyStepGuard {
+    device: DeviceId,
+    token: u64,
+}
+
+impl Drop for HeavyStepGuard {
+    fn drop(&mut self) {
+        HEAVY_STEP_GATE.exit(self.device, self.token);
+    }
+}
+
+/// Marks one heavy GPU step as in flight on `device` until the returned [`HeavyStepGuard`] drops.
+pub fn enter_heavy_step(device: DeviceId) -> HeavyStepGuard {
+    let token = HEAVY_STEP_GATE.enter(device);
+    HeavyStepGuard { device, token }
+}
+
+/// Defers a background/teardown implicit-sync CUDA driver call while a heavy GPU step is executing
+/// on `device`.
+///
+/// Returns immediately without locking when:
+/// - the calling thread is inside [`enter_foreground_serving`] (foreground critical path);
+/// - the calling thread already holds `driver_gate` Side B (`driver_op_depth > 0`);
+/// - the calling thread itself created an active [`HeavyStepGuard`] on `device` (no self-block);
+/// - no heavy step is currently active on `device` (lock-free atomic fast path); or
+/// - process-exit discard (`reclaim::discarding()`) is active.
+///
+/// Must be called outside `driver_gate` and leaf driver serializer locks so parked callers never
+/// block foreground collective submissions.
+pub fn wait_heavy_step_idle(device: DeviceId) {
+    if FOREGROUND_SERVING_DEPTH.get() > 0
+        || LOCK_STATE.get().driver_op_depth > 0
+        || crate::reclaim::discarding()
+    {
+        return;
+    }
+    HEAVY_STEP_GATE.wait_idle_with(device, MAX_DEFERRED_HEAVY_STEPS, HEAVY_STEP_WAIT_TIMEOUT);
 }
 
 /// RAII guard for the process-wide single-lane serving-priority background driver lane obtained
@@ -1757,5 +2017,222 @@ mod tests {
 
         gate.exit_b(tok);
         assert!(super::snapshot_active_driver_holder_from(&gate, &bg_lane).is_empty());
+    }
+
+    #[test]
+    fn heavy_step_defers_background_ops_until_cross_thread_guard_drops() {
+        let dev_busy = crate::DeviceId(61);
+        let dev_other = crate::DeviceId(62);
+
+        let guard = super::enter_heavy_step(dev_busy);
+        let (drop_tx, drop_rx) = std::sync::mpsc::channel::<()>();
+        let (lander_ready_tx, lander_ready_rx) = std::sync::mpsc::channel::<()>();
+        // Move `HeavyStepGuard` to a separate lander thread to verify `Send` and cross-thread drop.
+        let lander = thread::spawn(move || {
+            let held = guard;
+            lander_ready_tx.send(()).unwrap();
+            drop_rx.recv().unwrap();
+            drop(held);
+        });
+        lander_ready_rx.recv().unwrap();
+
+        // Another device is unaffected and returns immediately.
+        let other_start = Instant::now();
+        super::wait_heavy_step_idle(dev_other);
+        assert!(
+            other_start.elapsed() < Duration::from_millis(50),
+            "heavy step on {dev_busy} must not defer {dev_other}"
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_bg = Arc::clone(&woke);
+        let bg = thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            super::wait_heavy_step_idle(dev_busy);
+            woke_bg.store(true, Ordering::Release);
+        });
+        entered_rx.recv().unwrap();
+
+        // Give the background thread a chance to enter `wait_timeout` on the condvar without
+        // sleeping, confirming it does not return prematurely while `guard` is held.
+        for _ in 0..64 {
+            thread::yield_now();
+        }
+        assert!(
+            !woke.load(Ordering::Acquire),
+            "background op returned while heavy step guard was still held on {dev_busy}"
+        );
+
+        let release_at = Instant::now();
+        drop_tx.send(()).unwrap();
+        lander.join().unwrap();
+        bg.join().unwrap();
+        assert!(woke.load(Ordering::Acquire));
+        assert!(
+            release_at.elapsed() < Duration::from_millis(200),
+            "background waiter did not wake promptly after cross-thread guard drop"
+        );
+    }
+
+    #[test]
+    fn heavy_step_same_thread_foreground_and_driver_op_never_block() {
+        let dev = crate::DeviceId(60);
+
+        // 1. Same-thread creator exemption without `ForegroundServingGuard`.
+        let guard = super::enter_heavy_step(dev);
+        let t0 = Instant::now();
+        super::wait_heavy_step_idle(dev);
+        assert!(
+            t0.elapsed() < Duration::from_millis(50),
+            "creator thread must never self-block in wait_heavy_step_idle"
+        );
+        drop(guard);
+
+        // 2. Another thread holds `HeavyStepGuard`, while foreground serving thread (including
+        //    nested `enter_foreground_serving`) and a thread already holding `enter_driver_op`
+        //    bypass deferral immediately.
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = thread::spawn(move || {
+            let _heavy = super::enter_heavy_step(dev);
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+
+        {
+            let _fg_outer = super::enter_foreground_serving();
+            let _fg_inner = super::enter_foreground_serving();
+            let t1 = Instant::now();
+            super::wait_heavy_step_idle(dev);
+            assert!(
+                t1.elapsed() < Duration::from_millis(50),
+                "foreground serving thread must never wait in wait_heavy_step_idle"
+            );
+        }
+
+        {
+            let _op = super::enter_driver_op("test_nested_driver_op");
+            let t2 = Instant::now();
+            super::wait_heavy_step_idle(dev);
+            assert!(
+                t2.elapsed() < Duration::from_millis(50),
+                "thread holding driver_gate Side B must never wait in wait_heavy_step_idle"
+            );
+        }
+
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[test]
+    fn heavy_step_pipelined_prefills_never_starve_background_waiter() {
+        let gate = Arc::new(super::HeavyStepGate::new());
+        let dev = crate::DeviceId(0);
+
+        // Hold two overlapping heavy steps (`active == 2`) to simulate a dedicated PD prefill
+        // worker pipelining prefills continuously without ever dropping `active` to `0`.
+        let tok1 = gate.enter(dev);
+        let tok2 = gate.enter(dev);
+
+        let gate_bg = Arc::clone(&gate);
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let waiter = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            gate_bg.wait_idle_with(dev, 2, Duration::from_secs(5));
+            done_bg.store(true, Ordering::Release);
+        });
+        started_rx.recv().unwrap();
+        for _ in 0..64 {
+            thread::yield_now();
+        }
+        assert!(
+            !done.load(Ordering::Acquire),
+            "waiter must defer across the first pipelined heavy step"
+        );
+
+        // Complete step 1 while immediately launching step 3 (`active` stays `>= 1`).
+        let tok3 = gate.enter(dev);
+        gate.exit(dev, tok1);
+        for _ in 0..64 {
+            thread::yield_now();
+        }
+        assert!(
+            !done.load(Ordering::Acquire),
+            "waiter should still defer after 1 completion when max_deferred == 2"
+        );
+
+        // Complete step 2 while launching step 4 (`active` STILL `>= 2`, never `0`, but
+        // `completed` advanced by `2 == max_deferred`). Waiter must wake immediately.
+        let tok4 = gate.enter(dev);
+        let wake_at = Instant::now();
+        gate.exit(dev, tok2);
+        waiter.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+        assert!(
+            wake_at.elapsed() < Duration::from_millis(200),
+            "pipelined prefills starved background waiter past max_deferred"
+        );
+
+        gate.exit(dev, tok3);
+        gate.exit(dev, tok4);
+        assert_eq!(gate.slot(dev).active_fast.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn heavy_step_and_driver_gate_concurrent_stress_has_no_deadlock() {
+        let dev = crate::DeviceId(59);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (lander_tx, lander_rx) = std::sync::mpsc::channel::<super::HeavyStepGuard>();
+
+        // Simulated lander thread dropping `HeavyStepGuard`s asynchronously.
+        let lander = thread::spawn(move || {
+            for guard in lander_rx {
+                thread::yield_now();
+                drop(guard);
+            }
+        });
+
+        // Background teardown/loader threads deferring outside `driver_gate`.
+        let mut bg_handles = Vec::new();
+        for _ in 0..3 {
+            let stop = Arc::clone(&stop);
+            bg_handles.push(thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    super::wait_heavy_step_idle(dev);
+                    let _op = super::enter_driver_op("stress_teardown");
+                    thread::yield_now();
+                }
+            }));
+        }
+
+        // Foreground worker thread submitting collectives, nested foreground refresh, and
+        // overlapping heavy steps handed off to the lander thread.
+        for _ in 0..80 {
+            let _fg = super::enter_foreground_serving();
+            super::wait_heavy_step_idle(dev);
+            super::enter_collective_submit();
+            thread::yield_now();
+            super::exit_collective_submit();
+            let guard = super::enter_heavy_step(dev);
+            lander_tx.send(guard).unwrap();
+        }
+
+        drop(lander_tx);
+        lander.join().unwrap();
+        stop.store(true, Ordering::Release);
+        for h in bg_handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            super::HEAVY_STEP_GATE
+                .slot(dev)
+                .active_fast
+                .load(Ordering::Acquire),
+            0
+        );
     }
 }
