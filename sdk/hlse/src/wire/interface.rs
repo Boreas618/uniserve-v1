@@ -150,14 +150,14 @@ fn decode_reply<R: DeserializeOwned>(reply: &[u8]) -> Result<R> {
 /// Per-instance registration table backing wasm32 interface dispatch with bounded integer indices
 /// instead of raw pointers crossing the Wasm ABI.
 ///
-/// Each entry lives in its own heap-allocated `Box<UnsafeCell<Handler>>` so growing the table
-/// never moves an active entry, and the table's `RefCell` borrow is released before invoking the
-/// handler so a Wasm `unreachable` trap (which skips stack `Drop`s under `panic = "abort"`) can
-/// never leave a borrow flag poisoned across subsequent calls into the same instance.
+/// Each slot holds `Option<Handler>` inside `RefCell<Vec<Option<Handler>>>`. Dispatch moves the
+/// handler out of its slot and drops the table borrow before invoking it, then puts it back on
+/// return — zero `unsafe`, re-entrant calls into distinct entries work freely, same-entry
+/// re-entrancy fails cleanly instead of aliasing `&mut`, and a Wasm `unreachable` trap (which
+/// skips stack `Drop`s under `panic = "abort"`) never poisons the table's `RefCell` borrow flag.
 #[cfg(target_arch = "wasm32")]
 mod table {
-    use std::cell::{RefCell, UnsafeCell};
-    use std::pin::Pin;
+    use std::cell::RefCell;
 
     use super::Interface;
     use crate::{abi, base};
@@ -165,7 +165,7 @@ mod table {
     type Handler = Box<dyn FnMut(u32, &[u8]) -> Vec<u8>>;
 
     thread_local! {
-        static REGISTRATIONS: RefCell<Vec<Pin<Box<UnsafeCell<Handler>>>>> =
+        static REGISTRATIONS: RefCell<Vec<Option<Handler>>> =
             const { RefCell::new(Vec::new()) };
     }
 
@@ -181,7 +181,7 @@ mod table {
         let entry = REGISTRATIONS.with(|table| {
             let mut slots = table.borrow_mut();
             let index = slots.len();
-            slots.push(Box::pin(UnsafeCell::new(handler)));
+            slots.push(Some(handler));
             index
         });
         base::register(I::NAME, key, entry, trampoline);
@@ -194,18 +194,21 @@ mod table {
     }
 
     fn dispatch(entry: usize, method: u32, input: &[u8]) -> Vec<u8> {
-        let ptr = REGISTRATIONS.with(|table| table.borrow().get(entry).map(|slot| slot.get()));
-        let Some(ptr) = ptr else {
+        let taken =
+            REGISTRATIONS.with(|table| table.borrow_mut().get_mut(entry).and_then(Option::take));
+        let Some(mut handler) = taken else {
             return abi::encode(&Err::<(), String>(format!(
-                "unknown interface registration {entry}"
+                "unknown or unavailable interface registration {entry}"
             )))
             .unwrap_or_default();
         };
-        // SAFETY: `entry` was bounds-checked against `REGISTRATIONS`, each slot is heap-pinned in
-        // its own `Box<UnsafeCell<Handler>>` for the lifetime of the Wasm instance, and a Wasm
-        // instance runs single-threaded with re-entrant `base::call` targeting distinct entries.
-        let handler = unsafe { &mut *ptr };
-        handler(method, input)
+        let reply = handler(method, input);
+        REGISTRATIONS.with(|table| {
+            if let Some(slot) = table.borrow_mut().get_mut(entry) {
+                *slot = Some(handler);
+            }
+        });
+        reply
     }
 }
 

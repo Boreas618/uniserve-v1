@@ -190,8 +190,8 @@ impl Node {
         //    `worker_groups` from this leader to `target` in one package), apply those first while
         //    keeping the current leader's `hosts` and `admin_config`.
         let mut pre_handover = package.config.clone();
-        pre_handover.hosts = serving_config.hosts.clone();
-        pre_handover.admin_config = serving_config.admin_config.clone();
+        pre_handover.placement.hosts = serving_config.placement.hosts.clone();
+        pre_handover.service.admin = serving_config.service.admin.clone();
         let pre_changes = proto::reload::changes(Some(&serving_config), &pre_handover);
         if !pre_changes.is_empty() || leader.runs_other_build() {
             let mut phases = leader.update_watch();
@@ -350,7 +350,7 @@ impl Node {
             elapsed_s: began.elapsed().as_secs_f64(),
             config: target_config_printed,
             stated: package.stated.paths(),
-            api_key: package.config.server_config.api_key.clone(),
+            api_key: package.config.service.server.api_key.clone(),
             revisions: exported,
             replicas,
             adapters: leader.adapters_snapshot(),
@@ -371,8 +371,8 @@ impl Node {
             target: target.to_owned(),
             target_address: target_info.address.clone(),
             revision: number,
-            join_port: if package.config.hosts.len() > 1 {
-                package.config.admin_config.join
+            join_port: if package.config.placement.hosts.len() > 1 {
+                package.config.service.admin.join
             } else {
                 0
             },
@@ -462,7 +462,7 @@ impl Node {
                 // local process on this host (`OldStop`), then drop our Storage Server (`OldEnd`).
                 let daemon_arc = Arc::clone(&live.daemon);
                 let target_owned = target.to_owned();
-                let new_hosts = package.config.hosts.clone();
+                let new_hosts = package.config.placement.hosts.clone();
                 let finish_res = tokio::task::spawn_blocking(move || {
                     let daemon = service::lock(&daemon_arc);
                     let Some(daemon) = daemon.as_ref() else {

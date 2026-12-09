@@ -20,6 +20,8 @@
 //! (the Transfer Server) from its own image by that command
 //! (`storage_server::command::program`).
 
+#![forbid(unsafe_code)]
+
 use std::io::Write as _;
 use std::path::PathBuf;
 

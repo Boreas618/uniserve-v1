@@ -318,7 +318,7 @@ pub(crate) fn predecessor_serving(
     warm_sampled: bool,
     active_rows: u32,
 ) -> proto::request::wire::Predecessor {
-    let builtins = config.builtins.clone().unwrap_or_default();
+    let builtins = config.engine.builtins.clone().unwrap_or_default();
     let abi_identity = match abi_identity {
         Some(id) if !id.is_empty() => id.to_owned(),
         _ if served_build.is_none_or(|b| b.is_empty() || b == builder::sysroot::engine_build()) => {
@@ -331,10 +331,12 @@ pub(crate) fn predecessor_serving(
         builtins: builtins.directory,
         builtins_digest: builtins.digest,
         package: config
+            .engine
             .package
             .as_ref()
             .map(|package| package.directory.clone()),
         package_digest: config
+            .engine
             .package
             .as_ref()
             .map(|package| package.digest.clone())
@@ -575,14 +577,14 @@ impl Leader {
                 mark.epoch, mark.reason
             )));
         }
-        let options = target.update_config.clone();
+        let options = target.service.update.clone();
         if form == Effect::Epoch {
             // A serving engine's operations thread runs its cache operations one after another,
             // and one may take seconds (a `Grow` that creates the segments a rollback or a commit
             // gave back): the room this update's targets ask for is made behind it, in its turn.
             // How long an operation waits says nothing about the engine's life, which its process
             // states: a lost engine is replaced once its end is proven (`Replica::watch_engine`).
-            if current.flush != target.flush {
+            if current.controls.flush != target.controls.flush {
                 for replica in self.replicas() {
                     if let Some(client) = replica.client() {
                         replica.flush_cache(&client);
@@ -650,16 +652,16 @@ impl Leader {
                 Convergence::Unchanged => {}
             }
         }
-        if target.update_config != current.update_config {
+        if target.service.update != current.service.update {
             self.replicas
-                .retain_observer_span(observe_span(&target.update_config));
+                .retain_observer_span(observe_span(&target.service.update));
         }
         let target_name = crate::config::served_model_name(&target);
         if target_name != crate::config::served_model_name(&current) {
             self.rename(target_name);
         }
-        if target.adapters != current.adapters {
-            self.hold_adapters(&target.adapters).await?;
+        if target.controls.adapters != current.controls.adapters {
+            self.hold_adapters(&target.controls.adapters).await?;
         }
         Ok(if changed {
             Convergence::InPlace
@@ -851,16 +853,16 @@ impl Leader {
             "recovered closed replica(s) via live update"
         );
         if closed == replicas.len() {
-            if target.update_config != current.update_config {
+            if target.service.update != current.service.update {
                 self.replicas
-                    .retain_observer_span(observe_span(&target.update_config));
+                    .retain_observer_span(observe_span(&target.service.update));
             }
             let target_name = crate::config::served_model_name(target);
             if target_name != crate::config::served_model_name(current) {
                 self.rename(target_name);
             }
-            if target.adapters != current.adapters {
-                self.hold_adapters(&target.adapters).await?;
+            if target.controls.adapters != current.controls.adapters {
+                self.hold_adapters(&target.controls.adapters).await?;
             }
             return Ok(true);
         }
@@ -1019,7 +1021,6 @@ impl Leader {
     }
 
     /// Starts an update in its epoch form.
-    #[allow(clippy::too_many_arguments)]
     async fn epoch_update(
         &self,
         number: u64,
@@ -1414,14 +1415,14 @@ impl Leader {
     /// launch.
     pub(crate) async fn take_start(&self, config: &Config) -> Result<(), UpdateError> {
         for replica in self.replicas() {
-            if config.paused {
+            if config.controls.paused {
                 replica.pause();
             }
         }
-        if !config.adapters.is_empty() {
-            self.hold_adapters(&config.adapters).await?;
+        if !config.controls.adapters.is_empty() {
+            self.hold_adapters(&config.controls.adapters).await?;
         }
-        if config.asleep {
+        if config.controls.asleep {
             for replica in self.replicas() {
                 let client = replica.client().ok_or(UpdateError::NoEngine)?;
                 replica.sleep(&client).await?;

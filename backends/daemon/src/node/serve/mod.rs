@@ -235,7 +235,7 @@ pub async fn serve(
     }
     // The leader resolves the media requests name by URL: a media directory it cannot read as
     // stated fails the start rather than every request that names a file.
-    crate::media::Connector::new(&package.config.media_config)
+    crate::media::Connector::new(&package.config.checkpoint.media)
         .context("invalid serving configuration")?;
 
     let revisions = Revisions::open(crate::package::revision::directory(&deployment)?)?;
@@ -265,7 +265,7 @@ pub async fn serve(
     let revisions = Arc::new(revisions);
     let instance = create_instance()?;
     let mut ready = Ready::new(ready, instance.path());
-    let listener = Listener::bind(&package.config.admin_config)
+    let listener = Listener::bind(&package.config.service.admin)
         .await
         .context("failed to bind the daemon's client listener")?;
     let admin_path = instance.path().join("admin.sock");
@@ -284,8 +284,8 @@ pub async fn serve(
     crate::package::copy::keep(&package).context("keeping the source of the package's module")?;
 
     let max_buffer_bytes = proto::config::request_buffer_bytes(
-        &package.config.server_config,
-        &package.config.media_config,
+        &package.config.service.server,
+        &package.config.checkpoint.media,
     );
     let connections = ConnectionManager::new(max_buffer_bytes);
     let start = Start {
@@ -411,8 +411,8 @@ pub(crate) async fn run_with_admin(
             .context("duplicating the command's socket")?,
     ];
     let node = Arc::new(Node {
-        server: options.server_config.clone(),
-        address: options.admin_config.clone(),
+        server: options.service.server.clone(),
+        address: options.service.admin.clone(),
         deployment,
         revisions,
         recorder,
@@ -579,7 +579,7 @@ impl Node {
     fn trace(&self, config: &Config) -> Option<Arc<Trace>> {
         self.trace
             .get_or_init(|| {
-                let directory = config.update_config.trace.as_ref()?;
+                let directory = config.service.update.trace.as_ref()?;
                 match Trace::open(directory, &self.deployment) {
                     Ok(trace) => {
                         self.revisions.trace_to(Arc::clone(&trace));
@@ -1080,14 +1080,14 @@ impl Node {
         // its own limit.
         self.connections
             .set_max_buffer_bytes(proto::config::request_buffer_bytes(
-                &config.server_config,
-                &config.media_config,
+                &config.service.server,
+                &config.checkpoint.media,
             ));
         let in_flight = Arc::new(InFlightTracker::default());
         // The media the deployment's video requests name by URL resolve under its policy here,
         // on the leader, where its media directory lies.
         let media = Arc::new(
-            crate::media::Connector::new(&config.media_config)
+            crate::media::Connector::new(&config.checkpoint.media)
                 .context("the deployment's media policy")?,
         );
         // The bridge handles the connections' bytes from the next engine generation on, which
@@ -1474,8 +1474,11 @@ impl Node {
         }
         let previous = stored.as_ref().map(|(previous, _)| previous);
         if let Some(previous) = previous {
-            crate::config::check_hosts_change(&previous.config.hosts, &package.config.hosts)
-                .map_err(ChangeError::state)?;
+            crate::config::check_hosts_change(
+                &previous.config.placement.hosts,
+                &package.config.placement.hosts,
+            )
+            .map_err(ChangeError::state)?;
         }
         let changes =
             proto::reload::changes(previous.map(|previous| &previous.config), &package.config);
@@ -1612,9 +1615,10 @@ impl Node {
         let mut program = false;
         let leader = &live.leader;
         let serving_config = leader.serving_config();
-        if let Some(target) =
-            crate::config::leader_switchover_target(&serving_config.hosts, &package.config.hosts)
-        {
+        if let Some(target) = crate::config::leader_switchover_target(
+            &serving_config.placement.hosts,
+            &package.config.placement.hosts,
+        ) {
             return Box::pin(self.switchover_leadership(
                 live,
                 (number, began),

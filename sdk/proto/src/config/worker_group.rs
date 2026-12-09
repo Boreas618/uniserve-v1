@@ -902,6 +902,8 @@ mod tests {
     /// validates with each host it names as the engine's, as the node of that host reads it, and places no rank
     /// on a CPU, which a node refuses: a main process serves CUDA devices.
     #[test]
+    // Walks the workspace `configs/` directory to validate every published deployment package.
+    #[allow(clippy::disallowed_methods)]
     fn published_deployments_place() {
         let root = std::path::Path::new(crate::WORKSPACE).join("configs");
         let mut files = 0;
@@ -918,7 +920,7 @@ mod tests {
                     continue;
                 }
                 let path = entry_path.join("Cargo.toml");
-                let text = std::fs::read_to_string(&path).unwrap();
+                let text = service::read_to_string(&path).unwrap();
                 // The package's layout is its options' `[[worker_groups]]` tables.
                 let manifest: toml::Table = toml::from_str(&text).unwrap();
                 let mut config = manifest["package"]["metadata"]["hlse"]

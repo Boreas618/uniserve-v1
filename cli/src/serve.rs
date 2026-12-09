@@ -31,13 +31,13 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use daemon::connections::command::{Report, Submit};
 use daemon::package::Package;
 use daemon::package::revision::{Record, Status};
+use service::UnixSocket;
 use tokio_util::sync::CancellationToken;
 
 use crate::cli::{LogLevels, ServeArgs};
@@ -157,7 +157,7 @@ where
 
 /// Submits `address` for deployment `name` to the daemon at `stream` as the deployment's next
 /// package and follows the change to its end: success when it converged.
-fn update(stream: UnixStream, name: &str, address: &str, digest: Option<&str>) -> Result<ExitCode> {
+fn update(stream: UnixSocket, name: &str, address: &str, digest: Option<&str>) -> Result<ExitCode> {
     // The command's end before the change converged is its rollback, so an interrupt ends it
     // however it was started: a shell starts a command in the background with SIGINT ignored.
     service::default_stop_signals();
@@ -183,7 +183,7 @@ fn update(stream: UnixStream, name: &str, address: &str, digest: Option<&str>) -
 
 /// Sends `submit` on `stream` and prints each report until the change ended: its record, or
 /// `None` when it was refused before a revision was written.
-fn exchange(mut stream: UnixStream, submit: &Submit) -> Result<Option<Record>> {
+fn exchange(mut stream: UnixSocket, submit: &Submit) -> Result<Option<Record>> {
     rpc::send_submit(&mut stream, submit, "submitting the package to the daemon")?;
     let ended = rpc::read_reports(stream, |report| match report {
         Report::Phase { phase } => {

@@ -4,9 +4,6 @@
 //! and maximum cost of one record, beside the cost of the clock read alone (`span::now`), in
 //! nanoseconds. Run with `cargo bench -p service --bench span`.
 
-// The benchmark times the records with the host's clock.
-#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
-
 use std::time::Instant;
 
 use service::span::{Stage, begin, now};

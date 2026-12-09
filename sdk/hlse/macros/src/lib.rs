@@ -153,7 +153,7 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
         accesses.push(receiver_access);
 
         let mut owned = Vec::new();
-        let mut names = Vec::new();
+        let mut bindings = Vec::new();
         let mut passed = Vec::new();
         let mut proxy_params = Vec::new();
         let mut proxy_args = Vec::new();
@@ -177,13 +177,14 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
                         let views = format_ident!("views_{position}");
                         owned.push(quote!(::std::vec::Vec<#view>));
                         passed.push(quote!(#local));
-                        names.push(local.clone());
+                        bindings.push(quote!(#local));
                         lent.push((local, picks, views.clone()));
                         sent.push(quote!(&#views));
                         continue;
                     }
                     sent.push(quote!(&#local));
 
+                    let mut mutable = false;
                     match &**ty {
                         Type::Reference(reference) => {
                             let inner = &reference.elem;
@@ -198,7 +199,10 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
                                 _ => owned.push(quote!(#inner)),
                             }
                             passed.push(match reference.mutability {
-                                Some(_) => quote!(&mut #local),
+                                Some(_) => {
+                                    mutable = true;
+                                    quote!(&mut #local)
+                                }
                                 None => quote!(&#local),
                             });
                         }
@@ -207,7 +211,11 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
                             passed.push(quote!(#local));
                         }
                     }
-                    names.push(local);
+                    bindings.push(if mutable {
+                        quote!(mut #local)
+                    } else {
+                        quote!(#local)
+                    });
                 }
             }
         }
@@ -223,8 +231,7 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
         let call = if decision {
             let lent_locals = lent.iter().map(|(local, _, _)| local);
             quote! {
-                #[allow(unused_mut)]
-                let (#(mut #names,)*): (#(#owned,)*) = ::hlse::abi::decode(input)?;
+                let (#(#bindings,)*): (#(#owned,)*) = ::hlse::abi::decode(input)?;
                 // The views lent across the boundary are this instance's decision: the
                 // implementation chooses among them, and its picks cross back as positions.
                 let result = ::hlse::decision::Brand::new(|brand| {
@@ -235,14 +242,12 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
             }
         } else if returns_result {
             quote! {
-                #[allow(unused_mut)]
-                let (#(mut #names,)*): (#(#owned,)*) = ::hlse::abi::decode(input)?;
+                let (#(#bindings,)*): (#(#owned,)*) = ::hlse::abi::decode(input)?;
                 let result = implementation.#ident(#(#passed),*)?;
             }
         } else {
             quote! {
-                #[allow(unused_mut)]
-                let (#(mut #names,)*): (#(#owned,)*) = ::hlse::abi::decode(input)?;
+                let (#(#bindings,)*): (#(#owned,)*) = ::hlse::abi::decode(input)?;
                 let result = implementation.#ident(#(#passed),*);
             }
         };

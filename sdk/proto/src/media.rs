@@ -42,7 +42,7 @@ const _: () = assert!(PART_BYTES < crate::MESSAGE_BYTES);
 /// without keeping a second complete payload in a `Vec`, and the finished medium is mapped from
 /// it. Dropping an incomplete transfer releases its storage.
 pub struct MediaReceiver {
-    file: std::fs::File,
+    file: service::shm::AnonymousFile,
     size: u64,
     written: u64,
 }
@@ -56,7 +56,7 @@ impl MediaReceiver {
                 "a medium's size exceeds the address space",
             )
         })?;
-        let file = service::shm::anonymous(length)?;
+        let file = service::shm::AnonymousFile::new(length)?;
         Ok(Self {
             file,
             size,
@@ -91,8 +91,8 @@ impl MediaReceiver {
                 "a medium's transfer is incomplete or its frame changes the length",
             ));
         }
-        service::shm::seal(&self.file)?;
-        MappedMedia::map(self.file.into(), size)
+        let descriptor = self.file.seal()?;
+        MappedMedia::map(descriptor, size)
     }
 }
 

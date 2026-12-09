@@ -485,7 +485,7 @@ async fn prepare_switchover(
             .context("staging imported revisions did not complete")??;
     }
 
-    let listener = Listener::bind(&config.admin_config)
+    let listener = Listener::bind(&config.service.admin)
         .await
         .context("failed to bind the new leader's client listener")?;
     let admin_path = instance_path.join("admin.sock");
@@ -496,7 +496,7 @@ async fn prepare_switchover(
         )
     })?;
     let leader_identity = crate::config::leader_identity(&config)?;
-    let multi_node = config.hosts.len() > 1;
+    let multi_node = config.placement.hosts.len() > 1;
     let join = if multi_node {
         leader_identity
             .join
@@ -615,7 +615,7 @@ async fn commit_and_promote(
         incoming.local,
         process_listener,
         join_listener,
-        config.admin_config.node_lease,
+        config.service.admin.node_lease,
         deployment.to_owned(),
     )?;
 
@@ -690,7 +690,7 @@ async fn commit_and_promote(
         join_endpoint,
     );
     let max_buffer_bytes =
-        proto::config::request_buffer_bytes(&config.server_config, &config.media_config);
+        proto::config::request_buffer_bytes(&config.service.server, &config.checkpoint.media);
     let connections = ConnectionManager::new(max_buffer_bytes);
     let stated = Stated::from_paths(payload.stated);
     let brought = Deployment {

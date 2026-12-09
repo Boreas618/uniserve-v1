@@ -481,7 +481,7 @@ impl Leader {
 
         let epoch = control.next_engine();
         let launches = epoch_launches(&engine_config, epoch, revision)?;
-        let span = observe_span(&config.update_config);
+        let span = observe_span(&config.service.update);
         let clients =
             futures::future::join_all(launches.into_iter().enumerate().map(|(index, args)| {
                 let starting = Arc::clone(&control);
@@ -612,14 +612,12 @@ impl Leader {
         epochs: Arc<Epochs>,
     ) -> anyhow::Result<Self> {
         let served_model_name = crate::config::served_model_name(options).to_owned();
-        let logging = &options.logging_config;
+        let logging = &options.service.logging;
         let stats_logger = logging
             .log_stats
             .then(|| StatsLogger::start(recorder.log().clone(), logging.stats_interval));
-        let replica_options = Config {
-            served_model_name: Some(served_model_name.clone()),
-            ..options.clone()
-        };
+        let mut replica_options = options.clone();
+        replica_options.checkpoint.served_model_name = Some(served_model_name.clone());
         let wal = Arc::new(Wal::new());
         let replay_buffer = Arc::new(replay_buffer::ReplayBuffer::default());
         let replicas = Replicas::new_optional(

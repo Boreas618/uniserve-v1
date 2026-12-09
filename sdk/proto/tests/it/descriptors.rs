@@ -2,7 +2,6 @@
 //! maps the bytes it names.
 
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use proto::request::{ArtifactMedia as _, wire};
@@ -17,9 +16,7 @@ fn storage(bytes: &[u8]) -> OwnedFd {
 
 #[test]
 fn a_frame_carries_its_descriptor_and_the_receiver_maps_the_bytes() {
-    let (left, right) = UnixStream::pair().unwrap();
-    let mut sender = Connection::new(left).unwrap();
-    let mut receiver = Connection::new(right).unwrap();
+    let (mut sender, mut receiver) = Connection::pair().unwrap();
 
     // Two frames, the first with a descriptor and the second without: each
     // descriptor comes with its own frame, in order.
@@ -54,13 +51,9 @@ fn a_frame_carries_its_descriptor_and_the_receiver_maps_the_bytes() {
 
 #[test]
 fn host_control_spawn_epoch_carries_sealed_launch_memfd_and_acks() {
-    use std::io::Read as _;
-
     use proto::process::{self, from_host, to_host};
 
-    let (daemon_end, host_end) = UnixStream::pair().unwrap();
-    let mut daemon = Connection::new(daemon_end).unwrap();
-    let mut host = Connection::new(host_end).unwrap();
+    let (mut daemon, mut host) = Connection::pair().unwrap();
 
     // Host announces itself with `HostHello`.
     host.deliver(&process::FromHost {
@@ -116,11 +109,8 @@ fn host_control_spawn_epoch_carries_sealed_launch_memfd_and_acks() {
         other => panic!("expected SpawnEpoch, got {other:?}"),
     }
     assert_eq!(fds.len(), 1);
-    let mut read = Vec::new();
-    std::fs::File::from(fds.remove(0))
-        .read_to_end(&mut read)
-        .unwrap();
-    assert_eq!(read, payload);
+    let mapped = MappedMedia::map(fds.remove(0), payload.len() as u64).unwrap();
+    assert_eq!(mapped.bytes(), payload);
 
     // Host replies with `EpochSpawned`, then daemon sends `StopEpoch` and host replies `EpochExited`.
     host.deliver(&process::FromHost {
