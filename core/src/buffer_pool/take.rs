@@ -6,6 +6,7 @@
 
 use vstd::prelude::*;
 
+use crate::collections::DenseMap;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{lemma_seq_sum_at, lemma_seq_sum_update, seq_sum};
 #[cfg(verus_keep_ghost)]
@@ -125,32 +126,37 @@ proof fn lemma_owner_table_transfer_sums(
 }
 
 impl BufferPool {
-    /// Whether any group has a deferred `Commit` waiting on block `bid`.
-    pub(super) fn has_deferred_commit(&self, bid: BlockId) -> (res: bool)
+    /// Collects every block ID currently referenced by any group's deferred `Commit` into a set
+    /// once (zero heap allocation when empty), letting callers query `deferred_commits.find(&bid)`
+    /// in O(1) per block instead of rescanning every group's deferred queue inside block loops.
+    pub(super) fn collect_deferred_commit_blocks(&self) -> (res: DenseMap<BlockId, ()>)
         requires
             self.inv(),
         ensures
-            !res ==> forall|gi: int, di: int|
+            res.wf(),
+            forall|gi: int, di: int|
                 0 <= gi < self.workload.groups.vals_spec().len()
                     && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                 ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
-                    Deferred::Commit { block, .. } => block != bid,
+                    Deferred::Commit { block, .. } => res.dom_spec().contains(block),
                     _ => true,
                 },
     {
         proof {
             self.workload.groups.lemma_wf_lens();
         }
+        let mut set: DenseMap<BlockId, ()> = DenseMap::new();
         let mut gi: usize = 0;
         while gi < self.workload.groups.len()
             invariant
                 self.inv(),
+                set.wf(),
                 0 <= gi <= self.workload.groups.keys_spec().len(),
                 forall|g2: int, d2: int|
                     0 <= g2 < gi
                         && 0 <= d2 < (#[trigger] self.workload.groups.vals_spec()[g2]).deferred@.len()
                     ==> match (#[trigger] self.workload.groups.vals_spec()[g2].deferred@[d2]).1 {
-                        Deferred::Commit { block, .. } => block != bid,
+                        Deferred::Commit { block, .. } => set.dom_spec().contains(block),
                         _ => true,
                     },
             decreases self.workload.groups.keys_spec().len() - gi,
@@ -160,26 +166,32 @@ impl BufferPool {
             while di < deferred.len()
                 invariant
                     self.inv(),
+                    set.wf(),
                     gi < self.workload.groups.keys_spec().len(),
                     *deferred == self.workload.groups.vals_spec()[gi as int].deferred,
                     0 <= di <= deferred@.len(),
+                    forall|g2: int, d2: int|
+                        0 <= g2 < gi
+                            && 0 <= d2 < (#[trigger] self.workload.groups.vals_spec()[g2]).deferred@.len()
+                        ==> match (#[trigger] self.workload.groups.vals_spec()[g2].deferred@[d2]).1 {
+                            Deferred::Commit { block, .. } => set.dom_spec().contains(block),
+                            _ => true,
+                        },
                     forall|d2: int|
                         0 <= d2 < di ==> match (#[trigger] deferred@[d2]).1 {
-                            Deferred::Commit { block, .. } => block != bid,
+                            Deferred::Commit { block, .. } => set.dom_spec().contains(block),
                             _ => true,
                         },
                 decreases deferred@.len() - di,
             {
                 if let Deferred::Commit { block, .. } = &deferred[di].1 {
-                    if *block == bid {
-                        return true;
-                    }
+                    let _ = set.insert(*block, ());
                 }
                 di = di + 1;
             }
             gi = gi + 1;
         }
-        false
+        set
     }
 
     /// Moves `(pos, held)` directly from owner `lidx`'s table of `class` into the vacant `pos` of
@@ -891,12 +903,21 @@ impl BufferPool {
         }
 
         // Collect the leading prefix of committed blocks readable in place and not moved elsewhere.
+        let deferred_commits = self.collect_deferred_commit_blocks();
         let mut taken: Vec<Held> = Vec::new();
         let mut off: u32 = 0;
         while off < count
             invariant
                 self.inv(),
                 *self == *old(self),
+                deferred_commits.wf(),
+                forall|gi: int, di: int|
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                    ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
+                        Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                        _ => true,
+                    },
                 oidx < self.workload.owners.keys_spec().len(),
                 self.workload.owners.keys_spec()[oidx as int] == (client, owner),
                 lidx < self.workload.owners.keys_spec().len(),
@@ -956,7 +977,7 @@ impl BufferPool {
                 Held::Private(bid) => {
                     self.store.committed(bid)
                         && self.private_usable(client, group, class, bid)
-                        && !self.has_deferred_commit(bid)
+                        && (deferred_commits.is_empty() || deferred_commits.find(&bid).is_none())
                         && !self.moved_elsewhere(queue, bid)
                 }
             };

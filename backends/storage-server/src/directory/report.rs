@@ -55,10 +55,54 @@ impl Reporter {
     }
 }
 
+/// Deterministic 128-bit digest plus total key count of a deployment's reported tier holdings.
+type TiersDigest = (usize, u64, u64);
+
+/// Open peer connection to a leader's directory, paired with the endpoint and last sent digest.
+struct LeaderLink {
+    leader: String,
+    client: Client,
+    last_digest: Option<TiersDigest>,
+}
+
+/// Computes a deterministic 128-bit digest of `tiers` so the background reporter skips re-sending
+/// identical multi-megabyte [`Request::Holdings`] snapshots over an open leader connection.
+fn tiers_digest(tiers: &[Holding]) -> TiersDigest {
+    let mut total_keys: usize = 0;
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x1000_0000_01b3;
+    for holding in tiers {
+        let tier_tag = match holding.tier {
+            ::storage::runtime::Medium::Device => 1u64,
+            ::storage::runtime::Medium::Host => 2u64,
+            ::storage::runtime::Medium::Remote => 3u64,
+        };
+        total_keys = total_keys.saturating_add(holding.keys.len());
+        h1 = (h1 ^ tier_tag ^ holding.capacity ^ (holding.keys.len() as u64))
+            .wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.rotate_left(13) ^ holding.capacity ^ (holding.keys.len() as u64);
+        for key in &holding.keys {
+            let mut w0 = [0u8; 8];
+            let mut w1 = [0u8; 8];
+            let mut w2 = [0u8; 8];
+            let mut w3 = [0u8; 8];
+            w0.copy_from_slice(&key.0[0..8]);
+            w1.copy_from_slice(&key.0[8..16]);
+            w2.copy_from_slice(&key.0[16..24]);
+            w3.copy_from_slice(&key.0[24..32]);
+            let a = u64::from_ne_bytes(w0) ^ u64::from_ne_bytes(w2).rotate_left(17);
+            let b = u64::from_ne_bytes(w1) ^ u64::from_ne_bytes(w3).rotate_left(29);
+            h1 = (h1 ^ a).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.rotate_left(7) ^ b;
+        }
+    }
+    (total_keys, h1, h2)
+}
+
 /// The thread's loop: every batch that arrived, the latest report of each deployment, on the
 /// connection of that deployment to its leader.
 fn send_reports(batches: &mpsc::Receiver<Batch>) {
-    let mut connected: BTreeMap<String, (String, Client)> = BTreeMap::new();
+    let mut connected: BTreeMap<String, LeaderLink> = BTreeMap::new();
     while let Ok(first) = batches.recv() {
         // The latest report of each deployment for the latest leader.
         let mut leader = first.0;
@@ -73,13 +117,18 @@ fn send_reports(batches: &mpsc::Receiver<Batch>) {
             }
         }
 
-        connected.retain(|_, (at, _)| *at == leader);
+        connected.retain(|_, link| link.leader == leader);
         for report in latest.into_values() {
-            let client = match connected.entry(report.deployment.clone()) {
-                Entry::Occupied(entry) => &mut entry.into_mut().1,
+            let digest = tiers_digest(&report.tiers);
+            let link = match connected.entry(report.deployment.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
                     match Client::connect_peer(&leader, &report.deployment, &report.secret) {
-                        Ok(client) => &mut entry.insert((leader.clone(), client)).1,
+                        Ok(client) => entry.insert(LeaderLink {
+                            leader: leader.clone(),
+                            client,
+                            last_digest: None,
+                        }),
                         Err(error) => {
                             tracing::debug!(%error, leader, "the directory's leader is not reached");
                             continue;
@@ -87,12 +136,57 @@ fn send_reports(batches: &mpsc::Receiver<Batch>) {
                     }
                 }
             };
+            if link.last_digest == Some(digest) {
+                continue;
+            }
             let deployment = report.deployment.clone();
-            let sent = client.report_holdings(report.deployment, report.node, report.tiers);
+            let sent = link
+                .client
+                .report_holdings(report.deployment, report.node, report.tiers);
             if let Err(error) = sent {
                 tracing::debug!(%error, leader, "a report to the directory's leader failed");
                 connected.remove(&deployment);
+            } else {
+                link.last_digest = Some(digest);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ::storage::protocol::Key;
+    use ::storage::runtime::Medium;
+
+    #[test]
+    fn tiers_digest_matches_identical_and_detects_key_or_capacity_changes() {
+        let mut k1 = [0u8; 32];
+        k1[0] = 1;
+        let mut k2 = [0u8; 32];
+        k2[31] = 2;
+        let a = vec![Holding {
+            tier: Medium::Device,
+            keys: vec![Key(k1), Key(k2)],
+            capacity: 64,
+        }];
+        let b = a.clone();
+        assert_eq!(tiers_digest(&a), tiers_digest(&b));
+
+        let mut k2_changed = k2;
+        k2_changed[31] = 3;
+        let c = vec![Holding {
+            tier: Medium::Device,
+            keys: vec![Key(k1), Key(k2_changed)],
+            capacity: 64,
+        }];
+        assert_ne!(tiers_digest(&a), tiers_digest(&c));
+
+        let d = vec![Holding {
+            tier: Medium::Device,
+            keys: vec![Key(k1), Key(k2)],
+            capacity: 128,
+        }];
+        assert_ne!(tiers_digest(&a), tiers_digest(&d));
     }
 }

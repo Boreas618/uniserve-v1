@@ -10,7 +10,6 @@ use crate::collections::{
     lemma_seq_sum_concat, lemma_seq_sum_ext, lemma_seq_sum_le, lemma_seq_sum_push,
     lemma_seq_sum_update, seq_sum,
 };
-#[cfg(verus_keep_ghost)]
 use crate::key::Key;
 use crate::storage::{GROUPS, GroupId, Location, Medium, Open, OwnerId, Segment, Segments};
 
@@ -1900,7 +1899,7 @@ impl BufferPool {
         if (region as usize) >= self.topology.regions.len() {
             return;
         }
-        let _ = self.evict_region_slice((region, 0, true), (false, 0), usize::MAX, false);
+        self.evict_region_fast(region, 0, true, false);
         self.close_region_and_return_quota(region);
     }
 
@@ -4979,6 +4978,8 @@ impl BufferPool {
         let ghost pre_cache = self.store.cache.vals_spec();
         let ghost pre_map = self.store.cache.map_view();
         let ghost pre_entry = pre_cache[i as int];
+        let ghost pre_tk = self.store.trial_keys;
+        let key = *self.store.cache.key_at(i);
         let mut entry = super::Entry {
             class: 0,
             device: Vec::new(),
@@ -5013,15 +5014,40 @@ impl BufferPool {
                 entry.host = Some((hid, None, enc));
             }
         }
+        let keep_trial = super::blocks::BlockStore::entry_has_trial_exec(&entry);
         let ghost new_entry = entry;
         self.store.cache.swap_val(i, &mut entry);
+        if !keep_trial {
+            proof {
+                reveal(super::trial_keys_wf);
+            }
+            let _ = self.store.trial_keys.remove(&key);
+        }
         proof {
-            let key = self.store.cache.keys_spec()[i as int];
             self.store.cache.lemma_wf_lens();
             self.store.cache.lemma_map_view_at(i as int);
             assert(pre_map.dom().contains(key));
             assert(pre_map[key] == pre_entry);
             assert(self.store.cache.map_view() =~= pre_map.insert(key, new_entry));
+            reveal(super::trial_keys_wf);
+            if keep_trial {
+                if exists|q: int| 0 <= q < new_entry.device@.len() && (#[trigger] new_entry.device@[q]).1 is Some {
+                    let q = choose|q: int| 0 <= q < new_entry.device@.len() && (#[trigger] new_entry.device@[q]).1 is Some;
+                    assert(new_entry.device@[q] == orig_dev[q]);
+                    assert(pre_entry.device@[q] == orig_dev[q]);
+                } else {
+                    assert(new_entry.host == pre_entry.host);
+                }
+                assert(super::entry_has_trial(pre_entry));
+            }
+            super::lemma_trial_keys_wf_update_key(
+                pre_map,
+                self.store.cache.map_view(),
+                pre_tk,
+                self.store.trial_keys,
+                key,
+                new_entry,
+            );
             assert forall|q: int| 0 <= q < new_entry.device@.len()
             implies (exists|d2: int| 0 <= d2 < pre_map[key].device@.len()
                     && pre_map[key].device@[d2] == #[trigger] new_entry.device@[q])
@@ -5204,12 +5230,57 @@ impl BufferPool {
         if let Some(tidx) = self.topology.trial.find(&epoch) {
             self.topology.trial.set_val(tidx, false);
         }
-        let mut promoted: Vec<(BlockId, u8)> = Vec::new();
-        let mut i: usize = 0;
+        let ghost pre_tk = self.store.trial_keys;
         proof {
+            reveal(super::trial_keys_wf);
             self.store.cache.lemma_wf_lens();
+            self.store.trial_keys.lemma_wf_lens();
         }
-        while i < self.store.cache.len()
+        // Snapshot only the trial-indexed keys (O(|trial_keys|), O(1) when no trial entries exist).
+        let tk_len = self.store.trial_keys.len();
+        let mut keys: Vec<Key> = Vec::with_capacity(tk_len);
+        let mut ti: usize = 0;
+        while ti < tk_len
+            invariant
+                self.inv(),
+                self.store.trial_keys == pre_tk,
+                pre_tk.wf(),
+                tk_len == pre_tk.keys_spec().len(),
+                0 <= ti <= tk_len,
+                keys@.len() == ti,
+                forall|j: int| 0 <= j < ti ==> keys@[j] == pre_tk.keys_spec()[j],
+            decreases tk_len - ti,
+        {
+            keys.push(*self.store.trial_keys.key_at(ti));
+            ti = ti + 1;
+        }
+        proof {
+            assert forall|k: Key| #[trigger] pre_tk.dom_spec().contains(k) implies keys@.contains(k) by {
+                let j = choose|j: int| 0 <= j < pre_tk.keys_spec().len() && pre_tk.keys_spec()[j] == k;
+                assert(keys@[j] == k);
+            };
+            assert forall|c: int|
+                0 <= c < self.store.cache.keys_spec().len()
+                    && !pre_tk.dom_spec().contains(self.store.cache.keys_spec()[c])
+                implies {
+                    let e = #[trigger] self.store.cache.vals_spec()[c];
+                    &&& (forall|d: int| 0 <= d < e.device@.len() ==> (#[trigger] e.device@[d]).1 != Some(epoch))
+                    &&& match e.host {
+                        Some((_, m, _)) => m != Some(epoch),
+                        None => true,
+                    }
+                }
+            by {
+                reveal(super::trial_keys_wf);
+                self.store.cache.lemma_map_view_at(c);
+                let k = self.store.cache.keys_spec()[c];
+                assert(self.store.cache.dom_spec().contains(k));
+                assert(!super::entry_has_trial(self.store.cache.map_view()[k]));
+            };
+        }
+        let mut promoted: Vec<(BlockId, u8)> = Vec::new();
+        let mut ki: usize = 0;
+        while ki < keys.len()
             invariant
                 self.inv(),
                 self._ghost_held@ == old(self)._ghost_held@,
@@ -5219,11 +5290,16 @@ impl BufferPool {
                 self.workload.now == old(self).workload.now,
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 self.trial_cleared_spec(epoch),
+                self.store.cache.keys_spec() == old(self).store.cache.keys_spec(),
                 self.store.cache.keys_spec().len() == self.store.cache.vals_spec().len(),
-                0 <= i <= self.store.cache.keys_spec().len(),
+                0 <= ki <= keys@.len(),
+                forall|k: Key| #[trigger] pre_tk.dom_spec().contains(k) ==> keys@.contains(k),
                 forall|c: int|
                     #![trigger self.store.cache.vals_spec()[c]]
-                    0 <= c < i ==> {
+                    0 <= c < self.store.cache.keys_spec().len()
+                        && (!pre_tk.dom_spec().contains(self.store.cache.keys_spec()[c])
+                            || keys@.subrange(0, ki as int).contains(self.store.cache.keys_spec()[c]))
+                    ==> {
                         let e = self.store.cache.vals_spec()[c];
                         &&& (forall|d: int| 0 <= d < e.device@.len() ==> (#[trigger] e.device@[d]).1 != Some(epoch))
                         &&& match e.host {
@@ -5231,15 +5307,23 @@ impl BufferPool {
                             None => true,
                         }
                     },
-            decreases self.store.cache.keys_spec().len() - i,
+            decreases keys@.len() - ki,
         {
+            let key = keys[ki];
             let ghost pre_cache = self.store.cache.vals_spec();
-            self.commit_update_entry(i, epoch, &mut promoted);
+            let cidx_opt = self.store.cache_find(&key);
+            if let Some(cidx) = cidx_opt {
+                self.commit_update_entry(cidx, epoch, &mut promoted);
+            }
             proof {
                 self.store.cache.lemma_wf_lens();
+                self.store.cache.lemma_wf_facts();
                 assert forall|c: int|
                     #![trigger self.store.cache.vals_spec()[c]]
-                    0 <= c < i + 1 implies {
+                    0 <= c < self.store.cache.keys_spec().len()
+                        && (!pre_tk.dom_spec().contains(self.store.cache.keys_spec()[c])
+                            || keys@.subrange(0, (ki + 1) as int).contains(self.store.cache.keys_spec()[c]))
+                    implies {
                         let e = self.store.cache.vals_spec()[c];
                         &&& (forall|d: int| 0 <= d < e.device@.len() ==> (#[trigger] e.device@[d]).1 != Some(epoch))
                         &&& match e.host {
@@ -5248,14 +5332,27 @@ impl BufferPool {
                         }
                     }
                 by {
-                    if c < i as int {
+                    let k_c = self.store.cache.keys_spec()[c];
+                    if k_c == key {
+                        assert(self.store.cache.dom_spec().contains(key));
+                        assert(cidx_opt is Some);
+                        let cidx = cidx_opt.unwrap();
+                        assert(self.store.cache.keys_spec()[cidx as int] == key);
+                        assert(cidx as int == c);
+                    } else {
+                        if keys@.subrange(0, (ki + 1) as int).contains(k_c) {
+                            let m = choose|m: int| 0 <= m < (ki + 1) as int && keys@[m] == k_c;
+                            assert(m < ki as int);
+                            assert(keys@.subrange(0, ki as int)[m] == k_c);
+                        }
                         assert(self.store.cache.vals_spec()[c] == pre_cache[c]);
                     }
                 };
             }
-            i = i + 1;
+            ki = ki + 1;
         }
         proof {
+            assert(keys@.subrange(0, keys@.len() as int) =~= keys@);
             assert forall|k: Key|
                 #![trigger self.store.cache.map_view()[k]]
                 self.store.cache.dom_spec().contains(k) implies {
@@ -5270,6 +5367,9 @@ impl BufferPool {
                 let idx = choose|idx: int|
                     0 <= idx < self.store.cache.keys_spec().len() && self.store.cache.keys_spec()[idx] == k;
                 self.store.cache.lemma_map_view_at(idx);
+                if pre_tk.dom_spec().contains(k) {
+                    assert(keys@.contains(k));
+                }
             };
         }
         let mut pi: usize = 0;

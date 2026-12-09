@@ -174,6 +174,36 @@ type PartHosts = (u32, Vec<PartHost>);
 /// An opaque pending notice taken from the buffer pool's thread for [`Sessions::prepare_notice`].
 pub(super) struct Pending(Notice);
 
+impl Pending {
+    /// Whether preparing this notice runs copy-manifest planning (`StartImport`, `StartTask`,
+    /// `Borrowed`) and should be sliced across `Server::turn` iterations during switchover bursts
+    /// while lightweight notices (`StopTask`, `TaskEnded`, `PeerWeights`, `RegionCapLifted`,
+    /// `Release`, etc.) always drain immediately.
+    pub(super) fn is_heavy_plan(&self) -> bool {
+        matches!(
+            self.0,
+            Notice::StartImport { .. } | Notice::StartTask { .. } | Notice::Borrowed { .. }
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_heavy_plan(task: u64) -> Self {
+        Self(Notice::StartTask {
+            session: ("missing-dep".to_owned(), 1),
+            task: ((1, 0), RequestId(task)),
+            copies: Vec::new(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_lightweight(task: u64) -> Self {
+        Self(Notice::StopTask {
+            deployment: "missing-dep".to_owned(),
+            task: ((1, 0), RequestId(task)),
+        })
+    }
+}
+
 /// Opaque remote transfer spans carried back into [`Sessions::finish_transfer_start`].
 pub(super) struct RemoteTransfers(Vec<(String, Vec<(Span, Here)>)>);
 

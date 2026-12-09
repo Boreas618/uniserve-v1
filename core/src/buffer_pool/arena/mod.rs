@@ -467,16 +467,23 @@ impl Arenas {
         p.is_some()
     }
 
-    /// Every held range of arena `index`, in offset order (empty when no arena is numbered `index`).
-    pub(crate) fn arena_held(&self, index: u32) -> (held: Vec<Held>)
+    /// Borrowed [`Extents`] tree of arena `index`, if this ledger holds it, allowing callers to
+    /// scan leaves in place or query a tail slice without copying the full arena.
+    pub(crate) fn arena_extents(&self, index: u32) -> (res: Option<&Extents>)
         requires
             self.wf(),
         ensures
-            held@ == self.arena_held_spec(index),
-            forall|i: int| 0 <= i < held@.len() ==> held_end(#[trigger] held@[i]) <= u64::MAX as int,
+            match res {
+                Some(ext) => {
+                    &&& self.holds_arena_spec(index)
+                    &&& ext@ == self.arena_held_spec(index)
+                    &&& ordered(ext@)
+                    &&& forall|i: int| 0 <= i < ext@.len() ==> held_end(#[trigger] ext@[i]) <= u64::MAX as int
+                },
+                None => !self.holds_arena_spec(index),
+            },
     {
-        let p = position(&self.arenas, index);
-        match p {
+        match position(&self.arenas, index) {
             Some(idx) => {
                 proof {
                     let v = self.view();
@@ -493,7 +500,7 @@ impl Arenas {
                         assert(within(v.arenas[idx as int].held[i], v.arenas[idx as int].bytes));
                     };
                 }
-                self.arenas[idx].held.to_vec()
+                Some(&self.arenas[idx].held)
             },
             None => {
                 proof {
@@ -502,7 +509,7 @@ impl Arenas {
                     };
                     assert(!self.holds_arena_spec(index));
                 }
-                Vec::new()
+                None
             },
         }
     }

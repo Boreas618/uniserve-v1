@@ -739,6 +739,247 @@ impl Extents {
         self.leaves.len() == 0
     }
 
+    /// Number of leaves in this extent tree (spec).
+    pub(crate) closed spec fn leaf_count_spec(&self) -> nat {
+        self.leaves@.len()
+    }
+
+    /// Ranges in leaf `i` (spec).
+    pub(crate) closed spec fn leaf_spec(&self, i: int) -> Seq<Held> {
+        self.leaves@[i]@
+    }
+
+    /// Flat starting index of leaf `i` inside `self@` (spec).
+    pub(crate) closed spec fn leaf_start_spec(&self, i: int) -> int {
+        start(self.leaves@, i)
+    }
+
+    /// Number of leaves in this extent tree.
+    pub(crate) fn leaf_count(&self) -> (n: usize)
+        ensures
+            n as nat == self.leaf_count_spec(),
+    {
+        self.leaves.len()
+    }
+
+    /// Borrowed slice of ranges held in leaf `i`, without copying the tree.
+    pub(crate) fn leaf_at(&self, i: usize) -> (leaf: &[Held])
+        requires
+            (i as nat) < self.leaf_count_spec(),
+        ensures
+            leaf@ == self.leaf_spec(i as int),
+    {
+        self.leaves[i].as_slice()
+    }
+
+    /// Exposes the exact partition of `self@` into leaves `0..self.leaf_count_spec()` so callers
+    /// can scan leaves forward or backward in place without copying `self@`.
+    pub(crate) proof fn lemma_leaf_partition(&self)
+        requires
+            ordered(self@),
+        ensures
+            self.leaf_start_spec(0) == 0,
+            self.leaf_start_spec(self.leaf_count_spec() as int) == self@.len(),
+            forall|i: int| 0 <= i < self.leaf_count_spec() ==> {
+                &&& 0 <= self.leaf_start_spec(i)
+                &&& self.leaf_start_spec(i) + (#[trigger] self.leaf_spec(i)).len() == self.leaf_start_spec(i + 1)
+                &&& self.leaf_start_spec(i + 1) <= self@.len()
+                &&& forall|j: int| 0 <= j < self.leaf_spec(i).len()
+                    ==> self@[self.leaf_start_spec(i) + j] == #[trigger] self.leaf_spec(i)[j]
+            },
+            forall|a: int, b: int| 0 <= a <= b <= self.leaf_count_spec()
+                ==> self.leaf_start_spec(a) <= self.leaf_start_spec(b),
+    {
+        self.lemma_wf();
+        let s = self.leaves@;
+        lemma_start_le(s, 0, s.len() as int);
+        assert forall|i: int| 0 <= i < s.len() implies {
+            &&& 0 <= start(s, i)
+            &&& start(s, i) + (#[trigger] s[i]@).len() == start(s, i + 1)
+            &&& start(s, i + 1) <= flat(s).len()
+            &&& forall|j: int| 0 <= j < s[i]@.len() ==> flat(s)[start(s, i) + j] == #[trigger] s[i]@[j]
+        } by {
+            lemma_index(s, i);
+        };
+        assert forall|a: int, b: int| 0 <= a <= b <= s.len() implies start(s, a) <= start(s, b) by {
+            lemma_start_le(s, a, b);
+        };
+    }
+
+    /// Every held range reaching strictly past `bound_bytes` (`offset + bytes > bound_bytes`),
+    /// in offset order, in `O(log n + |tail|)` time without scanning ranges wholly below
+    /// `bound_bytes`.
+    pub(crate) fn held_past(&self, bound_bytes: u64) -> (v: Vec<Held>)
+        requires
+            ordered(self@),
+        ensures
+            forall|k: int| 0 <= k < v@.len() ==> {
+                &&& self@.contains(#[trigger] v@[k])
+                &&& held_end(v@[k]) > bound_bytes as int
+            },
+            forall|k: int| 0 <= k < self@.len() && held_end(#[trigger] self@[k]) > bound_bytes as int
+                ==> v@.contains(self@[k]),
+    {
+        let (i0, j0) = self.seek(bound_bytes);
+        let ghost s = self.leaves@;
+        let ghost g = start(s, i0 as int) + j0;
+        let n = self.leaves.len();
+        let mut v: Vec<Held> = Vec::new();
+        let ghost mut pushed_pred = false;
+        // At most one range starting before `bound_bytes` — the immediate predecessor at `g - 1`
+        // — can straddle `bound_bytes`; every earlier range ends by `self@[g - 1].offset < bound_bytes`.
+        let pred: Option<Held> = if i0 < n && j0 > 0 {
+            let e = self.leaves[i0][j0 - 1];
+            proof {
+                self.lemma_at(i0 as int, j0 - 1);
+            }
+            Some(e)
+        } else if (i0 < n && i0 > 0) || (i0 == n && n > 0) {
+            let p = i0 - 1;
+            let l = self.leaves[p].len();
+            proof {
+                assert(s[p as int]@.len() > 0);
+                self.lemma_at(p as int, l - 1);
+                lemma_index(s, p as int);
+                if i0 < n {
+                    lemma_index(s, i0 as int);
+                } else {
+                    lemma_start_le(s, n as int, n as int);
+                }
+            }
+            Some(self.leaves[p][l - 1])
+        } else {
+            proof {
+                if i0 < n {
+                    lemma_start_le(s, 0, 0);
+                }
+            }
+            None
+        };
+        if let Some(e) = pred {
+            if (e.offset as u128) + (e.bytes as u128) > (bound_bytes as u128) {
+                v.push(e);
+                proof {
+                    pushed_pred = true;
+                }
+            }
+        }
+        let ghost start_k: int = if pushed_pred { g - 1 } else { g };
+        proof {
+            assert(0 <= start_k <= g);
+            assert(v@ =~= self@.subrange(start_k, g));
+            if pushed_pred {
+                assert(g > 0 && held_end(self@[g - 1]) > bound_bytes as int);
+            } else if g > 0 {
+                assert(held_end(self@[g - 1]) <= bound_bytes as int);
+            }
+        }
+        if i0 < n {
+            let mut j: usize = j0;
+            while j < self.leaves[i0].len()
+                invariant
+                    ordered(self@),
+                    leaves_wf(s, self.retired@),
+                    self@ == flat(s),
+                    s == self.leaves@,
+                    n == s.len(),
+                    i0 < n,
+                    j0 <= j <= s[i0 as int]@.len(),
+                    0 <= start_k <= g,
+                    g == start(s, i0 as int) + j0,
+                    v@ == self@.subrange(start_k, start(s, i0 as int) + j as int),
+                decreases s[i0 as int]@.len() - j,
+            {
+                let e = self.leaves[i0][j];
+                v.push(e);
+                proof {
+                    self.lemma_at(i0 as int, j as int);
+                    assert(self@.subrange(start_k, start(s, i0 as int) + j as int).push(e)
+                        =~= self@.subrange(start_k, start(s, i0 as int) + (j + 1) as int));
+                }
+                j = j + 1;
+            }
+            proof {
+                lemma_index(s, i0 as int);
+            }
+            let mut li: usize = i0 + 1;
+            while li < n
+                invariant
+                    ordered(self@),
+                    leaves_wf(s, self.retired@),
+                    self@ == flat(s),
+                    s == self.leaves@,
+                    n == s.len(),
+                    i0 < li <= n,
+                    0 <= start_k <= start(s, li as int) <= self@.len(),
+                    v@ == self@.subrange(start_k, start(s, li as int)),
+                decreases n - li,
+            {
+                let mut lj: usize = 0;
+                while lj < self.leaves[li].len()
+                    invariant
+                        ordered(self@),
+                        leaves_wf(s, self.retired@),
+                        self@ == flat(s),
+                        s == self.leaves@,
+                        n == s.len(),
+                        i0 < li < n,
+                        0 <= lj <= s[li as int]@.len(),
+                        0 <= start_k <= start(s, li as int),
+                        start(s, li as int) + lj <= self@.len(),
+                        v@ == self@.subrange(start_k, start(s, li as int) + lj as int),
+                    decreases s[li as int]@.len() - lj,
+                {
+                    let e = self.leaves[li][lj];
+                    v.push(e);
+                    proof {
+                        self.lemma_at(li as int, lj as int);
+                        assert(self@.subrange(start_k, start(s, li as int) + lj as int).push(e)
+                            =~= self@.subrange(start_k, start(s, li as int) + (lj + 1) as int));
+                    }
+                    lj = lj + 1;
+                }
+                proof {
+                    lemma_index(s, li as int);
+                }
+                li = li + 1;
+            }
+            proof {
+                lemma_start_le(s, n as int, n as int);
+            }
+        }
+        proof {
+            assert(v@ == self@.subrange(start_k, self@.len() as int));
+            assert forall|m: int| 0 <= m < v@.len() implies {
+                &&& self@.contains(#[trigger] v@[m])
+                &&& held_end(v@[m]) > bound_bytes as int
+            } by {
+                let idx = start_k + m;
+                assert(self@[idx] == v@[m]);
+                if idx >= g {
+                    assert(self@[idx].offset >= bound_bytes);
+                    assert(self@[idx].bytes > 0);
+                } else {
+                    assert(pushed_pred && idx == g - 1);
+                }
+            };
+            assert forall|k: int| 0 <= k < self@.len() && held_end(#[trigger] self@[k]) > bound_bytes as int
+                implies v@.contains(self@[k]) by {
+                if k < g - 1 {
+                    lemma_ordered_before(self@, k, g - 1);
+                    assert(self@[g - 1].offset < bound_bytes);
+                    assert(false);
+                }
+                if k == g - 1 {
+                    assert(pushed_pred);
+                }
+                assert(start_k <= k);
+                assert(v@[k - start_k] == self@[k]);
+            };
+        }
+        v
+    }
+
     /// The ranges as one ordered vector.
     pub(crate) fn to_vec(&self) -> (v: Vec<Held>)
         ensures

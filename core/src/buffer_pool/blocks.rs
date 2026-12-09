@@ -38,12 +38,20 @@ pub(crate) struct BlockStore {
     pub(crate) next_block_uid: u64,
     /// Cached keys, O(1) indexed by [`Key`].
     pub(crate) cache: DenseMap<Key, Entry>,
+    /// Superset index of cache keys holding at least one trial-made copy (`maker: Some(_)`),
+    /// enabling O(1) steady-state `sweep` and O(|trial_keys|) `commit_update` / `roll_back`.
+    pub(crate) trial_keys: DenseMap<Key, ()>,
+    /// Per-region index of cache keys holding a host copy or non-paged device copy in region `r`,
+    /// enabling O(|entries_in_region|) `close_region` / `retire_region` without scanning paged
+    /// caches.
+    pub(crate) non_paged_keys: DenseMap<u8, DenseMap<Key, ()>>,
     /// The host copies each move of the KV program holds while it reads them.
     pub(crate) holds: DenseMap<u64, Vec<BlockId>>,
 }
 
 impl BlockStore {
-    /// Structural invariant of the block arena, cache, and host holds relative to `regions`.
+    /// Structural invariant of the block arena, cache, auxiliary indices, and host holds relative
+    /// to `regions`.
     pub(crate) open spec fn wf(&self, regions: Seq<Region>) -> bool {
         &&& forall|bid: int| 0 <= bid < self.blocks@.len() ==>
             match #[trigger] self.blocks@[bid] {
@@ -52,6 +60,8 @@ impl BlockStore {
             }
         &&& blocks_disjoint(self.blocks@)
         &&& self.cache.wf()
+        &&& trial_keys_wf(self.cache.map_view(), self.trial_keys)
+        &&& non_paged_keys_wf(self.non_paged_keys)
         &&& self.holds.wf()
     }
 
@@ -64,18 +74,219 @@ impl BlockStore {
             res.cache.dom_spec() =~= Set::empty(),
             res.cache.keys_spec() =~= Seq::empty(),
             res.cache.vals_spec() =~= Seq::empty(),
+            trial_keys_wf(res.cache.map_view(), res.trial_keys),
+            non_paged_keys_wf(res.non_paged_keys),
             res.holds.wf(),
             res.holds.dom_spec() =~= Set::empty(),
             res.holds.keys_spec() =~= Seq::empty(),
             res.holds.vals_spec() =~= Seq::empty(),
     {
-        Self {
+        let res = Self {
             blocks: Vec::new(),
             free_blocks: Vec::new(),
             next_block_uid: 1,
             cache: DenseMap::new(),
+            trial_keys: DenseMap::new(),
+            non_paged_keys: DenseMap::new(),
             holds: DenseMap::new(),
+        };
+        proof {
+            reveal(trial_keys_wf);
+            reveal(non_paged_keys_wf);
         }
+        res
+    }
+
+    /// Whether `entry` currently carries any trial-made device or host copy (`maker: Some(_)`).
+    pub(crate) fn entry_has_trial_exec(entry: &Entry) -> (res: bool)
+        ensures
+            res <==> entry_has_trial(*entry),
+    {
+        if let Some((_, Some(_), _)) = entry.host {
+            return true;
+        }
+        let mut d: usize = 0;
+        while d < entry.device.len()
+            invariant
+                0 <= d <= entry.device@.len(),
+                forall|j: int| 0 <= j < d ==> (#[trigger] entry.device@[j]).1 is None,
+            decreases entry.device@.len() - d,
+        {
+            if entry.device[d].1.is_some() {
+                return true;
+            }
+            d = d + 1;
+        }
+        false
+    }
+
+    /// Records `key` under non-paged region `region` in [`Self::non_paged_keys`] in O(1).
+    pub(crate) fn non_paged_add(&mut self, region: u8, key: Key)
+        requires
+            non_paged_keys_wf(old(self).non_paged_keys),
+        ensures
+            non_paged_keys_wf(final(self).non_paged_keys),
+            final(self).blocks == old(self).blocks,
+            final(self).free_blocks == old(self).free_blocks,
+            final(self).next_block_uid == old(self).next_block_uid,
+            final(self).cache == old(self).cache,
+            final(self).trial_keys == old(self).trial_keys,
+            final(self).holds == old(self).holds,
+    {
+        proof {
+            reveal(non_paged_keys_wf);
+        }
+        let ghost pre = self.non_paged_keys;
+        match self.non_paged_keys.find(&region) {
+            Some(idx) => {
+                let mut inner: DenseMap<Key, ()> = DenseMap::new();
+                self.non_paged_keys.swap_val(idx, &mut inner);
+                proof {
+                    assert(pre.dom_spec().contains(region));
+                    assert(inner == pre.map_view()[region]);
+                    assert(inner.wf());
+                }
+                let _ = inner.insert(key, ());
+                let ghost inner1 = inner;
+                self.non_paged_keys.swap_val(idx, &mut inner);
+                proof {
+                    assert(self.non_paged_keys.map_view() =~= pre.map_view().insert(region, inner1));
+                    assert forall|r: u8| #[trigger] self.non_paged_keys.dom_spec().contains(r)
+                        implies self.non_paged_keys.map_view()[r].wf() by {
+                        if r != region {
+                            assert(pre.dom_spec().contains(r));
+                        }
+                    };
+                }
+            }
+            None => {
+                let mut inner: DenseMap<Key, ()> = DenseMap::new();
+                let _ = inner.insert(key, ());
+                let ghost inner1 = inner;
+                let _ = self.non_paged_keys.insert(region, inner);
+                proof {
+                    assert(self.non_paged_keys.map_view() =~= pre.map_view().insert(region, inner1));
+                    assert forall|r: u8| #[trigger] self.non_paged_keys.dom_spec().contains(r)
+                        implies self.non_paged_keys.map_view()[r].wf() by {
+                        if r != region {
+                            assert(pre.dom_spec().contains(r));
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// Removes `key` from non-paged region `region` in [`Self::non_paged_keys`] in O(1), dropping
+    /// the inner map when empty.
+    pub(crate) fn non_paged_remove(&mut self, region: u8, key: &Key)
+        requires
+            non_paged_keys_wf(old(self).non_paged_keys),
+        ensures
+            non_paged_keys_wf(final(self).non_paged_keys),
+            final(self).blocks == old(self).blocks,
+            final(self).free_blocks == old(self).free_blocks,
+            final(self).next_block_uid == old(self).next_block_uid,
+            final(self).cache == old(self).cache,
+            final(self).trial_keys == old(self).trial_keys,
+            final(self).holds == old(self).holds,
+    {
+        proof {
+            reveal(non_paged_keys_wf);
+        }
+        let ghost pre = self.non_paged_keys;
+        if let Some(idx) = self.non_paged_keys.find(&region) {
+            let mut inner: DenseMap<Key, ()> = DenseMap::new();
+            self.non_paged_keys.swap_val(idx, &mut inner);
+            proof {
+                assert(pre.dom_spec().contains(region));
+                assert(inner == pre.map_view()[region]);
+                assert(inner.wf());
+            }
+            let _ = inner.remove(key);
+            let ghost inner1 = inner;
+            if !inner.is_empty() {
+                self.non_paged_keys.swap_val(idx, &mut inner);
+                proof {
+                    assert(self.non_paged_keys.map_view() =~= pre.map_view().insert(region, inner1));
+                    assert forall|r: u8| #[trigger] self.non_paged_keys.dom_spec().contains(r)
+                        implies self.non_paged_keys.map_view()[r].wf() by {
+                        if r != region {
+                            assert(pre.dom_spec().contains(r));
+                        }
+                    };
+                }
+            } else {
+                let _ = self.non_paged_keys.remove_at(idx);
+                proof {
+                    assert(self.non_paged_keys.map_view() =~= pre.map_view().remove(region));
+                    assert forall|r: u8| #[trigger] self.non_paged_keys.dom_spec().contains(r)
+                        implies self.non_paged_keys.map_view()[r].wf() by {
+                        assert(pre.dom_spec().contains(r));
+                    };
+                }
+            }
+        }
+    }
+
+    /// Updates the auxiliary `trial_keys` and `non_paged_keys` indices in O(1) after a device copy
+    /// `(bid, maker)` is added under `key`, encapsulating both branches so callers keep a single
+    /// SMT verification path.
+    pub(crate) fn index_pushed_device(&mut self, key: Key, bid: BlockId, maker: Option<u64>)
+        requires
+            old(self).trial_keys.wf(),
+            non_paged_keys_wf(old(self).non_paged_keys),
+        ensures
+            final(self).blocks == old(self).blocks,
+            final(self).free_blocks == old(self).free_blocks,
+            final(self).next_block_uid == old(self).next_block_uid,
+            final(self).cache == old(self).cache,
+            final(self).holds == old(self).holds,
+            final(self).trial_keys.wf(),
+            non_paged_keys_wf(final(self).non_paged_keys),
+            maker.is_some() ==> final(self).trial_keys.dom_spec().contains(key),
+            forall|k2: Key| #[trigger] old(self).trial_keys.dom_spec().contains(k2)
+                ==> final(self).trial_keys.dom_spec().contains(k2),
+    {
+        if maker.is_some() {
+            let _ = self.trial_keys.insert(key, ());
+        }
+        if !self.paged(bid) {
+            let reg = self.region(bid);
+            self.non_paged_add(reg, key);
+        }
+    }
+
+    /// Snapshots all keys indexed under non-paged region `region` in O(|entries_in_region|).
+    pub(crate) fn non_paged_keys_of(&self, region: u8) -> Vec<Key>
+        requires
+            non_paged_keys_wf(self.non_paged_keys),
+    {
+        proof {
+            reveal(non_paged_keys_wf);
+        }
+        let idx = match self.non_paged_keys.find(&region) {
+            Some(i) => i,
+            None => return Vec::new(),
+        };
+        proof {
+            self.non_paged_keys.lemma_map_view_at(idx as int);
+        }
+        let inner = self.non_paged_keys.val_at(idx);
+        let n = inner.len();
+        let mut out: Vec<Key> = Vec::with_capacity(n);
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                inner.wf(),
+                n == inner.keys_spec().len(),
+                0 <= i <= n,
+            decreases n - i,
+        {
+            out.push(*inner.key_at(i));
+            i = i + 1;
+        }
+        out
     }
 
     pub(crate) fn refs(&self, id: BlockId) -> (res: u32)
