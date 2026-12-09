@@ -1,6 +1,10 @@
 //! What one request observably did, the rows requests are built from, and the
 //! validation a run's records are judged by.
 
+mod example;
+mod media;
+mod validation;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -9,246 +13,16 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+pub(crate) use example::text_of;
+pub use example::{Example, canonical, hex, rows_identity, sorted};
+pub use media::{DecodedImage, DecodedVideo, VideoShape};
+use media::{ImageData, VideoData, finite_number, parse_served_shape};
+pub use validation::Validation;
+
 /// The classifier of a request a timeline load's `cancel` change disconnected:
 /// the change's doing, which a point leaves out of its metrics and validation
 /// and `check-change` out of its items.
 pub const CANCELLED: &str = "cancelled";
-
-/// A dataset row, with the overrides a task applies before the point's
-/// settings.
-///
-/// `prompt_len` and `output_len` are dataset-side token counts that stand in
-/// for server-reported usage when a response carries none; the text task also
-/// takes `output_len` as its output limit. `num_frames` is a video row's exact
-/// frame count. `input_references` lists a video row's reference media in
-/// request order: each the request's `type` and, where they apply,
-/// `frame_index` (`-1` is the last frame) and `start_time_seconds`, and `media`,
-/// the file's path relative to the point's `video.reference_root`. `tools` are
-/// the functions a chat row offers, sent as the request's `tools`. Rows of one
-/// `session_id` are successive decisions: the next is sent only after the
-/// preceding response. `cache_salt` is a chat row's prompt-cache salt, sent as
-/// the request's `cache_salt`: requests of one salt share cached prefixes with
-/// one another alone, and a server may name a tenant by it.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
-#[serde(default)]
-pub struct Example {
-    pub id: String,
-    pub prompt: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages: Option<Vec<Value>>,
-    /// The functions a chat row offers the model (the chat API's `tools`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<Value>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_len: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_image_b64: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_image_mime: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub width: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub height: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub steps: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub seed: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub aspect_ratio: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub num_frames: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_references: Option<Vec<Map<String, Value>>>,
-    /// Always written, empty or not, as the row identity's digest covers it.
-    pub metadata: Map<String, Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cache_salt: Option<String>,
-}
-
-impl Example {
-    /// The row's populated fields as JSON.
-    pub fn as_value(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
-    }
-}
-
-/// The count and digest of the selected rows: each row's populated fields in
-/// row order, as canonical JSON (sorted keys, no spaces, ASCII), so the same
-/// rows in the same order give the same identity across runs.
-pub fn rows_identity(rows: &[Example]) -> Value {
-    let values: Vec<Value> = rows.iter().map(|row| sorted(&row.as_value())).collect();
-    let encoded = canonical(&Value::Array(values));
-    json!({"count": rows.len(), "sha256": hex(&Sha256::digest(encoded.as_bytes()))})
-}
-
-/// A value with every object's keys in order, as canonical JSON writes them.
-pub fn sorted(value: &Value) -> Value {
-    match value {
-        Value::Object(entries) => {
-            let ordered: BTreeMap<&String, Value> = entries
-                .iter()
-                .map(|(key, item)| (key, sorted(item)))
-                .collect();
-            Value::Object(
-                ordered
-                    .into_iter()
-                    .map(|(key, item)| (key.clone(), item))
-                    .collect(),
-            )
-        }
-        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
-        other => other.clone(),
-    }
-}
-
-/// JSON with no spaces and every non-ASCII character escaped, the canonical
-/// form digests are taken over.
-pub fn canonical(value: &Value) -> String {
-    let text = serde_json::to_string(value).unwrap_or_default();
-    let mut ascii = String::with_capacity(text.len());
-    for character in text.chars() {
-        if character.is_ascii() {
-            ascii.push(character);
-        } else {
-            let mut units = [0u16; 2];
-            for unit in character.encode_utf16(&mut units) {
-                ascii.push_str(&format!("\\u{unit:04x}"));
-            }
-        }
-    }
-    ascii
-}
-
-/// Lowercase hexadecimal of bytes.
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Renders a JSON value as text without adding quotes around strings.
-pub(crate) fn text_of(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// A video's raster in pixels, its frame count and its frame rate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct VideoShape {
-    pub width: u32,
-    pub height: u32,
-    pub frames: u32,
-    pub fps: u32,
-}
-
-impl VideoShape {
-    /// The raster as the API spells it.
-    pub fn size(&self) -> String {
-        format!("{}x{}", self.width, self.height)
-    }
-
-    /// The duration the frames span at the frame rate.
-    pub fn duration_s(&self) -> f64 {
-        f64::from(self.frames) / f64::from(self.fps)
-    }
-}
-
-/// A validated image: its bytes and what its content states. `mime` is the
-/// detected format, and `sample_filename` the digest with the format's
-/// extension.
-#[derive(Debug, Clone)]
-pub struct DecodedImage {
-    pub data: Vec<u8>,
-    pub sha256: String,
-    pub mime: String,
-    pub width: u32,
-    pub height: u32,
-    pub sample_filename: String,
-}
-
-impl DecodedImage {
-    /// What a record keeps of the image: everything but its bytes.
-    pub fn metadata(&self) -> Value {
-        json!({
-            "sha256": self.sha256,
-            "byte_size": self.data.len(),
-            "mime": self.mime,
-            "width": self.width,
-            "height": self.height,
-            "sample_filename": self.sample_filename,
-        })
-    }
-}
-
-/// A validated MP4 and what its streams state. The frame rate is the video
-/// stream's average rate as an exact rational, and `audio_samples` counts
-/// samples per channel.
-#[derive(Debug, Clone)]
-pub struct DecodedVideo {
-    pub data: Vec<u8>,
-    pub sha256: String,
-    pub mime: String,
-    pub width: u32,
-    pub height: u32,
-    pub frame_count: u64,
-    pub fps_numerator: u64,
-    pub fps_denominator: u64,
-    pub video_codec: String,
-    pub audio_codec: String,
-    pub audio_channels: u32,
-    pub audio_sample_rate: u32,
-    pub audio_samples: u64,
-    pub sample_filename: String,
-    pub video_variance: f64,
-    pub audio_rms: f64,
-}
-
-impl DecodedVideo {
-    /// The frame rate.
-    pub fn fps(&self) -> f64 {
-        self.fps_numerator as f64 / self.fps_denominator as f64
-    }
-
-    /// The duration the decoded frames span.
-    pub fn video_duration_s(&self) -> f64 {
-        self.frame_count as f64 / self.fps()
-    }
-
-    /// The duration the decoded samples span.
-    pub fn audio_duration_s(&self) -> f64 {
-        self.audio_samples as f64 / f64::from(self.audio_sample_rate)
-    }
-
-    /// What a record keeps of the video: everything but its bytes.
-    pub fn metadata(&self) -> Value {
-        json!({
-            "sha256": self.sha256,
-            "byte_size": self.data.len(),
-            "mime": self.mime,
-            "width": self.width,
-            "height": self.height,
-            "frame_count": self.frame_count,
-            "fps_numerator": self.fps_numerator,
-            "fps_denominator": self.fps_denominator,
-            "video_codec": self.video_codec,
-            "audio_codec": self.audio_codec,
-            "audio_channels": self.audio_channels,
-            "audio_sample_rate": self.audio_sample_rate,
-            "audio_samples": self.audio_samples,
-            "video_variance": self.video_variance,
-            "audio_rms": self.audio_rms,
-            "video_duration_s": self.video_duration_s(),
-            "audio_duration_s": self.audio_duration_s(),
-            "sample_filename": self.sample_filename,
-        })
-    }
-}
 
 /// Where a token count came from: the server's usage, or a fallback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -269,67 +43,109 @@ pub struct Token {
     pub candidates: Vec<(Value, Value)>,
 }
 
-/// Per-chunk trace data dropped once a spooled timeline record is written to
-/// disk, so long runs keep memory bounded.
-#[derive(Debug, Clone, Default)]
-struct StreamTrace {
-    chunk_times: Vec<f64>,
-    tokens: Vec<Token>,
-    tool_calls: Vec<Map<String, Value>>,
+/// Initial identity and dispatch parameters for starting a [`Record`].
+pub struct Start<'a> {
+    pub example: &'a Example,
+    pub task: &'a str,
+    pub endpoint: &'a str,
+    pub base_url: &'a str,
+    pub scheduled_time: Option<f64>,
+    pub prompt_len: u64,
+    pub requested_output_len: u64,
+    pub video_shape: Option<VideoShape>,
 }
 
-/// Image modality outputs and timings; absent for text-only and video requests.
+/// Immutable request identity and routing metadata fixed at dispatch.
 #[derive(Debug, Clone, Default)]
-struct ImageData {
-    count: usize,
-    latencies: Vec<f64>,
-    first_latency: Option<f64>,
-    first_done_time: Option<f64>,
-    steps: Vec<u64>,
-    decoded: Vec<DecodedImage>,
-}
-
-/// Video modality outputs, server timings, and media check results; absent for
-/// text and image requests.
-#[derive(Debug, Clone, Default)]
-struct VideoData {
-    decoded: Option<DecodedVideo>,
-    body: Option<Vec<u8>>,
-    mime: String,
-    shape: Option<VideoShape>,
-    served_shape: Option<VideoShape>,
-    server_inference_s: Option<f64>,
-    server_stage_s: BTreeMap<String, f64>,
-    server_peak_storage_mib: Option<f64>,
-    media_checks: BTreeMap<String, bool>,
-    original_output: Option<Value>,
-}
-
-/// What one request observably did.
-///
-/// The transport creates a record per request and records its HTTP status,
-/// timings, token counts, and modality payload before closing and classifying
-/// it. Times are seconds on the run's monotonic clock ([`Clock`]);
-/// `scheduled_time` is the arrival time the load assigned (`None` for warm-up),
-/// and `start_time` is taken after any concurrency queueing, so their
-/// difference is the client's dispatch wait. `latency`, `ttft` and the image
-/// latencies are seconds from `start_time`, milliseconds only in
-/// [`Record::to_value`].
-///
-/// `itl` holds the gaps between consecutive text-bearing stream events, not
-/// per-token gaps (one event may carry several tokens), and leaves out a gap
-/// that spans an image event; `text_times` holds every stamped text event's
-/// arrival, the image-spanning ones included.
-#[derive(Debug, Clone, Default)]
-pub struct Record {
+struct RequestIdentity {
     request_id: String,
     task: String,
-    success: bool,
-    classifier: String,
-    error: Option<String>,
     endpoint: String,
     /// The origin the request was routed to: replicas make this per request.
     base_url: String,
+    example: Option<Value>,
+}
+
+/// Terminal classification state of a request.
+#[derive(Debug, Clone, Default)]
+enum Status {
+    /// Request has started and has not yet been classified.
+    #[default]
+    Pending,
+    /// Request completed successfully (`classifier == "ok"`).
+    Ok,
+    /// Request failed under `classifier` with optional diagnostic detail.
+    Failed {
+        classifier: String,
+        error: Option<String>,
+    },
+}
+
+/// Completion outcome, HTTP status, and stop/finish reasons of one request.
+#[derive(Debug, Clone, Default)]
+struct Outcome {
+    status: Status,
+    status_code: Option<u16>,
+    finish_reason: Option<String>,
+    stop_reason: Option<String>,
+}
+
+impl Outcome {
+    fn is_success(&self) -> bool {
+        matches!(self.status, Status::Ok)
+    }
+
+    fn classifier(&self) -> &str {
+        match &self.status {
+            Status::Pending => "",
+            Status::Ok => "ok",
+            Status::Failed { classifier, .. } => classifier.as_str(),
+        }
+    }
+
+    fn error(&self) -> Option<&String> {
+        match &self.status {
+            Status::Failed { error, .. } => error.as_ref(),
+            Status::Pending | Status::Ok => None,
+        }
+    }
+
+    fn mark_success(&mut self) {
+        self.status = Status::Ok;
+    }
+
+    /// Marks the request unsuccessful; an `error` of `None` preserves any detail
+    /// already recorded by an earlier failure classification.
+    fn mark_failure(&mut self, classifier: &str, error: Option<String>) {
+        let previous_error = match &mut self.status {
+            Status::Failed { error: prior, .. } => prior.take(),
+            Status::Pending | Status::Ok => None,
+        };
+        self.status = Status::Failed {
+            classifier: classifier.to_owned(),
+            error: error.or(previous_error),
+        };
+    }
+
+    fn apply_choice(&mut self, choice: &Map<String, Value>) {
+        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            self.finish_reason = Some(reason.to_owned());
+        }
+        if let Some(reason) = choice.get("stop_reason").and_then(Value::as_str) {
+            self.stop_reason = Some(reason.to_owned());
+        }
+    }
+}
+
+/// Monotonic timestamps and derived streaming latencies for one request.
+///
+/// Times are seconds on the run's monotonic clock ([`Clock`]); `scheduled_time`
+/// is the arrival time the load assigned (`None` for warm-up), and `start_time`
+/// is taken after concurrency queueing. `itl` holds gaps between consecutive
+/// text-bearing stream events excluding image-spanning gaps; `text_times` holds
+/// every stamped text event arrival.
+#[derive(Debug, Clone, Default)]
+struct Timing {
     scheduled_time: Option<f64>,
     start_time: f64,
     http_response_time: Option<f64>,
@@ -340,6 +156,64 @@ pub struct Record {
     itl: Vec<f64>,
     text_times: Vec<f64>,
     token_timing_available: bool,
+}
+
+impl Timing {
+    fn close_at(&mut self, time: f64) {
+        self.final_event_time = Some(time);
+        self.latency = time - self.start_time;
+    }
+
+    fn record_text_time(
+        &mut self,
+        time: Option<f64>,
+        last_text_time: Option<f64>,
+        count_itl: bool,
+    ) {
+        self.token_timing_available = true;
+        let Some(time) = time else { return };
+        self.text_times.push(time);
+        match last_text_time {
+            None => {
+                self.ttft = time - self.start_time;
+                self.first_text_time = Some(time);
+            }
+            Some(last) if count_itl => self.itl.push(time - last),
+            Some(_) => {}
+        }
+    }
+
+    fn tpot(&self, output_len: u64) -> Option<f64> {
+        (output_len > 1).then(|| (self.latency - self.ttft) / (output_len - 1) as f64)
+    }
+
+    fn window_bounds(&self) -> Option<(f64, f64)> {
+        Some((self.start_time, self.final_event_time?))
+    }
+
+    fn accumulate_peak_buckets(&self, start: f64, tokens: &mut [f64], requests: &mut [u64]) {
+        let buckets = tokens.len();
+        for time in &self.text_times {
+            let index = (time - start).trunc();
+            if index >= 0.0 && (index as usize) < buckets {
+                tokens[index as usize] += 1.0;
+            }
+        }
+        let first = (self.start_time - start) as usize;
+        let last = (self.start_time + self.latency - start) as usize;
+        for bucket in requests
+            .iter_mut()
+            .take((last + 1).min(buckets))
+            .skip(first)
+        {
+            *bucket += 1;
+        }
+    }
+}
+
+/// Token counts, their provenance sources, and accumulated generated text.
+#[derive(Debug, Clone, Default)]
+struct TextOutput {
     prompt_len: u64,
     output_len: u64,
     requested_output_len: u64,
@@ -347,16 +221,75 @@ pub struct Record {
     output_len_source: Option<Source>,
     cached_prompt_tokens: Option<u64>,
     generated_text: String,
+}
+
+impl TextOutput {
+    fn has_server_usage(&self) -> bool {
+        self.output_len_source == Some(Source::ServerUsage)
+            && self.prompt_len_source == Some(Source::ServerUsage)
+    }
+
+    fn apply_usage(&mut self, usage: &Map<String, Value>) {
+        if let Some(tokens) = count(usage.get("completion_tokens")) {
+            self.output_len = tokens;
+            self.output_len_source = Some(Source::ServerUsage);
+        }
+        if let Some(tokens) = count(usage.get("prompt_tokens")) {
+            self.prompt_len = tokens;
+            self.prompt_len_source = Some(Source::ServerUsage);
+        }
+        if let Some(cached) = usage
+            .get("prompt_tokens_details")
+            .and_then(Value::as_object)
+            .and_then(|details| count(details.get("cached_tokens")))
+        {
+            self.cached_prompt_tokens = Some(cached);
+        }
+    }
+
+    fn apply_fallbacks(&mut self, prompt_len: u64, output_len: u64) {
+        if self.output_len_source != Some(Source::ServerUsage) {
+            self.output_len = output_len;
+            self.output_len_source = Some(Source::RequestedFallback);
+        }
+        if self.prompt_len_source != Some(Source::ServerUsage) {
+            self.prompt_len = prompt_len;
+            self.prompt_len_source = Some(Source::RequestFallback);
+        }
+    }
+}
+
+/// Per-chunk trace data dropped once a spooled timeline record is written to
+/// disk, so long runs keep memory bounded.
+#[derive(Debug, Clone, Default)]
+struct StreamTrace {
+    chunk_times: Vec<f64>,
+    tokens: Vec<Token>,
+    tool_calls: Vec<Map<String, Value>>,
+}
+
+/// What one request observably did.
+///
+/// The transport creates a record per request and records its HTTP status,
+/// timings, token counts, and modality payload before closing and classifying
+/// it. `latency`, `ttft` and the image latencies are seconds from `start_time`,
+/// milliseconds only in [`Record::to_value`].
+#[derive(Debug, Clone, Default)]
+pub struct Record {
+    /// Immutable identity and dispatch origin fixed when the request starts.
+    identity: RequestIdentity,
+    /// Classification state, HTTP status, and finish/stop reasons.
+    outcome: Outcome,
+    /// Monotonic timestamps and streaming latency series.
+    timing: Timing,
+    /// Prompt/output token counts, usage provenance, and generated text.
+    text: TextOutput,
     /// Per-chunk tokens, timestamps, and tool calls; dropped on [`Record::spooled`].
     stream: Option<StreamTrace>,
     /// Image outputs and timings, allocated only for requests that produce images.
     image: Option<Box<ImageData>>,
     /// Video outputs and timings, allocated only for video requests.
     video: Option<Box<VideoData>>,
-    example: Option<Value>,
-    status_code: Option<u16>,
-    finish_reason: Option<String>,
-    stop_reason: Option<String>,
 }
 
 /// The wall clock in seconds since the Unix epoch.
@@ -393,40 +326,33 @@ impl Default for Clock {
 }
 
 impl Record {
-    /// Starts a request record for `example` of `task`: records its endpoint,
-    /// origin, arrival, output limit, optional video shape, and start time.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the request's initial identity and dispatch metadata"
-    )]
-    pub fn start(
-        example: &Example,
-        task: &str,
-        clock: &Clock,
-        endpoint: &str,
-        base_url: &str,
-        scheduled_time: Option<f64>,
-        prompt_len: u64,
-        requested_output_len: u64,
-        video_shape: Option<VideoShape>,
-    ) -> Self {
-        let video = video_shape.map(|shape| {
+    /// Starts a request record from its initial dispatch parameters and clock.
+    pub fn start(start: Start<'_>, clock: &Clock) -> Self {
+        let video = start.video_shape.map(|shape| {
             Box::new(VideoData {
                 shape: Some(shape),
                 ..VideoData::default()
             })
         });
         Self {
-            request_id: example.id.clone(),
-            task: task.to_owned(),
-            endpoint: endpoint.to_owned(),
-            base_url: base_url.to_owned(),
-            scheduled_time,
-            start_time: clock.now(),
-            prompt_len,
-            requested_output_len,
+            identity: RequestIdentity {
+                request_id: start.example.id.clone(),
+                task: start.task.to_owned(),
+                endpoint: start.endpoint.to_owned(),
+                base_url: start.base_url.to_owned(),
+                example: Some(start.example.as_value()),
+            },
+            timing: Timing {
+                scheduled_time: start.scheduled_time,
+                start_time: clock.now(),
+                ..Timing::default()
+            },
+            text: TextOutput {
+                prompt_len: start.prompt_len,
+                requested_output_len: start.requested_output_len,
+                ..TextOutput::default()
+            },
             video,
-            example: Some(example.as_value()),
             ..Self::default()
         }
     }
@@ -442,13 +368,22 @@ impl Record {
         clock: &Clock,
     ) -> Self {
         let mut record = Self {
-            request_id: example.id.clone(),
-            task: task.to_owned(),
-            endpoint: endpoint.to_owned(),
-            scheduled_time: Some(submitted),
-            start_time: submitted,
-            requested_output_len,
-            example: Some(example.as_value()),
+            identity: RequestIdentity {
+                request_id: example.id.clone(),
+                task: task.to_owned(),
+                endpoint: endpoint.to_owned(),
+                base_url: String::new(),
+                example: Some(example.as_value()),
+            },
+            timing: Timing {
+                scheduled_time: Some(submitted),
+                start_time: submitted,
+                ..Timing::default()
+            },
+            text: TextOutput {
+                requested_output_len,
+                ..TextOutput::default()
+            },
             ..Self::default()
         };
         record.mark_cancelled(clock);
@@ -457,20 +392,20 @@ impl Record {
 
     /// Records fallback token counts before reading an SSE stream.
     pub fn prepare_stream(&mut self, prompt_len: u64, output_len: u64) {
-        self.prompt_len = prompt_len;
-        self.output_len = output_len;
-        self.token_timing_available = false;
+        self.text.prompt_len = prompt_len;
+        self.text.output_len = output_len;
+        self.timing.token_timing_available = false;
     }
 
     /// Records a whole chat completion's text without per-token timestamps.
     pub fn set_completion_text(&mut self, text: String) {
-        self.generated_text = text;
-        self.token_timing_available = false;
+        self.text.generated_text = text;
+        self.timing.token_timing_available = false;
     }
 
     /// Whether the record carries generated text or decoded images.
     pub fn has_output(&self) -> bool {
-        !self.generated_text.is_empty()
+        !self.text.generated_text.is_empty()
             || self
                 .image
                 .as_ref()
@@ -479,7 +414,7 @@ impl Record {
 
     /// Closes the record at `start_time + timeout` as a request deadline failure.
     pub fn mark_deadline(&mut self, timeout: Duration) {
-        let deadline = self.start_time + timeout.as_secs_f64();
+        let deadline = self.timing.start_time + timeout.as_secs_f64();
         self.close_at(deadline);
         self.mark_failure(
             "request_deadline",
@@ -492,8 +427,8 @@ impl Record {
 
     /// Records an HTTP status failure on a video request, closing if still open.
     pub fn fail_http_status(&mut self, clock: &Clock, status: u16, detail: String) {
-        self.status_code = Some(status);
-        if self.final_event_time.is_none() {
+        self.outcome.status_code = Some(status);
+        if self.timing.final_event_time.is_none() {
             self.close_now(clock);
         }
         self.mark_failure(&format!("transport_status_{status}"), Some(detail));
@@ -562,19 +497,19 @@ impl Record {
     }
 
     pub fn is_success(&self) -> bool {
-        self.success
+        self.outcome.is_success()
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.classifier == CANCELLED
+        self.outcome.classifier() == CANCELLED
     }
 
     pub fn is_video(&self) -> bool {
-        self.task == "video"
+        self.identity.task == "video"
     }
 
     pub fn has_text(&self) -> bool {
-        !self.generated_text.is_empty()
+        !self.text.generated_text.is_empty()
     }
 
     pub fn image_count(&self) -> usize {
@@ -582,31 +517,31 @@ impl Record {
     }
 
     pub fn token_timing_available(&self) -> bool {
-        self.token_timing_available
+        self.timing.token_timing_available
     }
 
     pub fn prompt_len(&self) -> u64 {
-        self.prompt_len
+        self.text.prompt_len
     }
 
     pub fn output_len(&self) -> u64 {
-        self.output_len
+        self.text.output_len
     }
 
     pub fn start_time(&self) -> f64 {
-        self.start_time
+        self.timing.start_time
     }
 
     pub fn latency(&self) -> f64 {
-        self.latency
+        self.timing.latency
     }
 
     pub fn ttft(&self) -> f64 {
-        self.ttft
+        self.timing.ttft
     }
 
     pub fn tpot(&self) -> Option<f64> {
-        (self.output_len > 1).then(|| (self.latency - self.ttft) / (self.output_len - 1) as f64)
+        self.timing.tpot(self.text.output_len)
     }
 
     pub fn first_image_latency(&self) -> Option<f64> {
@@ -641,30 +576,29 @@ impl Record {
 
     /// The `(start_time, final_event_time)` window bounds of a closed record.
     pub fn window_bounds(&self) -> Option<(f64, f64)> {
-        Some((self.start_time, self.final_event_time?))
+        self.timing.window_bounds()
     }
 
     /// Human-readable summary of a failed request for warm-up error messages.
     pub fn failure_summary(&self) -> String {
         format!(
             "First classifier: {:?}; status: {:?}; error: {:?}",
-            Some(&self.classifier),
-            self.status_code,
-            self.error.as_ref(),
+            Some(self.outcome.classifier()),
+            self.outcome.status_code,
+            self.outcome.error(),
         )
     }
 
     /// Whether both prompt and output lengths came from server-reported usage.
     pub fn has_server_usage(&self) -> bool {
-        self.output_len_source == Some(Source::ServerUsage)
-            && self.prompt_len_source == Some(Source::ServerUsage)
+        self.text.has_server_usage()
     }
 
     /// Whether completion reached its requested limit and finished with `"length"`.
     pub fn reached_fixed_length(&self) -> bool {
-        self.requested_output_len > 0
-            && self.output_len == self.requested_output_len
-            && self.finish_reason.as_deref() == Some("length")
+        self.text.requested_output_len > 0
+            && self.text.output_len == self.text.requested_output_len
+            && self.outcome.finish_reason.as_deref() == Some("length")
     }
 
     /// Whether every decoded image matches any stated `width` and `height`.
@@ -683,7 +617,7 @@ impl Record {
         inspect: impl FnOnce(&[u8], &str) -> Result<DecodedVideo, E>,
         on_err: impl FnOnce(E) -> (&'static str, String),
     ) {
-        if !self.success {
+        if !self.is_success() {
             return;
         }
         let result = {
@@ -713,7 +647,7 @@ impl Record {
             .filter(|(_, ok)| !**ok)
             .map(|(name, _)| name.as_str())
             .collect();
-        if self.success && !failed.is_empty() {
+        if self.is_success() && !failed.is_empty() {
             let detail = failed.join(", ");
             self.mark_failure("invalid_video_output", Some(detail));
         }
@@ -731,7 +665,8 @@ impl Record {
 
     /// The gold reference answer string stored in `example.metadata.answer`.
     pub fn reference_answer_text(&self) -> Option<&str> {
-        self.example
+        self.identity
+            .example
             .as_ref()
             .and_then(|example| example.get("metadata"))
             .and_then(|metadata| metadata.get("answer"))
@@ -740,11 +675,11 @@ impl Record {
 
     /// Invokes `f` on the record's generated text without lending the field.
     pub fn with_generated_text<T>(&self, f: impl FnOnce(&str) -> T) -> T {
-        f(&self.generated_text)
+        f(&self.text.generated_text)
     }
 
     pub fn extend_itl(&self, out: &mut Vec<f64>) {
-        out.extend(self.itl.iter().copied());
+        out.extend(self.timing.itl.iter().copied());
     }
 
     pub fn extend_image_latencies(&self, out: &mut Vec<f64>) {
@@ -763,31 +698,14 @@ impl Record {
 
     /// Adds this record's token arrivals and active span to one-second peak buckets.
     pub fn accumulate_peak_buckets(&self, start: f64, tokens: &mut [f64], requests: &mut [u64]) {
-        let buckets = tokens.len();
-        for time in &self.text_times {
-            let index = (time - start).trunc();
-            if index >= 0.0 && (index as usize) < buckets {
-                tokens[index as usize] += 1.0;
-            }
-        }
-        let first = (self.start_time - start) as usize;
-        let last = (self.start_time + self.latency - start) as usize;
-        for bucket in requests
-            .iter_mut()
-            .take((last + 1).min(buckets))
-            .skip(first)
-        {
-            *bucket += 1;
-        }
+        self.timing.accumulate_peak_buckets(start, tokens, requests);
     }
 
     /// Increments this record's classifier entry in `counts`.
     pub fn count_classifier(&self, counts: &mut Map<String, Value>) {
-        let count = counts
-            .get(&self.classifier)
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        counts.insert(self.classifier.clone(), (count + 1).into());
+        let classifier = self.outcome.classifier();
+        let count = counts.get(classifier).and_then(Value::as_u64).unwrap_or(0);
+        counts.insert(classifier.to_owned(), (count + 1).into());
     }
 
     /// Persists decoded images and any retained video body, recording `original_output`.
@@ -804,7 +722,7 @@ impl Record {
         if let Some(video) = self.video.as_deref_mut()
             && let Some(body) = &video.body
         {
-            let (path, checksum) = save_video(&self.request_id, body)?;
+            let (path, checksum) = save_video(&self.identity.request_id, body)?;
             video.original_output = Some(json!({
                 "path": path.display().to_string(),
                 "sha256": checksum,
@@ -823,12 +741,12 @@ impl Record {
         };
         let empty_checks: BTreeMap<String, bool> = BTreeMap::new();
         json!({
-            "request_id": self.request_id,
-            "success": self.success,
-            "classifier": self.classifier,
+            "request_id": self.identity.request_id,
+            "success": self.outcome.is_success(),
+            "classifier": self.outcome.classifier(),
             "original_output": original_output,
             "media_checks": media_checks.unwrap_or(&empty_checks),
-            "example": self.example,
+            "example": self.identity.example,
             "run": run.display().to_string(),
             "timing_records": timing.display().to_string(),
         })
@@ -843,9 +761,9 @@ impl Record {
                 None => (&empty_checks, None),
             };
             json!({
-                "request_id": self.request_id,
-                "valid": self.success,
-                "classifier": self.classifier,
+                "request_id": self.identity.request_id,
+                "valid": self.outcome.is_success(),
+                "classifier": self.outcome.classifier(),
                 "checks": checks,
                 "video": decoded.map(DecodedVideo::metadata),
             })
@@ -854,8 +772,8 @@ impl Record {
 
     /// The response's headers arrived with `status`.
     pub fn note_http(&mut self, clock: &Clock, status: u16) {
-        self.http_response_time = Some(clock.now());
-        self.status_code = Some(status);
+        self.timing.http_response_time = Some(clock.now());
+        self.outcome.status_code = Some(status);
     }
 
     /// Closes the request now.
@@ -865,23 +783,17 @@ impl Record {
 
     /// Closes the request at an event's time.
     pub fn close_at(&mut self, time: f64) {
-        self.final_event_time = Some(time);
-        self.latency = time - self.start_time;
+        self.timing.close_at(time);
     }
 
     /// Marks the request unsuccessful; an `error` of `None` keeps the detail
     /// recorded before.
     pub fn mark_failure(&mut self, classifier: &str, error: Option<String>) {
-        self.success = false;
-        self.classifier = classifier.to_owned();
-        if let Some(error) = error {
-            self.error = Some(error);
-        }
+        self.outcome.mark_failure(classifier, error);
     }
 
     pub fn mark_success(&mut self) {
-        self.success = true;
-        self.classifier = "ok".to_owned();
+        self.outcome.mark_success();
     }
 
     /// Closes the request now as one its client disconnected on purpose.
@@ -898,12 +810,7 @@ impl Record {
 
     /// The finish and stop reasons of a completion choice.
     pub fn apply_choice(&mut self, choice: &Map<String, Value>) {
-        if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            self.finish_reason = Some(reason.to_owned());
-        }
-        if let Some(reason) = choice.get("stop_reason").and_then(Value::as_str) {
-            self.stop_reason = Some(reason.to_owned());
-        }
+        self.outcome.apply_choice(choice);
     }
 
     /// Folds one choice's `delta.tool_calls` into the calls by their index: the
@@ -960,39 +867,18 @@ impl Record {
     /// The server's token and image-step usage, which replaces any count
     /// before it and no fallback overwrites.
     pub fn apply_usage(&mut self, usage: &Map<String, Value>) {
-        if let Some(tokens) = count(usage.get("completion_tokens")) {
-            self.output_len = tokens;
-            self.output_len_source = Some(Source::ServerUsage);
-        }
-        if let Some(tokens) = count(usage.get("prompt_tokens")) {
-            self.prompt_len = tokens;
-            self.prompt_len_source = Some(Source::ServerUsage);
-        }
+        self.text.apply_usage(usage);
         if let Some(Value::Array(steps)) = usage.get("image_steps_per_image") {
             let parsed: Option<Vec<u64>> = steps.iter().map(|step| count(Some(step))).collect();
             if let Some(parsed) = parsed {
                 self.image.get_or_insert_with(Default::default).steps = parsed;
             }
         }
-        if let Some(cached) = usage
-            .get("prompt_tokens_details")
-            .and_then(Value::as_object)
-            .and_then(|details| count(details.get("cached_tokens")))
-        {
-            self.cached_prompt_tokens = Some(cached);
-        }
     }
 
     /// The token counts the server did not report.
     pub fn apply_token_fallbacks(&mut self, prompt_len: u64, output_len: u64) {
-        if self.output_len_source != Some(Source::ServerUsage) {
-            self.output_len = output_len;
-            self.output_len_source = Some(Source::RequestedFallback);
-        }
-        if self.prompt_len_source != Some(Source::ServerUsage) {
-            self.prompt_len = prompt_len;
-            self.prompt_len_source = Some(Source::RequestFallback);
-        }
+        self.text.apply_fallbacks(prompt_len, output_len);
     }
 
     /// Appends one stream event's text. An unstamped event (`time` `None`)
@@ -1006,18 +892,9 @@ impl Record {
         last_text_time: Option<f64>,
         count_itl: bool,
     ) {
-        self.token_timing_available = true;
-        self.generated_text.push_str(content);
-        let Some(time) = time else { return };
-        self.text_times.push(time);
-        match last_text_time {
-            None => {
-                self.ttft = time - self.start_time;
-                self.first_text_time = Some(time);
-            }
-            Some(last) if count_itl => self.itl.push(time - last),
-            Some(_) => {}
-        }
+        self.text.generated_text.push_str(content);
+        self.timing
+            .record_text_time(time, last_text_time, count_itl);
     }
 
     /// The record as a timeline load keeps it once its durable form is on disk
@@ -1089,7 +966,7 @@ impl Record {
     /// `count` image parts arrived at `time`: each takes that latency.
     pub fn add_image_arrival(&mut self, count: usize, time: Option<f64>) {
         let Some(time) = time else { return };
-        let latency = time - self.start_time;
+        let latency = time - self.timing.start_time;
         let image = self.image.get_or_insert_with(Default::default);
         if image.first_latency.is_none() {
             image.first_latency = Some(latency);
@@ -1107,7 +984,7 @@ impl Record {
         let image = self.image.get_or_insert_with(Default::default);
         image.count = decoded.len();
         if json_latency && !decoded.is_empty() {
-            image.latencies = vec![self.latency; decoded.len()];
+            image.latencies = vec![self.timing.latency; decoded.len()];
         }
         image.decoded = decoded;
     }
@@ -1116,16 +993,23 @@ impl Record {
     /// derived durations in milliseconds, the tokens, the text with its size and
     /// digest, and the media's metadata (their bytes are artifacts of their own).
     pub fn to_value(&self) -> Value {
-        let text = self.generated_text.as_bytes();
+        let text = self.text.generated_text.as_bytes();
         let http_response = self
+            .timing
             .http_response_time
-            .map(|time| (time - self.start_time) * 1000.0);
+            .map(|time| (time - self.timing.start_time) * 1000.0);
         let dispatch_wait = self
+            .timing
             .scheduled_time
-            .map(|time| (self.start_time - time) * 1000.0);
-        let ttft = (self.token_timing_available && self.ttft != 0.0).then_some(self.ttft * 1000.0);
-        let tpot = (self.token_timing_available && self.output_len > 1)
-            .then(|| (self.latency - self.ttft) / (self.output_len - 1) as f64 * 1000.0);
+            .map(|time| (self.timing.start_time - time) * 1000.0);
+        let ttft = (self.timing.token_timing_available && self.timing.ttft != 0.0)
+            .then_some(self.timing.ttft * 1000.0);
+        let tpot = self
+            .timing
+            .token_timing_available
+            .then(|| self.timing.tpot(self.text.output_len))
+            .flatten()
+            .map(|seconds| seconds * 1000.0);
         let empty_stream = StreamTrace::default();
         let stream = self.stream.as_ref().unwrap_or(&empty_stream);
         let empty_image = ImageData::default();
@@ -1133,27 +1017,27 @@ impl Record {
         let empty_video = VideoData::default();
         let video = self.video.as_deref().unwrap_or(&empty_video);
         json!({
-            "request_id": self.request_id,
-            "task": self.task,
-            "success": self.success,
-            "classifier": self.classifier,
-            "error": self.error,
-            "endpoint": self.endpoint,
-            "base_url": self.base_url,
-            "scheduled_time": self.scheduled_time,
-            "client_send_time": self.start_time,
-            "http_response_time": self.http_response_time,
-            "first_text_time": self.first_text_time,
+            "request_id": self.identity.request_id,
+            "task": self.identity.task,
+            "success": self.outcome.is_success(),
+            "classifier": self.outcome.classifier(),
+            "error": self.outcome.error(),
+            "endpoint": self.identity.endpoint,
+            "base_url": self.identity.base_url,
+            "scheduled_time": self.timing.scheduled_time,
+            "client_send_time": self.timing.start_time,
+            "http_response_time": self.timing.http_response_time,
+            "first_text_time": self.timing.first_text_time,
             "first_image_done_time": image.first_done_time,
-            "final_event_time": self.final_event_time,
+            "final_event_time": self.timing.final_event_time,
             "client_dispatch_wait_ms": dispatch_wait,
             "http_response_ms": http_response,
-            "e2e_ms": self.latency * 1000.0,
-            "token_timing_available": self.token_timing_available,
+            "e2e_ms": self.timing.latency * 1000.0,
+            "token_timing_available": self.timing.token_timing_available,
             "ttft_ms": ttft,
             "tpot_ms": tpot,
-            "itl_count": self.itl.len(),
-            "text_times": self.text_times,
+            "itl_count": self.timing.itl.len(),
+            "text_times": self.timing.text_times,
             "chunk_times": stream.chunk_times,
             "token_ids": stream.tokens.iter().map(|token| token.id.clone()).collect::<Vec<_>>(),
             "token_times": stream.tokens.iter().map(|token| token.time).collect::<Vec<_>>(),
@@ -1161,18 +1045,18 @@ impl Record {
                 token.candidates.iter().map(|(id, logprob)| json!([id, logprob])).collect::<Vec<_>>()
             }).collect::<Vec<_>>(),
             "tool_calls": stream.tool_calls,
-            "prompt_len": self.prompt_len,
-            "output_len": self.output_len,
-            "requested_output_len": self.requested_output_len,
-            "prompt_len_source": self.prompt_len_source.unwrap_or(Source::RequestFallback),
-            "output_len_source": self.output_len_source.unwrap_or(Source::RequestedFallback),
-            "cached_prompt_tokens": self.cached_prompt_tokens,
-            "cached_prompt_tokens_source": if self.cached_prompt_tokens.is_some() {
+            "prompt_len": self.text.prompt_len,
+            "output_len": self.text.output_len,
+            "requested_output_len": self.text.requested_output_len,
+            "prompt_len_source": self.text.prompt_len_source.unwrap_or(Source::RequestFallback),
+            "output_len_source": self.text.output_len_source.unwrap_or(Source::RequestedFallback),
+            "cached_prompt_tokens": self.text.cached_prompt_tokens,
+            "cached_prompt_tokens_source": if self.text.cached_prompt_tokens.is_some() {
                 "openai_usage_prompt_tokens_details"
             } else {
                 "unavailable"
             },
-            "generated_text": self.generated_text,
+            "generated_text": self.text.generated_text,
             "generated_text_bytes": text.len(),
             "generated_text_sha256": (!text.is_empty()).then(|| hex(&Sha256::digest(text))),
             "images": image.count,
@@ -1188,11 +1072,11 @@ impl Record {
             "server_peak_storage_mib": video.server_peak_storage_mib,
             "media_checks": video.media_checks,
             "original_output": video.original_output,
-            "example": self.example,
-            "real_time_factor": video.decoded.as_ref().map(|decoded| self.latency / decoded.video_duration_s()),
-            "status_code": self.status_code,
-            "finish_reason": self.finish_reason,
-            "stop_reason": self.stop_reason,
+            "example": self.identity.example,
+            "real_time_factor": video.decoded.as_ref().map(|decoded| self.timing.latency / decoded.video_duration_s()),
+            "status_code": self.outcome.status_code,
+            "finish_reason": self.outcome.finish_reason,
+            "stop_reason": self.outcome.stop_reason,
         })
     }
 }
@@ -1222,106 +1106,95 @@ fn count(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64)
 }
 
-/// A finite floating-point value parsed from a JSON number or decimal string.
-fn finite_number(value: &Value) -> Option<f64> {
-    let number = match value {
-        Value::Number(number) => number.as_f64()?,
-        Value::String(text) => text.trim().parse().ok()?,
-        _ => return None,
-    };
-    number.is_finite().then_some(number)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// The video shape a server reported as `"WxH"`, frame count, and frame rate.
-fn parse_served_shape(
-    size: Option<&str>,
-    frames: Option<&str>,
-    fps: Option<&str>,
-) -> Option<VideoShape> {
-    let (width, height) = size?.split_once('x')?;
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    if !digits(width) || !digits(height) {
-        return None;
-    }
-    let width: u32 = width.parse().ok()?;
-    let height: u32 = height.parse().ok()?;
-    let frames: u32 = frames?.trim().parse().ok()?;
-    let fps: u32 = fps?.trim().parse().ok()?;
-    (width > 0 && height > 0 && frames >= 1 && fps >= 1).then_some(VideoShape {
-        width,
-        height,
-        frames,
-        fps,
-    })
-}
-
-/// Named observable checks and statistics.
-#[derive(Debug, Clone, Default)]
-pub struct Validation {
-    checks: BTreeMap<String, bool>,
-    statistics: Map<String, Value>,
-}
-
-impl Validation {
-    /// A validation of `checks` alone.
-    pub fn of(checks: impl IntoIterator<Item = (&'static str, bool)>) -> Self {
-        Self {
-            checks: checks
-                .into_iter()
-                .map(|(name, ok)| (name.to_owned(), ok))
-                .collect(),
-            ..Self::default()
+    fn sample_example() -> Example {
+        Example {
+            id: "row-1".to_owned(),
+            prompt: "hello".to_owned(),
+            ..Example::default()
         }
     }
 
-    pub fn add_check(&mut self, name: impl Into<String>, ok: bool) {
-        self.checks.insert(name.into(), ok);
-    }
-
-    pub fn add_stat(&mut self, name: impl Into<String>, value: impl Into<Value>) {
-        self.statistics.insert(name.into(), value.into());
-    }
-
-    pub fn into_checks(self) -> BTreeMap<String, bool> {
-        self.checks
-    }
-
-    /// Whether at least one check exists and every check passes.
-    pub fn valid(&self) -> bool {
-        !self.checks.is_empty() && self.checks.values().all(|ok| *ok)
-    }
-
-    /// Combines two validations whose check names do not overlap; `other`'s
-    /// statistics win on a repeated key.
-    ///
-    /// # Errors
-    ///
-    /// When the two share a check name.
-    pub fn merged(mut self, other: Self) -> anyhow::Result<Self> {
-        let overlap: Vec<&String> = other
-            .checks
-            .keys()
-            .filter(|name| self.checks.contains_key(*name))
-            .collect();
-        anyhow::ensure!(
-            overlap.is_empty(),
-            "duplicate validation checks: {}",
-            overlap
-                .iter()
-                .map(|name| name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+    #[test]
+    fn outcome_transitions_and_failure_detail_preservation() {
+        let clock = Clock::new();
+        let example = sample_example();
+        let mut record = Record::start(
+            Start {
+                example: &example,
+                task: "text",
+                endpoint: "/v1/chat/completions",
+                base_url: "http://127.0.0.1:8000",
+                scheduled_time: Some(0.0),
+                prompt_len: 10,
+                requested_output_len: 16,
+                video_shape: None,
+            },
+            &clock,
         );
-        self.checks.extend(other.checks);
-        self.statistics.extend(other.statistics);
-        Ok(self)
+        assert!(!record.is_success());
+        assert_eq!(record.to_value()["classifier"], "");
+        assert!(record.to_value()["error"].is_null());
+
+        record.mark_failure("initial_failure", Some("first detail".to_owned()));
+        record.mark_failure("reclassified", None);
+        let value = record.to_value();
+        assert_eq!(value["success"], false);
+        assert_eq!(value["classifier"], "reclassified");
+        assert_eq!(value["error"], "first detail");
+
+        record.mark_success();
+        let value = record.to_value();
+        assert_eq!(value["success"], true);
+        assert_eq!(value["classifier"], "ok");
+        assert!(value["error"].is_null());
     }
 
-    pub fn to_value(&self) -> Value {
-        json!({
-            "valid": self.valid(),
-            "checks": self.checks,
-            "statistics": self.statistics,
-        })
+    #[test]
+    fn spooled_record_drops_stream_trace_but_preserves_usage_and_text() {
+        let clock = Clock::new();
+        let example = sample_example();
+        let mut record = Record::start(
+            Start {
+                example: &example,
+                task: "text",
+                endpoint: "/v1/chat/completions",
+                base_url: "http://127.0.0.1:8000",
+                scheduled_time: None,
+                prompt_len: 0,
+                requested_output_len: 4,
+                video_shape: None,
+            },
+            &clock,
+        );
+        record.add_chunk(0.25);
+        record.add_text("hi", Some(0.25), None, true);
+        record.add_text("!", Some(0.50), Some(0.25), true);
+        record.close_at(0.75);
+        record.apply_usage(
+            json!({"prompt_tokens": 12, "completion_tokens": 4})
+                .as_object()
+                .expect("usage object"),
+        );
+        record.apply_token_fallbacks(99, 99);
+        record.mark_success();
+
+        assert!(record.has_server_usage());
+        assert_eq!(record.prompt_len(), 12);
+        assert_eq!(record.output_len(), 4);
+
+        let before = record.to_value();
+        assert_eq!(before["chunk_times"], json!([0.25]));
+        assert_eq!(before["generated_text"], "hi!");
+
+        let spooled = record.spooled();
+        let after = spooled.to_value();
+        assert_eq!(after["chunk_times"], json!([]));
+        assert_eq!(after["generated_text"], "hi!");
+        assert_eq!(after["prompt_len"], 12);
+        assert_eq!(after["output_len"], 4);
     }
 }

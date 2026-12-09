@@ -397,10 +397,12 @@ pub async fn timeline(
         background.push(tokio::spawn(async move {
             let result = apply(
                 &change,
-                &names,
-                &state,
-                &record,
-                deployment.as_deref(),
+                ChangeContext {
+                    names: &names,
+                    state: &state,
+                    record: &record,
+                    deployment: deployment.as_deref(),
+                },
                 target,
                 timeout,
                 since,
@@ -746,6 +748,14 @@ fn entry(timeline: &mut Map<String, Value>, index: usize) -> Option<&mut Map<Str
         .and_then(Value::as_object_mut)
 }
 
+/// Shared timeline state and deployment handle observed by an active change task.
+struct ChangeContext<'a> {
+    names: &'a [String],
+    state: &'a State,
+    record: &'a Timeline,
+    deployment: Option<&'a Deployment>,
+}
+
 /// Waits for a change's time, acts, and returns what responded to it.
 ///
 /// A change `after` another without a `phase` acts `delay_s` after that change
@@ -756,20 +766,19 @@ fn entry(timeline: &mut Map<String, Value>, index: usize) -> Option<&mut Map<Str
 /// change has not ended and no later phase of its update has been reported.
 /// The phase's event time is recorded as `phase_at_s` and its update as
 /// `phase_update`; [`phase_order`] checks the trace afterwards.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the change's context, each one's own"
-)]
 async fn apply(
     change: &Change,
-    names: &[String],
-    state: &State,
-    record: &Timeline,
-    deployment: Option<&Deployment>,
+    ctx: ChangeContext<'_>,
     target: Option<(u32, String)>,
     timeout_s: f64,
     since: impl Fn() -> f64,
 ) -> Result<Map<String, Value>> {
+    let ChangeContext {
+        names,
+        state,
+        record,
+        deployment,
+    } = ctx;
     let index = names
         .iter()
         .position(|name| name == &change.name)

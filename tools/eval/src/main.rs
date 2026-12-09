@@ -57,25 +57,7 @@ enum Command {
     },
     /// Runs the selected points one after another, each into
     /// `<output root>/<point>`. Exits 2 when a point fails its validation.
-    Run {
-        #[arg(long)]
-        config: PathBuf,
-        selection: String,
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        #[arg(long)]
-        output_root: Option<PathBuf>,
-        #[arg(long, default_value_t = 1800.0)]
-        launch_timeout_s: f64,
-        #[arg(long)]
-        request_timeout_s: Option<f64>,
-        /// Consecutive points of one server share one deployment.
-        #[arg(long)]
-        reuse_deployment: bool,
-        /// Measures the remaining points after an invalid one.
-        #[arg(long)]
-        keep_going: bool,
-    },
+    Run(RunArgs),
     /// Compares a GSM8K candidate bundle with its reference. Exits 2 when the
     /// candidate is rejected, 1 when the runs are not comparable.
     Compare {
@@ -161,6 +143,27 @@ enum Command {
     /// change's signal on another host asks over ssh; prints the matches.
     #[command(hide = true)]
     SignalProcess,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    #[arg(long)]
+    config: PathBuf,
+    selection: String,
+    #[arg(long)]
+    executable: Option<PathBuf>,
+    #[arg(long)]
+    output_root: Option<PathBuf>,
+    #[arg(long, default_value_t = 1800.0)]
+    launch_timeout_s: f64,
+    #[arg(long)]
+    request_timeout_s: Option<f64>,
+    /// Consecutive points of one server share one deployment.
+    #[arg(long)]
+    reuse_deployment: bool,
+    /// Measures the remaining points after an invalid one.
+    #[arg(long)]
+    keep_going: bool,
 }
 
 fn named_path(value: &str) -> Result<(String, PathBuf), String> {
@@ -250,28 +253,7 @@ async fn dispatch(command: Command) -> Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&plan)?);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Run {
-            config,
-            selection,
-            executable,
-            output_root,
-            launch_timeout_s,
-            request_timeout_s,
-            reuse_deployment,
-            keep_going,
-        } => {
-            run(
-                &config,
-                &selection,
-                executable.as_deref(),
-                output_root,
-                launch_timeout_s,
-                request_timeout_s,
-                reuse_deployment,
-                keep_going,
-            )
-            .await
-        }
+        Command::Run(args) => run(args).await,
         Command::Compare {
             reference,
             candidate,
@@ -562,24 +544,24 @@ fn describe(launch: &spec::Launch) -> Value {
     record
 }
 
-#[expect(clippy::too_many_arguments, reason = "the run command's options")]
-async fn run(
-    config: &Path,
-    selection: &str,
-    executable: Option<&Path>,
-    output_root: Option<PathBuf>,
-    launch_timeout_s: f64,
-    request_timeout_s: Option<f64>,
-    reuse: bool,
-    keep_going: bool,
-) -> Result<ExitCode> {
-    let profile = spec::load(config)?;
+async fn run(args: RunArgs) -> Result<ExitCode> {
+    let RunArgs {
+        config,
+        selection,
+        executable,
+        output_root,
+        launch_timeout_s,
+        request_timeout_s,
+        reuse_deployment: reuse,
+        keep_going,
+    } = args;
+    let profile = spec::load(&config)?;
     let output_root = output_root
         .or_else(|| profile.artifact_root.clone())
         .context(
             "name the output directory with --output-root, or state artifact_root in the profile",
         )?;
-    let points = profile.selected(selection)?;
+    let points = profile.selected(&selection)?;
     // Consecutive points of one server form one deployment group when asked.
     let mut groups: Vec<Vec<&spec::Point>> = Vec::new();
     for point in points {
@@ -598,7 +580,7 @@ async fn run(
         let instances = server.instances();
         let mut processes = Vec::new();
         for (index, instance) in instances.iter().enumerate() {
-            let launch = spec::launch(instance, executable, &profile.root);
+            let launch = spec::launch(instance, executable.as_deref(), &profile.root);
             spec::require_resolved(&json!(launch.command), &format!("server {}", instance.name))?;
             let suffix = if instances.len() > 1 {
                 format!(".replica-{index}")
