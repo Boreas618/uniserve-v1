@@ -1614,19 +1614,18 @@ impl BackendStorage for CudaStorage {
     fn copy2d(
         &self,
         dst: &mut dyn BackendStorage,
-        d1: usize,
-        d2: usize,
-        src_stride1: usize,
-        dst_stride1: usize,
-        src_offset: usize,
-        dst_offset: usize,
+        spec: tensor::backend::Copy2d,
     ) -> tensor::Result<()> {
-        // `d1` rows of `d2` contiguous elements, the rows a stride apart on each side.
+        // `spec.rows` rows of `spec.cols` contiguous elements, the rows a stride apart on each side.
         let rows = |stride: usize, offset: usize| {
-            Layout::new(Shape::from_dims(&[d1, d2]), vec![stride, 1], offset)
+            Layout::new(
+                Shape::from_dims(&[spec.rows, spec.cols]),
+                vec![stride, 1],
+                offset,
+            )
         };
-        let source = self.operand(&rows(src_stride1, src_offset))?;
-        let destination = Self::of(dst)?.operand(&rows(dst_stride1, dst_offset))?;
+        let source = self.operand(&rows(spec.src_stride, spec.src_offset))?;
+        let destination = Self::of(dst)?.operand(&rows(spec.dst_stride, spec.dst_offset))?;
 
         if source.numel() > 0 {
             copy(source, destination)?;

@@ -571,7 +571,15 @@ impl Tensor {
             } else {
                 arg.layout().outer_stride_for_dim(dim).unwrap_or(d2)
             };
-            arg.with_storage(|s| s.copy2d(&mut storage, d1, d2, src_s, dst_s, src_o, dst_o))?;
+            let copy = crate::backend::Copy2d {
+                rows: d1,
+                cols: d2,
+                src_stride: src_s,
+                dst_stride: dst_s,
+                src_offset: src_o,
+                dst_offset: dst_o,
+            };
+            arg.with_storage(|s| s.copy2d(&mut storage, copy))?;
             dst_o += d2;
         }
         Ok(Tensor::of_storage(storage, shape))
@@ -609,8 +617,16 @@ impl Tensor {
         let dst_o = self.layout().start_offset() + offset * block_size;
         let src_o = src.layout().start_offset();
         let dst_s = block_size * self.dims()[dim];
+        let copy = crate::backend::Copy2d {
+            rows: d1,
+            cols: d2,
+            src_stride: d2,
+            dst_stride: dst_s,
+            src_offset: src_o,
+            dst_offset: dst_o,
+        };
         Tensor::with_mut_and_read(self, src, |dst_s_ref, src_s_ref| {
-            src_s_ref.copy2d(dst_s_ref, d1, d2, d2, dst_s, src_o, dst_o)
+            src_s_ref.copy2d(dst_s_ref, copy)
         })
     }
 

@@ -64,17 +64,13 @@ impl Map2U8 for Cmp {
 
 pub(super) struct WCond<'a, T: IntDType>(pub(super) &'a [T], pub(super) &'a Layout);
 
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn where_impl<I, T, P, R, G>(
     nd_iter: NdIter<3>,
     ys_to_set: &mut [T],
-    pred: &[I],
-    t: &[T],
-    f: &[T],
-    pred_fn: P,
-    t_fn: R,
-    f_fn: G,
+    (pred, pred_fn): (&[I], P),
+    (t, t_fn): (&[T], R),
+    (f, f_fn): (&[T], G),
 ) where
     I: IntDType,
     T: Copy,
@@ -125,31 +121,67 @@ impl<I: IntDType> Map2 for WCond<'_, I> {
                 let boffset = |off, _, _| off;
 
                 match (inner_ps, inner_ts, inner_fs) {
-                    (1, 1, 1) => where_impl(nd_iter, &mut ys, self.0, t, f, offset, offset, offset),
-                    (1, 1, 0) => {
-                        where_impl(nd_iter, &mut ys, self.0, t, f, offset, offset, boffset)
+                    (1, 1, 1) => {
+                        where_impl(nd_iter, &mut ys, (self.0, offset), (t, offset), (f, offset))
                     }
-                    (1, 0, 1) => {
-                        where_impl(nd_iter, &mut ys, self.0, t, f, offset, boffset, offset)
-                    }
-                    (1, 0, 0) => {
-                        where_impl(nd_iter, &mut ys, self.0, t, f, offset, boffset, boffset)
-                    }
-                    (0, 1, 1) => {
-                        where_impl(nd_iter, &mut ys, self.0, t, f, boffset, offset, offset)
-                    }
-                    (0, 1, 0) => {
-                        where_impl(nd_iter, &mut ys, self.0, t, f, boffset, offset, boffset)
-                    }
-                    (0, 0, 1) => {
-                        where_impl(nd_iter, &mut ys, self.0, t, f, boffset, boffset, offset)
-                    }
-                    (0, 0, 0) => {
-                        where_impl(nd_iter, &mut ys, self.0, t, f, boffset, boffset, boffset)
-                    }
+                    (1, 1, 0) => where_impl(
+                        nd_iter,
+                        &mut ys,
+                        (self.0, offset),
+                        (t, offset),
+                        (f, boffset),
+                    ),
+                    (1, 0, 1) => where_impl(
+                        nd_iter,
+                        &mut ys,
+                        (self.0, offset),
+                        (t, boffset),
+                        (f, offset),
+                    ),
+                    (1, 0, 0) => where_impl(
+                        nd_iter,
+                        &mut ys,
+                        (self.0, offset),
+                        (t, boffset),
+                        (f, boffset),
+                    ),
+                    (0, 1, 1) => where_impl(
+                        nd_iter,
+                        &mut ys,
+                        (self.0, boffset),
+                        (t, offset),
+                        (f, offset),
+                    ),
+                    (0, 1, 0) => where_impl(
+                        nd_iter,
+                        &mut ys,
+                        (self.0, boffset),
+                        (t, offset),
+                        (f, boffset),
+                    ),
+                    (0, 0, 1) => where_impl(
+                        nd_iter,
+                        &mut ys,
+                        (self.0, boffset),
+                        (t, boffset),
+                        (f, offset),
+                    ),
+                    (0, 0, 0) => where_impl(
+                        nd_iter,
+                        &mut ys,
+                        (self.0, boffset),
+                        (t, boffset),
+                        (f, boffset),
+                    ),
                     _ => {
                         let strided = |off, i, inner| off + i * inner;
-                        where_impl(nd_iter, &mut ys, self.0, t, f, strided, strided, strided);
+                        where_impl(
+                            nd_iter,
+                            &mut ys,
+                            (self.0, strided),
+                            (t, strided),
+                            (f, strided),
+                        );
                     }
                 }
                 ys
@@ -671,28 +703,19 @@ impl<I: IntDType> Map2 for IndexAdd<'_, I> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn copy2d_<T: Copy>(
-    src: &[T],
-    dst: &mut [T],
-    d1: usize,
-    d2: usize,
-    src_stride1: usize,
-    dst_stride1: usize,
-    src_offset: usize,
-    dst_offset: usize,
-) {
-    if src_stride1 == d2 && dst_stride1 == d2 {
-        dst[dst_offset..dst_offset + d1 * d2]
-            .copy_from_slice(&src[src_offset..src_offset + d1 * d2]);
+pub(super) fn copy2d_<T: Copy>(src: &[T], dst: &mut [T], copy: crate::backend::Copy2d) {
+    if copy.src_stride == copy.cols && copy.dst_stride == copy.cols {
+        let len = copy.rows * copy.cols;
+        dst[copy.dst_offset..copy.dst_offset + len]
+            .copy_from_slice(&src[copy.src_offset..copy.src_offset + len]);
         return;
     }
-    let mut src_idx = src_offset;
-    let mut dst_idx = dst_offset;
-    for _ in 0..d1 {
-        dst[dst_idx..dst_idx + d2].copy_from_slice(&src[src_idx..src_idx + d2]);
-        src_idx += src_stride1;
-        dst_idx += dst_stride1;
+    let mut src_idx = copy.src_offset;
+    let mut dst_idx = copy.dst_offset;
+    for _ in 0..copy.rows {
+        dst[dst_idx..dst_idx + copy.cols].copy_from_slice(&src[src_idx..src_idx + copy.cols]);
+        src_idx += copy.src_stride;
+        dst_idx += copy.dst_stride;
     }
 }
 
@@ -713,12 +736,14 @@ pub(super) fn copy_strided_src_<T: Copy>(
         } => copy2d_(
             src,
             dst,
-            count,
-            block_len,
-            src_stride,
-            block_len,
-            start_offset,
-            dst_offset,
+            crate::backend::Copy2d {
+                rows: count,
+                cols: block_len,
+                src_stride,
+                dst_stride: block_len,
+                src_offset: start_offset,
+                dst_offset,
+            },
         ),
         StridedBlocks::MultipleBlocks {
             block_start_index,

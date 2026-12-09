@@ -103,254 +103,361 @@ use crate::compute::Arg;
 use crate::kernel::{Op, Query, listed};
 use crate::tensor::{DType, Tensor};
 
+/// Declares an operator argument schema struct generic over its read/write/scalar representations,
+/// alongside wire-order visitors (`visit` and `visit_written_mut`) and the guest [`Op`]
+/// serialization (`arguments` / `from_arguments`) from one single authoritative field list.
+macro_rules! define_prepare_schema {
+    (
+        $(#[$meta:meta])*
+        pub struct $Schema:ident<R, W, I> {
+            $(
+                $(#[$field_meta:meta])*
+                $kind:ident $field:ident: $ty:ty,
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug)]
+        pub struct $Schema<R, W, I> {
+            $(
+                $(#[$field_meta])*
+                pub $field: $ty,
+            )*
+        }
+
+        impl<R, W, I> $Schema<R, W, I> {
+            /// Visits every field in wire ABI order, passing `out` to `on_read`, `on_write`, or
+            /// `on_int` according to each field's access role.
+            pub fn visit<'a, O>(
+                &'a self,
+                out: &mut O,
+                mut on_read: impl FnMut(&mut O, &'a R),
+                mut on_write: impl FnMut(&mut O, &'a W),
+                mut on_int: impl FnMut(&mut O, &'a I),
+            ) {
+                $(
+                    define_prepare_schema!(
+                        @visit $kind, out, &self.$field, on_read, on_write, on_int
+                    );
+                )*
+            }
+
+            /// Visits every written field mutably in declaration order.
+            pub fn visit_written_mut<'a, O>(
+                &'a mut self,
+                out: &mut O,
+                mut on_write: impl FnMut(&mut O, &'a mut W),
+            ) {
+                $(
+                    define_prepare_schema!(@written $kind, out, &mut self.$field, on_write);
+                )*
+            }
+        }
+
+        /// The guest arguments of [`PrepareInputs`].
+        pub type PrepareArgs<'a> = $Schema<&'a Tensor, &'a mut Tensor, usize>;
+
+        impl Op for PrepareInputs {
+            const NAME: &'static str = crate::abi::OP_PREPARE_INPUTS;
+            type Args<'a> = PrepareArgs<'a>;
+
+            fn arguments<'a>(arguments: &'a mut PrepareArgs<'_>) -> Vec<Arg<'a>> {
+                vec![
+                    $(
+                        define_prepare_schema!(@to_arg $kind, arguments.$field),
+                    )*
+                ]
+            }
+
+            fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<PrepareArgs<'a>> {
+                let [$($field),*] = listed(Self::NAME, arguments)?;
+                Ok($Schema {
+                    $(
+                        $field: define_prepare_schema!(@from_arg $kind, $field),
+                    )*
+                })
+            }
+        }
+    };
+    (@visit read, $out:ident, $val:expr, $on_read:ident, $on_write:ident, $on_int:ident) => {
+        $on_read($out, $val);
+    };
+    (@visit write, $out:ident, $val:expr, $on_read:ident, $on_write:ident, $on_int:ident) => {
+        $on_write($out, $val);
+    };
+    (@visit int, $out:ident, $val:expr, $on_read:ident, $on_write:ident, $on_int:ident) => {
+        $on_int($out, $val);
+    };
+    (@written read, $out:ident, $val:expr, $on_write:ident) => {};
+    (@written write, $out:ident, $val:expr, $on_write:ident) => {
+        $on_write($out, $val);
+    };
+    (@written int, $out:ident, $val:expr, $on_write:ident) => {};
+    (@to_arg read, $val:expr) => { Arg::Read($val) };
+    (@to_arg write, $val:expr) => { Arg::Write($val) };
+    (@to_arg int, $val:expr) => { Arg::from($val) };
+    (@from_arg read, $val:ident) => { $val.read()? };
+    (@from_arg write, $val:ident) => { $val.write()? };
+    (@from_arg int, $val:ident) => { $val.integer()? };
+}
+
+/// Declares [`CommitFields`] and [`Commit`]'s guest [`Op`] wire serialization from one single
+/// authoritative field list shared with the host (`ops::progress::CommitArgs`).
+macro_rules! define_commit_schema {
+    (
+        $(#[$meta:meta])*
+        pub struct $Schema:ident<R, OR, W, OW, I> {
+            $(
+                $(#[$field_meta:meta])*
+                $kind:ident $field:ident: $ty:ty,
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug)]
+        pub struct $Schema<R, OR, W, OW, I> {
+            $(
+                $(#[$field_meta])*
+                pub $field: $ty,
+            )*
+        }
+
+        impl<R, OR, W, OW, I> $Schema<R, OR, W, OW, I> {
+            /// Visits every field in wire ABI order, passing `out` to the callback for its role.
+            pub fn visit<'a, O>(
+                &'a self,
+                out: &mut O,
+                mut on_read: impl FnMut(&mut O, &'a R),
+                mut on_opt_read: impl FnMut(&mut O, &'a OR),
+                mut on_write: impl FnMut(&mut O, &'a W),
+                mut on_opt_write: impl FnMut(&mut O, &'a OW),
+                mut on_int: impl FnMut(&mut O, &'a I),
+            ) {
+                $(
+                    define_commit_schema!(
+                        @visit $kind,
+                        out,
+                        &self.$field,
+                        on_read,
+                        on_opt_read,
+                        on_write,
+                        on_opt_write,
+                        on_int
+                    );
+                )*
+            }
+
+            /// Visits every written (required or optional) field mutably in declaration order.
+            pub fn visit_written_mut<'a, O>(
+                &'a mut self,
+                out: &mut O,
+                mut on_write: impl FnMut(&mut O, &'a mut W),
+                mut on_opt_write: impl FnMut(&mut O, &'a mut OW),
+            ) {
+                $(
+                    define_commit_schema!(
+                        @written $kind, out, &mut self.$field, on_write, on_opt_write
+                    );
+                )*
+            }
+        }
+
+        /// The guest arguments of [`Commit`].
+        pub type CommitArgs<'a> =
+            $Schema<&'a Tensor, &'a Tensor, &'a mut Tensor, Option<&'a mut Tensor>, usize>;
+
+        impl Op for Commit {
+            const NAME: &'static str = crate::abi::OP_COMMIT;
+            type Args<'a> = CommitArgs<'a>;
+
+            /// The tensors read, those written, then the vocabulary and the ring's pages. A tensor
+            /// that may be unbound (`commit`, `proposal`, `proposal_parents`,
+            /// `proposal_distributions`) crosses as [`Arg::read_bound`], and the distributions and
+            /// the history as [`Arg::write_bound`]: the integer 0 when unbound.
+            fn arguments<'a>(arguments: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
+                vec![
+                    $(
+                        define_commit_schema!(@to_arg $kind, arguments.$field),
+                    )*
+                ]
+            }
+
+            fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CommitArgs<'a>> {
+                let [$($field),*] = listed(Self::NAME, arguments)?;
+                Ok($Schema {
+                    $(
+                        $field: define_commit_schema!(@from_arg $kind, $field),
+                    )*
+                })
+            }
+        }
+    };
+    (@visit read, $out:ident, $val:expr, $r:ident, $or:ident, $w:ident, $ow:ident, $i:ident) => {
+        $r($out, $val);
+    };
+    (@visit opt_read, $out:ident, $val:expr, $r:ident, $or:ident, $w:ident, $ow:ident, $i:ident) => {
+        $or($out, $val);
+    };
+    (@visit write, $out:ident, $val:expr, $r:ident, $or:ident, $w:ident, $ow:ident, $i:ident) => {
+        $w($out, $val);
+    };
+    (@visit opt_write, $out:ident, $val:expr, $r:ident, $or:ident, $w:ident, $ow:ident, $i:ident) => {
+        $ow($out, $val);
+    };
+    (@visit int, $out:ident, $val:expr, $r:ident, $or:ident, $w:ident, $ow:ident, $i:ident) => {
+        $i($out, $val);
+    };
+    (@written read, $out:ident, $val:expr, $w:ident, $ow:ident) => {};
+    (@written opt_read, $out:ident, $val:expr, $w:ident, $ow:ident) => {};
+    (@written write, $out:ident, $val:expr, $w:ident, $ow:ident) => {
+        $w($out, $val);
+    };
+    (@written opt_write, $out:ident, $val:expr, $w:ident, $ow:ident) => {
+        $ow($out, $val);
+    };
+    (@written int, $out:ident, $val:expr, $w:ident, $ow:ident) => {};
+    (@to_arg read, $val:expr) => { Arg::Read($val) };
+    (@to_arg opt_read, $val:expr) => { Arg::read_bound($val) };
+    (@to_arg write, $val:expr) => { Arg::Write($val) };
+    (@to_arg opt_write, $val:expr) => { Arg::write_bound($val.as_deref_mut()) };
+    (@to_arg int, $val:expr) => { Arg::from($val) };
+    (@from_arg read, $val:ident) => { $val.read()? };
+    (@from_arg opt_read, $val:ident) => { $val.bound()? };
+    (@from_arg write, $val:ident) => { $val.write()? };
+    (@from_arg opt_write, $val:ident) => { $val.bound_mut()? };
+    (@from_arg int, $val:ident) => { $val.integer()? };
+}
+
 /// The operator the base calls at every step's start: a step's inputs from the requests'
 /// progress (module documentation). Its built-in kernel is a package's like any other, so a
 /// change to how inputs are laid out is a kernel update.
 pub struct PrepareInputs;
 
-/// The arguments of [`PrepareInputs`]. `slots` counts the request slots and the padding row a
-/// row on no slot reads, `rows` the step's rows, `tokens` its tokens, `width` the most tokens a
-/// slot's next step holds: its future token and the proposals after it.
-pub struct PrepareArgs<'a> {
-    /// `[slots]` I32: each slot's length, the cache position its next token takes.
-    pub lengths: &'a Tensor,
-    /// `[slots, width]` U32: the tokens each slot's next step holds, in tree order: column 0
-    /// the token the slot continues from, the others the tokens proposed after it.
-    pub future: &'a Tensor,
-    /// `[slots, width]` I32: each future token's parent among the slot's future tokens, −1 for
-    /// column 0; read for the columns a row computes.
-    pub future_parents: &'a Tensor,
-    /// `[slots]` I32: the rotary position of each slot's first future token.
-    pub logical: &'a Tensor,
-    /// `[slots]` I32: the draw position of each slot's first future token, the position of the
-    /// token its choice is.
-    pub sampling: &'a Tensor,
-    /// `[rows, 6]` U32: each row's slot (its row of the slot tables), its first token among the
-    /// step's, its token count, the tokens it takes in the step's layout (its padding included),
-    /// and for a staged row the draw and cache positions of its first token (`u32::MAX` for the
-    /// cache position of a row that continues at its slot's length). A row on the device takes
-    /// cache positions for all of its count, its future tokens' ids for the first `width`.
-    pub rows: &'a Tensor,
-    /// `[tokens]` U32: the token ids the host stages, a prompt row's prompt tokens; `u32::MAX`
-    /// for a token of a row that continues from its progress on the device.
-    pub staged: &'a Tensor,
-    /// `[tokens]` I32: the rotary positions of the staged tokens, which a prompt's images give
-    /// positions of their own; read for staged tokens only.
-    pub staged_positions: &'a Tensor,
-    /// `[layers, rows, pages]` U32: each row's page table of each layer of the context, the
-    /// call's own: the index in the device arena, at the page's alignment, of the layer's page
-    /// of each block of the row, `u32::MAX` for a block the row holds no page of.
-    pub tables: &'a Tensor,
-    /// `[rows, pages]` U32: each block's writable bit, nonzero where a batch may write the
-    /// block, shared by its layers' pages. A token writes only an entry whose bit is set.
-    pub writable: &'a Tensor,
-    /// `[rows, 2]` U32: each row's random stream, the low and high words of its key.
-    pub seeds: &'a Tensor,
-    /// `[rows, columns, fields]` U32: each row's state table of each layer field of the
-    /// overwritten context, a column's fields side by side: column 0 its live page, column
-    /// `k ≥ 1` the page that keeps the state after position `k · page`, each as the page's index in the device arena at
-    /// `state_aligns[f]`, `u32::MAX` for none. Zero fields for a model without an overwritten
-    /// context.
-    pub state_tables: &'a Tensor,
-    /// `[fields]` U32: the byte alignment of each layer field's pages, which a table entry counts
-    /// in.
-    pub state_aligns: &'a Tensor,
-    /// `[tokens]` U32: receives each token's id.
-    pub ids: &'a mut Tensor,
-    /// `[tokens]` I32: receives each token's parent among its row's tokens, −1 for the first.
-    pub parents: &'a mut Tensor,
-    /// `[tokens]` I32: receives each token's rotary position.
-    pub positions: &'a mut Tensor,
-    /// `[layers, tokens]` I64: receives the cache slot each token's entry is written at in each
-    /// layer; `-1` past its row's tokens and where the layer's table holds no page it may write.
-    pub slots: &'a mut Tensor,
-    /// `[2 + drafts, tokens]` F32: receives each token's sampling and acceptance draws, at the
-    /// position of the token its choice is; then, for a deployment whose drafter draws its
-    /// drafts ([`Drafting::Sampled`]), row `2 + d` the draw of the draft at depth `d` a drafter
-    /// proposes after the token the step chooses there, at that position plus `1 + d` in the
-    /// drafter's stage (2). A deployment that drafts no samples has the two rows alone.
-    pub draws: &'a mut Tensor,
-    /// `[rows]` U32: receives the keys each row's last token sees, its length and its tokens.
-    pub seq_lens: &'a mut Tensor,
-    /// `[rows]` U32: receives the token position each row checkpoints its recurrent state at
-    /// (`0` for no checkpoint).
-    pub checkpoints: &'a mut Tensor,
-    /// `[fields, rows]` I64: receives the byte offset of the ring page that holds each row's
-    /// state of each layer field (`rotation`), `u64::MAX` for none.
-    pub state_pages: &'a mut Tensor,
-    /// `[fields, rows]` I64: receives the byte offset of the page each row's checkpoint of each
-    /// layer field goes into, `u64::MAX` where the row keeps none.
-    pub checkpoint_pages: &'a mut Tensor,
-    /// `[rows]` U32: receives each row's refusals, 0 for none. Bit 0 is set for a row a token of
-    /// which, placed on the device, names an entry it may not write (past the table, without a
-    /// page, or whose writable bit is clear) and so writes nothing; bit 1 for a row an entry of
-    /// which, of `tables` or of `state_tables`, names a page whose bytes reach past `bound`,
-    /// or a spare ring page outside the step pages, which takes no slot or page, and for a row
-    /// of more tokens than its ring holds pages for. The base fails the row's call on either.
-    pub refused: &'a mut Tensor,
-    /// The positions of a page of `tables`, and between two columns of `state_tables`.
-    pub page: usize,
-    /// `[rows]` U32: for a staged row, the prompt token after its last staged token; `u32::MAX`
-    /// for a row that ends the prompt or continues from the device.
-    pub staged_following: &'a Tensor,
-    /// `[tokens]` U32: receives the token after each token: for a staged token the next staged
-    /// one, or `staged_following[row]` after the row's last; `u32::MAX` for a token whose
-    /// following token this step chooses (a device row's, a prompt's last).
-    pub following: &'a mut Tensor,
-    /// `[tokens]` I32: receives each token's draw position, the position of the token its choice
-    /// is (`drawn[t]` of the module documentation), which the step's commit reads.
-    pub drawn: &'a mut Tensor,
-    /// `[tokens]` I32: receives each token's row of the draft distributions, the one its draft
-    /// was drawn from (`draft_rows[t]` of the module documentation), −1 for none.
-    pub draft_rows: &'a mut Tensor,
-    /// `[3]` I64, read when the operator runs, never when it is recorded, since the arena
-    /// gives memory back and takes it again between the replays of one graph: the bytes of the
-    /// device arena, from its start, that a table entry may name (the region's pages the arena
-    /// holds now), then the first byte and the end of the mapped step pages the `spares` lie
-    /// in.
-    pub bound: &'a Tensor,
-    /// `[fields]` I64: the bytes of a page of each layer field; an entry of field `f` names the
-    /// bytes from `index · state_aligns[f]` on.
-    pub state_bytes: &'a Tensor,
-    /// `[fields, slots − 1, R − 1]` I64: the byte offsets of each request slot's spare pages
-    /// of each layer field, ring pages `1 .. R` (module documentation), each inside the mapped
-    /// step pages `[bound[1], bound[2])`. `R` is the ring's pages, at least the tokens of a row
-    /// of the deployment's widest stride; a runner of no strided step keeps rings of one page
-    /// (`R − 1 = 0`).
-    pub spares: &'a Tensor,
-    /// `[slots]` U32: the ring page that holds each slot's state, 0 the live block.
-    pub rotation: &'a Tensor,
-    /// `[fields, tokens]` I64 for a step that keeps the state after each token (a stride above
-    /// one), `[fields, 0]` otherwise: receives the ring page that keeps each token's state after
-    /// it (module documentation), `u64::MAX` past its row's tokens and for a row of no live
-    /// page. A page outside its bound refuses the row (bit 1 of `refused`), as does a row of
-    /// more tokens than its ring holds.
-    pub step_pages: &'a mut Tensor,
-    /// The byte alignment of a page of `tables`, which an entry counts in.
-    pub align: usize,
-    /// The bytes of a page of `tables`: an entry names the bytes from `index · align` on.
-    pub page_bytes: usize,
-}
-
-impl Op for PrepareInputs {
-    const NAME: &'static str = crate::abi::OP_PREPARE_INPUTS;
-    type Args<'a> = PrepareArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut PrepareArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.lengths),
-            Arg::Read(arguments.future),
-            Arg::Read(arguments.future_parents),
-            Arg::Read(arguments.logical),
-            Arg::Read(arguments.sampling),
-            Arg::Read(arguments.rows),
-            Arg::Read(arguments.staged),
-            Arg::Read(arguments.staged_positions),
-            Arg::Read(arguments.tables),
-            Arg::Read(arguments.writable),
-            Arg::Read(arguments.seeds),
-            Arg::Read(arguments.state_tables),
-            Arg::Read(arguments.state_aligns),
-            Arg::Write(arguments.ids),
-            Arg::Write(arguments.parents),
-            Arg::Write(arguments.positions),
-            Arg::Write(arguments.slots),
-            Arg::Write(arguments.draws),
-            Arg::Write(arguments.seq_lens),
-            Arg::Write(arguments.checkpoints),
-            Arg::Write(arguments.state_pages),
-            Arg::Write(arguments.checkpoint_pages),
-            Arg::Write(arguments.refused),
-            Arg::from(arguments.page),
-            Arg::Read(arguments.staged_following),
-            Arg::Write(arguments.following),
-            Arg::Write(arguments.drawn),
-            Arg::Write(arguments.draft_rows),
-            Arg::Read(arguments.bound),
-            Arg::Read(arguments.state_bytes),
-            Arg::Read(arguments.spares),
-            Arg::Read(arguments.rotation),
-            Arg::Write(arguments.step_pages),
-            Arg::from(arguments.align),
-            Arg::from(arguments.page_bytes),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<PrepareArgs<'a>> {
-        let [
-            lengths,
-            future,
-            future_parents,
-            logical,
-            sampling,
-            rows,
-            staged,
-            staged_positions,
-            tables,
-            writable,
-            seeds,
-            state_tables,
-            state_aligns,
-            ids,
-            parents,
-            positions,
-            slots,
-            draws,
-            seq_lens,
-            checkpoints,
-            state_pages,
-            checkpoint_pages,
-            refused,
-            page,
-            staged_following,
-            following,
-            drawn,
-            draft_rows,
-            bound,
-            state_bytes,
-            spares,
-            rotation,
-            step_pages,
-            align,
-            page_bytes,
-        ] = listed(Self::NAME, arguments)?;
-        Ok(PrepareArgs {
-            lengths: lengths.read()?,
-            future: future.read()?,
-            future_parents: future_parents.read()?,
-            logical: logical.read()?,
-            sampling: sampling.read()?,
-            rows: rows.read()?,
-            staged: staged.read()?,
-            staged_positions: staged_positions.read()?,
-            tables: tables.read()?,
-            writable: writable.read()?,
-            seeds: seeds.read()?,
-            state_tables: state_tables.read()?,
-            state_aligns: state_aligns.read()?,
-            ids: ids.write()?,
-            parents: parents.write()?,
-            positions: positions.write()?,
-            slots: slots.write()?,
-            draws: draws.write()?,
-            seq_lens: seq_lens.write()?,
-            checkpoints: checkpoints.write()?,
-            state_pages: state_pages.write()?,
-            checkpoint_pages: checkpoint_pages.write()?,
-            refused: refused.write()?,
-            page: page.integer()?,
-            staged_following: staged_following.read()?,
-            following: following.write()?,
-            drawn: drawn.write()?,
-            draft_rows: draft_rows.write()?,
-            bound: bound.read()?,
-            state_bytes: state_bytes.read()?,
-            spares: spares.read()?,
-            rotation: rotation.read()?,
-            step_pages: step_pages.write()?,
-            align: align.integer()?,
-            page_bytes: page_bytes.integer()?,
-        })
+define_prepare_schema! {
+    /// Authoritative argument schema of [`PrepareInputs`], shared between the guest
+    /// ([`PrepareArgs`]) and the host (`ops::progress::PrepareArgs`). `slots` counts the request
+    /// slots and the padding row a row on no slot reads, `rows` the step's rows, `tokens` its
+    /// tokens, `width` the most tokens a slot's next step holds: its future token and the
+    /// proposals after it.
+    pub struct PrepareFields<R, W, I> {
+        /// `[slots]` I32: each slot's length, the cache position its next token takes.
+        read lengths: R,
+        /// `[slots, width]` U32: the tokens each slot's next step holds, in tree order: column 0
+        /// the token the slot continues from, the others the tokens proposed after it.
+        read future: R,
+        /// `[slots, width]` I32: each future token's parent among the slot's future tokens, −1 for
+        /// column 0; read for the columns a row computes.
+        read future_parents: R,
+        /// `[slots]` I32: the rotary position of each slot's first future token.
+        read logical: R,
+        /// `[slots]` I32: the draw position of each slot's first future token, the position of the
+        /// token its choice is.
+        read sampling: R,
+        /// `[rows, 6]` U32: each row's slot (its row of the slot tables), its first token among the
+        /// step's, its token count, the tokens it takes in the step's layout (its padding included),
+        /// and for a staged row the draw and cache positions of its first token (`u32::MAX` for the
+        /// cache position of a row that continues at its slot's length). A row on the device takes
+        /// cache positions for all of its count, its future tokens' ids for the first `width`.
+        read rows: R,
+        /// `[tokens]` U32: the token ids the host stages, a prompt row's prompt tokens; `u32::MAX`
+        /// for a token of a row that continues from its progress on the device.
+        read staged: R,
+        /// `[tokens]` I32: the rotary positions of the staged tokens, which a prompt's images give
+        /// positions of their own; read for staged tokens only.
+        read staged_positions: R,
+        /// `[layers, rows, pages]` U32: each row's page table of each layer of the context, the
+        /// call's own: the index in the device arena, at the page's alignment, of the layer's page
+        /// of each block of the row, `u32::MAX` for a block the row holds no page of.
+        read tables: R,
+        /// `[rows, pages]` U32: each block's writable bit, nonzero where a batch may write the
+        /// block, shared by its layers' pages. A token writes only an entry whose bit is set.
+        read writable: R,
+        /// `[rows, 2]` U32: each row's random stream, the low and high words of its key.
+        read seeds: R,
+        /// `[rows, columns, fields]` U32: each row's state table of each layer field of the
+        /// overwritten context, a column's fields side by side: column 0 its live page, column
+        /// `k ≥ 1` the page that keeps the state after position `k · page`, each as the page's index in the device arena at
+        /// `state_aligns[f]`, `u32::MAX` for none. Zero fields for a model without an overwritten
+        /// context.
+        read state_tables: R,
+        /// `[fields]` U32: the byte alignment of each layer field's pages, which a table entry counts
+        /// in.
+        read state_aligns: R,
+        /// `[tokens]` U32: receives each token's id.
+        write ids: W,
+        /// `[tokens]` I32: receives each token's parent among its row's tokens, −1 for the first.
+        write parents: W,
+        /// `[tokens]` I32: receives each token's rotary position.
+        write positions: W,
+        /// `[layers, tokens]` I64: receives the cache slot each token's entry is written at in each
+        /// layer; `-1` past its row's tokens and where the layer's table holds no page it may write.
+        write slots: W,
+        /// `[2 + drafts, tokens]` F32: receives each token's sampling and acceptance draws, at the
+        /// position of the token its choice is; then, for a deployment whose drafter draws its
+        /// drafts ([`Drafting::Sampled`]), row `2 + d` the draw of the draft at depth `d` a drafter
+        /// proposes after the token the step chooses there, at that position plus `1 + d` in the
+        /// drafter's stage (2). A deployment that drafts no samples has the two rows alone.
+        write draws: W,
+        /// `[rows]` U32: receives the keys each row's last token sees, its length and its tokens.
+        write seq_lens: W,
+        /// `[rows]` U32: receives the token position each row checkpoints its recurrent state at
+        /// (`0` for no checkpoint).
+        write checkpoints: W,
+        /// `[fields, rows]` I64: receives the byte offset of the ring page that holds each row's
+        /// state of each layer field (`rotation`), `u64::MAX` for none.
+        write state_pages: W,
+        /// `[fields, rows]` I64: receives the byte offset of the page each row's checkpoint of each
+        /// layer field goes into, `u64::MAX` where the row keeps none.
+        write checkpoint_pages: W,
+        /// `[rows]` U32: receives each row's refusals, 0 for none. Bit 0 is set for a row a token of
+        /// which, placed on the device, names an entry it may not write (past the table, without a
+        /// page, or whose writable bit is clear) and so writes nothing; bit 1 for a row an entry of
+        /// which, of `tables` or of `state_tables`, names a page whose bytes reach past `bound`,
+        /// or a spare ring page outside the step pages, which takes no slot or page, and for a row
+        /// of more tokens than its ring holds pages for. The base fails the row's call on either.
+        write refused: W,
+        /// The positions of a page of `tables`, and between two columns of `state_tables`.
+        int page: I,
+        /// `[rows]` U32: for a staged row, the prompt token after its last staged token; `u32::MAX`
+        /// for a row that ends the prompt or continues from the device.
+        read staged_following: R,
+        /// `[tokens]` U32: receives the token after each token: for a staged token the next staged
+        /// one, or `staged_following[row]` after the row's last; `u32::MAX` for a token whose
+        /// following token this step chooses (a device row's, a prompt's last).
+        write following: W,
+        /// `[tokens]` I32: receives each token's draw position, the position of the token its choice
+        /// is (`drawn[t]` of the module documentation), which the step's commit reads.
+        write drawn: W,
+        /// `[tokens]` I32: receives each token's row of the draft distributions, the one its draft
+        /// was drawn from (`draft_rows[t]` of the module documentation), −1 for none.
+        write draft_rows: W,
+        /// `[3]` I64, read when the operator runs, never when it is recorded, since the arena
+        /// gives memory back and takes it again between the replays of one graph: the bytes of the
+        /// device arena, from its start, that a table entry may name (the region's pages the arena
+        /// holds now), then the first byte and the end of the mapped step pages the `spares` lie
+        /// in.
+        read bound: R,
+        /// `[fields]` I64: the bytes of a page of each layer field; an entry of field `f` names the
+        /// bytes from `index · state_aligns[f]` on.
+        read state_bytes: R,
+        /// `[fields, slots − 1, R − 1]` I64: the byte offsets of each request slot's spare pages
+        /// of each layer field, ring pages `1 .. R` (module documentation), each inside the mapped
+        /// step pages `[bound[1], bound[2])`. `R` is the ring's pages, at least the tokens of a row
+        /// of the deployment's widest stride; a runner of no strided step keeps rings of one page
+        /// (`R − 1 = 0`).
+        read spares: R,
+        /// `[slots]` U32: the ring page that holds each slot's state, 0 the live block.
+        read rotation: R,
+        /// `[fields, tokens]` I64 for a step that keeps the state after each token (a stride above
+        /// one), `[fields, 0]` otherwise: receives the ring page that keeps each token's state after
+        /// it (module documentation), `u64::MAX` past its row's tokens and for a row of no live
+        /// page. A page outside its bound refuses the row (bit 1 of `refused`), as does a row of
+        /// more tokens than its ring holds.
+        write step_pages: W,
+        /// The byte alignment of a page of `tables`, which an entry counts in.
+        int align: I,
+        /// The bytes of a page of `tables`: an entry names the bytes from `index · align` on.
+        int page_bytes: I,
     }
 }
 
@@ -396,7 +503,7 @@ impl Op for PrepareInputs {
 /// A penalty counts only for a row whose flags (`sampled[r, 2]`) set bit 0. `cache_from` and
 /// `cache_into` hold −1 wherever they name no move.
 ///
-/// `distributions` is the slots' draft distributions ([`PrepareArgs::draft_rows`]): a row that
+/// `distributions` is the slots' draft distributions ([`PrepareFields::draft_rows`]): a row that
 /// installs its proposal installs the distributions its tokens were drawn from with it, so the
 /// slot's next verification reads them in place ([`AcceptArgs::draft`]). Within a step the
 /// verification reads a slot's distributions in its forward, and the commit, behind the forward
@@ -413,185 +520,93 @@ impl Op for PrepareInputs {
 /// keeps them ([`KeptEntries`], a path in place included) from the step's entries, so the slot's
 /// `a` positions after its former length hold the path's entries. The state after the path's
 /// last token needs no move: [`PrepareInputs`] kept it in a page of the slot's state ring (`R`
-/// pages, [`PrepareArgs::spares`]), and the rotation names that page from now on.
+/// pages, [`PrepareFields::spares`]), and the rotation names that page from now on.
 ///
 /// [`Outputs::commit`]: crate::model::Outputs::commit
 /// [`Outputs::propose`]: crate::model::Outputs::propose
 pub struct Commit;
 
-/// The arguments of [`Commit`]. `rows` counts the step's rows, `tokens` its tokens, `logits` its
-/// logits rows, `slots` the request slots, and `width` the most tokens a slot's next step holds.
-pub struct CommitArgs<'a> {
-    /// `[rows, 6]` U32: the step's [`PrepareArgs::rows`], read for each row's slot (field 0,
-    /// `u32::MAX` for an inert padding row), first token (1), count (2) and staged start (5,
-    /// `u32::MAX` for a row that continues from the device).
-    pub rows: &'a Tensor,
-    /// `[rows, 3]` U32: each row's first logits row, its number of logits rows, and its flags
-    /// (bit 0: its committed tokens count toward its penalties).
-    pub sampled: &'a Tensor,
-    /// `[logits]` U32: the function's chosen tokens ([`Outputs::tokens`]), the token after each
-    /// logits row's position.
-    ///
-    /// [`Outputs::tokens`]: crate::model::Outputs::tokens
-    pub tokens: &'a Tensor,
-    /// `[logits]` U32: the function's commit flags ([`Outputs::commit`]); unbound when it stated
-    /// none, every logits row standing.
-    ///
-    /// [`Outputs::commit`]: crate::model::Outputs::commit
-    pub commit: &'a Tensor,
-    /// `[rows, width − 1]` U32: the tokens the function proposed ([`Outputs::propose`]); unbound
-    /// when it proposed none.
-    ///
-    /// [`Outputs::propose`]: crate::model::Outputs::propose
-    pub proposal: &'a Tensor,
-    /// `[rows, width − 1]` I32: each proposed token's parent among the proposal, −1 for one that
-    /// follows the next token; unbound with `proposal`.
-    pub proposal_parents: &'a Tensor,
-    /// `[rows, width − 1, vocabulary]` F32: the distribution each proposed token was drawn from
-    /// ([`Proposal::drawn_from`]); unbound when the function stated none.
-    ///
-    /// [`Proposal::drawn_from`]: crate::model::Proposal::drawn_from
-    pub proposal_distributions: &'a Tensor,
-    /// `[tokens]` I32: each token's rotary position ([`PrepareArgs::positions`]).
-    pub positions: &'a Tensor,
-    /// `[tokens]` I32: each token's draw position ([`PrepareArgs::drawn`]).
-    pub drawn: &'a Tensor,
-    /// `[tokens]` I32: each token's parent among its row's tokens ([`PrepareArgs::parents`]): the
-    /// tree a device row's standing tokens are checked against.
-    pub parents: &'a Tensor,
-    /// `[tokens]` U32: each token's id ([`PrepareArgs::ids`]): the ids `history` takes of the
-    /// positions a row commits.
-    pub ids: &'a Tensor,
-    /// `[slots + 1]` I32: each slot's length, the padding row's last.
-    pub lengths: &'a mut Tensor,
-    /// `[slots + 1, width]` U32: each slot's future tokens ([`PrepareArgs::future`]).
-    pub future: &'a mut Tensor,
-    /// `[slots + 1, width]` I32: each future token's parent ([`PrepareArgs::future_parents`]).
-    pub future_parents: &'a mut Tensor,
-    /// `[slots + 1, width − 1, vocabulary]` F32: the distribution each slot's proposed future
-    /// tokens were drawn from; `None` where the slots keep none
-    /// ([`Acceptance::keeps_distributions`]).
-    pub distributions: Option<&'a mut Tensor>,
-    /// `[slots + 1]` I32: the rotary position of each slot's first future token.
-    pub logical: &'a mut Tensor,
-    /// `[slots + 1]` I32: the draw position of each slot's first future token.
-    pub sampling: &'a mut Tensor,
-    /// `[slots, vocabulary]` I32: the times each token was committed for a slot, which biases its
-    /// later sampling.
-    pub penalties: &'a mut Tensor,
-    /// `[slots + 1, w]` U32: the `w` token ids before each slot's first future token, the oldest
-    /// first, for a model whose layers read token ids; `None` for a model that reads none.
-    pub history: Option<&'a mut Tensor>,
-    /// `[rows]` U32: the positions each row committed, `u32::MAX` for a row error; the host
-    /// reads it back.
-    pub committed: &'a mut Tensor,
-    /// `[slots + 1]` U32: the ring page that holds each slot's recurrent state
-    /// ([`PrepareArgs::rotation`]), advanced to the page after each row's last standing token.
-    pub rotation: &'a mut Tensor,
-    /// `[tokens]` I32: the step token whose entries each compacted position takes, −1 for none.
-    pub cache_from: &'a mut Tensor,
-    /// `[tokens]` I32: the step token whose position takes them, −1 for none.
-    pub cache_into: &'a mut Tensor,
-    /// The tokens the model chooses among; a committed token at or above it is a row error.
-    pub vocabulary: usize,
-    /// The pages of a slot's state ring (`R`, [`PrepareArgs::spares`]); 1 for a model that
-    /// keeps no recurrent state, or a runner of no strided step.
-    pub ring: usize,
-}
-
-impl Op for Commit {
-    const NAME: &'static str = crate::abi::OP_COMMIT;
-    type Args<'a> = CommitArgs<'a>;
-
-    /// The tensors read, those written, then the vocabulary and the ring's pages. A tensor that may be unbound
-    /// (`commit`, `proposal`, `proposal_parents`, `proposal_distributions`) crosses as
-    /// [`Arg::read_bound`], and the distributions and the history as [`Arg::write_bound`]: the
-    /// integer 0 when unbound.
-    fn arguments<'a>(arguments: &'a mut CommitArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.rows),
-            Arg::Read(arguments.sampled),
-            Arg::Read(arguments.tokens),
-            Arg::read_bound(arguments.commit),
-            Arg::read_bound(arguments.proposal),
-            Arg::read_bound(arguments.proposal_parents),
-            Arg::read_bound(arguments.proposal_distributions),
-            Arg::Read(arguments.positions),
-            Arg::Read(arguments.drawn),
-            Arg::Read(arguments.parents),
-            Arg::Read(arguments.ids),
-            Arg::Write(arguments.lengths),
-            Arg::Write(arguments.future),
-            Arg::Write(arguments.future_parents),
-            Arg::write_bound(arguments.distributions.as_deref_mut()),
-            Arg::Write(arguments.logical),
-            Arg::Write(arguments.sampling),
-            Arg::Write(arguments.penalties),
-            Arg::write_bound(arguments.history.as_deref_mut()),
-            Arg::Write(arguments.committed),
-            Arg::Write(arguments.rotation),
-            Arg::Write(arguments.cache_from),
-            Arg::Write(arguments.cache_into),
-            Arg::from(arguments.vocabulary),
-            Arg::from(arguments.ring),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CommitArgs<'a>> {
-        let [
-            rows,
-            sampled,
-            tokens,
-            commit,
-            proposal,
-            proposal_parents,
-            proposal_distributions,
-            positions,
-            drawn,
-            parents,
-            ids,
-            lengths,
-            future,
-            future_parents,
-            distributions,
-            logical,
-            sampling,
-            penalties,
-            history,
-            committed,
-            rotation,
-            cache_from,
-            cache_into,
-            vocabulary,
-            ring,
-        ] = listed(Self::NAME, arguments)?;
-        Ok(CommitArgs {
-            rows: rows.read()?,
-            sampled: sampled.read()?,
-            tokens: tokens.read()?,
-            commit: commit.bound()?,
-            proposal: proposal.bound()?,
-            proposal_parents: proposal_parents.bound()?,
-            proposal_distributions: proposal_distributions.bound()?,
-            positions: positions.read()?,
-            drawn: drawn.read()?,
-            parents: parents.read()?,
-            ids: ids.read()?,
-            lengths: lengths.write()?,
-            future: future.write()?,
-            future_parents: future_parents.write()?,
-            distributions: distributions.bound_mut()?,
-            logical: logical.write()?,
-            sampling: sampling.write()?,
-            penalties: penalties.write()?,
-            history: history.bound_mut()?,
-            committed: committed.write()?,
-            rotation: rotation.write()?,
-            cache_from: cache_from.write()?,
-            cache_into: cache_into.write()?,
-            vocabulary: vocabulary.integer()?,
-            ring: ring.integer()?,
-        })
+define_commit_schema! {
+    /// Authoritative argument schema of [`Commit`], shared between the guest ([`CommitArgs`]) and
+    /// the host (`ops::progress::CommitArgs`). `rows` counts the step's rows, `tokens` its tokens,
+    /// `logits` its logits rows, `slots` the request slots, and `width` the most tokens a slot's
+    /// next step holds.
+    pub struct CommitFields<R, OR, W, OW, I> {
+        /// `[rows, 6]` U32: the step's [`PrepareFields::rows`], read for each row's slot (field 0,
+        /// `u32::MAX` for an inert padding row), first token (1), count (2) and staged start (5,
+        /// `u32::MAX` for a row that continues from the device).
+        read rows: R,
+        /// `[rows, 3]` U32: each row's first logits row, its number of logits rows, and its flags
+        /// (bit 0: its committed tokens count toward its penalties).
+        read sampled: R,
+        /// `[logits]` U32: the function's chosen tokens ([`Outputs::tokens`]), the token after each
+        /// logits row's position.
+        ///
+        /// [`Outputs::tokens`]: crate::model::Outputs::tokens
+        read tokens: R,
+        /// `[logits]` U32: the function's commit flags ([`Outputs::commit`]); unbound when it stated
+        /// none, every logits row standing.
+        ///
+        /// [`Outputs::commit`]: crate::model::Outputs::commit
+        opt_read commit: OR,
+        /// `[rows, width − 1]` U32: the tokens the function proposed ([`Outputs::propose`]); unbound
+        /// when it proposed none.
+        ///
+        /// [`Outputs::propose`]: crate::model::Outputs::propose
+        opt_read proposal: OR,
+        /// `[rows, width − 1]` I32: each proposed token's parent among the proposal, −1 for one that
+        /// follows the next token; unbound with `proposal`.
+        opt_read proposal_parents: OR,
+        /// `[rows, width − 1, vocabulary]` F32: the distribution each proposed token was drawn from
+        /// ([`Proposal::drawn_from`]); unbound when the function stated none.
+        ///
+        /// [`Proposal::drawn_from`]: crate::model::Proposal::drawn_from
+        opt_read proposal_distributions: OR,
+        /// `[tokens]` I32: each token's rotary position ([`PrepareFields::positions`]).
+        read positions: R,
+        /// `[tokens]` I32: each token's draw position ([`PrepareFields::drawn`]).
+        read drawn: R,
+        /// `[tokens]` I32: each token's parent among its row's tokens ([`PrepareFields::parents`]): the
+        /// tree a device row's standing tokens are checked against.
+        read parents: R,
+        /// `[tokens]` U32: each token's id ([`PrepareFields::ids`]): the ids `history` takes of the
+        /// positions a row commits.
+        read ids: R,
+        /// `[slots + 1]` I32: each slot's length, the padding row's last.
+        write lengths: W,
+        /// `[slots + 1, width]` U32: each slot's future tokens ([`PrepareFields::future`]).
+        write future: W,
+        /// `[slots + 1, width]` I32: each future token's parent ([`PrepareFields::future_parents`]).
+        write future_parents: W,
+        /// `[slots + 1, width − 1, vocabulary]` F32: the distribution each slot's proposed future
+        /// tokens were drawn from; `None` where the slots keep none
+        /// ([`Acceptance::keeps_distributions`]).
+        opt_write distributions: OW,
+        /// `[slots + 1]` I32: the rotary position of each slot's first future token.
+        write logical: W,
+        /// `[slots + 1]` I32: the draw position of each slot's first future token.
+        write sampling: W,
+        /// `[slots, vocabulary]` I32: the times each token was committed for a slot, which biases its
+        /// later sampling.
+        write penalties: W,
+        /// `[slots + 1, w]` U32: the `w` token ids before each slot's first future token, the oldest
+        /// first, for a model whose layers read token ids; `None` for a model that reads none.
+        opt_write history: OW,
+        /// `[rows]` U32: the positions each row committed, `u32::MAX` for a row error; the host
+        /// reads it back.
+        write committed: W,
+        /// `[slots + 1]` U32: the ring page that holds each slot's recurrent state
+        /// ([`PrepareFields::rotation`]), advanced to the page after each row's last standing token.
+        write rotation: W,
+        /// `[tokens]` I32: the step token whose entries each compacted position takes, −1 for none.
+        write cache_from: W,
+        /// `[tokens]` I32: the step token whose position takes them, −1 for none.
+        write cache_into: W,
+        /// The tokens the model chooses among; a committed token at or above it is a row error.
+        int vocabulary: I,
+        /// The pages of a slot's state ring (`R`, [`PrepareFields::spares`]); 1 for a model that
+        /// keeps no recurrent state, or a runner of no strided step.
+        int ring: I,
     }
 }
 
@@ -614,25 +629,58 @@ impl Op for Commit {
 /// stand as prefixes (every `into[j]` −1, as in a chain) moves nothing.
 pub struct CompactEntries;
 
-/// The arguments of [`CompactEntries`].
-pub struct CompactEntriesArgs<'a> {
+/// Authoritative argument schema of [`CompactEntries`], shared between the guest
+/// ([`CompactEntriesArgs`]) and the host (`ops::progress::CompactEntriesArgs`).
+#[derive(Clone, Debug)]
+pub struct CompactEntriesFields<R, W> {
     /// The fields of every layer of every appended context, each a `[units, page, entry]` view
     /// addressed by cache slot, written in place.
-    pub views: Vec<&'a mut Tensor>,
-    /// `[tokens]` U32, one for each of `views` in its order: the cache slot each of the step's
+    pub views: Vec<W>,
+    /// `[tokens]` I64, one for each of `views` in its order: the cache slot each of the step's
     /// tokens writes in the view's layer of its context (that layer's row of the context's
-    /// [`PrepareArgs::slots`]).
-    pub slots: Vec<&'a Tensor>,
-    /// `[rows, 6]` U32: the step's [`PrepareArgs::rows`], read for each row's slot (field 0),
+    /// [`PrepareFields::slots`]).
+    pub slots: Vec<R>,
+    /// `[rows, 6]` U32: the step's [`PrepareFields::rows`], read for each row's slot (field 0),
     /// first token (1) and count (2).
-    pub rows: &'a Tensor,
+    pub rows: R,
     /// `[tokens]` I32: the step token whose position takes the entries
-    /// ([`CommitArgs::cache_into`]), −1 for none.
-    pub into: &'a Tensor,
-    /// `[tokens]` I32: the step token whose entries it takes ([`CommitArgs::cache_from`]), −1
+    /// ([`CommitFields::cache_into`]), −1 for none.
+    pub into: R,
+    /// `[tokens]` I32: the step token whose entries it takes ([`CommitFields::cache_from`]), −1
     /// for none.
-    pub from: &'a Tensor,
+    pub from: R,
 }
+
+impl<R, W> CompactEntriesFields<R, W> {
+    /// Visits every field in wire ABI order: `views`, `slots`, `rows`, `into`, `from`.
+    pub fn visit<'a, O>(
+        &'a self,
+        out: &mut O,
+        mut on_write_list: impl FnMut(&mut O, &'a [W]),
+        mut on_read_list: impl FnMut(&mut O, &'a [R]),
+        mut on_read: impl FnMut(&mut O, &'a R),
+    ) {
+        on_write_list(out, &self.views);
+        on_read_list(out, &self.slots);
+        on_read(out, &self.rows);
+        on_read(out, &self.into);
+        on_read(out, &self.from);
+    }
+
+    /// Visits every written tensor in declaration order.
+    pub fn visit_written_mut<'a, O>(
+        &'a mut self,
+        out: &mut O,
+        mut on_write: impl FnMut(&mut O, &'a mut W),
+    ) {
+        for view in &mut self.views {
+            on_write(out, view);
+        }
+    }
+}
+
+/// The guest arguments of [`CompactEntries`].
+pub type CompactEntriesArgs<'a> = CompactEntriesFields<&'a Tensor, &'a mut Tensor>;
 
 impl Op for CompactEntries {
     const NAME: &'static str = crate::abi::OP_COMPACT_ENTRIES;
@@ -716,30 +764,72 @@ impl Op for CompactEntries {
 /// the views of those fields; [`CompactEntries`] moves the entries of the context's other fields.
 pub struct CommitEntries;
 
-/// The arguments of [`CommitEntries`].
-pub struct CommitEntriesArgs<'a> {
+/// Authoritative argument schema of [`CommitEntries`], shared between the guest
+/// ([`CommitEntriesArgs`]) and the host (`ops::progress::CommitEntriesArgs`).
+#[derive(Clone, Debug)]
+pub struct CommitEntriesFields<R, W> {
     /// The context's E4M3 fields of every layer, each a `[units, page, entry]` view addressed by
     /// cache slot, written in place: layer 0's fields, then layer 1's, the same count each, so
     /// view `v` lies in layer `v / (views / layers)`.
-    pub views: Vec<&'a mut Tensor>,
+    pub views: Vec<W>,
     /// `[units]` F32 of each view: its blocks' scales.
-    pub scales: Vec<&'a mut Tensor>,
+    pub scales: Vec<W>,
     /// `[tokens, entry]` F32 of each view: the step's entries of its field and layer.
-    pub entries: Vec<&'a Tensor>,
+    pub entries: Vec<R>,
     /// `[units]` U8: the blocks' written flags, which the context's fields share.
-    pub written: &'a mut Tensor,
-    /// `[rows, 6]` U32: the step's [`PrepareArgs::rows`], read for each row's slot (field 0),
+    pub written: W,
+    /// `[rows, 6]` U32: the step's [`PrepareFields::rows`], read for each row's slot (field 0),
     /// first token (1) and count (2).
-    pub rows: &'a Tensor,
-    /// `[layers, tokens]` U32: the cache slot each of the step's tokens writes of this context in
-    /// each layer of the views ([`PrepareArgs::slots`]).
-    pub slots: &'a Tensor,
-    /// `[rows]` U32: the tokens each row commits ([`CommitArgs::committed`]).
-    pub committed: &'a Tensor,
+    pub rows: R,
+    /// `[layers, tokens]` I64: the cache slot each of the step's tokens writes of this context in
+    /// each layer of the views ([`PrepareFields::slots`]).
+    pub slots: R,
+    /// `[rows]` U32: the tokens each row commits ([`CommitFields::committed`]).
+    pub committed: R,
     /// `[tokens]` I32: the step token whose entry each token's position takes
-    /// ([`CommitArgs::cache_from`]), −1 for its own.
-    pub from: &'a Tensor,
+    /// ([`CommitFields::cache_from`]), −1 for its own.
+    pub from: R,
 }
+
+impl<R, W> CommitEntriesFields<R, W> {
+    /// Visits every field in wire ABI order: `views`, `scales`, `entries`, `written`, `rows`,
+    /// `slots`, `committed`, `from`.
+    pub fn visit<'a, O>(
+        &'a self,
+        out: &mut O,
+        mut on_write_list: impl FnMut(&mut O, &'a [W]),
+        mut on_read_list: impl FnMut(&mut O, &'a [R]),
+        mut on_write: impl FnMut(&mut O, &'a W),
+        mut on_read: impl FnMut(&mut O, &'a R),
+    ) {
+        on_write_list(out, &self.views);
+        on_write_list(out, &self.scales);
+        on_read_list(out, &self.entries);
+        on_write(out, &self.written);
+        on_read(out, &self.rows);
+        on_read(out, &self.slots);
+        on_read(out, &self.committed);
+        on_read(out, &self.from);
+    }
+
+    /// Visits every written tensor in declaration order.
+    pub fn visit_written_mut<'a, O>(
+        &'a mut self,
+        out: &mut O,
+        mut on_write: impl FnMut(&mut O, &'a mut W),
+    ) {
+        for view in &mut self.views {
+            on_write(out, view);
+        }
+        for scale in &mut self.scales {
+            on_write(out, scale);
+        }
+        on_write(out, &mut self.written);
+    }
+}
+
+/// The guest arguments of [`CommitEntries`].
+pub type CommitEntriesArgs<'a> = CommitEntriesFields<&'a Tensor, &'a mut Tensor>;
 
 impl Op for CommitEntries {
     const NAME: &'static str = crate::abi::OP_COMMIT_ENTRIES;

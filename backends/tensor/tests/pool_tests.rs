@@ -5,6 +5,27 @@ mod common;
 
 use tensor::{Device, IndexOp, Result, Tensor};
 
+fn to_vec2_round(t: &Tensor, digits: i32) -> Result<Vec<Vec<f32>>> {
+    let b = 10f32.powi(digits);
+    Ok(t.to_vec2::<f32>()?
+        .iter()
+        .map(|row| row.iter().map(|v| f32::round(v * b) / b).collect())
+        .collect())
+}
+
+fn to_vec3_round(t: &Tensor, digits: i32) -> Result<Vec<Vec<Vec<f32>>>> {
+    let b = 10f32.powi(digits);
+    Ok(t.to_vec3::<f32>()?
+        .iter()
+        .map(|plane| {
+            plane
+                .iter()
+                .map(|row| row.iter().map(|v| f32::round(v * b) / b).collect())
+                .collect()
+        })
+        .collect())
+}
+
 // https://github.com/huggingface/candle/issues/364
 fn avg_pool2d(dev: &Device) -> Result<()> {
     let data: Vec<f32> = vec![
@@ -60,19 +81,19 @@ fn avg_pool2d_pytorch(dev: &Device) -> Result<()> {
     .reshape((1, 2, 4, 4))?;
     let pool = t.avg_pool2d(2)?.squeeze(0)?;
     assert_eq!(
-        common::to_vec3_round(&pool, 4)?,
+        to_vec3_round(&pool, 4)?,
         [
             [[-1.1926, -0.0395], [0.2688, 0.1871]],
             [[0.1835, -0.1606], [0.6249, 0.3217]]
         ]
     );
     let pool = t.avg_pool2d(3)?.squeeze(0)?;
-    assert_eq!(common::to_vec3_round(&pool, 4)?, [[[0.085]], [[0.0078]]]);
+    assert_eq!(to_vec3_round(&pool, 4)?, [[[0.085]], [[0.0078]]]);
 
     let t = t.reshape((1, 1, 4, 8))?;
     let pool = t.avg_pool2d(2)?.squeeze(0)?.squeeze(0)?;
     assert_eq!(
-        common::to_vec2_round(&pool, 4)?,
+        to_vec2_round(&pool, 4)?,
         [
             [0.7745, 0.0276, -1.6983, 0.12],
             [0.3542, 0.1625, 0.4542, -0.0014]

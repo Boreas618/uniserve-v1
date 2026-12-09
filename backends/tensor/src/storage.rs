@@ -415,23 +415,11 @@ impl Storage {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn copy2d(
-        &self,
-        dst: &mut Self,
-        d1: usize,
-        d2: usize,
-        src_s: usize,
-        dst_s: usize,
-        src_o: usize,
-        dst_o: usize,
-    ) -> Result<()> {
+    pub(crate) fn copy2d(&self, dst: &mut Self, copy: crate::backend::Copy2d) -> Result<()> {
         self.same_device(dst, "copy2d")?;
         match (self, dst) {
-            (Self::Cpu(src), Self::Cpu(dst)) => src.copy2d(dst, d1, d2, src_s, dst_s, src_o, dst_o),
-            (Self::Backend(src), Self::Backend(dst)) => {
-                src.copy2d(dst.as_mut(), d1, d2, src_s, dst_s, src_o, dst_o)
-            }
+            (Self::Cpu(src), Self::Cpu(dst)) => src.copy2d(dst, copy),
+            (Self::Backend(src), Self::Backend(dst)) => src.copy2d(dst.as_mut(), copy),
             (lhs, rhs) => Err(lhs.device_mismatch(rhs, "copy2d")),
         }
     }

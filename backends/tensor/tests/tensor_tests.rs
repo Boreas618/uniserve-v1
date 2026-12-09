@@ -2,9 +2,19 @@
 
 #[macro_use]
 mod common;
+#[path = "common/sample.rs"]
+mod sample;
 
 use float8::F8E4M3;
 use tensor::{DType, Device, IndexOp, Result, Tensor};
+
+fn to_vec2_round(t: &Tensor, digits: i32) -> Result<Vec<Vec<f32>>> {
+    let b = 10f32.powi(digits);
+    let t = t.to_vec2::<f32>()?;
+    Ok(t.iter()
+        .map(|row| row.iter().map(|v| f32::round(v * b) / b).collect())
+        .collect())
+}
 
 fn zeros(device: &Device) -> Result<()> {
     let tensor = Tensor::zeros((5, 2), DType::F32, device)?;
@@ -164,7 +174,7 @@ fn unary_op(device: &Device) -> Result<()> {
     let data = &[[-3f32, 1., 4., -0.1, 0.5], [2.7, -1.8, -0.28, 1.8, 2.8]];
     let tensor = Tensor::new(data, device)?;
     assert_eq!(
-        common::to_vec2_round(&tensor.gelu()?, 4)?,
+        to_vec2_round(&tensor.gelu()?, 4)?,
         [
             [-0.0036, 0.8412, 3.9999, -0.046, 0.3457],
             [2.6911, -0.0647, -0.1091, 1.7353, 2.7933]
@@ -174,36 +184,36 @@ fn unary_op(device: &Device) -> Result<()> {
     let max_diff = (tensor.gelu()? - t_f16)?.flatten_all()?.max(0)?;
     assert!(max_diff.to_scalar::<f32>()? < 5e-3);
     assert_eq!(
-        common::to_vec2_round(&tensor.gelu_erf()?, 4)?,
+        to_vec2_round(&tensor.gelu_erf()?, 4)?,
         [
             [-0.004, 0.8413, 3.9999, -0.046, 0.3457],
             [2.6906, -0.0647, -0.1091, 1.7353, 2.7928]
         ]
     );
     assert_eq!(
-        common::to_vec2_round(&tensor.erf()?, 4)?,
+        to_vec2_round(&tensor.erf()?, 4)?,
         [
             [-1.0, 0.8427, 1.0, -0.1125, 0.5205],
             [0.9999, -0.9891, -0.3079, 0.9891, 0.9999]
         ]
     );
     assert_eq!(
-        common::to_vec2_round(&tensor.silu()?, 4)?,
+        to_vec2_round(&tensor.silu()?, 4)?,
         [
             [-0.1423, 0.7311, 3.9281, -0.0475, 0.3112],
             [2.53, -0.2553, -0.1205, 1.5447, 2.6395]
         ]
     );
     assert_eq!(
-        common::to_vec2_round(&tensor.ceil()?, 4)?,
+        to_vec2_round(&tensor.ceil()?, 4)?,
         [[-3.0, 1.0, 4.0, -0.0, 1.0], [3.0, -1.0, -0.0, 2.0, 3.0]]
     );
     assert_eq!(
-        common::to_vec2_round(&tensor.floor()?, 4)?,
+        to_vec2_round(&tensor.floor()?, 4)?,
         [[-3.0, 1.0, 4.0, -1.0, 0.0], [2.0, -2.0, -1.0, 1.0, 2.0]]
     );
     assert_eq!(
-        common::to_vec2_round(&tensor.round()?, 4)?,
+        to_vec2_round(&tensor.round()?, 4)?,
         [[-3.0, 1.0, 4.0, -0.0, 1.0], [3.0, -2.0, -0.0, 2.0, 3.0]]
     );
     let tensor = Tensor::new(
@@ -228,7 +238,7 @@ fn binary_op(device: &Device) -> Result<()> {
     let content: Vec<Vec<f32>> = tensor.to_vec2()?;
     assert_eq!(content[0], [4.125, 1.1666666, 5.7777777, 1.1666666, 7.5]);
     assert_eq!(content[1], [3.0, 1.5, 10.5, 12.0, 3.0]);
-    #[allow(clippy::eq_op)]
+    #[expect(clippy::eq_op, reason = "verifies tensor self-subtraction yields zero")]
     let tensor = (&tensor - &tensor)?;
     let content: Vec<Vec<f32>> = tensor.to_vec2()?;
     assert_eq!(content[0], [0., 0., 0., 0., 0.]);
@@ -794,7 +804,7 @@ fn broadcast(device: &Device) -> Result<()> {
 fn slice_set(device: &Device) -> Result<()> {
     let (b, h, max_t, d) = (2, 4, 7, 3);
     let cache = Tensor::zeros((b, h, max_t, d), DType::F32, device)?;
-    let tensor = common::sample(0, (b, h, 4, d), device)?;
+    let tensor = sample::sample(0, (b, h, 4, d), device)?;
     cache.slice_set(&tensor, 2, 0)?;
     let cache_t = cache.narrow(2, 0, 4)?;
     let diff = (cache_t - &tensor)?.abs()?.sum_all()?.to_scalar::<f32>()?;

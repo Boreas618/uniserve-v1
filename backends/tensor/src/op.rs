@@ -500,9 +500,7 @@ unary_op!(Sqrt, "sqrt", v, v.sqrt());
 
 // Hardcode the value for sqrt(2/pi)
 // https://github.com/huggingface/candle/issues/1982
-#[allow(clippy::excessive_precision)]
 const SQRT_TWO_OVER_PI_F32: f32 = 0.79788456080286535587989211986876373;
-#[allow(clippy::excessive_precision)]
 const SQRT_TWO_OVER_PI_F64: f64 = 0.79788456080286535587989211986876373;
 
 /// Tanh based approximation of the `gelu` operation

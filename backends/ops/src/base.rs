@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
+pub use platform::driver_gate::StepBarrier;
 use platform::nccl::Communicator;
 use platform::{
     Capture, CaptureNode, CaptureStatus, CudaEvent, EventFlags, Graph, Keeper, Lease, Stream,
@@ -1051,14 +1051,14 @@ pub(crate) fn path(paths: &[String]) -> String {
     paths.last().cloned().unwrap_or_default()
 }
 
-/// The transport an exchange runs over: a borrowed, non-owning handle.
+/// The transport an exchange runs over: a borrowed, non-owning, non-null handle.
 ///
 /// The module's lifecycle entries create it on the device and keep it for the life of the expert
 /// group; the worker owns that lifetime and passes the handle here. A handle is only valid on the
 /// device and with the group it was created for, and only between its creation and its release.
 #[derive(Clone, Copy)]
 pub struct ExchangeTransport {
-    handle: *mut c_void,
+    handle: NonNull<c_void>,
 }
 
 // SAFETY: the handle is an opaque address the module reads on the thread that launches, and nothing
@@ -1068,19 +1068,19 @@ unsafe impl Send for ExchangeTransport {}
 unsafe impl Sync for ExchangeTransport {}
 
 impl ExchangeTransport {
-    /// Borrow the module's transport from its opaque handle.
+    /// Borrows the module's transport from its non-null opaque handle.
     ///
     /// # Safety
     ///
-    /// `handle` must be the value the module's creation entry returned for this device and group,
-    /// and must stay valid for every launch this transport is passed to.
-    pub const unsafe fn from_handle(handle: *mut c_void) -> Self {
+    /// `handle` must be the non-null value the module's creation entry returned for this device
+    /// and group, and must stay valid for every launch this transport is passed to.
+    pub(crate) const unsafe fn from_non_null(handle: NonNull<c_void>) -> Self {
         Self { handle }
     }
 
-    /// The opaque handle the module reads.
+    /// The opaque non-null handle the module reads.
     pub fn handle(self) -> *mut c_void {
-        self.handle
+        self.handle.as_ptr()
     }
 }
 
@@ -1088,7 +1088,7 @@ impl fmt::Debug for ExchangeTransport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("ExchangeTransport")
-            .field(&format_args!("0x{:x}", self.handle as usize))
+            .field(&format_args!("0x{:x}", self.handle.as_ptr() as usize))
             .finish()
     }
 }
@@ -1271,76 +1271,6 @@ pub(crate) fn capturing() -> bool {
 /// finished takes the first one's event again, and finishing the first then waits for the later
 /// one, which is later on the same side stream: the order still holds.
 const ENDS: usize = 16;
-
-/// Lock-free intra-process pre-launch step barrier aligning local TP ranks right before
-/// `cuGraphLaunch` to eliminate host-dispatch stagger at the first collective of each step.
-///
-/// Packs monotonic `(step + 1)` in the upper 32 bits and the arrived rank count (saturating
-/// `u32`, never carrying into the step tag) in the lower 32 bits, with a bounded 2 ms spin
-/// timeout so a diverging rank can never deadlock peers.
-pub struct StepBarrier {
-    ranks: u32,
-    state: AtomicU64,
-}
-
-impl StepBarrier {
-    /// Creates a barrier expecting `ranks` local participants per step.
-    #[must_use]
-    pub fn new(ranks: usize) -> Self {
-        Self {
-            ranks: u32::try_from(ranks).unwrap_or(u32::MAX),
-            state: AtomicU64::new(0),
-        }
-    }
-
-    /// Waits briefly until all local ranks reach `step` (or a newer step supersedes it).
-    pub fn arrive(&self, step: u64) {
-        if self.ranks <= 1 {
-            return;
-        }
-        let target = self.ranks;
-        let tag_step = (step.wrapping_add(1) as u32) as u64;
-        let tag = tag_step << 32;
-
-        loop {
-            let cur = self.state.load(Ordering::Acquire);
-            let cur_step = cur >> 32;
-            let next = if cur_step == tag_step {
-                let count = (cur as u32).saturating_add(1);
-                tag | u64::from(count)
-            } else if cur_step < tag_step {
-                tag | 1
-            } else {
-                return;
-            };
-            if self
-                .state
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                if (next as u32) >= target {
-                    return;
-                }
-                break;
-            }
-        }
-
-        // Spin tightly for up to 2 ms; throttle clock reads so the spin loop stays light.
-        let deadline = Instant::now() + Duration::from_millis(2);
-        let mut spins: u32 = 0;
-        loop {
-            let cur = self.state.load(Ordering::Acquire);
-            if (cur >> 32) != tag_step || (cur as u32) >= target {
-                return;
-            }
-            spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(64) && Instant::now() >= deadline {
-                return;
-            }
-            std::hint::spin_loop();
-        }
-    }
-}
 
 /// A rank's NCCL communicator, with the side stream its started collectives run on.
 ///
@@ -1718,27 +1648,5 @@ impl Branch {
         // under a capture the join then stands behind one empty node.
         stream.wait_event(event)?;
         Ok(platform::join(stream, &nodes)?)
-    }
-}
-
-#[cfg(test)]
-mod barrier_tests {
-    use super::StepBarrier;
-    use std::sync::atomic::Ordering;
-
-    /// Repeated arrivals on the same step saturate the low 32-bit arrival count and never carry
-    /// into the upper 32-bit monotonic step tag.
-    #[test]
-    fn step_barrier_over_255_arrivals_never_corrupts_step_tag() {
-        let barrier = StepBarrier::new(2);
-        // Simulate 300 arrivals on step 1: after reaching target 2 each returns immediately, and
-        // the step tag stays pinned at (1 + 1) == 2.
-        barrier.state.store((2_u64 << 32) | 2, Ordering::Release);
-        for _ in 0..300 {
-            barrier.arrive(1);
-        }
-        let packed = barrier.state.load(Ordering::Acquire);
-        assert_eq!(packed >> 32, 2);
-        assert_eq!(packed as u32, 302);
     }
 }

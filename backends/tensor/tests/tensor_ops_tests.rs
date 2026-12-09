@@ -5,6 +5,14 @@ mod common;
 
 use tensor::{CpuStorage, DType, Device, IndexOp, Result, Storage, Tensor};
 
+fn to_vec1_round(t: &Tensor, digits: i32) -> Result<Vec<f32>> {
+    let b = 10f32.powi(digits);
+    Ok(t.to_vec1::<f32>()?
+        .iter()
+        .map(|v| f32::round(v * b) / b)
+        .collect())
+}
+
 fn cmp(device: &Device) -> Result<()> {
     let t1 = Tensor::new(&[[0f32, 1f32], [2f32, 3f32], [4f32, 5f32]], device)?;
     let t2 = Tensor::new(&[[1f32, 0f32], [3f32, 3f32], [4f32, 7f32]], device)?;
@@ -566,7 +574,7 @@ fn sigmoid(device: &Device) -> Result<()> {
     let data = [-3f32, 0., 1., 4.];
     let tensor = Tensor::new(&data, device)?;
     assert_eq!(
-        common::to_vec1_round(&tensor.sigmoid()?, 4)?,
+        to_vec1_round(&tensor.sigmoid()?, 4)?,
         [0.0474, 0.5, 0.7311, 0.982]
     );
 
@@ -586,10 +594,7 @@ fn sigmoid(device: &Device) -> Result<()> {
 
     // The same on a strided input.
     let strided = tensor.reshape((2, 2))?.t()?.sigmoid()?.flatten_all()?;
-    assert_eq!(
-        common::to_vec1_round(&strided, 4)?,
-        [0.0474, 0.7311, 0.5, 0.982]
-    );
+    assert_eq!(to_vec1_round(&strided, 4)?, [0.0474, 0.7311, 0.5, 0.982]);
 
     // The logistic function of an integer is no integer.
     let counts = Tensor::new(&[1i64, 2], device)?;

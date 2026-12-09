@@ -1,7 +1,7 @@
 //! The input buffer on a GPU: an eager forward's host values reach the device whole, also when
 //! one of them, or all of them together, take more than the buffer holds.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![cfg(test)]
 
 use std::sync::Arc;
 
