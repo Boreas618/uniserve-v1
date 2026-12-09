@@ -26,7 +26,7 @@ MODEL_DIR = HERE.parent
 VERIF_ROOT = HERE.parents[1]
 
 sys.path.insert(0, str(VERIF_ROOT))
-import hazards_lib as shared_hazards  # noqa: E402
+import core_compile as shared_hazards  # noqa: E402
 import tlc_sim  # noqa: E402
 
 DRIVER_RS = (HERE / "driver.rs").read_text(encoding="utf-8")

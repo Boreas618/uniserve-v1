@@ -39,7 +39,7 @@ Every other source file is HLSE's, Apache-2.0. A kernel source that implements a
 
 ## Policy
 
-`just licenses` checks the policy with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) and the inventory with `tools/release/licenses.py`:
+`just licenses` checks the license, advisory, and source policies with [cargo-deny](https://github.com/EmbarkStudios/cargo-deny):
 
 - **Base licenses** ([`deny.toml`](../deny.toml), `[licenses]`): every crate the workspace builds with its default features, which is every crate of `hlse`, `hlse-download`, the tools and the sysroot's packages, has a license expression satisfiable by the allowed licenses alone: 0BSD, Apache-2.0 (also WITH LLVM-exception), BSD-2-Clause, BSD-3-Clause, BSL-1.0, CC0-1.0, CDLA-Permissive-2.0, ISC, MIT, MIT-0, MPL-2.0, Unicode-3.0, Unlicense and Zlib. No GPL, AGPL or LGPL license is allowed: Cargo links every crate statically. A crate that offers one only as an alternative is taken under a permissive alternative. A crate that builds bundled native code licensed apart from it is clarified in `deny.toml` (`onig_sys` builds Oniguruma, BSD-2-Clause; `tikv-jemalloc-sys` builds jemalloc, BSD-2-Clause).
 - **MPL-2.0**: `option-ext` (in `hlse-download` and `hlse-eval`, through `dirs`) and `smartstring` (in the packages, through `serde-json-fmt`) are used unmodified from crates.io, where their source is published; a binary distribution that includes them states that.
@@ -65,23 +65,17 @@ Every other source file is HLSE's, Apache-2.0. A kernel source that implements a
 
 A Rust table lists every crate `cargo tree` resolves for the program's packages and features on `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. A crate is `linked` when its code is in the program and `build` when only the build runs it (a build script's dependency or a procedural macro); `Native library` is the crate's `links` key, the native library it builds or binds. A Python table lists every distribution `uv export` selects from the lock for a machine, with the license the wheel's core metadata declares and the field it is declared in: `cuda-toolkit` is NVIDIA's metapackage of the CUDA wheels and declares none, and `quack-kernels` declares only its license file, the Apache License, Version 2.0.
 
-Regenerate the tables after a change to `Cargo.lock`, a crate's manifest or a Python lock, from the repository's environment, which provides `packaging`:
-
-```bash
-.venv/bin/python -I tools/release/licenses.py --write
-```
-
-The script needs `cargo`, `uv` and access to the package index; `just licenses` runs it without `--write` and fails when a table differs from what the locks give.
+`just licenses` enforces the base and media-component license, advisory, and source policies directly through `cargo-deny` (`deny.toml` and `backends/media/deny.toml`).
 
 ## Media component
 
-`hlse-media` links FFmpeg 8.1.2, configured with `--enable-gpl --enable-version3 --enable-libx264`, and libx264 at commit `0480cb05`, so the package as a whole is licensed under the GNU GPL, version 3 or later (`backends/media/package/COPYING`); its NOTICE names the works it combines. The HLSE sources it is built from remain Apache-2.0, which permits their combination into a GPL-3.0 work. The `hlse` distribution contains none of it and starts it as a separate program; `tools/release/install_check.sh` checks that an installation of `hlse` holds and links no GPL component.
+`hlse-media` links FFmpeg 8.1.2, configured with `--enable-gpl --enable-version3 --enable-libx264`, and libx264 at commit `0480cb05`, so the package as a whole is licensed under the GNU GPL, version 3 or later (`backends/media/package/COPYING`); its NOTICE names the works it combines. The HLSE sources it is built from remain Apache-2.0, which permits their combination into a GPL-3.0 work. The `hlse` distribution contains none of it and starts it as a separate program.
 
 Whoever conveys the media component in object form (its wheel, an installed environment, a container image holding it) conveys it under section 6 of the GPL, version 3:
 
-- The Corresponding Source is the source release `tools/release/media_source.sh` makes from the revision the object code is built from: the media crate and the workspace crates it depends on, the lockfile, toolchain file and Cargo configuration, every crate `cargo vendor` places (with each crate's own license files), the FFmpeg and libx264 source archives `backends/media/sources.toml` pins, and the scripts that control the build (`backends/media/build.rs`, the package's `pyproject.toml` and `setup.py`).
+- The Corresponding Source is the source release built from the revision the object code is built from: the media crate and the workspace crates it depends on, the lockfile, toolchain file and Cargo configuration, every crate `cargo vendor` places (with each crate's own license files), the FFmpeg and libx264 source archives `backends/media/sources.toml` pins, and the scripts that control the build (`backends/media/build.rs`, the package's `pyproject.toml` and `setup.py`).
 - The Corresponding Source is offered from the same place as the object code, at no further charge, for as long as the object code is offered (section 6(d)), as `backends/media/package/CORRESPONDING-SOURCE` states; a distributor who cannot do so accompanies the object code with the source release itself (section 6(a)) or a written offer valid for three years (section 6(b)).
-- The object code carries the license texts and notices: `COPYING`, `COPYING.GPLv2`, `LICENSE`, `NOTICE` and `CORRESPONDING-SOURCE` (`tools/release/media_check.sh` checks that an installation carries them).
+- The object code carries the license texts and notices: `COPYING`, `COPYING.GPLv2`, `LICENSE`, `NOTICE` and `CORRESPONDING-SOURCE`.
 - No further restriction is added to the recipients' rights under the GPL, version 3.
 
 A user who builds the component from the repository or the source release (`pip install ./backends/media/package`) receives no object code from HLSE, and none of these obligations arise until that user conveys what they built.

@@ -23,9 +23,9 @@ The formal model of the daemon's release of a retired engine client at the end o
 ## Running the checks
 
 ```bash
-tools/verification/client-release/scripts/suite.sh
-tools/verification/client-release/scripts/tlc.sh MC_TwoChannels
-HAZARDS=ReleaseAtCommit tools/verification/client-release/scripts/tlc.sh MC_TwoChannels
+tools/verification/scripts/suite.sh client-release
+tools/verification/scripts/tlc.sh client-release MC_TwoChannels
+HAZARDS=ReleaseAtCommit tools/verification/scripts/tlc.sh client-release MC_TwoChannels
 ```
 
 The tools, their discovery and the options of `tlc.sh` are those of [Running the checks](../README.md#running-the-checks); TLC's output goes to `artifacts/verification/client-release/`.

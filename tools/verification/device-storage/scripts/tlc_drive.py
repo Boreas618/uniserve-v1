@@ -95,7 +95,7 @@ sys.path.insert(0, str(HERE))
 import tool_paths  # noqa: E402
 
 shared_hazards = tool_paths.load_module(
-    "_ds_shared_rust_hazards", VERIF_ROOT / "rust_hazards.py"
+    "_ds_core_compile", VERIF_ROOT / "core_compile.py"
 )
 tlc_sim = tool_paths.load_module(
     "_ds_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py"

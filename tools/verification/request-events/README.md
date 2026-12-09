@@ -37,11 +37,11 @@ Every configuration has `PromptLen = 2`, `MaxGen = 2`, `MaxChunk = 2` and `MaxMi
 ## Running the checks
 
 ```bash
-tools/verification/request-events/scripts/suite.sh                     # design, hazards, witnesses, liveness
-tools/verification/request-events/scripts/tlc.sh MC_Exec               # one configuration
-LIVE=1 tools/verification/request-events/scripts/tlc.sh MC_Exec        # E7 under FairSpec, with the safety properties
-HAZARDS=DropPendingOnAbandon tools/verification/request-events/scripts/tlc.sh MC_Abandon
-tools/verification/request-events/scripts/prove.sh                     # TLAPS, every module of proof/
+tools/verification/scripts/suite.sh request-events                     # design, hazards, witnesses, liveness
+tools/verification/scripts/tlc.sh request-events MC_Exec               # one configuration
+LIVE=1 tools/verification/scripts/tlc.sh request-events MC_Exec        # E7 under FairSpec, with the safety properties
+HAZARDS=DropPendingOnAbandon tools/verification/scripts/tlc.sh request-events MC_Abandon
+tools/verification/scripts/prove.sh request-events                     # TLAPS, every module of proof/
 ```
 
 The tools, their discovery and the options of `tlc.sh` and `prove.sh` are those of [Running the checks](../README.md#running-the-checks); TLC's output goes to `artifacts/verification/request-events/`.

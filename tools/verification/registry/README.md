@@ -31,13 +31,13 @@ The formal verification of the engine's handle tables and registry ([Model packa
 ## Running the checks
 
 ```bash
-tools/verification/registry/scripts/verus.sh                     # in-place Verus proof of core/src/{handles,registry}.rs and core/src/{handles,registry}/
-tools/verification/registry/scripts/prove.sh                     # TLAPS proof (562 obligations)
-tools/verification/registry/scripts/suite.sh                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
-tools/verification/registry/scripts/suite.sh hazards witnesses liveness verus bidirectional rust-hazards
+tools/verification/scripts/verus.sh registry                     # in-place Verus proof of core/src/{handles,registry}.rs and core/src/{handles,registry}/
+tools/verification/scripts/prove.sh registry                     # TLAPS proof (562 obligations)
+tools/verification/scripts/suite.sh registry                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
+tools/verification/scripts/suite.sh registry hazards witnesses liveness verus bidirectional rust-hazards
 tools/verification/registry/scripts/trace.py                     # export & TLC-check hlse-core traces (pos + neg)
-tools/verification/registry/scripts/tlc.sh MC_Handles            # one configuration
-HAZARDS=DeriveOwned tools/verification/registry/scripts/tlc.sh MC_Handles
+tools/verification/scripts/tlc.sh registry MC_Handles            # one configuration
+HAZARDS=DeriveOwned tools/verification/scripts/tlc.sh registry MC_Handles
 ```
 
 The tools, their discovery and the options of `tlc.sh`, `prove.sh` and `verus.sh` are those of [Running the checks](../README.md#running-the-checks) (Verus `0.2026.11.22`, Rust `1.100.0`); TLC's output and Verus's log go to `artifacts/verification/registry/`.

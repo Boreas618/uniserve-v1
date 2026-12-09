@@ -23,7 +23,7 @@ VERIF_DIR = HERE.parents[1]
 if str(VERIF_DIR) not in sys.path:
     sys.path.insert(0, str(VERIF_DIR))
 
-import hazards_lib as rust_hazards  # noqa: E402
+import core_compile  # noqa: E402
 import tlc_drive  # noqa: E402
 
 DRIVER_RS = (HERE / "driver.rs").read_text(encoding="utf-8")
@@ -48,7 +48,7 @@ def main() -> int:
     ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps = rust_hazards.find_compatible_verus_deps(args.deps_dir)
+    deps = core_compile.find_compatible_verus_deps(args.deps_dir)
     return tlc_drive.run_replay_model(SPEC, deps, seed=args.seed)
 
 

@@ -7,7 +7,7 @@
 #   sdk/       Cross-layer contracts and wire interfaces (`hlse`, `proto`, `service`, `storage`)
 #   backends/  Layer 2: Native runtime, execution, storage, kernel, and helper backends
 #   packages/  Layer 3: Sandboxed WebAssembly packages grouped by capability domain
-#   tools/     Evaluation, profiling, formal verification, release checks, and benchmarks
+#   tools/     Generic evaluation (`hlse-eval`), profiling (`hlse-profile`), and formal verification tools
 #   tests/     Test infrastructure, test-only packages, and standalone deployment fixtures
 
 [workspace]
@@ -87,7 +87,6 @@ members = [
 ]
 exclude = [
     "tests/deployments",
-    "configs",
 ]
 
 [workspace.package]
@@ -274,7 +273,7 @@ unreachable_pub = "deny"
 # A module's device slice is built with `--cfg hlse_slice="device"` (`registry::Module::build`).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
 
-# The layer rules of the base, which `just rules` checks (`tools/ownership/rules.py`). Every crate
+# The layer rules of the base, which `just rules` checks (`tests/ownership` and `deny.toml`). Every crate
 # of the served system other than a backend forbids `unsafe` (the `unsafe_code` lint above),
 # depends on neither `platform` (the device boundary) nor `wasmtime` (the module runtime) directly
 # (`deny.toml`), and has a `clippy.toml` of its own, in its directory, that disallows every method
@@ -284,7 +283,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device
 # Clock reads, files, sockets, processes and threads, which only a backend performs, and the type
 # inspection that would let generic code tell its type parameters apart, which a decision lent as
 # candidates must not. The entries are Clippy's: every package's `clippy.toml` states them as they
-# are here (`python3 -I tools/ownership/rules.py --write` generates it).
+# are here (checked by `cargo test -p ownership-defects --test workspace_rules`).
 disallowed-methods = [
     { path = "std::time::Instant::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },
     { path = "std::time::SystemTime::now", reason = "only a backend reads the clock; a package reads the base's, `hlse::time::Instant`" },

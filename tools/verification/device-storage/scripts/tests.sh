@@ -15,7 +15,7 @@ set -u
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../../.." && pwd)
 source "$(dirname "$0")/../../scripts/env.sh"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target/agents/formal-b/cargo-f8}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 out=${TRACE_CHECKS:-$root/artifacts/verification/device-storage/tests}
 traces=$CARGO_TARGET_DIR/tmp/storage-traces
 

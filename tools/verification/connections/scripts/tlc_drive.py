@@ -25,7 +25,7 @@ sys.path = [str(VERIF_DIR)] + [
     p for p in sys.path if Path(p or ".").resolve() != HERE
 ]
 
-import hazards_lib as shared_rust_hazards  # noqa: E402
+import core_compile  # noqa: E402
 import tlc_drive as shared_tlc_drive  # noqa: E402
 
 CONNECTIONS_DRIVER_RS = (HERE / "driver.rs").read_text()
@@ -51,7 +51,7 @@ def main() -> int:
     ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps_tuple = shared_rust_hazards.find_compatible_verus_deps(args.deps_dir)
+    deps_tuple = core_compile.find_compatible_verus_deps(args.deps_dir)
     return shared_tlc_drive.run_replay_model(
         CONNECTIONS_REPLAY, deps_tuple, args.seed
     )

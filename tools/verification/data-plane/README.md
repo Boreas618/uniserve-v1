@@ -30,12 +30,12 @@ The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21, Apalache 0.63.0 and TL
 ## Running the checks
 
 ```bash
-tools/verification/data-plane/scripts/suite.sh                     # every part
-tools/verification/data-plane/scripts/suite.sh hazards witnesses   # the quick parts
-tools/verification/data-plane/scripts/tlc.sh MC_Handoff
-HAZARDS=StaleAddress tools/verification/data-plane/scripts/tlc.sh MC_Stale
-ONLY="NoPullStore" tools/verification/data-plane/scripts/tlc.sh MC_Handoff
-LIVE=1 TLC_STATES=/local/disk tools/verification/data-plane/scripts/tlc.sh MC_Stale   # D8 under FairSpec, no symmetry
+tools/verification/scripts/suite.sh data-plane                     # every part
+tools/verification/scripts/suite.sh data-plane hazards witnesses   # the quick parts
+tools/verification/scripts/tlc.sh data-plane MC_Handoff
+HAZARDS=StaleAddress tools/verification/scripts/tlc.sh data-plane MC_Stale
+ONLY="NoPullStore" tools/verification/scripts/tlc.sh data-plane MC_Handoff
+LIVE=1 TLC_STATES=/local/disk tools/verification/scripts/tlc.sh data-plane MC_Stale   # D8 under FairSpec, no symmetry
 ```
 
 ```bash
@@ -43,9 +43,9 @@ tools/verification/data-plane/scripts/trace.py --forge OUT HOST=VIEWS...   # a s
 ```
 
 ```bash
-tools/verification/data-plane/scripts/prove.sh                     # the TLAPS proof, every module
+tools/verification/scripts/prove.sh data-plane                     # the TLAPS proof, every module
 tools/verification/scripts/apalache.sh tools/verification/data-plane --init=IndInit --inv=Safety --length=0 --cinit=ConstInit
-CINIT=ConstInitTwo tools/verification/data-plane/scripts/apalache_step.sh OUT
+CINIT=ConstInitTwo tools/verification/scripts/apalache_step.sh data-plane OUT
 ```
 
 `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and its Java heap (defaults 32 and 32g); `suite.sh` runs the design's configurations but `MC_Switch` side by side (72 workers), then `MC_Switch` alone, about 80 minutes on 96 workers and a 200 GB heap (`SWITCH_WORKERS`, `SWITCH_HEAP`); the hazards and witnesses each stop at their violation within seconds.

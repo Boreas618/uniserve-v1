@@ -1,0 +1,4 @@
+[verus]
+log_name = "verify.log"
+standalone = "proof/lib.rs"
+z3_memory_mb = 12000

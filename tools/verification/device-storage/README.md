@@ -48,15 +48,15 @@ The tools are TLC (`tla2tools.jar` 1.8.0) under a JDK 21 and TLAPS (`tlapm`) wit
 ## Running the checks
 
 ```bash
-tools/verification/device-storage/scripts/suite.sh                    # every part
-tools/verification/device-storage/scripts/suite.sh hazards witnesses  # the quick TLC parts
-tools/verification/device-storage/scripts/tlc.sh MC_Quota
-HAZARDS=ShrinkingLimit tools/verification/device-storage/scripts/tlc.sh MC_Quota
-LIVE=1 TLC_STATES=/local/disk tools/verification/device-storage/scripts/tlc.sh MC_Tasks   # S7 under FairSpec
-tools/verification/device-storage/scripts/verus.sh                    # in-place Verus proof
+tools/verification/scripts/suite.sh device-storage                    # every part
+tools/verification/scripts/suite.sh device-storage hazards witnesses  # the quick TLC parts
+tools/verification/scripts/tlc.sh device-storage MC_Quota
+HAZARDS=ShrinkingLimit tools/verification/scripts/tlc.sh device-storage MC_Quota
+LIVE=1 TLC_STATES=/local/disk tools/verification/scripts/tlc.sh device-storage MC_Tasks   # S7 under FairSpec
+tools/verification/scripts/verus.sh device-storage                    # in-place Verus proof
 tools/verification/device-storage/scripts/tests.sh                    # the server's tests against the model (Rust->TLC)
 tools/verification/device-storage/scripts/trace.py TRACE_DIR          # one run's trace
-TLAPS_THREADS=16 Z3_MEMORY_MB=8000 tools/verification/device-storage/scripts/prove.sh  # the TLAPS proof
+TLAPS_THREADS=16 Z3_MEMORY_MB=8000 tools/verification/scripts/prove.sh device-storage  # the TLAPS proof
 ```
 
 `TLC_WORKERS` and `TLC_HEAP` set TLC's workers and its Java heap; `suite.sh` runs the design's configurations side by side. `TLAPS_THREADS` and `Z3_MEMORY_MB` bound `prove.sh`'s concurrency and per-obligation solver memory.

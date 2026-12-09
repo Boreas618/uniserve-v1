@@ -1,0 +1,129 @@
+[tlc]
+workers = 32
+heap = "32g"
+
+[proof]
+threads = 48
+modules = [
+  "KvProof", "KvFrame", "KvStep1", "KvStep2", "KvStep3", "KvStep4", "KvStep5",
+  "KvStep6", "KvStep7", "KvStep8", "KvStep9", "KvStep10", "KvStep11", "KvStep12",
+  "KvStep", "KvProofP7", "KvSafeP7", "KvProofP4", "KvCopyP4", "KvCrossP4",
+  "SharedCapTailProof", "ResizeOrderProof", "ImportDedupProof",
+]
+
+[verus]
+log_name = "verus-buffer-pool.log"
+modules = ["buffer_pool"]
+
+[apalache]
+groups = 12
+
+[suite]
+default_parts = ["design", "mutations", "hazards", "validation", "addresses", "verus", "bidirectional"]
+
+[suite.parts.design]
+workers = 24
+configs = [
+  "MC_Core", "MC_Copies", "MC_Handoff", "MC_Trial", "MC_TrialTiers", "MC_Resize",
+  "MC_Tiers", "MC_Loss", "MC_LossCopies", "MC_Finality", "MC_FinalityCross",
+  "MC_Cross", "MC_HostParts", "MC_HostSplit", "MC_RegionMemory", "MC_CapTail",
+  "MC_ResizeOrder", "MC_ImportDedup",
+  { label = "MC_ArenaLeaseCarry", module = "MC_ArenaLease", config = "MC_ArenaLeaseCarry" },
+  { label = "MC_CapTailLive", module = "MC_CapTail", config = "MC_CapTailLive" },
+  { label = "MC_ResizeOrder FairSpec", module = "MC_ResizeOrder", live = true, live_properties = ["ResizeOrderFinality"] },
+  { label = "MC_ImportDedup FairSpec", module = "MC_ImportDedup", live = true, live_properties = ["ImportDedupFinality"] },
+]
+
+[suite.parts.mutations]
+workers = 24
+mutations = [
+  { module = "MC_Core", rules = "NoR1", expected = "NoLeak" },
+  { module = "MC_Core", rules = "NoR2", expected = "FreeUnheld" },
+  { module = "MC_Core", rules = "NoR3", expected = "WriteIsolation|ReadIsolation" },
+  { module = "MC_Core", rules = "NoR4", expected = "KeyStable" },
+  { module = "MC_Copies", rules = "NoR5", expected = "Exclusive|KeyStable" },
+  { module = "MC_Core", rules = "NoR6", expected = "WriteIsolation|SharedUnwritten" },
+  { module = "MC_Core", rules = "NoR7", expected = "KeyStable" },
+  { module = "MC_Trial", rules = "NoR8", expected = "TrialVisibility" },
+  { module = "MC_TrialTiers", rules = "NoR8", expected = "TrialVisibility" },
+  { module = "MC_Handoff", rules = "NoR9", expected = "TaskIsolation" },
+  { module = "MC_Tiers", rules = "NoR9", expected = "TaskIsolation" },
+  { module = "MC_Resize", rules = "NoR10", expected = "OneRegion" },
+  { module = "MC_Cross", rules = "NoR5", expected = "TaskIsolation" },
+  { module = "MC_HostParts", rules = "NoR11", expected = "CopiesPlaced" },
+  { module = "MC_HostSplit", rules = "NoR11", expected = "CopiesPlaced" },
+]
+
+[suite.parts.hazards]
+workers = 24
+hazards = [
+  { module = "MC_Handoff", hazards = "H1", expected = "TaskIsolation" },
+  { module = "MC_Handoff", hazards = "H15", expected = "TaskIsolation" },
+  { module = "MC_Handoff", hazards = "H16", expected = "TaskIsolation" },
+  { module = "MC_Copies", hazards = "H3", expected = "CopyIsolation" },
+  { module = "MC_Tiers", hazards = "H4", expected = "Exactness" },
+  { module = "MC_Copies", hazards = "H5", expected = "CopyIsolation|FreeUnheld" },
+  { module = "MC_Finality", hazards = "H6", expected = "TaskFinality" },
+  { module = "MC_Trial", hazards = "H7", expected = "WriteIsolation|ReadIsolation" },
+  { module = "MC_Core", hazards = "H8", expected = "WriteIsolation|ReadIsolation" },
+  { module = "MC_Core", hazards = "H10", expected = "WriteIsolation|SharedUnwritten" },
+  { module = "MC_Core", hazards = "H11", expected = "Exactness" },
+  { module = "MC_Core", hazards = "H12", expected = "NoLeak" },
+  { module = "MC_Finality", hazards = "H13", expected = "CopyFinality" },
+  { module = "MC_Cross", hazards = "H14", expected = "ReadIsolation" },
+  { module = "MC_CapTail", hazards = "UncappedSharedResizePastPeerMapped", expected = "ActiveWriterCapExact" },
+  { module = "MC_CapTail", hazards = "ReclaimBelowReach", expected = "TailReclaimSafe" },
+  { module = "MC_CapTail", hazards = "ReclaimRwBeforeRoUnpinned", expected = "TailReclaimSafe" },
+  { module = "MC_CapTail", hazards = "DeadlockedWriteArenaBound", expected = "TailReclaimSafe" },
+  { module = "MC_ResizeOrder", hazards = "UpcallBeforeResized", expected = "ResizeBeforeUpcall|ResizeOrderInv" },
+  { module = "MC_ImportDedup", hazards = "CrossSessionDedupLeak", expected = "SessionScopedImportDedup" },
+  { module = "MC_ImportDedup", hazards = "UnfinishedImportDedup", expected = "CompletedOnly" },
+  { module = "MC_ImportDedup", hazards = "LeakedImportDedupOnClose", expected = "SessionScopedImportDedup|NoLeakOnClose" },
+  { label = "MC_ArenaLeaseCarry StaleCarriedAfterLease", module = "MC_ArenaLease", config = "MC_ArenaLeaseCarry", hazards = "StaleCarriedAfterLease", expected = "NoStaleCarryReuse" },
+  { label = "MC_CapTailLive DeadlockedDrainedLenderCap", module = "MC_CapTail", config = "MC_CapTailLive", hazards = "DeadlockedDrainedLenderCap", expected = "DrainedLenderUnblocksSuccessor" },
+]
+
+[suite.parts.validation]
+workers = 24
+checks = [
+  { label = "MC_Core H12 CapacityIdentity", module = "MC_Core", hazards = "H12", only = "CapacityIdentity", expected = "CapacityIdentity" },
+  { label = "MC_Core NoR2 CapacityIdentity", module = "MC_Core", rules = "NoR2", only = "CapacityIdentity", expected = "CapacityIdentity" },
+  { label = "MC_Cross NoR3 CrossingsPlaced", module = "MC_Cross", rules = "NoR3", only = "CrossingsPlaced", expected = "CrossingsPlaced" },
+  { label = "MC_Cross NoR9 CrossingTaskIsolation", module = "MC_Cross", rules = "NoR9", only = "CrossingTaskIsolation", expected = "CrossingTaskIsolation" },
+  { label = "MC_HostSplit NoR5 CopiesPlaced", module = "MC_HostSplit", rules = "NoR5", only = "CopiesPlaced", expected = "CopiesPlaced" },
+  { label = "MC_Handoff NoR3 ImportsPlaced", module = "MC_Handoff", rules = "NoR3", only = "ImportsPlaced", expected = "ImportsPlaced" },
+  { label = "MC_ResizeOrder UpcallBeforeResized ResizeBeforeUpcall", module = "MC_ResizeOrder", hazards = "UpcallBeforeResized", only = "ResizeBeforeUpcall", expected = "ResizeBeforeUpcall" },
+  { label = "MC_ImportDedup LeakedImportDedupOnClose NoLeakOnClose", module = "MC_ImportDedup", hazards = "LeakedImportDedupOnClose", only = "NoLeakOnClose", expected = "NoLeakOnClose" },
+]
+witnesses = [
+  { module = "MC_ResizeOrder", names = ["NoGrowth", "NoRetryUpcall", "NoDelivered"] },
+  { module = "MC_ImportDedup", names = ["NoDedupReuse", "NoImportFail", "NoSessionClose", "NoTakeAdopt"] },
+]
+
+[suite.parts.liveness]
+workers = 32
+heap = "64g"
+live = true
+live_module = "KvFinality"
+live_spec = "LiveSpec"
+configs = [
+  { module = "MC_Finality", live_properties = ["CopyFinality", "TaskFinality", "ImportFinality"] },
+  { module = "MC_FinalityCross", live_properties = ["TaskFinality", "CrossingFinality"] },
+  { module = "MC_Tiers", live_properties = ["TaskFinality"] },
+  { module = "MC_TrialTiers", live_properties = ["TaskFinality"] },
+  { module = "MC_Handoff", live_properties = ["TaskFinality", "ImportFinality"] },
+  { module = "MC_Copies", live_properties = ["CopyFinality"] },
+  { module = "MC_LossCopies", live_properties = ["CopyFinality"] },
+  { module = "MC_HostParts", live_properties = ["CopyFinality"] },
+  { module = "MC_HostSplit", live_properties = ["CopyFinality"] },
+  { module = "MC_Loss", live_properties = ["TaskFinality"] },
+]
+
+[suite.parts.addresses]
+checks = [{ kind = "z3_unsat", label = "addresses", file = "proof/addresses.smt2", expected_count = 13 }]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "Verus core/src/buffer_pool/" }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "tlc->rust buffer-pool", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]

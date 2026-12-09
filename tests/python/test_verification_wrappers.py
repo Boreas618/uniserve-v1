@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import os
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -21,12 +20,8 @@ import pytest
 pytestmark = pytest.mark.unit
 
 ROOT = Path(__file__).resolve().parents[2]
-LAYERS = ROOT / "tools" / "ownership" / "layers.sh"
-RULES = ROOT / "tools" / "ownership" / "rules.py"
 VERUS_CORE = ROOT / "tools" / "verification" / "scripts" / "verus_core.sh"
-SLAB_VERIFY = (
-    ROOT / "tools" / "verification" / "slab-cells" / "scripts" / "verify.sh"
-)
+VERUS_RUNNER = ROOT / "tools" / "verification" / "scripts" / "verus.sh"
 STORAGE_TESTS = (
     ROOT / "tools" / "verification" / "device-storage" / "scripts" / "tests.sh"
 )
@@ -78,62 +73,6 @@ def _run(
         text=True,
         check=False,
     )
-
-
-# The crate layering check (`just verify-arch`).
-
-
-def test_layers_fail_when_cargo_cannot_read_a_graph(tmp_path: Path) -> None:
-    tools = _tools(tmp_path / "bin", cargo=FAILING)
-
-    result = _run([str(LAYERS), str(ROOT)], tools, tmp_path)
-
-    assert result.returncode != 0
-    assert "cannot read the dependency graph" in result.stderr
-    assert "ok" not in result.stdout
-
-
-def test_layers_fail_on_a_graph_of_another_crate(tmp_path: Path) -> None:
-    # cargo exits zero but prints nothing: no graph of the crate was read.
-    tools = _tools(tmp_path / "bin", cargo="#!/bin/sh\nexit 0\n")
-
-    result = _run([str(LAYERS), str(ROOT)], tools, tmp_path)
-
-    assert result.returncode != 0
-    assert "does not start at" in result.stderr
-    assert "ok" not in result.stdout
-
-
-def test_layers_hold_on_clean_graphs_and_fail_on_a_forbidden_edge(
-    tmp_path: Path,
-) -> None:
-    tools = _tools(tmp_path / "bin", cargo=TREE)
-
-    clean = _run([str(LAYERS), str(ROOT)], tools, tmp_path)
-    forbidden = _run(
-        [str(LAYERS), str(ROOT)],
-        tools,
-        tmp_path,
-        EDGE_FROM="engine",
-        EDGE_TO="daemon",
-    )
-
-    assert clean.returncode == 0, clean.stderr
-    assert "all crate layer boundaries hold" in clean.stdout
-    assert forbidden.returncode != 0
-    assert "engine depends on daemon" in forbidden.stderr
-
-
-# The layer rules (`just rules`).
-
-
-def test_rules_fail_when_cargo_metadata_fails(tmp_path: Path) -> None:
-    tools = _tools(tmp_path / "bin", cargo=FAILING)
-
-    result = _run([sys.executable, "-I", str(RULES)], tools, tmp_path)
-
-    assert result.returncode != 0
-    assert "ok" not in result.stdout
 
 
 # The in-place Verus proof of the core (`just verus-core`).
@@ -287,7 +226,7 @@ def test_slab_cells_verify_requires_verified_results_without_errors(
     tools = _tools(tmp_path / "bin", verus=_verus(results, ran))
 
     result = _run(
-        [str(SLAB_VERIFY)],
+        [str(VERUS_RUNNER), "slab-cells"],
         tools,
         tmp_path,
         VERUS=str(tools / "verus"),

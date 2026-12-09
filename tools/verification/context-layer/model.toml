@@ -1,0 +1,118 @@
+[tlc]
+workers = 32
+heap = "32g"
+
+[proof]
+threads = 16
+stretch = 6
+z3_memory_mb = 8192
+z3_seconds = 180
+smt_logic = "ALL"
+modules = ["ContextProof", "ContextStep1", "ContextStep2", "ContextStep3", "ContextStep"]
+
+[verus]
+log_name = "verus-contexts.log"
+modules = [
+  "contexts::types", "contexts::keys", "contexts::spec", "contexts::safety",
+  "contexts::machine", "contexts::ops_basic", "contexts::ops_admit",
+  "contexts::ops_reserve", "contexts::ops_forward", "contexts::ops_commit",
+  "contexts::ops_commit::catalogue", "contexts::ops_commit::preservation",
+  "contexts::ops_fault", "contexts::ops_move", "contexts::ops_tier",
+]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "verus", "trace", "bidirectional"]
+
+[suite.parts.design]
+configs = [
+  { module = "MC_Text", workers = 24, heap = "48g" },
+  { module = "MC_Hybrid", workers = 24, heap = "48g" },
+  { module = "MC_Window", workers = 12, heap = "24g" },
+  { module = "MC_Content", workers = 4, heap = "8g" },
+  { module = "MC_Handoff", workers = 12, heap = "24g" },
+  { module = "MC_Groups", workers = 24, heap = "48g" },
+  { module = "MC_Mtp", workers = 12, heap = "24g" },
+  { module = "MC_MtpLong", workers = 8, heap = "16g" },
+  { module = "MC_Tenants", workers = 8, heap = "16g" },
+  { module = "MC_Replace", workers = 8, heap = "16g" },
+  { module = "MC_GroupFault", workers = 12, heap = "24g" },
+  { module = "MC_Tier", workers = 8, heap = "16g" },
+  { module = "MC_Disagg", workers = 8, heap = "16g" },
+  { module = "MC_SkipReading", workers = 8, heap = "16g" },
+  { module = "MC_NoWrite", workers = 8, heap = "16g" },
+  { module = "MC_Tail", workers = 16, heap = "32g" },
+  { module = "MC_Snapshots", workers = 16, heap = "32g" },
+]
+
+[suite.parts.hazards]
+workers = 4
+heap = "8g"
+hazards = [
+  { module = "MC_Text", hazards = "CommitAll", expected = "Coherent" },
+  { module = "MC_Hybrid", hazards = "KeepLive", expected = "Coherent" },
+  { module = "MC_Hybrid", hazards = "SnapshotDraft", expected = "Snapshotted" },
+  { module = "MC_Snapshots", hazards = "SnapshotsHeld", expected = "OneSnapshot" },
+  { module = "MC_Text", hazards = "ReclaimHeld", expected = "Retained|Isolated|Coherent" },
+  { module = "MC_Window", hazards = "WindowEarly", expected = "Retained" },
+  { module = "MC_Hybrid", hazards = "MapDeepest", expected = "Retained|Coherent" },
+  { module = "MC_Hybrid", hazards = "FaultKeep", expected = "Coherent" },
+  { module = "MC_Text", hazards = "Versionless", expected = "Keyed|Coherent" },
+  { module = "MC_Text", hazards = "PreemptStep", expected = "Isolated|Coherent" },
+  { module = "MC_Handoff", hazards = "MoveAppended", expected = "HandoffKeeps" },
+  { module = "MC_Text", hazards = "FaultReleases", expected = "FaultKeeps" },
+  { module = "MC_Text", hazards = "ReserveLanded", expected = "Reserved|Isolated" },
+  { module = "MC_Text", hazards = "DiscardKeeps", expected = "Released" },
+  { module = "MC_Text", hazards = "ForwardUnplaced", expected = "Placement" },
+  { module = "MC_Hybrid", hazards = "WithdrawRan", expected = "Coherent" },
+  { module = "MC_Hybrid", hazards = "ShortPlaced", expected = "Coherent" },
+  { module = "MC_Mtp", hazards = "ForgetRunning", expected = "Released" },
+  { module = "MC_Mtp", hazards = "AheadUnreserved", expected = "Reserved|Isolated" },
+  { module = "MC_Mtp", hazards = "AheadKept", expected = "Released" },
+  { module = "MC_Mtp", hazards = "KeyShort", expected = "Coherent|Keyed" },
+  { module = "MC_Mtp", hazards = "ShortReleasesUnplaced", expected = "ShortReleasesHeld" },
+  { module = "MC_Mtp", hazards = "WithdrawReleasesUnplaced", expected = "WithdrawReleasesHeld" },
+  { module = "MC_MtpLong", hazards = "CommitReleasesUnplaced", expected = "CommitReleasesHeld" },
+  { module = "MC_MtpLong", hazards = "DiscardReleasesUnplaced", expected = "DiscardReleasesHeld" },
+  { module = "MC_Text", hazards = "KeepFilled", expected = "Filled" },
+  { module = "MC_Window", hazards = "WindowLate", expected = "Windowed" },
+  { module = "MC_Tenants", hazards = "Saltless", expected = "SaltIsolated" },
+  { module = "MC_Replace", hazards = "ReplaceInFlight", expected = "Released" },
+  { module = "MC_Replace", hazards = "Versionless", expected = "Keyed|Coherent" },
+  { module = "MC_Tier", hazards = "LoadUncompleted", expected = "Coherent|Isolated" },
+  { module = "MC_Tier", hazards = "TierPartial", expected = "Isolated|Coherent|Retained" },
+  { module = "MC_Disagg", hazards = "ImportStated", expected = "Snapshotted|Keyed" },
+  { module = "MC_NoWrite", hazards = "PublishNoWrite", expected = "WriteAround" },
+  { module = "MC_Tail", hazards = "TailHeld", expected = "Isolated|TailPrivate|Coherent" },
+  { module = "MC_Tail", hazards = "TailAhead", expected = "Published" },
+]
+
+[suite.parts.witnesses]
+workers = 4
+heap = "8g"
+witnesses = [
+  { module = "MC_Text", names = ["NoHit", "NoRejected", "NoDone", "NoDeduplicated", "NoReclaimed", "NoReplaced", "NoFaultCommit", "NoOverlapped", "NoBehind", "NoLandedBehind", "NoDiscarded", "NoWithdrawn", "NoShort", "NoLearned"] },
+  { module = "MC_Hybrid", names = ["NoSnapshotHit", "NoFaultCommit", "NoDraftBoundary"] },
+  { module = "MC_Snapshots", names = ["NoSnapshotReleased", "NoSnapshotHit"] },
+  { module = "MC_Window", names = ["NoWindow", "NoHit"] },
+  { module = "MC_Content", names = ["NoHit"] },
+  { module = "MC_Handoff", names = ["NoMovedCommit"] },
+  { module = "MC_Groups", names = ["NoMovedCommit", "NoLearned"] },
+  { module = "MC_Mtp", names = ["NoHit", "NoRejected", "NoReused"] },
+  { module = "MC_Tenants", names = ["NoHit", "NoSnapshotHit", "NoReused"] },
+  { module = "MC_Replace", names = ["NoReplaced", "NoReplacedAdmitted", "NoHit", "NoSnapshotHit"] },
+  { module = "MC_GroupFault", names = ["NoFaultSpared", "NoFaultCommit"] },
+  { module = "MC_Tier", names = ["NoStored", "NoDemoted", "NoLoaded", "NoTierHit", "NoTierLearned", "NoSnapshotHit"] },
+  { module = "MC_Disagg", names = ["NoImported", "NoImportCommit", "NoImportLost", "NoHit", "NoSnapshotHit"] },
+  { module = "MC_SkipReading", names = ["NoSkipped", "NoDeduplicated", "NoHit"] },
+  { module = "MC_NoWrite", names = ["NoUnwritten", "NoHit", "NoSnapshotHit"] },
+  { module = "MC_Tail", names = ["NoTail", "NoTailHit", "NoHit"] },
+]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "Verus core/src/contexts/" }]
+
+[suite.parts.trace]
+checks = [{ kind = "cmd", label = "rust->tlc context-layer", argv = ["{PYTHON}", "./trace.py"] }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "tlc->rust context-layer", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]

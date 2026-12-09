@@ -459,15 +459,17 @@ async fn execute_load(
 
     // One client, an unbounded pool: the only client-side limit on requests in
     // flight is the load's max_concurrency. An idle connection is dropped after
-    // 2 s, before the servers measured close theirs (uvicorn's keep-alive of 5 s
-    // in vLLM and SGLang): a request sent on a connection the server is closing
-    // meets a reset that no server caused. The client sets no TCP user timeout
+    // `point.load.pool_idle_timeout_s` (default 2 s, below server keep-alive
+    // windows so requests are not sent on a connection the server is closing;
+    // `0.0` disables idle pooling). The client sets no TCP user timeout
     // (reqwest's default aborts a connection whose sent bytes stay unacknowledged
     // for 30 s): a server that is slow to read a large request body under a burst
     // has not failed the request, which only the point's `request_timeout_s` bounds.
+    let pool_idle = (point.load.pool_idle_timeout_s > 0.0)
+        .then(|| Duration::from_secs_f64(point.load.pool_idle_timeout_s));
     let builder = reqwest::Client::builder()
         .pool_max_idle_per_host(usize::MAX)
-        .pool_idle_timeout(Duration::from_secs(2));
+        .pool_idle_timeout(pool_idle);
     #[cfg(target_os = "linux")]
     let builder = builder.tcp_user_timeout(None);
     let client = builder.build()?;
@@ -626,7 +628,10 @@ async fn execute_load(
 
     // Sampling spans the excluded requests and the measured window, narrowed to
     // the GPUs the deployment selected when known.
-    let mut sampler = telemetry::GpuSampler::start(launch_gpu_selectors(&target.launch));
+    let mut sampler = telemetry::GpuSampler::start(
+        launch_gpu_selectors(&target.launch),
+        Duration::from_secs_f64(point.load.gpu_interval_s),
+    );
     let mut arrivals = Random::numpy(u32::try_from(point.load.seed).context("a 32-bit load seed")?);
     let measurement: Result<load::Measurement> = async {
         let mut warmup_corpus = prepared.warmup_rows.clone();
@@ -788,7 +793,12 @@ async fn finalize_run(
             return Err(error);
         }
     };
-    let server_version = version(&client, &prepared.origins[0]).await;
+    let server_version = version(
+        &client,
+        &prepared.origins[0],
+        Duration::from_secs_f64(point.load.version_timeout_s),
+    )
+    .await;
 
     // A request a cancel change disconnected is the change's doing: counted
     // apart, left out of the metrics and the validation.
@@ -1030,10 +1040,10 @@ fn launch_gpus(launch: &Value) -> Option<Vec<u32>> {
 }
 
 /// The server's `GET /version` object, when it serves one.
-async fn version(client: &reqwest::Client, base_url: &str) -> Option<Value> {
+async fn version(client: &reqwest::Client, base_url: &str, timeout: Duration) -> Option<Value> {
     let response = client
         .get(format!("{}/version", base_url.trim_end_matches('/')))
-        .timeout(Duration::from_secs(15))
+        .timeout(timeout)
         .send()
         .await
         .ok()?;

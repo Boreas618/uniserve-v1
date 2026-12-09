@@ -42,28 +42,28 @@ The tools are TLC (`tla2tools.jar`, the build `TLA_TOOLS` holds, resolved via `$
 ## Running the checks
 
 ```bash
-tools/verification/convergence/scripts/suite.sh                     # every part
-tools/verification/convergence/scripts/suite.sh hazards witnesses   # the quick TLC parts
-tools/verification/convergence/scripts/tlc.sh MC_Epoch
-HAZARDS=RetireEarly tools/verification/convergence/scripts/tlc.sh MC_Epoch
-ONLY="NoKeepRead" tools/verification/convergence/scripts/tlc.sh MC_Epoch
+tools/verification/scripts/suite.sh convergence                     # every part
+tools/verification/scripts/suite.sh convergence hazards witnesses   # the quick TLC parts
+tools/verification/scripts/tlc.sh convergence MC_Epoch
+HAZARDS=RetireEarly tools/verification/scripts/tlc.sh convergence MC_Epoch
+ONLY="NoKeepRead" tools/verification/scripts/tlc.sh convergence MC_Epoch
 
 # TLAPS proofs of C1 (RevisionsProof), E1, E2 and E4 (ActionProperties), E3 (ConvergenceTypeInvariant), C2's engine part (StreamInvariant) and daemon rollback part (RollbackInvariant), and C4 (RouteInvariant, RoutedStartedProof).
 TLAPS_THREADS=8 TLAPS_STRETCH=2 Z3_MEMORY_MB=8000 Z3_SECONDS=15 \
-    tools/verification/convergence/scripts/prove.sh
+    tools/verification/scripts/prove.sh convergence
 
 # The daemon passes regenerated after a change to Updater.tla or its typing pass, parsed, and one
 # module proved with its memory capped (CAP_GB, default 160; logs under TLAPS_LOGS).
 python3 tools/verification/convergence/proof/gen/generate.py
 tools/verification/scripts/sany.sh convergence RouteInvariant RollbackInvariant
-THREADS=16 STRETCH=4 tools/verification/convergence/scripts/prove-capped.sh RouteInvariant
+THREADS=16 STRETCH=4 tools/verification/scripts/prove.sh convergence --capped RouteInvariant
 
 # Verus proof of core/src/updater/ in place.
-VERUS_THREADS=16 tools/verification/convergence/scripts/verus.sh
+VERUS_THREADS=16 tools/verification/scripts/verus.sh convergence
 
 # The shipped machine through TLC behaviours, and the Rust-side hazards. Both compile the core
 # against the Verus libraries a build of `hlse-core` left in `$CARGO_TARGET_DIR/debug/deps`.
-tools/verification/convergence/scripts/suite.sh bidirectional rust-hazards
+tools/verification/scripts/suite.sh convergence bidirectional rust-hazards
 
 # The implementation against the model.
 CONVERGENCE_TRANSITIONS=artifacts/verification/convergence/enumeration \

@@ -307,8 +307,8 @@ tlc_run() {
             spec=$logs/${module}Live.tla
         fi
         # The configuration's own properties stay, each named once beside the added ones.
-        awk -v added="${TLC_LIVE_PROPERTIES:-}" '
-            /^SPECIFICATION/ { print "SPECIFICATION FairSpec"; next }
+        awk -v added="${TLC_LIVE_PROPERTIES:-}" -v spec="${TLC_LIVE_SPEC:-FairSpec}" '
+            /^SPECIFICATION/ { print "SPECIFICATION " spec; next }
             /^SYMMETRY/ { next }
             /^PROPERTIES/ { section = 1; for (i = 2; i <= NF; i++) keep($i); next }
             section && /^[ \t]/ { for (i = 1; i <= NF; i++) keep($i); next }
@@ -372,15 +372,15 @@ tlc_run() {
     return $status
 }
 
-# Runs `./tlc.sh CONFIG [ARGUMENT...]` (the model's runner, in the working directory) and appends
-# to RESULTS one line saying whether it ended as EXPECTED: `none` for a complete search without a
-# violation, else a pattern (`grep -Ex`) of property names one of which is reported violated, where
-# `Temporal` stands for a violation of temporal properties TLC does not name.
-#   tlc_expect RESULTS LABEL CONFIG EXPECTED [ARGUMENT...]
+# Runs `tlc.sh MODEL CONFIG [ARGUMENT...]` and appends to RESULTS one line saying whether
+# it ended as EXPECTED: `none` for a complete search without a violation, else a pattern
+# (`grep -Ex`) of property names one of which is reported violated, where `Temporal` stands
+# for a violation of temporal properties TLC does not name.
+#   tlc_expect MODEL RESULTS LABEL CONFIG EXPECTED [ARGUMENT...]
 tlc_expect() {
-    local results=$1 label=$2 config=$3 expected=$4 output violated
-    shift 4
-    output=$(./tlc.sh "$config" "$@" 2>&1)
+    local model=$1 results=$2 label=$3 config=$4 expected=$5 output violated
+    shift 5
+    output=$("$VERIFICATION_SCRIPTS/tlc.sh" "$model" "$config" "$@" 2>&1)
     violated=$(sed -nE 's/^Error: (Invariant|Temporal property|Action property) (.*) (is|was) violated.*/\2/p' <<<"$output" | head -1)
     if [[ -z $violated ]] && grep -q '^Error: Temporal properties were violated' <<<"$output"; then
         violated=Temporal

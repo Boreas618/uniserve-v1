@@ -3,7 +3,7 @@
 (* Formal model of host-tier `copy_budget` store pacing, deferred eviction *)
 (* behind in-flight stores (`behind_stores`), and coalesced carrier        *)
 (* batches (`pending_carriers`) in the serving scheduler driver            *)
-(* (`backends/engine/src/scheduler/serving/tier.rs`: `Scheduler::store`,        *)
+(* (`backends/engine/src/scheduler/serving/tier/mod.rs`: `Scheduler::store`,        *)
 (* `Scheduler::flush_stores`, `Scheduler::stored`, `Scheduler::reclaimed`; *)
 (* `backends/engine/src/scheduler/mod.rs`: `Scheduler::step`).             *)
 (*                                                                         *)

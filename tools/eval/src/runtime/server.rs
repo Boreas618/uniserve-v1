@@ -26,11 +26,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::spec::{Launch, Server};
 
@@ -42,16 +42,92 @@ const STOP_GRACE: Duration = Duration::from_secs(60);
 /// joins promptly without leaking a thread blocked for `Duration::MAX`.
 const READY_POLL: Duration = Duration::from_millis(200);
 
-/// Bounded background reader for a process's `--ready-fd` pipe.
+/// Initial and maximum retry backoff when probing a non-`ready_fd` TCP/HTTP listener.
+const TCP_PROBE_INITIAL_BACKOFF: Duration = Duration::from_millis(20);
+const TCP_PROBE_MAX_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Event-driven exit watcher for one child process backed by Linux `pidfd_open(2)`
+/// and [`service::Cancel`]; dropping the watcher wakes and ends the kernel `poll(2)`
+/// immediately without leaking a blocking thread.
+struct PidExitWatch {
+    _cancel: service::Cancel,
+    rx: oneshot::Receiver<()>,
+}
+
+impl PidExitWatch {
+    fn spawn(pid: u32) -> Option<Self> {
+        let fd = service::pidfd_open(pid).ok()?;
+        let (cancel, cancellation) = service::Cancel::new().ok()?;
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let mut fds = [service::readable_fd(fd.as_raw_fd()), cancellation.poll_fd()];
+            while !cancellation.is_cancelled() {
+                if service::pidfd_exited(fd.as_fd()) {
+                    let _ = tx.send(());
+                    return;
+                }
+                if service::wait_until(&mut fds, None).is_err() {
+                    return;
+                }
+            }
+        });
+        Some(Self {
+            _cancel: cancel,
+            rx,
+        })
+    }
+}
+
+/// Waits for `watch` to report process exit, or pends forever when `None`.
+async fn wait_pid_watch(watch: Option<&mut PidExitWatch>) {
+    match watch {
+        Some(watcher) => {
+            let _ = (&mut watcher.rx).await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Waits until every `pidfd` in `fds` reports process exit (`POLLIN`) or `deadline`
+/// elapses, using a single event-driven kernel `poll(2)` loop (zero polling sleeps).
+async fn wait_all_pidfds(mut fds: Vec<OwnedFd>, deadline: Instant) -> bool {
+    if fds.is_empty() {
+        return true;
+    }
+    tokio::task::spawn_blocking(move || {
+        while !fds.is_empty() {
+            fds.retain(|fd| !service::pidfd_exited(fd.as_fd()));
+            if fds.is_empty() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let mut pollfds: Vec<libc::pollfd> = fds
+                .iter()
+                .map(|fd| service::readable_fd(fd.as_raw_fd()))
+                .collect();
+            if service::wait_until(&mut pollfds, Some(deadline)).is_err() {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Bounded background reader for a process's `--ready-fd` pipe delivering records
+/// over an async Tokio channel so `Deployment::ready` wakes immediately on arrival.
 struct ReadyStream {
-    receiver: mpsc::Receiver<Result<Record, String>>,
+    receiver: mpsc::UnboundedReceiver<Result<Record, String>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ReadyStream {
     fn spawn(read: OwnedFd) -> Result<Self> {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
@@ -179,68 +255,8 @@ impl Process {
         }
     }
 
-    /// Ready: a process that reports readiness records has reported that it
-    /// serves; any other's listener accepts a connection and, when the profile
-    /// names a readiness path, that path responds 200 (a server that listens
-    /// before it can serve responds to an error status there until it can).
-    ///
-    /// # Errors
-    ///
-    /// Immediately when a `ready_fd` process closes its readiness pipe or sends
-    /// a malformed record before reporting `serving`.
-    async fn ready(&mut self, client: &reqwest::Client) -> Result<bool> {
-        if self.records.is_some() {
-            loop {
-                let recv = self
-                    .records
-                    .as_ref()
-                    .map(|stream| stream.receiver.try_recv());
-                match recv {
-                    Some(Ok(Ok(record))) => {
-                        if record.state == service::State::Serving {
-                            self.admin = record
-                                .endpoints
-                                .admin
-                                .as_ref()
-                                .and_then(|endpoint| endpoint.path())
-                                .map(Path::to_path_buf);
-                            self.client = record
-                                .endpoints
-                                .client
-                                .as_ref()
-                                .and_then(|endpoint| origin(endpoint, &self.profile.host));
-                            self.finish_ready_reader().await;
-                            return Ok(true);
-                        }
-                    }
-                    Some(Ok(Err(error))) => {
-                        self.finish_ready_reader().await;
-                        bail!(
-                            "reading readiness record failed ({error}); see {}",
-                            self.log.display()
-                        );
-                    }
-                    Some(Err(mpsc::TryRecvError::Empty)) => return Ok(false),
-                    Some(Err(mpsc::TryRecvError::Disconnected)) | None => {
-                        self.finish_ready_reader().await;
-                        if let Some(status) = self.poll_exit() {
-                            bail!(
-                                "server exited with {status} before serving; see {}",
-                                self.log.display()
-                            );
-                        }
-                        bail!(
-                            "server closed its readiness descriptor before serving; see {}",
-                            self.log.display()
-                        );
-                    }
-                }
-            }
-        }
-        if self.profile.ready_fd {
-            // Its serving record was read before.
-            return Ok(true);
-        }
+    /// Probes a non-`ready_fd` server's TCP listener and optional HTTP readiness path.
+    async fn probe_tcp_ready(&self, client: &reqwest::Client) -> bool {
         let address = format!("{}:{}", self.profile.host, self.profile.port);
         let connected = tokio::time::timeout(
             Duration::from_secs(1),
@@ -248,19 +264,176 @@ impl Process {
         )
         .await;
         if !matches!(connected, Ok(Ok(_))) {
-            return Ok(false);
+            return false;
         }
         let Some(path) = &self.profile.ready_path else {
-            return Ok(true);
+            return true;
         };
-        Ok(matches!(
+        matches!(
             client
                 .get(format!("http://{address}{path}"))
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await,
             Ok(response) if response.status().as_u16() == 200
-        ))
+        )
+    }
+
+    /// Waits until this process is ready or exits, bounded by `deadline`.
+    ///
+    /// For `ready_fd` processes this is purely event-driven (`tokio::select!` on the
+    /// readiness channel and the child's `pidfd`); for TCP/HTTP-only processes it races
+    /// listener probes and bounded exponential retry backoff against the child's `pidfd`.
+    async fn wait_ready(
+        &mut self,
+        client: &reqwest::Client,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<()> {
+        let mut exit_watch = self
+            .child
+            .as_ref()
+            .and_then(|child| PidExitWatch::spawn(child.id()));
+        if self.exited() {
+            let code = self.exit_status;
+            bail!(
+                "server exited with {}; see {}",
+                code.map_or("an unknown status".into(), |status| status.to_string()),
+                self.log.display()
+            );
+        }
+
+        if self.profile.ready_fd {
+            if self.records.is_none() {
+                return Ok(());
+            }
+            let result = tokio::time::timeout_at(deadline, async {
+                loop {
+                    let next = {
+                        let Some(records) = self.records.as_mut() else {
+                            return Ok(());
+                        };
+                        tokio::select! {
+                            biased;
+                            item = records.receiver.recv() => Some(item),
+                            () = wait_pid_watch(exit_watch.as_mut()) => None,
+                        }
+                    };
+                    match next {
+                        Some(Some(Ok(record))) => {
+                            if record.state == service::State::Serving {
+                                self.admin = record
+                                    .endpoints
+                                    .admin
+                                    .as_ref()
+                                    .and_then(|endpoint| endpoint.path())
+                                    .map(Path::to_path_buf);
+                                self.client = record
+                                    .endpoints
+                                    .client
+                                    .as_ref()
+                                    .and_then(|endpoint| origin(endpoint, &self.profile.host));
+                                self.finish_ready_reader().await;
+                                self.startup_s =
+                                    self.started.map(|started| started.elapsed().as_secs_f64());
+                                return Ok(());
+                            }
+                        }
+                        Some(Some(Err(error))) => {
+                            self.finish_ready_reader().await;
+                            bail!(
+                                "reading readiness record failed ({error}); see {}",
+                                self.log.display()
+                            );
+                        }
+                        Some(None) => {
+                            self.finish_ready_reader().await;
+                            if let Some(status) = self.poll_exit() {
+                                bail!(
+                                    "server exited with {status} before serving; see {}",
+                                    self.log.display()
+                                );
+                            }
+                            bail!(
+                                "server closed its readiness descriptor before serving; see {}",
+                                self.log.display()
+                            );
+                        }
+                        None => {
+                            self.finish_ready_reader().await;
+                            let code = self.poll_exit();
+                            bail!(
+                                "server exited with {} before serving; see {}",
+                                code.map_or("an unknown status".into(), |status| status
+                                    .to_string()),
+                                self.log.display()
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
+            return match result {
+                Ok(inner) => inner,
+                Err(_) => bail!(
+                    "server was not ready on {}:{} within {}s",
+                    self.profile.host,
+                    self.profile.port,
+                    timeout.as_secs_f64()
+                ),
+            };
+        }
+
+        let mut backoff = TCP_PROBE_INITIAL_BACKOFF;
+        let result = tokio::time::timeout_at(deadline, async {
+            loop {
+                let probe = tokio::select! {
+                    biased;
+                    ready = self.probe_tcp_ready(client) => Some(ready),
+                    () = wait_pid_watch(exit_watch.as_mut()) => None,
+                };
+                match probe {
+                    Some(true) => {
+                        self.startup_s =
+                            self.started.map(|started| started.elapsed().as_secs_f64());
+                        return Ok(());
+                    }
+                    None => {
+                        let code = self.poll_exit();
+                        bail!(
+                            "server exited with {}; see {}",
+                            code.map_or("an unknown status".into(), |status| status.to_string()),
+                            self.log.display()
+                        );
+                    }
+                    Some(false) => {}
+                }
+                let exited = tokio::select! {
+                    biased;
+                    () = wait_pid_watch(exit_watch.as_mut()) => true,
+                    () = tokio::time::sleep(backoff) => false,
+                };
+                if exited {
+                    let code = self.poll_exit();
+                    bail!(
+                        "server exited with {}; see {}",
+                        code.map_or("an unknown status".into(), |status| status.to_string()),
+                        self.log.display()
+                    );
+                }
+                backoff = (backoff * 2).min(TCP_PROBE_MAX_BACKOFF);
+            }
+        })
+        .await;
+        match result {
+            Ok(inner) => inner,
+            Err(_) => bail!(
+                "server was not ready on {}:{} within {}s",
+                self.profile.host,
+                self.profile.port,
+                timeout.as_secs_f64()
+            ),
+        }
     }
 
     fn poll_exit(&mut self) -> Option<ExitStatus> {
@@ -279,33 +452,69 @@ impl Process {
         self.poll_exit().is_some()
     }
 
-    /// Stops every process group in the process's session asynchronously:
-    /// SIGTERM, then SIGKILL to what remains after the grace period.
+    /// Stops every process group in the process's session asynchronously using
+    /// event-driven Linux `pidfd` waits: SIGTERM, then SIGKILL to what remains
+    /// after [`STOP_GRACE`]. The leader stays unreaped until every session member
+    /// has exited (or SIGKILL is sent) so its session ID cannot be recycled.
     async fn stop_async(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let leader = child.id() as libc::pid_t;
-            let mut reaped = self.exit_status.is_some();
-            if !reaped {
-                service::session::signal(leader, libc::SIGTERM);
+            let leader_u32 = child.id();
+            let leader = leader_u32 as libc::pid_t;
+            if self.exit_status.is_none() {
+                let leader_fd = service::pidfd_open(leader_u32).ok();
+                let initial_members = service::session::members(leader);
+                let mut fds: Vec<OwnedFd> = initial_members
+                    .iter()
+                    .filter_map(|member| {
+                        u32::try_from(member.pid)
+                            .ok()
+                            .and_then(|pid| service::pidfd_open(pid).ok())
+                    })
+                    .collect();
+                if let Some(fd) = leader_fd {
+                    fds.push(fd);
+                }
+                service::session::signal_groups(leader, &initial_members, libc::SIGTERM);
+
                 let deadline = Instant::now() + STOP_GRACE;
-                loop {
-                    if !reaped && let Ok(Some(status)) = child.try_wait() {
-                        self.exit_status = Some(status);
-                        reaped = true;
-                    }
-                    if reaped && service::session::members(leader).is_empty() {
+                let mut graceful = wait_all_pidfds(fds, deadline).await;
+                while graceful {
+                    let remaining = service::session::members(leader);
+                    if remaining.is_empty() {
                         break;
                     }
-                    if Instant::now() >= deadline {
-                        break;
+                    let next_fds: Vec<OwnedFd> = remaining
+                        .iter()
+                        .filter_map(|member| {
+                            u32::try_from(member.pid)
+                                .ok()
+                                .and_then(|pid| service::pidfd_open(pid).ok())
+                        })
+                        .collect();
+                    service::session::signal_groups(leader, &remaining, libc::SIGTERM);
+                    if next_fds.is_empty() {
+                        tokio::task::yield_now().await;
+                    } else {
+                        graceful = wait_all_pidfds(next_fds, deadline).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                if !reaped || !service::session::members(leader).is_empty() {
-                    service::session::signal(leader, libc::SIGKILL);
+
+                if !graceful || !service::session::members(leader).is_empty() {
+                    let remaining = service::session::members(leader);
+                    let kill_fds: Vec<OwnedFd> = remaining
+                        .iter()
+                        .filter_map(|member| {
+                            u32::try_from(member.pid)
+                                .ok()
+                                .and_then(|pid| service::pidfd_open(pid).ok())
+                        })
+                        .collect();
+                    service::session::signal_groups(leader, &remaining, libc::SIGKILL);
+                    let _ = wait_all_pidfds(kill_fds, Instant::now() + STOP_GRACE).await;
                 }
-                if !reaped {
-                    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
+
+                if let Ok(Ok(status)) = tokio::task::spawn_blocking(move || child.wait()).await {
+                    self.exit_status = Some(status);
                 }
             }
         }
@@ -405,34 +614,13 @@ impl Deployment {
             process.start()?;
         }
         let client = reqwest::Client::new();
-        let deadline = Instant::now() + timeout;
-        for process in &mut self.processes {
-            loop {
-                if process.exited() {
-                    let code = process.exit_status;
-                    bail!(
-                        "server exited with {}; see {}",
-                        code.map_or("an unknown status".into(), |status| status.to_string()),
-                        process.log.display()
-                    );
-                }
-                if process.ready(&client).await? {
-                    process.startup_s = process
-                        .started
-                        .map(|started| started.elapsed().as_secs_f64());
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    bail!(
-                        "server was not ready on {}:{} within {}s",
-                        process.profile.host,
-                        process.profile.port,
-                        timeout.as_secs_f64()
-                    );
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        futures::future::try_join_all(
+            self.processes
+                .iter_mut()
+                .map(|process| process.wait_ready(&client, deadline, timeout)),
+        )
+        .await?;
         Ok(())
     }
 
@@ -706,24 +894,35 @@ fn alive(pid: u32) -> bool {
     stat(pid).is_some_and(|(_, _, _, state)| !matches!(state, 'Z' | 'X'))
 }
 
-/// Stops every remaining process owned by `runtime_dir` asynchronously:
-/// SIGTERM, then SIGKILL to any process still running after [`STOP_GRACE`].
+/// Stops every remaining process owned by `runtime_dir` asynchronously using
+/// event-driven Linux `pidfd` waits: SIGTERM, then SIGKILL to any process still
+/// running after [`STOP_GRACE`].
 async fn stop_runtime_processes_async(runtime_dir: &Path) -> Result<()> {
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        let mut pids = runtime_pids(runtime_dir);
-        if pids.is_empty() {
-            return Ok(());
-        }
-        for &pid in &pids {
-            let _ = super::load::send_signal(pid, signal);
-        }
         let deadline = Instant::now() + STOP_GRACE;
-        while !pids.is_empty() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            pids.retain(|pid| alive(*pid));
-        }
-        if pids.is_empty() {
-            return Ok(());
+        loop {
+            let pids = runtime_pids(runtime_dir);
+            if pids.is_empty() {
+                return Ok(());
+            }
+            // Open pidfds before signalling so processes cannot exit unseen
+            // or recycle their PIDs before wait registration.
+            let fds: Vec<OwnedFd> = pids
+                .iter()
+                .copied()
+                .filter_map(|pid| service::pidfd_open(pid).ok())
+                .collect();
+            for &pid in &pids {
+                let _ = super::load::send_signal(pid, signal);
+            }
+            if fds.is_empty() {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            } else if !wait_all_pidfds(fds, deadline).await {
+                break;
+            }
         }
     }
     let remaining = runtime_pids(runtime_dir);
@@ -734,4 +933,52 @@ async fn stop_runtime_processes_async(runtime_dir: &Path) -> Result<()> {
         "deployment processes {remaining:?} of {} did not exit after SIGKILL",
         runtime_dir.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[tokio::test]
+    async fn early_exit_fails_startup_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server {
+            name: "exiting".to_owned(),
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "exit 7".to_owned()],
+            published_command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "exit 7".to_owned()],
+            host: "127.0.0.1".to_owned(),
+            port: 1,
+            environment: BTreeMap::new(),
+            published: BTreeSet::new(),
+            replicas: Vec::new(),
+            ready_path: None,
+            ready_fd: true,
+        };
+        let launch = Launch {
+            command: server.command.clone(),
+            published_command: server.published_command.clone(),
+            working_directory: dir.path().to_path_buf(),
+            environment: BTreeMap::new(),
+            inherited: BTreeMap::new(),
+            published: BTreeSet::new(),
+        };
+        let log = dir.path().join("server.log");
+        let start = Instant::now();
+        let err = match Deployment::start(vec![(server, launch, log)], Duration::from_secs(5)).await
+        {
+            Ok(_) => panic!("exiting process must fail startup"),
+            Err(err) => err,
+        };
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "startup failure should be event-driven, took {:?}",
+            start.elapsed()
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("exited") || msg.contains("closed its readiness descriptor"),
+            "unexpected error: {msg}"
+        );
+    }
 }

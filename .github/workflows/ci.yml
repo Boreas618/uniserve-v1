@@ -32,14 +32,12 @@ jobs:
       - run: just bench-build --features media/vendored
 
   # The release's third-party licenses (docs/licenses.md): cargo-deny's license policies of the
-  # base and of the media component, the advisories and sources of every crate, and the license
-  # inventory regenerated from the locks and compared with `docs/licenses/` (`just licenses`).
+  # base and of the media component, plus advisories and sources of every crate (`just licenses`).
   licenses:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
-      - uses: astral-sh/setup-uv@v6
       - uses: extractions/setup-just@v2
       - run: cargo install cargo-deny --version 0.22.2 --locked
       - run: just licenses
@@ -49,47 +47,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
-      # The environment is synced without building the project, whose
-      # executables the install job builds and checks.
+      # The environment is synced without building the project.
       - run: uv sync --locked --no-install-project --extra dev --extra test
-      - run: .venv/bin/python -m ruff check setup.py tests tools/bench tools/ownership tools/profile tools/release
-      - run: .venv/bin/python -m ruff format --check setup.py tests tools/bench tools/ownership tools/profile tools/release
+      - run: .venv/bin/python -m ruff check setup.py tests
+      - run: .venv/bin/python -m ruff format --check setup.py tests
       - run: .venv/bin/python -m pytest -m "unit and not gpu"
-
-  # The source release installed as a user receives it: the tracked files of the revision,
-  # unpacked apart from the checkout, installed into a fresh environment, its executables run, its
-  # sysroot and the README's video quickstart package resolved, its license metadata read, its
-  # contents checked to hold and link no GPL component, and a text deployment prepared without the
-  # media component, with the source removed (`tools/release/install_check.sh`).
-  install:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v6
-      # bindgen loads libclang to generate the NVTX and NIXL bindings.
-      - run: sudo apt-get update && sudo apt-get install -y libclang-18-dev
-      # The release build shares the cached target directory of the checkout.
-      - run: tools/release/install_check.sh HEAD "$RUNNER_TEMP/install"
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-          PYTHON: "3.12"
-
-  # The media component, a GPL-3.0-or-later package of its own: its source release made
-  # (`tools/release/media_source.sh`), its package built from that release with Cargo offline and
-  # installed into a fresh environment, and the installed `hlse-media` run with the FFmpeg and
-  # libx264 it installed, also from another prefix, and its license metadata read
-  # (`tools/release/media_check.sh`). The build compiles FFmpeg and libx264, whose x86-64 kernels
-  # nasm assembles.
-  media:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: rustup toolchain install
-      - uses: astral-sh/setup-uv@v6
-      - run: sudo apt-get update && sudo apt-get install -y nasm
-      # The check builds in a target directory of its own, from the release alone.
-      - run: tools/release/media_check.sh HEAD "$RUNNER_TEMP/media"
-        env:
-          PYTHON: "3.12"

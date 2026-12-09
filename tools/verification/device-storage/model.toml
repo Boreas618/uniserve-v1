@@ -1,0 +1,114 @@
+[tlc]
+workers = 32
+heap = "32g"
+live_properties = ["TaskFinality"]
+
+[proof]
+modules = [
+  "StorageArith", "StorageProof", "StorageStep1", "StorageStep2", "StorageStep3",
+  "StorageStep4", "StorageStep5", "StorageStep6", "StorageStep", "StorageAction",
+]
+
+[verus]
+log_name = "verus-device-storage.log"
+modules = [
+  "device_storage::types", "device_storage::spec", "device_storage::spec::actions",
+  "device_storage::spec::proofs", "device_storage::spec::steps", "device_storage::ops",
+  "device_storage::ops::collections", "device_storage::actions", "device_storage::claims",
+  "device_storage::derivations", "device_storage::image", "device_storage::ledger",
+  "device_storage::moves", "device_storage::procs", "device_storage::queries",
+  "device_storage::reclaim", "device_storage::retention", "device_storage::sessions",
+  "device_storage::tensors", "device_storage::tensors::batch",
+  "device_storage::tensors::puts", "device_storage::transfer_spec",
+]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "finality", "verus", "trace", "bidirectional"]
+
+[suite.parts.design]
+configs = [
+  { module = "MC_Tasks", workers = 8, heap = "16g" },
+  { module = "MC_Quota", workers = 32, heap = "64g" },
+  { module = "MC_Restart", workers = 8, heap = "16g" },
+  { module = "MC_Foreign", workers = 8, heap = "16g" },
+  { module = "MC_Claims", workers = 48, heap = "96g" },
+  { module = "MC_Moves", workers = 8, heap = "16g" },
+  { module = "MC_Merge", workers = 8, heap = "16g" },
+  { module = "MC_Sessions", workers = 4, heap = "8g" },
+  { module = "MC_Derive", workers = 32, heap = "64g" },
+  { module = "MC_Device", workers = 8, heap = "16g" },
+  { module = "MC_Outside", workers = 4, heap = "8g" },
+  { module = "MC_Reclaim", workers = 4, heap = "8g" },
+]
+
+[suite.parts.hazards]
+workers = 4
+heap = "8g"
+hazards = [
+  { module = "MC_Tasks", hazards = "EarlyEnd", expected = "TaskEnd", only = "TaskEnd" },
+  { module = "MC_Quota", hazards = "ShrinkingLimit", expected = "QuotaBound", only = "QuotaBound" },
+  { module = "MC_Quota", hazards = "UnadmittedReplace,HiddenReplace", expected = "QuotaBound", only = "QuotaBound" },
+  { module = "MC_Quota", hazards = "HiddenReplace", expected = "CopyKept", only = "CopyKept" },
+  { module = "MC_TrialMoves", hazards = "HiddenMerge", expected = "MergeSeen", only = "MergeSeen" },
+  { module = "MC_Quota", hazards = "StaleAccess", expected = "Scoped", only = "Scoped" },
+  { module = "MC_Foreign", hazards = "ForeignRead", expected = "Scoped", only = "Scoped" },
+  { module = "MC_Restart", hazards = "KeptChildReservation", expected = "ReservedLive", only = "ReservedLive" },
+  { module = "MC_Quota", hazards = "NoAdmission", expected = "QuotaBound", only = "QuotaBound" },
+  { module = "MC_Claims", hazards = "UnfencedWriter", expected = "OneWriter", only = "OneWriter" },
+  { module = "MC_Claims", hazards = "TrialVisible", expected = "Scoped", only = "Scoped" },
+  { module = "MC_Claims", hazards = "UnheldEpoch", expected = "Scoped", only = "Scoped" },
+  { module = "MC_Claims", hazards = "BlindPromote", expected = "Scoped", only = "Scoped" },
+  { module = "MC_Tasks", hazards = "PriorityBlind", expected = "PriorityOrder", only = "PriorityOrder" },
+  { module = "MC_Finality", hazards = "BusyHandover", expected = "TaskFinality|Temporal" },
+  { module = "MC_Moves", hazards = "StatedAdmission", expected = "QuotaBound", only = "QuotaBound" },
+  { module = "MC_Merge", hazards = "ForeignMerge", expected = "OwnStorage", only = "OwnStorage" },
+  { module = "MC_Sessions", hazards = "UnclaimedSession", expected = "SessionScoped", only = "SessionScoped" },
+  { module = "MC_Derive", hazards = "EarlyPublish", expected = "DeriveHidden", only = "DeriveHidden" },
+  { module = "MC_Claims", hazards = "DiscardedReuse", expected = "PublishedReadable", only = "PublishedReadable" },
+  { module = "MC_Device", hazards = "NoDeviceAdmission", expected = "DeviceBound", only = "DeviceBound" },
+  { module = "MC_Quota", hazards = "NoBatchAdmission", expected = "QuotaBound", only = "QuotaBound" },
+  { module = "MC_Quota", hazards = "BatchStatedAdmission", expected = "QuotaBound", only = "QuotaBound" },
+  { module = "MC_Device", hazards = "NoBatchDeviceAdmission", expected = "DeviceBound", only = "DeviceBound" },
+  { module = "MC_Quota", hazards = "PartialBatchGrant", expected = "BatchAtomicity", only = "BatchAtomicity" },
+  { module = "MC_Outside", hazards = "LostOutside", expected = "NoLostOutside", only = "NoLostOutside" },
+  { module = "MC_Outside", hazards = "NoOutsideLimitAdmission", expected = "OutsideBound", only = "OutsideBound" },
+  { module = "MC_Reclaim", hazards = "NoDeadline", expected = "PendingFinality|Temporal" },
+  { module = "MC_Reclaim", hazards = "DropDemandOnDeath", expected = "Safety" },
+  { module = "MC_Reclaim", hazards = "NoWindowExclusion", expected = "Safety" },
+  { module = "MC_Reclaim", hazards = "NoExhaustedCheckOnPromote", expected = "Safety" },
+  { module = "MC_Reclaim", hazards = "RefuseZeroShortfallOnExhausted", expected = "Safety" },
+  { module = "MC_Reclaim", hazards = "DropOverrunDemandOnDeath", expected = "Safety" },
+  { module = "MC_Reclaim", hazards = "WindowBlockDropsRequest", expected = "Safety" },
+  { module = "MC_Reclaim", hazards = "AllowNewerEpochTarget", expected = "Safety" },
+]
+
+[suite.parts.witnesses]
+workers = 4
+heap = "8g"
+witnesses = [
+  { module = "MC_Claims", names = ["NoClaimAnew", "NoTakeover"] },
+  { module = "MC_Quota", names = ["NoFullQuota", "NoAllocated", "NoBatchAllocated"] },
+  { module = "MC_Tasks", names = ["NoLostTask", "NoCancelledEnd", "NoOvertaking"] },
+  { module = "MC_Restart", names = ["NoHandover"] },
+  { module = "MC_Moves", names = ["NoPacked", "NoRelocation", "NoPrune"] },
+  { module = "MC_Sessions", names = ["NoSessionClosing"] },
+  { module = "MC_Derive", names = ["NoDerived", "NoLostDerive", "NoRemoteDerived"] },
+  { module = "MC_Device", names = ["NoFullRoom", "NoOutsideBeside", "NoFullOutside", "NoHandover"] },
+  { module = "MC_Outside", names = ["NoFullRoom", "NoOutsideBeside", "NoFullOutside", "NoHandover"] },
+]
+
+[suite.parts.finality]
+configs = [
+  { module = "MC_Finality", workers = 16, heap = "96g", args = ["-lncheck", "final"] },
+  { module = "MC_Tasks", live = true, workers = 16, heap = "64g" },
+  { module = "MC_Restart", live = true, workers = 16, heap = "64g" },
+]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "Verus core/src/device_storage/" }]
+
+[suite.parts.trace]
+checks = [{ kind = "cmd", label = "rust->tlc device-storage", argv = ["./tests.sh"] }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "tlc->rust device-storage", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]
