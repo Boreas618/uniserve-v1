@@ -143,7 +143,10 @@ impl CopyOp {
     /// automatically normalizing tightly-packed (`src_pitch == row_bytes && dst_pitch == row_bytes`)
     /// or single-row descriptors into a contiguous 1D copy.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "legacy 8-arg constructor retained until engine storage callers migrate to CopyOp { .. }.normalized()"
+    )]
     pub const fn strided(
         src_device: DeviceId,
         src_ptr: u64,
@@ -154,18 +157,6 @@ impl CopyOp {
         src_pitch: usize,
         dst_pitch: usize,
     ) -> Self {
-        if row_bytes == 0 || rows == 0 {
-            return Self::linear(src_device, src_ptr, dst_device, dst_ptr, 0);
-        }
-        if rows == 1 {
-            return Self::linear(src_device, src_ptr, dst_device, dst_ptr, row_bytes);
-        }
-        if src_pitch == row_bytes
-            && dst_pitch == row_bytes
-            && let Some(total) = row_bytes.checked_mul(rows)
-        {
-            return Self::linear(src_device, src_ptr, dst_device, dst_ptr, total);
-        }
         Self {
             src_device,
             src_ptr,
@@ -176,6 +167,7 @@ impl CopyOp {
             src_pitch,
             dst_pitch,
         }
+        .normalized()
     }
 
     /// Total bytes transferred by this copy (`row_bytes * rows`).
@@ -205,17 +197,39 @@ impl CopyOp {
     }
 
     /// Normalizes a valid non-empty op into canonical contiguous-1D or 2D-strided form.
-    const fn normalized(self) -> Self {
-        Self::strided(
-            self.src_device,
-            self.src_ptr,
-            self.dst_device,
-            self.dst_ptr,
-            self.row_bytes,
-            self.rows,
-            self.src_pitch,
-            self.dst_pitch,
-        )
+    #[must_use]
+    pub const fn normalized(self) -> Self {
+        if self.row_bytes == 0 || self.rows == 0 {
+            return Self::linear(
+                self.src_device,
+                self.src_ptr,
+                self.dst_device,
+                self.dst_ptr,
+                0,
+            );
+        }
+        if self.rows == 1 {
+            return Self::linear(
+                self.src_device,
+                self.src_ptr,
+                self.dst_device,
+                self.dst_ptr,
+                self.row_bytes,
+            );
+        }
+        if self.src_pitch == self.row_bytes
+            && self.dst_pitch == self.row_bytes
+            && let Some(total) = self.row_bytes.checked_mul(self.rows)
+        {
+            return Self::linear(
+                self.src_device,
+                self.src_ptr,
+                self.dst_device,
+                self.dst_ptr,
+                total,
+            );
+        }
+        self
     }
 }
 
@@ -364,16 +378,19 @@ pub(crate) fn chunk_background_ops(
             let mut row = 0usize;
             while row < op.rows {
                 let take = (op.rows - row).min(rows_per_slab);
-                chunks.push(vec![CopyOp::strided(
-                    op.src_device,
-                    op.src_ptr + (row as u64) * (op.src_pitch as u64),
-                    op.dst_device,
-                    op.dst_ptr + (row as u64) * (op.dst_pitch as u64),
-                    op.row_bytes,
-                    take,
-                    op.src_pitch,
-                    op.dst_pitch,
-                )]);
+                chunks.push(vec![
+                    CopyOp {
+                        src_device: op.src_device,
+                        src_ptr: op.src_ptr + (row as u64) * (op.src_pitch as u64),
+                        dst_device: op.dst_device,
+                        dst_ptr: op.dst_ptr + (row as u64) * (op.dst_pitch as u64),
+                        row_bytes: op.row_bytes,
+                        rows: take,
+                        src_pitch: op.src_pitch,
+                        dst_pitch: op.dst_pitch,
+                    }
+                    .normalized(),
+                ]);
                 row += take;
             }
         }

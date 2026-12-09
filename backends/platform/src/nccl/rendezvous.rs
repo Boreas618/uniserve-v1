@@ -24,6 +24,13 @@ pub(super) const DEFAULT_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum recently aborted keys kept to reject late-arriving peers after an early timeout.
 const MAX_ABORTED_KEYS: usize = 256;
 
+/// One local participant's rank and group size in a rendezvous slot.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Participant {
+    pub(super) rank: usize,
+    pub(super) size: usize,
+}
+
 struct SlotState<T, G> {
     items: Vec<Option<T>>,
     arrived: usize,
@@ -283,21 +290,21 @@ where
     }
 
     /// Two-phase all-or-nothing consensus:
-    /// 1. Gathers one `T` per rank `0..size`; rank 0 runs `make_group(items)` outside the slot
-    ///    lock (protected by `AbortOnDrop`) and broadcasts `Option<Arc<G>>`.
-    /// 2. Every rank runs `build_rank(group)` in parallel (protected by `AbortOnDrop`), then all
-    ///    ranks synchronize so either every rank receives `Some(R)` or every rank receives `None`.
-    #[allow(clippy::too_many_arguments)]
+    /// 1. Gathers one `T` per rank `0..participant.size`; rank 0 runs `make_group(items)` outside
+    ///    the slot lock (protected by `ParticipantGuard`) and broadcasts `Option<Arc<G>>`.
+    /// 2. Every rank runs `build_rank(group)` in parallel (protected by `ParticipantGuard`), then
+    ///    all ranks synchronize so either every rank receives `Some(R)` or every rank receives
+    ///    `None`.
     pub(super) fn consensus<R>(
         &self,
         key: K,
-        size: usize,
-        rank: usize,
+        participant: Participant,
         item: T,
         timeout: Duration,
         make_group: impl FnOnce(Vec<T>) -> Option<Arc<G>>,
         build_rank: impl FnOnce(Arc<G>) -> Option<R>,
     ) -> Option<R> {
+        let Participant { rank, size } = participant;
         if size == 0 || rank >= size {
             return None;
         }
@@ -419,8 +426,7 @@ mod tests {
         let start = Instant::now();
         let first: Option<usize> = table.consensus(
             key,
-            2,
-            0,
+            Participant { rank: 0, size: 2 },
             DeviceId(0),
             Duration::from_millis(40),
             |_| Some(Arc::new(())),
@@ -435,8 +441,7 @@ mod tests {
         let late_start = Instant::now();
         let late: Option<usize> = table.consensus(
             key,
-            2,
-            1,
+            Participant { rank: 1, size: 2 },
             DeviceId(1),
             Duration::from_secs(10),
             |_| Some(Arc::new(())),
@@ -494,8 +499,7 @@ mod tests {
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     consensus_table.consensus(
                         ckey,
-                        2,
-                        0,
+                        Participant { rank: 0, size: 2 },
                         DeviceId(0),
                         Duration::from_secs(10),
                         |_| panic!("simulated make_group panic"),
@@ -506,8 +510,7 @@ mod tests {
             let t1 = scope.spawn(|| {
                 consensus_table.consensus(
                     ckey,
-                    2,
-                    1,
+                    Participant { rank: 1, size: 2 },
                     DeviceId(1),
                     Duration::from_secs(10),
                     |_| Some(Arc::new(())),
@@ -534,8 +537,7 @@ mod tests {
             let t0 = scope.spawn(|| {
                 table.consensus(
                     ok_key,
-                    2,
-                    0,
+                    Participant { rank: 0, size: 2 },
                     DeviceId(0),
                     Duration::from_secs(2),
                     |devs| Some(Arc::new(devs)),
@@ -545,8 +547,7 @@ mod tests {
             let t1 = scope.spawn(|| {
                 table.consensus(
                     ok_key,
-                    2,
-                    1,
+                    Participant { rank: 1, size: 2 },
                     DeviceId(1),
                     Duration::from_secs(2),
                     |devs| Some(Arc::new(devs)),
@@ -564,8 +565,7 @@ mod tests {
             let t0 = scope.spawn(|| {
                 table.consensus(
                     fail_key,
-                    2,
-                    0,
+                    Participant { rank: 0, size: 2 },
                     DeviceId(0),
                     Duration::from_secs(2),
                     |devs| Some(Arc::new(devs)),
@@ -575,8 +575,7 @@ mod tests {
             let t1 = scope.spawn(|| {
                 table.consensus(
                     fail_key,
-                    2,
-                    1,
+                    Participant { rank: 1, size: 2 },
                     DeviceId(1),
                     Duration::from_secs(2),
                     |devs| Some(Arc::new(devs)),
@@ -597,8 +596,7 @@ mod tests {
             let t0 = scope.spawn(move || {
                 table_ref.consensus(
                     hang_key,
-                    2,
-                    0,
+                    Participant { rank: 0, size: 2 },
                     DeviceId(0),
                     Duration::from_millis(40),
                     |devs| {
@@ -611,8 +609,7 @@ mod tests {
             let t1 = scope.spawn(move || {
                 let res = table_ref.consensus(
                     hang_key,
-                    2,
-                    1,
+                    Participant { rank: 1, size: 2 },
                     DeviceId(1),
                     Duration::from_millis(40),
                     |devs| Some(Arc::new(devs)),

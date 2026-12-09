@@ -337,10 +337,9 @@ fn require_version(version: u32) -> Result<()> {
 ///
 /// `#[used]` keeps the definition in every executable that links this crate,
 /// though nothing names it: the loader's weak reference does not.
-#[unsafe(no_mangle)]
+#[unsafe(export_name = "InitializeInjectionNvtx2_fnptr")]
 #[used]
-#[allow(non_upper_case_globals)]
-static InitializeInjectionNvtx2_fnptr: unsafe extern "C" fn(*const c_void) -> c_int =
+static INITIALIZE_INJECTION_NVTX2_FNPTR: unsafe extern "C" fn(*const c_void) -> c_int =
     initialize_nvtx_injection;
 
 /// NVTX's injection entry (`InitializeInjectionNvtx2`) for the CUPTI this

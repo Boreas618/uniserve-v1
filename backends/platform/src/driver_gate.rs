@@ -527,11 +527,15 @@ impl Drop for BackgroundGuard {
     }
 }
 
-fn enter_background_inner(
-    tag: &'static str,
-    caller: &'static Location<'static>,
-    cancelled: Option<&AtomicBool>,
-) -> Option<BackgroundGuard> {
+fn assert_background_lock_order() {
+    let ts = LOCK_STATE.get();
+    assert!(
+        ts.capture_depth == 0 && ts.plan_depth == 0 && ts.driver_op_depth == 0,
+        "background lane violated lock order (must be acquired outside capture/plan/driver_op): {ts:?}"
+    );
+}
+
+fn try_reenter_background() -> Option<BackgroundGuard> {
     let depth = BG_DEPTH.get();
     if depth > 0 {
         assert!(depth < usize::MAX, "background lane re-entrancy overflow");
@@ -540,31 +544,7 @@ fn enter_background_inner(
             _not_send: PhantomData,
         });
     }
-
-    let ts = LOCK_STATE.get();
-    assert!(
-        ts.capture_depth == 0 && ts.plan_depth == 0 && ts.driver_op_depth == 0,
-        "background lane violated lock order (must be acquired outside capture/plan/driver_op): {ts:?}"
-    );
-    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return None;
-    }
-
-    if !BACKGROUND_LANE.acquire(tag, caller, cancelled) {
-        return None;
-    }
-    BG_DEPTH.set(1);
-    let guard = BackgroundGuard {
-        _not_send: PhantomData,
-    };
-
-    // Defer cleanly on `GATE` if a live serving collective submission is active or waiting,
-    // releasing `BACKGROUND_LANE` automatically via `guard` if cancelled while waiting.
-    if !GATE.wait_serving_idle(cancelled) {
-        drop(guard);
-        return None;
-    }
-    Some(guard)
+    None
 }
 
 /// Enters the process-wide single-lane serving-priority background driver lane unconditionally,
@@ -574,12 +554,18 @@ fn enter_background_inner(
 /// active or waiting.
 #[track_caller]
 pub fn enter_background(tag: &'static str) -> BackgroundGuard {
-    #[expect(
-        clippy::expect_used,
-        reason = "unconditional enter_background passes cancelled = None and cannot return None"
-    )]
-    enter_background_inner(tag, Location::caller(), None)
-        .expect("unconditional background entry cannot cancel")
+    if let Some(guard) = try_reenter_background() {
+        return guard;
+    }
+
+    assert_background_lock_order();
+    let _ = BACKGROUND_LANE.acquire(tag, Location::caller(), None);
+    BG_DEPTH.set(1);
+    let guard = BackgroundGuard {
+        _not_send: PhantomData,
+    };
+    let _ = GATE.wait_serving_idle(None);
+    guard
 }
 
 /// Enters the process-wide single-lane serving-priority background driver lane unless `cancelled`
@@ -591,7 +577,29 @@ pub fn enter_background(tag: &'static str) -> BackgroundGuard {
 /// threads immediately without polling.
 #[track_caller]
 pub fn try_enter_background(tag: &'static str, cancelled: &AtomicBool) -> Option<BackgroundGuard> {
-    enter_background_inner(tag, Location::caller(), Some(cancelled))
+    if let Some(guard) = try_reenter_background() {
+        return Some(guard);
+    }
+
+    assert_background_lock_order();
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
+    if !BACKGROUND_LANE.acquire(tag, Location::caller(), Some(cancelled)) {
+        return None;
+    }
+    BG_DEPTH.set(1);
+    let guard = BackgroundGuard {
+        _not_send: PhantomData,
+    };
+
+    // Defer cleanly on `GATE` if a live serving collective submission is active or waiting,
+    // releasing `BACKGROUND_LANE` automatically via `guard` if cancelled while waiting.
+    if !GATE.wait_serving_idle(Some(cancelled)) {
+        drop(guard);
+        return None;
+    }
+    Some(guard)
 }
 
 /// Wakes any thread currently waiting in [`try_enter_background`] so a newly-set `cancelled` flag
