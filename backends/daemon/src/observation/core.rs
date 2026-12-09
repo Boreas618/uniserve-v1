@@ -1126,83 +1126,79 @@ impl Core {
 
     /// Atomically detaches all [`AtomicPage`]s owned by `target_id`.
     ///
-    /// For any `(replica, scheduler)` in `surviving` (where a successor target remains active),
-    /// the retiring target's final live counter totals are transferred into `retired_counters` in
-    /// the same `ArcSwap` store so `/metrics` counters never step backward during epoch switchover.
-    /// When no target survives on `(replica, scheduler)`, both active and retired entries are
-    /// removed cleanly so the series leaves `/metrics`.
-    pub(super) fn detach_live_pages(&self, target_id: u64, surviving: &BTreeSet<(u32, u32)>) {
+    /// While any engine target remains live in the deployment (checked after removing `target_id`
+    /// from both `scheduler_queues` and `by_scheduler`), every detached scheduler's final live
+    /// counter totals are transferred into `retired_counters` in the same `ArcSwap` store so
+    /// deployment-wide `/metrics` counter sums never step backward across topology shrinks or
+    /// scheduler-layout switches (e.g. `DP4 -> TP4`, `DEP4 -> DP4`, `DEP4 -> TP4`). Once the final
+    /// target in the deployment retires, all retired carries and remote gauges are cleared cleanly
+    /// so every series leaves `/metrics`.
+    pub(super) fn detach_live_pages(
+        &self,
+        target_id: u64,
+        emptied_slots: &[(u32, u32)],
+        has_queue_survivors: impl FnOnce() -> bool,
+    ) {
         let _guard = self
             .live_pages_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let current = self.live_pages.load();
-        let has_target = current
-            .by_scheduler
-            .values()
-            .any(|targets| targets.contains_key(&target_id));
-        if !has_target {
-            return;
-        }
         let mut next = (**current).clone();
+        let mut detached: Vec<((u32, u32), Arc<LiveTarget>)> = Vec::new();
         let keys: Vec<(u32, u32)> = next.by_scheduler.keys().copied().collect();
         for at in keys {
             let mut remove_slot = false;
             if let Some(targets) = next.by_scheduler.get_mut(&at)
                 && let Some(retired) = targets.remove(&target_id)
             {
-                let still_live = !targets.is_empty() || surviving.contains(&at);
-                if still_live {
-                    let entry = next
-                        .retired_counters
-                        .entry(at)
-                        .or_insert(([0; LIVE_COUNTER_COUNT], 0));
-                    for (idx, &(slot, _)) in LIVE_COUNTERS.iter().enumerate() {
-                        let live_val = retired
-                            .page
-                            .load(slot, Ordering::Acquire)
-                            .saturating_sub(retired.offset[idx]);
-                        entry.0[idx] = entry.0[idx].saturating_add(live_val);
-                    }
-                    entry.1 = entry.1.max(retired.revision.load(Ordering::Relaxed));
-                } else {
-                    next.retired_counters.remove(&at);
-                    next.remote_gauges.remove(&at);
-                }
+                detached.push((at, retired));
                 if targets.is_empty() {
                     remove_slot = true;
                 }
             }
             if remove_slot {
                 next.by_scheduler.remove(&at);
+                next.remote_gauges.remove(&at);
             }
         }
-        self.live_pages.store(Arc::new(next));
-    }
+        let mut cleared_remote = false;
+        for at in emptied_slots {
+            if !next.by_scheduler.contains_key(at) && next.remote_gauges.remove(at).is_some() {
+                cleared_remote = true;
+            }
+        }
 
-    /// Drops retired counter carries on `at` once the last target (local or remote) on `at`
-    /// retires.
-    pub(super) fn clear_retired_live_counters(&self, at: (u32, u32)) {
-        let current = self.live_pages.load();
-        if !current.retired_counters.contains_key(&at) && !current.remote_gauges.contains_key(&at) {
-            return;
+        let deployment_alive = !next.by_scheduler.is_empty() || has_queue_survivors();
+        if deployment_alive {
+            if detached.is_empty() && !cleared_remote {
+                return;
+            }
+            for (at, retired) in detached {
+                let entry = next
+                    .retired_counters
+                    .entry(at)
+                    .or_insert(([0; LIVE_COUNTER_COUNT], 0));
+                for (idx, &(slot, _)) in LIVE_COUNTERS.iter().enumerate() {
+                    let live_val = retired
+                        .page
+                        .load(slot, Ordering::Acquire)
+                        .saturating_sub(retired.offset[idx]);
+                    entry.0[idx] = entry.0[idx].saturating_add(live_val);
+                }
+                entry.1 = entry.1.max(retired.revision.load(Ordering::Relaxed));
+            }
+        } else {
+            if detached.is_empty()
+                && !cleared_remote
+                && next.retired_counters.is_empty()
+                && next.remote_gauges.is_empty()
+            {
+                return;
+            }
+            next.retired_counters.clear();
+            next.remote_gauges.clear();
         }
-        drop(current);
-
-        let _guard = self
-            .live_pages_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let current = self.live_pages.load();
-        if current.by_scheduler.contains_key(&at) {
-            return;
-        }
-        if !current.retired_counters.contains_key(&at) && !current.remote_gauges.contains_key(&at) {
-            return;
-        }
-        let mut next = (**current).clone();
-        next.retired_counters.remove(&at);
-        next.remote_gauges.remove(&at);
         self.live_pages.store(Arc::new(next));
     }
 
