@@ -1,7 +1,7 @@
 //! Scheduler lifecycle state: pause/resume boundaries, shrinking and lending drains, fault
 //! termination, and graceful shutdown.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
@@ -12,6 +12,7 @@ use storage::runtime::OwnerId;
 
 use super::Scheduler;
 use super::arenas::Owed;
+use super::block_tracker::FORGET_WAVE_BLOCKS;
 use super::types::{self, Error, Output};
 
 /// How long the loop sleeps at most while a drain is under way, so that the machine's tick reaches
@@ -43,7 +44,10 @@ pub(super) struct Drain {
     pub(super) lend: bool,
     /// Guard against re-entering `respond_to_drain` via `flush() -> perform()`.
     pub(super) flushing: bool,
-    /// Set if a `flush()` inside `respond_to_drain` found no reclaimable published blocks.
+    /// Published block IDs queued for bounded-wave reclaim (`FORGET_WAVE_BLOCKS`) before the
+    /// shrinking drain's final `Resize(0)`, keeping each `scheduler:step` sub-millisecond.
+    pub(super) pending_flush: Option<VecDeque<usize>>,
+    /// Set once the shrinking drain has finished reclaiming its published blocks.
     pub(super) flushed_published: bool,
     /// Whether `aside` has already been asked once before entering the final shrink pass.
     pub(super) flushed_aside: bool,
@@ -78,6 +82,7 @@ impl Drain {
             shrink,
             lend,
             flushing: false,
+            pending_flush: None,
             flushed_published: false,
             flushed_aside: false,
             shrinking: None,
@@ -206,10 +211,98 @@ impl Scheduler {
         self.respond_to_drain();
     }
 
+    /// Whether a shrinking drain has queued published-block reclaim waves ready to advance
+    /// immediately (no `Request::Evict` batch is currently in flight).
+    pub(super) fn drain_flush_ready(&self) -> bool {
+        !self.pair.evicting()
+            && self.blocks.evicts.pending_forgets.is_empty()
+            && !self.tier.has_pending_catalogue()
+            && !self.serving.has_pending()
+            && self.lifecycle.draining.as_ref().is_some_and(|drain| {
+                drain.shrinking.is_none()
+                    && (!drain.lend || (self.serving.drained() && drain.lent.is_empty()))
+                    && drain
+                        .pending_flush
+                        .as_ref()
+                        .is_some_and(|queue| !queue.is_empty())
+            })
+    }
+
+    /// Reclaims at most [`FORGET_WAVE_BLOCKS`] published blocks for an active shrinking drain,
+    /// initializing `drain.pending_flush` from `catalogue.published()` on the first wave.
+    ///
+    /// Returns `true` once the current published snapshot has been fully drained (clearing
+    /// `drain.pending_flush`), or `false` while further waves remain queued.
+    fn flush_published_wave(&mut self) -> bool {
+        if !self.blocks.catalogue.has_published() {
+            if let Some(drain) = self.lifecycle.draining.as_mut() {
+                drain.pending_flush = None;
+            }
+            return true;
+        }
+        let need_init = self
+            .lifecycle
+            .draining
+            .as_ref()
+            .is_some_and(|drain| drain.pending_flush.is_none());
+        if need_init {
+            let ids: VecDeque<usize> = self.blocks.catalogue.published().into();
+            if let Some(drain) = self.lifecycle.draining.as_mut() {
+                drain.pending_flush = Some(ids);
+            }
+        }
+        let has_queue = self
+            .lifecycle
+            .draining
+            .as_ref()
+            .is_some_and(|drain| drain.pending_flush.is_some());
+        if !has_queue {
+            return true;
+        }
+        // Bound both reclaimed blocks and stale-ID scans per step so a partially vanished
+        // snapshot still yields cleanly across scheduler ticks.
+        let max_scan = FORGET_WAVE_BLOCKS.saturating_mul(4);
+        let mut wave = Vec::with_capacity(FORGET_WAVE_BLOCKS);
+        let mut scanned = 0usize;
+        let mut exhausted = false;
+        if let Some(drain) = self.lifecycle.draining.as_mut()
+            && let Some(queue) = drain.pending_flush.as_mut()
+        {
+            while wave.len() < FORGET_WAVE_BLOCKS && scanned < max_scan {
+                let Some(block) = queue.pop_front() else {
+                    break;
+                };
+                scanned += 1;
+                if self.blocks.catalogue.key_of(block).is_some() {
+                    wave.push(block);
+                }
+            }
+            exhausted = queue.is_empty();
+        }
+        if !wave.is_empty() {
+            if let Some(drain) = self.lifecycle.draining.as_mut() {
+                drain.flushing = true;
+            }
+            for block in wave {
+                self.take(Input::Reclaim { block });
+            }
+            self.perform();
+            self.flush_evicts();
+            if let Some(drain) = self.lifecycle.draining.as_mut() {
+                drain.flushing = false;
+            }
+        }
+        if exhausted && let Some(drain) = self.lifecycle.draining.as_mut() {
+            drain.pending_flush = None;
+        }
+        exhausted
+    }
+
     /// Responds to a drain once the machine holds no request (`Serving::drained`), none waits
     /// and every lend the drain made ended; with `shrink`, it first evicts every published and
-    /// kept block, waits for in-flight batches and retiring pages to clear, and shrinks every
-    /// context arena of the scheduler's groups all the way to zero before replying.
+    /// kept block in bounded [`FORGET_WAVE_BLOCKS`] waves, waits for in-flight batches and
+    /// retiring pages to clear, and shrinks every context arena of the scheduler's groups all the
+    /// way to zero before replying.
     pub(super) fn respond_to_drain(&mut self) {
         let Some(drain) = &self.lifecycle.draining else {
             return;
@@ -217,12 +310,15 @@ impl Scheduler {
         if drain.flushing {
             return;
         }
-        if !self.blocks.evicts.pending_forgets.is_empty() {
-            self.flush_pending_forgets_all();
-        }
-        let Some(drain) = &self.lifecycle.draining else {
+        // Let large `Listing::Shrunk` / catalogue reconciliations and `Serving` maintenance stream
+        // through `step()`'s bounded waves (`FORGET_WAVE_BLOCKS` / `CATALOGUE_WAVE_KEYS`) instead
+        // of synchronously forgetting tens of thousands of blocks in one `scheduler:step` call.
+        if !self.blocks.evicts.pending_forgets.is_empty()
+            || self.tier.has_pending_catalogue()
+            || self.serving.has_pending()
+        {
             return;
-        };
+        }
         let shrink = drain.shrink;
         let flushed_published = drain.flushed_published;
         let flushed_aside = drain.flushed_aside;
@@ -252,13 +348,9 @@ impl Scheduler {
                     return;
                 }
             }
-            if !flushed_published && self.blocks.catalogue.has_published() {
-                if let Some(drain) = self.lifecycle.draining.as_mut() {
-                    drain.flushing = true;
-                }
-                self.flush();
-                if let Some(drain) = self.lifecycle.draining.as_mut() {
-                    drain.flushing = false;
+            if !flushed_published {
+                if !self.flush_published_wave() {
+                    return;
                 }
                 if self.pair.evicting() {
                     return;
@@ -450,14 +542,24 @@ impl Scheduler {
             return;
         }
         let flush_cached = !drain.lend || self.serving.drained();
+        let flushing = drain.flushing;
         if drain.lend
             && (!drain.lent.is_empty()
                 || (!self.serving.drained() && self.serving.wave_done() == 0))
         {
             return;
         }
-        if flush_cached {
-            self.flush();
+        // Let active `Listing::Shrunk` / catalogue / `Serving` maintenance waves finish forgetting
+        // vanished blocks before flushing cached blocks (flushing early would emit spurious
+        // `Request::Evict`s for blocks the pool already dropped).
+        if !self.blocks.evicts.pending_forgets.is_empty()
+            || self.tier.has_pending_catalogue()
+            || self.serving.has_pending()
+        {
+            return;
+        }
+        if flush_cached && !flushing && !self.pair.evicting() {
+            let _ = self.flush_published_wave();
         }
         let block = self.arenas.block_size.max(1);
         let remaining: usize = self
