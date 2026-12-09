@@ -453,7 +453,13 @@ impl LoadedRank {
         let Loaded::Text(text) = &self.loaded;
         // A media rank's host-mode buckets are its calls, which write no encoder output.
         let tokens = super::model::computes_tokens(text.model.as_ref());
-        text.has_content || (tokens && text.config.buckets.iter().any(|bucket| bucket.mode.host))
+        text.has_content
+            || (tokens
+                && text
+                    .config
+                    .buckets
+                    .iter()
+                    .any(|bucket| bucket.mode.is_host()))
     }
 
     /// The rank's one device.

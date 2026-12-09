@@ -687,7 +687,7 @@ pub(crate) mod output {
         let mut next = || entries.next().ok_or_else(short);
 
         // A bucket that draws scores its chosen tokens and states their validity.
-        let drawn = !bucket.mode.greedy;
+        let drawn = !bucket.mode.is_greedy();
         let tokens = next()?.as_slice::<u32>(DType::U32)?;
         let (logprobs, ranks) = match drawn {
             true => (
@@ -708,7 +708,7 @@ pub(crate) mod output {
             false => None,
         };
 
-        let prompt = match bucket.mode.scores {
+        let prompt = match bucket.mode.is_scores() {
             true => Some((
                 next()?.as_slice::<f32>(DType::F32)?,
                 next()?.as_slice::<i32>(DType::I32)?,

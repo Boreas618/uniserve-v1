@@ -263,13 +263,13 @@ impl CapturedShapes {
                 if shape.is_prefill() {
                     symbol.prefill.get_or_insert(position);
                 }
-                if shape.mode.progress {
+                if shape.mode.is_progress() {
                     symbol.progress.get_or_insert(position);
                     if shape.tokens > shape.rows {
                         symbol.verify.get_or_insert(position);
                     }
                 }
-                symbol.host |= shape.mode.host;
+                symbol.host |= shape.mode.is_host();
                 symbol.rows = symbol.rows.max(shape.rows);
             }
             symbols

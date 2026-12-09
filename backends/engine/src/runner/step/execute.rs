@@ -110,7 +110,7 @@ impl ModelRunner {
         // A prefill's image blocks are encoded into the content staging first: the encode's eager
         // run lends the launching context a staging buffer of its own, which the inputs written
         // below must not share.
-        if !batch.shape.mode.progress {
+        if !batch.shape.mode.is_progress() {
             self.place_content(laid)?;
         }
 
@@ -435,7 +435,7 @@ impl ModelRunner {
             .active
             .buckets
             .iter()
-            .find(|b| b.mode.progress)
+            .find(|b| b.mode.is_progress())
             .or_else(|| self.active.buckets.iter().find(|b| b.is_prefill()))
             .map_or_else(|| bucket.function.clone(), |b| b.function.clone());
         let joined = Bucket::step(joined_fn, crate::batch::StepMode::DECODE_GREEDY, 1, 1);
@@ -542,7 +542,7 @@ impl ModelRunner {
         let parameters = self.column(Column::Parameters, (logits, PARAMETER_COLUMNS as usize))?;
         let adjustments = self.column(Column::Adjustments, (logits, 2))?;
         let bans = self.active.slots.bans().narrow(0, 0, logits)?;
-        let sampled_draws = match (bucket.mode.greedy, stride) {
+        let sampled_draws = match (bucket.mode.is_greedy(), stride) {
             (true, _) => None,
             (false, 0) => Some(
                 draws
@@ -632,7 +632,7 @@ impl ModelRunner {
             }
             (scores, _) => scores.map_or_else(Vec::new, Scores::into_outputs),
         };
-        let prompt = match bucket.mode.scores {
+        let prompt = match bucket.mode.is_scores() {
             true => self.score_prompt(bucket, |start, count| {
                 Ok(self
                     .active
@@ -1149,7 +1149,7 @@ impl Runner for ModelRunner {
         if let Some((_, reason)) = refused.first() {
             return Err(Error::Invalid(format!("batch {}: {reason}", batch.id.0)));
         }
-        if !batch.shape.mode.progress {
+        if !batch.shape.mode.is_progress() {
             self.place_content(batch)?;
         }
         self.fill(batch, &bucket)?;
@@ -1353,7 +1353,7 @@ pub(super) fn refuse_drawn_rows(
     parameters: &[f32],
     logits_rows: &[i32],
 ) -> Result<()> {
-    if !shape.mode.greedy {
+    if !shape.mode.is_greedy() {
         return Ok(());
     }
 

@@ -326,7 +326,7 @@ impl crate::runner::Runner for SourceCheckRunner {
     ) -> crate::worker::Result<crate::runner::buckets::Bucket> {
         Ok(crate::runner::buckets::Bucket::decode(
             batch.shape.rows,
-            batch.shape.mode.greedy,
+            batch.shape.mode.is_greedy(),
         ))
     }
 
