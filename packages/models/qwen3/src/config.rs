@@ -1,7 +1,7 @@
 //! The fields of `config.json` the model reads.
 
 use hlse::tensor::DType;
-use layers::nn::RopeParameters;
+use layers::nn::{AttentionConfig, RopeParameters};
 use layers::quantization::Quantization;
 use serde::Deserialize;
 
@@ -15,9 +15,8 @@ pub struct Config {
     pub hidden_size: usize,
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
-    pub num_attention_heads: usize,
-    pub num_key_value_heads: usize,
-    pub head_dim: usize,
+    #[serde(flatten)]
+    pub attention: AttentionConfig,
     pub max_position_embeddings: usize,
     pub rms_norm_eps: f32,
     /// The rotary base: `rope_theta`, or under `rope_parameters` as Transformers 5 writes it.
@@ -72,5 +71,65 @@ impl Config {
         self.num_experts > 0
             && !self.mlp_only_layers.contains(&layer)
             && (layer + 1).is_multiple_of(self.decoder_sparse_step.max(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hlse::interface::Interface;
+    use hlse::{Error, Result as SdkResult};
+
+    use super::*;
+
+    struct ConfigOnly(&'static str);
+
+    impl hlse::objects::Checkpoint for ConfigOnly {
+        fn file(&self, name: &str) -> SdkResult<Vec<u8>> {
+            match name {
+                "config.json" => Ok(self.0.as_bytes().to_vec()),
+                _ => Err(Error::new(format!("missing {name}"))),
+            }
+        }
+        fn format(&self) -> String {
+            "safetensors".to_owned()
+        }
+        fn chat(&self) -> SdkResult<hlse::processor::ChatOptions> {
+            Ok(hlse::processor::ChatOptions::default())
+        }
+    }
+
+    impl hlse::base::test_objects::Dispatcher for ConfigOnly {
+        fn call(&mut self, _: u32, _: &str, method: u32, input: &[u8]) -> SdkResult<Vec<u8>> {
+            <dyn hlse::objects::Checkpoint as Interface>::dispatch(self, method, input)
+        }
+
+        fn startup(&mut self, _: &str) -> SdkResult<u32> {
+            Err(Error::new("unused"))
+        }
+    }
+
+    #[test]
+    fn parses_flattened_qwen3_config() {
+        const JSON: &str = r#"{
+            "hidden_size": 4096,
+            "intermediate_size": 12288,
+            "num_hidden_layers": 36,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 8,
+            "head_dim": 128,
+            "max_position_embeddings": 40960,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 1000000.0,
+            "vocab_size": 151936
+        }"#;
+        let (_, config) = hlse::base::test_objects::scope(Box::new(ConfigOnly(JSON)), || {
+            hlse::checkpoint::lend_checkpoint(1, |cp| cp.config::<Config>())
+        });
+        let config = config.expect("valid Qwen3 HF config");
+        assert_eq!(config.attention.num_attention_heads, 32);
+        assert_eq!(config.attention.num_key_value_heads, 8);
+        assert_eq!(config.attention.head_dim, 128);
+        assert_eq!(config.rope_theta().unwrap(), 1_000_000.0);
+        assert!(!config.routes(0));
     }
 }

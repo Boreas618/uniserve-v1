@@ -22,7 +22,7 @@
 //! | a prefill | The image rows in place of their placeholders' embeddings | [`place`] |
 //!
 //! Its processor renders the prompt and sizes each image from its probed dimensions
-//! (see `qwen3_vl::render`); the frame's resize, normalization and patching are the encode's kernels on the
+//! (`chat::Chat::render_with` + [`ImageRules::size`]); the frame's resize, normalization and patching are the encode's kernels on the
 //! device (`resize_bicubic`, `patchify`), by the rules the checkpoint's image processor states.
 //!
 //! A model that computes a prompt whole (a text encoder) places its images itself, by the

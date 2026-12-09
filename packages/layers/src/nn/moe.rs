@@ -11,8 +11,10 @@ use hlse::compute::{self, collective};
 use hlse::kernel::call;
 use hlse::mesh::{Axis, DeviceMesh};
 use hlse::tensor::{DType, Tensor};
+use serde::Deserialize;
 
 use super::experts::{Held, Nvfp4Stacks, Routes, Stacks};
+use super::gated_delta_moe::ExpertShape;
 use super::linear::{Linear, Partial, RowLinear};
 use super::mlp::Mlp;
 use crate::ops::{
@@ -21,6 +23,54 @@ use crate::ops::{
     SiluAndMul, SiluAndMulArgs, SparseExperts, SparseExpertsArgs, TensorExt, TopkSigmoid,
     TopkSigmoidArgs, TopkSoftmax, TopkSoftmaxArgs, activation,
 };
+
+/// Shared routed mixture-of-experts dimensions (`num_experts` / `n_routed_experts`,
+/// `num_experts_per_tok`, `moe_intermediate_size`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct MoeConfig {
+    #[serde(alias = "n_routed_experts")]
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub moe_intermediate_size: usize,
+}
+
+impl MoeConfig {
+    /// Builds a [`Routing`] descriptor for a block of rows `hidden` wide.
+    #[must_use]
+    pub fn routing(self, hidden: usize, renormalize: bool, block: String) -> Routing {
+        Routing {
+            experts: self.num_experts,
+            top: self.num_experts_per_tok,
+            renormalize,
+            hidden,
+            block,
+        }
+    }
+}
+
+/// Routed experts plus a shared expert ([`SparseMoe`]), normalizing HF's
+/// `shared_expert_intermediate_size` and `shared_intermediate_size` aliases at load time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct SparseMoeConfig {
+    #[serde(flatten)]
+    pub routed: MoeConfig,
+    #[serde(alias = "shared_intermediate_size")]
+    pub shared_expert_intermediate_size: usize,
+}
+
+impl SparseMoeConfig {
+    /// Fused kernel expert dimensions for [`super::GatedDeltaMoeLayer`] and
+    /// [`super::IndexedMoeLayer`].
+    #[must_use]
+    pub const fn expert_shape(self) -> ExpertShape {
+        ExpertShape {
+            experts: self.routed.num_experts,
+            top: self.routed.num_experts_per_tok,
+            width: self.routed.moe_intermediate_size,
+            shared: self.shared_expert_intermediate_size,
+        }
+    }
+}
 
 /// How a routed block selects experts.
 #[derive(Clone, Debug)]
@@ -845,4 +895,47 @@ fn gated_sum(routed: Partial, update: Partial, gate: &Tensor) -> Result<Partial>
         target: routed.addend(),
     })?;
     Ok(routed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MoeConfig, SparseMoeConfig};
+
+    #[test]
+    fn moe_configs_accept_hf_field_aliases_and_derive_shapes() {
+        let deepseek: MoeConfig = serde_json::from_value(serde_json::json!({
+            "n_routed_experts": 384,
+            "num_experts_per_tok": 6,
+            "moe_intermediate_size": 2304
+        }))
+        .unwrap();
+        assert_eq!(deepseek.num_experts, 384);
+        let routing = deepseek.routing(5120, true, "layers.0.ffn".into());
+        assert_eq!(
+            (routing.experts, routing.top, routing.hidden),
+            (384, 6, 5120)
+        );
+
+        let ergo: SparseMoeConfig = serde_json::from_value(serde_json::json!({
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 1536,
+            "shared_intermediate_size": 3072
+        }))
+        .unwrap();
+        let shape = ergo.expert_shape();
+        assert_eq!(
+            (shape.experts, shape.top, shape.width, shape.shared),
+            (128, 8, 1536, 3072)
+        );
+
+        let qwen: SparseMoeConfig = serde_json::from_value(serde_json::json!({
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512
+        }))
+        .unwrap();
+        assert_eq!(qwen.shared_expert_intermediate_size, 512);
+    }
 }

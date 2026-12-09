@@ -16,8 +16,7 @@
 use hlse::context;
 use layers::nn::{
     Columns, Embedding, FUSED_STEP_TOKENS, Head, HyperConnection, HyperStreams,
-    IndexedAttentionBlock, IndexedShape, Linear, MtpChain, MtpStep, Pass, RmsNorm, Rotary,
-    StreamShape,
+    IndexedAttentionBlock, Linear, MtpChain, MtpStep, Pass, RmsNorm, Rotary,
 };
 use layers::ops::KEYS;
 use layers::prelude::*;
@@ -73,13 +72,8 @@ impl Mtp {
         mesh: &DeviceMesh,
         drafts: usize,
     ) -> Result<Self> {
-        if text.mtp_num_hidden_layers != 1 {
-            return Err(Error::new(format!(
-                "Qwen3.8 Flash Next's drafter is one layer, and the checkpoint declares {}",
-                text.mtp_num_hidden_layers
-            )));
-        }
-        let ratio = text.indexer_compress_ratio;
+        text.mtp.expect_layers("Qwen3.8 Flash Next", 1)?;
+        let ratio = text.indexer.indexer_compress_ratio;
         if drafts + ratio > RING_CAPACITY + 2 {
             return Err(Error::new(format!(
                 "{drafts} drafts a step: the drafter's ring of {RING_CAPACITY} rows holds the \
@@ -89,7 +83,7 @@ impl Mtp {
         }
 
         let mtp = checkpoint.weights(text.dtype).at("mtp");
-        let (hidden, streams) = (text.hidden_size, text.hc_count);
+        let (hidden, streams) = (text.hidden_size, text.hyper.hc_count);
         let eps = text.rms_norm_eps;
         let pre_fc_norm_embedding = RmsNorm::centred(mtp.at("pre_fc_norm_embedding"), hidden, eps)?;
         let chain = MtpChain::open(
@@ -100,21 +94,8 @@ impl Mtp {
         )?;
 
         let layer_weights = mtp.at("layers").at(0);
-        let stream_shape = StreamShape {
-            streams,
-            hidden,
-            rank: text.hc_lowrank,
-        };
-        let attention_shape = IndexedShape {
-            heads: text.num_attention_heads,
-            kv_heads: text.num_key_value_heads,
-            head_dim: text.head_dim,
-            index_heads: text.indexer_n_heads,
-            index_dim: text.indexer_head_dim,
-            ratio: text.indexer_compress_ratio,
-            budget: text.indexer_budget,
-            capacity: RING_CAPACITY,
-        };
+        let stream_shape = text.hyper.stream_shape(hidden);
+        let attention_shape = text.indexer.shape(text.attention, RING_CAPACITY);
         let fused_attention =
             match IndexedAttentionBlock::serves(stream_shape, attention_shape, eps, mesh)? {
                 true => Some(Box::new(IndexedAttentionBlock::new(
@@ -161,7 +142,7 @@ impl Mtp {
             hyper_connection_mixer: HyperConnection::new(
                 mtp.at("hyper_connection_mixer"),
                 quantization,
-                (hidden, streams, text.hc_lowrank),
+                (hidden, streams, text.hyper.hc_lowrank),
                 eps,
                 false,
             )?,

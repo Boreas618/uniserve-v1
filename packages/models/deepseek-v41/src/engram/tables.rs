@@ -20,7 +20,7 @@ use serde::Deserialize;
 use unicode_normalization_alignments::UnicodeNormalization;
 use unicode_normalization_alignments::char::is_combining_mark;
 
-use crate::config::Config;
+use crate::config::EngramConfig;
 
 /// The hashing constants of a checkpoint's engram layers, in the layouts the hash kernel reads.
 #[derive(Debug)]
@@ -36,28 +36,28 @@ pub struct Tables {
 }
 
 impl Tables {
-    /// The constants of `config`'s engram layers, the token map read from `tokenizer`, the bytes
-    /// of the checkpoint's `tokenizer.json`.
+    /// The constants of `engram`'s layers, the token map read from `tokenizer`, the bytes of the
+    /// checkpoint's `tokenizer.json`.
     ///
     /// # Errors
     ///
     /// A tokenizer this derivation does not read (another model than BPE or another decoder than
     /// byte-level), a compressed vocabulary of another size than `engram_compressed_vocab_size`
     /// states, or buckets that do not fit an I32 or overrun a layer's table.
-    pub fn derive(config: &Config, tokenizer: &[u8]) -> Result<Self> {
-        let (map, compressed) = compressed_token_map(tokenizer, config.vocab_size)?;
-        if compressed != config.engram_compressed_vocab_size {
+    pub fn derive(engram: &EngramConfig, vocab_size: usize, tokenizer: &[u8]) -> Result<Self> {
+        let (map, compressed) = compressed_token_map(tokenizer, vocab_size)?;
+        if compressed != engram.engram_compressed_vocab_size {
             return Err(Error::new(format!(
                 "tokenizer.json normalizes to {compressed} compressed tokens, config.json states \
                  {}",
-                config.engram_compressed_vocab_size
+                engram.engram_compressed_vocab_size
             )));
         }
 
-        let layers = config.engram_layer_ids.len();
-        let ngram = config.engram_max_ngram_size;
-        let heads = config.engram_n_heads;
-        let primes = bucket_primes(layers, ngram, heads, config.engram_vocab_size);
+        let layers = engram.engram_layer_ids.len();
+        let ngram = engram.engram_max_ngram_size;
+        let heads = engram.engram_n_heads;
+        let primes = bucket_primes(layers, ngram, heads, engram.engram_vocab_size);
 
         // Each layer's buckets are laid out back to back in its table, in (n-gram size, head)
         // order, and must end within the rows the checkpoint stores.
@@ -68,7 +68,7 @@ impl Tables {
                 starts.push(start);
                 start += prime;
             }
-            let rows = config.engram_num_embeddings[layer] as u64;
+            let rows = engram.engram_num_embeddings[layer] as u64;
             if start > rows {
                 return Err(Error::new(format!(
                     "engram layer {layer}: buckets of {start} rows, its table holds {rows}"
@@ -82,7 +82,7 @@ impl Tables {
 
         Ok(Self {
             token_map: map.into_iter().map(|id| id as i32).collect(),
-            multipliers: hash_multipliers(&config.engram_layer_ids, ngram, compressed)
+            multipliers: hash_multipliers(&engram.engram_layer_ids, ngram, compressed)
                 .into_iter()
                 .flatten()
                 .collect(),
@@ -583,18 +583,16 @@ mod tests {
 
     #[test]
     fn refuses_a_compressed_vocabulary_other_than_the_config_states() {
-        let config = Config::parse(include_bytes!("../../tests/fixtures/config.json")).unwrap();
-        let config = Config {
-            vocab_size: 14,
-            ..config
-        };
+        let config =
+            crate::config::Config::parse(include_bytes!("../../tests/fixtures/config.json"))
+                .unwrap();
 
-        assert!(Tables::derive(&config, TOKENIZER.as_bytes()).is_err());
-        let matching = Config {
+        assert!(Tables::derive(&config.engram, 14, TOKENIZER.as_bytes()).is_err());
+        let matching = EngramConfig {
             engram_compressed_vocab_size: 8,
-            ..config
+            ..config.engram
         };
-        let tables = Tables::derive(&matching, TOKENIZER.as_bytes()).unwrap();
+        let tables = Tables::derive(&matching, 14, TOKENIZER.as_bytes()).unwrap();
         assert_eq!(tables.token_map.len(), 14);
         assert_eq!(tables.primes.len(), 2 * 3 * 8);
         assert_eq!(tables.starts[..3], [0, 16_000_057, 16_000_057 + 16_000_079]);

@@ -3687,24 +3687,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "qwen3-vl"
+name = "qwen36"
 version = "2.0.0"
 dependencies = [
  "chat",
  "hlse",
  "layers",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "qwen36"
-version = "2.0.0"
-dependencies = [
- "hlse",
- "layers",
- "qwen3-vl",
  "serde",
 ]
 
@@ -3712,9 +3700,9 @@ dependencies = [
 name = "qwen4-exp"
 version = "2.0.0"
 dependencies = [
+ "chat",
  "hlse",
  "layers",
- "qwen3-vl",
  "serde",
 ]
 

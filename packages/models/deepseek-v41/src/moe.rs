@@ -22,7 +22,7 @@ use hlse::compute::Started;
 use layers::ops::{Gemm, GemmArgs};
 use layers::prelude::*;
 
-use crate::config::Config;
+use crate::config::MoeConfig;
 use crate::hyper::Partial;
 pub use crate::hyper::RoutedSum;
 use crate::kernels::{
@@ -158,20 +158,27 @@ fn up_gate_scales(
 
 impl Experts {
     /// The block at `weights` (`layers.<layer>.ffn`), at the rank `mesh` places.
-    pub fn new(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh) -> Result<Self> {
+    pub fn new(
+        hidden: usize,
+        moe: &MoeConfig,
+        weights: Weights<'_>,
+        mesh: &DeviceMesh,
+    ) -> Result<Self> {
         Self::new_with(
-            config,
+            hidden,
+            moe,
             weights,
             mesh,
-            config.n_routed_experts,
-            config.num_experts_per_tok,
+            moe.routed.num_experts,
+            moe.routed.num_experts_per_tok,
         )
     }
 
     /// An MoE block with explicit routed expert count `experts` and top-k `top` (shared between
     /// the 384/6 target layers and the 128/3 DSpark draft layers).
     pub fn new_with(
-        config: &Config,
+        hidden: usize,
+        moe: &MoeConfig,
         weights: Weights<'_>,
         mesh: &DeviceMesh,
         experts: usize,
@@ -179,12 +186,11 @@ impl Experts {
     ) -> Result<Self> {
         let split = mesh.tensor;
         let parts = split.parts as usize;
-        let hidden = config.hidden_size;
-        let intermediate = config.moe_intermediate_size;
-        if config.n_shared_experts != 1 {
+        let intermediate = moe.routed.moe_intermediate_size;
+        if moe.n_shared_experts != 1 {
             return Err(Error::new(format!(
                 "{experts} experts over {parts} ranks, {} shared",
-                config.n_shared_experts
+                moe.n_shared_experts
             )));
         }
 
@@ -197,7 +203,7 @@ impl Experts {
         if !tp_intermediate && !experts.is_multiple_of(parts) {
             return Err(Error::new(format!(
                 "{experts} experts over {parts} ranks, {} shared",
-                config.n_shared_experts
+                moe.n_shared_experts
             )));
         }
 
@@ -354,8 +360,8 @@ impl Experts {
             held,
             all_local,
             top,
-            scale: config.routed_scaling_factor,
-            limit: config.swiglu_limit,
+            scale: moe.routed_scaling_factor,
+            limit: moe.swiglu_limit,
             reduces: split.parts > 1,
         })
     }

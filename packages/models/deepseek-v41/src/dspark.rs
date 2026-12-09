@@ -29,7 +29,7 @@ use layers::ops::{KvWrite, KvWriteArgs};
 use layers::prelude::*;
 
 use crate::attention::{MARK, PLANE_FIELDS, Rope, WIN_STRIDE_BF16};
-use crate::config::Config;
+use crate::config::{AttentionConfig, Config};
 use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams, lamport_reduce_argmax};
 use crate::kernels::{
     DsparkAttend, DsparkAttendArgs, DsparkAttendInvQuant, DsparkAttendInvQuantArgs,
@@ -76,7 +76,14 @@ struct DraftStep<'a> {
 }
 
 impl DraftAttention {
-    fn new(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, stage: usize) -> Result<Self> {
+    fn new(
+        hidden: usize,
+        eps: f32,
+        attn: &AttentionConfig,
+        weights: Weights<'_>,
+        mesh: &DeviceMesh,
+        stage: usize,
+    ) -> Result<Self> {
         let split = mesh.tensor;
         let parts = split.parts as usize;
         let (column, row) = match parts {
@@ -84,12 +91,11 @@ impl DraftAttention {
             _ => (Parallel::Column(split), Parallel::Row(split)),
         };
 
-        let hidden = config.hidden_size;
-        let dim = config.head_dim;
-        let q_lora_rank = config.q_lora_rank;
-        let total_heads = config.num_attention_heads;
-        let total_groups = config.o_groups;
-        let o_lora_rank = config.o_lora_rank;
+        let dim = attn.head_dim;
+        let q_lora_rank = attn.q_lora_rank;
+        let total_heads = attn.num_attention_heads;
+        let total_groups = attn.o_groups;
+        let o_lora_rank = attn.o_lora_rank;
         let fp8 = weights.with_dtype(DType::Fp8);
         let scales = weights.with_dtype(DType::E8m0);
 
@@ -133,12 +139,12 @@ impl DraftAttention {
                 .at("attn_sink")
                 .tensor(&[total_heads], column)?,
             stage_off: stage * WIN_STRIDE_BF16,
-            window: config.sliding_window,
-            heads: config.num_attention_heads / parts,
-            groups: config.o_groups / parts,
-            head_dim: config.head_dim,
-            q_lora_rank: config.q_lora_rank,
-            eps: config.rms_norm_eps,
+            window: attn.sliding_window,
+            heads: total_heads / parts,
+            groups: total_groups / parts,
+            head_dim: dim,
+            q_lora_rank,
+            eps,
         })
     }
 
@@ -319,16 +325,23 @@ impl DraftBlock {
         let eps = config.rms_norm_eps;
         let hidden = config.hidden_size;
         let (experts, top) = (
-            config.dspark_n_routed_experts,
-            config.dspark_num_experts_per_tok,
+            config.dspark.dspark_n_routed_experts,
+            config.dspark.dspark_num_experts_per_tok,
         );
         Ok(Self {
-            attn_connection: Connection::new(&weights, "hc_attn", config.hc_mult, hidden)?,
+            attn_connection: Connection::new(&weights, "hc_attn", config.hyper.hc_mult, hidden)?,
             attn_norm: RmsNorm::new(weights.at("attn_norm"), hidden, eps)?,
-            attn: DraftAttention::new(config, weights.at("attn"), mesh, stage)?,
-            ffn_connection: Connection::new(&weights, "hc_ffn", config.hc_mult, hidden)?,
+            attn: DraftAttention::new(
+                hidden,
+                eps,
+                &config.attention,
+                weights.at("attn"),
+                mesh,
+                stage,
+            )?,
+            ffn_connection: Connection::new(&weights, "hc_ffn", config.hyper.hc_mult, hidden)?,
             ffn_norm: RmsNorm::new(weights.at("ffn_norm"), hidden, eps)?,
-            ffn: Experts::new_with(config, weights.at("ffn"), mesh, experts, top)?,
+            ffn: Experts::new_with(hidden, &config.moe, weights.at("ffn"), mesh, experts, top)?,
         })
     }
 
@@ -624,14 +637,15 @@ impl Dspark {
     ) -> Result<Self> {
         let rule = acceptance.by_choices()?;
         let rates = &acceptance.rates;
-        let n_layers = config.num_nextn_predict_layers;
+        let dspark = &config.dspark;
+        let n_layers = dspark.num_nextn_predict_layers;
         if n_layers != 3 {
             return Err(Error::new(format!(
                 "DSpark drafter expects 3 MTP layers, got {n_layers}"
             )));
         }
         let target_layers =
-            TargetLayers::new(&config.dspark_target_layer_ids, config.num_hidden_layers)?;
+            TargetLayers::new(&dspark.dspark_target_layer_ids, config.num_hidden_layers)?;
 
         let mtp = weights.at("mtp");
         let mtp0 = mtp.at(0);
@@ -643,7 +657,7 @@ impl Dspark {
             .collect::<Result<Vec<_>>>()?;
 
         let hidden = config.hidden_size;
-        let markov_rank = config.dspark_markov_rank;
+        let markov_rank = dspark.dspark_markov_rank;
         let markov_head = mtp2.at("markov_head");
         let markov = Markov::new(
             (markov_head.at("embed"), markov_head.at("head")),
@@ -665,9 +679,9 @@ impl Dspark {
             norm,
             markov,
             target_layers,
-            noise_token_id: config.dspark_noise_token_id as usize,
+            noise_token_id: dspark.dspark_noise_token_id as usize,
             hidden_size: hidden,
-            hc_mult: config.hc_mult,
+            hc_mult: config.hyper.hc_mult,
             eps,
             rates,
             rule,
