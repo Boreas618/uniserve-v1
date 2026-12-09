@@ -1546,7 +1546,7 @@ impl DeviceStorage {
         };
         let d = self.procs[p_idx].1.identity.deployment;
         if sizes.len() == 0 {
-            return Err(Refusal::NotAllocated);
+            return Err(Refusal::InvalidBatch);
         }
         let total = match Self::sum_u64_checked(sizes) {
             Some(t) => t,
@@ -1782,7 +1782,7 @@ impl DeviceStorage {
             Some(v) => v,
         };
         if obs.len() != storages.len() {
-            return Some(Refusal::NotAllocated);
+            return Some(Refusal::InvalidBatch);
         }
         if !self.is_connected(holder) {
             return Some(Refusal::UnknownProcess);
@@ -1821,7 +1821,7 @@ impl DeviceStorage {
                 return Some(Refusal::NotAllocated);
             }
             if obs_total > u64::MAX - b {
-                return Some(Refusal::QuotaExceeded);
+                return Some(Refusal::Overflow);
             }
             obs_total = obs_total + b;
             proof {

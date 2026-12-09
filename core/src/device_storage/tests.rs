@@ -910,7 +910,7 @@ fn a_failed_copy_frees_its_target() {
         outputs(&mut m),
         vec![
             Output::Refused {
-                reason: Refusal::NotAllocated
+                reason: Refusal::CopyFailed
             },
             Output::Release(Release {
                 storages: vec![target]
@@ -919,6 +919,31 @@ fn a_failed_copy_frees_its_target() {
     );
     assert_eq!(m.storage(target), None);
     assert_eq!(m.copies(key(0)), before);
+
+    // A move copy reporting fewer bytes than the source also fails with `CopyFailed`.
+    m.take(Input::Offload {
+        head: 1,
+        epoch: 1,
+        host: HOST,
+        tag: 2,
+    });
+    let Some(Output::Move(mv)) = outputs(&mut m).pop() else {
+        panic!("a second copy")
+    };
+    let short_target = mv.target();
+    m.take(mv.done(50));
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Refused {
+                reason: Refusal::CopyFailed
+            },
+            Output::Release(Release {
+                storages: vec![short_target]
+            }),
+        ]
+    );
+    assert_eq!(m.storage(short_target), None);
 }
 
 /// Process 10 derives `key(9)` on GPU 1, `bytes` long, from `sources`: the ledger's derivation.
@@ -1359,7 +1384,7 @@ fn calibrate_enforces_whole_gpu_room_beside_deployment_quotas() {
     assert_eq!(
         outputs(&mut m),
         vec![Output::Refused {
-            reason: Refusal::NotAllocated
+            reason: Refusal::NotGpu
         }]
     );
 
@@ -1394,7 +1419,7 @@ fn calibrate_enforces_whole_gpu_room_beside_deployment_quotas() {
     m.take(Input::Calibrate { gpu: 0, bytes: 150 });
     assert_eq!(outputs(&mut m), vec![Output::Done(Done::Calibrated)]);
     assert_eq!(m.device(0).room, Some(150));
-    assert_eq!(m.device_rooms().as_slice(), &[(0, 150)]);
+    assert_eq!(m.image().device_room.as_slice(), &[(0, 150)]);
     m.take(Input::Calibrate { gpu: 0, bytes: 200 });
     assert_eq!(
         outputs(&mut m),
@@ -1667,8 +1692,56 @@ fn atomic_batch_allocation_enforces_quota_device_room_and_rollback() {
     assert_eq!(
         outputs(&mut m),
         vec![Output::Refused {
-            reason: Refusal::NotAllocated
+            reason: Refusal::InvalidBatch
         }]
+    );
+
+    // Mismatched observed-size vector rolls back with `InvalidBatch`.
+    m.take(Input::AllocateBatch {
+        proc_id: 10,
+        location: 0,
+        sizes: vec![20, 20],
+        tag: 101,
+    });
+    let Some(Output::AllocateBatch(tok)) = outputs(&mut m).pop() else {
+        panic!("expected Output::AllocateBatch");
+    };
+    let mismatch_ids: Vec<StorageId> = tok.storages().iter().map(|&(s, _)| s).collect();
+    m.take(tok.done(vec![20]));
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Refused {
+                reason: Refusal::InvalidBatch
+            },
+            Output::Release(Release {
+                storages: mismatch_ids
+            })
+        ]
+    );
+
+    // Observed-size sum overflowing u64 rolls back with `Overflow`.
+    m.take(Input::AllocateBatch {
+        proc_id: 10,
+        location: 0,
+        sizes: vec![20, 20],
+        tag: 102,
+    });
+    let Some(Output::AllocateBatch(tok)) = outputs(&mut m).pop() else {
+        panic!("expected Output::AllocateBatch");
+    };
+    let overflow_ids: Vec<StorageId> = tok.storages().iter().map(|&(s, _)| s).collect();
+    m.take(tok.done(vec![u64::MAX, 20]));
+    assert_eq!(
+        outputs(&mut m),
+        vec![
+            Output::Refused {
+                reason: Refusal::Overflow
+            },
+            Output::Release(Release {
+                storages: overflow_ids
+            })
+        ]
     );
 
     // Combined size exceeding deployment quota (10 + 50 + 50 = 110 > 100) is refused atomically.
@@ -1832,7 +1905,7 @@ fn outside_limit_bounds_sanitizer_reservations_and_survives_image_round_trip() {
     assert_eq!(
         outputs(&mut m),
         vec![Output::Refused {
-            reason: Refusal::NotAllocated
+            reason: Refusal::NotGpu
         }]
     );
 
@@ -2049,15 +2122,20 @@ fn unretain_drops_only_named_keys_and_marks_only_touched_storages() {
 }
 
 #[test]
-fn storage_bytes_omits_zero_entries_after_release() {
+fn quota_and_device_storage_bytes_return_to_zero_after_release() {
+    assert_eq!(item_quota_class(SANITIZER_ITEM), QuotaClass::DeviceRoomOnly);
+    assert_eq!(item_quota_class(0), QuotaClass::ProcessQuota);
+
     let mut m = claimed();
-    assert!(m.storage_bytes().is_empty());
+    assert_eq!(m.quota(1, 0).storages, 0);
+    assert_eq!(m.device(0).storages, Some(0));
 
     let storages = put_shared(&mut m, 0..1, 128);
     let s0 = storages[0];
-    assert_eq!(m.storage_bytes(), vec![((1, 0), 128)]);
+    assert_eq!(m.quota(1, 0).storages, 128);
+    assert_eq!(m.device(0).storages, Some(128));
 
-    // Releasing the last storage for `(1, 0)` removes the key instead of keeping a 0-byte entry.
+    // Releasing the last storage for `(1, 0)` drops both deployment and device storage bytes to 0.
     m.take(Input::Unretain {
         proc_id: 10,
         keys: vec![key(0)],
@@ -2070,7 +2148,9 @@ fn storage_bytes_omits_zero_entries_after_release() {
             Output::Release(Release { storages: vec![s0] }),
         ]
     );
-    assert!(m.storage_bytes().is_empty());
+    assert_eq!(m.quota(1, 0).storages, 0);
+    assert_eq!(m.device(0).storages, Some(0));
+    assert!(m.image().storages.is_empty());
 }
 
 #[test]
@@ -2090,7 +2170,7 @@ fn release_write_noop_leaves_changed_clean() {
 }
 
 #[test]
-fn refused_reserve_and_reserve_quota_leave_state_unchanged() {
+fn refused_reserve_leaves_state_unchanged() {
     let mut m = claimed();
     m.take(Input::Calibrate { gpu: 0, bytes: 100 });
     outputs(&mut m);
@@ -2141,14 +2221,6 @@ fn refused_reserve_and_reserve_quota_leave_state_unchanged() {
         vec![Output::Refused {
             reason: Refusal::OutsideExceeded
         }]
-    );
-    assert_eq!(m.image(), before);
-
-    // Read-only `reserve_quota` dry-run computes candidate quota without mutating state.
-    let cand = m.reserve_quota(10, 0, Some(60), &vec![(0, 50)]);
-    assert_eq!(
-        cand.map(|(d, q)| (d, q.limit, q.usage())),
-        Some((1, Some(60), Some(50)))
     );
     assert_eq!(m.image(), before);
 }

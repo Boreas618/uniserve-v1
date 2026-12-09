@@ -308,33 +308,6 @@ impl DeviceStorage {
         Device { room, storages, reservations, transfer }
     }
 
-    /// The calibrated GPUs and their rooms.
-    pub fn device_rooms(&self) -> (res: &Vec<(LocationId, u64)>)
-        requires
-            self.inv(),
-        ensures
-            forall|i: int, j: int| 0 <= i < res@.len() && 0 <= j < res@.len() && i != j ==> res@[i].0 != res@[j].0,
-            forall|j: int| 0 <= j < res@.len() ==> {
-                let entry = #[trigger] res@[j];
-                self.abstract_state().device_room.contains_key(entry.0)
-                    && self.abstract_state().device_room[entry.0] == entry.1 as nat
-            },
-            forall|g: LocationId| #[trigger] self.abstract_state().device_room.contains_key(g) ==>
-                exists|j: int| 0 <= j < res@.len() && res@[j].0 == g,
-    {
-        proof {
-            self.lemma_inv();
-            self.lemma_abstract_state();
-            lemma_kv_dom_finite(self.devices.device_room@);
-            assert forall|g: LocationId| #[trigger] self.abstract_state().device_room.contains_key(g) implies
-                exists|j: int| 0 <= j < self.devices.device_room@.len() && self.devices.device_room@[j].0 == g
-            by {
-                assert(kv_dom(self.devices.device_room@).contains(g));
-            };
-        }
-        &self.devices.device_room
-    }
-
     /// The declared outside-quota reservation cap (`StorageTag::Sanitizer`) for `(deployment, gpu)`,
     /// if any.
     pub fn outside_limit(&self, deployment: DeploymentId, gpu: LocationId) -> (res: Option<u64>)
@@ -376,50 +349,6 @@ impl DeviceStorage {
             deployment,
             gpu,
         )
-    }
-
-    /// The bytes of the storages each deployment owns at each location, for each pair that owns
-    /// any positive bytes.
-    pub fn storage_bytes(&self) -> (res: Vec<((DeploymentId, LocationId), u64)>)
-        requires
-            self.inv(),
-        ensures
-            forall|j: int| 0 <= j < res@.len() ==>
-                (#[trigger] res@[j]).1 > 0
-                && res@[j].1 as nat == self.abstract_state().storage_bytes(res@[j].0.0, res@[j].0.1),
-    {
-        proof {
-            self.lemma_inv();
-            self.lemma_abstract_state();
-        }
-        let mut out: Vec<((DeploymentId, LocationId), u64)> = Vec::new();
-        let mut i: usize = 0;
-        proof {
-            self.indexes.bytes.lemma_wf_facts();
-        }
-        while i < self.indexes.bytes.len()
-            invariant
-                self.wf_struct(),
-                0 <= i <= self.indexes.bytes.keys_spec().len(),
-                forall|j: int| 0 <= j < out@.len() ==>
-                    (#[trigger] out@[j]).1 > 0
-                    && out@[j].1 as nat == self.spec_view().storage_bytes(out@[j].0.0, out@[j].0.1),
-            decreases self.indexes.bytes.keys_spec().len() - i,
-        {
-            let key = *self.indexes.bytes.key_at(i);
-            let b = *self.indexes.bytes.val_at(i);
-            proof {
-                self.indexes.bytes.lemma_map_view_at(i as int);
-                assert(self.indexes.bytes.map_view().contains_key(key));
-                assert(b > 0);
-                assert(count_of(self.indexes.bytes.map_view(), key) == b as nat);
-                assert(self.spec_view().storages_of(key.0, key.1) =~= owned(storages_view(self.storages), key.0, key.1));
-                assert(count_of(self.indexes.bytes.map_view(), (key.0, key.1)) == owned_bytes(storages_view(self.storages), key.0, key.1));
-            }
-            out.push((key, b));
-            i += 1;
-        }
-        out
     }
 
     /// The session `key`: the head that opened it and whether it closes.

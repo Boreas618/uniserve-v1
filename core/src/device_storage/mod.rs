@@ -108,10 +108,17 @@ mod moves;
 mod ops;
 mod procs;
 mod queries;
-pub mod reclaim;
+mod reclaim;
 mod retention;
 mod sessions;
+#[cfg(verus_keep_ghost)]
 mod spec;
+#[cfg(not(verus_keep_ghost))]
+mod spec {
+    /// Erased placeholders for `Ghost<...>` helper signatures outside Verus.
+    pub(crate) struct SpecProc;
+    pub(crate) struct DeviceStorageSpec;
+}
 mod tensors;
 #[cfg(test)]
 mod tests;
@@ -130,5 +137,6 @@ pub use reclaim::{
     OverrunEntry, PendingEntry, PendingId, ReclaimDemand, ReclaimImage, ReclaimInput,
     ReclaimOutput, ReclaimQueue, ReclaimRefusal, WindowOwner,
 };
+#[cfg(verus_keep_ghost)]
 pub use spec::*;
 pub use types::*;
