@@ -2,6 +2,7 @@
 
 use vstd::prelude::*;
 
+use crate::collections::DenseMap;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
     lemma_seq_sum_at, lemma_seq_sum_ext, lemma_seq_sum_remove, lemma_seq_sum_update, seq_sum,
@@ -18,19 +19,66 @@ use super::invariants::*;
 use super::pages::PageTable;
 #[cfg(verus_keep_ghost)]
 use super::proofs::*;
+#[cfg(verus_keep_ghost)]
+use super::region::Region;
 use super::region::Run;
 use super::types::*;
-use super::util;
 use super::util::sat_add_u32;
 
 verus! {
 
-impl BufferPool {
-    // -------------------------------------------------------------------------
-    // Arena readers & mutators
-    // -------------------------------------------------------------------------
+/// Live block arena, free-list, monotonic block identity counter, shared key cache, and host-copy
+/// holds owned by [`BufferPool`].
+pub(crate) struct BlockStore {
+    /// Arena of live blocks (`None` for freed slots).
+    pub(crate) blocks: Vec<Option<Block>>,
+    /// Free-list of reusable [`BlockId`] indices in `blocks`.
+    pub(crate) free_blocks: Vec<BlockId>,
+    /// Monotonic counter assigning each newly created [`Block`] a unique `uid` (`>= 1`).
+    pub(crate) next_block_uid: u64,
+    /// Cached keys, O(1) indexed by [`Key`].
+    pub(crate) cache: DenseMap<Key, Entry>,
+    /// The host copies each move of the KV program holds while it reads them.
+    pub(crate) holds: DenseMap<u64, Vec<BlockId>>,
+}
 
-    pub(crate) fn block_refs(&self, id: BlockId) -> (res: u32)
+impl BlockStore {
+    /// Structural invariant of the block arena, cache, and host holds relative to `regions`.
+    pub(crate) open spec fn wf(&self, regions: Seq<Region>) -> bool {
+        &&& forall|bid: int| 0 <= bid < self.blocks@.len() ==>
+            match #[trigger] self.blocks@[bid] {
+                None => true,
+                Some(b) => b.wf(regions),
+            }
+        &&& blocks_disjoint(self.blocks@)
+        &&& self.cache.wf()
+        &&& self.holds.wf()
+    }
+
+    pub(crate) fn new() -> (res: Self)
+        ensures
+            res.blocks@ == Seq::<Option<Block>>::empty(),
+            res.free_blocks@ == Seq::<BlockId>::empty(),
+            res.next_block_uid == 1,
+            res.cache.wf(),
+            res.cache.dom_spec() =~= Set::empty(),
+            res.cache.keys_spec() =~= Seq::empty(),
+            res.cache.vals_spec() =~= Seq::empty(),
+            res.holds.wf(),
+            res.holds.dom_spec() =~= Set::empty(),
+            res.holds.keys_spec() =~= Seq::empty(),
+            res.holds.vals_spec() =~= Seq::empty(),
+    {
+        Self {
+            blocks: Vec::new(),
+            free_blocks: Vec::new(),
+            next_block_uid: 1,
+            cache: DenseMap::new(),
+            holds: DenseMap::new(),
+        }
+    }
+
+    pub(crate) fn refs(&self, id: BlockId) -> (res: u32)
         ensures
             res == if (id as int) < self.blocks@.len() {
                 match self.blocks@[id as int] {
@@ -52,7 +100,7 @@ impl BufferPool {
     }
 
     /// Spec form of [`Self::block_region`].
-    pub(crate) open spec fn block_region_spec(&self, id: BlockId) -> u8 {
+    pub(crate) open spec fn region_spec(&self, id: BlockId) -> u8 {
         if (id as int) < self.blocks@.len() {
             match self.blocks@[id as int] {
                 Some(b) => b.region_spec(),
@@ -63,9 +111,9 @@ impl BufferPool {
         }
     }
 
-    pub(crate) fn block_region(&self, id: BlockId) -> (res: u8)
+    pub(crate) fn region(&self, id: BlockId) -> (res: u8)
         ensures
-            res == self.block_region_spec(id),
+            res == self.region_spec(id),
     {
         if id < self.blocks.len() {
             match &self.blocks[id] {
@@ -78,7 +126,7 @@ impl BufferPool {
     }
 
     /// The representation a block's bytes hold ([`Block::encoding`]); zero for no live block.
-    pub(crate) fn block_encoding(&self, id: BlockId) -> Encoding {
+    pub(crate) fn encoding(&self, id: BlockId) -> Encoding {
         if id < self.blocks.len() {
             match &self.blocks[id] {
                 Some(b) => b.encoding,
@@ -91,7 +139,7 @@ impl BufferPool {
 
     /// The key a block is cached under ([`Block::cached`]); `None` for no live block, or one no
     /// cache entry holds.
-    pub(crate) fn block_key(&self, id: BlockId) -> Option<Key> {
+    pub(crate) fn key(&self, id: BlockId) -> Option<Key> {
         if id < self.blocks.len() {
             match &self.blocks[id] {
                 Some(b) => b.cached,
@@ -103,7 +151,7 @@ impl BufferPool {
     }
 
     /// Whether a block holds pages of an arena: a block of a context class.
-    pub(crate) fn block_paged(&self, id: BlockId) -> bool {
+    pub(crate) fn paged(&self, id: BlockId) -> bool {
         if id < self.blocks.len() {
             match &self.blocks[id] {
                 Some(b) => b.paged.is_some(),
@@ -116,7 +164,7 @@ impl BufferPool {
 
     /// The ledger whose arenas hold a paged block's pages, by its name in the pool, and the
     /// page set the ledger knows the block by.
-    pub(crate) fn block_page_set(&self, id: BlockId) -> Option<(LedgerId, usize)> {
+    pub(crate) fn page_set(&self, id: BlockId) -> Option<(LedgerId, usize)> {
         if id < self.blocks.len() {
             match &self.blocks[id] {
                 Some(b) => match &b.paged {
@@ -130,6 +178,205 @@ impl BufferPool {
         }
     }
 
+    pub(crate) fn units(&self, id: BlockId) -> u32 {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.units(),
+                None => 0,
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Spec form of [`Self::block_valid`].
+    pub(crate) open spec fn valid_spec(&self, id: BlockId) -> Validity {
+        if (id as int) < self.blocks@.len() {
+            match self.blocks@[id as int] {
+                Some(b) => b.valid,
+                None => Validity::NOWHERE,
+            }
+        } else {
+            Validity::NOWHERE
+        }
+    }
+
+    pub(crate) fn valid(&self, id: BlockId) -> (res: Validity)
+        ensures
+            res == self.valid_spec(id),
+    {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.valid,
+                None => Validity::NOWHERE,
+            }
+        } else {
+            Validity::NOWHERE
+        }
+    }
+
+    /// Whether block `id` is live and committed ([`Block::committed`]).
+    pub(crate) fn committed(&self, id: BlockId) -> (res: bool)
+        ensures
+            res == ((id as int) < self.blocks@.len() && self.blocks@[id as int].is_some()
+                && self.blocks@[id as int].unwrap().committed),
+    {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.committed,
+                None => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn cached(&self, id: BlockId) -> Option<Key> {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.cached,
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn owned(&self, id: BlockId) -> u32 {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.owned,
+                None => 0,
+            }
+        } else {
+            0
+        }
+    }
+
+    pub(crate) fn class(&self, id: BlockId) -> Option<u8> {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.class,
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn regions(&self, id: BlockId) -> Vec<u8> {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.regions(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether a block can be committed under a key: a block of a region holds one run, a paged
+    /// block its placed pages and no run a crossing added.
+    pub(crate) fn committable(&self, id: BlockId) -> (res: bool)
+        ensures
+            res ==> (id as int) < self.blocks@.len()
+                && self.blocks@[id as int].is_some()
+                && self.blocks@[id as int].unwrap().has_storage_spec(),
+    {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => match &b.paged {
+                    Some(paged) => b.runs.len() == 0 && paged.pages.len() > 0,
+                    None => b.runs.len() == 1,
+                },
+                None => false,
+            }
+        } else {
+            false
+        }
+    }
+
+    /// Monotonic unique identity of live block `id` (`0` if absent or saturated).
+    pub(crate) fn uid(&self, id: BlockId) -> u64 {
+        if id < self.blocks.len() {
+            match &self.blocks[id] {
+                Some(b) => b.uid,
+                None => 0,
+            }
+        } else {
+            0
+        }
+    }
+
+    /// O(1) hash lookup in `self.cache`.
+    pub(crate) fn cache_find(&self, key: &Key) -> (res: Option<usize>)
+        requires
+            self.cache.wf(),
+        ensures
+            match res {
+                Some(idx) => idx < self.cache.keys_spec().len()
+                    && self.cache.keys_spec()[idx as int] == *key,
+                None => !self.cache.dom_spec().contains(*key),
+            },
+    {
+        self.cache.find(key)
+    }
+
+    pub(crate) fn cache_get(&self, key: &Key) -> (res: Option<&Entry>)
+        requires
+            self.cache.wf(),
+        ensures
+            match res {
+                Some(v) => self.cache.dom_spec().contains(*key) && *v == self.cache.map_view()[*key],
+                None => !self.cache.dom_spec().contains(*key),
+            },
+    {
+        self.cache.get(key)
+    }
+
+    /// Returns the copy of `self.cache` at `cidx` lying in `region` (device or host), if any.
+    pub(crate) fn entry_copy_in_at(&self, cidx: usize, region: u8) -> (res: Option<BlockId>)
+        requires
+            self.cache.wf(),
+            cidx < self.cache.keys_spec().len(),
+        ensures
+            res.is_none() ==> forall|d: int|
+                0 <= d < self.cache.vals_spec()[cidx as int].device@.len()
+                    ==> self.region_spec((#[trigger] self.cache.vals_spec()[cidx as int].device@[d]).0) != region,
+    {
+        let entry = self.cache.val_at(cidx);
+        let mut i: usize = 0;
+        while i < entry.device.len()
+            invariant
+                self.cache.wf(),
+                cidx < self.cache.keys_spec().len(),
+                *entry == self.cache.vals_spec()[cidx as int],
+                0 <= i <= entry.device@.len(),
+                forall|d: int| 0 <= d < i ==>
+                    self.region_spec((#[trigger] entry.device@[d]).0) != region,
+            decreases entry.device@.len() - i,
+        {
+            let bid = entry.device[i].0;
+            if self.region(bid) == region {
+                return Some(bid);
+            }
+            i = i + 1;
+        }
+        if let Some((hid, _, _)) = entry.host {
+            if self.region(hid) == region {
+                return Some(hid);
+            }
+        }
+        None
+    }
+
+}
+
+impl BufferPool {
+    // -------------------------------------------------------------------------
+    // Arena readers & mutators
+    // -------------------------------------------------------------------------
+
     /// Whether a page of block `id` is in a move another queue pair's workers carry out than
     /// `queue`'s: only the carrier's tables are repointed at its end, so `queue` may neither pin
     /// nor copy the block until the move ended.
@@ -137,9 +384,9 @@ impl BufferPool {
         requires
             self.inv(),
     {
-        match self.block_page_set(id) {
-            Some((ledger, set)) => match self.ledger_find(ledger) {
-                Some(lidx) => self.ledgers.val_at(lidx).isolated(set, queue),
+        match self.store.page_set(id) {
+            Some((ledger, set)) => match self.paging.ledger_find(ledger) {
+                Some(lidx) => self.paging.ledgers.val_at(lidx).isolated(set, queue),
                 None => false,
             },
             None => false,
@@ -155,120 +402,19 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).sessions == old(self).sessions,
-            final(self).imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-            final(self).copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+            final(self).workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
     {
-        if let Some((ledger, set)) = self.block_page_set(id) {
+        if let Some((ledger, set)) = self.store.page_set(id) {
             let effects = self.ledger_take(ledger, arena::Input::Pin { queue, block: set });
             self.apply(effects);
-        }
-    }
-
-    pub(crate) fn block_units(&self, id: BlockId) -> u32 {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.units(),
-                None => 0,
-            }
-        } else {
-            0
-        }
-    }
-
-    /// Spec form of [`Self::block_valid`].
-    pub(crate) open spec fn block_valid_spec(&self, id: BlockId) -> Validity {
-        if (id as int) < self.blocks@.len() {
-            match self.blocks@[id as int] {
-                Some(b) => b.valid,
-                None => Validity::NOWHERE,
-            }
-        } else {
-            Validity::NOWHERE
-        }
-    }
-
-    pub(crate) fn block_valid(&self, id: BlockId) -> (res: Validity)
-        ensures
-            res == self.block_valid_spec(id),
-    {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.valid,
-                None => Validity::NOWHERE,
-            }
-        } else {
-            Validity::NOWHERE
-        }
-    }
-
-    /// Whether block `id` is live and committed ([`Block::committed`]).
-    pub(crate) fn block_committed(&self, id: BlockId) -> (res: bool)
-        ensures
-            res == ((id as int) < self.blocks@.len() && self.blocks@[id as int].is_some()
-                && self.blocks@[id as int].unwrap().committed),
-    {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.committed,
-                None => false,
-            }
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn block_cached(&self, id: BlockId) -> Option<Key> {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.cached,
-                None => None,
-            }
-        } else {
-            None
-        }
-    }
-
-    pub(crate) fn block_owned(&self, id: BlockId) -> u32 {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.owned,
-                None => 0,
-            }
-        } else {
-            0
-        }
-    }
-
-    pub(crate) fn block_class(&self, id: BlockId) -> Option<u8> {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.class,
-                None => None,
-            }
-        } else {
-            None
-        }
-    }
-
-    /// The place of a run of units of its region, as the queue pairs state places: the region's
-    /// number as the arena's, in the bytes of one rank's part of its units.
-    pub(crate) fn run_page(&self, run: Run) -> Page {
-        let part = if (run.region() as usize) < self.regions.len() {
-            self.regions[run.region() as usize].part_bytes
-        } else {
-            0
-        };
-        Page {
-            arena: run.region() as u32,
-            offset: util::sat_mul_u64(run.first() as u64, part),
-            bytes: util::sat_mul_u64(run.count() as u64, part),
         }
     }
 
@@ -277,10 +423,10 @@ impl BufferPool {
     /// that group receives the class in; a block of a region its runs.
     pub(crate) fn block_stated(&self, id: BlockId) -> Vec<Page> {
         let mut out: Vec<Page> = Vec::new();
-        if id >= self.blocks.len() {
+        if id >= self.store.blocks.len() {
             return out;
         }
-        if let Some(b) = &self.blocks[id] {
+        if let Some(b) = &self.store.blocks[id] {
             if let Some(paged) = &b.paged {
                 let mut i: usize = 0;
                 while i < paged.pages.len()
@@ -300,49 +446,17 @@ impl BufferPool {
                     0 <= i <= b.runs@.len(),
                 decreases b.runs@.len() - i,
             {
-                out.push(self.run_page(b.runs[i]));
+                out.push(self.topology.run_page(b.runs[i]));
                 i = i + 1;
             }
         }
         out
     }
 
-    pub(crate) fn block_regions(&self, id: BlockId) -> Vec<u8> {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.regions(),
-                None => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Whether a block can be committed under a key: a block of a region holds one run, a paged
-    /// block its placed pages and no run a crossing added.
-    pub(crate) fn block_committable(&self, id: BlockId) -> (res: bool)
-        ensures
-            res ==> (id as int) < self.blocks@.len()
-                && self.blocks@[id as int].is_some()
-                && self.blocks@[id as int].unwrap().has_storage_spec(),
-    {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => match &b.paged {
-                    Some(paged) => b.runs.len() == 0 && paged.pages.len() > 0,
-                    None => b.runs.len() == 1,
-                },
-                None => false,
-            }
-        } else {
-            false
-        }
-    }
-
     pub(crate) fn block_single_run(&self, id: BlockId) -> Option<Page> {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) if b.runs.len() == 1 => Some(self.run_page(b.runs[0])),
+        if id < self.store.blocks.len() {
+            match &self.store.blocks[id] {
+                Some(b) if b.runs.len() == 1 => Some(self.topology.run_page(b.runs[0])),
                 _ => None,
             }
         } else {
@@ -357,35 +471,35 @@ impl BufferPool {
         ensures
             final(self).inv(),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).cache == old(self).cache,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
-                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                &&& (old(self).blocks@[b].is_some() ==> {
-                    &&& final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (old(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
                 })
             },
-            ((id as int) < old(self).blocks@.len() && old(self).blocks@[id as int].is_some())
-                ==> held_eq(final(self).ghost_held@, held_inc(old(self).ghost_held@, id, 1)),
-            !((id as int) < old(self).blocks@.len() && old(self).blocks@[id as int].is_some())
-                ==> final(self).ghost_held@ == old(self).ghost_held@,
+            ((id as int) < old(self).store.blocks@.len() && old(self).store.blocks@[id as int].is_some())
+                ==> held_eq(final(self)._ghost_held@, held_inc(old(self)._ghost_held@, id, 1)),
+            !((id as int) < old(self).store.blocks@.len() && old(self).store.blocks@[id as int].is_some())
+                ==> final(self)._ghost_held@ == old(self)._ghost_held@,
     {
-        if id < self.blocks.len() {
-            let ghost pre_blocks = self.blocks@;
-            let ghost pre_gh = self.ghost_held@;
-            let mut slot = self.blocks[id].take();
+        if id < self.store.blocks.len() {
+            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_gh = self._ghost_held@;
+            let mut slot = self.store.blocks[id].take();
             let ghost mut retained = false;
             if let Some(mut b) = slot {
                 b.refs = sat_add_u32(b.refs, 1);
@@ -394,85 +508,85 @@ impl BufferPool {
                     retained = true;
                 }
             }
-            self.blocks.set(id, slot);
+            self.store.blocks.set(id, slot);
             proof {
                 if retained {
-                    lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
-                    self.ghost_held = Ghost(held_inc(pre_gh, id, 1));
+                    lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+                    self._ghost_held = Ghost(held_inc(pre_gh, id, 1));
                     assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.blocks@,
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ) by {
                         assert(block_refs_ok_fields(
                             pre_blocks,
                             pre_gh,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
+                            self.paging.placing.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             bid,
                         ));
                     };
-                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) <= held_at(self.ghost_held@, b)
-                        && held_at(self.ghost_commit@, b) <= held_at(self.ghost_held@, b)
+                    assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) <= held_at(self._ghost_held@, b)
+                        && held_at(self._ghost_commit@, b) <= held_at(self._ghost_held@, b)
                     by {
                         assert(block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             pre_gh,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
+                            self._ghost_priv@,
+                            self._ghost_commit@,
                             b,
                         ));
                     };
                     lemma_roles_ok_ghost_held_monotone(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_held@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                     );
                     lemma_blocks_meta_preserves_roles_inv(
                         pre_blocks,
-                        self.blocks@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.groups.vals_spec(),
-                        self.copies.vals_spec(),
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.workload.groups.vals_spec(),
+                        self.workload.copies.vals_spec(),
                     );
                     lemma_blocks_meta_preserves_imported_sources(
                         pre_blocks,
-                        self.blocks@,
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
+                        self.store.blocks@,
+                        self.handoffs.imported_sources.keys_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.topology.sessions.map_view(),
                     );
                 } else {
-                    assert(self.blocks@ =~= pre_blocks);
+                    assert(self.store.blocks@ =~= pre_blocks);
                 }
             }
         }
@@ -484,85 +598,85 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
-                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                &&& (old(self).blocks@[b].is_some() ==> {
-                    &&& final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (old(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
                 })
             },
     {
-        if id < self.blocks.len() {
-            let ghost pre_blocks = self.blocks@;
-            let mut slot = self.blocks[id].take();
+        if id < self.store.blocks.len() {
+            let ghost pre_blocks = self.store.blocks@;
+            let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.owned = sat_add_u32(b.owned, 1);
                 slot = Some(b);
             }
-            self.blocks.set(id, slot);
+            self.store.blocks.set(id, slot);
             proof {
-                lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+                lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
                         pre_blocks,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
                 lemma_blocks_meta_preserves_roles_inv(
                     pre_blocks,
-                    self.blocks@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.groups.vals_spec(),
-                    self.copies.vals_spec(),
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.workload.groups.vals_spec(),
+                    self.workload.copies.vals_spec(),
                 );
                 lemma_blocks_meta_preserves_imported_sources(
                     pre_blocks,
-                    self.blocks@,
-                    self.imported_sources.keys_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.owners.map_view(),
-                    self.sessions.map_view(),
+                    self.store.blocks@,
+                    self.handoffs.imported_sources.keys_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.topology.sessions.map_view(),
                 );
             }
         }
@@ -574,89 +688,89 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).classes == old(self).classes,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
-                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                &&& (old(self).blocks@[b].is_some() ==> {
-                    &&& final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (old(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
                 })
             },
     {
-        if id < self.blocks.len() {
-            let ghost pre_blocks = self.blocks@;
+        if id < self.store.blocks.len() {
+            let ghost pre_blocks = self.store.blocks@;
             let mut slot: Option<Block> = None;
-            self.blocks.set_and_swap(id, &mut slot);
+            self.store.blocks.set_and_swap(id, &mut slot);
             if let Some(mut b) = slot {
                 if b.owned > 0 {
                     b.owned = b.owned - 1;
                 }
                 slot = Some(b);
             }
-            self.blocks.set(id, slot);
+            self.store.blocks.set(id, slot);
             proof {
-                lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+                lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
                         pre_blocks,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
                 lemma_blocks_meta_preserves_roles_inv(
                     pre_blocks,
-                    self.blocks@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.groups.vals_spec(),
-                    self.copies.vals_spec(),
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.workload.groups.vals_spec(),
+                    self.workload.copies.vals_spec(),
                 );
                 lemma_blocks_meta_preserves_imported_sources(
                     pre_blocks,
-                    self.blocks@,
-                    self.imported_sources.keys_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.owners.map_view(),
-                    self.sessions.map_view(),
+                    self.store.blocks@,
+                    self.handoffs.imported_sources.keys_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.topology.sessions.map_view(),
                 );
             }
         }
@@ -667,77 +781,77 @@ impl BufferPool {
     pub(crate) fn set_block_valid(&mut self, id: BlockId, valid: Validity)
         requires
             old(self).inv(),
-            ((id as int) < old(self).blocks@.len()
-                && old(self).blocks@[id as int].is_some()
-                && old(self).blocks@[id as int].unwrap().valid.nonempty_spec()
+            ((id as int) < old(self).store.blocks@.len()
+                && old(self).store.blocks@[id as int].is_some()
+                && old(self).store.blocks@[id as int].unwrap().valid.nonempty_spec()
                 && !valid.nonempty_spec())
-                ==> (held_at(old(self).ghost_priv@, id) >= 1
-                    || seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(id)) == 1),
+                ==> (held_at(old(self)._ghost_priv@, id) >= 1
+                    || seq_sum(old(self).store.cache.vals_spec(), f_entry_host_refs(id)) == 1),
         ensures
-            final(self).sessions == old(self).sessions,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_pending_commits(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() && b != id as int ==>
-                final(self).blocks@[b] == old(self).blocks@[b],
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
-                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                &&& (old(self).blocks@[b].is_some() ==> {
-                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() && b != id as int ==>
+                final(self).store.blocks@[b] == old(self).store.blocks@[b],
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (old(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
                 })
             },
-            ((id as int) < final(self).blocks@.len() && final(self).blocks@[id as int].is_some())
-                ==> final(self).blocks@[id as int].unwrap().valid == valid,
+            ((id as int) < final(self).store.blocks@.len() && final(self).store.blocks@[id as int].is_some())
+                ==> final(self).store.blocks@[id as int].unwrap().valid == valid,
     {
-        if id < self.blocks.len() {
-            let ghost pre_blocks = self.blocks@;
-            let mut slot = self.blocks[id].take();
+        if id < self.store.blocks.len() {
+            let ghost pre_blocks = self.store.blocks@;
+            let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.valid = valid;
                 slot = Some(b);
             }
-            self.blocks.set(id, slot);
+            self.store.blocks.set(id, slot);
             proof {
-                lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+                lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
                         pre_blocks,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
@@ -747,89 +861,89 @@ impl BufferPool {
                 {
                     lemma_blocks_meta_preserves_roles_inv(
                         pre_blocks,
-                        self.blocks@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.groups.vals_spec(),
-                        self.copies.vals_spec(),
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.workload.groups.vals_spec(),
+                        self.workload.copies.vals_spec(),
                     );
                     lemma_blocks_meta_preserves_imported_sources(
                         pre_blocks,
-                        self.blocks@,
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
+                        self.store.blocks@,
+                        self.handoffs.imported_sources.keys_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.topology.sessions.map_view(),
                     );
                 } else {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self._ghost_held@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         id,
                     ));
-                    assert(cache_entries_wf(self.cache.vals_spec(), self.blocks@)) by {
-                        assert forall|ci: int| 0 <= ci < self.cache.vals_spec().len() implies {
-                            let dev = (#[trigger] self.cache.vals_spec()[ci]).device@;
+                    assert(cache_entries_wf(self.store.cache.vals_spec(), self.store.blocks@)) by {
+                        assert forall|ci: int| 0 <= ci < self.store.cache.vals_spec().len() implies {
+                            let dev = (#[trigger] self.store.cache.vals_spec()[ci]).device@;
                             &&& forall|d: int| 0 <= d < dev.len() ==> {
                                 let bid = (#[trigger] dev[d]).0;
-                                (bid as int) < self.blocks@.len()
-                                    && self.blocks@[bid as int].is_some()
-                                    && self.blocks@[bid as int].unwrap().valid.nonempty_spec()
-                                    && self.blocks@[bid as int].unwrap().has_storage_spec()
+                                (bid as int) < self.store.blocks@.len()
+                                    && self.store.blocks@[bid as int].is_some()
+                                    && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                                    && self.store.blocks@[bid as int].unwrap().has_storage_spec()
                             }
                             &&& forall|d1: int, d2: int|
                                 #![trigger dev[d1], dev[d2]]
                                 0 <= d1 < d2 < dev.len() ==> {
                                     let b1 = dev[d1].0;
                                     let b2 = dev[d2].0;
-                                    self.blocks@[b1 as int].unwrap().region_spec()
-                                        != self.blocks@[b2 as int].unwrap().region_spec()
+                                    self.store.blocks@[b1 as int].unwrap().region_spec()
+                                        != self.store.blocks@[b2 as int].unwrap().region_spec()
                                 }
                         } by {
-                            let dev = self.cache.vals_spec()[ci].device@;
+                            let dev = self.store.cache.vals_spec()[ci].device@;
                             assert forall|d: int| 0 <= d < dev.len() implies dev[d].0 != id by {
                                 if dev[d].0 == id {
                                     lemma_seq_sum_at(dev, d, f_device_refs(id));
-                                    lemma_seq_sum_at(self.cache.vals_spec(), ci, f_entry_device_refs(id));
+                                    lemma_seq_sum_at(self.store.cache.vals_spec(), ci, f_entry_device_refs(id));
                                 }
                             };
                         };
                     };
                     assert(deferred_commits_wf(
-                        self.groups.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.blocks@,
+                        self.workload.groups.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.store.blocks@,
                     )) by {
                         assert forall|gi: int, di: int|
-                            0 <= gi < self.groups.vals_spec().len()
-                                && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                            0 <= gi < self.workload.groups.vals_spec().len()
+                                && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                         implies deferred_item_wf(
-                            self.owners.vals_spec(),
-                            self.owners.map_view(),
-                            self.blocks@,
-                            (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
+                            self.workload.owners.vals_spec(),
+                            self.workload.owners.map_view(),
+                            self.store.blocks@,
+                            (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
                         ) by {
-                            let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                            assert(deferred_item_wf(self.owners.vals_spec(), self.owners.map_view(), pre_blocks, d));
+                            let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                            assert(deferred_item_wf(self.workload.owners.vals_spec(), self.workload.owners.map_view(), pre_blocks, d));
                             match d {
                                 Deferred::Commit { block, .. } => {
                                     if block == id {
                                         lemma_seq_sum_at(
-                                            self.groups.vals_spec()[gi].deferred@,
+                                            self.workload.groups.vals_spec()[gi].deferred@,
                                             di,
                                             f_deferred_pair_commit_refs(id),
                                         );
                                         lemma_seq_sum_at(
-                                            self.groups.vals_spec(),
+                                            self.workload.groups.vals_spec(),
                                             gi,
                                             f_group_commit_refs(id),
                                         );
@@ -839,32 +953,32 @@ impl BufferPool {
                             }
                         };
                     };
-                    assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
+                    assert(owners_priv_valid_wf(self.workload.owners.vals_spec(), self.store.blocks@)) by {
                         assert forall|oi: int, cls: int, j: int|
-                            0 <= oi < self.owners.vals_spec().len()
-                                && 0 <= cls < (#[trigger] self.owners.vals_spec()[oi]).tables@.len()
-                                && 0 <= j < (#[trigger] self.owners.vals_spec()[oi].tables@[cls])@.len()
-                        implies match (#[trigger] self.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
-                            Held::Private(bid) => (bid as int) < self.blocks@.len()
-                                && self.blocks@[bid as int].is_some()
-                                && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                            0 <= oi < self.workload.owners.vals_spec().len()
+                                && 0 <= cls < (#[trigger] self.workload.owners.vals_spec()[oi]).tables@.len()
+                                && 0 <= j < (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls])@.len()
+                        implies match (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
+                            Held::Private(bid) => (bid as int) < self.store.blocks@.len()
+                                && self.store.blocks@[bid as int].is_some()
+                                && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec(),
                             Held::Shared(_) => true,
                         } by {
-                            match self.owners.vals_spec()[oi].tables@[cls]@[j].1 {
+                            match self.workload.owners.vals_spec()[oi].tables@[cls]@[j].1 {
                                 Held::Private(bid) => {
                                     if bid == id {
                                         lemma_seq_sum_at(
-                                            self.owners.vals_spec()[oi].tables@[cls]@,
+                                            self.workload.owners.vals_spec()[oi].tables@[cls]@,
                                             j,
                                             f_held_priv_refs(id),
                                         );
                                         lemma_seq_sum_at(
-                                            self.owners.vals_spec()[oi].tables@,
+                                            self.workload.owners.vals_spec()[oi].tables@,
                                             cls,
                                             f_owner_table_priv_refs(id),
                                         );
                                         lemma_seq_sum_at(
-                                            self.owners.vals_spec(),
+                                            self.workload.owners.vals_spec(),
                                             oi,
                                             f_owner_priv_refs(id),
                                         );
@@ -874,40 +988,40 @@ impl BufferPool {
                             }
                         };
                     };
-                    assert(copies_valid_mem_wf(self.copies.vals_spec(), self.blocks@)) by {
+                    assert(copies_valid_mem_wf(self.workload.copies.vals_spec(), self.store.blocks@)) by {
                         assert forall|ti: int, ci: int|
-                            0 <= ti < self.copies.vals_spec().len()
-                                && 0 <= ci < (#[trigger] self.copies.vals_spec()[ti])@.len()
+                            0 <= ti < self.workload.copies.vals_spec().len()
+                                && 0 <= ci < (#[trigger] self.workload.copies.vals_spec()[ti])@.len()
                         implies {
-                            let cp = (#[trigger] self.copies.vals_spec()[ti]@[ci]);
+                            let cp = (#[trigger] self.workload.copies.vals_spec()[ti]@[ci]);
                             match cp.to {
                                 Target::Owner { key, .. } => {
                                     &&& cp.memory.0 != 0
-                                    &&& (key.is_some() && !cp.fill ==> (cp.write as int) < self.blocks@.len()
-                                        && self.blocks@[cp.write as int].is_some()
-                                        && self.blocks@[cp.write as int].unwrap().has_storage_spec())
+                                    &&& (key.is_some() && !cp.fill ==> (cp.write as int) < self.store.blocks@.len()
+                                        && self.store.blocks@[cp.write as int].is_some()
+                                        && self.store.blocks@[cp.write as int].unwrap().has_storage_spec())
                                 }
                                 Target::Import { .. } => {
-                                    &&& (cp.write as int) < self.blocks@.len()
-                                    && self.blocks@[cp.write as int].is_some()
-                                    && self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
-                                    && self.blocks@[cp.write as int].unwrap().has_storage_spec()
+                                    &&& (cp.write as int) < self.store.blocks@.len()
+                                    && self.store.blocks@[cp.write as int].is_some()
+                                    && self.store.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                                    && self.store.blocks@[cp.write as int].unwrap().has_storage_spec()
                                 }
                                 _ => true,
                             }
                         } by {
-                            let cp = self.copies.vals_spec()[ti]@[ci];
+                            let cp = self.workload.copies.vals_spec()[ti]@[ci];
                             match cp.to {
                                 Target::Import { .. } => {
                                     if cp.write == id {
                                         assert(!cp.fill);
                                         lemma_seq_sum_at(
-                                            self.copies.vals_spec()[ti]@,
+                                            self.workload.copies.vals_spec()[ti]@,
                                             ci,
                                             f_copy_priv_write_refs(id),
                                         );
                                         lemma_seq_sum_at(
-                                            self.copies.vals_spec(),
+                                            self.workload.copies.vals_spec(),
                                             ti,
                                             f_copy_list_priv_write_refs(id),
                                         );
@@ -918,34 +1032,34 @@ impl BufferPool {
                         };
                     };
                     assert(imported_sources_wf(
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.blocks@,
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
+                        self.handoffs.imported_sources.keys_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self.store.blocks@,
+                        self.workload.owners.map_view(),
+                        self.topology.sessions.map_view(),
                     )) by {
                         reveal(imported_sources_wf);
-                        self.imported_sources.lemma_wf_lens();
-                        assert forall|i: int| 0 <= i < self.imported_sources.keys_spec().len() implies
+                        self.handoffs.imported_sources.lemma_wf_lens();
+                        assert forall|i: int| 0 <= i < self.handoffs.imported_sources.keys_spec().len() implies
                             imported_entry_wf(
-                                #[trigger] self.imported_sources.keys_spec()[i],
-                                self.imported_sources.vals_spec()[i],
-                                self.blocks@,
-                                self.owners.map_view(),
-                                self.sessions.map_view(),
+                                #[trigger] self.handoffs.imported_sources.keys_spec()[i],
+                                self.handoffs.imported_sources.vals_spec()[i],
+                                self.store.blocks@,
+                                self.workload.owners.map_view(),
+                                self.topology.sessions.map_view(),
                             )
                         by {
-                            let key = self.imported_sources.keys_spec()[i];
-                            let bid = self.imported_sources.vals_spec()[i];
+                            let key = self.handoffs.imported_sources.keys_spec()[i];
+                            let bid = self.handoffs.imported_sources.vals_spec()[i];
                             assert(imported_entry_wf(
                                 key,
                                 bid,
                                 pre_blocks,
-                                self.owners.map_view(),
-                                self.sessions.map_view(),
+                                self.workload.owners.map_view(),
+                                self.topology.sessions.map_view(),
                             ));
                             if bid == id {
-                                lemma_seq_sum_at(self.imported_sources.vals_spec(), i, f_bid_count(id));
+                                lemma_seq_sum_at(self.handoffs.imported_sources.vals_spec(), i, f_bid_count(id));
                             }
                             assert(bid != id);
                         };
@@ -960,76 +1074,76 @@ impl BufferPool {
         requires
             old(self).struct_inv(),
         ensures
-            final(self).sessions == old(self).sessions,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).struct_inv(),
             old(self).refs_balanced() ==> final(self).refs_balanced(),
-            regions_covered(old(self).regions@, old(self).blocks@)
-                ==> regions_covered(final(self).regions@, final(self).blocks@),
+            regions_covered(old(self).topology.regions@, old(self).store.blocks@)
+                ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
-                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                &&& (final(self).blocks@[b].is_some() ==> {
-                    &&& final(self).blocks@[b].unwrap().refs == old(self).blocks@[b].unwrap().refs
-                    &&& final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (final(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().refs == old(self).store.blocks@[b].unwrap().refs
+                    &&& final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
                 })
             },
     {
-        if id < self.blocks.len() {
-            let ghost pre_blocks = self.blocks@;
-            let mut slot = self.blocks[id].take();
+        if id < self.store.blocks.len() {
+            let ghost pre_blocks = self.store.blocks@;
+            let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.cached = cached;
                 slot = Some(b);
             }
-            self.blocks.set(id, slot);
+            self.store.blocks.set(id, slot);
             proof {
-                assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
-                if regions_covered(old(self).regions@, pre_blocks) {
-                    lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+                assert(blocks_state(self.store.blocks@) =~= blocks_state(old(self).store.blocks@));
+                if regions_covered(old(self).topology.regions@, pre_blocks) {
+                    lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                 }
                 if old(self).refs_balanced() {
                     assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.blocks@,
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ) by {
                         assert(block_refs_ok_fields(
                             pre_blocks,
-                            self.ghost_held@,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self._ghost_held@,
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
+                            self.paging.placing.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             bid,
                         ));
                     };
@@ -1037,20 +1151,20 @@ impl BufferPool {
                 if old(self).roles_inv() {
                     lemma_blocks_meta_preserves_roles_inv(
                         pre_blocks,
-                        self.blocks@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.groups.vals_spec(),
-                        self.copies.vals_spec(),
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.workload.groups.vals_spec(),
+                        self.workload.copies.vals_spec(),
                     );
                     lemma_blocks_meta_preserves_imported_sources(
                         pre_blocks,
-                        self.blocks@,
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
+                        self.store.blocks@,
+                        self.handoffs.imported_sources.keys_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.topology.sessions.map_view(),
                     );
                 }
             }
@@ -1063,81 +1177,81 @@ impl BufferPool {
         requires
             old(self).struct_inv(),
         ensures
-            final(self).sessions == old(self).sessions,
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).struct_inv(),
             old(self).refs_balanced() ==> final(self).refs_balanced(),
-            regions_covered(old(self).regions@, old(self).blocks@)
-                ==> regions_covered(final(self).regions@, final(self).blocks@),
+            regions_covered(old(self).topology.regions@, old(self).store.blocks@)
+                ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             final(self).same_but_blocks(&*old(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            (id as int) < final(self).blocks@.len() && final(self).blocks@[id as int].is_some()
-                ==> final(self).blocks@[id as int].unwrap().committed,
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
-                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                &&& (final(self).blocks@[b].is_some() ==> {
-                    &&& final(self).blocks@[b].unwrap().refs == old(self).blocks@[b].unwrap().refs
-                    &&& final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
-                    &&& final(self).blocks@[b].unwrap().encoding == old(self).blocks@[b].unwrap().encoding
-                    &&& final(self).blocks@[b].unwrap().cached == old(self).blocks@[b].unwrap().cached
-                    &&& final(self).blocks@[b].unwrap().owned == old(self).blocks@[b].unwrap().owned
-                    &&& final(self).blocks@[b].unwrap().class == old(self).blocks@[b].unwrap().class
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            (id as int) < final(self).store.blocks@.len() && final(self).store.blocks@[id as int].is_some()
+                ==> final(self).store.blocks@[id as int].unwrap().committed,
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (final(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().refs == old(self).store.blocks@[b].unwrap().refs
+                    &&& final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
+                    &&& final(self).store.blocks@[b].unwrap().encoding == old(self).store.blocks@[b].unwrap().encoding
+                    &&& final(self).store.blocks@[b].unwrap().cached == old(self).store.blocks@[b].unwrap().cached
+                    &&& final(self).store.blocks@[b].unwrap().owned == old(self).store.blocks@[b].unwrap().owned
+                    &&& final(self).store.blocks@[b].unwrap().class == old(self).store.blocks@[b].unwrap().class
                 })
             },
     {
-        if id < self.blocks.len() {
-            let ghost pre_blocks = self.blocks@;
-            let mut slot = self.blocks[id].take();
+        if id < self.store.blocks.len() {
+            let ghost pre_blocks = self.store.blocks@;
+            let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.committed = true;
                 slot = Some(b);
             }
-            self.blocks.set(id, slot);
+            self.store.blocks.set(id, slot);
             proof {
-                if regions_covered(old(self).regions@, pre_blocks) {
-                    lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+                if regions_covered(old(self).topology.regions@, pre_blocks) {
+                    lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                 }
                 if old(self).refs_balanced() {
                     assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.blocks@,
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ) by {
                         assert(block_refs_ok_fields(
                             pre_blocks,
-                            self.ghost_held@,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self._ghost_held@,
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
+                            self.paging.placing.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             bid,
                         ));
                     };
@@ -1145,20 +1259,20 @@ impl BufferPool {
                 if old(self).roles_inv() {
                     lemma_blocks_meta_preserves_roles_inv(
                         pre_blocks,
-                        self.blocks@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.groups.vals_spec(),
-                        self.copies.vals_spec(),
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.workload.groups.vals_spec(),
+                        self.workload.copies.vals_spec(),
                     );
                     lemma_blocks_meta_preserves_imported_sources(
                         pre_blocks,
-                        self.blocks@,
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
+                        self.store.blocks@,
+                        self.handoffs.imported_sources.keys_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.topology.sessions.map_view(),
                     );
                 }
             }
@@ -1172,73 +1286,73 @@ impl BufferPool {
         ensures
             final(self).struct_inv(),
             old(self).refs_balanced() ==> final(self).refs_balanced(),
-            regions_covered(old(self).regions@, old(self).blocks@)
-                ==> regions_covered(final(self).regions@, final(self).blocks@),
+            regions_covered(old(self).topology.regions@, old(self).store.blocks@)
+                ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).cache == old(self).cache,
-            final(self).owners == old(self).owners,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
-                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                &&& (final(self).blocks@[b].is_some() ==> {
-                    &&& final(self).blocks@[b].unwrap().refs == old(self).blocks@[b].unwrap().refs
-                    &&& final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (final(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().refs == old(self).store.blocks@[b].unwrap().refs
+                    &&& final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
                 })
             },
     {
-        if id < self.blocks.len() {
-            let ghost pre_blocks = self.blocks@;
-            let mut slot = self.blocks[id].take();
+        if id < self.store.blocks.len() {
+            let ghost pre_blocks = self.store.blocks@;
+            let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.owned = owned;
                 slot = Some(b);
             }
-            self.blocks.set(id, slot);
+            self.store.blocks.set(id, slot);
             proof {
-                assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
-                if regions_covered(old(self).regions@, pre_blocks) {
-                    lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+                assert(blocks_state(self.store.blocks@) =~= blocks_state(old(self).store.blocks@));
+                if regions_covered(old(self).topology.regions@, pre_blocks) {
+                    lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                 }
                 if old(self).refs_balanced() {
                     assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.blocks@,
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ) by {
                         assert(block_refs_ok_fields(
                             pre_blocks,
-                            self.ghost_held@,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self._ghost_held@,
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
+                            self.paging.placing.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             bid,
                         ));
                     };
@@ -1246,20 +1360,20 @@ impl BufferPool {
                 if old(self).roles_inv() {
                     lemma_blocks_meta_preserves_roles_inv(
                         pre_blocks,
-                        self.blocks@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.groups.vals_spec(),
-                        self.copies.vals_spec(),
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.workload.groups.vals_spec(),
+                        self.workload.copies.vals_spec(),
                     );
                     lemma_blocks_meta_preserves_imported_sources(
                         pre_blocks,
-                        self.blocks@,
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
+                        self.store.blocks@,
+                        self.handoffs.imported_sources.keys_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.topology.sessions.map_view(),
                     );
                 }
             }
@@ -1272,310 +1386,310 @@ impl BufferPool {
             old(self).struct_inv(),
             refs > 0,
         ensures
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).struct_inv(),
-            regions_covered(old(self).regions@, old(self).blocks@)
-                ==> regions_covered(final(self).regions@, final(self).blocks@),
+            regions_covered(old(self).topology.regions@, old(self).store.blocks@)
+                ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             same_state(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).cache == old(self).cache,
-            final(self).owners == old(self).owners,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() && b != id as int ==>
-                final(self).blocks@[b] == old(self).blocks@[b],
-            (id as int) < old(self).blocks@.len() ==> match old(self).blocks@[id as int] {
-                Some(ob) => final(self).blocks@[id as int].is_some()
-                    && final(self).blocks@[id as int].unwrap().refs == refs
-                    && final(self).blocks@[id as int].unwrap().valid == ob.valid
-                    && final(self).blocks@[id as int].unwrap().runs@ == ob.runs@
-                    && final(self).blocks@[id as int].unwrap().paged == ob.paged,
-                None => final(self).blocks@[id as int].is_none(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() && b != id as int ==>
+                final(self).store.blocks@[b] == old(self).store.blocks@[b],
+            (id as int) < old(self).store.blocks@.len() ==> match old(self).store.blocks@[id as int] {
+                Some(ob) => final(self).store.blocks@[id as int].is_some()
+                    && final(self).store.blocks@[id as int].unwrap().refs == refs
+                    && final(self).store.blocks@[id as int].unwrap().valid == ob.valid
+                    && final(self).store.blocks@[id as int].unwrap().runs@ == ob.runs@
+                    && final(self).store.blocks@[id as int].unwrap().paged == ob.paged,
+                None => final(self).store.blocks@[id as int].is_none(),
             },
     {
-        if id < self.blocks.len() {
-            let ghost pre_blocks = self.blocks@;
-            let mut slot = self.blocks[id].take();
+        if id < self.store.blocks.len() {
+            let ghost pre_blocks = self.store.blocks@;
+            let mut slot = self.store.blocks[id].take();
             if let Some(mut b) = slot {
                 b.refs = refs;
                 slot = Some(b);
             }
-            self.blocks.set(id, slot);
+            self.store.blocks.set(id, slot);
             proof {
-                assert(blocks_state(self.blocks@) =~= blocks_state(old(self).blocks@));
-                if regions_covered(old(self).regions@, pre_blocks) {
-                    lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+                assert(blocks_state(self.store.blocks@) =~= blocks_state(old(self).store.blocks@));
+                if regions_covered(old(self).topology.regions@, pre_blocks) {
+                    lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                 }
                 if old(self).roles_inv() {
                     lemma_blocks_meta_preserves_roles_inv(
                         pre_blocks,
-                        self.blocks@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.groups.vals_spec(),
-                        self.copies.vals_spec(),
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.workload.groups.vals_spec(),
+                        self.workload.copies.vals_spec(),
                     );
                     lemma_blocks_meta_preserves_imported_sources(
                         pre_blocks,
-                        self.blocks@,
-                        self.imported_sources.keys_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.owners.map_view(),
-                        self.sessions.map_view(),
+                        self.store.blocks@,
+                        self.handoffs.imported_sources.keys_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.topology.sessions.map_view(),
                     );
                 }
             }
         }
     }
 
-    /// Allocates a free slot in `self.blocks` (reusing `self.free_blocks` when possible)
+    /// Allocates a free slot in `self.store.blocks` (reusing `self.store.free_blocks` when possible)
     /// and stores `block` into it, adding `block.refs` temporary ghost references and `1`
     /// in-flight private destination token for the new id.
     fn insert_arena_block(&mut self, block: Block) -> (id: BlockId)
         requires
             old(self).struct_inv(),
             old(self).refs_balanced(),
-            regions_covered_except(old(self).regions@, old(self).blocks@, block.runs@),
+            regions_covered_except(old(self).topology.regions@, old(self).store.blocks@, block.runs@),
             old(self).roles_inv(),
-            block.wf(old(self).regions@),
+            block.wf(old(self).topology.regions@),
             forall|b2: int, k1: int, k2: int|
-                0 <= b2 < old(self).blocks@.len()
-                    && old(self).blocks@[b2].is_some()
+                0 <= b2 < old(self).store.blocks@.len()
+                    && old(self).store.blocks@[b2].is_some()
                     && 0 <= k1 < block.runs@.len()
-                    && 0 <= k2 < old(self).blocks@[b2].unwrap().runs@.len()
-                    && block.runs@[k1].region == old(self).blocks@[b2].unwrap().runs@[k2].region
+                    && 0 <= k2 < old(self).store.blocks@[b2].unwrap().runs@.len()
+                    && block.runs@[k1].region == old(self).store.blocks@[b2].unwrap().runs@[k2].region
                 ==> block.runs@[k1].unit_set().disjoint(
-                    old(self).blocks@[b2].unwrap().runs@[k2].unit_set(),
+                    old(self).store.blocks@[b2].unwrap().runs@[k2].unit_set(),
                 ),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, held_inc(old(self).ghost_held@, id, block.refs as nat)),
-            held_eq(final(self).ghost_priv@, held_inc(old(self).ghost_priv@, id, 1)),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, held_inc(old(self)._ghost_held@, id, block.refs as nat)),
+            held_eq(final(self)._ghost_priv@, held_inc(old(self)._ghost_priv@, id, 1)),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).classes == old(self).classes,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            id < final(self).blocks@.len(),
-            final(self).blocks@[id as int] == Some(block),
-            final(self).blocks@.len() >= old(self).blocks@.len(),
-            forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
-                ==> final(self).blocks@[b] == old(self).blocks@[b],
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            id < final(self).store.blocks@.len(),
+            final(self).store.blocks@[id as int] == Some(block),
+            final(self).store.blocks@.len() >= old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
+                ==> final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
         let mut reused: Option<BlockId> = None;
-        while self.free_blocks.len() > 0
+        while self.store.free_blocks.len() > 0
             invariant_except_break
                 reused.is_none(),
             invariant
                 self.struct_inv(),
                 self.refs_balanced(),
-                regions_covered_except(self.regions@, self.blocks@, block.runs@),
+                regions_covered_except(self.topology.regions@, self.store.blocks@, block.runs@),
                 self.roles_inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.holds == old(self).holds,
-                self.borrows == old(self).borrows,
-                self.placing == old(self).placing,
-                self.copies == old(self).copies,
-                self.classes == old(self).classes,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.store.holds == old(self).store.holds,
+                self.handoffs.borrows == old(self).handoffs.borrows,
+                self.paging.placing == old(self).paging.placing,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.classes == old(self).topology.classes,
+                self.store.blocks@ == old(self).store.blocks@,
             ensures
                 match reused {
-                    Some(slot) => slot < self.blocks@.len() && self.blocks@[slot as int].is_none(),
+                    Some(slot) => slot < self.store.blocks@.len() && self.store.blocks@[slot as int].is_none(),
                     None => true,
                 },
-            decreases self.free_blocks@.len(),
+            decreases self.store.free_blocks@.len(),
         {
-            if let Some(candidate) = self.free_blocks.pop() {
-                if candidate < self.blocks.len() && self.blocks[candidate].is_none() {
+            if let Some(candidate) = self.store.free_blocks.pop() {
+                if candidate < self.store.blocks.len() && self.store.blocks[candidate].is_none() {
                     reused = Some(candidate);
                     break;
                 }
             }
         }
-        let ghost old_blocks = self.blocks@;
-        let ghost pre_gh = self.ghost_held@;
-        let ghost pre_gp = self.ghost_priv@;
+        let ghost old_blocks = self.store.blocks@;
+        let ghost pre_gh = self._ghost_held@;
+        let ghost pre_gp = self._ghost_priv@;
         let ghost bref = block.refs;
         let id = match reused {
             Some(slot) => {
-                self.blocks.set(slot, Some(block));
+                self.store.blocks.set(slot, Some(block));
                 slot
             }
             None => {
-                let id = self.blocks.len();
-                self.blocks.push(Some(block));
+                let id = self.store.blocks.len();
+                self.store.blocks.push(Some(block));
                 id
             }
         };
         proof {
-            self.ghost_held = Ghost(held_inc(pre_gh, id, bref as nat));
-            self.ghost_priv = Ghost(held_inc(pre_gp, id, 1));
-            assert(regions_covered(self.regions@, self.blocks@)) by {
+            self._ghost_held = Ghost(held_inc(pre_gh, id, bref as nat));
+            self._ghost_priv = Ghost(held_inc(pre_gp, id, 1));
+            assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
                 assert forall|r: int, u: int|
-                    0 <= r < self.regions@.len()
-                        && (#[trigger] self.regions@[r].member_set().contains(u))
-                        && !self.regions@[r].free_set().contains(u)
+                    0 <= r < self.topology.regions@.len()
+                        && (#[trigger] self.topology.regions@[r].member_set().contains(u))
+                        && !self.topology.regions@[r].free_set().contains(u)
                     implies (
                         runs_hold_unit(Seq::empty(), r as u8, u)
                         || exists|bid: int|
-                            0 <= bid < self.blocks@.len()
-                                && (#[trigger] self.blocks@[bid]).is_some()
-                                && runs_hold_unit(self.blocks@[bid].unwrap().runs@, r as u8, u)
+                            0 <= bid < self.store.blocks@.len()
+                                && (#[trigger] self.store.blocks@[bid]).is_some()
+                                && runs_hold_unit(self.store.blocks@[bid].unwrap().runs@, r as u8, u)
                     )
                 by {
                     if runs_hold_unit(block.runs@, r as u8, u) {
-                        assert(self.blocks@[id as int] == Some(block));
+                        assert(self.store.blocks@[id as int] == Some(block));
                     } else {
                         let bid = choose|bid: int|
                             0 <= bid < old_blocks.len()
                                 && (#[trigger] old_blocks[bid]).is_some()
                                 && runs_hold_unit(old_blocks[bid].unwrap().runs@, r as u8, u);
                         assert(bid != id as int);
-                        assert(self.blocks@[bid] == old_blocks[bid]);
+                        assert(self.store.blocks@[bid] == old_blocks[bid]);
                     }
                 };
             };
-            assert(blocks_disjoint(self.blocks@)) by {
+            assert(blocks_disjoint(self.store.blocks@)) by {
                 assert forall|b1: int, b2: int, k1: int, k2: int|
-                    0 <= b1 < self.blocks@.len()
-                        && 0 <= b2 < self.blocks@.len()
+                    0 <= b1 < self.store.blocks@.len()
+                        && 0 <= b2 < self.store.blocks@.len()
                         && b1 != b2
-                        && self.blocks@[b1].is_some()
-                        && self.blocks@[b2].is_some()
-                        && 0 <= k1 < self.blocks@[b1].unwrap().runs@.len()
-                        && 0 <= k2 < self.blocks@[b2].unwrap().runs@.len()
-                        && self.blocks@[b1].unwrap().runs@[k1].region
-                            == self.blocks@[b2].unwrap().runs@[k2].region
-                    implies self.blocks@[b1].unwrap().runs@[k1].unit_set().disjoint(
-                        self.blocks@[b2].unwrap().runs@[k2].unit_set(),
+                        && self.store.blocks@[b1].is_some()
+                        && self.store.blocks@[b2].is_some()
+                        && 0 <= k1 < self.store.blocks@[b1].unwrap().runs@.len()
+                        && 0 <= k2 < self.store.blocks@[b2].unwrap().runs@.len()
+                        && self.store.blocks@[b1].unwrap().runs@[k1].region
+                            == self.store.blocks@[b2].unwrap().runs@[k2].region
+                    implies self.store.blocks@[b1].unwrap().runs@[k1].unit_set().disjoint(
+                        self.store.blocks@[b2].unwrap().runs@[k2].unit_set(),
                     )
                 by {
                     if b1 == id as int {
-                        assert(self.blocks@[b1].unwrap() == block);
-                        assert(self.blocks@[b2] == old_blocks[b2]);
+                        assert(self.store.blocks@[b1].unwrap() == block);
+                        assert(self.store.blocks@[b2] == old_blocks[b2]);
                     } else if b2 == id as int {
-                        assert(self.blocks@[b2].unwrap() == block);
-                        assert(self.blocks@[b1] == old_blocks[b1]);
+                        assert(self.store.blocks@[b2].unwrap() == block);
+                        assert(self.store.blocks@[b1] == old_blocks[b1]);
                         assert(block.runs@[k2].unit_set().disjoint(
                             old_blocks[b1].unwrap().runs@[k1].unit_set(),
                         ));
                     } else {
-                        assert(self.blocks@[b1] == old_blocks[b1]);
-                        assert(self.blocks@[b2] == old_blocks[b2]);
+                        assert(self.store.blocks@[b1] == old_blocks[b1]);
+                        assert(self.store.blocks@[b2] == old_blocks[b2]);
                     }
                 };
             };
             assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 bid,
             ) by {
                 assert(block_refs_ok_fields(
                     old_blocks,
                     pre_gh,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     bid,
                 ));
             };
             assert(roles_ok_fields(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             )) by {
                 assert forall|bid: BlockId| #[trigger] block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     bid,
                 ) by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
-                        self.ghost_commit@,
+                        self._ghost_commit@,
                         bid,
                     ));
                     if bid == id {
                         assert(block_refs_ok_fields(
                             old_blocks,
                             pre_gh,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
+                            self.paging.placing.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             id,
                         ));
                         lemma_subcounts_from_principal_refs(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.copies.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.workload.copies.vals_spec(),
                             id,
                         );
                     }
@@ -1583,20 +1697,20 @@ impl BufferPool {
             };
             lemma_blocks_meta_preserves_roles_inv(
                 old_blocks,
-                self.blocks@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.groups.vals_spec(),
-                self.copies.vals_spec(),
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.workload.groups.vals_spec(),
+                self.workload.copies.vals_spec(),
             );
             lemma_blocks_meta_preserves_imported_sources(
                 old_blocks,
-                self.blocks@,
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.owners.map_view(),
-                self.sessions.map_view(),
+                self.store.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
             );
         }
         id
@@ -1618,75 +1732,75 @@ impl BufferPool {
             final(self).inv(),
             match res {
                 Some(id) => {
-                    &&& held_eq(final(self).ghost_held@, held_inc(old(self).ghost_held@, id, 1))
-                    &&& held_eq(final(self).ghost_priv@, held_inc(old(self).ghost_priv@, id, 1))
-                    &&& (id as int) < final(self).blocks@.len()
-                    &&& final(self).blocks@[id as int].is_some()
-                    &&& final(self).blocks@[id as int].unwrap().valid == valid
-                    &&& final(self).blocks@[id as int].unwrap().has_storage_spec()
+                    &&& held_eq(final(self)._ghost_held@, held_inc(old(self)._ghost_held@, id, 1))
+                    &&& held_eq(final(self)._ghost_priv@, held_inc(old(self)._ghost_priv@, id, 1))
+                    &&& (id as int) < final(self).store.blocks@.len()
+                    &&& final(self).store.blocks@[id as int].is_some()
+                    &&& final(self).store.blocks@[id as int].unwrap().valid == valid
+                    &&& final(self).store.blocks@[id as int].unwrap().has_storage_spec()
                 }
                 None => {
-                    &&& final(self).ghost_held@ == old(self).ghost_held@
-                    &&& final(self).ghost_priv@ == old(self).ghost_priv@
+                    &&& final(self)._ghost_held@ == old(self)._ghost_held@
+                    &&& final(self)._ghost_priv@ == old(self)._ghost_priv@
                 }
             },
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).classes == old(self).classes,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).blocks@.len() >= old(self).blocks@.len(),
-            forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
-                ==> final(self).blocks@[b] == old(self).blocks@[b],
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).store.blocks@.len() >= old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
+                ==> final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
         let r_idx = region as usize;
-        if r_idx >= self.regions.len() || size == 0 {
+        if r_idx >= self.topology.regions.len() || size == 0 {
             return None;
         }
-        let ghost old_regions = self.regions@;
-        let run = match self.regions[r_idx].take(size) {
+        let ghost old_regions = self.topology.regions@;
+        let run = match self.topology.regions[r_idx].take(size) {
             Some(r) => r,
             None => {
                 proof {
-                    lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
-                    lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
+                    lemma_regions_covered_same_nonfree(old_regions, self.topology.regions@, self.store.blocks@, r_idx as int);
+                    lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
                 }
                 return None;
             }
         };
         proof {
-            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
+            lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
             // Prove every existing block remains well-formed and disjoint from `run`.
-            assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
-                match #[trigger] self.blocks@[bid] {
+            assert forall|bid: int| 0 <= bid < self.store.blocks@.len() implies
+                match #[trigger] self.store.blocks@[bid] {
                     None => true,
-                    Some(b) => b.wf(self.regions@),
+                    Some(b) => b.wf(self.topology.regions@),
                 }
             by {
-                if let Some(b) = self.blocks@[bid] {
+                if let Some(b) = self.store.blocks@[bid] {
                     assert forall|k: int| 0 <= k < b.runs@.len() implies {
                         let br = #[trigger] b.runs@[k];
-                        &&& (br.region as int) < self.regions@.len()
+                        &&& (br.region as int) < self.topology.regions@.len()
                         &&& br.wf(
                             br.region,
-                            self.regions@[br.region as int].span_spec().0,
-                            self.regions@[br.region as int].span_spec().1,
+                            self.topology.regions@[br.region as int].span_spec().0,
+                            self.topology.regions@[br.region as int].span_spec().1,
                         )
-                        &&& self.regions@[br.region as int].free_set().disjoint(br.unit_set())
-                        &&& self.regions@[br.region as int].outside_set().disjoint(br.unit_set())
+                        &&& self.topology.regions@[br.region as int].free_set().disjoint(br.unit_set())
+                        &&& self.topology.regions@[br.region as int].outside_set().disjoint(br.unit_set())
                     } by {
                         let br = b.runs@[k];
                         if br.region as int == r_idx as int {
-                            assert(self.regions@[r_idx as int].free_set().subset_of(
+                            assert(self.topology.regions@[r_idx as int].free_set().subset_of(
                                 old_regions[r_idx as int].free_set(),
                             ));
                         }
@@ -1696,24 +1810,24 @@ impl BufferPool {
         }
         let mut runs: Vec<Run> = Vec::with_capacity(1);
         runs.push(run);
-        let uid = self.next_block_uid;
-        if self.next_block_uid < u64::MAX {
-            self.next_block_uid = self.next_block_uid + 1;
+        let uid = self.store.next_block_uid;
+        if self.store.next_block_uid < u64::MAX {
+            self.store.next_block_uid = self.store.next_block_uid + 1;
         }
         let block = Block::new(Some(class), runs, encoding, valid, owned, 1, uid);
         proof {
-            assert(block.wf(self.regions@));
-            assert(regions_covered_except(self.regions@, self.blocks@, block.runs@)) by {
+            assert(block.wf(self.topology.regions@));
+            assert(regions_covered_except(self.topology.regions@, self.store.blocks@, block.runs@)) by {
                 assert forall|r: int, u: int|
-                    0 <= r < self.regions@.len()
-                        && (#[trigger] self.regions@[r].member_set().contains(u))
-                        && !self.regions@[r].free_set().contains(u)
+                    0 <= r < self.topology.regions@.len()
+                        && (#[trigger] self.topology.regions@[r].member_set().contains(u))
+                        && !self.topology.regions@[r].free_set().contains(u)
                     implies (
                         runs_hold_unit(block.runs@, r as u8, u)
                         || exists|bid: int|
-                            0 <= bid < self.blocks@.len()
-                                && (#[trigger] self.blocks@[bid]).is_some()
-                                && runs_hold_unit(self.blocks@[bid].unwrap().runs@, r as u8, u)
+                            0 <= bid < self.store.blocks@.len()
+                                && (#[trigger] self.store.blocks@[bid]).is_some()
+                                && runs_hold_unit(self.store.blocks@[bid].unwrap().runs@, r as u8, u)
                     )
                 by {
                     if r == r_idx as int && run.unit_set().contains(u) {
@@ -1725,19 +1839,19 @@ impl BufferPool {
                 };
             };
             assert forall|b2: int, k1: int, k2: int|
-                0 <= b2 < self.blocks@.len()
-                    && self.blocks@[b2].is_some()
+                0 <= b2 < self.store.blocks@.len()
+                    && self.store.blocks@[b2].is_some()
                     && 0 <= k1 < block.runs@.len()
-                    && 0 <= k2 < self.blocks@[b2].unwrap().runs@.len()
-                    && block.runs@[k1].region == self.blocks@[b2].unwrap().runs@[k2].region
+                    && 0 <= k2 < self.store.blocks@[b2].unwrap().runs@.len()
+                    && block.runs@[k1].region == self.store.blocks@[b2].unwrap().runs@[k2].region
                 implies block.runs@[k1].unit_set().disjoint(
-                    self.blocks@[b2].unwrap().runs@[k2].unit_set(),
+                    self.store.blocks@[b2].unwrap().runs@[k2].unit_set(),
                 )
             by {
                 assert(k1 == 0);
                 assert(run.unit_set().subset_of(old_regions[r_idx as int].free_set()));
                 assert(old_regions[r_idx as int].free_set().disjoint(
-                    self.blocks@[b2].unwrap().runs@[k2].unit_set(),
+                    self.store.blocks@[b2].unwrap().runs@[k2].unit_set(),
                 ));
             };
         }
@@ -1752,65 +1866,65 @@ impl BufferPool {
             final(self).inv(),
             match res {
                 Some((id, _)) => {
-                    &&& held_eq(final(self).ghost_held@, held_inc(old(self).ghost_held@, id, 1))
-                    &&& held_eq(final(self).ghost_priv@, held_inc(old(self).ghost_priv@, id, 1))
-                    &&& (id as int) < final(self).blocks@.len()
-                    &&& final(self).blocks@[id as int].is_some()
+                    &&& held_eq(final(self)._ghost_held@, held_inc(old(self)._ghost_held@, id, 1))
+                    &&& held_eq(final(self)._ghost_priv@, held_inc(old(self)._ghost_priv@, id, 1))
+                    &&& (id as int) < final(self).store.blocks@.len()
+                    &&& final(self).store.blocks@[id as int].is_some()
                 }
                 None => {
-                    &&& final(self).ghost_held@ == old(self).ghost_held@
-                    &&& final(self).ghost_priv@ == old(self).ghost_priv@
+                    &&& final(self)._ghost_held@ == old(self)._ghost_held@
+                    &&& final(self)._ghost_priv@ == old(self)._ghost_priv@
                 }
             },
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).blocks@.len() >= old(self).blocks@.len(),
-            forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
-                ==> final(self).blocks@[b] == old(self).blocks@[b],
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.blocks@.len() >= old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
+                ==> final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
         let r_idx = slots as usize;
-        if r_idx >= self.regions.len() {
+        if r_idx >= self.topology.regions.len() {
             return None;
         }
-        let ghost old_regions = self.regions@;
-        let run = match self.regions[r_idx].take_row() {
+        let ghost old_regions = self.topology.regions@;
+        let run = match self.topology.regions[r_idx].take_row() {
             Some(r) => r,
             None => {
                 proof {
-                    lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
-                    lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
+                    lemma_regions_covered_same_nonfree(old_regions, self.topology.regions@, self.store.blocks@, r_idx as int);
+                    lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
                 }
                 return None;
             }
         };
         let slot_unit = run.first();
         proof {
-            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
-            assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
-                match #[trigger] self.blocks@[bid] {
+            lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
+            assert forall|bid: int| 0 <= bid < self.store.blocks@.len() implies
+                match #[trigger] self.store.blocks@[bid] {
                     None => true,
-                    Some(b) => b.wf(self.regions@),
+                    Some(b) => b.wf(self.topology.regions@),
                 }
             by {
-                if let Some(b) = self.blocks@[bid] {
+                if let Some(b) = self.store.blocks@[bid] {
                     assert forall|k: int| 0 <= k < b.runs@.len() implies {
                         let br = #[trigger] b.runs@[k];
-                        &&& (br.region as int) < self.regions@.len()
+                        &&& (br.region as int) < self.topology.regions@.len()
                         &&& br.wf(
                             br.region,
-                            self.regions@[br.region as int].span_spec().0,
-                            self.regions@[br.region as int].span_spec().1,
+                            self.topology.regions@[br.region as int].span_spec().0,
+                            self.topology.regions@[br.region as int].span_spec().1,
                         )
-                        &&& self.regions@[br.region as int].free_set().disjoint(br.unit_set())
-                        &&& self.regions@[br.region as int].outside_set().disjoint(br.unit_set())
+                        &&& self.topology.regions@[br.region as int].free_set().disjoint(br.unit_set())
+                        &&& self.topology.regions@[br.region as int].outside_set().disjoint(br.unit_set())
                     } by {
                         let br = b.runs@[k];
                         if br.region as int == r_idx as int {
-                            assert(self.regions@[r_idx as int].free_set().subset_of(
+                            assert(self.topology.regions@[r_idx as int].free_set().subset_of(
                                 old_regions[r_idx as int].free_set(),
                             ));
                         }
@@ -1820,24 +1934,24 @@ impl BufferPool {
         }
         let mut runs: Vec<Run> = Vec::with_capacity(1);
         runs.push(run);
-        let uid = self.next_block_uid;
-        if self.next_block_uid < u64::MAX {
-            self.next_block_uid = self.next_block_uid + 1;
+        let uid = self.store.next_block_uid;
+        if self.store.next_block_uid < u64::MAX {
+            self.store.next_block_uid = self.store.next_block_uid + 1;
         }
         let block = Block::new(None, runs, ([0u8; 32], [0u8; 32]), Validity::Everywhere, 1, 1, uid);
         proof {
-            assert(block.wf(self.regions@));
-            assert(regions_covered_except(self.regions@, self.blocks@, block.runs@)) by {
+            assert(block.wf(self.topology.regions@));
+            assert(regions_covered_except(self.topology.regions@, self.store.blocks@, block.runs@)) by {
                 assert forall|r: int, u: int|
-                    0 <= r < self.regions@.len()
-                        && (#[trigger] self.regions@[r].member_set().contains(u))
-                        && !self.regions@[r].free_set().contains(u)
+                    0 <= r < self.topology.regions@.len()
+                        && (#[trigger] self.topology.regions@[r].member_set().contains(u))
+                        && !self.topology.regions@[r].free_set().contains(u)
                     implies (
                         runs_hold_unit(block.runs@, r as u8, u)
                         || exists|bid: int|
-                            0 <= bid < self.blocks@.len()
-                                && (#[trigger] self.blocks@[bid]).is_some()
-                                && runs_hold_unit(self.blocks@[bid].unwrap().runs@, r as u8, u)
+                            0 <= bid < self.store.blocks@.len()
+                                && (#[trigger] self.store.blocks@[bid]).is_some()
+                                && runs_hold_unit(self.store.blocks@[bid].unwrap().runs@, r as u8, u)
                     )
                 by {
                     if r == r_idx as int && run.unit_set().contains(u) {
@@ -1849,19 +1963,19 @@ impl BufferPool {
                 };
             };
             assert forall|b2: int, k1: int, k2: int|
-                0 <= b2 < self.blocks@.len()
-                    && self.blocks@[b2].is_some()
+                0 <= b2 < self.store.blocks@.len()
+                    && self.store.blocks@[b2].is_some()
                     && 0 <= k1 < block.runs@.len()
-                    && 0 <= k2 < self.blocks@[b2].unwrap().runs@.len()
-                    && block.runs@[k1].region == self.blocks@[b2].unwrap().runs@[k2].region
+                    && 0 <= k2 < self.store.blocks@[b2].unwrap().runs@.len()
+                    && block.runs@[k1].region == self.store.blocks@[b2].unwrap().runs@[k2].region
                 implies block.runs@[k1].unit_set().disjoint(
-                    self.blocks@[b2].unwrap().runs@[k2].unit_set(),
+                    self.store.blocks@[b2].unwrap().runs@[k2].unit_set(),
                 )
             by {
                 assert(k1 == 0);
                 assert(run.unit_set().subset_of(old_regions[r_idx as int].free_set()));
                 assert(old_regions[r_idx as int].free_set().disjoint(
-                    self.blocks@[b2].unwrap().runs@[k2].unit_set(),
+                    self.store.blocks@[b2].unwrap().runs@[k2].unit_set(),
                 ));
             };
         }
@@ -1876,57 +1990,57 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==>
-                final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==>
+                final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some(),
     {
         let r_idx = region as usize;
-        if id >= self.blocks.len() || self.blocks[id].is_none() || r_idx >= self.regions.len() || size == 0 {
+        if id >= self.store.blocks.len() || self.store.blocks[id].is_none() || r_idx >= self.topology.regions.len() || size == 0 {
             return false;
         }
-        let ghost old_regions = self.regions@;
-        let ghost old_blocks = self.blocks@;
-        let run = match self.regions[r_idx].take(size) {
+        let ghost old_regions = self.topology.regions@;
+        let ghost old_blocks = self.store.blocks@;
+        let run = match self.topology.regions[r_idx].take(size) {
             Some(r) => r,
             None => {
                 proof {
-                    lemma_regions_covered_same_nonfree(old_regions, self.regions@, self.blocks@, r_idx as int);
-                    lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
+                    lemma_regions_covered_same_nonfree(old_regions, self.topology.regions@, self.store.blocks@, r_idx as int);
+                    lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
                 }
                 return false;
             }
         };
-        let mut slot = self.blocks[id].take();
+        let mut slot = self.store.blocks[id].take();
         if let Some(mut b) = slot {
             b.runs.push(run);
             slot = Some(b);
         }
-        self.blocks.set(id, slot);
+        self.store.blocks.set(id, slot);
         proof {
-            lemma_immutable_partners_wf_frame(old_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
+            lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
             assert(run.unit_set().subset_of(old_regions[r_idx as int].free_set()));
-            assert(regions_covered(self.regions@, self.blocks@)) by {
+            assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
                 assert forall|r: int, u: int|
-                    0 <= r < self.regions@.len()
-                        && (#[trigger] self.regions@[r].member_set().contains(u))
-                        && !self.regions@[r].free_set().contains(u)
+                    0 <= r < self.topology.regions@.len()
+                        && (#[trigger] self.topology.regions@[r].member_set().contains(u))
+                        && !self.topology.regions@[r].free_set().contains(u)
                     implies (
                         runs_hold_unit(Seq::empty(), r as u8, u)
                         || exists|bid: int|
-                            0 <= bid < self.blocks@.len()
-                                && (#[trigger] self.blocks@[bid]).is_some()
-                                && runs_hold_unit(self.blocks@[bid].unwrap().runs@, r as u8, u)
+                            0 <= bid < self.store.blocks@.len()
+                                && (#[trigger] self.store.blocks@[bid]).is_some()
+                                && runs_hold_unit(self.store.blocks@[bid].unwrap().runs@, r as u8, u)
                     )
                 by {
                     if r == r_idx as int && run.unit_set().contains(u) {
-                        let new_b = self.blocks@[id as int].unwrap();
+                        let new_b = self.store.blocks@[id as int].unwrap();
                         assert(new_b.runs@[new_b.runs@.len() - 1] == run);
                         assert(runs_hold_unit(new_b.runs@, r as u8, u));
                     } else {
@@ -1936,40 +2050,40 @@ impl BufferPool {
                             0 <= bid < old_blocks.len()
                                 && (#[trigger] old_blocks[bid]).is_some()
                                 && runs_hold_unit(old_blocks[bid].unwrap().runs@, r as u8, u);
-                        assert(self.blocks@[bid].is_some());
+                        assert(self.store.blocks@[bid].is_some());
                         if bid == id as int {
                             let k = choose|k: int|
                                 0 <= k < old_blocks[bid].unwrap().runs@.len()
                                     && (#[trigger] old_blocks[bid].unwrap().runs@[k]).region == r as u8
                                     && old_blocks[bid].unwrap().runs@[k].unit_set().contains(u);
-                            assert(self.blocks@[bid].unwrap().runs@[k] == old_blocks[bid].unwrap().runs@[k]);
+                            assert(self.store.blocks@[bid].unwrap().runs@[k] == old_blocks[bid].unwrap().runs@[k]);
                         }
                     }
                 };
             };
-            assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
-                match #[trigger] self.blocks@[bid] {
+            assert forall|bid: int| 0 <= bid < self.store.blocks@.len() implies
+                match #[trigger] self.store.blocks@[bid] {
                     None => true,
-                    Some(b) => b.wf(self.regions@),
+                    Some(b) => b.wf(self.topology.regions@),
                 }
             by {
-                if let Some(b) = self.blocks@[bid] {
+                if let Some(b) = self.store.blocks@[bid] {
                     assert forall|k: int| 0 <= k < b.runs@.len() implies {
                         let br = #[trigger] b.runs@[k];
-                        &&& (br.region as int) < self.regions@.len()
+                        &&& (br.region as int) < self.topology.regions@.len()
                         &&& br.wf(
                             br.region,
-                            self.regions@[br.region as int].span_spec().0,
-                            self.regions@[br.region as int].span_spec().1,
+                            self.topology.regions@[br.region as int].span_spec().0,
+                            self.topology.regions@[br.region as int].span_spec().1,
                         )
-                        &&& self.regions@[br.region as int].free_set().disjoint(br.unit_set())
-                        &&& self.regions@[br.region as int].outside_set().disjoint(br.unit_set())
+                        &&& self.topology.regions@[br.region as int].free_set().disjoint(br.unit_set())
+                        &&& self.topology.regions@[br.region as int].outside_set().disjoint(br.unit_set())
                     } by {
                         let br = b.runs@[k];
                         if bid == id as int && k == b.runs@.len() - 1 {
                             assert(br == run);
                         } else if br.region as int == r_idx as int {
-                            assert(self.regions@[r_idx as int].free_set().subset_of(
+                            assert(self.topology.regions@[r_idx as int].free_set().subset_of(
                                 old_regions[r_idx as int].free_set(),
                             ));
                         }
@@ -1987,28 +2101,28 @@ impl BufferPool {
                     };
                 }
             };
-            assert(blocks_disjoint(self.blocks@)) by {
+            assert(blocks_disjoint(self.store.blocks@)) by {
                 assert forall|b1: int, b2: int, k1: int, k2: int|
-                    0 <= b1 < self.blocks@.len()
-                        && 0 <= b2 < self.blocks@.len()
+                    0 <= b1 < self.store.blocks@.len()
+                        && 0 <= b2 < self.store.blocks@.len()
                         && b1 != b2
-                        && self.blocks@[b1].is_some()
-                        && self.blocks@[b2].is_some()
-                        && 0 <= k1 < self.blocks@[b1].unwrap().runs@.len()
-                        && 0 <= k2 < self.blocks@[b2].unwrap().runs@.len()
-                        && self.blocks@[b1].unwrap().runs@[k1].region
-                            == self.blocks@[b2].unwrap().runs@[k2].region
-                    implies self.blocks@[b1].unwrap().runs@[k1].unit_set().disjoint(
-                        self.blocks@[b2].unwrap().runs@[k2].unit_set(),
+                        && self.store.blocks@[b1].is_some()
+                        && self.store.blocks@[b2].is_some()
+                        && 0 <= k1 < self.store.blocks@[b1].unwrap().runs@.len()
+                        && 0 <= k2 < self.store.blocks@[b2].unwrap().runs@.len()
+                        && self.store.blocks@[b1].unwrap().runs@[k1].region
+                            == self.store.blocks@[b2].unwrap().runs@[k2].region
+                    implies self.store.blocks@[b1].unwrap().runs@[k1].unit_set().disjoint(
+                        self.store.blocks@[b2].unwrap().runs@[k2].unit_set(),
                     )
                 by {
-                    if b1 == id as int && k1 == self.blocks@[b1].unwrap().runs@.len() - 1 {
-                        assert(self.blocks@[b1].unwrap().runs@[k1] == run);
+                    if b1 == id as int && k1 == self.store.blocks@[b1].unwrap().runs@.len() - 1 {
+                        assert(self.store.blocks@[b1].unwrap().runs@[k1] == run);
                         assert(old_regions[r_idx as int].free_set().disjoint(
                             old_blocks[b2].unwrap().runs@[k2].unit_set(),
                         ));
-                    } else if b2 == id as int && k2 == self.blocks@[b2].unwrap().runs@.len() - 1 {
-                        assert(self.blocks@[b2].unwrap().runs@[k2] == run);
+                    } else if b2 == id as int && k2 == self.store.blocks@[b2].unwrap().runs@.len() - 1 {
+                        assert(self.store.blocks@[b2].unwrap().runs@[k2] == run);
                         assert(old_regions[r_idx as int].free_set().disjoint(
                             old_blocks[b1].unwrap().runs@[k1].unit_set(),
                         ));
@@ -2016,48 +2130,48 @@ impl BufferPool {
                 };
             };
             assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 bid,
             ) by {
                 assert(block_refs_ok_fields(
                     old_blocks,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     bid,
                 ));
             };
             lemma_blocks_meta_preserves_roles_inv(
                 old_blocks,
-                self.blocks@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.groups.vals_spec(),
-                self.copies.vals_spec(),
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.workload.groups.vals_spec(),
+                self.workload.copies.vals_spec(),
             );
             lemma_blocks_meta_preserves_imported_sources(
                 old_blocks,
-                self.blocks@,
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.owners.map_view(),
-                self.sessions.map_view(),
+                self.store.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
             );
         }
         true
@@ -2077,116 +2191,116 @@ impl BufferPool {
     pub(crate) fn reclaim(&mut self, id: BlockId)
         requires
             old(self).inv(),
-            held_at(old(self).ghost_held@, id) >= 1,
-            held_at(old(self).ghost_priv@, id) < held_at(old(self).ghost_held@, id),
-            held_at(old(self).ghost_commit@, id) < held_at(old(self).ghost_held@, id),
+            held_at(old(self)._ghost_held@, id) >= 1,
+            held_at(old(self)._ghost_priv@, id) < held_at(old(self)._ghost_held@, id),
+            held_at(old(self)._ghost_commit@, id) < held_at(old(self)._ghost_held@, id),
         ensures
-            forall|b: BlockId| #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
+            forall|b: BlockId| #[trigger] device_copies_kept(old(self).store.cache.map_view(), final(self).store.cache.map_view(), b),
             final(self).inv(),
-            held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, id, 1)),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, held_dec(old(self)._ghost_held@, id, 1)),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_pending_commits(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            regions_units_le(old(self).regions@, final(self).regions@),
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources.dom_spec().subset_of(old(self).imported_sources.dom_spec()),
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b) >= 1 ==> {
-                &&& (b as int) < final(self).blocks@.len()
-                &&& final(self).blocks@[b as int].is_some()
-                &&& old(self).blocks@[b as int].is_some()
-                &&& final(self).blocks@[b as int].unwrap().valid == old(self).blocks@[b as int].unwrap().valid
-                &&& final(self).blocks@[b as int].unwrap().runs@ == old(self).blocks@[b as int].unwrap().runs@
-                &&& final(self).blocks@[b as int].unwrap().paged == old(self).blocks@[b as int].unwrap().paged
-                &&& seq_sum(final(self).cache.vals_spec(), f_entry_device_refs(b))
-                    == seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b))
-                &&& seq_sum(final(self).cache.vals_spec(), f_entry_host_refs(b))
-                    == seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(b))
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources.dom_spec().subset_of(old(self).handoffs.imported_sources.dom_spec()),
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) >= 1 ==> {
+                &&& (b as int) < final(self).store.blocks@.len()
+                &&& final(self).store.blocks@[b as int].is_some()
+                &&& old(self).store.blocks@[b as int].is_some()
+                &&& final(self).store.blocks@[b as int].unwrap().valid == old(self).store.blocks@[b as int].unwrap().valid
+                &&& final(self).store.blocks@[b as int].unwrap().runs@ == old(self).store.blocks@[b as int].unwrap().runs@
+                &&& final(self).store.blocks@[b as int].unwrap().paged == old(self).store.blocks@[b as int].unwrap().paged
+                &&& seq_sum(final(self).store.cache.vals_spec(), f_entry_device_refs(b))
+                    == seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(b))
+                &&& seq_sum(final(self).store.cache.vals_spec(), f_entry_host_refs(b))
+                    == seq_sum(old(self).store.cache.vals_spec(), f_entry_host_refs(b))
             },
     {
         proof {
             // The cache so far keeps every copy it had.
-            lemma_kept_refl(self.cache.map_view());
+            lemma_kept_refl(self.store.cache.map_view());
         }
         proof {
             self.lemma_held_is_live(id);
         }
-        if id >= self.blocks.len() {
+        if id >= self.store.blocks.len() {
             return;
         }
-        let refs = match &self.blocks[id] {
+        let refs = match &self.store.blocks[id] {
             Some(b) => b.refs,
             None => return,
         };
         if refs == u32::MAX {
             // Sticky `u32::MAX` saturation: keep block alive, consume the caller's ghost ref.
-            let ghost pre_gh = self.ghost_held@;
+            let ghost pre_gh = self._ghost_held@;
             proof {
-                self.ghost_held = Ghost(held_dec(pre_gh, id, 1));
+                self._ghost_held = Ghost(held_dec(pre_gh, id, 1));
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
-                        self.blocks@,
+                        self.store.blocks@,
                         pre_gh,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) <= held_at(self.ghost_held@, b)
-                    && held_at(self.ghost_commit@, b) <= held_at(self.ghost_held@, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) <= held_at(self._ghost_held@, b)
+                    && held_at(self._ghost_commit@, b) <= held_at(self._ghost_held@, b)
                 by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
                 lemma_roles_ok_ghost_held_monotone(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                 );
-                assert forall|b: BlockId| held_at(self.ghost_held@, b) >= 1 implies
-                    (b as int) < self.blocks@.len() && self.blocks@[b as int].is_some()
+                assert forall|b: BlockId| held_at(self._ghost_held@, b) >= 1 implies
+                    (b as int) < self.store.blocks@.len() && self.store.blocks@[b as int].is_some()
                 by {
                     self.lemma_held_is_live(b);
                 };
@@ -2194,68 +2308,68 @@ impl BufferPool {
             return;
         }
         if refs > 1 {
-            let ghost pre_blocks = self.blocks@;
-            let ghost pre_gh = self.ghost_held@;
+            let ghost pre_blocks = self.store.blocks@;
+            let ghost pre_gh = self._ghost_held@;
             self.set_block_refs(id, refs - 1);
             proof {
-                self.ghost_held = Ghost(held_dec(pre_gh, id, 1));
+                self._ghost_held = Ghost(held_dec(pre_gh, id, 1));
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     bid,
                 ) by {
                     assert(block_refs_ok_fields(
                         pre_blocks,
                         pre_gh,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         bid,
                     ));
                 };
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) <= held_at(self.ghost_held@, b)
-                    && held_at(self.ghost_commit@, b) <= held_at(self.ghost_held@, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) <= held_at(self._ghost_held@, b)
+                    && held_at(self._ghost_commit@, b) <= held_at(self._ghost_held@, b)
                 by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
                 lemma_roles_ok_ghost_held_monotone(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                 );
-                assert forall|b: BlockId| held_at(self.ghost_held@, b) >= 1 implies
-                    (b as int) < self.blocks@.len() && self.blocks@[b as int].is_some()
+                assert forall|b: BlockId| held_at(self._ghost_held@, b) >= 1 implies
+                    (b as int) < self.store.blocks@.len() && self.store.blocks@[b as int].is_some()
                 by {
                     self.lemma_held_is_live(b);
                 };
@@ -2269,8 +2383,8 @@ impl BufferPool {
         // Last reference: its runs go back to their regions, its pages to their ledger.
         self.reclaim_last(id);
         proof {
-            assert forall|b: BlockId| held_at(self.ghost_held@, b) >= 1 implies
-                (b as int) < self.blocks@.len() && self.blocks@[b as int].is_some()
+            assert forall|b: BlockId| held_at(self._ghost_held@, b) >= 1 implies
+                (b as int) < self.store.blocks@.len() && self.store.blocks@[b as int].is_some()
             by {
                 self.lemma_held_is_live(b);
             };
@@ -2282,128 +2396,128 @@ impl BufferPool {
     fn reclaim_last(&mut self, id: BlockId)
         requires
             old(self).inv(),
-            held_at(old(self).ghost_held@, id) >= 1,
-            held_at(old(self).ghost_priv@, id) < held_at(old(self).ghost_held@, id),
-            held_at(old(self).ghost_commit@, id) < held_at(old(self).ghost_held@, id),
-            (id as int) < old(self).blocks@.len(),
-            old(self).blocks@[id as int].is_some(),
-            old(self).blocks@[id as int].unwrap().refs == 1,
+            held_at(old(self)._ghost_held@, id) >= 1,
+            held_at(old(self)._ghost_priv@, id) < held_at(old(self)._ghost_held@, id),
+            held_at(old(self)._ghost_commit@, id) < held_at(old(self)._ghost_held@, id),
+            (id as int) < old(self).store.blocks@.len(),
+            old(self).store.blocks@[id as int].is_some(),
+            old(self).store.blocks@[id as int].unwrap().refs == 1,
         ensures
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).inv(),
-            held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, id, 1)),
-            held_at(final(self).ghost_held@, id) == 0,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, held_dec(old(self)._ghost_held@, id, 1)),
+            held_at(final(self)._ghost_held@, id) == 0,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_pending_commits(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            regions_units_le(old(self).regions@, final(self).regions@),
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).cache == old(self).cache,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() && b != id as int ==>
-                final(self).blocks@[b] == old(self).blocks@[b],
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() && b != id as int ==>
+                final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
-        let ghost pre_blocks = self.blocks@;
-        let ghost pre_gh = self.ghost_held@;
+        let ghost pre_blocks = self.store.blocks@;
+        let ghost pre_gh = self._ghost_held@;
         proof {
             assert(block_refs_ok_fields(
                 pre_blocks,
                 pre_gh,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 id,
             ));
             assert(held_at(pre_gh, id) >= 1);
             assert(pre_blocks[id as int].is_some() && pre_blocks[id as int].unwrap().refs == 1);
             assert(self.principal_refs(id) == 0 && held_at(pre_gh, id) == 1);
         }
-        let taken = crate::collections::vec_replace(&mut self.blocks, id, None);
-        self.free_blocks.push(id);
+        let taken = crate::collections::vec_replace(&mut self.store.blocks, id, None);
+        self.store.free_blocks.push(id);
         proof {
-            self.ghost_held = Ghost(held_dec(pre_gh, id, 1));
+            self._ghost_held = Ghost(held_dec(pre_gh, id, 1));
             assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 bid,
             ) by {
                 assert(block_refs_ok_fields(
                     pre_blocks,
                     pre_gh,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     bid,
                 ));
             };
             assert forall|b: BlockId|
-                held_at(self.ghost_priv@, b) <= held_at(self.ghost_held@, b)
-                    && held_at(self.ghost_commit@, b) <= held_at(self.ghost_held@, b)
+                held_at(self._ghost_priv@, b) <= held_at(self._ghost_held@, b)
+                    && held_at(self._ghost_commit@, b) <= held_at(self._ghost_held@, b)
             by {
                 assert(block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ));
             };
             lemma_roles_ok_ghost_held_monotone(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 pre_gh,
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             );
             lemma_reclaim_last_preserves_roles_inv(
                 pre_blocks,
-                self.blocks@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.sessions.map_view(),
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.topology.sessions.map_view(),
                 id,
             );
         }
@@ -2416,17 +2530,17 @@ impl BufferPool {
         let runs = block.runs;
         proof {
             assert(runs@.subrange(0, runs@.len() as int) =~= runs@);
-            assert(regions_covered_except(self.regions@, self.blocks@, runs@.subrange(0, runs@.len() as int))) by {
+            assert(regions_covered_except(self.topology.regions@, self.store.blocks@, runs@.subrange(0, runs@.len() as int))) by {
                 assert forall|r: int, u: int|
-                    0 <= r < self.regions@.len()
-                        && (#[trigger] self.regions@[r].member_set().contains(u))
-                        && !self.regions@[r].free_set().contains(u)
+                    0 <= r < self.topology.regions@.len()
+                        && (#[trigger] self.topology.regions@[r].member_set().contains(u))
+                        && !self.topology.regions@[r].free_set().contains(u)
                     implies (
                         runs_hold_unit(runs@.subrange(0, runs@.len() as int), r as u8, u)
                         || exists|bid: int|
-                            0 <= bid < self.blocks@.len()
-                                && (#[trigger] self.blocks@[bid]).is_some()
-                                && runs_hold_unit(self.blocks@[bid].unwrap().runs@, r as u8, u)
+                            0 <= bid < self.store.blocks@.len()
+                                && (#[trigger] self.store.blocks@[bid]).is_some()
+                                && runs_hold_unit(self.store.blocks@[bid].unwrap().runs@, r as u8, u)
                     )
                 by {
                     let bid = choose|bid: int|
@@ -2436,7 +2550,7 @@ impl BufferPool {
                     if bid == id as int {
                         assert(pre_blocks[bid].unwrap().runs@ == runs@);
                     } else {
-                        assert(self.blocks@[bid] == pre_blocks[bid]);
+                        assert(self.store.blocks@[bid] == pre_blocks[bid]);
                     }
                 };
             };
@@ -2444,84 +2558,84 @@ impl BufferPool {
         let mut i: usize = 0;
         while i < runs.len()
             invariant
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.imported_sources == old(self).imported_sources,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                 self.struct_inv(),
                 self.refs_balanced(),
-                regions_covered_except(self.regions@, self.blocks@, runs@.subrange(i as int, runs@.len() as int)),
+                regions_covered_except(self.topology.regions@, self.store.blocks@, runs@.subrange(i as int, runs@.len() as int)),
                 self.roles_inv(),
-                held_eq(self.ghost_held@, held_dec(old(self).ghost_held@, id, 1)),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, held_dec(old(self)._ghost_held@, id, 1)),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_pending_commits(*old(self), *self),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                regions_units_le(old(self).regions@, self.regions@),
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.copies == old(self).copies,
-                self.cache == old(self).cache,
-                self.blocks@.len() == old(self).blocks@.len(),
-                forall|b: int| 0 <= b < self.blocks@.len() && b != id as int ==>
-                    self.blocks@[b] == old(self).blocks@[b],
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
+                self.store.cache == old(self).store.cache,
+                self.store.blocks@.len() == old(self).store.blocks@.len(),
+                forall|b: int| 0 <= b < self.store.blocks@.len() && b != id as int ==>
+                    self.store.blocks@[b] == old(self).store.blocks@[b],
                 0 <= i <= runs@.len(),
                 forall|k: int| i <= k < runs@.len() ==> {
                     let run = #[trigger] runs@[k];
-                    &&& (run.region as int) < self.regions@.len()
+                    &&& (run.region as int) < self.topology.regions@.len()
                     &&& run.wf(
                         run.region,
-                        self.regions@[run.region as int].span_spec().0,
-                        self.regions@[run.region as int].span_spec().1,
+                        self.topology.regions@[run.region as int].span_spec().0,
+                        self.topology.regions@[run.region as int].span_spec().1,
                     )
-                    &&& self.regions@[run.region as int].free_set().disjoint(run.unit_set())
-                    &&& self.regions@[run.region as int].outside_set().disjoint(run.unit_set())
+                    &&& self.topology.regions@[run.region as int].free_set().disjoint(run.unit_set())
+                    &&& self.topology.regions@[run.region as int].outside_set().disjoint(run.unit_set())
                 },
                 forall|a: int, b: int|
                     #![trigger runs@[a], runs@[b]]
                     i <= a < b < runs@.len() && runs@[a].region == runs@[b].region ==>
                         runs@[a].unit_set().disjoint(runs@[b].unit_set()),
                 forall|bid: int, k1: int, k2: int|
-                    0 <= bid < self.blocks@.len()
-                        && self.blocks@[bid].is_some()
+                    0 <= bid < self.store.blocks@.len()
+                        && self.store.blocks@[bid].is_some()
                         && i <= k1 < runs@.len()
-                        && 0 <= k2 < self.blocks@[bid].unwrap().runs@.len()
-                        && runs@[k1].region == self.blocks@[bid].unwrap().runs@[k2].region
+                        && 0 <= k2 < self.store.blocks@[bid].unwrap().runs@.len()
+                        && runs@[k1].region == self.store.blocks@[bid].unwrap().runs@[k2].region
                     ==> runs@[k1].unit_set().disjoint(
-                        self.blocks@[bid].unwrap().runs@[k2].unit_set(),
+                        self.store.blocks@[bid].unwrap().runs@[k2].unit_set(),
                     ),
             decreases runs@.len() - i,
         {
             let run = runs[i];
             let r_idx = run.region as usize;
-            let ghost prev_regions = self.regions@;
+            let ghost prev_regions = self.topology.regions@;
             if is_row {
-                self.regions[r_idx].give_row(run);
+                self.topology.regions[r_idx].give_row(run);
             } else {
-                self.regions[r_idx].give(run);
+                self.topology.regions[r_idx].give(run);
             }
             proof {
-                lemma_immutable_partners_wf_frame(prev_regions, self.regions@, self.groups.vals_spec(), self.groups.vals_spec());
-                assert(self.regions@[r_idx as int].free_set()
+                lemma_immutable_partners_wf_frame(prev_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
+                assert(self.topology.regions@[r_idx as int].free_set()
                     =~= prev_regions[r_idx as int].free_set().union(run.unit_set()));
-                assert(self.regions@[r_idx as int].outside_set()
+                assert(self.topology.regions@[r_idx as int].outside_set()
                     =~= prev_regions[r_idx as int].outside_set());
                 assert(regions_covered_except(
-                    self.regions@,
-                    self.blocks@,
+                    self.topology.regions@,
+                    self.store.blocks@,
                     runs@.subrange(i as int + 1, runs@.len() as int),
                 )) by {
                     assert forall|r: int, u: int|
-                        0 <= r < self.regions@.len()
-                            && (#[trigger] self.regions@[r].member_set().contains(u))
-                            && !self.regions@[r].free_set().contains(u)
+                        0 <= r < self.topology.regions@.len()
+                            && (#[trigger] self.topology.regions@[r].member_set().contains(u))
+                            && !self.topology.regions@[r].free_set().contains(u)
                         implies (
                             runs_hold_unit(runs@.subrange(i as int + 1, runs@.len() as int), r as u8, u)
                             || exists|bid: int|
-                                0 <= bid < self.blocks@.len()
-                                    && (#[trigger] self.blocks@[bid]).is_some()
-                                    && runs_hold_unit(self.blocks@[bid].unwrap().runs@, r as u8, u)
+                                0 <= bid < self.store.blocks@.len()
+                                    && (#[trigger] self.store.blocks@[bid]).is_some()
+                                    && runs_hold_unit(self.store.blocks@[bid].unwrap().runs@, r as u8, u)
                         )
                     by {
                         assert(prev_regions[r].member_set().contains(u));
@@ -2534,7 +2648,7 @@ impl BufferPool {
                             if k == 0 {
                                 assert(runs@.subrange(i as int, runs@.len() as int)[0] == run);
                                 assert(r == r_idx as int && run.unit_set().contains(u));
-                                assert(self.regions@[r_idx as int].free_set().contains(u));
+                                assert(self.topology.regions@[r_idx as int].free_set().contains(u));
                             } else {
                                 assert(runs@.subrange(i as int + 1, runs@.len() as int)[k - 1]
                                     == runs@.subrange(i as int, runs@.len() as int)[k]);
@@ -2542,23 +2656,23 @@ impl BufferPool {
                         }
                     };
                 };
-                assert forall|bid: int| 0 <= bid < self.blocks@.len() implies
-                    match #[trigger] self.blocks@[bid] {
+                assert forall|bid: int| 0 <= bid < self.store.blocks@.len() implies
+                    match #[trigger] self.store.blocks@[bid] {
                         None => true,
-                        Some(b) => b.wf(self.regions@),
+                        Some(b) => b.wf(self.topology.regions@),
                     }
                 by {
-                    if let Some(b) = self.blocks@[bid] {
+                    if let Some(b) = self.store.blocks@[bid] {
                         assert forall|k: int| 0 <= k < b.runs@.len() implies {
                             let br = #[trigger] b.runs@[k];
-                            &&& (br.region as int) < self.regions@.len()
+                            &&& (br.region as int) < self.topology.regions@.len()
                             &&& br.wf(
                                 br.region,
-                                self.regions@[br.region as int].span_spec().0,
-                                self.regions@[br.region as int].span_spec().1,
+                                self.topology.regions@[br.region as int].span_spec().0,
+                                self.topology.regions@[br.region as int].span_spec().1,
                             )
-                            &&& self.regions@[br.region as int].free_set().disjoint(br.unit_set())
-                            &&& self.regions@[br.region as int].outside_set().disjoint(br.unit_set())
+                            &&& self.topology.regions@[br.region as int].free_set().disjoint(br.unit_set())
+                            &&& self.topology.regions@[br.region as int].outside_set().disjoint(br.unit_set())
                         } by {
                             let br = b.runs@[k];
                             if br.region as int == r_idx as int {
@@ -2570,14 +2684,14 @@ impl BufferPool {
                 };
                 assert forall|k: int| i + 1 <= k < runs@.len() implies {
                     let rk = #[trigger] runs@[k];
-                    &&& (rk.region as int) < self.regions@.len()
+                    &&& (rk.region as int) < self.topology.regions@.len()
                     &&& rk.wf(
                         rk.region,
-                        self.regions@[rk.region as int].span_spec().0,
-                        self.regions@[rk.region as int].span_spec().1,
+                        self.topology.regions@[rk.region as int].span_spec().0,
+                        self.topology.regions@[rk.region as int].span_spec().1,
                     )
-                    &&& self.regions@[rk.region as int].free_set().disjoint(rk.unit_set())
-                    &&& self.regions@[rk.region as int].outside_set().disjoint(rk.unit_set())
+                    &&& self.topology.regions@[rk.region as int].free_set().disjoint(rk.unit_set())
+                    &&& self.topology.regions@[rk.region as int].outside_set().disjoint(rk.unit_set())
                 } by {
                     let rk = runs@[k];
                     if rk.region as int == r_idx as int {
@@ -2589,36 +2703,36 @@ impl BufferPool {
         }
         proof {
             assert(runs@.subrange(runs@.len() as int, runs@.len() as int) =~= Seq::<Run>::empty());
-            assert(regions_covered(self.regions@, self.blocks@));
+            assert(regions_covered(self.topology.regions@, self.store.blocks@));
         }
         // The units returned to a closed region leave it, their bytes back in its quota.
         let mut j: usize = 0;
         while j < runs.len()
             invariant
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.imported_sources == old(self).imported_sources,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
                 self.inv(),
-                held_eq(self.ghost_held@, held_dec(old(self).ghost_held@, id, 1)),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, held_dec(old(self)._ghost_held@, id, 1)),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_pending_commits(*old(self), *self),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                regions_units_le(old(self).regions@, self.regions@),
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.copies == old(self).copies,
-                self.cache == old(self).cache,
-                self.blocks@.len() == old(self).blocks@.len(),
-                forall|b: int| 0 <= b < self.blocks@.len() && b != id as int ==>
-                    self.blocks@[b] == old(self).blocks@[b],
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
+                self.store.cache == old(self).store.cache,
+                self.store.blocks@.len() == old(self).store.blocks@.len(),
+                forall|b: int| 0 <= b < self.store.blocks@.len() && b != id as int ==>
+                    self.store.blocks@[b] == old(self).store.blocks@[b],
                 0 <= j <= runs@.len(),
             decreases runs@.len() - j,
         {
             let region = runs[j].region;
-            if (region as usize) < self.regions.len() && self.regions[region as usize].is_closed() {
+            if (region as usize) < self.topology.regions.len() && self.topology.regions[region as usize].is_closed() {
                 self.close_region_and_return_quota(region);
             }
             j = j + 1;
@@ -2635,87 +2749,87 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
-            res ==> forall|b: BlockId| #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
+            res ==> forall|b: BlockId| #[trigger] device_copies_kept(old(self).store.cache.map_view(), final(self).store.cache.map_view(), b),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).inv(),
             res ==> (
-                held_at(old(self).ghost_held@, id) == 0
-                && held_eq(final(self).ghost_held@, held_inc(old(self).ghost_held@, id, 1))
-                && (id as int) < final(self).blocks@.len()
-                && final(self).blocks@[id as int].is_some()
-                && final(self).blocks@[id as int].unwrap().refs == 1
+                held_at(old(self)._ghost_held@, id) == 0
+                && held_eq(final(self)._ghost_held@, held_inc(old(self)._ghost_held@, id, 1))
+                && (id as int) < final(self).store.blocks@.len()
+                && final(self).store.blocks@[id as int].is_some()
+                && final(self).store.blocks@[id as int].unwrap().refs == 1
             ),
-            !res ==> final(self).ghost_held@ == old(self).ghost_held@
-                && final(self).cache == old(self).cache,
+            !res ==> final(self)._ghost_held@ == old(self)._ghost_held@
+                && final(self).store.cache == old(self).store.cache,
             forall|b: BlockId| b != id ==>
-                seq_sum(final(self).cache.vals_spec(), f_entry_device_refs(b))
-                    == seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b))
-                && seq_sum(final(self).cache.vals_spec(), f_entry_host_refs(b))
-                    == seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(b)),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+                seq_sum(final(self).store.cache.vals_spec(), f_entry_device_refs(b))
+                    == seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(b))
+                && seq_sum(final(self).store.cache.vals_spec(), f_entry_host_refs(b))
+                    == seq_sum(old(self).store.cache.vals_spec(), f_entry_host_refs(b)),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).blocks@.len() == old(self).blocks@.len(),
-            forall|b: int| 0 <= b < final(self).blocks@.len() ==> {
-                &&& final(self).blocks@[b].is_some() == old(self).blocks@[b].is_some()
-                &&& (old(self).blocks@[b].is_some() ==> {
-                    &&& final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                    &&& final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    &&& final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
+                &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
+                &&& (old(self).store.blocks@[b].is_some() ==> {
+                    &&& final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    &&& final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    &&& final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged
                 })
             },
     {
-        if self.block_refs(id) != 1 {
+        if self.store.refs(id) != 1 {
             return false;
         }
-        let key = match self.block_cached(id) {
+        let key = match self.store.cached(id) {
             Some(key) => key,
             None => return false,
         };
         if !self.block_in_closed_region(id) {
             return false;
         }
-        let cidx = match self.cache_find(&key) {
+        let cidx = match self.store.cache_find(&key) {
             Some(i) => i,
             None => return false,
         };
         let mut dev_at: Option<usize> = None;
         let mut i: usize = 0;
-        let dev_len = self.cache.val_at(cidx).device.len();
+        let dev_len = self.store.cache.val_at(cidx).device.len();
         while i < dev_len
             invariant_except_break
                 dev_at.is_none(),
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.blocks@ == old(self).blocks@,
-                self.cache == old(self).cache,
-                self.imported_sources == old(self).imported_sources,
-                cidx < self.cache.keys_spec().len(),
-                dev_len == self.cache.vals_spec()[cidx as int].device@.len(),
+                self._ghost_held@ == old(self)._ghost_held@,
+                self.store.blocks@ == old(self).store.blocks@,
+                self.store.cache == old(self).store.cache,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                cidx < self.store.cache.keys_spec().len(),
+                dev_len == self.store.cache.vals_spec()[cidx as int].device@.len(),
                 0 <= i <= dev_len,
             ensures
                 match dev_at {
-                    Some(at) => at < self.cache.vals_spec()[cidx as int].device@.len()
-                        && self.cache.vals_spec()[cidx as int].device@[at as int].0 == id,
+                    Some(at) => at < self.store.cache.vals_spec()[cidx as int].device@.len()
+                        && self.store.cache.vals_spec()[cidx as int].device@[at as int].0 == id,
                     None => true,
                 },
             decreases dev_len - i,
         {
-            if self.cache.val_at(cidx).device[i].0 == id {
+            if self.store.cache.val_at(cidx).device[i].0 == id {
                 dev_at = Some(i);
                 break;
             }
             i = i + 1;
         }
-        let host_at = match self.cache.val_at(cidx).host {
+        let host_at = match self.store.cache.val_at(cidx).host {
             Some((hid, _, _)) => dev_at.is_none() && hid == id,
             None => false,
         };
@@ -2744,49 +2858,37 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, held_inc(old(self).ghost_held@, id, 2)),
-            held_eq(final(self).ghost_priv@, held_inc(old(self).ghost_priv@, id, 1)),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, held_inc(old(self)._ghost_held@, id, 2)),
+            held_eq(final(self)._ghost_priv@, held_inc(old(self)._ghost_priv@, id, 1)),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).holds == old(self).holds,
-            final(self).borrows == old(self).borrows,
-            final(self).placing == old(self).placing,
-            final(self).copies == old(self).copies,
-            final(self).classes == old(self).classes,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            id < final(self).blocks@.len(),
-            final(self).blocks@[id as int].is_some(),
-            final(self).blocks@[id as int].unwrap().valid == valid,
-            final(self).blocks@[id as int].unwrap().has_storage_spec(),
-            final(self).blocks@.len() >= old(self).blocks@.len(),
-            forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
-                ==> final(self).blocks@[b] == old(self).blocks@[b],
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.holds == old(self).store.holds,
+            final(self).handoffs.borrows == old(self).handoffs.borrows,
+            final(self).paging.placing == old(self).paging.placing,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            id < final(self).store.blocks@.len(),
+            final(self).store.blocks@[id as int].is_some(),
+            final(self).store.blocks@[id as int].unwrap().valid == valid,
+            final(self).store.blocks@[id as int].unwrap().has_storage_spec(),
+            final(self).store.blocks@.len() >= old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
+                ==> final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
-        let uid = self.next_block_uid;
-        if self.next_block_uid < u64::MAX {
-            self.next_block_uid = self.next_block_uid + 1;
+        let uid = self.store.next_block_uid;
+        if self.store.next_block_uid < u64::MAX {
+            self.store.next_block_uid = self.store.next_block_uid + 1;
         }
         let mut block = Block::new(Some(class), Vec::new(), encoding, valid, 1, 2, uid);
         block.paged = Some(paged);
         self.insert_arena_block(block)
-    }
-
-    /// Monotonic unique identity of live block `id` (`0` if absent or saturated).
-    pub(crate) fn block_uid(&self, id: BlockId) -> u64 {
-        if id < self.blocks.len() {
-            match &self.blocks[id] {
-                Some(b) => b.uid,
-                None => 0,
-            }
-        } else {
-            0
-        }
     }
 
 

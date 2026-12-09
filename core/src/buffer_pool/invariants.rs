@@ -137,32 +137,32 @@ pub open spec fn seq_extends<T>(pre: Seq<T>, post: Seq<T>) -> bool {
 
 /// Pointwise equality of `ghost_held`, `ghost_priv`, and `ghost_commit` between `pre` and `post`.
 pub open(crate) spec fn keeps_held(pre: BufferPool, post: BufferPool) -> bool {
-    &&& held_eq(post.ghost_held@, pre.ghost_held@)
-    &&& held_eq(post.ghost_priv@, pre.ghost_priv@)
-    &&& held_eq(post.ghost_commit@, pre.ghost_commit@)
-    &&& post.ghost_closing@ == pre.ghost_closing@
+    &&& held_eq(post._ghost_held@, pre._ghost_held@)
+    &&& held_eq(post._ghost_priv@, pre._ghost_priv@)
+    &&& held_eq(post._ghost_commit@, pre._ghost_commit@)
+    &&& post._ghost_closing@ == pre._ghost_closing@
 }
 
 /// Preserves block liveness, non-empty validity, backing storage, and private-owner placement
 /// for every block carrying an in-flight `ghost_commit` token in `post`.
 pub open(crate) spec fn keeps_pending_commits(pre: BufferPool, post: BufferPool) -> bool {
     &&& forall|b: BlockId|
-        #[trigger] held_at(post.ghost_commit@, b) >= 1
-            && (b as int) < pre.blocks@.len()
-            && pre.blocks@[b as int].is_some()
+        #[trigger] held_at(post._ghost_commit@, b) >= 1
+            && (b as int) < pre.store.blocks@.len()
+            && pre.store.blocks@[b as int].is_some()
         ==> {
-            &&& (b as int) < post.blocks@.len()
-            &&& post.blocks@[b as int].is_some()
-            &&& (pre.blocks@[b as int].unwrap().valid.nonempty_spec()
-                ==> post.blocks@[b as int].unwrap().valid.nonempty_spec())
-            &&& (pre.blocks@[b as int].unwrap().has_storage_spec()
-                ==> post.blocks@[b as int].unwrap().has_storage_spec())
+            &&& (b as int) < post.store.blocks@.len()
+            &&& post.store.blocks@[b as int].is_some()
+            &&& (pre.store.blocks@[b as int].unwrap().valid.nonempty_spec()
+                ==> post.store.blocks@[b as int].unwrap().valid.nonempty_spec())
+            &&& (pre.store.blocks@[b as int].unwrap().has_storage_spec()
+                ==> post.store.blocks@[b as int].unwrap().has_storage_spec())
         }
     &&& forall|client: ClientId, owner: OwnerId, class: u8, at: u32, b: BlockId|
-        #![trigger owner_priv_at_ok(post.owners.vals_spec(), post.owners.map_view(), client, owner, class, at, b)]
-        held_at(post.ghost_commit@, b) >= 1
-            && owner_priv_at_ok(pre.owners.vals_spec(), pre.owners.map_view(), client, owner, class, at, b)
-        ==> owner_priv_at_ok(post.owners.vals_spec(), post.owners.map_view(), client, owner, class, at, b)
+        #![trigger owner_priv_at_ok(post.workload.owners.vals_spec(), post.workload.owners.map_view(), client, owner, class, at, b)]
+        held_at(post._ghost_commit@, b) >= 1
+            && owner_priv_at_ok(pre.workload.owners.vals_spec(), pre.workload.owners.map_view(), client, owner, class, at, b)
+        ==> owner_priv_at_ok(post.workload.owners.vals_spec(), post.workload.owners.map_view(), client, owner, class, at, b)
 }
 
 /// What every handler does to the pool's outputs: the completions, the tasks to start and to
@@ -170,13 +170,8 @@ pub open(crate) spec fn keeps_pending_commits(pre: BufferPool, post: BufferPool)
 /// after them, and no control response is queued (only [`crate::Machine::take`] queues those,
 /// one per control input).
 pub open(crate) spec fn keeps_outputs(pre: BufferPool, post: BufferPool) -> bool {
-    &&& seq_extends(pre.completions.view(), post.completions.view())
-    &&& seq_extends(pre.started.view(), post.started.view())
-    &&& seq_extends(pre.stopped.view(), post.stopped.view())
-    &&& seq_extends(pre.spans.view(), post.spans.view())
-    &&& seq_extends(pre.asked.view(), post.asked.view())
-    &&& post.responses_out.view() == pre.responses_out.view()
-    &&& post.ghost_closing@ == pre.ghost_closing@
+    &&& super::outbox::Outbox::keeps(pre.outbox, post.outbox)
+    &&& post._ghost_closing@ == pre._ghost_closing@
 }
 
 /// The completions in `queue` of every session but `client`, in order.
@@ -235,15 +230,7 @@ pub open(crate) spec fn keeps_outputs_of_others(
     post: BufferPool,
     client: ClientId,
 ) -> bool {
-    &&& seq_extends(
-        completions_of_others(pre.completions.view(), client),
-        post.completions.view(),
-    )
-    &&& seq_extends(pre.started.view(), post.started.view())
-    &&& seq_extends(pre.stopped.view(), post.stopped.view())
-    &&& seq_extends(pre.spans.view(), post.spans.view())
-    &&& seq_extends(pre.asked.view(), post.asked.view())
-    &&& post.responses_out.view() == pre.responses_out.view()
+    super::outbox::Outbox::keeps_of_others(pre.outbox, post.outbox, client)
 }
 
 /// Dropping a session's completions from a queue keeps the order of the others: a queue that
@@ -776,7 +763,7 @@ pub(crate) open spec fn entry_device_refs(e: Entry, bid: BlockId) -> nat {
     seq_sum(e.device@, f_device_refs(bid))
 }
 
-/// Weight function for device cache references across `self.cache`.
+/// Weight function for device cache references across `self.store.cache`.
 pub(crate) open spec fn f_entry_device_refs(bid: BlockId) -> spec_fn(Entry) -> nat {
     |e: Entry| entry_device_refs(e, bid)
 }
@@ -789,12 +776,12 @@ pub(crate) open spec fn entry_host_refs(e: Entry, bid: BlockId) -> nat {
     }
 }
 
-/// Weight function for host cache references across `self.cache`.
+/// Weight function for host cache references across `self.store.cache`.
 pub(crate) open spec fn f_entry_host_refs(bid: BlockId) -> spec_fn(Entry) -> nat {
     |e: Entry| entry_host_refs(e, bid)
 }
 
-/// Weight function for owner slot references across `self.owners`.
+/// Weight function for owner slot references across `self.workload.owners`.
 pub(crate) open spec fn f_owner_slot_refs(bid: BlockId) -> spec_fn(Owner) -> nat {
     |o: Owner| if o.slot == bid { 1nat } else { 0nat }
 }
@@ -822,7 +809,7 @@ pub(crate) open spec fn owner_priv_refs(o: Owner, bid: BlockId) -> nat {
     seq_sum(o.tables@, f_owner_table_priv_refs(bid))
 }
 
-/// Weight function for private table references across `self.owners`.
+/// Weight function for private table references across `self.workload.owners`.
 pub(crate) open spec fn f_owner_priv_refs(bid: BlockId) -> spec_fn(Owner) -> nat {
     |o: Owner| owner_priv_refs(o, bid)
 }
@@ -850,7 +837,7 @@ pub(crate) open spec fn owner_shared_refs(o: Owner, bid: BlockId) -> nat {
     seq_sum(o.tables@, f_owner_table_shared_refs(bid))
 }
 
-/// Weight function for shared table references across `self.owners`.
+/// Weight function for shared table references across `self.workload.owners`.
 pub(crate) open spec fn f_owner_shared_refs(bid: BlockId) -> spec_fn(Owner) -> nat {
     |o: Owner| owner_shared_refs(o, bid)
 }
@@ -873,7 +860,7 @@ pub(crate) open spec fn group_commit_refs(g: Group, bid: BlockId) -> nat {
     seq_sum(g.deferred@, f_deferred_pair_commit_refs(bid))
 }
 
-/// Weight function for waiting commit references across `self.groups`.
+/// Weight function for waiting commit references across `self.workload.groups`.
 pub(crate) open spec fn f_group_commit_refs(bid: BlockId) -> spec_fn(Group) -> nat {
     |g: Group| group_commit_refs(g, bid)
 }
@@ -901,7 +888,7 @@ pub(crate) open spec fn copy_list_priv_write_refs(cs: Seq<Copy>, bid: BlockId) -
     seq_sum(cs, f_copy_priv_write_refs(bid))
 }
 
-/// Weight function for private destination writes across `self.copies`.
+/// Weight function for private destination writes across `self.workload.copies`.
 pub(crate) open spec fn f_copy_list_priv_write_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
     |cs: Vec<Copy>| copy_list_priv_write_refs(cs@, bid)
 }
@@ -926,7 +913,7 @@ pub(crate) open spec fn copy_list_slot_write_refs(cs: Seq<Copy>, bid: BlockId) -
     seq_sum(cs, f_copy_slot_write_refs(bid))
 }
 
-/// Weight function for slot destination writes across `self.copies`.
+/// Weight function for slot destination writes across `self.workload.copies`.
 pub(crate) open spec fn f_copy_list_slot_write_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
     |cs: Vec<Copy>| copy_list_slot_write_refs(cs@, bid)
 }
@@ -955,7 +942,7 @@ pub(crate) open spec fn copy_list_worker_read_refs(cs: Seq<Copy>, bid: BlockId) 
     seq_sum(cs, f_copy_worker_read_refs(bid))
 }
 
-/// Weight function for worker-copy read references across `self.copies`.
+/// Weight function for worker-copy read references across `self.workload.copies`.
 pub(crate) open spec fn f_copy_list_worker_read_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
     |cs: Vec<Copy>| copy_list_worker_read_refs(cs@, bid)
 }
@@ -978,7 +965,7 @@ pub(crate) open spec fn copy_list_put_write_refs(cs: Seq<Copy>, bid: BlockId) ->
     seq_sum(cs, f_copy_put_write_refs(bid))
 }
 
-/// Weight function for `Put` target writes across `self.copies`.
+/// Weight function for `Put` target writes across `self.workload.copies`.
 pub(crate) open spec fn f_copy_list_put_write_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
     |cs: Vec<Copy>| copy_list_put_write_refs(cs@, bid)
 }
@@ -998,7 +985,7 @@ pub(crate) open spec fn copy_list_fill_write_refs(cs: Seq<Copy>, bid: BlockId) -
     seq_sum(cs, f_copy_fill_write_refs(bid))
 }
 
-/// Weight function for fill destination writes across `self.copies`.
+/// Weight function for fill destination writes across `self.workload.copies`.
 pub(crate) open spec fn f_copy_list_fill_write_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
     |cs: Vec<Copy>| copy_list_fill_write_refs(cs@, bid)
 }
@@ -1388,7 +1375,7 @@ pub(crate) open spec fn deferred_item_wf(
     }
 }
 
-/// P2 waiting-commit well-formedness across every deferred queue in `self.groups`.
+/// P2 waiting-commit well-formedness across every deferred queue in `self.workload.groups`.
 pub(crate) open spec fn deferred_commits_wf(
     groups: Seq<Group>,
     owners_vals: Seq<Owner>,
@@ -1708,109 +1695,109 @@ pub(crate) proof fn lemma_owner_table_insert_commits(
 )
     requires
         pre.inv(),
-        0 <= oidx < pre.owners.keys_spec().len(),
-        (class as int) < pre.owners.vals_spec()[oidx].tables@.len(),
+        0 <= oidx < pre.workload.owners.keys_spec().len(),
+        (class as int) < pre.workload.owners.vals_spec()[oidx].tables@.len(),
         match held {
-            Held::Private(b) => held_at(pre.ghost_priv@, b) >= 1,
+            Held::Private(b) => held_at(pre._ghost_priv@, b) >= 1,
             Held::Shared(_) => true,
         },
-        post.owners.vals_spec() =~= pre.owners.vals_spec().update(oidx, post.owners.vals_spec()[oidx]),
-        post.owners.map_view() =~= pre.owners.map_view().insert(
-            pre.owners.keys_spec()[oidx],
-            post.owners.vals_spec()[oidx],
+        post.workload.owners.vals_spec() =~= pre.workload.owners.vals_spec().update(oidx, post.workload.owners.vals_spec()[oidx]),
+        post.workload.owners.map_view() =~= pre.workload.owners.map_view().insert(
+            pre.workload.owners.keys_spec()[oidx],
+            post.workload.owners.vals_spec()[oidx],
         ),
-        pre.owners.map_view()[pre.owners.keys_spec()[oidx]] == pre.owners.vals_spec()[oidx],
-        post.owners.vals_spec()[oidx].tables@ =~= pre.owners.vals_spec()[oidx].tables@.update(
+        pre.workload.owners.map_view()[pre.workload.owners.keys_spec()[oidx]] == pre.workload.owners.vals_spec()[oidx],
+        post.workload.owners.vals_spec()[oidx].tables@ =~= pre.workload.owners.vals_spec()[oidx].tables@.update(
             class as int,
-            post.owners.vals_spec()[oidx].tables@[class as int],
+            post.workload.owners.vals_spec()[oidx].tables@[class as int],
         ),
-        prev == table_lookup_spec(pre.owners.vals_spec()[oidx].tables@[class as int]@, pos),
-        forall|p: u32| p != pos ==> table_lookup_spec(post.owners.vals_spec()[oidx].tables@[class as int]@, p)
-            == table_lookup_spec(pre.owners.vals_spec()[oidx].tables@[class as int]@, p),
+        prev == table_lookup_spec(pre.workload.owners.vals_spec()[oidx].tables@[class as int]@, pos),
+        forall|p: u32| p != pos ==> table_lookup_spec(post.workload.owners.vals_spec()[oidx].tables@[class as int]@, p)
+            == table_lookup_spec(pre.workload.owners.vals_spec()[oidx].tables@[class as int]@, p),
         forall|b: BlockId|
-            #[trigger] seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b))
+            #[trigger] seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b))
                 + match prev { Some(Held::Private(pb)) if pb == b => 1nat, _ => 0nat }
-                == seq_sum(pre.owners.vals_spec(), f_owner_priv_refs(b))
+                == seq_sum(pre.workload.owners.vals_spec(), f_owner_priv_refs(b))
                     + match held { Held::Private(hb) if hb == b => 1nat, _ => 0nat },
-        post.groups == pre.groups,
-        post.cache == pre.cache,
-        post.holds == pre.holds,
-        post.copies == pre.copies,
-        post.blocks@ == pre.blocks@,
-        post.ghost_commit@ == pre.ghost_commit@,
+        post.workload.groups == pre.workload.groups,
+        post.store.cache == pre.store.cache,
+        post.store.holds == pre.store.holds,
+        post.workload.copies == pre.workload.copies,
+        post.store.blocks@ == pre.store.blocks@,
+        post._ghost_commit@ == pre._ghost_commit@,
     ensures
-        deferred_commits_wf(post.groups.vals_spec(), post.owners.vals_spec(), post.owners.map_view(), post.blocks@),
+        deferred_commits_wf(post.workload.groups.vals_spec(), post.workload.owners.vals_spec(), post.workload.owners.map_view(), post.store.blocks@),
         keeps_pending_commits(pre, post),
 {
-    let pre_owners = pre.owners.vals_spec();
-    let pre_owners_map = pre.owners.map_view();
-    let okey = pre.owners.keys_spec()[oidx];
+    let pre_owners = pre.workload.owners.vals_spec();
+    let pre_owners_map = pre.workload.owners.map_view();
+    let okey = pre.workload.owners.keys_spec()[oidx];
     let pre_tbl = pre_owners[oidx].tables@[class as int]@;
 
     // A placement of a commit-tracked block `b2` still exists in `post` whenever it existed in
     // `pre` and `post` still holds a private reference to `b2`.
     assert forall|c: ClientId, o: OwnerId, cls: u8, a: u32, b2: BlockId|
-        #![trigger owner_priv_at_ok(post.owners.vals_spec(), post.owners.map_view(), c, o, cls, a, b2)]
-        held_at(pre.ghost_commit@, b2) >= 1
+        #![trigger owner_priv_at_ok(post.workload.owners.vals_spec(), post.workload.owners.map_view(), c, o, cls, a, b2)]
+        held_at(pre._ghost_commit@, b2) >= 1
             && owner_priv_at_ok(pre_owners, pre_owners_map, c, o, cls, a, b2)
-    implies owner_priv_at_ok(post.owners.vals_spec(), post.owners.map_view(), c, o, cls, a, b2) by {
-        if seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+    implies owner_priv_at_ok(post.workload.owners.vals_spec(), post.workload.owners.map_view(), c, o, cls, a, b2) by {
+        if seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
             // `b2` is commit-tracked, so it has no free private token: `held` cannot name it.
             assert(block_roles_ok_fields(
-                pre.cache.vals_spec(),
+                pre.store.cache.vals_spec(),
                 pre_owners,
-                pre.groups.vals_spec(),
-                pre.holds.vals_spec(),
-                pre.copies.vals_spec(),
-                pre.imported_sources.vals_spec(),
-                pre.ghost_held@,
-                pre.ghost_priv@,
-                pre.ghost_commit@,
+                pre.workload.groups.vals_spec(),
+                pre.store.holds.vals_spec(),
+                pre.workload.copies.vals_spec(),
+                pre.handoffs.imported_sources.vals_spec(),
+                pre._ghost_held@,
+                pre._ghost_priv@,
+                pre._ghost_commit@,
                 b2,
             ));
             assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) > 0);
             if (c, o) == okey && cls == class && a == pos {
                 assert(table_lookup_spec(pre_tbl, pos) == Some(Held::Private(b2)));
                 assert(prev == Some(Held::Private(b2)));
-                assert(seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
+                assert(seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
             }
         }
     };
 
     assert forall|gi: int, di: int|
-        0 <= gi < post.groups.vals_spec().len()
-            && 0 <= di < (#[trigger] post.groups.vals_spec()[gi]).deferred@.len()
+        0 <= gi < post.workload.groups.vals_spec().len()
+            && 0 <= di < (#[trigger] post.workload.groups.vals_spec()[gi]).deferred@.len()
     implies deferred_item_wf(
-        post.owners.vals_spec(),
-        post.owners.map_view(),
-        post.blocks@,
-        (#[trigger] post.groups.vals_spec()[gi].deferred@[di]).1,
+        post.workload.owners.vals_spec(),
+        post.workload.owners.map_view(),
+        post.store.blocks@,
+        (#[trigger] post.workload.groups.vals_spec()[gi].deferred@[di]).1,
     ) by {
-        let d = post.groups.vals_spec()[gi].deferred@[di].1;
-        assert(deferred_item_wf(pre_owners, pre_owners_map, pre.blocks@, d));
+        let d = post.workload.groups.vals_spec()[gi].deferred@[di].1;
+        assert(deferred_item_wf(pre_owners, pre_owners_map, pre.store.blocks@, d));
         match d {
             Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
-                if seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                if seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                     // A deferred commit of `b2` is itself a commit reference to `b2`.
                     assert(block_roles_ok_fields(
-                        pre.cache.vals_spec(),
+                        pre.store.cache.vals_spec(),
                         pre_owners,
-                        pre.groups.vals_spec(),
-                        pre.holds.vals_spec(),
-                        pre.copies.vals_spec(),
-                        pre.imported_sources.vals_spec(),
-                        pre.ghost_held@,
-                        pre.ghost_priv@,
-                        pre.ghost_commit@,
+                        pre.workload.groups.vals_spec(),
+                        pre.store.holds.vals_spec(),
+                        pre.workload.copies.vals_spec(),
+                        pre.handoffs.imported_sources.vals_spec(),
+                        pre._ghost_held@,
+                        pre._ghost_priv@,
+                        pre._ghost_commit@,
                         b2,
                     ));
-                    lemma_seq_sum_at(pre.groups.vals_spec()[gi].deferred@, di, f_deferred_pair_commit_refs(b2));
-                    lemma_seq_sum_at(pre.groups.vals_spec(), gi, f_group_commit_refs(b2));
+                    lemma_seq_sum_at(pre.workload.groups.vals_spec()[gi].deferred@, di, f_deferred_pair_commit_refs(b2));
+                    lemma_seq_sum_at(pre.workload.groups.vals_spec(), gi, f_group_commit_refs(b2));
                     assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) > 0);
                     if (queue.0, oid) == okey && c2 == class && at2 == pos {
                         assert(table_lookup_spec(pre_tbl, pos) == Some(Held::Private(b2)));
                         assert(prev == Some(Held::Private(b2)));
-                        assert(seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
+                        assert(seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
                     }
                 }
             }

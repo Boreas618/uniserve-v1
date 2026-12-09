@@ -216,12 +216,12 @@ impl BufferPool {
         PoolView {
             kv: self.spec_view(),
             regions: self.num_regions_spec(),
-            completions: self.completions.view(),
-            started: self.started.view(),
-            stopped: self.stopped.view(),
-            spans: self.spans.view(),
-            asked: self.asked.view(),
-            responses: self.responses_out.view(),
+            completions: self.outbox.completions.view(),
+            started: self.outbox.started.view(),
+            stopped: self.outbox.stopped.view(),
+            spans: self.outbox.spans.view(),
+            asked: self.outbox.asked.view(),
+            responses: self.outbox.responses_out.view(),
         }
     }
 }
@@ -329,26 +329,26 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
-            final(self).ghost_closing@ == old(self).ghost_closing@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
-            final(self).completions.view() == old(self).completions.view(),
-            final(self).started.view() == old(self).started.view(),
-            final(self).stopped.view() == old(self).stopped.view(),
-            final(self).spans.view() == old(self).spans.view(),
-            final(self).asked.view() == old(self).asked.view(),
-            final(self).responses_out.view().len() == old(self).responses_out.view().len() + 1,
-            final(self).responses_out.view().drop_last() == old(self).responses_out.view(),
-            final(self).responses_out.view().last() == response,
+            final(self).outbox.completions.view() == old(self).outbox.completions.view(),
+            final(self).outbox.started.view() == old(self).outbox.started.view(),
+            final(self).outbox.stopped.view() == old(self).outbox.stopped.view(),
+            final(self).outbox.spans.view() == old(self).outbox.spans.view(),
+            final(self).outbox.asked.view() == old(self).outbox.asked.view(),
+            final(self).outbox.responses_out.view().len() == old(self).outbox.responses_out.view().len() + 1,
+            final(self).outbox.responses_out.view().drop_last() == old(self).outbox.responses_out.view(),
+            final(self).outbox.responses_out.view().last() == response,
     {
-        let ghost queued = self.responses_out.view();
-        self.responses_out.push_back(response);
+        let ghost queued = self.outbox.responses_out.view();
+        self.outbox.responses_out.push_back(response);
         proof {
-            assert(self.responses_out.view().drop_last() =~= queued);
+            assert(self.outbox.responses_out.view().drop_last() =~= queued);
         }
     }
 
@@ -358,19 +358,19 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
-            final(self).ghost_closing@ == old(self).ghost_closing@,
+            final(self)._ghost_closing@ == old(self)._ghost_closing@,
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
-            final(self).completions.view() == old(self).completions.view(),
-            final(self).started.view() == old(self).started.view(),
-            final(self).stopped.view() == old(self).stopped.view(),
-            final(self).spans.view() == old(self).spans.view(),
-            final(self).asked.view() == old(self).asked.view(),
-            spec_revokes(old(self).responses_out.view(), final(self).responses_out.view()),
+            final(self).outbox.completions.view() == old(self).outbox.completions.view(),
+            final(self).outbox.started.view() == old(self).outbox.started.view(),
+            final(self).outbox.stopped.view() == old(self).outbox.stopped.view(),
+            final(self).outbox.spans.view() == old(self).outbox.spans.view(),
+            final(self).outbox.asked.view() == old(self).outbox.asked.view(),
+            spec_revokes(old(self).outbox.responses_out.view(), final(self).outbox.responses_out.view()),
     {
         let mut asked = asked;
         let mut reversed: Vec<Revoke> = Vec::new();
@@ -383,27 +383,27 @@ impl BufferPool {
         }
         while reversed.len() > 0
             invariant
-                self.ghost_closing@ == old(self).ghost_closing@,
+                self._ghost_closing@ == old(self)._ghost_closing@,
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 self.spec_view() == old(self).spec_view(),
                 self.num_regions_spec() == old(self).num_regions_spec(),
-                self.completions.view() == old(self).completions.view(),
-                self.started.view() == old(self).started.view(),
-                self.stopped.view() == old(self).stopped.view(),
-                self.spans.view() == old(self).spans.view(),
-                self.asked.view() == old(self).asked.view(),
-                spec_revokes(old(self).responses_out.view(), self.responses_out.view()),
+                self.outbox.completions.view() == old(self).outbox.completions.view(),
+                self.outbox.started.view() == old(self).outbox.started.view(),
+                self.outbox.stopped.view() == old(self).outbox.stopped.view(),
+                self.outbox.spans.view() == old(self).outbox.spans.view(),
+                self.outbox.asked.view() == old(self).outbox.asked.view(),
+                spec_revokes(old(self).outbox.responses_out.view(), self.outbox.responses_out.view()),
             decreases reversed@.len(),
         {
             if let Some(revoke) = reversed.pop() {
-                let ghost before = self.responses_out.view();
+                let ghost before = self.outbox.responses_out.view();
                 self.respond(Output::Revoke(revoke));
                 proof {
-                    let first = old(self).responses_out.view();
-                    let after = self.responses_out.view();
+                    let first = old(self).outbox.responses_out.view();
+                    let after = self.outbox.responses_out.view();
                     assert forall|i: int| 0 <= i < before.len() implies #[trigger] after[i]
                         == before[i] by {
                         assert(after.drop_last()[i] == after[i]);
@@ -553,10 +553,10 @@ impl Machine for BufferPool {
         if let Some(span) = self.next_span() {
             return Some(Output::Span(span));
         }
-        if let Some(asked) = self.asked.pop_front() {
+        if let Some(asked) = self.outbox.asked.pop_front() {
             return Some(asked);
         }
-        self.responses_out.pop_front()
+        self.outbox.responses_out.pop_front()
     }
 }
 
