@@ -884,6 +884,18 @@ impl Listener {
             match accepted {
                 Ok(socket) => return Connection::new(socket).map(Some),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(None),
+                // Linux's `accept4(2)` allocates the new descriptor slot before checking whether
+                // the listen queue is empty, returning `EMFILE`/`ENFILE` even on an idle listener.
+                // Confirm readiness with a zero-timeout poll (which allocates no descriptor) so
+                // an idle poll under FD pressure reports `Ok(None)` while a real pending peer
+                // still surfaces the exhaustion error.
+                Err(error)
+                    if matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE))
+                        && !crate::os::poll_readable(self.as_fd(), Some(Duration::ZERO))
+                            .unwrap_or(true) =>
+                {
+                    return Ok(None);
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
