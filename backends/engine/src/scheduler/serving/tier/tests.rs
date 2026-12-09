@@ -2987,3 +2987,116 @@ fn bounded_immutable_evicts_cross_class_whole_cell_when_tail_class_has_no_unheld
         "second refill must not double-evict while Wave 1's cross-class cell is still returning"
     );
 }
+
+/// Regression for `#1493`: a large shared-block catalogue (`12,000` blocks > `2 *
+/// FORGET_SCAN_WAVE_BLOCKS`) receiving an empty `Listing::Shrunk` must stream unlisted-block
+/// discovery across bounded backward-cursor waves (never scanning all blocks in one step),
+/// deduplicate duplicate `Listing::Shrunk` completions against `vanished` without re-enqueuing
+/// `pending_forgets`, emit zero `Request::Evict`s, and leave zero state leaks on completion.
+#[test]
+fn forget_unlisted_large_catalogue_streams_scan_waves_and_deduplicates_relists() {
+    use super::FORGET_SCAN_WAVE_BLOCKS;
+
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    const TOTAL: usize = 12_000;
+    let keys: Vec<(Key, u8, u16, u8, u64, u64)> = (0..TOTAL as u32)
+        .map(|i| {
+            let mut b = [0u8; 32];
+            b[0] = 0xE7;
+            b[1..5].copy_from_slice(&i.to_le_bytes());
+            (Key(b), 0u8, 16u16, 0u8, 1u64, 0u64)
+        })
+        .collect();
+
+    // Load all 12,000 blocks via live `Message::Relist` and drain ingestion waves completely.
+    sched.apply(Message::Relist);
+    sched.pair.post().unwrap();
+    let init_list_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, PoolRequest::List).then_some(id))
+        .expect("Relist submits Request::List");
+    push_completion(&mut pool, init_list_id, Completion::Listing { keys });
+    for _ in 0..128 {
+        sched.step();
+        let _ = drain_requests(&mut pool);
+        if !sched.tier.has_pending_catalogue() && !sched.serving.has_pending() {
+            break;
+        }
+    }
+    assert_eq!(sched.serving.contexts().shared_blocks(0).len(), TOTAL);
+    assert_eq!(sched.blocks.catalogue.len(), TOTAL);
+
+    // Trigger `Listing::Shrunk` with empty listing (all 12,000 blocks vanished).
+    sched.relist_shrunk();
+    sched.pair.post().unwrap();
+    let list_id_1 = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, PoolRequest::List).then_some(id))
+        .expect("first relist_shrunk submits Request::List");
+    push_completion(
+        &mut pool,
+        list_id_1,
+        Completion::Listing { keys: Vec::new() },
+    );
+
+    // One `step()` runs Wave 1 inside `forget_shrunk` + Wave 2 inside `advance_pending_catalogue`
+    // (`2 * 4096 = 8192` scanned), so `pending_catalogue` must still have the remaining `3808`
+    // entries queued rather than scanning all `12,000` synchronously!
+    sched.step();
+    assert!(
+        sched.tier.has_pending_catalogue(),
+        "12,000-block empty Listing::Shrunk must stay wave-bounded after one step"
+    );
+    assert!(
+        sched.blocks.evicts.pending_forgets.len() <= 2 * FORGET_SCAN_WAVE_BLOCKS,
+        "one step must scan at most 2 * FORGET_SCAN_WAVE_BLOCKS entries, got {}",
+        sched.blocks.evicts.pending_forgets.len()
+    );
+
+    // Enqueue a SECOND duplicate `Listing::Shrunk` (`keys: []`) while wave 1 is still active:
+    // already-vanished IDs must be skipped with zero duplicate `pending_forgets` entries.
+    sched.relist_shrunk();
+    sched.pair.post().unwrap();
+    let list_id_2 = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, PoolRequest::List).then_some(id))
+        .expect("second relist_shrunk submits Request::List");
+    push_completion(
+        &mut pool,
+        list_id_2,
+        Completion::Listing { keys: Vec::new() },
+    );
+
+    let mut max_queued = sched.blocks.evicts.pending_forgets.len();
+    for _ in 0..256 {
+        sched.step();
+        max_queued = max_queued.max(sched.blocks.evicts.pending_forgets.len());
+        let reqs = drain_requests(&mut pool);
+        assert!(
+            reqs.iter()
+                .all(|(_, r)| !matches!(r, PoolRequest::Evict { .. })),
+            "vanished blocks must never emit Request::Evict: {reqs:?}"
+        );
+        if !sched.tier.has_pending_catalogue()
+            && sched.blocks.evicts.pending_forgets.is_empty()
+            && !sched.serving.has_pending()
+        {
+            break;
+        }
+    }
+
+    assert!(
+        max_queued <= TOTAL,
+        "duplicate Listing::Shrunk must not push duplicate pending_forgets (max_queued={max_queued} > TOTAL={TOTAL})"
+    );
+    assert!(!sched.tier.has_pending_catalogue());
+    assert!(sched.blocks.evicts.pending_forgets.is_empty());
+    assert!(
+        sched.blocks.evicts.vanished.is_empty(),
+        "vanished set must drain cleanly with zero leaked IDs"
+    );
+    assert!(sched.blocks.catalogue.published().is_empty());
+    assert_eq!(sched.serving.contexts().shared_blocks(0).len(), 0);
+}

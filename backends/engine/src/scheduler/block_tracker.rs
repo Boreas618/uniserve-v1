@@ -15,7 +15,7 @@ use storage::Key;
 use storage::runtime::OwnerId;
 
 use super::Scheduler;
-use super::catalogue::Blocks;
+use super::catalogue::{Blocks, FastBuildHasher};
 use super::serving;
 
 /// Number of superseded decode checkpoints accumulated before automatically triggering one
@@ -301,7 +301,7 @@ pub(super) struct EvictionQueue {
     pub(super) aside: Vec<Key>,
     /// Machine identities of blocks whose device copies the pool no longer holds (another session
     /// evicted them): their reclaim forgets them without an `Evict`.
-    pub(super) vanished: HashSet<usize>,
+    pub(super) vanished: HashSet<usize, FastBuildHasher>,
     /// Superseded decode checkpoint block IDs (`Blocks::supersede`) queued for batched
     /// `Input::Reclaim` -> `Request::Evict`.
     pub(super) pending_superseded_reclaims: Vec<usize>,

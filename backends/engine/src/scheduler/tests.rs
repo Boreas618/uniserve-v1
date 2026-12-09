@@ -4024,3 +4024,89 @@ fn shrinking_drain_streams_large_published_flush_and_shrunk_forgets_in_bounded_w
         );
     }
 }
+
+/// Regression for `#1493` (`Completion::Freed` bounded wave streaming): a large burst of
+/// unsolicited `Completion::Freed` pages (`6,000 > 2 * FREED_WAVE_PAGES`) immediately followed by
+/// `Completion::Resized { bytes: 0 }` during a shrinking drain must:
+///   1. Apply at most `FREED_WAVE_PAGES` (`2048`) pages per `step()`;
+///   2. Preserve strict FIFO ordering so `Completion::Resized` is never processed before all
+///      preceding `Completion::Freed` waves drain;
+///   3. Reset the built-in `slab` WASM mirror once on idle shrinking drain (avoiding per-wave
+///      WebAssembly `deallocate` while still updating host state cleanly) and complete the drain.
+#[test]
+fn bulk_completion_freed_streams_in_bounded_waves_preserving_fifo_order_and_drain() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Begin a shrinking drain (`shrink = true, lend = false`) on an idle scheduler.
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        true,
+        false,
+        reply_tx,
+    ));
+    sched.step();
+    let resize_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, Request::Resize { arena: 0, bytes: 0 }).then_some(id))
+        .expect("shrinking drain submits final Resize(0)");
+
+    // Enqueue 6,000 unsolicited `Completion::Freed` pages across 12 batches of 500 pages,
+    // followed immediately by `Completion::Resized { bytes: 0 }` for the final shrink.
+    const TOTAL_FREED: usize = 6_000;
+    const BATCH: usize = 500;
+    for chunk_idx in 0..(TOTAL_FREED / BATCH) {
+        let base = (chunk_idx * BATCH) as u64;
+        let pages: Vec<Page> = (0..BATCH as u64)
+            .map(|i| Page {
+                arena: 0,
+                offset: (base + i) * PAGE,
+                bytes: PAGE,
+            })
+            .collect();
+        push_completion(&mut pool, RequestId(0), Completion::Freed { pages });
+    }
+    push_completion(&mut pool, resize_id, Completion::Resized { bytes: 0 });
+
+    // Step 1 stops reading the ring once coalesced freed pages reach `FREED_WAVE_PAGES` (2048):
+    // `Completion::Resized { bytes: 0 }` must NOT have been consumed yet!
+    sched.step();
+    assert!(
+        sched.freed_capped,
+        "step 1 must report freed_capped so the loop immediately takes the next wave"
+    );
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "Completion::Resized must not overtake preceding Completion::Freed waves"
+    );
+    assert!(
+        sched.lifecycle.draining.is_some(),
+        "drain must still be active while freed waves remain"
+    );
+
+    // Step through remaining freed waves + `Completion::Resized { bytes: 0 }`: must take at least
+    // `TOTAL_FREED.div_ceil(FREED_WAVE_PAGES)` steps before completing cleanly.
+    let mut steps = 1usize;
+    let mut completed = false;
+    for _ in 0..16 {
+        sched.step();
+        steps += 1;
+        if reply_rx.try_recv().is_ok() {
+            completed = true;
+            break;
+        }
+    }
+    assert!(
+        steps >= TOTAL_FREED.div_ceil(FREED_WAVE_PAGES),
+        "6,000 freed pages must span at least {} bounded waves, took {steps} steps",
+        TOTAL_FREED.div_ceil(FREED_WAVE_PAGES)
+    );
+    assert!(
+        completed,
+        "drain must complete once freed waves and Resized drain"
+    );
+    assert!(sched.pending_freed.is_empty());
+    assert!(sched.lifecycle.draining.is_none());
+}

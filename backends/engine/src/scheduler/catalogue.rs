@@ -227,6 +227,12 @@ impl Blocks {
         ids
     }
 
+    /// The identities of every block published and not reclaimed in arbitrary hash-table order,
+    /// avoiding an O(N log N) sort when draining large catalogues (250K+ blocks).
+    pub(super) fn published_unsorted(&self) -> Vec<usize> {
+        self.entries.keys().copied().collect()
+    }
+
     /// The identity and key of every block published and not reclaimed.
     pub(super) fn published_keys(&self) -> Vec<(usize, Key)> {
         let mut pairs: Vec<(usize, Key)> = self

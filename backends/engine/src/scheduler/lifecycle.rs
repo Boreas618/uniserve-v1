@@ -215,6 +215,7 @@ impl Scheduler {
     /// immediately (no `Request::Evict` batch is currently in flight).
     pub(super) fn drain_flush_ready(&self) -> bool {
         !self.pair.evicting()
+            && self.pending_freed.is_empty()
             && self.blocks.evicts.pending_forgets.is_empty()
             && !self.tier.has_pending_catalogue()
             && !self.serving.has_pending()
@@ -246,7 +247,7 @@ impl Scheduler {
             .as_ref()
             .is_some_and(|drain| drain.pending_flush.is_none());
         if need_init {
-            let ids: VecDeque<usize> = self.blocks.catalogue.published().into();
+            let ids: VecDeque<usize> = self.blocks.catalogue.published_unsorted().into();
             if let Some(drain) = self.lifecycle.draining.as_mut() {
                 drain.pending_flush = Some(ids);
             }
@@ -310,10 +311,11 @@ impl Scheduler {
         if drain.flushing {
             return;
         }
-        // Let large `Listing::Shrunk` / catalogue reconciliations and `Serving` maintenance stream
-        // through `step()`'s bounded waves (`FORGET_WAVE_BLOCKS` / `CATALOGUE_WAVE_KEYS`) instead
-        // of synchronously forgetting tens of thousands of blocks in one `scheduler:step` call.
-        if !self.blocks.evicts.pending_forgets.is_empty()
+        // Let large `Completion::Freed`, `Listing::Shrunk` / catalogue reconciliations, and
+        // `Serving` maintenance stream through `step()`'s bounded waves instead of synchronously
+        // processing hundreds of thousands of pages/blocks in one `scheduler:step` call.
+        if !self.pending_freed.is_empty()
+            || !self.blocks.evicts.pending_forgets.is_empty()
             || self.tier.has_pending_catalogue()
             || self.serving.has_pending()
         {
@@ -549,10 +551,11 @@ impl Scheduler {
         {
             return;
         }
-        // Let active `Listing::Shrunk` / catalogue / `Serving` maintenance waves finish forgetting
-        // vanished blocks before flushing cached blocks (flushing early would emit spurious
-        // `Request::Evict`s for blocks the pool already dropped).
-        if !self.blocks.evicts.pending_forgets.is_empty()
+        // Let active `Completion::Freed` / `Listing::Shrunk` / catalogue / `Serving` maintenance
+        // waves finish forgetting vanished blocks before flushing cached blocks (flushing early
+        // would emit spurious `Request::Evict`s for blocks the pool already dropped).
+        if !self.pending_freed.is_empty()
+            || !self.blocks.evicts.pending_forgets.is_empty()
             || self.tier.has_pending_catalogue()
             || self.serving.has_pending()
         {

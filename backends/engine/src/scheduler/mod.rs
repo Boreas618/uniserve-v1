@@ -56,7 +56,7 @@ mod types;
 #[cfg(test)]
 pub(crate) use types::tests;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -242,6 +242,11 @@ const CATALOGUE_WAIT: Duration = Duration::from_secs(60);
 /// into `Serving::step_pending`, keeping live decode scheduling latency bounded.
 const SERVING_MAINTENANCE_BUDGET: usize = 256;
 
+/// Maximum unsolicited `Completion::Freed` pages applied per scheduler step before yielding so
+/// bulk `Resize(0)` / `evict_past` bursts (100K–500K+ pages) never stall one `scheduler:step`
+/// iteration while preserving strict FIFO completion ordering.
+pub(super) const FREED_WAVE_PAGES: usize = 2048;
+
 /// The scheduler state for one data-parallel rank, composed from nine domain owners and its
 /// core runtime handles.
 pub struct Scheduler {
@@ -273,6 +278,12 @@ pub struct Scheduler {
     chains: chains::Chains,
     /// This scheduler's end of its queue pair with the buffer pool.
     pair: Pair,
+    /// Unsolicited `Completion::Freed` pages deferred past [`FREED_WAVE_PAGES`] so bulk page
+    /// releases stream across bounded scheduler steps without reordering later completions.
+    pending_freed: VecDeque<runtime::Page>,
+    /// Set when the last [`Scheduler::step`] stopped draining the queue pair early at
+    /// [`FREED_WAVE_PAGES`] so the scheduler loop continues immediately without sleeping.
+    freed_capped: bool,
     /// What the buffer pool had published to this end when the last step began to read the pair.
     seen: Signals,
     /// The queue pair's allocator.
@@ -572,6 +583,8 @@ impl Scheduler {
             ledger: cost::Ledger::default(),
             chains: chains::Chains::new(),
             pair: Pair::new(queue, arena_groups, shapes),
+            pending_freed: VecDeque::new(),
+            freed_capped: false,
             seen: Signals::default(),
             allocator,
             schedule,
@@ -661,12 +674,21 @@ impl Scheduler {
             let seen = self.pair.signals();
             self.pair.post()?;
             let mut handled = false;
+            if !self.pending_freed.is_empty() {
+                let pages: Vec<runtime::Page> = self.pending_freed.drain(..).collect();
+                handled = true;
+                self.handle_freed(&pages);
+                if self.lifecycle.stopped {
+                    return Ok(done(self));
+                }
+            }
             let mut coalesced = CoalescedCompletions::default();
             while let Some((number, request, completion)) =
                 self.pair.next_completion(self.executor.as_ref())?
             {
                 handled = true;
-                self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
+                let _ =
+                    self.dispatch_or_coalesce(&mut coalesced, number, request, completion, None);
                 if self.lifecycle.stopped {
                     return Ok(done(self));
                 }
@@ -783,7 +805,9 @@ impl Scheduler {
                         self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
                     })
             });
-            let wave_work = !self.blocks.evicts.pending_forgets.is_empty()
+            let wave_work = !self.pending_freed.is_empty()
+                || self.freed_capped
+                || !self.blocks.evicts.pending_forgets.is_empty()
                 || self.tier.demote_unheld_ready()
                 || self.tier.has_pending_catalogue()
                 || self.serving.has_pending()
@@ -992,19 +1016,31 @@ impl Scheduler {
     /// Coalesces runs of unsolicited `Completion::Freed` and `Release`/`Detach` `Completion::Done`
     /// records during a single queue-pair drain, flushing before any completion that observes or
     /// mutates allocator state (`Upcall`, `Move`, `Fixed`, `Resized`, `Evicted`, etc.).
+    ///
+    /// When `freed_limit` is `Some(cap)` and coalesced freed pages reach `cap`, excess pages are
+    /// buffered in [`Self::pending_freed`] and `true` is returned so the caller stops reading
+    /// later completions until the freed wave drains (strict FIFO ordering).
     fn dispatch_or_coalesce(
         &mut self,
         coalesced: &mut CoalescedCompletions,
         number: runtime::RequestId,
         request: Option<runtime::Request>,
         completion: storage::runtime::Completion,
-    ) {
+        freed_limit: Option<usize>,
+    ) -> bool {
         match (request, completion) {
             (None, runtime::Completion::Freed { pages }) => {
                 if pages.is_empty() {
                     coalesced.empty_freed = true;
                 } else {
                     coalesced.freed.extend(pages);
+                    if let Some(cap) = freed_limit
+                        && coalesced.freed.len() >= cap
+                    {
+                        let overflow = coalesced.freed.split_off(cap);
+                        self.pending_freed.extend(overflow);
+                        return true;
+                    }
                 }
             }
             (Some(runtime::Request::Release { owner, .. }), runtime::Completion::Done) => {
@@ -1018,11 +1054,12 @@ impl Scheduler {
             (request, completion) => {
                 coalesced.flush(self);
                 if self.lifecycle.stopped {
-                    return;
+                    return false;
                 }
                 self.dispatch_completion(number, request, completion);
             }
         }
+        false
     }
 
     /// One step after the messages, which waits for nothing. Returns `true` when it formed a batch.
@@ -1045,28 +1082,51 @@ impl Scheduler {
             self.policy.config.prefetch_timeout_base,
             self.policy.config.prefetch_timeout_per_ki_token,
         );
+        self.freed_capped = false;
         let mut coalesced = CoalescedCompletions::default();
-        loop {
-            let read = service::span::now();
-            let response = match self.pair.next_completion(self.executor.as_ref()) {
-                Ok(Some(response)) => response,
-                Ok(None) => break,
-                Err(error) => {
-                    self.fail(error);
-                    return false;
-                }
-            };
-            let (number, request, completion) = response;
-            let applied = service::span::now();
-            self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
-            spans::completion(number.0, read, applied);
+        if !self.pending_freed.is_empty() {
+            let take = self.pending_freed.len().min(FREED_WAVE_PAGES);
+            let chunk: Vec<runtime::Page> = self.pending_freed.drain(..take).collect();
+            self.handle_freed(&chunk);
             if self.lifecycle.stopped {
                 return false;
             }
-        }
-        coalesced.flush(self);
-        if self.lifecycle.stopped {
-            return false;
+            // Keep `freed_capped = true` so the next step immediately resumes draining any
+            // completion still waiting behind this burst in the queue pair.
+            self.freed_capped = true;
+        } else {
+            loop {
+                let read = service::span::now();
+                let response = match self.pair.next_completion(self.executor.as_ref()) {
+                    Ok(Some(response)) => response,
+                    Ok(None) => break,
+                    Err(error) => {
+                        self.fail(error);
+                        return false;
+                    }
+                };
+                let (number, request, completion) = response;
+                let applied = service::span::now();
+                let capped = self.dispatch_or_coalesce(
+                    &mut coalesced,
+                    number,
+                    request,
+                    completion,
+                    Some(FREED_WAVE_PAGES),
+                );
+                spans::completion(number.0, read, applied);
+                if self.lifecycle.stopped {
+                    return false;
+                }
+                if capped {
+                    self.freed_capped = true;
+                    break;
+                }
+            }
+            coalesced.flush(self);
+            if self.lifecycle.stopped {
+                return false;
+            }
         }
 
         self.flush_evicts();
@@ -1165,6 +1225,7 @@ impl Scheduler {
         self.advance_serving_pending();
         self.advance_pending_forgets();
         if drain_waves_before
+            && self.pending_freed.is_empty()
             && self.blocks.evicts.pending_forgets.is_empty()
             && !self.tier.has_pending_catalogue()
             && !self.serving.has_pending()
