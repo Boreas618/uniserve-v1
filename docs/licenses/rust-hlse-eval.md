@@ -4,7 +4,7 @@
 
 The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 
-320 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 248 linked, 72 used only by the build.
+318 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 248 linked, 70 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -16,7 +16,6 @@ The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 | anstyle-parse | 1.0.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | anstyle-query | 1.1.5 | MIT OR Apache-2.0 | crates.io | linked |  |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 | crates.io | linked |  |
-| async-trait | 0.1.92 | MIT OR Apache-2.0 | crates.io | build |  |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT | crates.io | linked |  |
 | autocfg | 1.5.1 | Apache-2.0 OR MIT | crates.io | build |  |
 | base64 | 0.13.1 | MIT/Apache-2.0 | crates.io | linked |  |
@@ -249,7 +248,6 @@ The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 | strum_macros | 0.27.2 | MIT | crates.io | build |  |
 | subtle | 2.6.1 | BSD-3-Clause | crates.io | linked |  |
 | syn | 2.0.118 | MIT OR Apache-2.0 | crates.io | build |  |
-| syn | 3.0.6 | MIT OR Apache-2.0 | crates.io | build |  |
 | sync_wrapper | 1.0.2 | Apache-2.0 | crates.io | linked |  |
 | synstructure | 0.13.2 | MIT | crates.io | build |  |
 | tempfile | 3.27.0 | MIT OR Apache-2.0 | crates.io | linked |  |

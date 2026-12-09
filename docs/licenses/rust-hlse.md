@@ -4,7 +4,7 @@
 
 The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an installation builds it: without its default `live-source` feature.
 
-326 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 246 linked, 80 used only by the build.
+312 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 234 linked, 78 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -79,8 +79,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | derive_builder_core | 0.20.2 | MIT OR Apache-2.0 | crates.io | build |  |
 | derive_builder_macro | 0.20.2 | MIT OR Apache-2.0 | crates.io | build |  |
 | digest | 0.10.7 | MIT OR Apache-2.0 | crates.io | linked |  |
-| dyn-stack | 0.13.2 | MIT | crates.io | linked |  |
-| dyn-stack-macros | 0.1.3 | MIT | crates.io | build |  |
 | either | 1.16.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | engine | 2.0.0 | Apache-2.0 | workspace: backends/engine | linked |  |
 | equivalent | 1.0.2 | Apache-2.0 OR MIT | crates.io | linked |  |
@@ -104,12 +102,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | futures-sink | 0.3.32 | MIT OR Apache-2.0 | crates.io | linked |  |
 | futures-task | 0.3.32 | MIT OR Apache-2.0 | crates.io | linked |  |
 | futures-util | 0.3.32 | MIT OR Apache-2.0 | crates.io | linked |  |
-| gemm | 0.19.0 | MIT | crates.io | linked |  |
-| gemm-c32 | 0.19.0 | MIT | crates.io | linked |  |
-| gemm-c64 | 0.19.0 | MIT | crates.io | linked |  |
-| gemm-common | 0.19.0 | MIT | crates.io | linked |  |
-| gemm-f32 | 0.19.0 | MIT | crates.io | linked |  |
-| gemm-f64 | 0.19.0 | MIT | crates.io | linked |  |
 | generic-array | 0.14.7 | MIT | crates.io | linked |  |
 | getrandom | 0.3.4 | MIT OR Apache-2.0 | crates.io | linked |  |
 | getrandom | 0.4.2 | MIT OR Apache-2.0 | crates.io | linked |  |
@@ -173,7 +165,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | multimap | 0.10.1 | MIT OR Apache-2.0 | crates.io | build |  |
 | nom | 7.1.3 | MIT | crates.io | linked |  |
 | nu-ansi-term | 0.50.3 | MIT | crates.io | linked |  |
-| num-complex | 0.4.6 | MIT OR Apache-2.0 | crates.io | linked |  |
 | num-conv | 0.2.2 | MIT OR Apache-2.0 | crates.io | linked |  |
 | num-integer | 0.1.46 | MIT OR Apache-2.0 | crates.io | linked |  |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 | crates.io | linked |  |
@@ -212,19 +203,15 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | protox-parse | 0.9.0 | MIT OR Apache-2.0 | crates.io | build |  |
 | pulley-interpreter | 50.0.3 | Apache-2.0 WITH LLVM-exception | crates.io | linked |  |
 | pulley-macros | 50.0.3 | Apache-2.0 WITH LLVM-exception | crates.io | build |  |
-| pulp | 0.22.3 | MIT | crates.io | linked |  |
-| pulp-wasm-simd-flag | 0.1.1 | MIT | crates.io | linked |  |
 | pxfm | 0.1.29 | BSD-3-Clause OR Apache-2.0 | crates.io | linked |  |
 | quick-error | 2.0.1 | MIT/Apache-2.0 | crates.io | linked |  |
 | quote | 1.0.46 | MIT OR Apache-2.0 | crates.io | build |  |
 | rand | 0.9.4 | MIT OR Apache-2.0 | crates.io | linked |  |
 | rand_chacha | 0.9.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | rand_core | 0.9.5 | MIT OR Apache-2.0 | crates.io | linked |  |
-| raw-cpuid | 11.6.0 | MIT | crates.io | linked |  |
 | rayon | 1.12.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | rayon-cond | 0.4.0 | Apache-2.0/MIT | crates.io | linked |  |
 | rayon-core | 1.13.0 | MIT OR Apache-2.0 | crates.io | linked | rayon-core |
-| reborrow | 0.5.5 | MIT | crates.io | linked |  |
 | regalloc2 | 0.15.2 | Apache-2.0 WITH LLVM-exception | crates.io | linked |  |
 | regex | 1.12.3 | MIT OR Apache-2.0 | crates.io | linked |  |
 | regex-automata | 0.4.18 | MIT OR Apache-2.0 | crates.io | linked |  |
@@ -242,7 +229,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | same-file | 1.0.6 | Unlicense/MIT | crates.io | linked |  |
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | semver | 1.0.28 | MIT OR Apache-2.0 | crates.io | linked |  |
-| seq-macro | 0.3.6 | MIT OR Apache-2.0 | crates.io | build |  |
 | serde | 1.0.228 | MIT OR Apache-2.0 | crates.io | linked |  |
 | serde_bytes | 0.11.19 | MIT OR Apache-2.0 | crates.io | linked |  |
 | serde_core | 1.0.228 | MIT OR Apache-2.0 | crates.io | linked |  |
