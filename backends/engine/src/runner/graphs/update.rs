@@ -1346,6 +1346,16 @@ impl Graphs {
     /// future batch needs an evicted bucket, `Graphs::needs_capture` captures it on demand under
     /// the active generation. Idle runners (`all uses == 0`) evict nothing.
     pub fn evict_unused(&self) -> Vec<Bucket> {
+        self.evict_unused_matching(|_| true)
+    }
+
+    /// Like [`Graphs::evict_unused`], but only evicts unused (`uses == 0`) serving graphs for
+    /// which `predicate(bucket)` returns `true`.
+    ///
+    /// Preserves unchanged or retargetable graphs across a generation update so buckets that did
+    /// not change remain hot and instantiated without triggering foreground on-demand captures
+    /// later (for example when a role changes from prefill to decode/unified).
+    pub fn evict_unused_matching(&self, predicate: impl Fn(&Bucket) -> bool) -> Vec<Bucket> {
         let mut state = self.state.borrow_mut();
         if !matches!(state.lifecycle.phase, Phase::Steady)
             || !state.uses.values().any(|&count| count > 0)
@@ -1361,6 +1371,9 @@ impl Graphs {
                     return None;
                 }
                 if state.uses.get(bucket).copied().unwrap_or(0) > 0 {
+                    return None;
+                }
+                if !predicate(bucket) {
                     return None;
                 }
                 let bid = state.lookup_bucket(bucket)?;

@@ -329,8 +329,11 @@ pub fn plan_buckets(
 pub fn expand_expert_classes(buckets: &[Bucket], capacity: u32, beside: u32) -> Vec<Bucket> {
     let decode = buckets
         .iter()
-        .filter(|bucket| bucket.function.as_ref() == "decode")
-        .map(|bucket| bucket.requests)
+        .filter(|bucket| {
+            bucket.flags & Bucket::PROGRESS != 0
+                || matches!(bucket.function.as_ref(), "decode" | "verify")
+        })
+        .map(|bucket| bucket.tokens)
         .max()
         .unwrap_or(1);
 
@@ -357,8 +360,13 @@ pub fn expand_expert_classes(buckets: &[Bucket], capacity: u32, beside: u32) -> 
                 ..bucket.clone()
             });
         }
-        let is_decode_or_join = matches!(bucket.function.as_ref(), "decode" | "expert_join");
-        if is_decode_or_join && small < beside && beside.saturating_mul(4) <= capacity {
+        let is_progress_or_join = bucket.flags & Bucket::PROGRESS != 0
+            || bucket.flags & Bucket::JOIN != 0
+            || matches!(
+                bucket.function.as_ref(),
+                "decode" | "verify" | "expert_join"
+            );
+        if is_progress_or_join && small < beside && beside.saturating_mul(4) <= capacity {
             expanded.push(Bucket {
                 capacity: beside,
                 ..bucket.clone()
@@ -543,6 +551,33 @@ mod tests {
             .map(|b| b.capacity)
             .collect();
         assert_eq!(join_caps, BTreeSet::from([8, 128, 1024]));
+    }
+
+    #[test]
+    fn expert_classes_include_verify_token_tier_and_beside() {
+        let opts = RunnerOptions {
+            decode_batch_sizes: Some(vec![1, 8]),
+            prefill_token_sizes: Some(vec![64]),
+            drafts: 3,
+            expert_capacity: 1024,
+            expert_beside: 128,
+        };
+        let planned = plan_buckets(&["verify", "prefill"], &limits(16, 1024), &opts, SPLIT_ROWS);
+        // Max verify bucket has 8 rows * stride 4 = 32 tokens, so both `verify` and `expert_join`
+        // share the `[32, 128, 1024]` capacity classes (never falling back to capacity 1).
+        let join_caps: BTreeSet<u32> = planned
+            .iter()
+            .filter(|b| b.function.as_ref() == "expert_join")
+            .map(|b| b.capacity)
+            .collect();
+        assert_eq!(join_caps, BTreeSet::from([32, 128, 1024]));
+
+        let verify_small_caps: BTreeSet<u32> = planned
+            .iter()
+            .filter(|b| b.function.as_ref() == "verify" && b.requests == 1)
+            .map(|b| b.capacity)
+            .collect();
+        assert_eq!(verify_small_caps, BTreeSet::from([32, 128, 1024]));
     }
 
     /// The microbatches of each planned shape, by function and rows, over every capacity class.

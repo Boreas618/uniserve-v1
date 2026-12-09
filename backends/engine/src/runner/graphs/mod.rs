@@ -110,6 +110,7 @@ pub(crate) use self::update::{PlanningRegion, RetargetPlan, Retargeted};
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -437,6 +438,10 @@ fn computing<T>(
 /// the request slots' state rings, so no eager computation runs without an input buffer.
 pub const EAGER_STAGING: usize = 1 << 20;
 
+/// Maximum number of in-flight page-locked eager staging buffers retained concurrently before
+/// [`Graphs::run_eager`] waits for the oldest buffer's stream event to pass.
+const MAX_EAGER_STAGING: usize = 8;
+
 /// What one capture cost, as the capture thread measured it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Costs {
@@ -508,11 +513,12 @@ pub struct Graphs {
     /// media runner's per-function model-parallel barriers) so pre-replay aborts and worker
     /// shutdown close/wake every peer barrier even when no single barrier is currently active.
     extra_launch_barriers: RefCell<Vec<Arc<LaunchBarrier>>>,
-    /// The page-locked buffer eager forwards stage their host values through
-    /// ([`Graphs::run_eager`]) paired with the stream-ordered [`Event<Pending>`] of the last
-    /// eager run that read from it: allocated by the first eager run and awaited only when reused,
-    /// so [`Graphs::run_eager`] never blocks the worker thread with a synchronous stream wait.
-    eager_staging: RefCell<Option<(Arc<platform::PinnedBuffer>, Event<Pending>)>>,
+    /// Bounded ring of page-locked buffers eager forwards stage their host values through
+    /// ([`Graphs::run_eager`]), each paired with the stream-ordered [`Event<Pending>`] of the
+    /// eager run that read from it. Completed buffers are reused without waiting, and a fresh
+    /// buffer is allocated up to [`MAX_EAGER_STAGING`] before blocking on the oldest event, so
+    /// back-to-back eager settles never stall the worker thread behind an in-flight prefill.
+    eager_staging: RefCell<VecDeque<(Arc<platform::PinnedBuffer>, Event<Pending>)>>,
     /// The device arena the forwards address by index, whose held extent each launch leases
     /// until the device ran it ([`Graphs::launch_leases`]); `None` for graphs lent no arena.
     arena: RefCell<Option<crate::storage::pool::Extent>>,
@@ -557,7 +563,7 @@ impl Graphs {
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
-            eager_staging: RefCell::new(None),
+            eager_staging: RefCell::new(VecDeque::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         }
@@ -641,7 +647,7 @@ impl Graphs {
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
-            eager_staging: RefCell::new(None),
+            eager_staging: RefCell::new(VecDeque::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         })
@@ -695,7 +701,7 @@ impl Graphs {
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
-            eager_staging: RefCell::new(None),
+            eager_staging: RefCell::new(VecDeque::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, None)),
         };
@@ -757,7 +763,7 @@ impl Graphs {
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
-            eager_staging: RefCell::new(None),
+            eager_staging: RefCell::new(VecDeque::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
@@ -876,7 +882,7 @@ impl Graphs {
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
             extra_launch_barriers: RefCell::new(Vec::new()),
-            eager_staging: RefCell::new(None),
+            eager_staging: RefCell::new(VecDeque::new()),
             arena: RefCell::new(None),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
@@ -1033,7 +1039,7 @@ impl Graphs {
             extra_launch_barriers: RefCell::new(self.extra_launch_barriers.borrow().clone()),
             // Graphs of a shape stage through a buffer of their own, made when they first
             // stage, rather than the serving graphs' buffer a serving call may be using.
-            eager_staging: RefCell::new(None),
+            eager_staging: RefCell::new(VecDeque::new()),
             arena: RefCell::new(self.arena.borrow().clone()),
             state: RefCell::new(State::new(kernels, Some(buffer))),
         };
@@ -1218,6 +1224,20 @@ impl Graphs {
     pub fn behind(&self) -> Result<Event<Pending>> {
         let points = match &self.device {
             Some(cuda) => vec![platform::Point::record(&cuda.stream)?],
+            None => Vec::new(),
+        };
+        Ok(Event::pending((), Vec::new(), points))
+    }
+
+    /// Like [`Graphs::behind`], but records a blocking-sync point (`CU_EVENT_BLOCKING_SYNC`) so a
+    /// background waiter sleeps instead of spinning a host CPU core while the stream finishes.
+    ///
+    /// # Errors
+    ///
+    /// The driver's refusal to record the point.
+    pub fn behind_blocking(&self) -> Result<Event<Pending>> {
+        let points = match &self.device {
+            Some(cuda) => vec![platform::Point::record_blocking(&cuda.stream)?],
             None => Vec::new(),
         };
         Ok(Event::pending((), Vec::new(), points))
@@ -1712,24 +1732,53 @@ impl Graphs {
         let Ok(cuda) = self.cuda() else {
             return computing(None, packages, f).map_err(Error::from);
         };
-        // Reuse the page-locked staging buffer across eager runs once the prior eager run's copies
-        // have passed on `cuda.stream`, avoiding both per-call pinned allocation and unconditional
-        // stream synchronization on return.
+        // Reuse a completed page-locked staging buffer without blocking; if every retained buffer
+        // is still in flight on `cuda.stream`, allocate up to `MAX_EAGER_STAGING` buffers before
+        // sleeping on the oldest buffer's blocking-sync event.
         let staging_bytes = staging_bytes.max(EAGER_STAGING);
-        let buf = match self.eager_staging.borrow_mut().take() {
-            Some((held, prev)) if held.len() >= staging_bytes => {
-                prev.wait()?;
-                held
+        let mut reused: Option<Arc<platform::PinnedBuffer>> = None;
+        let mut oldest: Option<(Arc<platform::PinnedBuffer>, Event<Pending>)> = None;
+        {
+            let mut staging = self.eager_staging.borrow_mut();
+            let mut idx = 0;
+            while idx < staging.len() {
+                if staging[idx].1.is_complete()? {
+                    if let Some((held, _)) = staging.remove(idx)
+                        && reused.is_none()
+                        && held.len() >= staging_bytes
+                    {
+                        reused = Some(held);
+                    }
+                } else {
+                    idx += 1;
+                }
             }
-            // Drop any undersized buffer together with its `Event<Pending>` lease so it is
-            // reclaimed only after `cuda.stream` passes its prior copies.
-            _ => Arc::new(platform::PinnedBuffer::new(
-                cuda.stream.device(),
-                staging_bytes,
-            )?),
+            if reused.is_none() && staging.len() >= MAX_EAGER_STAGING {
+                oldest = staging.pop_front();
+            }
+        }
+        let buf = match reused {
+            Some(held) => held,
+            None => match oldest {
+                Some((held, prev)) => {
+                    prev.wait()?;
+                    if held.len() >= staging_bytes {
+                        held
+                    } else {
+                        Arc::new(platform::PinnedBuffer::new(
+                            cuda.stream.device(),
+                            staging_bytes,
+                        )?)
+                    }
+                }
+                None => Arc::new(platform::PinnedBuffer::new(
+                    cuda.stream.device(),
+                    staging_bytes,
+                )?),
+            },
         };
         // SAFETY: `buf` stays alive and exclusively owned by this context until withdrawn below;
-        // every async copy from it holds its lease, and `pending` guards reuse on the next call.
+        // every async copy from it holds its lease, and `pending` guards reuse on a later call.
         unsafe {
             cuda.launching
                 .set_input_buffer(buf.as_ptr(), buf.len() as u64, Some(buf.lease()))
@@ -1744,10 +1793,10 @@ impl Graphs {
             cuda.launching
                 .set_input_buffer(std::ptr::null_mut(), 0, None)
         };
-        let point = platform::Point::record(&cuda.stream);
+        let point = platform::Point::record_blocking(&cuda.stream);
         if let Ok(point) = point {
             let pending = Event::pending((), vec![buf.lease()], vec![point]);
-            *self.eager_staging.borrow_mut() = Some((buf, pending));
+            self.eager_staging.borrow_mut().push_back((buf, pending));
         } else {
             // If recording the point failed, synchronize before dropping `buf` so no in-flight copy
             // reads freed host memory.
