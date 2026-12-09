@@ -2070,6 +2070,105 @@ pub(crate) open spec fn dirty_ledgers_wf(m: DenseMap<LedgerId, ()>) -> bool {
     m.wf()
 }
 
+/// Whether cache entry `e` holds at least one trial-made copy (`maker: Some(_)`).
+pub(crate) open spec fn entry_has_trial(e: Entry) -> bool {
+    (exists|d: int| 0 <= d < e.device@.len() && (#[trigger] e.device@[d]).1 is Some)
+    || match e.host {
+        Some((_, Some(_), _)) => true,
+        _ => false,
+    }
+}
+
+/// Opaque superset invariant for [`super::blocks::BlockStore::trial_keys`]: every key in `cache`
+/// that currently holds at least one trial-made copy (`maker: Some(_)`) is present in `trial_keys`,
+/// enabling O(1) steady-state `sweep` and O(|trial_keys|) `commit_update` / `roll_back` while
+/// unrelated `BufferPool` proofs pay zero SMT overhead.
+#[verifier::opaque]
+pub(crate) open spec fn trial_keys_wf(
+    cache: Map<Key, Entry>,
+    trial_keys: DenseMap<Key, ()>,
+) -> bool {
+    &&& trial_keys.wf()
+    &&& forall|k: Key|
+        #[trigger] cache.dom().contains(k) && entry_has_trial(cache[k])
+        ==> trial_keys.dom_spec().contains(k)
+}
+
+/// Preserves [`trial_keys_wf`] when key `k` in `cache` is inserted or updated to `new_e` and
+/// `post_tk` retains every other key and includes `k` whenever `entry_has_trial(new_e)`.
+pub(crate) proof fn lemma_trial_keys_wf_update_key(
+    pre_cache: Map<Key, Entry>,
+    post_cache: Map<Key, Entry>,
+    pre_tk: DenseMap<Key, ()>,
+    post_tk: DenseMap<Key, ()>,
+    k: Key,
+    new_e: Entry,
+)
+    requires
+        trial_keys_wf(pre_cache, pre_tk),
+        post_cache =~= pre_cache.insert(k, new_e),
+        post_tk.wf(),
+        entry_has_trial(new_e) ==> post_tk.dom_spec().contains(k),
+        forall|k2: Key| k2 != k && #[trigger] pre_tk.dom_spec().contains(k2)
+            ==> post_tk.dom_spec().contains(k2),
+    ensures
+        trial_keys_wf(post_cache, post_tk),
+{
+    reveal(trial_keys_wf);
+    assert forall|k2: Key|
+        #[trigger] post_cache.dom().contains(k2) && entry_has_trial(post_cache[k2])
+    implies post_tk.dom_spec().contains(k2) by {
+        if k2 == k {
+            assert(post_cache[k2] == new_e);
+        } else {
+            assert(pre_cache.dom().contains(k2));
+            assert(pre_cache[k2] == post_cache[k2]);
+            assert(pre_tk.dom_spec().contains(k2));
+        }
+    };
+}
+
+/// Preserves [`trial_keys_wf`] when key `k` is removed from `cache` and `post_tk` retains every
+/// other key.
+pub(crate) proof fn lemma_trial_keys_wf_remove_key(
+    pre_cache: Map<Key, Entry>,
+    post_cache: Map<Key, Entry>,
+    pre_tk: DenseMap<Key, ()>,
+    post_tk: DenseMap<Key, ()>,
+    k: Key,
+)
+    requires
+        trial_keys_wf(pre_cache, pre_tk),
+        post_cache =~= pre_cache.remove(k),
+        post_tk.wf(),
+        forall|k2: Key| k2 != k && #[trigger] pre_tk.dom_spec().contains(k2)
+            ==> post_tk.dom_spec().contains(k2),
+    ensures
+        trial_keys_wf(post_cache, post_tk),
+{
+    reveal(trial_keys_wf);
+    assert forall|k2: Key|
+        #[trigger] post_cache.dom().contains(k2) && entry_has_trial(post_cache[k2])
+    implies post_tk.dom_spec().contains(k2) by {
+        assert(k2 != k);
+        assert(pre_cache.dom().contains(k2));
+        assert(pre_cache[k2] == post_cache[k2]);
+        assert(pre_tk.dom_spec().contains(k2));
+    };
+}
+
+/// Opaque well-formedness predicate for [`super::blocks::BlockStore::non_paged_keys`]: a per-region
+/// index of keys holding a host copy or non-paged device copy in region `r`, enabling
+/// O(|entries_in_region|) region retirement (`detach_host`, `close_region`) without scanning
+/// paged device caches.
+#[verifier::opaque]
+pub(crate) open spec fn non_paged_keys_wf(
+    m: DenseMap<u8, DenseMap<Key, ()>>,
+) -> bool {
+    &&& m.wf()
+    &&& forall|r: u8| #[trigger] m.dom_spec().contains(r) ==> m.map_view()[r].wf()
+}
+
 /// Whether some open group in `groups` pairs mutable region `rw` with immutable partner `ro`.
 pub(crate) open spec fn group_pairs_immutable(groups: Seq<Group>, rw: u8, ro: u8) -> bool {
     exists|g: int, c: int|

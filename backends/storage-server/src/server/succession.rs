@@ -1400,6 +1400,8 @@ impl Server {
             directory,
             settings: state.settings.clone(),
             node,
+            pending_plan_notices: std::collections::VecDeque::new(),
+            host_fd_closer: None,
         };
         // Re-register connected local workers and engine heads with the reclaim coordinator.
         let connected: Vec<(ClientId, String, u64, bool)> = server

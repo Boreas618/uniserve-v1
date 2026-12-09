@@ -32,6 +32,7 @@
 
 use vstd::prelude::*;
 
+use crate::collections::DenseMap;
 #[cfg(verus_keep_ghost)]
 use crate::collections::{
     lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_swap_remove,
@@ -819,9 +820,18 @@ impl BufferPool {
         in_place: &[GroupId],
         class: u8,
         held: &Held,
+        deferred_commits: &DenseMap<BlockId, ()>,
     ) -> (res: bool)
         requires
             self.inv(),
+            deferred_commits.wf(),
+            forall|gi: int, di: int|
+                0 <= gi < self.workload.groups.vals_spec().len()
+                    && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
+                    Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                    _ => true,
+                },
         ensures
             res ==> match *held {
                 Held::Shared(bid) => (
@@ -842,6 +852,14 @@ impl BufferPool {
         while i < in_place.len()
             invariant
                 self.inv(),
+                deferred_commits.wf(),
+                forall|gi: int, di: int|
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                    ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
+                        Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                        _ => true,
+                    },
                 0 <= i <= in_place@.len(),
             decreases in_place@.len() - i,
         {
@@ -849,7 +867,8 @@ impl BufferPool {
             let ok = match *held {
                 Held::Shared(bid) => self.usable_block(client, own, class, bid),
                 Held::Private(bid) => {
-                    self.private_usable(client, own, class, bid) && !self.has_deferred_commit(bid)
+                    self.private_usable(client, own, class, bid)
+                        && (deferred_commits.is_empty() || deferred_commits.find(&bid).is_none())
                 }
             };
             if ok {
@@ -920,11 +939,20 @@ impl BufferPool {
             j = j + 1;
         }
 
+        let deferred_commits = self.collect_deferred_commit_blocks();
         let mut runs: Vec<(u32, OwnerId, u8, u32, u32)> = Vec::new();
         let mut oi: usize = 0;
         while oi < self.workload.owners.len()
             invariant
                 self.inv(),
+                deferred_commits.wf(),
+                forall|gi: int, di: int|
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                    ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
+                        Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                        _ => true,
+                    },
                 0 <= oi <= self.workload.owners.keys_spec().len(),
             decreases self.workload.owners.keys_spec().len() - oi,
         {
@@ -944,6 +972,14 @@ impl BufferPool {
                 while c < tables.len() && c < 256
                     invariant
                         self.inv(),
+                        deferred_commits.wf(),
+                        forall|gi: int, di: int|
+                            0 <= gi < self.workload.groups.vals_spec().len()
+                                && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                            ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
+                                Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                                _ => true,
+                            },
                         0 <= c <= tables@.len(),
                     decreases tables@.len() - c,
                 {
@@ -956,6 +992,14 @@ impl BufferPool {
                     while k < table.len()
                         invariant
                             self.inv(),
+                            deferred_commits.wf(),
+                            forall|gi: int, di: int|
+                                0 <= gi < self.workload.groups.vals_spec().len()
+                                    && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                                ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
+                                    Deferred::Commit { block, .. } => deferred_commits.dom_spec().contains(block),
+                                    _ => true,
+                                },
                             0 <= k <= table@.len(),
                             c < 256,
                         decreases table@.len() - k,
@@ -968,6 +1012,7 @@ impl BufferPool {
                                 in_place.as_slice(),
                                 c as u8,
                                 held,
+                                &deferred_commits,
                             );
                         run = match run {
                             Some((at, count))
@@ -3408,6 +3453,8 @@ impl BufferPool {
         let removed = self.handoffs.imported_sources.remove(&imp_key);
         let _ = self.handoffs.imported_by_block.remove(&block);
         let _ = (client, removed);
+        let ghost pre_tk = self.store.trial_keys;
+        let key = *self.store.cache.key_at(cidx);
         let mut entry = Entry {
             class: 0,
             device: Vec::new(),
@@ -3419,9 +3466,36 @@ impl BufferPool {
         entry.device.push((block, maker));
         let ghost new_entry = entry;
         self.store.cache.swap_val(cidx, &mut entry);
+        if maker.is_some() {
+            proof {
+                reveal(super::trial_keys_wf);
+            }
+            let _ = self.store.trial_keys.insert(key, ());
+        }
+        if !self.store.paged(block) {
+            let reg = self.store.region(block);
+            self.store.non_paged_add(reg, key);
+        }
 
         proof {
             assert(removed == Some(block));
+            reveal(super::trial_keys_wf);
+            if super::entry_has_trial(new_entry) && maker is None {
+                if exists|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some {
+                    let d = choose|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some;
+                    assert(d < pre_entry.device@.len());
+                    assert(pre_entry.device@[d] == new_entry.device@[d]);
+                }
+                assert(super::entry_has_trial(pre_entry));
+            }
+            super::lemma_trial_keys_wf_update_key(
+                pre_cache_map,
+                self.store.cache.map_view(),
+                pre_tk,
+                self.store.trial_keys,
+                cache_key,
+                new_entry,
+            );
             reveal(crate::collections::dense_remove_vals_spec);
             let rm_idx = choose|idx: int|
                 0 <= idx < pre_imp_vals.len()

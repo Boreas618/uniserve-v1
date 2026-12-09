@@ -331,14 +331,14 @@ impl Server {
         } else {
             client.low.pop_front()
         };
-        let Some((request_id, request, descriptors)) = queued else {
+        let Some((request_id, mut request, descriptors)) = queued else {
             return StepQueue::Stopped;
         };
         let started = std::time::Instant::now();
         // The storages this request frees are collected apart from those of a request whose
         // handling serves this one's queue (a device allocation's end serves the worker's).
         let outer = self.transfers.freeing.replace(Vec::new());
-        let result = self.handle((id, request_id), &request, descriptors);
+        let result = self.handle((id, request_id), &mut request, descriptors);
         let freeing = std::mem::replace(&mut self.transfers.freeing, outer).unwrap_or_default();
         let handled = started.elapsed();
         if self.trace.on() {
@@ -451,7 +451,7 @@ impl Server {
     fn handle(
         &mut self,
         (id, request_id): (ClientId, u64),
-        request: &Request,
+        request: &mut Request,
         descriptors: Vec<OwnedFd>,
     ) -> Result<Handling, (ErrorKind, String)> {
         let client = &self.connections.clients[&id];
@@ -524,7 +524,7 @@ impl Server {
                 }
                 _ => Err(invalid(&format!(
                     "{} is not a request of {role:?}",
-                    <&str>::from(request)
+                    <&str>::from(&*request)
                 ))),
             },
             Role::Operator => match request {
@@ -535,7 +535,7 @@ impl Server {
                 Request::Configure { settings } => self.configure(settings),
                 _ => Err(invalid(&format!(
                     "{} is not a request of {role:?}",
-                    <&str>::from(request)
+                    <&str>::from(&*request)
                 ))),
             },
         }
@@ -752,7 +752,7 @@ impl Server {
                 Ok(Handling::ok(Response::Spans { spans }))
             }
             Request::Hits { chains } => {
-                if !self.directory.has_leader() && self.directory.needs_local_refresh() {
+                if self.directory.needs_local_refresh() {
                     match self.sessions.holdings() {
                         Ok(holdings) => self.directory.record_local(holdings),
                         Err(error) => {
@@ -984,7 +984,7 @@ impl Server {
         &mut self,
         id: ClientId,
         role: &Role,
-        request: &Request,
+        request: &mut Request,
     ) -> Result<Handling, (ErrorKind, String)> {
         match request {
             Request::Weights { deployment } => {
@@ -1025,13 +1025,14 @@ impl Server {
                 tiers,
             } => {
                 Self::peer_of(role, deployment)?;
+                let tiers = std::mem::take(tiers);
                 self.directory
-                    .record(deployment, node.clone(), Some(id), tiers.clone());
+                    .record(deployment, node.clone(), Some(id), tiers);
                 Ok(Handling::ok(Response::Recorded))
             }
             _ => Err(invalid(&format!(
                 "{} is not a request of {role:?}",
-                <&str>::from(request)
+                <&str>::from(&*request)
             ))),
         }
     }

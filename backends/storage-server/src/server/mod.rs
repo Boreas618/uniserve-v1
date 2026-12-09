@@ -20,14 +20,15 @@ mod tensors;
 mod trace;
 mod transfers;
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::TcpListener;
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use rustix::event::{PollFd, PollFlags, poll};
+use std::os::unix::net::UnixListener;
 
 use ::storage::protocol::{Child, ErrorKind, Event, Response, Role};
 use service::Endpoint;
@@ -108,6 +109,13 @@ pub struct Server {
     /// this host's name for a deployment of one node): the cluster directory knows the node's
     /// reports by it, and the node's buffer-pool traces are recorded under it.
     node: String,
+    /// FIFO queue of deferred heavy copy-manifest planning notices (`StartImport`, `StartTask`,
+    /// `Borrowed`) sliced across [`Self::turn`] iterations so switchover bursts never stall the
+    /// main event loop.
+    pending_plan_notices: VecDeque<sessions::Pending>,
+    /// Lazy background channel for closing multi-megabyte retired host `memfd` descriptors off the
+    /// main loop so kernel `shmem_evict_inode` page reclamation does not stall `Server::turn`.
+    host_fd_closer: Option<mpsc::Sender<OwnedFd>>,
 }
 
 impl Server {
@@ -143,6 +151,8 @@ impl Server {
             trace: trace::Trace::open(settings.server.server_trace.as_deref()),
             settings,
             node,
+            pending_plan_notices: VecDeque::new(),
+            host_fd_closer: None,
         };
         server.count_all();
         let trace = server.settings.server.buffer_pool_trace.clone();
@@ -393,7 +403,8 @@ impl Server {
         // high-priority frames and pool notices still preempt immediately), or sleeps until a
         // switchover's next step is due.
         let pending_low = std::mem::take(&mut self.connections.pending_low_slice);
-        let step = if pending_low {
+        let pending_work = pending_low || !self.pending_plan_notices.is_empty();
+        let step = if pending_work {
             Some(rustix::time::Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
