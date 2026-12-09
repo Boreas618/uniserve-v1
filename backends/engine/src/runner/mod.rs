@@ -215,6 +215,12 @@ pub trait Runner: Forward {
         self.graphs().groups()
     }
 
+    /// Whether this runner currently holds retired page-locked buffers awaiting a quiescent
+    /// batch boundary drain ([`Self::drain_retired`]). The default holds none.
+    fn has_retired_buffers(&self) -> bool {
+        false
+    }
+
     /// Drops superseded page-locked buffers retained by this runner, returning the number of
     /// buffers released. Call only inside a quiescent batch boundary followed by
     /// `platform::reclaim::flush()`. The default holds none.
@@ -397,6 +403,16 @@ pub trait Runner: Forward {
         false
     }
 
+    /// Releases the model the switch to generation `number` kept and returns it as an opaque
+    /// `Send` teardown handle so the serving worker thread can drop its Wasmtime store and
+    /// auxiliary streams off the batch hot path.
+    fn take_committed_model(
+        &mut self,
+        number: u64,
+    ) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
+        (self.commit_model(number), None)
+    }
+
     /// Gives back the model of generation `number`: one prepared and never switched to is
     /// released, and after a switch to it the kept model serves again from the next step on.
     fn rollback_model(&mut self, number: u64) {
@@ -432,6 +448,19 @@ pub trait Runner: Forward {
     fn commit_shape(&mut self, number: u64) -> Result<bool> {
         let _ = number;
         Ok(false)
+    }
+
+    /// Commits generation `number`'s reshaped state, returning `(reshaped, dropped_off_worker)` so
+    /// the caller can drop the replaced shape's host/CUDA handles off the serving worker thread.
+    ///
+    /// # Errors
+    ///
+    /// A device that cannot be waited for.
+    fn take_committed_shape(
+        &mut self,
+        number: u64,
+    ) -> Result<(bool, Option<Box<dyn std::any::Any + Send>>)> {
+        self.commit_shape(number).map(|reshaped| (reshaped, None))
     }
 
     /// Gives back the shape of generation `number`: one prepared and never switched to is

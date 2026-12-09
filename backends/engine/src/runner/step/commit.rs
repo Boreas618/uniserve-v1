@@ -458,6 +458,11 @@ pub(crate) mod readback {
             Some((queue_delay_s, gpu_exec_s, inter_step_gap_s))
         }
 
+        /// Whether any retired page-locked turn buffers are waiting for a quiescent boundary drain.
+        pub(crate) fn has_retired(&self) -> bool {
+            !self.retired.is_empty()
+        }
+
         /// Drops superseded page-locked turn buffers retained from earlier growths, returning the
         /// number of buffers released.
         ///

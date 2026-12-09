@@ -25,7 +25,7 @@
 //! instances of the serving shapes computing with it (`Runner::instances`), which capture them
 //! in place of the runners' own for that work; once the generation committed, the worker gives
 //! the thread instances of what serves, which capture every later generation
-//! ([`Capturer::renew`]).
+//! ([`Capturer::finish_commit`]).
 //!
 //! A warm-up only captures. Every bucket it captures was planned by the rank's load, before the
 //! division of the GPU's quota and before any worker of the process started
@@ -48,6 +48,7 @@
 //! queue. Its device work is the plan entries' runs, on streams no serving forward uses. A capture
 //! records and runs nothing.
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -65,7 +66,7 @@ use service::lock;
 use crate::batch::BatchOutput;
 use crate::runner::Forward;
 use crate::runner::buckets::Bucket;
-use crate::runner::graphs::{FirstUses, Graph, Launches, RetargetPlan};
+use crate::runner::graphs::{FirstUses, Graph, Launches, Profiles, RetargetPlan};
 use crate::worker::completion::{Fault, Status, Submission, SubmissionId, SubmissionState};
 use crate::worker::queue::Queue;
 use crate::worker::{Error, Job, Result};
@@ -100,6 +101,10 @@ pub(crate) struct Work {
     /// The forward instances of the shapes the generation prepared, which capture their
     /// runners' buckets in place of the thread's own for this work.
     pub(crate) instances: Instances,
+    /// Runners whose trial `instances` were already promoted into the capture thread's default
+    /// `instances` during an asynchronous `FinishCommit` while this `Work` was still running,
+    /// preserving `force_replan` semantics for any remaining cold buckets.
+    pub(crate) promoted_runners: BTreeSet<usize>,
     /// Additional independent capture instances per runner used during warm-up to record
     /// CUDA graphs concurrently across threads once every planning walk has completed.
     pub(crate) extra_capturers: BTreeMap<usize, Vec<Box<dyn Forward>>>,
@@ -171,6 +176,75 @@ impl IdleSignal {
     }
 }
 
+/// How the capture thread replaces a runner's default capture/planning pair on generation commit.
+pub(crate) enum RenewAction {
+    /// Promote the already-constructed trial instance pair for `(generation, runner)` into the
+    /// default slot and update its serving generation and profiles in place, avoiding worker-side
+    /// stream, pinned-buffer, and Wasmtime store reconstruction.
+    Promote {
+        runner: usize,
+        serving: Arc<Generation>,
+        profiles: Profiles,
+    },
+    /// Install a freshly constructed pair when no trial instance was submitted for this runner.
+    Install { runner: usize, pair: Pair },
+}
+
+impl RenewAction {
+    fn runner(&self) -> usize {
+        match self {
+            Self::Promote { runner, .. } | Self::Install { runner, .. } => *runner,
+        }
+    }
+}
+
+/// Completes a detached `Job::Commit` submission once the capture thread finishes instance
+/// promotion and drops superseded models/pairs. Dropping without calling [`Self::complete`]
+/// fails the submission so callers never hang if the capture thread exits early.
+pub(crate) struct CommitCompletion {
+    submission: Option<Arc<SubmissionState>>,
+    in_flight: Option<String>,
+}
+
+impl CommitCompletion {
+    pub(crate) fn new(submission: Arc<SubmissionState>, in_flight: Option<String>) -> Self {
+        Self {
+            submission: Some(submission),
+            in_flight,
+        }
+    }
+
+    pub(crate) fn complete(mut self, result: Result<()>) {
+        if let Some(submission) = self.submission.take() {
+            let status = match result {
+                Ok(()) => Status::Success((BatchOutput::default(), Vec::new())),
+                Err(error) => {
+                    let error = match self.in_flight.take() {
+                        Some(in_flight) => Error::in_flight(in_flight, error),
+                        None => error,
+                    };
+                    let fault: Arc<Fault> = Arc::new(error);
+                    Status::Failed(fault)
+                }
+            };
+            submission.finish(status);
+        }
+    }
+}
+
+impl Drop for CommitCompletion {
+    fn drop(&mut self) {
+        if let Some(submission) = self.submission.take() {
+            let error = Error::State("the worker's capture thread stopped during instance renewal");
+            let error = match self.in_flight.take() {
+                Some(in_flight) => Error::in_flight(in_flight, error),
+                None => error,
+            };
+            submission.finish(Status::Failed(Arc::new(error)));
+        }
+    }
+}
+
 /// High-priority control and on-demand capture requests handled between background buckets.
 enum PriorityJob {
     /// Synchronously plan (if needed) and capture one cold bucket immediately for the waiting
@@ -183,14 +257,15 @@ enum PriorityJob {
         force_replan: bool,
         reply: std::sync::mpsc::SyncSender<Result<Graph>>,
     },
-    /// Immediately swap the default capture/planning pair for `runner` after `generation` commits,
-    /// without waiting behind queued background cold captures, and drop the superseded pair before
-    /// signaling `done`.
-    Renew {
-        runner: usize,
+    /// Promote or install renewed capture/planning pairs for `generation`, drop every superseded
+    /// pair and replaced model off the serving worker thread, and settle `completion` once every
+    /// old handle is released.
+    FinishCommit {
         generation: u64,
-        pair: Pair,
-        done: std::sync::mpsc::SyncSender<()>,
+        renews: Vec<RenewAction>,
+        kept_models: Vec<Box<dyn Any + Send>>,
+        prior_error: Option<Error>,
+        completion: CommitCompletion,
     },
     /// Wait until any cancelled background `Work` for `generation` has stopped and dropped its
     /// `Work`/`Instances` leases and `CaptureCoordinator` confirms zero capture-thread leases
@@ -321,7 +396,7 @@ impl Capturer {
                             // `active_work` so every cancelled `Work::instances` CUDA lease is
                             // already gone.
                             readiness_thread.finish_active_work();
-                            crate::heap::purge();
+                            crate::heap::release_from_capture();
                         } else if readiness_thread.has_pending_renew()
                             && !work.cancelled.load(Ordering::Acquire)
                             && !readiness_thread.is_bg_cancelled(generation)
@@ -388,9 +463,14 @@ impl Capturer {
     /// When the thread has stopped.
     pub(crate) fn submit(&self, work: Work) -> Result<()> {
         let generation = work.kernels.number();
+        let trial_runners: Vec<usize> = if work.serving.is_some() {
+            work.instances.keys().copied().collect()
+        } else {
+            Vec::new()
+        };
         if !self
             .readiness
-            .submit_work(generation, Arc::clone(&work.cancelled))
+            .submit_work(generation, Arc::clone(&work.cancelled), &trial_runners)
         {
             return Ok(());
         }
@@ -407,29 +487,45 @@ impl Capturer {
         self.idle.notify();
     }
 
-    /// Immediately replaces the default forward instances for `runner` with `generation` between
-    /// background buckets and waits until the superseded pair has been dropped so subsequent
-    /// boundary reclamation releases every CUDA handle it held.
-    ///
-    /// # Errors
-    ///
-    /// When the thread has stopped or `generation` was retired.
-    pub(crate) fn renew(&self, runner: usize, generation: u64, pair: Pair) -> Result<()> {
-        if !self.readiness.enqueue_renew(runner, generation) {
-            return Err(Error::State(
-                "cannot renew capture instances to a retired generation",
-            ));
+    /// Hands off post-commit capture-instance promotion/renewal and superseded model drops to the
+    /// capture thread so the serving worker thread resumes batches immediately while `completion`
+    /// still waits until every superseded handle is dropped before boundary reclamation.
+    pub(crate) fn finish_commit(
+        &self,
+        generation: u64,
+        renews: Vec<RenewAction>,
+        kept_models: Vec<Box<dyn Any + Send>>,
+        prior_error: Option<Error>,
+        completion: CommitCompletion,
+    ) {
+        let mut enqueued = Vec::with_capacity(renews.len());
+        for action in &renews {
+            let runner = action.runner();
+            if !self.readiness.enqueue_renew(runner, generation) {
+                for done_runner in enqueued {
+                    self.readiness.run_renew_for(done_runner, generation);
+                }
+                drop(kept_models);
+                let error = prior_error.unwrap_or(Error::State(
+                    "cannot renew capture instances to a retired generation",
+                ));
+                completion.complete(Err(error));
+                return;
+            }
+            enqueued.push(runner);
         }
-        let (done, completed) = std::sync::mpsc::sync_channel(1);
-        self.send_priority(PriorityJob::Renew {
-            runner,
+        let job = PriorityJob::FinishCommit {
             generation,
-            pair,
-            done,
-        })?;
-        completed.recv().map_err(|_| {
-            Error::State("the worker's capture thread stopped during instance renewal")
-        })
+            renews,
+            kept_models,
+            prior_error,
+            completion,
+        };
+        if let Err(error) = self.send_priority(job) {
+            // `CommitCompletion::drop` already completed the submission with a state error if
+            // sending dropped the job.
+            tracing::warn!(generation, %error, "failed to enqueue asynchronous commit tail");
+        }
     }
 
     /// Synchronously obtains a captured graph for `(generation, key)`: returns immediately if the
@@ -524,7 +620,7 @@ pub(super) fn deliver_captured(
 fn drain_priority(
     device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
-    current_work: Option<&Work>,
+    mut current_work: Option<&mut Work>,
     (priority_rx, work_rx, deferred_work): (
         &Receiver<PriorityJob>,
         &Receiver<Work>,
@@ -539,7 +635,7 @@ fn drain_priority(
             pjob,
             device,
             (instances, trial_instances),
-            current_work,
+            current_work.as_deref_mut(),
             (work_rx, deferred_work),
             readiness,
             (used, planned),
@@ -556,24 +652,91 @@ fn handle_priority(
     job: PriorityJob,
     device: Option<DeviceId>,
     (instances, trial_instances): (&mut Instances, &mut BTreeMap<(u64, usize), Pair>),
-    current_work: Option<&Work>,
+    mut current_work: Option<&mut Work>,
     (work_rx, deferred_work): (&Receiver<Work>, &mut VecDeque<Work>),
     readiness: &Readiness,
     (used, planned): (&mut FirstUses, &mut BTreeSet<Key>),
     pending_drains: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
 ) {
     match job {
-        PriorityJob::Renew {
-            runner,
+        PriorityJob::FinishCommit {
             generation,
-            pair,
-            done,
+            renews,
+            kept_models,
+            prior_error,
+            completion,
         } => {
-            trial_instances.retain(|&(g, r), _| !(r == runner && g <= generation));
-            let previous = instances.insert(runner, pair);
-            drop(previous);
-            readiness.run_renew_for(runner, generation);
-            let _ = done.send(());
+            let mut result = match prior_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+            while let Ok(work) = work_rx.try_recv() {
+                deferred_work.push_back(work);
+            }
+            for action in renews {
+                let runner = action.runner();
+                let next_pair = match action {
+                    RenewAction::Promote {
+                        runner,
+                        serving,
+                        profiles,
+                    } => {
+                        let pair = trial_instances
+                            .remove(&(generation, runner))
+                            .or_else(|| {
+                                current_work
+                                    .as_deref_mut()
+                                    .filter(|w| w.kernels.number() == generation)
+                                    .and_then(|w| {
+                                        let pair = w.instances.remove(&runner)?;
+                                        w.promoted_runners.insert(runner);
+                                        Some(pair)
+                                    })
+                            })
+                            .or_else(|| {
+                                deferred_work
+                                    .iter_mut()
+                                    .find(|w| w.kernels.number() == generation)
+                                    .and_then(|w| {
+                                        let pair = w.instances.remove(&runner)?;
+                                        w.promoted_runners.insert(runner);
+                                        Some(pair)
+                                    })
+                            });
+                        match pair {
+                            Some(pair) => {
+                                pair.0
+                                    .graphs()
+                                    .promote_committed(Arc::clone(&serving), profiles.clone());
+                                pair.1.graphs().promote_committed(serving, profiles);
+                                Ok(pair)
+                            }
+                            None => Err(Error::Invariant(format!(
+                                "generation {generation} had no trial capture instance for runner \
+                                 {runner}"
+                            ))),
+                        }
+                    }
+                    RenewAction::Install { pair, .. } => Ok(pair),
+                };
+                trial_instances.retain(|&(g, r), _| !(r == runner && g <= generation));
+                readiness.clear_trial_instances_up_to(runner, generation);
+                match next_pair {
+                    Ok(pair) => {
+                        let previous = instances.insert(runner, pair);
+                        drop(previous);
+                    }
+                    Err(error) => {
+                        if result.is_ok() {
+                            result = Err(error);
+                        }
+                    }
+                }
+                readiness.run_renew_for(runner, generation);
+            }
+            drop(kept_models);
+            crate::heap::release_from_capture();
+            completion.complete(result);
         }
         PriorityJob::DrainGeneration { generation, done } => {
             trial_instances.retain(|&(g, _), _| g != generation);
@@ -606,6 +769,7 @@ fn handle_priority(
                 Ok(None) => {}
             }
             let own_instances = current_work
+                .as_deref()
                 .filter(|w| w.kernels.number() == generation)
                 .and_then(|w| w.instances.get(&key.0))
                 .or_else(|| trial_instances.get(&(generation, key.0)));
@@ -757,7 +921,7 @@ fn capture(
             drain_priority(
                 device,
                 (instances, trial_instances),
-                Some(&work),
+                Some(&mut work),
                 (priority_rx, work_rx, deferred_work),
                 readiness,
                 (used, planned),
@@ -780,7 +944,7 @@ fn capture(
                     drain_priority(
                         device,
                         (instances, trial_instances),
-                        Some(&work),
+                        Some(&mut work),
                         (priority_rx, work_rx, deferred_work),
                         readiness,
                         (used, planned),
@@ -866,7 +1030,7 @@ fn capture(
             drain_priority(
                 device,
                 (instances, trial_instances),
-                Some(&work),
+                Some(&mut work),
                 (priority_rx, work_rx, deferred_work),
                 readiness,
                 (used, planned),
@@ -876,8 +1040,7 @@ fn capture(
                 break;
             }
 
-            let ((runner, bucket), held, examined) = &work.buckets[index];
-            let key = (*runner, bucket.clone());
+            let key = work.buckets[index].0.clone();
             if readiness.is_completed(generation, &key) {
                 continue;
             }
@@ -900,7 +1063,7 @@ fn capture(
                                 pjob,
                                 device,
                                 (instances, trial_instances),
-                                Some(&work),
+                                Some(&mut work),
                                 (work_rx, deferred_work),
                                 readiness,
                                 (used, planned),
@@ -934,6 +1097,7 @@ fn capture(
                 }
             }
 
+            let ((runner, bucket), held, examined) = &work.buckets[index];
             let outcome = match work.instances.get(runner).or_else(|| instances.get(runner)) {
                 Some((capture, planning)) => capture_bucket(
                     device,
@@ -967,7 +1131,7 @@ fn capture(
             drain_priority(
                 device,
                 (instances, trial_instances),
-                Some(&work),
+                Some(&mut work),
                 (priority_rx, work_rx, deferred_work),
                 readiness,
                 (used, planned),
@@ -1210,7 +1374,8 @@ fn capture_bucket(
     graphs.refresh_profile_if_stale(capture, bucket, serving, &work.kernels)?;
     let first = graphs.first_uses(bucket, serving, &work.kernels, used)?;
     let key = (runner, bucket.clone());
-    let own_instances = work.instances.contains_key(&runner);
+    let own_instances =
+        work.instances.contains_key(&runner) || work.promoted_runners.contains(&runner);
     if !first.is_empty() || (own_instances && work.force_replan) || !planned.contains(&key) {
         if work.cancelled.load(Ordering::Acquire) {
             return Ok(CaptureOutcome::Cancelled);
@@ -1311,6 +1476,7 @@ struct CoordinatorInner {
     id_to_bucket: Vec<Bucket>,
     handles: BTreeMap<(u64, WorkerKey), Result<Option<Graph>>>,
     cancel_flags: BTreeMap<u64, Vec<Arc<AtomicBool>>>,
+    trial_instance_keys: BTreeSet<(u64, usize)>,
     failed_reasons: BTreeMap<u64, String>,
     waiters: BTreeMap<u64, Vec<Waiter>>,
 }
@@ -1378,8 +1544,14 @@ impl Readiness {
             .register_instance(runner, generation);
     }
 
-    /// Submits background `Work` for `generation`, registering its lock-free interrupt flag.
-    pub(crate) fn submit_work(&self, generation: u64, cancelled: Arc<AtomicBool>) -> bool {
+    /// Submits background `Work` for `generation`, registering its lock-free interrupt flag and
+    /// any trial instance keys eligible for zero-allocation promotion at commit.
+    pub(crate) fn submit_work(
+        &self,
+        generation: u64,
+        cancelled: Arc<AtomicBool>,
+        trial_runners: &[usize],
+    ) -> bool {
         let mut inner = lock(&self.inner);
         if !inner.coord.submit_work(generation) {
             return false;
@@ -1389,7 +1561,26 @@ impl Readiness {
             .entry(generation)
             .or_default()
             .push(cancelled);
+        for &runner in trial_runners {
+            inner.trial_instance_keys.insert((generation, runner));
+        }
         true
+    }
+
+    /// Whether the capture thread owns a trial instance pair for `(generation, runner)` that can
+    /// be promoted in place on commit.
+    pub(crate) fn has_trial_instance(&self, generation: u64, runner: usize) -> bool {
+        lock(&self.inner)
+            .trial_instance_keys
+            .contains(&(generation, runner))
+    }
+
+    /// Clears recorded trial instance keys for `runner` up to `generation` after promotion or
+    /// replacement completes.
+    pub(crate) fn clear_trial_instances_up_to(&self, runner: usize, generation: u64) {
+        lock(&self.inner)
+            .trial_instance_keys
+            .retain(|&(g, r)| !(r == runner && g <= generation));
     }
 
     /// Cancels every active or queued background capture, drops every stashed graph outside the
@@ -1408,6 +1599,7 @@ impl Readiness {
                 }
             }
             let dropped_handles = std::mem::take(&mut inner.handles);
+            inner.trial_instance_keys.clear();
             let cancelled_waiters: Vec<Arc<SubmissionState>> = std::mem::take(&mut inner.waiters)
                 .into_values()
                 .flatten()
@@ -1446,6 +1638,7 @@ impl Readiness {
                 .copied()
                 .filter(|(g, _)| *g < next)
                 .collect();
+            inner.trial_instance_keys.retain(|&(g, _)| g >= next);
             old_keys
                 .into_iter()
                 .filter_map(|k| inner.handles.remove(&k))
@@ -1472,6 +1665,7 @@ impl Readiness {
                 .copied()
                 .filter(|(g, _)| *g == generation)
                 .collect();
+            inner.trial_instance_keys.retain(|&(g, _)| g != generation);
             old_keys
                 .into_iter()
                 .filter_map(|k| inner.handles.remove(&k))

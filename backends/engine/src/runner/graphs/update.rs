@@ -349,6 +349,10 @@ pub(super) struct State {
     pub(super) align_step: Option<u64>,
     /// Serving forward counters and deferred operator-launch accounting.
     pub(super) counts: ExecutionCounts,
+    /// Optional non-blocking CUDA event and exact `stream_queue` depth recorded during an async
+    /// commit to drain at most those entries once the GPU stream passes the event, without calling
+    /// `cuStreamSynchronize` on the serving worker thread.
+    pub(super) commit_point: Option<(platform::Point, usize)>,
 }
 
 /// The step prepared for a bucket ([`Graphs::prepare_inputs`]).
@@ -1052,16 +1056,16 @@ impl Graphs {
     /// and the kernels only they held, once the device has passed the last batch that replayed
     /// one.
     ///
-    /// The released graphs and buffers go to the process's reclaimer (`platform::reclaim`), and
-    /// the commit does not wait for it: the reclaimer serves every device of the process, and a
-    /// release on another rank's device may synchronize that device (`cuMemFree`), whose next
-    /// batch's collectives wait for this rank's. The process flushes the
-    /// releases and trims the devices' graph memory at a boundary where no rank has a
-    /// collective in flight (`generation::reclaim_at_boundary`).
+    /// On a CUDA device, commit never blocks the serving worker thread in `cuStreamSynchronize`:
+    /// it records a single non-blocking stream [`platform::Point`] and parks evicted graphs and
+    /// superseded generation handles on `platform::reclaim::park` (`cuda-reclaim-park`), which
+    /// drops them asynchronously as soon as the device passes that point and chains heavy CUDA
+    /// destruction (`cuGraphExecDestroy` / `cuGraphDestroy`) onto `cuda-reclaim`.
     ///
     /// # Errors
     ///
-    /// When `number` is not serving on trial, or the device cannot be waited for.
+    /// When `number` is not serving on trial, a bucket capture is still pending, or the stream
+    /// event cannot be recorded.
     pub fn commit(&self, number: u64) -> Result<()> {
         {
             let state = self.state.borrow();
@@ -1083,9 +1087,30 @@ impl Graphs {
                 )));
             }
         }
-        self.settle()?;
+        // Record a single non-blocking stream event before evicting graphs so evicted `GraphExec`
+        // handles and superseded kernel generations stay alive until the GPU passes every replay
+        // already submitted on `cuda.stream`, without blocking the serving worker thread.
+        let commit_point = match &self.device {
+            Some(cuda) => Some(platform::Point::record(&cuda.stream)?),
+            None => None,
+        };
 
         let mut state = self.state.borrow_mut();
+        if let Some((previous_point, count)) = state.commit_point.take() {
+            match previous_point.poll() {
+                Ok(Ok(_observed)) => {
+                    for _ in 0..count {
+                        if state.lifecycle.pass_stream().is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(Err(still_pending)) => {
+                    state.commit_point = Some((still_pending, count));
+                }
+                Err(_) => {}
+            }
+        }
         let plan = state.lifecycle.commit(number).map_err(|_| {
             Error::Invariant(format!(
                 "generation {number} is not on trial: generation {} serves",
@@ -1093,9 +1118,12 @@ impl Graphs {
             ))
         })?;
         state.settle();
+        let mut evicted_graphs = Vec::with_capacity(plan.evict.len());
         for (bid, generation) in plan.evict {
-            if let Some(bucket) = state.ids.get(bid).cloned() {
-                state.graphs.remove(&(bucket, generation));
+            if let Some(bucket) = state.ids.get(bid).cloned()
+                && let Some(graph) = state.graphs.remove(&(bucket, generation))
+            {
+                evicted_graphs.push(graph);
             }
         }
         // Keep `state.profiles` synchronized with every graph committed by this generation so
@@ -1137,9 +1165,39 @@ impl Graphs {
             })
         });
 
-        // The last reference to the kept generation's kernels that no graph holds drops here.
-        state.generations.retain(|&g, _| g == number);
+        // Remove superseded generation handles; park them behind `commit_point` on GPU so their
+        // kernel references stay alive until every in-flight replay on `cuda.stream` completes.
+        let mut evicted_generations = Vec::new();
+        let superseded_ids: Vec<u64> = state
+            .generations
+            .keys()
+            .copied()
+            .filter(|&g| g != number)
+            .collect();
+        for g in superseded_ids {
+            if let Some(gen_handle) = state.generations.remove(&g) {
+                evicted_generations.push(gen_handle);
+            }
+        }
+        if !has_device {
+            while state.lifecycle.pass_stream().is_ok() {}
+        } else if state.commit_point.is_none()
+            && state.lifecycle.stream_queue.len() >= 32
+            && let Some(cuda) = &self.device
+            && let Ok(drain_point) = platform::Point::record(&cuda.stream)
+        {
+            let depth = state.lifecycle.stream_queue.len();
+            state.commit_point = Some((drain_point, depth));
+        }
         drop(state);
+
+        if let Some(point) = commit_point
+            && (!evicted_graphs.is_empty() || !evicted_generations.is_empty())
+        {
+            platform::reclaim::park(vec![point], (evicted_graphs, evicted_generations));
+        } else {
+            drop((evicted_graphs, evicted_generations));
+        }
         Ok(())
     }
 
@@ -1821,6 +1879,7 @@ impl State {
             step: None,
             align_step: None,
             counts: ExecutionCounts::default(),
+            commit_point: None,
         }
     }
 

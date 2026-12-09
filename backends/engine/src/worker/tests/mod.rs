@@ -145,6 +145,8 @@ struct LoggingRunner {
     /// When `true`, `prepare_model`/`switch_model`/`commit_model` accept a `Change::Model` update
     /// so tests can exercise the live `Thread::prepare_runner` remodel path end-to-end.
     accept_model: bool,
+    /// Optional kept-model handle returned by `take_committed_model` to test off-worker drop.
+    kept_model: Option<Box<dyn std::any::Any + Send>>,
 }
 
 impl Drop for LoggingRunner {
@@ -185,6 +187,7 @@ impl LoggingRunner {
             on_drop: None,
             extra_scale: false,
             accept_model: false,
+            kept_model: None,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -256,6 +259,7 @@ impl Runner for LoggingRunner {
             on_drop: None,
             extra_scale: self.extra_scale,
             accept_model: self.accept_model,
+            kept_model: None,
         }))
     }
 
@@ -435,6 +439,13 @@ impl Runner for LoggingRunner {
 
     fn commit_model(&mut self, _number: u64) -> bool {
         self.accept_model
+    }
+
+    fn take_committed_model(
+        &mut self,
+        _number: u64,
+    ) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
+        (self.accept_model, self.kept_model.take())
     }
 }
 
@@ -1518,7 +1529,11 @@ fn unplanned_cold_capture_waits_for_idle_and_yields_to_prepare() {
     let worker = spawn(vec![Box::new(runner)], &kernels, &watermark, 0, &[DEVICE]);
 
     // Foreground warm-up captures only the 5 greedy decode buckets.
-    output_of(&worker.warm_up(WarmupProfile::Cold).unwrap());
+    output_of(
+        &worker
+            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+            .unwrap(),
+    );
     assert_eq!(captures(&log).len(), 5);
     lock(&log).clear();
 
@@ -1882,6 +1897,72 @@ fn failed_switch_rolls_back_earlier_runners_without_splitting_generation() {
     output_of(&worker.ready(3, None));
     output_of(&worker.switch(3).unwrap());
     output_of(&worker.commit(3).unwrap());
+}
+
+#[test]
+fn commit_drops_replaced_model_off_worker_without_stalling_batches() {
+    struct HeldModelDrop {
+        entered: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    impl Drop for HeldModelDrop {
+        fn drop(&mut self) {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+        }
+    }
+
+    let log = Log::default();
+    let kernels = serving();
+    let (drop_entered_tx, drop_entered_rx) = crossbeam_channel::bounded(1);
+    let (drop_release_tx, drop_release_rx) = crossbeam_channel::bounded(1);
+
+    let mut runner = LoggingRunner::new("a", "decode", Arc::clone(&kernels), &log);
+    runner.accept_model = true;
+    runner.kept_model = Some(Box::new(HeldModelDrop {
+        entered: drop_entered_tx,
+        release: drop_release_rx,
+    }));
+
+    let worker = Worker::spawn(
+        None,
+        vec![Box::new(runner)],
+        Arc::clone(&kernels),
+        PageTable::new(GROUP, &[(DEVICE, UNIT)], &[0; 4]),
+        Watermark::new(GROUP, 1, Vec::new()),
+        0,
+    )
+    .unwrap();
+    output_of(
+        &worker
+            .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+            .unwrap(),
+    );
+
+    let gen2 = replacing(&kernels, 2, "elementwise_binary");
+    output_of(&worker.prepare(Arc::clone(&gen2), Change::Kernels).unwrap());
+    output_of(&worker.ready(2, None));
+    output_of(&worker.switch(2).unwrap());
+
+    // Submit `Commit(2)`. Its replaced model drop runs on the capture thread and pauses at
+    // `drop_entered_rx` / `drop_release_tx`.
+    let commit = worker.commit(2).unwrap();
+    drop_entered_rx
+        .recv()
+        .expect("capture thread must begin dropping the replaced model");
+
+    // While the replaced model is still dropping on the capture thread, the worker thread must
+    // keep serving new batches with zero stall, and `commit` must stay pending until drop ends.
+    assert!(commit.status().is_none());
+    let served = output_of(&worker.submit(1, batch(42, "decode", 2)).unwrap());
+    assert_eq!(served.calls.len(), 1);
+    assert!(commit.status().is_none());
+
+    // Release the kept-model drop; `commit` must then settle cleanly.
+    drop_release_tx.send(()).unwrap();
+    output_of(&commit);
+    worker.close_queue();
 }
 
 mod group;

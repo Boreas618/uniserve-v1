@@ -465,6 +465,21 @@ impl Jobs {
     /// The first failed request's error: a source the host has no toolchain for, a job that
     /// fails (with its log), or a file that cannot be written.
     pub fn ensure(&self, requests: &[Request]) -> Result<Vec<PathBuf>> {
+        self.ensure_bounded(requests, None)
+    }
+
+    /// As [`Self::ensure`], optionally capping both the in-process worker count, per-job internal
+    /// thread budget, and host compile-slot ceiling to `max_concurrency` (for example, while live
+    /// serving traffic is active on this host).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ensure`].
+    pub fn ensure_bounded(
+        &self,
+        requests: &[Request],
+        max_concurrency: Option<usize>,
+    ) -> Result<Vec<PathBuf>> {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -496,10 +511,8 @@ impl Jobs {
             .map(|(rep, _)| &requests[*rep])
             .collect();
         let order = lpt_order(&miss_requests);
-        let workers = self.max_jobs.clamp(1, unique_misses.len());
-        // Divide the global `max_jobs` budget across concurrent workers so total compiler
-        // processes never oversubscribe by `max_jobs^2`.
-        let per_job_jobs = (self.max_jobs / workers).max(1);
+        let (budget, workers, per_job_jobs) =
+            concurrency_budget(self.max_jobs, unique_misses.len(), max_concurrency);
         let next = AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
         let outcomes: Mutex<Vec<Option<Result<PathBuf>>>> =
@@ -508,6 +521,7 @@ impl Jobs {
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
+                    crate::child::lower_thread_priority();
                     loop {
                         if failed.load(Ordering::Acquire) {
                             break;
@@ -516,7 +530,7 @@ impl Jobs {
                         let Some(&slot) = order.get(pos) else {
                             break;
                         };
-                        let result = self.one(miss_requests[slot], per_job_jobs);
+                        let result = self.one(miss_requests[slot], per_job_jobs, budget);
                         if result.is_err() {
                             failed.store(true, Ordering::Release);
                         }
@@ -557,7 +571,7 @@ impl Jobs {
     }
 
     /// The module of one request: found, or compiled by a job once this process holds its key.
-    fn one(&self, request: &Request, per_job_jobs: usize) -> Result<PathBuf> {
+    fn one(&self, request: &Request, per_job_jobs: usize, slot_budget: usize) -> Result<PathBuf> {
         if let Some(found) = self.cache.find(&request.key) {
             return Ok(found);
         }
@@ -579,7 +593,7 @@ impl Jobs {
             return Ok(found);
         }
 
-        let _slot = self.slot(request.source.kind())?;
+        let _slot = self.slot(request.source.kind(), slot_budget)?;
         let mut provisioned = BTreeSet::new();
         let mut round = 0;
         let staged = loop {
@@ -694,6 +708,10 @@ impl Jobs {
         // misses, and nothing else; it reads the cache of pins, which the base alone writes.
         // Every tool's cache directories lie in the workspace and its scratch files in the
         // child's own directory, both removed with the job, so no job reads what another left.
+        // Bound every internal compiler/runtime thread pool (`OpenMP`, `MLIR`, `LLVM`, `PyTorch`,
+        // `OpenBLAS`, `Rayon`, `CMake`, `MAX_JOBS`) to `per_job_jobs` so concurrent CuTe DSL /
+        // CUDA / Triton builds never spawn `workers * host_cpus` threads and starve live serving.
+        let threads = per_job_jobs.max(1).to_string();
         let finished = environment
             .compile(
                 workspace,
@@ -701,6 +719,16 @@ impl Jobs {
                 peak(&self.peak_memory, request.source.kind()),
             )
             .env("XDG_CACHE_HOME", workspace.join(".cache"))
+            .env("OMP_NUM_THREADS", &threads)
+            .env("OPENBLAS_NUM_THREADS", &threads)
+            .env("MKL_NUM_THREADS", &threads)
+            .env("NUMEXPR_NUM_THREADS", &threads)
+            .env("RAYON_NUM_THREADS", &threads)
+            .env("TORCH_NUM_THREADS", &threads)
+            .env("LLVM_NUM_THREADS", &threads)
+            .env("MLIR_NUM_THREADS", &threads)
+            .env("CMAKE_BUILD_PARALLEL_LEVEL", &threads)
+            .env("MAX_JOBS", &threads)
             .input(input)
             .stdout(Sink::File(log))
             .stderr(Sink::File(errors))
@@ -773,19 +801,35 @@ impl Jobs {
     /// memory holds one job of `kind` beside its reserve. When `/proc/meminfo` cannot be read,
     /// fails closed by serializing compilations to slot 0 (single-job mode) rather than assuming
     /// unbounded memory.
-    fn slot(&self, kind: Kind) -> Result<SlotGuard<'_>> {
+    fn slot(&self, kind: Kind, slot_budget: usize) -> Result<SlotGuard<'_>> {
         let needed = self
             .host_reserve
             .saturating_add(peak(&self.peak_memory, kind));
         acquire_slot(
             &self.slots,
-            self.max_jobs,
+            slot_budget.max(1),
             needed,
             &self.gate,
             WAIT,
             crate::child::available_memory,
         )
     }
+}
+
+/// Computes `(slot_budget, workers, per_job_jobs)` for `misses` requests so concurrent compile
+/// workers and their internal thread pools never oversubscribe the active concurrency ceiling.
+fn concurrency_budget(
+    max_jobs: usize,
+    misses: usize,
+    max_concurrency: Option<usize>,
+) -> (usize, usize, usize) {
+    let budget = max_concurrency
+        .map(|cap| max_jobs.min(cap.max(1)))
+        .unwrap_or(max_jobs)
+        .max(1);
+    let workers = budget.clamp(1, misses.max(1));
+    let per_job_jobs = (budget / workers).max(1);
+    (budget, workers, per_job_jobs)
 }
 
 /// Longest-processing-time (LPT) scheduling priority for a compile request: heavier toolchains
@@ -902,7 +946,8 @@ mod tests {
     use crate::source::{File as SourceFile, Source};
 
     use super::{
-        Request, SlotGate, acquire_slot, lpt_order, validate_workspace_path, write_workspace_files,
+        Request, SlotGate, acquire_slot, concurrency_budget, lpt_order, validate_workspace_path,
+        write_workspace_files,
     };
 
     #[test]
@@ -1128,5 +1173,25 @@ mod tests {
         ];
 
         assert_eq!(lpt_order(&requests), vec![3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn concurrency_budget_respects_live_serving_cap_without_oversubscription() {
+        // Cold start (`None`): uses full configured `max_jobs`, dividing across workers.
+        assert_eq!(concurrency_budget(16, 14, None), (16, 14, 1));
+        assert_eq!(concurrency_budget(16, 4, None), (16, 4, 4));
+
+        // Live serving (`Some(4)`): caps both concurrent workers and per-job threads so total
+        // active compiler threads (`workers * per_job_jobs`) never exceed the live budget.
+        let (budget, workers, per_job) = concurrency_budget(16, 14, Some(4));
+        assert_eq!((budget, workers, per_job), (4, 4, 1));
+        assert!(workers * per_job <= budget);
+
+        let (budget, workers, per_job) = concurrency_budget(16, 2, Some(4));
+        assert_eq!((budget, workers, per_job), (4, 2, 2));
+        assert!(workers * per_job <= budget);
+
+        // Configured `max_jobs` lower than cap still dominates.
+        assert_eq!(concurrency_budget(2, 14, Some(4)), (2, 2, 1));
     }
 }
