@@ -89,6 +89,13 @@ impl Drop for LoadedLibrary {
             if reclaim::discarding() {
                 return Ok(());
             }
+            // Defer `cuLibraryUnload` (which implicitly syncs in-flight GPU work inside
+            // `libcuda.so`) outside `LIBRARY_DRIVER_LOCK`, `capture_plan_gate`, and `driver_gate`
+            // while a heavy GPU step is executing on `device`.
+            crate::driver_gate::wait_heavy_step_idle(device.id());
+            if reclaim::discarding() {
+                return Ok(());
+            }
             let driver = driver::driver()?;
             let result = {
                 let _op = LibraryDriverOp::enter(&device, "cuLibraryUnload")?;
@@ -136,6 +143,10 @@ impl Library {
         code.push(0);
 
         let driver = driver::driver()?;
+        // Defer background `cuLibraryLoadData` outside `LIBRARY_DRIVER_LOCK`, `capture_plan_gate`,
+        // and `driver_gate` while a heavy GPU step is running on `device` (no-op on foreground
+        // serving threads).
+        crate::driver_gate::wait_heavy_step_idle(device.id());
         let mut raw = std::ptr::null_mut();
         {
             let _op = LibraryDriverOp::enter(device, "cuLibraryLoadData")?;
@@ -300,6 +311,7 @@ impl Function {
     /// shared-memory size it may be launched with.
     pub fn set_attribute(&self, attribute: FunctionAttribute, value: i32) -> Result<()> {
         let driver = driver::driver()?;
+        crate::driver_gate::wait_heavy_step_idle(self.device.id());
         let _op = LibraryDriverOp::enter(&self.device, "cuFuncSetAttribute")?;
         driver.check(
             // SAFETY: the function is live while its library is; the value is
