@@ -76,9 +76,14 @@ fn process_tag() -> u64 {
 /// interleave collective launches without stalls.
 const FABRIC_SETUP_CHUNK: usize = 4;
 
-/// Maximum granules coalesced into one `cuMemUnmap` or `cuMulticastUnbind` call under `driver_gate`
-/// (4 × 2 MiB = 8 MiB), bounding each cross-GPU MNNVL fabric TLB shootdown so live collective
-/// launches interleave cleanly without ~90 ms stalls.
+/// Maximum individually-mapped granules coalesced into one `cuMemUnmap` call under `driver_gate`
+/// (4 × 2 MiB = 8 MiB) for per-granule `cuMemMap` ranges (`carved.team`, `init_uc`), bounding each
+/// cross-GPU MNNVL fabric TLB shootdown so live collective launches interleave cleanly without
+/// ~90 ms stalls.
+///
+/// Single-call `cuMemMap` ranges (`mc_base`) are always unmapped whole-range (per CUDA's
+/// no-partial-unmap contract), and per-granule `cuMulticastBindMem` bindings are always unbound
+/// 1:1 per granule (`(g * gran, gran)`, per `cuMulticastUnbind`'s exact offset/size contract).
 const UNMAP_CHUNK_GRANULES: usize = 4;
 
 /// Number of `cuMemRelease` calls batched per `driver_gate` entry during fabric arena teardown.
@@ -126,6 +131,18 @@ fn import_fabric(
     Ok(unsafe { OwnedAllocationHandle::from_raw(raw) })
 }
 
+/// Exact per-granule `(mc_offset, size)` sequence matching Phase 3a's per-granule
+/// `cuMulticastBindMem(mc_handle, g * gran, phys, 0, gran, 0)` calls.
+///
+/// CUDA's `cuMulticastUnbind` contract requires `mcOffset` and `size` to match each original bind
+/// call 1:1 (combining multiple granules into one unbind is undefined behavior /
+/// `CUDA_ERROR_INVALID_VALUE`).
+fn multicast_unbind_ranges(bound_granules: usize, gran: usize) -> Vec<(usize, usize)> {
+    if bound_granules == 0 || gran == 0 {
+        return Vec::new();
+    }
+    (0..bound_granules).map(|g| (g * gran, gran)).collect()
+}
 /// Splits `granules` contiguous `gran`-byte mappings starting at `base` into coalesced
 /// `(addr, bytes)` chunks of at most `max_chunk_granules` granules each.
 fn unmap_chunk_runs(
@@ -978,7 +995,9 @@ impl Drop for FabricTeam {
                 });
             }
 
-            // 2. Unmap multicast views and unbind local devices in bounded <= 8 MiB chunks.
+            // 2. Unmap each local device's single-call multicast view whole-range (1:1 with Phase 3a
+            // `cuMemMap(mc_base, arena_bytes, 0, shared_mc, 0)`) and unbind each bound granule 1:1
+            // (`(g * gran, gran)` matching Phase 3a `cuMulticastBindMem`).
             for slice in &local_slices {
                 if reclaim::discarding() {
                     return result;
@@ -986,31 +1005,17 @@ impl Drop for FabricTeam {
                 let step = in_context(slice.context.raw(), |driver| {
                     let mut local = Ok(());
                     if slice.mc_base != 0 {
-                        let mc_runs = unmap_chunk_runs(
-                            slice.mc_base,
-                            num_granules,
-                            gran,
-                            UNMAP_CHUNK_GRANULES,
-                        );
-                        let mc_count = mc_runs.len();
-                        for (run_idx, (addr, bytes)) in mc_runs.into_iter().enumerate() {
-                            if reclaim::discarding() {
-                                return local;
-                            }
-                            {
-                                let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
-                                // SAFETY: `[addr, addr + bytes)` is a mapped chunk of `mc_base`.
-                                local =
-                                    local.and(driver.check(
-                                        unsafe { driver.mem_unmap(addr, bytes) },
-                                        "cuMemUnmap",
-                                    ));
-                            }
-                            if run_idx + 1 < mc_count {
-                                std::thread::yield_now();
-                            }
+                        if !reclaim::discarding() {
+                            let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
+                            // SAFETY: `mc_base` was mapped whole-range for `arena_bytes` in
+                            // Phase 3a (`cuMemUnmap` requires exact whole-mapping match).
+                            local = local.and(driver.check(
+                                unsafe { driver.mem_unmap(slice.mc_base, arena_bytes) },
+                                "cuMemUnmap",
+                            ));
                         }
                         if !reclaim::discarding() {
+                            std::thread::yield_now();
                             let _op = VirtualRange::enter_vmm_op("cuMemAddressFree");
                             // SAFETY: `mc_base` was reserved for `arena_bytes`.
                             local = local.and(driver.check(
@@ -1019,28 +1024,29 @@ impl Drop for FabricTeam {
                             ));
                         }
                     }
-                    let unbind_runs = unmap_chunk_runs(0, num_granules, gran, UNMAP_CHUNK_GRANULES);
-                    let unbind_count = unbind_runs.len();
-                    for (run_idx, (offset, bytes)) in unbind_runs.into_iter().enumerate() {
+                    let unbind_ranges = multicast_unbind_ranges(num_granules, gran);
+                    let unbind_count = unbind_ranges.len();
+                    for (idx, (offset, bytes)) in unbind_ranges.into_iter().enumerate() {
                         if reclaim::discarding() {
                             return local;
                         }
                         {
                             let _op = VirtualRange::enter_vmm_op("cuMulticastUnbind");
-                            // SAFETY: this device bound `[offset, offset + bytes)` onto `mc_handle`.
+                            // SAFETY: Phase 3a bound granule `idx` at exact `(offset, bytes)` onto
+                            // `mc_handle`, matching `cuMulticastUnbind`'s 1:1 contract.
                             local = local.and(driver.check(
                                 unsafe {
                                     driver.multicast_unbind(
                                         mc_handle.raw(),
                                         slice.dev_handle,
-                                        offset as usize,
+                                        offset,
                                         bytes,
                                     )
                                 },
                                 "cuMulticastUnbind",
                             ));
                         }
-                        if run_idx + 1 < unbind_count {
+                        if idx + 1 < unbind_count {
                             std::thread::yield_now();
                         }
                     }
@@ -1142,24 +1148,12 @@ impl Drop for BoundLocal {
         }
         let _ = in_context(self.context.raw(), |driver| {
             if self.mc_base != 0 {
-                let total_granules = self.arena_bytes / self.gran;
-                let mc_runs = unmap_chunk_runs(
-                    self.mc_base,
-                    total_granules,
-                    self.gran,
-                    UNMAP_CHUNK_GRANULES,
-                );
-                let mc_count = mc_runs.len();
-                for (run_idx, (addr, bytes)) in mc_runs.into_iter().enumerate() {
-                    {
-                        let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
-                        // SAFETY: `[addr, addr + bytes)` was mapped inside `mc_base`.
-                        let _ = unsafe { driver.mem_unmap(addr, bytes) };
-                    }
-                    if run_idx + 1 < mc_count {
-                        std::thread::yield_now();
-                    }
+                {
+                    let _op = VirtualRange::enter_vmm_op("cuMemUnmap");
+                    // SAFETY: `mc_base` was mapped whole-range for `arena_bytes` in Phase 3a.
+                    let _ = unsafe { driver.mem_unmap(self.mc_base, self.arena_bytes) };
                 }
+                std::thread::yield_now();
                 {
                     let _op = VirtualRange::enter_vmm_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `arena_bytes`.
@@ -1168,23 +1162,23 @@ impl Drop for BoundLocal {
                 self.mc_base = 0;
             }
             if self.bound_granules > 0 {
-                let unbind_runs =
-                    unmap_chunk_runs(0, self.bound_granules, self.gran, UNMAP_CHUNK_GRANULES);
-                let unbind_count = unbind_runs.len();
-                for (run_idx, (offset, bytes)) in unbind_runs.into_iter().enumerate() {
+                let unbind_ranges = multicast_unbind_ranges(self.bound_granules, self.gran);
+                let unbind_count = unbind_ranges.len();
+                for (idx, (offset, bytes)) in unbind_ranges.into_iter().enumerate() {
                     {
                         let _op = VirtualRange::enter_vmm_op("cuMulticastUnbind");
-                        // SAFETY: granules `[0 .. bound_granules)` were bound onto `mc_handle`.
+                        // SAFETY: granule `idx` was bound at exact `(offset, bytes)` onto
+                        // `mc_handle` in Phase 3a.
                         let _ = unsafe {
                             driver.multicast_unbind(
                                 self.mc_handle.raw(),
                                 self.dev_handle,
-                                offset as usize,
+                                offset,
                                 bytes,
                             )
                         };
                     }
-                    if run_idx + 1 < unbind_count {
+                    if idx + 1 < unbind_count {
                         std::thread::yield_now();
                     }
                 }
@@ -1985,10 +1979,20 @@ mod tests {
         assert_eq!(super::UNMAP_CHUNK_GRANULES, 4);
         assert_eq!(super::RELEASE_BATCH_HANDLES, 2);
 
-        // 192 × 2 MiB (384 MiB arena) slices into 48 × 8 MiB chunks rather than 12 × 32 MiB.
+        // 192 × 2 MiB (384 MiB arena) slices per-granule `carved.team` / `init_uc` unmaps into
+        // 48 × 8 MiB chunks rather than 12 × 32 MiB.
         let runs = unmap_chunk_runs(0x4000_0000, 192, gran, super::UNMAP_CHUNK_GRANULES);
         assert_eq!(runs.len(), 48);
         assert!(runs.iter().all(|&(_, bytes)| bytes == 8 * 1024 * 1024));
+
+        // `cuMulticastUnbind` ranges must match Phase 3a per-granule `cuMulticastBindMem` 1:1.
+        assert!(super::multicast_unbind_ranges(0, gran).is_empty());
+        assert!(super::multicast_unbind_ranges(4, 0).is_empty());
+        let unbinds = super::multicast_unbind_ranges(4, gran);
+        assert_eq!(
+            unbinds,
+            vec![(0, gran), (gran, gran), (2 * gran, gran), (3 * gran, gran)]
+        );
     }
 
     #[test]
