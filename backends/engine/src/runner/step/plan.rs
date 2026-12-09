@@ -233,12 +233,23 @@ pub(crate) mod experts {
                 barrier,
                 error: [0; 512],
             };
+            if self.group.is_aborted() {
+                return Err(Error::transport(
+                    "host group aborted before creating the expert transport",
+                ));
+            }
             // SAFETY: `Arc::clone(&self.group)` keeps the `HostGroup` referent of `abi.handle` alive
             // at a fixed heap address for the entire lifetime of `OwnedHostGroup`.
             let owned_group = unsafe { OwnedHostGroup::new(abi, Arc::clone(&self.group)) };
             let transport =
                 Transport::create(module, owned_group, self.shape, stream).map_err(|error| {
-                    Error::Invalid(format!("creating the expert transport: {error}"))
+                    if self.group.is_aborted() {
+                        Error::transport(format!(
+                            "host group aborted while creating the expert transport: {error}"
+                        ))
+                    } else {
+                        Error::Invalid(format!("creating the expert transport: {error}"))
+                    }
                 })?;
 
             let views = transport.views().map_err(|error| {

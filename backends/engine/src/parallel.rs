@@ -40,9 +40,10 @@
 //! never wait on one another, whatever the size of the values.
 
 use std::net::TcpListener;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,45 @@ use crate::error::{Error, Result};
 /// waiting for TCP keepalive expiry.
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Shared lock-free abort signal for all local members of one [`HostGroup`].
+///
+/// Dropping the write end of the internal `UnixStream` pair delivers an immediate level-triggered
+/// `POLLHUP` wakeup to every sibling thread sleeping inside `wait_until` without touching
+/// [`HostGroup::peers`] (avoiding lock inversion while a sibling holds its peer connections).
+struct AbortSignal {
+    aborted: AtomicBool,
+    wake_read: UnixStream,
+    wake_write: Mutex<Option<UnixStream>>,
+}
+
+impl AbortSignal {
+    fn new() -> Result<Self> {
+        let (wake_read, wake_write) = UnixStream::pair()
+            .map_err(|error| Error::transport_source("a host group's abort wake pipe", error))?;
+        wake_read.set_nonblocking(true).map_err(|error| {
+            Error::transport_source("configuring a host group's abort wake pipe", error)
+        })?;
+        Ok(Self {
+            aborted: AtomicBool::new(false),
+            wake_read,
+            wake_write: Mutex::new(Some(wake_write)),
+        })
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    fn wake_fd(&self) -> RawFd {
+        self.wake_read.as_raw_fd()
+    }
+
+    fn trigger(&self) {
+        self.aborted.store(true, Ordering::Release);
+        let _ = lock(&self.wake_write).take();
+    }
+}
+
 /// One member's connections to every other member of a group.
 pub(crate) struct HostGroup {
     /// This member's index in the group.
@@ -64,6 +104,9 @@ pub(crate) struct HostGroup {
     /// The connection to each member by index; `None` at this member's own index. One collective
     /// holds them at a time.
     peers: Mutex<Vec<Option<Connection>>>,
+    /// Shared local abort signal for this group's members; triggering it wakes every sibling rank
+    /// currently blocked inside a collective without affecting any other epoch slot or host group.
+    abort: Arc<AbortSignal>,
 }
 
 /// The [`Rendezvous::formation`] of the group an epoch's serving ranks form.
@@ -107,6 +150,7 @@ impl HostGroup {
             ));
         }
 
+        let abort = Arc::new(AbortSignal::new()?);
         Ok(socket_pairs(size)?
             .into_iter()
             .enumerate()
@@ -114,6 +158,7 @@ impl HostGroup {
                 rank,
                 size,
                 peers: Mutex::new(peers),
+                abort: Arc::clone(&abort),
             })
             .collect())
     }
@@ -200,6 +245,7 @@ impl HostGroup {
             groups[place][peer] = Some(connection);
         }
 
+        let abort = Arc::new(AbortSignal::new()?);
         Ok(groups
             .into_iter()
             .zip(held)
@@ -207,6 +253,7 @@ impl HostGroup {
                 rank,
                 size,
                 peers: Mutex::new(peers),
+                abort: Arc::clone(&abort),
             })
             .collect())
     }
@@ -219,6 +266,17 @@ impl HostGroup {
     /// How many members the group has.
     pub(crate) fn size(&self) -> usize {
         self.size
+    }
+
+    /// Aborts this host group's local members immediately, waking any sibling rank currently
+    /// blocked in a collective without affecting any other epoch slot or host group.
+    pub(crate) fn abort(&self) {
+        self.abort.trigger();
+    }
+
+    /// Returns whether [`HostGroup::abort`] has been triggered on this group.
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.abort.is_aborted()
     }
 
     /// Gathers `value` from every member and returns the values in member order.
@@ -326,6 +384,9 @@ impl HostGroup {
             .copied()
             .filter(|&member| member != self.rank)
             .collect();
+        if self.abort.is_aborted() {
+            return Err(Error::transport("host group aborted"));
+        }
         if others.is_empty() {
             return Ok(());
         }
@@ -433,6 +494,9 @@ impl HostGroup {
         sources: &[usize],
         mut take: impl FnMut(usize, Vec<u8>) -> Result<()>,
     ) -> Result<()> {
+        if self.abort.is_aborted() {
+            return Err(Error::transport("host group aborted"));
+        }
         let mut peers = lock(&self.peers);
         let peer_count = peers.len();
         let mut want_write = vec![false; peer_count];
@@ -454,9 +518,12 @@ impl HostGroup {
         for &member in &waiting {
             want_read[member] = true;
         }
-        let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(peer_count);
+        let mut descriptors: Vec<libc::pollfd> = Vec::with_capacity(peer_count + 1);
 
         loop {
+            if self.abort.is_aborted() {
+                return Err(Error::transport("host group aborted"));
+            }
             if crate::process::control::host::slot_shutting_down() {
                 return Err(Error::transport("epoch slot shutting down"));
             }
@@ -512,6 +579,7 @@ impl HostGroup {
                     descriptors.push(poll_fd(connection.as_raw_fd(), events));
                 }
             }
+            descriptors.push(readable_fd(self.abort.wake_fd()));
             let poll_deadline = crate::process::control::host::has_slot_shutdown()
                 .then(|| Instant::now() + SHUTDOWN_POLL_INTERVAL);
             wait_until(&mut descriptors, poll_deadline)
@@ -1333,5 +1401,74 @@ mod tests {
         let mut single = [0u8; 2];
         r0.all_gather_subgroup(&[0], &[7, 9], &mut single).unwrap();
         assert_eq!(single, [7, 9]);
+    }
+
+    /// Aborting one [`HostGroup`] wakes sibling ranks blocked inside `all_gather_bytes` within
+    /// milliseconds (even while the failing ranks' `HostGroup` handles remain alive) without
+    /// affecting any independent serving [`HostGroup`].
+    #[test]
+    fn abort_wakes_siblings_blocked_in_all_gather_immediately_without_affecting_other_groups() {
+        let failing: Vec<Arc<HostGroup>> = HostGroup::local(4)
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let serving = HostGroup::local(4).unwrap();
+
+        let began = Instant::now();
+        std::thread::scope(|scope| {
+            let mut blocked = Vec::new();
+            for (rank, member) in failing.iter().enumerate().take(2) {
+                let group = Arc::clone(member);
+                blocked.push(scope.spawn(move || group.all_gather_bytes(&[rank as u8; 72])));
+            }
+
+            // Wait deterministically until ranks 0 and 1 have sent their 72-byte payloads to
+            // rank 2 (confirming both have passed pre-entry checks and entered the `poll` loop
+            // waiting for peer replies), while holding `failing[2]` and `failing[3]` alive
+            // (mirroring `LoadedRank::union` staying owned by `ranks` during `open_ranks_with`).
+            {
+                let peers = lock(&failing[2].peers);
+                for rank in 0..2 {
+                    let fd = peers[rank].as_ref().unwrap().as_raw_fd();
+                    let mut pfd = [poll_fd(fd, libc::POLLIN)];
+                    wait_until(&mut pfd, Some(Instant::now() + Duration::from_secs(2))).unwrap();
+                    assert_ne!(pfd[0].revents & libc::POLLIN, 0);
+                }
+            }
+            failing[2].abort();
+
+            for handle in blocked {
+                let err = handle
+                    .join()
+                    .unwrap()
+                    .expect_err("aborted rank must fail all_gather_bytes immediately");
+                assert!(err.to_string().contains("host group aborted"), "{err}");
+            }
+
+            // A late rank entering after abort fails immediately as well.
+            let late_err = failing[3]
+                .all_gather_bytes(&[3u8; 72])
+                .expect_err("post-abort all_gather_bytes must fail immediately");
+            assert!(
+                late_err.to_string().contains("host group aborted"),
+                "{late_err}"
+            );
+
+            // An independent serving epoch's host group remains completely unaffected.
+            let serving_handles: Vec<_> = serving
+                .into_iter()
+                .map(|member| scope.spawn(move || member.all_gather_bytes(&[member.rank() as u8])))
+                .collect();
+            for handle in serving_handles {
+                let gathered = handle.join().unwrap().unwrap();
+                assert_eq!(gathered, vec![vec![0], vec![1], vec![2], vec![3]]);
+            }
+        });
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "abort wakeup took {:?}",
+            began.elapsed()
+        );
     }
 }
