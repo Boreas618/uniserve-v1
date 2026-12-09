@@ -196,14 +196,21 @@ pub(crate) struct RespondSpan {
     pub(crate) tokens: Vec<u32>,
 }
 
-/// Closes one `Handler::respond` probe span synchronously on the engine's probe thread and converts
+/// Closes one `Handler::respond` probe span synchronously on `probing`'s probe thread and converts
 /// its emitted samples into wire `ProbeSample`s for the daemon's observation store.
-pub(crate) fn close_respond_span_sync(span: RespondSpan) -> Vec<wire::ProbeSample> {
-    if !crate::probes::attached("Handler::respond") {
+pub(crate) fn close_respond_span_sync(
+    probing: Option<&crate::probes::Probing>,
+    span: RespondSpan,
+) -> Vec<wire::ProbeSample> {
+    let Some(probing) = probing else {
+        return Vec::new();
+    };
+    if !probing.attached("Handler::respond") {
         return Vec::new();
     }
     let closed = build_respond_closed(span);
-    crate::probes::close_sync(closed)
+    probing
+        .close_sync(closed)
         .into_iter()
         .map(|sample| wire::ProbeSample {
             kind: sample.kind as u32,
@@ -214,14 +221,20 @@ pub(crate) fn close_respond_span_sync(span: RespondSpan) -> Vec<wire::ProbeSampl
         .collect()
 }
 
-/// Closes one `Handler::respond` probe span of a request's tokens on the engine's probe thread
+/// Closes one `Handler::respond` probe span of a request's tokens on `probing`'s probe thread
 /// without waiting for it, so no response waits for probe work: the probe thread observes every
-/// such span ([`crate::probes::close_request`]), and its samples leave with the next report.
-pub(crate) fn close_respond_span_async(span: RespondSpan) {
-    if !crate::probes::attached("Handler::respond") {
+/// such span (`Probing::close_request`), and its samples leave with the next report.
+pub(crate) fn close_respond_span_async(
+    probing: Option<&crate::probes::Probing>,
+    span: RespondSpan,
+) {
+    let Some(probing) = probing else {
+        return;
+    };
+    if !probing.attached("Handler::respond") {
         return;
     }
-    crate::probes::close_request(build_respond_closed(span));
+    probing.close_request(build_respond_closed(span));
 }
 
 fn build_respond_closed(span: RespondSpan) -> registry::Closed {
@@ -248,8 +261,15 @@ fn build_respond_closed(span: RespondSpan) -> registry::Closed {
 
 /// Closes `Handler::respond` probe spans inferred directly from `outputs` when a caller invokes
 /// [`HandlerHost::respond`] directly outside `ChatEngine::format_events`.
-fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
-    if !crate::probes::attached("Handler::respond") {
+fn emit_respond_spans_for_outputs(
+    probing: Option<&crate::probes::Probing>,
+    request: &Request,
+    outputs: &[Output],
+) {
+    let Some(probing) = probing else {
+        return;
+    };
+    if !probing.attached("Handler::respond") {
         return;
     }
     let now = registry::clock::now();
@@ -271,7 +291,7 @@ fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
 
     if !token_ids.is_empty() {
         let generated = u32::try_from(token_ids.len()).unwrap_or(u32::MAX);
-        crate::probes::close_request(build_respond_closed(RespondSpan {
+        probing.close_request(build_respond_closed(RespondSpan {
             request_id,
             priority: 0,
             arrived_at: now,
@@ -286,7 +306,7 @@ fn emit_respond_spans_for_outputs(request: &Request, outputs: &[Output]) {
     }
 
     if let Some(usage) = finished_usage {
-        crate::probes::close_request(build_respond_closed(RespondSpan {
+        probing.close_request(build_respond_closed(RespondSpan {
             request_id,
             priority: 0,
             arrived_at: now,
@@ -972,6 +992,8 @@ pub struct HandlerHost {
     /// The keys whose deployment handler this instance unregistered after it faulted, or that
     /// its owner disabled because another instance's faulted.
     disabled: BTreeSet<String>,
+    /// Slot-owned probe runtime observing `Handler::respond` spans when invoked via [`Self::respond`].
+    probing: Option<Arc<crate::probes::Probing>>,
 }
 
 impl HandlerHost {
@@ -988,11 +1010,32 @@ impl HandlerHost {
         key: impl Into<String>,
         context: HandlerContext,
     ) -> registry::Result<Self> {
+        Self::with_observability(
+            builtins,
+            module,
+            key,
+            context,
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+            None,
+        )
+    }
+
+    /// Like [`Self::new`], wiring the handler registry to the slot-owned `(store, egress, probing)`.
+    pub(crate) fn with_observability(
+        builtins: &Module,
+        module: Option<&Module>,
+        key: impl Into<String>,
+        context: HandlerContext,
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+        probing: Option<Arc<crate::probes::Probing>>,
+    ) -> registry::Result<Self> {
         let shared = Arc::new(ArcSwap::from_pointee(context));
         let host_obj = SharedContext {
             context: Arc::clone(&shared),
         };
-        let mut objects = crate::stats::objects();
+        let mut objects = store.objects(egress);
         objects.register_service::<dyn Checkpoint>(Box::new(host_obj.clone()), Access::Read);
         objects.set_observation(Box::new(host_obj));
         objects.register_charged_service::<dyn Media>(Box::new(HostMedia), Access::Read);
@@ -1003,6 +1046,7 @@ impl HandlerHost {
             key: key.into(),
             deployment: module.cloned(),
             disabled: BTreeSet::new(),
+            probing,
         })
     }
 
@@ -1377,7 +1421,7 @@ impl HandlerHost {
         outputs: &[Output],
     ) -> registry::Result<Response> {
         let response = self.respond_without_probe(key, request, outputs)?;
-        emit_respond_spans_for_outputs(request, outputs);
+        emit_respond_spans_for_outputs(self.probing.as_deref(), request, outputs);
         Ok(response)
     }
 
@@ -2072,24 +2116,32 @@ mod tests {
 
     #[test]
     fn handler_host_closes_respond_spans_for_request_probes() {
-        crate::probes::start(&testkit::builtins::package(), None);
+        let probing = crate::probes::Probing::start(
+            &testkit::builtins::package(),
+            None,
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        );
         assert!(
-            crate::probes::attached("Handler::respond"),
+            probing.attached("Handler::respond"),
             "request-probes must attach to Handler::respond"
         );
 
-        let samples_first = close_respond_span_sync(RespondSpan {
-            request_id: 42,
-            priority: 0,
-            arrived_at: 1_000_000,
-            admitted_at: 2_000_000,
-            emitted_at: 1_000_000,
-            end_ns: 10_000_000,
-            prompt: 8,
-            generated: 1,
-            pending: 1,
-            tokens: vec![99],
-        });
+        let samples_first = close_respond_span_sync(
+            Some(&probing),
+            RespondSpan {
+                request_id: 42,
+                priority: 0,
+                arrived_at: 1_000_000,
+                admitted_at: 2_000_000,
+                emitted_at: 1_000_000,
+                end_ns: 10_000_000,
+                prompt: 8,
+                generated: 1,
+                pending: 1,
+                tokens: vec![99],
+            },
+        );
         assert!(
             samples_first
                 .iter()
@@ -2097,18 +2149,21 @@ mod tests {
             "expected TTFT sample, got {samples_first:?}"
         );
 
-        let samples_done = close_respond_span_sync(RespondSpan {
-            request_id: 42,
-            priority: 0,
-            arrived_at: 1_000_000,
-            admitted_at: 2_000_000,
-            emitted_at: 10_000_000,
-            end_ns: 20_000_000,
-            prompt: 8,
-            generated: 1,
-            pending: 0,
-            tokens: Vec::new(),
-        });
+        let samples_done = close_respond_span_sync(
+            Some(&probing),
+            RespondSpan {
+                request_id: 42,
+                priority: 0,
+                arrived_at: 1_000_000,
+                admitted_at: 2_000_000,
+                emitted_at: 10_000_000,
+                end_ns: 20_000_000,
+                prompt: 8,
+                generated: 1,
+                pending: 0,
+                tokens: Vec::new(),
+            },
+        );
         assert!(
             samples_done
                 .iter()

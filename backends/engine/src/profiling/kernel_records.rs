@@ -18,12 +18,9 @@ use std::sync::Mutex;
 
 use service::lock;
 
-/// Active kernel-recording controller. Tracks `(directory, node_trace_active)` separately so a
-/// failed restore to whole-graph tracing on `set(None)` is retried on the next `set(None)` call
-/// instead of being short-circuited.
-///
-/// Can be owned directly by an epoch slot or engine host rather than relying solely on the
-/// module-level singleton.
+/// Active kernel-recording controller owned directly by an [`crate::process::Engine`].
+/// Tracks `(directory, node_trace_active)` separately so a failed restore to whole-graph tracing
+/// on `set(None)` is retried on the next `set(None)` call instead of being short-circuited.
 pub(crate) struct KernelRecords {
     state: Mutex<(Option<PathBuf>, bool)>,
 }
@@ -128,15 +125,6 @@ impl KernelRecords {
             }
         }
     }
-}
-
-/// Process-default kernel-records controller for legacy module-level callers.
-static RECORDS: KernelRecords = KernelRecords::new();
-
-/// Write the kernels' records to `kernel-records-<pid>.jsonl` in `directory` from now on, or with
-/// `None` stop. Delegates to the process-default [`KernelRecords`] controller.
-pub(crate) fn set(directory: Option<&Path>) {
-    RECORDS.set(directory);
 }
 
 /// Log what the file closed now took.

@@ -570,7 +570,11 @@ impl MainProcess {
                 } else {
                     c"hlse.process.event"
                 };
-                let _range = crate::profiling::ranges::range(name, Some(id.0));
+                let _range = crate::profiling::ranges::range_if(
+                    self.launch.engine_config.profiling.nvtx_ranges,
+                    name,
+                    Some(id.0),
+                );
                 let (event, media) = event.to_wire(local);
                 stream.record(event.clone(), media.clone());
                 unit.push((event, media));
@@ -927,6 +931,10 @@ mod tests {
             relist_predecessor: Arc::new(Mutex::new(None)),
             transfers: Arc::new(Mutex::new(None)),
             early_sanitizer: None,
+            probing: None,
+            markers: None,
+            kernel_records: Arc::new(crate::profiling::kernel_records::KernelRecords::new()),
+            nvtx_ranges: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
         (main, mailbox, output)
     }

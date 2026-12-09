@@ -224,6 +224,8 @@ pub(crate) struct Schedule {
     /// The host time and fuel of each decision asked across the module boundary since the
     /// scheduler's last report ([`Schedule::boundary`]).
     boundary: Boundary,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
 }
 
 impl Schedule {
@@ -234,9 +236,28 @@ impl Schedule {
     /// # Errors
     ///
     /// The module's `main` fails or registers what does not link.
+    #[cfg(test)]
     pub(crate) fn new(builtins: Module, module: Option<Module>, fuel: u64) -> Result<Self, Fault> {
+        Self::with_store(
+            builtins,
+            module,
+            fuel,
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        )
+    }
+
+    /// Like [`Self::new`], wiring schedule instances and subsequent preparations to `store` and
+    /// `egress`.
+    pub(crate) fn with_store(
+        builtins: Module,
+        module: Option<Module>,
+        fuel: u64,
+        store: Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
+    ) -> Result<Self, Fault> {
         let records = Records::default();
-        let served = served((builtins, module), &records, fuel, None, 0)?;
+        let served = served((builtins, module), &records, fuel, None, 0, &store, &egress)?;
         let mut mount_table = MountTable::new();
         mount_table
             .mount(INTERFACE, KEY, served.side)
@@ -254,6 +275,8 @@ impl Schedule {
             restored: false,
             calls: 0,
             boundary: Boundary::default(),
+            store,
+            egress,
         })
     }
 
@@ -277,6 +300,8 @@ impl Schedule {
             fuel: self.fuel,
             checkpoint: self.checkpoint.clone(),
             drafts: self.drafts,
+            store: Arc::clone(&self.store),
+            egress: Arc::clone(&self.egress),
         }
     }
 
@@ -525,6 +550,8 @@ impl Schedule {
                     self.fuel,
                     self.checkpoint.as_ref(),
                     self.drafts,
+                    &self.store,
+                    &self.egress,
                 )?;
                 fresh.side = side;
                 let ended = std::mem::replace(serving, fresh);
@@ -804,6 +831,8 @@ pub struct Preparation {
     fuel: u64,
     checkpoint: Option<Arc<weights::Checkpoint>>,
     drafts: u32,
+    store: Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
 }
 
 impl Preparation {
@@ -821,6 +850,8 @@ impl Preparation {
             self.fuel,
             self.checkpoint.as_ref(),
             self.drafts,
+            &self.store,
+            &self.egress,
         )?;
         Ok(Prepared {
             served,
@@ -859,10 +890,14 @@ fn opened(
         .map_err(|error| Fault::Model(error.to_string()))
 }
 
-/// The object table of a schedule's instance: what every host lends (`crate::stats::objects`),
-/// with the scheduler's queue and requests (`Scheduler`), and the clock at the step's instant.
-pub(crate) fn objects(records: &Records) -> Objects {
-    let mut objects = crate::stats::objects();
+/// The object table of a schedule's instance: `store` and `egress`, with the scheduler's queue
+/// and requests (`Scheduler`), and the clock at the step's instant.
+pub(crate) fn objects(
+    records: &Records,
+    store: &Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+) -> Objects {
+    let mut objects = store.objects(egress);
     objects.register_service::<dyn SchedulerHost>(Box::new(records.clone()), Access::Read);
     let clock = records.clone();
     objects.set_clock(move || clock.now());
@@ -878,13 +913,15 @@ fn served(
     fuel: u64,
     checkpoint: Option<&Arc<weights::Checkpoint>>,
     drafts: u32,
+    store: &Arc<crate::stats::Store>,
+    egress: &Arc<dyn registry::Egress>,
 ) -> Result<Served, Fault> {
     let budget = registry::Budget {
         fuel,
         memory: MEMORY,
         deadline_ms: registry::Budget::SCHEDULE.deadline_ms,
     };
-    let objects = objects(records);
+    let objects = objects(records, store, Arc::clone(egress));
     let registry = Registry::with_builtins(&builtins, module.as_ref(), objects, budget)
         .map_err(Fault::Package)?;
     let model = match checkpoint {
@@ -935,7 +972,14 @@ impl Scheduler {
     /// The registry's refusal of either module.
     pub(crate) fn check_schedule(builtins: &Module, module: Option<&Module>) -> Result<(), Fault> {
         let fuel = proto::config::DEFAULT_SCHEDULE_FUEL.get();
-        Schedule::new(builtins.clone(), module.cloned(), fuel).map(drop)
+        Schedule::with_store(
+            builtins.clone(),
+            module.cloned(),
+            fuel,
+            Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        )
+        .map(drop)
     }
 
     /// What the schedule's and the allocator's calls read of the requests: the fields of every

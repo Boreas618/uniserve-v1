@@ -229,12 +229,17 @@ impl WeightBinding {
             })
             .collect();
         let target = &target;
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         let loads: Vec<Option<Result<(Model, LoadedCandidate)>>> = std::thread::scope(|scope| {
             let loading: Vec<_> = indices
                 .into_iter()
                 .map(|entry| {
                     entry.map(|(index, rank_kernels)| {
-                        scope.spawn(move || self.load_rank(index, target, rank_kernels))
+                        let slot_ctx = slot_ctx.clone();
+                        scope.spawn(move || {
+                            let _ctx = slot_ctx.enter();
+                            self.load_rank(index, target, rank_kernels)
+                        })
                     })
                 })
                 .collect();

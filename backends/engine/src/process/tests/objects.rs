@@ -2,6 +2,7 @@
 //! base's clock, the deployment's time series and outbound connections, reached as a package
 //! reaches them, through the handles its instance is lent when it starts.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hlse::interface::Interface;
@@ -19,17 +20,28 @@ const SECOND: u64 = 1_000_000_000;
 /// The object table of each host whose packages the process runs: the base's table, on which the
 /// handler, processor, runner-policy and model hosts register their own services, and the tables
 /// of a schedule on a scheduler, of a routing schedule, and of a controller lent `controller`.
-fn hosts(controller: ControllerContext) -> [(&'static str, Objects); 4] {
+fn hosts(
+    store: &Arc<crate::stats::Store>,
+    controller: ControllerContext,
+) -> [(&'static str, Objects); 4] {
+    let egress: Arc<dyn registry::Egress> = Arc::new(registry::Unreachable);
     [
-        ("base", crate::stats::objects()),
+        ("base", store.objects(Arc::clone(&egress))),
         (
             "schedule",
-            crate::scheduler::objects(&crate::scheduler::Records::default()),
+            crate::scheduler::objects(
+                &crate::scheduler::Records::default(),
+                store,
+                Arc::clone(&egress),
+            ),
         ),
-        ("router", router::objects(&router::Host::default())),
+        (
+            "router",
+            router::objects(&router::Host::default(), store, Arc::clone(&egress)),
+        ),
         (
             "controller",
-            controllers::objects(&SharedState::new(controller)),
+            controllers::objects(&SharedState::new(controller), store, egress),
         ),
     ]
 }
@@ -73,10 +85,11 @@ fn service(objects: &Objects, interface: &str) -> Handle {
 fn every_host_lends_the_one_clock() {
     const METRICS: &str = <dyn Metrics as Interface>::NAME;
 
+    let store = Arc::new(crate::stats::Store::new());
     let before = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the wall clock is past the UNIX epoch");
-    let readings: Vec<(&str, u64)> = hosts(ControllerContext::default())
+    let readings: Vec<(&str, u64)> = hosts(&store, ControllerContext::default())
         .into_iter()
         .map(|(host, mut objects)| {
             instance(&mut objects);
@@ -107,7 +120,8 @@ fn every_host_lends_the_one_clock() {
 fn every_host_lends_outbound_connections() {
     const IO: &str = <dyn Io as Interface>::NAME;
 
-    for (host, mut objects) in hosts(ControllerContext::default()) {
+    let store = Arc::new(crate::stats::Store::new());
+    for (host, mut objects) in hosts(&store, ControllerContext::default()) {
         instance(&mut objects);
         assert!(
             objects.startup(IO).is_some(),
@@ -125,7 +139,9 @@ fn every_host_reads_the_deployments_series_over_its_window() {
     const TOKENS: &str = "process_tests_every_host_tokens";
     const JUDGED: &str = "process_tests_every_host_judged";
 
-    let now = i64::try_from(registry::clock::now()).expect("the clock fits");
+    let store = Arc::new(crate::stats::Store::new());
+    let now_u64 = registry::clock::now();
+    let now = i64::try_from(now_u64).expect("the clock fits");
     let ago = |seconds: i64| now - seconds * i64::try_from(SECOND).unwrap_or(i64::MAX);
     let counter = |name: &str, buckets: &[(i64, f64)]| wire::SeriesMetric {
         name: name.to_owned(),
@@ -138,20 +154,23 @@ fn every_host_reads_the_deployments_series_over_its_window() {
             })
             .collect(),
     };
-    crate::stats::feed(wire::Series {
-        id: 0,
-        metrics: vec![
-            counter(TOKENS, &[(ago(40), 100.0), (ago(8), 10.0), (ago(2), 7.0)]),
-            counter(JUDGED, &[(ago(2), 1.0)]),
-        ],
-    });
+    store.feed(
+        wire::Series {
+            id: 0,
+            metrics: vec![
+                counter(TOKENS, &[(ago(40), 100.0), (ago(8), 10.0), (ago(2), 7.0)]),
+                counter(JUDGED, &[(ago(2), 1.0)]),
+            ],
+        },
+        now_u64,
+    );
 
     let lent = ControllerContext {
         series: [(JUDGED.to_owned(), SeriesReadings::from_samples(&[5.0]))].into(),
         ..ControllerContext::default()
     };
     let window = |seconds: u64| Duration::from_secs(seconds).as_nanos() as u64;
-    for (host, mut objects) in hosts(lent) {
+    for (host, mut objects) in hosts(&store, lent) {
         instance(&mut objects);
         let metrics = service(&objects, METRICS);
         let tokens: Handle = call(&mut objects, metrics, METRICS, 0, &(TOKENS,));

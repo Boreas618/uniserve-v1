@@ -926,9 +926,9 @@ fn try_derive_local_copy(
         needed_sources.insert((*src_key, *src_gpu));
     }
 
-    // Resolve every needed source either from `host_buffers()` (zero import) or by importing its
-    // retained `OwnedFd` read-only on `src_device` for the duration of the copy.
-    let registry = super::pool::local_copy::host_buffers();
+    // Resolve every needed source either from the host's `DeviceBufferRegistry` (zero import) or
+    // by importing its retained `OwnedFd` read-only on `src_device` for the duration of the copy.
+    let registry = store.client().device_buffers();
     let mut live_sources: HashMap<(Key, Gpu), (platform::DeviceId, u64, u64)> =
         HashMap::with_capacity(needed_sources.len());
     let mut live_keepalives: Vec<super::pool::local_copy::LiveDeviceBuffer> = Vec::new();

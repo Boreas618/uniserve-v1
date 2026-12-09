@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use hlse_core::scheduler::Rank;
@@ -97,6 +97,10 @@ pub(super) struct Thread {
     /// completion points. They return with the batch's end once the pending work was observed,
     /// and the batch ends no earlier.
     moved: BTreeMap<u64, Carried>,
+    /// Slot-owned range markers read after each batch result.
+    markers: Option<Arc<profiling::markers::Markers>>,
+    /// Slot-owned NVTX range switch updated on retune.
+    nvtx_ranges: Arc<AtomicBool>,
 }
 
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
@@ -140,6 +144,8 @@ impl Thread {
         tables: PageTable,
         watermark: Arc<Watermark>,
         rank: usize,
+        markers: Option<Arc<profiling::markers::Markers>>,
+        nvtx_ranges: Arc<AtomicBool>,
     ) -> Self {
         Self {
             device,
@@ -161,6 +167,8 @@ impl Thread {
             numbered: Rank::new(),
             pending_passes: Vec::new(),
             moved: BTreeMap::new(),
+            markers,
+            nvtx_ranges,
         }
     }
 
@@ -254,7 +262,11 @@ impl Thread {
             // A timeline shows each turn's host work beside the kernels it issues, under the
             // batch it belongs to; the range closes with the turn.
             let job_range = job.range();
-            let range = profiling::ranges::range(job_range, job.batch().map(|batch| batch.id.0));
+            let range = profiling::ranges::range_if(
+                self.nvtx_ranges.load(Ordering::Relaxed),
+                job_range,
+                job.batch().map(|batch| batch.id.0),
+            );
             let turn = self.turn(job, started.saturating_duration_since(submitted));
             drop(range);
             let turn_wall_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -876,8 +888,13 @@ impl Thread {
                 .timing
                 .device_us
                 .saturating_add(output.timing.host_us);
-            output.forward_stats =
-                profiling::forward_stats(device, &mut self.blocking, ran, step_us);
+            output.forward_stats = profiling::forward_stats(
+                device,
+                &mut self.blocking,
+                ran,
+                step_us,
+                self.markers.as_deref(),
+            );
         }
         self.counters.steps.fetch_add(1, Ordering::Relaxed);
 

@@ -906,6 +906,7 @@ fn chat_format_session_stays_small_for_large_prompts_and_coalesces_tokens() {
         .format_events(
             &mut session,
             None,
+            None,
             |k, r, outputs| {
                 respond_calls += 1;
                 host.respond_without_probe(k, r, outputs)
@@ -1225,6 +1226,7 @@ fn format(
         .format_events(
             session,
             Some(&modules()),
+            None,
             |key, request, outputs| {
                 host.respond_without_probe(key, request, outputs)
                     .map_err(|err| err.to_string())

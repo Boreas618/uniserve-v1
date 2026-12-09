@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::executor::messages::{DataOperation, RankOperation, RankReports};
+use crate::executor::messages::{DataOperation, OperatedReply, RankOperation, RankReports};
 use crate::executor::upstream::Operate;
 use crate::process::topology::binding::WeightsUpdated;
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -512,12 +512,18 @@ pub(crate) fn operator(
     (binding, workers): (Arc<WeightBinding>, Vec<Arc<Worker>>),
     (peer_modules, sanitizer, hosts): (Arc<PeerModules>, Arc<SanitizerMember>, StorageClient),
     tuning: Arc<ArcSwap<Tuning>>,
+    (nvtx_ranges, kernel_records, probing): (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<crate::profiling::kernel_records::KernelRecords>,
+        Option<Arc<crate::probes::Probing>>,
+    ),
     module_wait: Duration,
 ) -> Operate {
     Box::new(move |operation| {
         operate(
             (&binding, &workers),
             (&peer_modules, &sanitizer, &hosts, &*tuning, module_wait),
+            (&nvtx_ranges, &kernel_records, probing.as_deref()),
             operation,
         )
         .map_err(|error| format!("{error:#}"))
@@ -525,7 +531,7 @@ pub(crate) fn operator(
 }
 
 /// Runs `operation`, which the scheduler node relayed, on this peer's `binding` and `workers`, and
-/// returns its value in the peer link's encoding, as the scheduler node's binding reads it.
+/// returns its typed [`OperatedReply`].
 ///
 /// # Errors
 ///
@@ -539,30 +545,47 @@ fn operate(
         &ArcSwap<Tuning>,
         Duration,
     ),
+    (nvtx_ranges, kernel_records, probing): (
+        &std::sync::atomic::AtomicBool,
+        &crate::profiling::kernel_records::KernelRecords,
+        Option<&crate::probes::Probing>,
+    ),
     operation: DataOperation,
-) -> Result<Vec<u8>> {
+) -> Result<OperatedReply> {
     use DataOperation as Operation;
 
     let operation = match binding.run_data_operation(operation)? {
-        Ok(bytes) => return Ok(bytes),
+        Ok(reply) => return Ok(reply),
         Err(remaining) => remaining,
     };
     let reply = match operation {
         Operation::AwaitModules { generation } => {
-            encoded(&peer_modules.await_staged(generation, module_wait)?)
+            OperatedReply::Bool(peer_modules.await_staged(generation, module_wait)?)
         }
-        Operation::LoadModules { generation } => encoded(&peer_modules.run_load(generation)?),
-        Operation::Reclaim => encoded(&super::generation::reclaim_local(workers, binding)?),
-        Operation::StartSanitizerMember(start) => encoded(&sanitizer.start(&start)?),
-        Operation::EndSanitizerMember { instance } => encoded(&sanitizer.end(instance)),
+        Operation::LoadModules { generation } => {
+            peer_modules.run_load(generation)?;
+            OperatedReply::Unit
+        }
+        Operation::Reclaim => {
+            super::generation::reclaim_local(workers, binding)?;
+            OperatedReply::Unit
+        }
+        Operation::StartSanitizerMember(start) => {
+            sanitizer.start(&start)?;
+            OperatedReply::Unit
+        }
+        Operation::EndSanitizerMember { instance } => {
+            sanitizer.end(instance);
+            OperatedReply::Unit
+        }
         // A peer runs the operation on its own ranks alone: the scheduler node asks every peer.
         // The scheduler node's step values become this peer's snapshot, which its control
         // thread takes at its next turn (`MainProcess::retune`).
         Operation::Rank(RankOperation::Tune(values)) => {
-            crate::profiling::ranges::set_enabled(values.nvtx_ranges);
-            crate::profiling::kernel_records::set(values.kernel_records.as_deref());
+            nvtx_ranges.store(values.nvtx_ranges, std::sync::atomic::Ordering::Release);
+            kernel_records.set(values.kernel_records.as_deref());
             tuning.store(Arc::new(*values));
-            encoded(&RankReports::None)
+            OperatedReply::Rank(RankReports::None)
         }
         Operation::Rank(RankOperation::ServeProbes {
             builtins,
@@ -573,8 +596,10 @@ fn operate(
             if let Some(package) = package.as_ref() {
                 crate::modules::installed(package, built.1.as_ref())?;
             }
-            crate::probes::serve(&builtins, package.as_ref());
-            encoded(&RankReports::None)
+            if let Some(probing) = probing {
+                probing.serve(&builtins, package.as_ref());
+            }
+            OperatedReply::Rank(RankReports::None)
         }
         Operation::AttachHost {
             attachments,
@@ -592,29 +617,26 @@ fn operate(
                 hosts.attach_host(peer_attach)?;
             }
             binding.attach_temporary_host_parts_here(&attachments, &entries)?;
-            encoded(&())
+            OperatedReply::Unit
         }
         Operation::DetachHost { names } => {
             binding.detach_temporary_host_parts_here(&names)?;
             for name in names {
                 let _ = hosts.detach_host(name);
             }
-            encoded(&())
+            OperatedReply::Unit
         }
-        Operation::ReclaimGpuInfo { gpu } => encoded(&hosts.reclaim_gpu_info(gpu)),
+        Operation::ReclaimGpuInfo { gpu } => {
+            OperatedReply::ReclaimGpuInfo(hosts.reclaim_gpu_info(gpu))
+        }
         Operation::ReportReclaimed { gpu, exhausted } => {
             hosts.reclaimed(gpu, exhausted)?;
-            encoded(&())
+            OperatedReply::Unit
         }
-        Operation::Rank(operation) => encoded(&here(binding, &operation)?),
+        Operation::Rank(operation) => OperatedReply::Rank(here(binding, &operation)?),
         _ => unreachable!("handled by WeightBinding::run_data_operation"),
     };
-    reply.context("encoding the operation's value")
-}
-
-/// An operation's value in the peer link's own encoding (MessagePack).
-fn encoded(value: &impl serde::Serialize) -> Result<Vec<u8>, rmp_serde::encode::Error> {
-    rmp_serde::to_vec(value)
+    Ok(reply)
 }
 
 #[cfg(test)]

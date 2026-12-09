@@ -15,26 +15,15 @@
 
 use std::ffi::CStr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use nvtx::{Domain, domain::LocalRange};
 
-/// Whether ranges are emitted: off until the start sets the launch's switch.
-static ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// Whether ranges are emitted now.
-pub(crate) fn enabled() -> bool {
-    ENABLED.load(Ordering::Acquire)
-}
-
-/// Emits ranges from now on, or stops; returns whether they were emitted.
-pub(crate) fn set_enabled(value: bool) -> bool {
-    ENABLED.swap(value, Ordering::AcqRel)
-}
-
 /// Marks a synchronous phase on its executing thread when `enabled` is true, using the caller's
-/// explicit per-slot toggle rather than the process-wide flag. The range closes when the returned
-/// guard drops.
+/// explicit per-slot toggle. The range closes when the returned guard drops.
+///
+/// `batch` is the payload: the batch the phase belongs to, so a timeline can line the ranges up
+/// with the scheduler's steps, or for an event the request it is of; a phase with neither passes
+/// `None`.
 pub(crate) fn range_if(
     enabled: bool,
     name: &'static CStr,
@@ -51,16 +40,4 @@ pub(crate) fn range_if(
         attributes = attributes.payload(batch);
     }
     Some(domain.local_range(attributes.build()))
-}
-
-/// Marks a synchronous phase on its executing thread: a turn of a worker's job, which prepares a
-/// batch's inputs and launches it, installs or switches a captured bucket, begins a generation or
-/// runs a control operation; a scheduler's application of a batch's output or step; the control
-/// thread's write of one request's event. The range closes when the returned guard drops.
-///
-/// `batch` is the payload: the batch the phase belongs to, so a timeline can line the ranges up
-/// with the scheduler's steps, or for an event the request it is of; a phase with neither passes
-/// `None`.
-pub(crate) fn range(name: &'static CStr, batch: Option<u64>) -> Option<LocalRange<'static>> {
-    range_if(enabled(), name, batch)
 }

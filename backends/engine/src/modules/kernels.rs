@@ -484,24 +484,11 @@ fn meta_build() -> Arc<Build> {
     Arc::new(Build::new("meta", "meta", "meta"))
 }
 
-/// Process-default fallback [`ops::SourceScope`] used by standalone tools, tests, and single-slot
-/// processes (`describe`, `sanitizer`) that did not enter a per-slot scope via
-/// [`ops::SourceScope::enter`]. Multi-slot `EngineHost` epochs each create their own isolated
-/// [`ops::SourceScope`] via [`open_scope`] and enter it on every slot thread.
-fn fallback_scope() -> &'static ops::SourceScope {
-    static FALLBACK_SCOPE: std::sync::OnceLock<ops::SourceScope> = std::sync::OnceLock::new();
-    FALLBACK_SCOPE.get_or_init(ops::SourceScope::new)
-}
-
-/// Returns the active [`ops::SourceScope`] for the calling thread: the entered epoch slot's scope
-/// when present, or the standalone fallback scope otherwise.
-pub(crate) fn active_scope() -> ops::SourceScope {
-    ops::current_scope().unwrap_or_else(|| fallback_scope().clone())
-}
-
 /// Updates the active slot scope's kernel sources (called when a generation update commits).
 pub(crate) fn set_slot_sources(sources: Arc<ops::compute::Sources>) {
-    active_scope().set_sources(sources);
+    if let Some(scope) = ops::current_scope() {
+        scope.set_sources(sources);
+    }
 }
 
 /// Ensures `scope` holds a build (`meta_build` when none was configured).
@@ -511,14 +498,11 @@ fn ensure_build_in(scope: &ops::SourceScope) {
     }
 }
 
-/// Makes the built-in kernels the active scope's base with modules keyed for no device, unless
-/// the scope already holds a build: what a forward on the meta backend outside a serving start
-/// resolves in.
+/// Ensures the entered slot scope holds a build (`meta_build` when none was configured); a no-op
+/// when no slot scope is entered so standalone callers never mutate a process-global scope.
 pub(crate) fn ensure_base() {
-    let scope = active_scope();
-    ensure_build_in(&scope);
-    if ops::current_scope().is_none() && scope.sources().files().next().is_none() {
-        serve_built_sources(&scope);
+    if let Some(scope) = ops::current_scope() {
+        ensure_build_in(&scope);
     }
 }
 
@@ -535,13 +519,16 @@ pub(crate) fn serve_in(scope: &ops::SourceScope, launch: &EngineArgs) -> Result<
     Ok(())
 }
 
-/// Loads `launch`'s kernel sources into the calling thread's active [`ops::SourceScope`].
+/// Loads `launch`'s kernel sources into the calling thread's entered [`ops::SourceScope`].
 ///
 /// # Errors
 ///
-/// A kernel source the host does not hold by the digest the launch records.
+/// When no [`ops::SourceScope`] is entered on the calling thread, or a kernel source the host
+/// does not hold by the digest the launch records.
 pub(crate) fn serve(launch: &EngineArgs) -> Result<()> {
-    serve_in(&active_scope(), launch)
+    let scope = ops::current_scope()
+        .context("modules::kernels::serve requires an entered ops::SourceScope")?;
+    serve_in(&scope, launch)
 }
 
 /// Outside a slot start (a test, a tool), populates `scope` with the kernel sources of the
@@ -596,12 +583,16 @@ pub(crate) fn generation_in(scope: &ops::SourceScope, number: u64) -> ops::Gener
     scope.generation(number)
 }
 
-/// Generation `number` of the process's base: the base a start set, or the built-in kernels keyed
-/// for no device when no start set one ([`ensure_base`]). Every generation of the engine is made
-/// here, so none resolves its calls in an empty registry.
+/// Generation `number` of the entered slot scope, or a read-only meta generation over the tree's
+/// built kernel sources when no slot scope is entered (standalone tests and tools).
 pub fn generation(number: u64) -> ops::Generation {
-    ensure_base();
-    generation_in(&active_scope(), number)
+    if let Some(scope) = ops::current_scope() {
+        return generation_in(&scope, number);
+    }
+    let scope = ops::SourceScope::new();
+    scope.set_build(meta_build());
+    serve_built_sources(&scope);
+    scope.generation(number)
 }
 
 /// Sets `scope`'s base for the epoch `launch` starts and returns the compiler of its devices;
@@ -716,14 +707,16 @@ pub(crate) fn start_in(
     Ok(Some(compiler))
 }
 
-/// Sets the active scope's base for the epoch `launch` starts, and returns the compiler of its
-/// devices; `None` for a start onto the meta device, which compiles nothing.
+/// Sets the entered slot scope's base for the epoch `launch` starts, and returns the compiler of
+/// its devices; `None` for a start onto the meta device, which compiles nothing.
 pub(crate) fn start(
     launch: &EngineArgs,
     meta: bool,
     environment: impl FnOnce() -> builder::Result<(builder::Environment, builder::Toolchain)>,
 ) -> Result<Option<Arc<Compiler>>> {
-    start_in(&active_scope(), launch, meta, environment)
+    let scope = ops::current_scope()
+        .context("modules::kernels::start requires an entered ops::SourceScope")?;
+    start_in(&scope, launch, meta, environment)
 }
 
 /// The compiler of the process's devices, once its start made one.

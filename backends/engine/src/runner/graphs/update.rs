@@ -11,7 +11,7 @@ use ops::collective::Meet;
 use ops::moe::{ExchangeTransport, ExpertLoad};
 use ops::{Context, Generation, Group};
 use platform::private::{self, PrivateAllocation};
-use platform::{CudaEvent, Lease, Stream};
+use platform::{CudaEvent, DeviceId, Lease, Stream};
 use proto::report::KernelLaunch;
 use tensor::backend::Recording;
 use tensor::{DType, Device, Tensor};
@@ -141,12 +141,48 @@ impl ops::plan::Scratch for WalkScratch {
     }
 }
 
+/// RAII registration owning one serving stream's step-cell entry in [`Markers`]. Cloned across
+/// reshaped [`Graphs::over`] instances that share the same serving stream so
+/// [`Markers::unregister_stream`] fires once when the final owner of that stream drops.
+pub(super) struct StreamGuard {
+    markers: Arc<crate::profiling::markers::Markers>,
+    device: DeviceId,
+    stream: usize,
+}
+
+impl StreamGuard {
+    pub(super) fn new(
+        markers: Arc<crate::profiling::markers::Markers>,
+        device: DeviceId,
+        stream: usize,
+    ) -> Self {
+        Self {
+            markers,
+            device,
+            stream,
+        }
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        self.markers.unregister_stream(self.device, self.stream);
+    }
+}
+
 /// The device side of a runner's graphs.
 pub(super) struct Cuda {
     pub(super) stream: Stream,
     /// The stream these graphs' captures are replayed on: their own, or for graphs beside a
     /// runner's, the runner's, whose step markers the captured range markers read.
     pub(super) replays_on: Stream,
+    /// The slot's device range markers used for capture profiling, step bracketing, and generation
+    /// probe-point checks.
+    pub(super) markers: Option<Arc<crate::profiling::markers::Markers>>,
+    /// Shared RAII owner of `stream`'s step-cell registration in `markers`; held only by serving
+    /// graphs (`Graphs::new_with_markers` and reshapes cloned via `Graphs::over`), never by
+    /// beside-capture or planning graphs.
+    pub(super) stream_owner: Option<Arc<StreamGuard>>,
     /// The context that launches: a serving runner's eager forwards compute under it, and graphs
     /// beside them capture under it. Planning graphs derive each walk's planning context from it.
     pub(super) launching: Context,
@@ -1485,7 +1521,9 @@ impl Graphs {
         if let Some(step_id) = step {
             cuda.launching.sync_step(step_id);
         }
-        let launched = bracket(&cuda.stream, step, || executable.launch(&*backend));
+        let launched = bracket(&cuda.stream, cuda.markers.as_deref(), step, || {
+            executable.launch(&*backend)
+        });
         drop(_launch_permit);
         drop(held);
         launched??;
@@ -1610,10 +1648,10 @@ pub(super) fn needs_generation_capture(
     held: Option<&Launches>,
     serving: Option<&Generation>,
     next: &Generation,
+    markers: Option<&crate::profiling::markers::Markers>,
 ) -> bool {
     let probes_moved = |serving: &Generation| {
-        crate::profiling::markers::Markers::installed()
-            .is_some_and(|markers| markers.moved(serving.number(), next.number()))
+        markers.is_some_and(|markers| markers.moved(serving.number(), next.number()))
     };
     match (held, serving) {
         (Some(held), Some(serving)) => {
@@ -1840,8 +1878,13 @@ pub(super) fn backend(stream: &Stream) -> Result<Arc<dyn tensor::backend::Backen
     }
 }
 
-pub(super) fn bracket<T>(stream: &Stream, step: Option<u64>, run: impl FnOnce() -> T) -> Result<T> {
-    match (step, crate::profiling::markers::Markers::installed()) {
+pub(super) fn bracket<T>(
+    stream: &Stream,
+    markers: Option<&crate::profiling::markers::Markers>,
+    step: Option<u64>,
+    run: impl FnOnce() -> T,
+) -> Result<T> {
+    match (step, markers) {
         (Some(step), Some(markers)) => markers.bracket(stream, step, run),
         _ => Ok(run()),
     }
