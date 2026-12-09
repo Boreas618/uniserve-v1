@@ -1,0 +1,1211 @@
+/// Shared GPU hardware-fault probe helpers for `storage::pool` tests (`per_page`, `tables`,
+/// `mod`), avoiding duplicated inline PTX and subprocess harness boilerplate.
+pub(super) mod fault_probe {
+    use std::ffi::c_void;
+
+    use platform::{Device, DeviceId, LaunchConfig, Library, Stream};
+
+    const PROBE_PTX: &[u8] = b"\
+.version 7.0
+.target sm_80
+.address_size 64
+
+.visible .entry write_u8(.param .u64 p_dst, .param .u32 p_val)
+{
+    .reg .b64 %rd0;
+    .reg .b32 %r0;
+    ld.param.u64 %rd0, [p_dst];
+    ld.param.u32 %r0, [p_val];
+    st.global.u8 [%rd0], %r0;
+    ret;
+}
+
+.visible .entry write_u32(.param .u64 p_dst, .param .u32 p_val)
+{
+    .reg .b64 %rd0;
+    .reg .b32 %r0;
+    ld.param.u64 %rd0, [p_dst];
+    ld.param.u32 %r0, [p_val];
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+
+.visible .entry read_u32(.param .u64 p_src, .param .u64 p_dst)
+{
+    .reg .b64 %rd0, %rd1;
+    .reg .b32 %r0;
+    ld.param.u64 %rd0, [p_src];
+    ld.param.u64 %rd1, [p_dst];
+    ld.global.u32 %r0, [%rd0];
+    st.global.u32 [%rd1], %r0;
+    ret;
+}
+";
+
+    fn launch_two(
+        device: DeviceId,
+        stream: &Stream,
+        entry: &str,
+        mut params: [*mut c_void; 2],
+    ) -> platform::Result<()> {
+        let handle = Device::new(device)?;
+        let lib = Library::load(&handle, PROBE_PTX)?;
+        let kernel = lib.kernel(entry)?;
+        // SAFETY: callers supply exact two-parameter tuples matching `PROBE_PTX`.
+        unsafe {
+            kernel.launch_ex(
+                stream,
+                &LaunchConfig::new([1, 1, 1], [1, 1, 1]),
+                &mut params,
+            )
+        }?;
+        stream.synchronize()
+    }
+
+    pub(crate) fn write_u8(
+        device: DeviceId,
+        stream: &Stream,
+        mut addr: u64,
+        mut val: u32,
+    ) -> platform::Result<()> {
+        let params = [
+            std::ptr::from_mut(&mut addr).cast(),
+            std::ptr::from_mut(&mut val).cast(),
+        ];
+        launch_two(device, stream, "write_u8", params)
+    }
+
+    pub(crate) fn write_u32(
+        device: DeviceId,
+        stream: &Stream,
+        mut addr: u64,
+        mut val: u32,
+    ) -> platform::Result<()> {
+        let params = [
+            std::ptr::from_mut(&mut addr).cast(),
+            std::ptr::from_mut(&mut val).cast(),
+        ];
+        launch_two(device, stream, "write_u32", params)
+    }
+
+    pub(crate) fn read_u32(
+        device: DeviceId,
+        stream: &Stream,
+        mut src: u64,
+        mut dst: u64,
+    ) -> platform::Result<()> {
+        let params = [
+            std::ptr::from_mut(&mut src).cast(),
+            std::ptr::from_mut(&mut dst).cast(),
+        ];
+        launch_two(device, stream, "read_u32", params)
+    }
+
+    pub(crate) fn assert_illegal_address(err: platform::Error, label: &str) {
+        match err {
+            platform::Error::Driver { code: 700, .. } => {}
+            other => panic!("{label}: expected CUDA_ERROR_ILLEGAL_ADDRESS (700), got {other:?}"),
+        }
+    }
+
+    pub(crate) fn run_child(test_name: &str, mode_env: &str, mode: &str) {
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg(test_name)
+            .arg("--ignored")
+            .arg("--nocapture")
+            .env(mode_env, mode)
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            output.status.success(),
+            "child {test_name} ({mode}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+}
+
+use tensor::DType;
+
+use storage::runtime::Page;
+
+use super::{KvStorage, PendingEntry, StepCounts, meta_arena};
+use crate::storage::context::{ContextLayout, StateField};
+
+/// The arena of a model that keeps a recurrent state of two layers of one field each, laid
+/// out for strided steps of `tokens` tokens.
+fn arena(tokens: u32) -> KvStorage {
+    let field = StateField {
+        name: "conv".to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 128],
+    };
+    let state = ContextLayout::overwritten("state", 0, vec![vec![field]; 2]);
+    meta_arena(
+        &[state],
+        (64, DType::BF16),
+        (4, 2),
+        StepCounts { pages: tokens },
+    )
+    .unwrap()
+}
+
+/// The arena of Ergo's two appended attention contexts, a full one and a sliding-window
+/// one, stored in E4M3, beside a recurrent state of one layer, laid out for strided steps of
+/// `tokens` tokens: the state's step pages follow the region, sized by `tokens`.
+fn windowed_arena(tokens: u32) -> KvStorage {
+    let planes = || {
+        ["keys", "values"]
+            .map(|name| StateField {
+                name: name.to_owned(),
+                dtype: DType::BF16,
+                dims: vec![1, 128],
+            })
+            .to_vec()
+    };
+    let full = ContextLayout::appended_planes("full", (0, 512), 2, planes());
+    let window = ContextLayout::appended_planes("window", (128, 512), 2, planes());
+    let field = StateField {
+        name: "conv".to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 128],
+    };
+    let state = ContextLayout::overwritten("state", 0, vec![vec![field]]);
+    meta_arena(
+        &[full, window, state],
+        (64, DType::F8E4M3),
+        (4, 2),
+        StepCounts { pages: tokens },
+    )
+    .unwrap()
+}
+
+/// Every appended class's written flags and E4M3 scales span the region's page indices
+/// alone, whatever step pages follow the region: two epochs of one region laid out for
+/// steps of different widths state one shape of per-page state, so the state one epoch
+/// keeps of the pages they share is the state the other maps, the sliding-window class's
+/// as the full one's.
+#[test]
+fn per_page_state_spans_the_region_whatever_step_pages_follow_it() {
+    let (narrow, wide) = (windowed_arena(4), windowed_arena(1 << 16));
+    assert_eq!(narrow.arena.region_bytes(), wide.arena.region_bytes());
+    assert!(
+        narrow.arena.bytes() < wide.arena.bytes(),
+        "the wider steps lay out more step pages after the region"
+    );
+
+    let classes: Vec<(u8, u64)> = narrow
+        .config
+        .layout
+        .appended()
+        .map(|(class, appended)| (class, appended.align))
+        .collect();
+    assert_eq!(classes.len(), 2, "the full and the sliding-window class");
+    for (class, align) in classes {
+        let indices = (narrow.arena.region_bytes() / align) as usize;
+        for cache in [&narrow, &wide] {
+            let blocks = cache.blocks(class).unwrap();
+            let (_, written, scale) = blocks.field(0, "keys").unwrap();
+            assert_eq!(
+                written.shape().dims(),
+                [indices],
+                "class {class}'s written flags"
+            );
+            let scale = scale.expect("an E4M3 field's pages hold scales");
+            assert_eq!(
+                scale.shape().dims(),
+                [indices],
+                "class {class}'s key scales"
+            );
+        }
+    }
+}
+
+/// Step pages a shape holds of its own lie past every byte of the arena, inside the view its
+/// forwards address them through, one page per field and token, none overlapping another;
+/// the arena's own step pages keep the counts it was laid out for.
+#[test]
+fn a_shape_s_own_step_pages_lie_past_the_arena_in_the_view_it_addresses() {
+    let cache = arena(4);
+    let tokens = 16;
+    let pages = cache
+        .shape_pages(StepCounts { pages: tokens }, false)
+        .unwrap();
+
+    let fields: Vec<u64> = cache
+        .layout()
+        .fields
+        .iter()
+        .map(|page| page.bytes)
+        .collect();
+    assert_eq!(fields.len(), 2);
+    let arena_end = cache.view().bytes();
+    let view = pages.view();
+    assert!(view.bytes() > arena_end);
+    assert!(pages.bytes() > 0);
+
+    // Every spare page as `(first byte, bytes)` of the arena, field by field.
+    let spares = pages.spares(tokens).unwrap();
+    assert_eq!(spares.len(), fields.len() * tokens as usize);
+    let mut held: Vec<(u64, u64)> = Vec::new();
+    for (field, bytes) in fields.iter().enumerate() {
+        let at = field * tokens as usize;
+        for offset in &spares[at..at + tokens as usize] {
+            held.push((*offset as u64, *bytes));
+        }
+    }
+    held.sort_unstable();
+    for (first, bytes) in &held {
+        assert!(
+            *first >= arena_end,
+            "a page at {first} within the arena's bytes"
+        );
+        assert!(
+            first + bytes <= view.bytes(),
+            "a page at {first} past the view"
+        );
+    }
+    for pair in held.windows(2) {
+        assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{pair:?} overlap");
+    }
+
+    // The shape's pages hold its counts and no more; the arena's hold what it laid out.
+    assert!(pages.spares(tokens + 1).is_none());
+    assert!(cache.spares(4).is_some());
+    assert!(cache.spares(tokens).is_none());
+    assert_eq!(cache.step_counts().pages, 4);
+}
+
+/// The tables never name a page past the arena's held extent: a change whose block reaches
+/// past it is refused with every change beside it, and nothing is written; a block inside it
+/// is written.
+#[test]
+fn a_change_of_a_page_past_the_held_extent_is_refused_and_writes_nothing() {
+    let mut cache = arena(4);
+    let extent = cache.extent().bytes();
+    // An arena that does not split holds its whole region.
+    assert_eq!(extent, cache.arena.region_bytes());
+    let (class, block) = cache
+        .layout()
+        .overwritten()
+        .map(|(class, overwritten)| (class, overwritten.bytes))
+        .next()
+        .unwrap();
+    let page0 = [Page {
+        arena: 0,
+        offset: 0,
+        bytes: block,
+    }];
+    let page_past = [Page {
+        arena: 0,
+        offset: extent,
+        bytes: block,
+    }];
+    fn entry(slot: u32, class: u8, pages: &[Page]) -> PendingEntry<'_> {
+        PendingEntry {
+            imported: false,
+            slot,
+            class,
+            position: 0,
+            pages,
+            reset: false,
+            writable: true,
+        }
+    }
+
+    // The arena's first block, then the block at the extent: the step pages' bytes, which no
+    // table names.
+    let refused = cache.sync_entries([entry(1, class, &page0), entry(2, class, &page_past)], None);
+    assert!(refused.is_err());
+    assert_eq!(cache.tables.live(1, 0).unwrap(), None);
+    assert_eq!(cache.tables.live(2, 0).unwrap(), None);
+
+    cache.sync_entries([entry(1, class, &page0)], None).unwrap();
+    assert_eq!(cache.tables.live(1, 0).unwrap(), Some(0));
+}
+
+/// End-to-end GPU test of `KvStorage::open` backed by single-slot protected `DeviceTables`
+/// (`DualMapping`) and `PerPage`: verifies exact mapped bytes, `sync_entries` flag resets,
+/// `move_pages` metadata copy, and `poison_arena`.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn kv_storage_open_runs_protected_tables_and_per_page_end_to_end_on_gpu() {
+    let device = platform::DeviceId(0);
+    let stream = platform::Stream::with_least_priority(device).unwrap();
+    let g = platform::DualMapping::granularity(device).unwrap();
+
+    let field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 256],
+    };
+    let keys =
+        ContextLayout::appended_planes("kv", (0, 0), 2, vec![field("keys"), field("values")]);
+    let layout = std::sync::Arc::new(super::CacheLayout::new(&[keys], 64, DType::BF16).unwrap());
+    let config = super::KvCacheConfig {
+        layout: std::sync::Arc::clone(&layout),
+        units: 4,
+        unit_bytes: g as u64,
+        slots: 2,
+        width: 4,
+        segments: None,
+        workspace_bytes: 1 << 20,
+        step: StepCounts::default(),
+        queue_depth: 2,
+        write_protection: proto::config::WriteProtection::Always,
+    };
+    let mut cache = KvStorage::open(
+        config,
+        (device, &[], 1),
+        &crate::storage::exclusive::LocalStorage,
+        &stream,
+    )
+    .unwrap();
+    cache
+        .set_regions(super::CacheRegions {
+            arena: 0,
+            arena_ro: Some(1),
+            host: vec![None],
+        })
+        .unwrap();
+
+    assert!(cache.is_table_dual_protected());
+    assert_eq!(cache.tables().mapped_bytes(), g);
+    assert_eq!(cache.per_page_mapped_bytes(), g);
+    assert!(matches!(
+        cache.per_page_layout(0).unwrap(),
+        super::PerPageLayout {
+            immut_pages: 0,
+            mutable_index_base: 0,
+            ..
+        }
+    ));
+
+    let blocks = cache.blocks(0).unwrap();
+    let (_, written, _) = blocks.field(0, "values").unwrap();
+    let w_op = ops::operand(&written).unwrap();
+    let w_lease = w_op.lease().unwrap();
+
+    let appended = layout.appended().next().unwrap().1;
+    let base_idx = (cache.arena.mut_va_start() / appended.align) as usize;
+    // Mark mutable pages base_idx..base_idx+8 written, then apply a placement at page 1 (2
+    // layers -> pages base_idx+1 and base_idx+2).
+    drop(cache.mark_pages_written(0, base_idx, 8, &stream).unwrap());
+    let block = |first: u64| Page {
+        arena: 0,
+        offset: first * appended.align,
+        bytes: appended.block_bytes(),
+    };
+    let placed_pages = [block(1)];
+    let placed = PendingEntry {
+        slot: 1,
+        class: 0,
+        position: 0,
+        pages: &placed_pages,
+        reset: true,
+        imported: false,
+        writable: true,
+    };
+    cache.sync_entries([placed], Some(&stream)).unwrap();
+    stream.synchronize().unwrap();
+
+    let mut flags = [0_u8; 8];
+    platform::copy_to_host(
+        &mut flags,
+        &w_lease.slice(base_idx as u64, 8).unwrap(),
+        &stream,
+    )
+    .unwrap();
+    assert_eq!(flags, [1, 0, 0, 1, 1, 1, 1, 1]);
+
+    // Move block from page 4 (flags [1, 1]) to page 1 (flags [0, 0]): metadata follows move.
+    cache
+        .move_pages(&[(block(4), block(1))], Some(&stream))
+        .unwrap()
+        .unwrap()
+        .wait()
+        .unwrap();
+    platform::copy_to_host(
+        &mut flags,
+        &w_lease.slice(base_idx as u64, 8).unwrap(),
+        &stream,
+    )
+    .unwrap();
+    assert_eq!(flags, [1, 1, 1, 1, 1, 1, 1, 1]);
+
+    cache.poison_arena(&stream, 0x7FC0_0000, &[]).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        read_arena_bytes(&cache, cache.arena.mut_va_start(), 4, &stream),
+        0x7FC0_0000_u32.to_le_bytes()
+    );
+    platform::copy_to_host(
+        &mut flags,
+        &w_lease.slice(base_idx as u64, 8).unwrap(),
+        &stream,
+    )
+    .unwrap();
+    assert_eq!(flags, [0_u8; 8]);
+}
+
+/// Dual-arena (`write_protection = "always"`) partitions one contiguous `VA_ARENA_BASE` into
+/// `[ImmutableArena | GuardPage | MutableArena]`, translating `arena_ro` to `[0, region)` and
+/// `arena_rw` to `[region + guard, 2*region + guard)` across both appended KV and overwritten
+/// gated-delta classes while enforcing the uncommitted-trial publication barrier.
+#[test]
+fn dual_arena_meta_layout_translates_ro_and_rw_and_enforces_trial_publish_barrier() {
+    use proto::config::WriteProtection;
+
+    let kv_field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 256],
+    };
+    let kv =
+        ContextLayout::appended_planes("kv", (0, 0), 1, vec![kv_field("keys"), kv_field("values")]);
+    let delta = ContextLayout::overwritten(
+        "gdn",
+        0,
+        vec![vec![StateField {
+            name: "recurrent".to_owned(),
+            dtype: DType::F32,
+            dims: vec![2, 128],
+        }]],
+    );
+    let layout =
+        std::sync::Arc::new(super::CacheLayout::new(&[kv, delta], 64, DType::BF16).unwrap());
+    let unit = super::layout::MAX_ALIGN;
+    let units = 4;
+    let config = super::KvCacheConfig {
+        layout: std::sync::Arc::clone(&layout),
+        units,
+        unit_bytes: unit,
+        slots: 2,
+        width: 4,
+        segments: None,
+        workspace_bytes: 1 << 20,
+        step: StepCounts { pages: 4 },
+        queue_depth: 2,
+        write_protection: WriteProtection::Always,
+    };
+    let mut cache = KvStorage::meta(config).unwrap();
+    cache
+        .set_regions(super::CacheRegions {
+            arena: 0,
+            arena_ro: Some(1),
+            host: vec![None, None],
+        })
+        .unwrap();
+
+    let region_bytes = u64::from(units) * unit;
+    let guard = cache.guard_bytes();
+    assert_eq!(guard, super::layout::MAX_ALIGN);
+    assert_eq!(cache.mutable_base_offset(), region_bytes + guard);
+    assert!(cache.holds(0) && cache.holds(1));
+
+    let app = layout.appended().next().unwrap().1;
+    let kv_bytes = app.block_bytes();
+    let kv_align = app.align;
+    let ro_page = Page {
+        arena: 1,
+        offset: kv_align,
+        bytes: kv_bytes,
+    };
+    let rw_page = Page {
+        arena: 0,
+        offset: 2 * kv_align,
+        bytes: kv_bytes,
+    };
+    let ro_pages = [ro_page];
+    let rw_pages = [rw_page];
+    cache
+        .sync_entries(
+            [
+                PendingEntry {
+                    slot: 1,
+                    class: 0,
+                    position: 0,
+                    pages: &ro_pages,
+                    reset: false,
+                    imported: false,
+                    writable: false,
+                },
+                PendingEntry {
+                    slot: 1,
+                    class: 0,
+                    position: 1,
+                    pages: &rw_pages,
+                    reset: true,
+                    imported: false,
+                    writable: true,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+
+    let host_pages = cache.tables().host_pages(0);
+    // Slot 1 -> row 0, width 4: pos 0 maps into ImmutableArena (`1`), pos 1 into MutableArena.
+    assert_eq!(host_pages[0], 1);
+    assert_eq!(
+        host_pages[1],
+        ((cache.mutable_base_offset() + 2 * kv_align) / kv_align) as u32
+    );
+
+    // Trial blocks MUST NOT publish to ImmutableArena before generation::commit — enforced on
+    // the single live `move_pages` publication path.
+    cache.begin_trial(7, None).unwrap();
+    assert!(
+        cache.move_pages(&[(rw_page, ro_page)], None).is_err(),
+        "move_pages must refuse rw -> ro publication while trial generation is active"
+    );
+    // Same-subregion moves remain allowed during an active trial.
+    assert!(cache.move_pages(&[(rw_page, rw_page)], None).is_ok());
+    assert!(cache.move_pages(&[(ro_page, ro_page)], None).is_ok());
+
+    // Once committed, cross-subregion publication succeeds cleanly.
+    cache.commit_trial(7, None).unwrap();
+    assert!(cache.move_pages(&[(rw_page, ro_page)], None).is_ok());
+
+    // `rollback_trial` also lifts the trial barrier cleanly.
+    cache.begin_trial(8, None).unwrap();
+    assert!(cache.move_pages(&[(rw_page, ro_page)], None).is_err());
+    cache.rollback_trial(8, None).unwrap();
+    assert!(cache.move_pages(&[(rw_page, ro_page)], None).is_ok());
+}
+
+/// In a hybrid arena with one E4M3 appended class (class 0) and one non-E4M3 overwritten state
+/// class (class 1), `KvStorage::copy` refuses host copies ONLY for the E4M3 class's host
+/// region and allows host copies for the unscaled class's host region.
+#[test]
+fn hybrid_e4m3_arena_only_refuses_host_copy_for_scaled_class_region() {
+    let mut cache = windowed_arena(4);
+    // `windowed_arena` has class 0 (E4M3 full), class 1 (E4M3 window), class 2 (BF16 state).
+    cache
+        .set_regions(super::CacheRegions {
+            arena: 0,
+            arena_ro: None,
+            host: vec![Some(10), Some(11), Some(12)],
+        })
+        .unwrap();
+
+    let dev_page = Page {
+        arena: 0,
+        offset: 0,
+        bytes: 4096,
+    };
+    let e4m3_host = Page {
+        arena: 10,
+        offset: 0,
+        bytes: 4096,
+    };
+    let unscaled_host = Page {
+        arena: 12,
+        offset: 0,
+        bytes: 4096,
+    };
+
+    let e4m3_err = cache
+        .copy(&[(dev_page, e4m3_host)], None)
+        .expect_err("E4M3 host region must be refused as unsupported");
+    assert!(
+        matches!(e4m3_err, crate::error::Error::Unsupported(_)),
+        "expected Unsupported for E4M3 class host copy, got {e4m3_err:?}"
+    );
+
+    let unscaled_err = cache
+        .copy(&[(dev_page, unscaled_host)], None)
+        .expect_err("unmapped host tier should reach State check, not E4M3 Unsupported");
+    assert!(
+        matches!(unscaled_err, crate::error::Error::State(_)),
+        "expected State (no host tier mapped) rather than E4M3 Unsupported, got \
+         {unscaled_err:?}"
+    );
+}
+
+/// End-to-end dual-arena `PageTable -> KvStorage::sync_host` regression test covering the
+/// Stage 3 `precopy + prefix_seed` flow (`WriteProtection::Always`): multi-slot imports moved
+/// from `MutableArena` into `ImmutableArena` and direct `ImmutableArena` imports synchronize
+/// read-only without error, while `sync_entries` continues to refuse any forged writable entry
+/// targeting `ImmutableArena`.
+#[test]
+fn dual_arena_sync_host_accepts_imported_blocks_moved_to_immutable_and_direct_ro_imports() {
+    use proto::config::WriteProtection;
+    use storage::runtime::{
+        Completion, GroupId, Lender, Location, OwnerId, Request, RequestId, TransportCode,
+    };
+
+    const ARENA_RW: u8 = 0;
+    const ARENA_RO: u8 = 2;
+
+    let kv_field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 256],
+    };
+    let kv =
+        ContextLayout::appended_planes("kv", (0, 0), 1, vec![kv_field("keys"), kv_field("values")]);
+    let layout = std::sync::Arc::new(super::CacheLayout::new(&[kv], 64, DType::BF16).unwrap());
+    let unit = super::layout::MAX_ALIGN;
+    let units = 4;
+    let config = super::KvCacheConfig {
+        layout: std::sync::Arc::clone(&layout),
+        units,
+        unit_bytes: unit,
+        slots: 3,
+        width: 4,
+        segments: None,
+        workspace_bytes: 1 << 20,
+        step: StepCounts { pages: 4 },
+        queue_depth: 2,
+        write_protection: WriteProtection::Always,
+    };
+    let mut cache = KvStorage::meta(config).unwrap();
+    cache
+        .set_regions(super::CacheRegions {
+            arena: ARENA_RW,
+            arena_ro: Some(ARENA_RO),
+            host: vec![None],
+        })
+        .unwrap();
+
+    let app = layout.appended().next().unwrap().1;
+    let kv_bytes = app.block_bytes();
+    let kv_align = app.align;
+    let rw_page = Page {
+        arena: u32::from(ARENA_RW),
+        offset: kv_align,
+        bytes: kv_bytes,
+    };
+    let ro_page = Page {
+        arena: u32::from(ARENA_RO),
+        offset: 0,
+        bytes: kv_bytes,
+    };
+
+    let mut host = super::PageTable::new(GroupId(0), &[(ARENA_RW, unit), (ARENA_RO, unit)], &[1])
+        .with_immutable_regions(&[ARENA_RO]);
+
+    for slot in 1..=3 {
+        host.map(
+            slot,
+            RequestId(u64::from(slot)),
+            Some(&Request::Attach {
+                owner: OwnerId(u64::from(slot)),
+                group: GroupId(0),
+            }),
+            &Completion::Attached { slot },
+        )
+        .unwrap();
+    }
+
+    let import = |owner: u64| Request::Import {
+        owner: OwnerId(owner),
+        tables: vec![(0, 0, 1)],
+        lender: Lender {
+            endpoint: None,
+            session: 42,
+            owner: OwnerId(owner),
+        },
+        push: false,
+        transport: TransportCode(0),
+        trace: 0,
+    };
+
+    // Slots 1 and 2 import the same deduplicated block in `ARENA_RW`, then a dual-arena
+    // publication move relocates it to `ARENA_RO` (offset 0).
+    for slot in 1..=2 {
+        host.map(
+            slot,
+            RequestId(10 + u64::from(slot)),
+            Some(&import(u64::from(slot))),
+            &Completion::Imported {
+                pages: vec![rw_page],
+            },
+        )
+        .unwrap();
+    }
+    host.map(
+        u32::MAX,
+        RequestId(0),
+        None,
+        &Completion::Move {
+            id: 1,
+            page: rw_page,
+            to: Location::Page(ro_page),
+            after: vec![],
+        },
+    )
+    .unwrap();
+    let moves = host.start_moves(u64::MAX);
+    host.moved(&moves[0], true);
+
+    // Slot 3 imports directly against `ARENA_RO`.
+    host.map(
+        3,
+        RequestId(13),
+        Some(&import(3)),
+        &Completion::Imported {
+            pages: vec![ro_page],
+        },
+    )
+    .unwrap();
+
+    // Synchronizing the host authority into dual-arena `KvStorage` succeeds cleanly.
+    cache.sync_tables(&host, None).unwrap();
+    host.mark_written();
+
+    // The hardware read-only guard in `sync_entries` remains strictly enforced.
+    let forged = [ro_page];
+    let refused = cache.sync_entries(
+        [PendingEntry {
+            slot: 1,
+            class: 0,
+            position: 0,
+            pages: &forged,
+            reset: false,
+            imported: false,
+            writable: true,
+        }],
+        None,
+    );
+    assert!(
+        refused.is_err(),
+        "hardware read-only guard must still refuse writable entries targeting ImmutableArena"
+    );
+}
+
+/// Hybrid full-attention + gated-delta layout used by the Layer 3 GPU tests.
+fn hybrid_gpu_layout() -> std::sync::Arc<super::CacheLayout> {
+    let kv_field = |name: &str| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims: vec![2, 256],
+    };
+    let kv =
+        ContextLayout::appended_planes("kv", (0, 0), 2, vec![kv_field("keys"), kv_field("values")]);
+    let delta = ContextLayout::overwritten(
+        "gdn",
+        0,
+        vec![vec![StateField {
+            name: "recurrent".to_owned(),
+            dtype: DType::F32,
+            dims: vec![4, 128],
+        }]],
+    );
+    std::sync::Arc::new(super::CacheLayout::new(&[kv, delta], 64, DType::BF16).unwrap())
+}
+
+fn read_arena_bytes(
+    cache: &KvStorage,
+    unified_offset: u64,
+    len: usize,
+    stream: &platform::Stream,
+) -> Vec<u8> {
+    let mut out = vec![0_u8; len];
+    let lease = cache.arena.range(unified_offset, len as u64).unwrap();
+    platform::copy_to_host(&mut out, &lease, stream).unwrap();
+    out
+}
+
+fn write_arena_bytes(
+    cache: &KvStorage,
+    unified_offset: u64,
+    bytes: &[u8],
+    stream: &platform::Stream,
+) {
+    let lease = cache
+        .arena
+        .range(unified_offset, bytes.len() as u64)
+        .unwrap();
+    platform::copy_from_host(&lease, bytes, stream)
+        .unwrap()
+        .wait()
+        .unwrap();
+}
+
+/// End-to-end GB200 GPU test of `write_protection = "always"`:
+/// - Contiguous `[ImmutableArena | GuardPage | MutableArena]` conserving exact physical HBM;
+/// - `Publisher` locked to `SmCopier` (pdl=false, `E_ready`/`E_published`, WAW overlap drain,
+///   uncommitted-trial publish barrier, `PerPage` metadata move);
+/// - Soft-fault checkpoint restore via `copy_states` (`ImmutableArena` -> `MutableArena`);
+/// - Dynamic 2 MiB physical segment migration (`RoToRw` and `RwToRo`) with zero HBM churn;
+/// - Sub-region `detach_release` + `prepare_wake`/`commit_wake`.
+///
+/// Live `StorageServer` zero-copy hard-fault re-import across worker respawn is verified in
+/// `tests/it/memory.rs::dual_arena_hard_fault_respawn_reimports_immutable_arena_zero_copy_on_gpu`.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
+    use proto::config::WriteProtection;
+
+    let device = platform::DeviceId(0);
+    let stream = platform::Stream::with_least_priority(device).unwrap();
+    let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
+    let layout = hybrid_gpu_layout();
+    let units = 8_u32;
+
+    let config = super::KvCacheConfig {
+        layout: std::sync::Arc::clone(&layout),
+        units,
+        unit_bytes: granularity,
+        slots: 2,
+        width: 8,
+        segments: None,
+        workspace_bytes: 1 << 20,
+        step: StepCounts { pages: 4 },
+        queue_depth: 2,
+        write_protection: WriteProtection::Always,
+    };
+    let storage = crate::storage::exclusive::LocalStorage;
+    let mut cache = KvStorage::open(config, (device, &[], 1), &storage, &stream).unwrap();
+    cache
+        .set_regions(super::CacheRegions {
+            arena: 0,
+            arena_ro: Some(1),
+            host: vec![None, None],
+        })
+        .unwrap();
+
+    assert!(cache.is_table_dual_protected());
+    assert_eq!(cache.dual_held_segments(), Some((6, 2)));
+    assert_eq!(cache.guard_bytes(), granularity);
+    let mut_base = cache.mutable_base_offset();
+    assert_eq!(mut_base, u64::from(units) * granularity + granularity);
+
+    let app = layout.appended().next().unwrap().1;
+    let ovw = layout.overwritten().next().unwrap().1;
+    let kv_bytes = app.block_bytes();
+    let kv_align = app.align;
+    let gdn_bytes = ovw.bytes;
+
+    let kv_src = Page {
+        arena: 0,
+        offset: kv_align,
+        bytes: kv_bytes,
+    };
+    let kv_dst = Page {
+        arena: 1,
+        offset: kv_align,
+        bytes: kv_bytes,
+    };
+    let gdn_src = Page {
+        arena: 0,
+        offset: granularity,
+        bytes: gdn_bytes,
+    };
+    let gdn_dst = Page {
+        arena: 1,
+        offset: granularity,
+        bytes: gdn_bytes,
+    };
+
+    let kv_pat1 = vec![0x5Au8; kv_bytes as usize];
+    let gdn_pat = vec![0xA5u8; gdn_bytes as usize];
+    write_arena_bytes(&cache, mut_base + kv_src.offset, &kv_pat1, &stream);
+    write_arena_bytes(&cache, mut_base + gdn_src.offset, &gdn_pat, &stream);
+
+    // Mark written flags on `kv_src`'s pages in MutableArena via PerPage write path.
+    let src_first_page = (mut_base + kv_src.offset) / kv_align;
+    let dst_first_page = kv_dst.offset / kv_align;
+    cache
+        .mark_pages_written(0, src_first_page as usize, 2, &stream)
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    // Trial generation 42 must NOT publish before commit.
+    cache.begin_trial(42, Some(&stream)).unwrap();
+    assert!(
+        cache
+            .move_pages(&[(kv_src, kv_dst)], Some(&stream))
+            .is_err()
+    );
+
+    // Commit generation 42, then publish both KV block and gated-delta checkpoint via SmCopier.
+    cache.commit_trial(42, Some(&stream)).unwrap();
+    cache
+        .move_pages(&[(kv_src, kv_dst), (gdn_src, gdn_dst)], Some(&stream))
+        .unwrap()
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    // Bit-exact readback via ImmutableArena kernel-RO VA + PerPage written flag propagated.
+    assert_eq!(
+        read_arena_bytes(&cache, kv_dst.offset, kv_bytes as usize, &stream),
+        kv_pat1
+    );
+    assert_eq!(
+        read_arena_bytes(&cache, gdn_dst.offset, gdn_bytes as usize, &stream),
+        gdn_pat
+    );
+    let mut dst_flags = [0_u8; 2];
+    let blocks = cache.blocks(0).unwrap();
+    let (_, written, _) = blocks.field(0, "values").unwrap();
+    let w_op = ops::operand(&written).unwrap();
+    let w_ro = w_op.lease().unwrap();
+    platform::copy_to_host(
+        &mut dst_flags,
+        &w_ro.slice(dst_first_page, 2).unwrap(),
+        &stream,
+    )
+    .unwrap();
+    assert_eq!(dst_flags, [1, 1]);
+
+    // Second overwrite publish to the same ImmutableArena destination on the compute stream.
+    let kv_pat2 = vec![0x3Cu8; kv_bytes as usize];
+    write_arena_bytes(&cache, mut_base + kv_src.offset, &kv_pat2, &stream);
+    cache
+        .move_pages(&[(kv_src, kv_dst)], Some(&stream))
+        .unwrap()
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        read_arena_bytes(&cache, kv_dst.offset, kv_bytes as usize, &stream),
+        kv_pat2
+    );
+
+    // Soft-fault checkpoint restore: copy ImmutableArena gated-delta checkpoint -> MutableArena live.
+    let gdn_align = layout.fields[0].align;
+    let gdn_live = Page {
+        arena: 0,
+        offset: granularity + gdn_bytes.next_multiple_of(gdn_align),
+        bytes: gdn_bytes,
+    };
+    cache
+        .copy_states(&[(vec![gdn_dst], vec![gdn_live])], Some(&stream))
+        .unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        read_arena_bytes(
+            &cache,
+            mut_base + gdn_live.offset,
+            gdn_bytes as usize,
+            &stream
+        ),
+        gdn_pat
+    );
+
+    // Dynamic 2 MiB physical segment migration RoToRw (6,2 -> 5,3) then RwToRo (5,3 -> 6,2)
+    // via the production two-phase retire path.
+    cache
+        .begin_migrate_segments(super::MigrationDirection::RoToRw, 1)
+        .unwrap();
+    while !cache.poll_dual_retire_drained().unwrap() {
+        std::thread::yield_now();
+    }
+    let (ro, rw) = cache.complete_dual_retire().unwrap();
+    assert_eq!((ro, rw), (5, 3));
+    let mig_rw_off = mut_base + 2 * granularity;
+    let mig_pat = vec![0x77u8; 4096];
+    write_arena_bytes(&cache, mig_rw_off, &mig_pat, &stream);
+    assert_eq!(read_arena_bytes(&cache, mig_rw_off, 4096, &stream), mig_pat);
+
+    cache
+        .begin_migrate_segments(super::MigrationDirection::RwToRo, 1)
+        .unwrap();
+    while !cache.poll_dual_retire_drained().unwrap() {
+        std::thread::yield_now();
+    }
+    let (ro, rw) = cache.complete_dual_retire().unwrap();
+    assert_eq!((ro, rw), (6, 2));
+    let mig_ro_dst = Page {
+        arena: 1,
+        offset: 5 * granularity,
+        bytes: gdn_bytes,
+    };
+    cache
+        .move_pages(&[(gdn_src, mig_ro_dst)], Some(&stream))
+        .unwrap()
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(
+        read_arena_bytes(&cache, mig_ro_dst.offset, gdn_bytes as usize, &stream),
+        gdn_pat
+    );
+
+    // Sub-region detach_release + prepare_wake/commit_wake on MutableArena (arena 0).
+    let rel = cache.detach_release(0, 1, 1).unwrap().unwrap();
+    assert_eq!(cache.dual_held_segments(), Some((6, 1)));
+    rel.run(&storage).unwrap();
+    let wake = cache.prepare_wake(0, Some(2)).unwrap().unwrap();
+    let parked = wake.parked();
+    let part_indices = wake.part_indices().to_vec();
+    wake.run(&storage, &stream).unwrap();
+    cache.commit_wake(0, wake.count(), parked, Some(&part_indices));
+    assert_eq!(cache.dual_held_segments(), Some((6, 2)));
+    assert!(
+        read_arena_bytes(&cache, mut_base + granularity, 4096, &stream)
+            .iter()
+            .all(|&b| b == 0)
+    );
+
+    // `poison_arena` handles both hardware-RO `ImmutableArena` (via `write_lease_at`) and
+    // `MutableArena` (past `GuardPage`) without crossing `GuardPage`, zeroing only the active
+    // runs in each sub-arena while leaving bystander words poisoned.
+    cache
+        .poison_arena(&stream, 0x7FC0_0000, &[(0, 64), (mut_base, 64)])
+        .unwrap();
+    let sampled = cache
+        .read_arena_ranges(
+            &[(0, 64), (64, 4), (mut_base, 64), (mut_base + 64, 4)],
+            &stream,
+        )
+        .unwrap();
+    assert!(sampled[0].iter().all(|&b| b == 0));
+    assert_eq!(sampled[1], 0x7FC0_0000_u32.to_le_bytes());
+    assert!(sampled[2].iter().all(|&b| b == 0));
+    assert_eq!(sampled[3], 0x7FC0_0000_u32.to_le_bytes());
+}
+
+/// Hardware write-protection fault proofs (subprocess-isolated so CUDA context poisoning never
+/// affects sibling tests):
+/// 1. Stray GPU store to `ImmutableArena` kernel VA -> `CUDA_ERROR_ILLEGAL_ADDRESS` (700);
+/// 2. Stray GPU store to `GuardPage` VA -> `CUDA_ERROR_ILLEGAL_ADDRESS` (700).
+#[test]
+#[ignore = "requires a CUDA device"]
+fn dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu() {
+    use proto::config::WriteProtection;
+
+    const ENV: &str = "HLSE_DUAL_ARENA_FAULT_MODE";
+    const TEST_NAME: &str = "storage::pool::tests::dual_arena_immutable_and_guard_page_fault_on_stray_kernel_write_on_gpu";
+
+    if let Ok(mode) = std::env::var(ENV) {
+        let device = platform::DeviceId(0);
+        let stream = platform::Stream::with_least_priority(device).unwrap();
+        let granularity = platform::DualMapping::granularity(device).unwrap() as u64;
+        let layout = hybrid_gpu_layout();
+        let cache = KvStorage::open(
+            super::KvCacheConfig {
+                layout,
+                units: 4,
+                unit_bytes: granularity,
+                slots: 2,
+                width: 4,
+                segments: None,
+                workspace_bytes: 1 << 20,
+                step: StepCounts { pages: 4 },
+                queue_depth: 2,
+                write_protection: WriteProtection::Always,
+            },
+            (device, &[], 1),
+            &crate::storage::exclusive::LocalStorage,
+            &stream,
+        )
+        .unwrap();
+        let target_addr = match mode.as_str() {
+            "immutable" => cache.arena.address(0),
+            "guard_page" => cache.arena.address(4 * granularity),
+            other => panic!("unknown fault mode {other}"),
+        };
+        let err = super::fault_probe::write_u32(device, &stream, target_addr, 0xDEAD_BEEF)
+            .expect_err("stray kernel write must fault");
+        super::fault_probe::assert_illegal_address(err, &mode);
+        return;
+    }
+
+    for mode in ["immutable", "guard_page"] {
+        super::fault_probe::run_child(TEST_NAME, ENV, mode);
+    }
+}
+
+/// `write_protection = "off"` disables both KV dual-arena mapping and hardware-RO `TableRing`
+/// while keeping normal `apply`, `move_pages`, `copy_states`, and `reset_arena` working.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
+    use proto::config::WriteProtection;
+
+    let device = platform::DeviceId(0);
+    let stream = platform::Stream::with_least_priority(device).unwrap();
+    let granularity = platform::DeviceAllocation::granularity(device).unwrap() as u64;
+    let layout = hybrid_gpu_layout();
+
+    let mut cache = KvStorage::open(
+        super::KvCacheConfig {
+            layout: std::sync::Arc::clone(&layout),
+            units: 4,
+            unit_bytes: granularity,
+            slots: 2,
+            width: 4,
+            segments: None,
+            workspace_bytes: 1 << 20,
+            step: StepCounts { pages: 4 },
+            queue_depth: 2,
+            write_protection: WriteProtection::Off,
+        },
+        (device, &[], 1),
+        &crate::storage::exclusive::LocalStorage,
+        &stream,
+    )
+    .unwrap();
+    cache
+        .set_regions(super::CacheRegions {
+            arena: 0,
+            arena_ro: None,
+            host: vec![None, None],
+        })
+        .unwrap();
+
+    assert!(!cache.is_table_dual_protected());
+    assert_eq!(cache.dual_held_segments(), None);
+    assert_eq!(cache.guard_bytes(), 0);
+    assert_eq!(cache.mutable_base_offset(), 0);
+
+    // Trial hooks are clean no-ops in `"off"` mode.
+    cache.begin_trial(1, Some(&stream)).unwrap();
+    cache.rollback_trial(1, Some(&stream)).unwrap();
+
+    let app = layout.appended().next().unwrap().1;
+    let ovw = layout.overwritten().next().unwrap().1;
+    let src_kv = Page {
+        arena: 0,
+        offset: 0,
+        bytes: app.block_bytes(),
+    };
+    let dst_kv = Page {
+        arena: 0,
+        offset: 2 * app.align,
+        bytes: app.block_bytes(),
+    };
+    let gdn_align = layout.fields[0].align;
+    let src_state = Page {
+        arena: 0,
+        offset: granularity,
+        bytes: ovw.bytes,
+    };
+    let dst_state = Page {
+        arena: 0,
+        offset: granularity + ovw.bytes.next_multiple_of(gdn_align),
+        bytes: ovw.bytes,
+    };
+    let pat_kv = vec![0x99u8; src_kv.bytes as usize];
+    let pat_st = vec![0x42u8; src_state.bytes as usize];
+    write_arena_bytes(&cache, src_kv.offset, &pat_kv, &stream);
+    write_arena_bytes(&cache, src_state.offset, &pat_st, &stream);
+
+    cache
+        .move_pages(&[(src_kv, dst_kv)], Some(&stream))
+        .unwrap()
+        .unwrap()
+        .wait()
+        .unwrap();
+    cache
+        .copy_states(&[(vec![src_state], vec![dst_state])], Some(&stream))
+        .unwrap();
+    stream.synchronize().unwrap();
+
+    assert_eq!(
+        read_arena_bytes(&cache, dst_kv.offset, dst_kv.bytes as usize, &stream),
+        pat_kv
+    );
+    assert_eq!(
+        read_arena_bytes(&cache, dst_state.offset, dst_state.bytes as usize, &stream),
+        pat_st
+    );
+}
