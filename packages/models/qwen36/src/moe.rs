@@ -20,22 +20,24 @@
 
 use std::ops::Range;
 
-use layers::nn::{Linear, Moe, Routing, RowLinear, SparseMoe};
+use layers::nn::{Linear, Moe, RowLinear, SparseMoe, SparseMoeConfig};
 use layers::prelude::*;
 use layers::quantization::Quantization;
-
-use crate::config::TextConfig;
 
 /// A layer's routed experts and its shared expert at `weights` (`<layer>.mlp`), the block
 /// named `block` (empty for a block outside the decoder stack), at the rank `mesh` places.
 pub fn sparse_moe(
-    config: &TextConfig,
+    hidden_size: usize,
+    config: &SparseMoeConfig,
     weights: Weights<'_>,
     quantization: &Quantization,
     mesh: &DeviceMesh,
     block: String,
 ) -> Result<SparseMoe> {
-    let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
+    let (experts, intermediate) = (
+        config.routed.num_experts,
+        config.routed.moe_intermediate_size,
+    );
     let (tensor, window) = (mesh.expert_tensor(), mesh.experts);
     if intermediate % tensor.parts as usize != 0 || experts % window.parts as usize != 0 {
         return Err(Error::new(format!(
@@ -44,30 +46,15 @@ pub fn sparse_moe(
         )));
     }
 
-    let routing = Routing {
-        experts,
-        top: config.num_experts_per_tok,
-        renormalize: true,
-        hidden: config.hidden_size,
-        block,
-    };
+    let routing = config.routed.routing(hidden_size, true, block);
 
     let columns = tensor.range(intermediate);
     let width = columns.len();
     let held = routing.held(mesh, width)?;
     let stacks = weights.at("experts");
     let stacks = match stacks.at("gate_up_proj").holds()? {
-        true => held.stacked(
-            &stacks,
-            (config.hidden_size, config.moe_intermediate_size),
-            &columns,
-        )?,
-        false => held.modules(
-            &stacks,
-            quantization,
-            (experts, config.hidden_size),
-            &columns,
-        )?,
+        true => held.stacked(&stacks, (hidden_size, intermediate), &columns)?,
+        false => held.modules(&stacks, quantization, (experts, hidden_size), &columns)?,
     };
 
     // Fuse the MoE router (`[experts, hidden]`), shared-expert gate padded to 8 rows (`[8, hidden]`
@@ -84,7 +71,7 @@ pub fn sparse_moe(
     let shared_weights = weights.at("shared_expert");
     let fused_in = Linear::concat(
         quantization,
-        config.hidden_size,
+        hidden_size,
         &[
             (weights.at("gate"), std::slice::from_ref(&gate_run)),
             (
@@ -101,7 +88,7 @@ pub fn sparse_moe(
         shared_weights.at("down_proj"),
         quantization,
         config.shared_expert_intermediate_size,
-        config.hidden_size,
+        hidden_size,
         mesh.tensor,
     )?;
     Ok(SparseMoe::fused_with_shared(

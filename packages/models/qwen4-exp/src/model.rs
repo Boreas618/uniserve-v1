@@ -4,7 +4,7 @@ use hlse::compute::collective;
 use hlse::context;
 use layers::nn::{
     Columns, DraftStep, Embedding, FUSED_SPAN, FUSED_STEP_TOKENS, Head, HyperConnection,
-    HyperStreams, Rotary, kv_split, ngram_context, sample, token_history,
+    HyperStreams, Rotary, ngram_context, sample, token_history,
 };
 use layers::ops::MATRICES;
 use layers::prelude::*;
@@ -132,14 +132,14 @@ impl Qwen4Exp {
         state: &mut Qwen4ExpState,
     ) -> Result<Tensor> {
         let tokens = hidden.len();
-        let streams = self.config.hc_count;
+        let streams = self.config.hyper.hc_count;
 
         // An appended context's past half is each entry's length.
         let columns = Columns::new(offsets, state.kv.split().0, tokens)?;
         let context = match self.layers.iter().any(DecoderLayer::has_ple) {
             true => {
                 let before =
-                    token_history(self.config.history(), self.config.eos_token_id as usize)?;
+                    token_history(self.config.ple.history(), self.config.eos_token_id as usize)?;
                 Some(ngram_context(ids, &before, &columns.entry, &columns.index)?)
             }
             false => None,
@@ -219,7 +219,10 @@ impl Model for Qwen4Exp {
                     quantization,
                     mesh,
                     (kind, ordinal, ple),
-                    (format!("layers.{index}.mlp.experts"), text.ring_capacity()),
+                    (
+                        format!("layers.{index}.mlp.experts"),
+                        text.indexer.ring_capacity(),
+                    ),
                 )
             })
             .collect::<Result<Vec<_>>>()?;
@@ -233,18 +236,12 @@ impl Model for Qwen4Exp {
         // The key/value heads a rank holds: its share, or the one head its consecutive ranks
         // share when the split exceeds them. The gated delta layers' state is the rank's share
         // of their heads; the PLE windows and the rings are every rank's whole.
-        let kv_heads = text.num_key_value_heads
-            / kv_split(
-                mesh.tensor,
-                text.num_attention_heads,
-                text.num_key_value_heads,
-            )?
-            .parts as usize;
+        let kv_heads = text.attention.kv_heads(mesh.tensor)?;
 
         // The drafter reads the model's embedding and head; it is loaded only when the
         // deployment drafts, its contexts declared whenever the checkpoint carries it.
         let drafts = checkpoint.drafts();
-        let drafter = text.mtp_num_hidden_layers > 0;
+        let drafter = text.mtp.enabled();
         let mtp = match drafts {
             0 => None,
             _ => Some(Mtp::open(&text, checkpoint, quantization, mesh, drafts)?),
@@ -256,7 +253,7 @@ impl Model for Qwen4Exp {
             hyper_connection_mixer: HyperConnection::new(
                 weights.at("hyper_connection_mixer"),
                 quantization,
-                (text.hidden_size, text.hc_count, text.hc_lowrank),
+                (text.hidden_size, text.hyper.hc_count, text.hyper.hc_lowrank),
                 text.rms_norm_eps,
                 false,
             )?,
