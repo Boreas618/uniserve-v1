@@ -795,3 +795,131 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
         make_run(20).key
     );
 }
+
+/// Chunked VMM step pages advance `Extent::step_end` and `Arena::classify_range` strictly with the
+/// mapped leading prefix, rejecting accesses into unmapped trailing chunks until mapped.
+#[test]
+fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
+    use proto::config::WriteProtection;
+
+    use super::StepLayout;
+
+    let chunk = super::super::layout::MAX_ALIGN;
+    let step_layout = StepLayout {
+        total_bytes: 4 * chunk,
+        chunk_lengths: vec![chunk; 4],
+        initial_chunks: Some(1),
+    };
+    let arena = Arena::meta_with_step_layout(
+        4,
+        chunk,
+        &step_layout,
+        ArenaProtection {
+            mode: WriteProtection::Always,
+            initial_rw_segments: None,
+            defer_shared_prefix: None,
+        },
+    )
+    .unwrap();
+
+    let step_start = arena.step_va_start();
+    let extent = arena.extent();
+    assert_eq!(extent.step_end(), step_start + chunk);
+    assert_eq!(arena.classify_range(step_start, chunk), Some(false));
+    assert_eq!(
+        arena.classify_range(step_start + chunk, chunk),
+        None,
+        "unmapped chunk 1 must be rejected"
+    );
+
+    // Demand-map up to 3 chunks: chunks 0..3 accessible, chunk 3 still refused.
+    assert!(arena.ensure_step_chunks(3, None).unwrap().is_none());
+    assert_eq!(extent.step_end(), step_start + 3 * chunk);
+    assert_eq!(arena.classify_range(step_start, 3 * chunk), Some(false));
+    assert_eq!(
+        arena.classify_range(step_start + 3 * chunk, chunk),
+        None,
+        "unmapped chunk 3 must remain rejected"
+    );
+
+    // Off-worker background handle maps remaining chunk 3 cleanly.
+    let handle = arena.step_grow_handle().unwrap();
+    let (mapped_now, _) = handle.map_to(4, None, true).unwrap();
+    assert_eq!(mapped_now, 1);
+    assert_eq!(handle.mapped_chunks(), 4);
+    assert_eq!(extent.step_end(), step_start + 4 * chunk);
+    assert_eq!(arena.classify_range(step_start, 4 * chunk), Some(false));
+    assert_eq!(arena.classify_range(step_start + 4 * chunk, 1), None);
+}
+
+/// `pre_reclaim_created_bytes` counts newly created `column == 0` segments plus ONLY `create: true`
+/// `local: true` `column == 1` step-page chunks, omitting existing shared KV segments and unmapped
+/// deferred step-page tail chunks.
+#[test]
+fn pre_reclaim_counts_only_initially_mapped_local_step_chunks() {
+    use platform::SegmentKind;
+
+    use super::split::pre_reclaim_created_bytes;
+    use crate::storage::exclusive::{CacheSegment, SegmentPart};
+    use crate::storage::pool::segments::PlaneSegment;
+
+    let kv_len = 64u64 << 20;
+    let step_len = 1474u64 << 20;
+    let parts = vec![
+        PlaneSegment {
+            segment: CacheSegment {
+                epoch: 1,
+                ordinal: 0,
+                units: 1,
+            },
+            create: true,
+            existing: true,
+        },
+        PlaneSegment {
+            segment: CacheSegment {
+                epoch: 2,
+                ordinal: 1,
+                units: 1,
+            },
+            create: true,
+            existing: false,
+        },
+    ];
+    let mut segment_parts = vec![
+        SegmentPart {
+            length: kv_len as usize,
+            column: 0,
+            segment: parts[0].segment,
+            create: true,
+            kind: SegmentKind::DualReadOnly,
+            local: false,
+        },
+        SegmentPart {
+            length: kv_len as usize,
+            column: 0,
+            segment: parts[1].segment,
+            create: true,
+            kind: SegmentKind::DualReadOnly,
+            local: false,
+        },
+    ];
+    for c in 0..16u32 {
+        segment_parts.push(SegmentPart {
+            length: step_len as usize,
+            column: 1,
+            segment: CacheSegment {
+                epoch: 2,
+                ordinal: c,
+                units: 1,
+            },
+            create: c == 0,
+            kind: SegmentKind::ReadWrite,
+            local: true,
+        });
+    }
+
+    assert_eq!(
+        pre_reclaim_created_bytes(&parts, &segment_parts),
+        kv_len + step_len
+    );
+}

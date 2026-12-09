@@ -542,3 +542,61 @@ fn segment_facts_drops_cache_lock_before_room_query_coalesces_devices_and_runs_c
     assert_eq!(first, expected);
     assert_eq!(second, expected);
 }
+
+/// `plan_step_chunks_to_map` preserves pre-cutover KV headroom during coexisting `settle_warm`,
+/// expands incrementally during coexisting drain `grow_round`, and maps all remaining chunks once
+/// the predecessor has retired (`elsewhere == 0`).
+#[test]
+fn plan_step_chunks_to_map_balances_cutover_prefix_and_precopy_headroom() {
+    let chunk = 1474u64 << 20;
+    let chunks = vec![chunk; 16];
+
+    // S7 coexisting warm settle (`~20.5 GiB` free, predecessor alive): expands 1 -> 4 chunks
+    // (32 slots = ~5.76 GiB), leaving >14 GiB of pre-cutover KV headroom.
+    let s7_room = Room {
+        quota: 20u64 << 30,
+        quota_deficit: 0,
+        free: 20u64 << 30,
+        elsewhere: 60u64 << 30,
+    };
+    assert_eq!(
+        segments::plan_step_chunks_to_map(1, &chunks, s7_room, true),
+        4
+    );
+
+    // Ultra-tight coexisting warm settle (`2 GiB` free): half-room cap (`1 GiB < 1.44 GiB`) keeps
+    // chunk 0 alone so KV gets the full `2 GiB`.
+    let tight_room = Room {
+        quota: 2u64 << 30,
+        quota_deficit: 0,
+        free: 2u64 << 30,
+        elsewhere: 80u64 << 30,
+    };
+    assert_eq!(
+        segments::plan_step_chunks_to_map(1, &chunks, tight_room, true),
+        1
+    );
+
+    // Coexisting post-cutover `grow_round` (`coexisting_warm = false`): interleaves at most 2
+    // step chunks per round with KV growth while the predecessor drains.
+    assert_eq!(
+        segments::plan_step_chunks_to_map(4, &chunks, s7_room, false),
+        6
+    );
+
+    // Predecessor retired (`elsewhere == 0`): maps all remaining fitting chunks at once.
+    let solo_room = Room {
+        quota: 40u64 << 30,
+        quota_deficit: 0,
+        free: 40u64 << 30,
+        elsewhere: 0,
+    };
+    assert_eq!(
+        segments::plan_step_chunks_to_map(4, &chunks, solo_room, true),
+        16
+    );
+    assert_eq!(
+        segments::plan_step_chunks_to_map(16, &chunks, solo_room, false),
+        16
+    );
+}

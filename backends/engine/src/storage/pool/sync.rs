@@ -91,6 +91,7 @@ impl KvStorage {
         let clears = self.config.layout.clears_placed_pages();
         let trace_issues = platform::trace::wants("issue");
         let trace_places = platform::trace::wants("place");
+        let mut max_overwritten_slot: u32 = 0;
 
         // Validate every page against its sub-arena's held extent and translate `page.offset`
         // into arena VA offsets before touching per-page state or device `PageTable` so any
@@ -168,6 +169,15 @@ impl KvStorage {
                 }
             }
 
+            if page.is_some()
+                && matches!(
+                    self.config.layout.classes[usize::from(entry.class)],
+                    layout::Class::Overwritten(_)
+                )
+            {
+                max_overwritten_slot = max_overwritten_slot.max(entry.slot);
+            }
+
             scratch.entries.push(TableEntry {
                 slot: entry.slot,
                 class: entry.class,
@@ -175,6 +185,13 @@ impl KvStorage {
                 page,
                 writable: entry.writable,
             });
+        }
+
+        // Demand-map any unmapped step-page chunks required by newly active overwritten request
+        // slots BEFORE mutating per-page state or device page tables. Pre-copy only places
+        // appended KV blocks (`max_overwritten_slot == 0`), so it never maps step chunks.
+        if max_overwritten_slot > 0 {
+            self.ensure_step_slots(max_overwritten_slot, stream)?;
         }
 
         if let Some(stream) = stream {

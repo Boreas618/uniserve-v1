@@ -741,14 +741,14 @@ impl ModelRunner {
 
 impl ModelRunner {
     /// The bounds every step of the runner is staged with ([`Column::Bound`]): the arena's held
-    /// extent now, then the first byte and the end of the mapped step pages its state's spare
+    /// extent now, then the first byte and the live mapped end of the step pages its state's spare
     /// pages lie in (none for a runner of no recurrent state, which keeps no spare page).
     fn bounds(&self) -> [u64; stage::BOUNDS] {
-        let (first, end) = self
-            .active
-            .state
-            .as_ref()
-            .map_or((0, 0), |state| state.steps);
+        let (first, end) = match self.active.state.as_ref() {
+            Some(state) if state.pages.is_some() => state.steps,
+            Some(state) => (state.steps.0, self.extent.step_end().min(state.steps.1)),
+            None => (0, 0),
+        };
         [self.extent.bytes(), first, end]
     }
 

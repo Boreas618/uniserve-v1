@@ -5,6 +5,7 @@
 //! released tail to return before unmapping physical memory.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,10 @@ struct Held {
     /// The arena's storage, which a lease keeps; `None` for an arena of no device, whose
     /// launches address nothing.
     storage: Option<Weak<Storage>>,
+    /// Exclusive arena byte offset up to which step-page chunks are currently mapped and zeroed.
+    /// Read lock-free by `ModelRunner::bounds` (`Column::Bound`) on every step so `prepare_inputs`
+    /// hardware-bounds-checks every spare page against live mapped VMM backing.
+    step_end: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -95,6 +100,7 @@ impl Extent {
             }),
             returned: Condvar::new(),
             storage: storage.map(Arc::downgrade),
+            step_end: AtomicU64::new(bytes),
         }))
     }
 
@@ -115,6 +121,16 @@ impl Extent {
     /// States that the `ImmutableArena` extent is `ro_bytes`.
     pub(crate) fn set_ro(&self, ro_bytes: u64) {
         self.ledger().ro_bytes = ro_bytes;
+    }
+
+    /// Exclusive arena byte offset up to which step-page chunks are currently mapped.
+    pub(crate) fn step_end(&self) -> u64 {
+        self.0.step_end.load(Ordering::Acquire)
+    }
+
+    /// Advances or initializes the mapped step-page exclusive byte end.
+    pub(crate) fn set_step_end(&self, step_end: u64) {
+        self.0.step_end.store(step_end, Ordering::Release);
     }
 
     /// A launch's lease of the region's held extent as it is now, `[0, bytes)` of the arena:
