@@ -622,14 +622,18 @@ impl Communicator {
     }
 
     /// Aborts the communicator locally without waiting on peers (used when another rank hit OOM
-    /// during collective initialization and all ranks retry with a fresh [`UniqueId`]).
+    /// during collective initialization or startup failed/cancelled before workers started).
+    ///
+    /// Always runs `ncclCommAbort` even when no accounting window can be opened so failed startup
+    /// paths never leak ~1.45 GiB NCCL communicator allocations in a resident host process.
     pub fn abort(mut self) -> Result<()> {
         if self.raw.is_null() {
             return Ok(());
         }
-        // Release private VMM symmetric buffers before entering the measurement window so their
-        // deferred teardown is flushed into the baseline before `ncclCommAbort`.
+        // Release private VMM symmetric buffers and flush their deferred teardown into the
+        // baseline before entering the measurement window and aborting the communicator.
         drop(self.symmetric.take());
+        let _ = crate::reclaim::flush();
         let api = api()?;
         let device = self.device();
         let prior = crate::private::process_bytes(device);
@@ -637,13 +641,16 @@ impl Communicator {
             device,
             crate::private::StorageTag::Process,
             prior,
-        )?;
+        )
+        .ok();
         let _guard = self.context.enter()?;
         let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
         // SAFETY: `raw` is consumed and never used again.
         let status = unsafe { (api.comm_abort)(raw) };
         let res = api.check_comm(status, "ncclCommAbort", raw);
-        let _ = window.settle_observed();
+        if let Some(window) = window {
+            let _ = window.settle_observed();
+        }
         res
     }
 }

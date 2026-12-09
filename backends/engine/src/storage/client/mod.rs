@@ -52,7 +52,7 @@ mod transport;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use anyhow::Context as _;
@@ -65,10 +65,7 @@ use storage::protocol::{ErrorKind, Request, Response, Sharing, UnitRun};
 use storage::runtime::{Open, Opened};
 use storage::{Claim, Client, Key, Location, Quota, Role, Scope, StorageTag, TensorRecord};
 
-use accounting::{
-    DeviceAccountingHub, NEXT_ACCOUNTING_TOKEN, ServingAccounting, ShadowAccounting,
-    SlotAccountingKind,
-};
+use accounting::{DeviceAccountingHub, ServingAccounting, ShadowAccounting, SlotAccountingKind};
 pub(crate) use accounting::{ReclaimGpuInfo, SlotAccountingGuard};
 use transport::{FullDuplex, unexpected_response};
 
@@ -431,33 +428,9 @@ impl StorageClient {
             gpu,
             total,
             client: dedicated,
+            active: AtomicBool::new(false),
         });
-        let token = NEXT_ACCOUNTING_TOKEN.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut slots = lock(&hub.slots);
-            if slots.iter().any(|(_, epoch, _)| *epoch == self.inner.epoch) {
-                return Ok(None);
-            }
-            slots.push((token, self.inner.epoch, backend));
-        }
-        {
-            let mut platform_guard = lock(&hub.platform_guard);
-            if platform_guard.is_none() {
-                let hub_backend: Arc<dyn StorageAccounting> =
-                    Arc::clone(&hub) as Arc<dyn StorageAccounting>;
-                match platform::private::register(device, hub_backend) {
-                    Ok(guard) => *platform_guard = Some(guard),
-                    Err(error) => {
-                        lock(&hub.slots).retain(|(t, _, _)| *t != token);
-                        return Err(error.into());
-                    }
-                }
-            }
-        }
-        Ok(Some(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
-            hub,
-            token,
-        })))
+        Ok(hub.register_slot(self.inner.epoch, backend)?)
     }
 
     /// Reports completion (or Transfer Server fallback) of a same-PID [`Event::LocalCopy`] task

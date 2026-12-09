@@ -37,10 +37,6 @@ use crate::{
 /// granule of current devices. The granularity depends on the team's devices, not on the size.
 pub(super) const NOMINAL_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum byte span unmapped or unbound per `enter_background()` + `driver_gate` hold (32 MiB),
-/// matching `memory/vmm` teardown chunking so foreground collectives interleave without stalls.
-const MULTICAST_CHUNK_BYTES: usize = 32 << 20;
-
 /// Cached per-device-set NVSwitch multicast probe outcomes, keyed by sorted CUDA device ordinals
 /// (`DeviceId.0`) and cleared on [`PrimaryContext::reset_all`].
 static MULTICAST_PROBED: LazyLock<Mutex<BTreeMap<Vec<i32>, bool>>> = LazyLock::new(|| {
@@ -112,26 +108,29 @@ fn batch_mc_layout(extents: &[usize], gran: usize) -> Result<(Vec<usize>, usize)
     Ok((offsets, total))
 }
 
-/// Splits `total_bytes` starting at `base` into granularity-aligned `(addr, bytes)` chunks capped
-/// at `max_chunk_bytes` (rounded down to a positive multiple of `granularity`).
-pub(super) fn chunk_byte_runs(
-    base: u64,
-    total_bytes: usize,
-    granularity: usize,
-    max_chunk_bytes: usize,
-) -> Vec<(u64, usize)> {
-    if total_bytes == 0 || granularity == 0 {
-        return Vec::new();
-    }
-    let step = (max_chunk_bytes / granularity).max(1) * granularity;
-    let mut runs = Vec::with_capacity(total_bytes.div_ceil(step));
-    let mut done = 0usize;
-    while done < total_bytes {
-        let len = (total_bytes - done).min(step);
-        runs.push((base + done as u64, len));
-        done += len;
-    }
-    runs
+/// Exact VMM / multicast teardown ranges matching CUDA 13 `cuda.h:12900,13046,14021` for one
+/// batched multicast object:
+/// - `mc_view`: single whole-object `(mc_base, total_bytes)` unmap matching `cuMemMap(offset=0)`;
+/// - `entries`: per-buffer `(mc_offset, bytes)` bind/unbind and whole-entry unicast unmap extent.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct BatchTeardownRanges {
+    mc_view: (u64, usize),
+    entries: Vec<(usize, usize)>,
+}
+
+#[cfg(test)]
+fn batch_teardown_ranges(
+    mc_base: u64,
+    extents: &[usize],
+    gran: usize,
+) -> Result<BatchTeardownRanges> {
+    let (offsets, total) = batch_mc_layout(extents, gran)?;
+    let entries = offsets.into_iter().zip(extents.iter().copied()).collect();
+    Ok(BatchTeardownRanges {
+        mc_view: (mc_base, total),
+        entries,
+    })
 }
 
 /// How a symmetric buffer's memory is filled once, when the buffer is made: the state a kernel's
@@ -238,45 +237,72 @@ struct DeviceSlice {
 /// Shared NVSwitch multicast object backing one or more granule-aligned [`MulticastBuffer`]
 /// slices created together by [`MulticastBuffer::create_batched`].
 ///
-/// Every referencing [`MulticastBuffer`] unmaps its own `[mc_base + mc_offset, bytes)` multicast
-/// sub-range and unbinds `[mc_offset, bytes)` on `reclaim::defer` before dropping its `Arc`. Once
-/// the final buffer finishes, this drop frees every device's reserved multicast VA range and
-/// releases `mc_handle`.
+/// CUDA 13 `cuMemMap` maps the entire multicast object at `offset = 0` for `total_bytes`, and
+/// `cuMemUnmap` forbids partial sub-range unmaps (`cuda.h:12900,13046`). Each referencing
+/// [`MulticastBuffer`] therefore unmaps only its own unicast slice and unbinds its exact
+/// `[mc_offset, bytes)` range before dropping its `Arc`; once the final buffer finishes,
+/// [`Self::teardown`] unmaps each device's whole `[mc_base, mc_base + total_bytes)` view, frees
+/// those VA reservations, and releases `mc_handle`.
 struct SharedMulticast {
     mc_handle: u64,
     total_bytes: usize,
     mc_views: Vec<(PrimaryContext, u64)>,
 }
 
-impl Drop for SharedMulticast {
-    fn drop(&mut self) {
+impl SharedMulticast {
+    /// Unmaps every device's whole `[mc_base, mc_base + total_bytes)` multicast mapping, frees
+    /// its VA reservation, and releases `mc_handle`. Idempotent once `mc_handle == 0`.
+    fn teardown(&mut self) -> Result<()> {
         if reclaim::discarding() || self.mc_handle == 0 {
-            return;
+            self.mc_handle = 0;
+            return Ok(());
         }
-        let Ok(driver) = driver() else {
-            return;
-        };
+        let mc_handle = std::mem::take(&mut self.mc_handle);
+        let total_bytes = self.total_bytes;
+        let driver = driver()?;
+        let mut result = Ok(());
         for (context, mc_base) in &self.mc_views {
             if *mc_base == 0 || reclaim::discarding() {
                 continue;
             }
-            let total_bytes = self.total_bytes;
-            let _ = in_context(context.raw(), |driver| {
-                let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
-                // SAFETY: every referencing `MulticastBuffer` unmapped its slice of
-                // `[mc_base, mc_base + total_bytes)` before dropping its `Arc<Self>`.
-                driver.check(
-                    unsafe { driver.mem_address_free(*mc_base, total_bytes) },
-                    "cuMemAddressFree",
-                )
+            let step = in_context(context.raw(), |driver| {
+                let mut local = Ok(());
+                {
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                    // SAFETY: `[mc_base, mc_base + total_bytes)` matches the single whole-object
+                    // `cuMemMap(mc_base, total_bytes, 0, mc_handle, 0)` in `create_batched`.
+                    local = local.and(driver.check(
+                        unsafe { driver.mem_unmap(*mc_base, total_bytes) },
+                        "cuMemUnmap",
+                    ));
+                }
+                if !reclaim::discarding() {
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    // SAFETY: `mc_base` was reserved for `total_bytes` and unmapped above.
+                    local = local.and(driver.check(
+                        unsafe { driver.mem_address_free(*mc_base, total_bytes) },
+                        "cuMemAddressFree",
+                    ));
+                }
+                local
             });
+            result = result.and(step);
+            std::thread::yield_now();
         }
         if !reclaim::discarding() {
             let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
             // SAFETY: every referencing `MulticastBuffer` unbound its range before dropping its
-            // `Arc<Self>`.
-            let _ = unsafe { driver.mem_release(self.mc_handle) };
+            // `Arc<Self>` and every multicast VA view was unmapped above.
+            result =
+                result.and(driver.check(unsafe { driver.mem_release(mc_handle) }, "cuMemRelease"));
         }
+        result
+    }
+}
+
+impl Drop for SharedMulticast {
+    fn drop(&mut self) {
+        let _ = self.teardown();
     }
 }
 
@@ -292,7 +318,6 @@ impl Drop for SharedMulticast {
 struct MulticastBuffer {
     shared: Option<Arc<SharedMulticast>>,
     mc_offset: usize,
-    granularity: usize,
     bytes: usize,
     /// The team range's base, `slices.len() * bytes` bytes, 0 until reserved.
     team: u64,
@@ -312,7 +337,6 @@ struct StagingEntry {
 /// [`Self::into_buffers`].
 struct StagingMulticast {
     mc_handle: u64,
-    granularity: usize,
     total_bytes: usize,
     num_devices: usize,
     mc_views: Vec<Option<(PrimaryContext, u64)>>,
@@ -341,7 +365,6 @@ impl StagingMulticast {
                 MulticastBuffer {
                     shared: Some(Arc::clone(&shared)),
                     mc_offset: entry.mc_offset,
-                    granularity: self.granularity,
                     bytes: entry.bytes,
                     team: entry.team,
                     slices: entry.slices,
@@ -359,61 +382,50 @@ impl Drop for StagingMulticast {
         let Ok(driver) = driver() else {
             return;
         };
-        let gran = self.granularity;
         let total_bytes = self.total_bytes;
         let mc_handle = self.mc_handle;
 
-        // 1. Unmap and free any already-mapped multicast views before unbinding physical memory.
+        // 1. Unmap and free any already-mapped whole-object multicast views (1:1 with `cuMemMap`)
+        //    before unbinding physical memory.
         for view in self.mc_views.iter().flatten() {
             let (context, mc_base) = view;
             let _ = in_context(context.raw(), |driver| {
-                for (addr, len) in
-                    chunk_byte_runs(*mc_base, total_bytes, gran, MULTICAST_CHUNK_BYTES)
                 {
                     let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                    // SAFETY: `[addr, addr + len)` was mapped in this staging batch.
-                    let _ = unsafe { driver.mem_unmap(addr, len) };
+                    // SAFETY: `[mc_base, mc_base + total_bytes)` matches one `cuMemMap` call.
+                    let _ = unsafe { driver.mem_unmap(*mc_base, total_bytes) };
                 }
-                let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
-                // SAFETY: `mc_base` was reserved for `total_bytes` in this staging batch.
-                let _ = unsafe { driver.mem_address_free(*mc_base, total_bytes) };
+                {
+                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    // SAFETY: `mc_base` was reserved for `total_bytes` in this staging batch.
+                    let _ = unsafe { driver.mem_address_free(*mc_base, total_bytes) };
+                }
                 Ok(())
             });
         }
 
-        // 2. Unmap unicast slices, unbind bound physical memory, release physical handles, and
-        //    free reserved team VA ranges.
+        // 2. Unmap unicast slices (1:1 with `cuMemMap`), unbind bound physical memory (1:1 with
+        //    `cuMulticastBindMem`), release physical handles, and free reserved team VA ranges.
         let entries = std::mem::take(&mut self.entries);
         for entry in &entries {
             for slice in &entry.slices {
                 let _ = in_context(slice.context.raw(), |driver| {
                     if slice.uc_addr != 0 {
-                        for (addr, len) in
-                            chunk_byte_runs(slice.uc_addr, entry.bytes, gran, MULTICAST_CHUNK_BYTES)
-                        {
-                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                            // SAFETY: `[addr, addr + len)` was mapped in this staging batch.
-                            let _ = unsafe { driver.mem_unmap(addr, len) };
-                        }
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                        // SAFETY: `[uc_addr, uc_addr + entry.bytes)` matches one `cuMemMap` call.
+                        let _ = unsafe { driver.mem_unmap(slice.uc_addr, entry.bytes) };
                     }
                     if driver.supports_multicast() {
-                        for (offset, len) in chunk_byte_runs(
-                            entry.mc_offset as u64,
-                            entry.bytes,
-                            gran,
-                            MULTICAST_CHUNK_BYTES,
-                        ) {
-                            let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
-                            // SAFETY: `[offset, offset + len)` was bound onto `mc_handle`.
-                            let _ = unsafe {
-                                driver.multicast_unbind(
-                                    mc_handle,
-                                    slice.dev_handle,
-                                    offset as usize,
-                                    len,
-                                )
-                            };
-                        }
+                        let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
+                        // SAFETY: `[entry.mc_offset, entry.bytes)` matches `cuMulticastBindMem`.
+                        let _ = unsafe {
+                            driver.multicast_unbind(
+                                mc_handle,
+                                slice.dev_handle,
+                                entry.mc_offset,
+                                entry.bytes,
+                            )
+                        };
                     }
                     let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                     // SAFETY: `slice.phys_handle` is owned exclusively by this staging entry.
@@ -543,7 +555,6 @@ impl MulticastBuffer {
         // allocations/mappings if a later step fails.
         let mut staging = StagingMulticast {
             mc_handle,
-            granularity: gran,
             total_bytes,
             num_devices: devices.len(),
             mc_views: vec![None; devices.len()],
@@ -646,7 +657,7 @@ impl MulticastBuffer {
             .collect();
 
         // Bind every entry's per-device physical allocation onto its sub-range `[mc_offset, bytes)`
-        // of the single shared multicast object.
+        // of the single shared multicast object (1:1 with `cuMulticastUnbind` per `cuda.h:14021`).
         for entry in &mut staging.entries {
             for (context, dev_handle, alloc_iter) in &mut per_device {
                 let (phys_handle, reservation) = alloc_iter
@@ -743,7 +754,9 @@ impl MulticastBuffer {
                         let (context, dev_handle, _) = &entry_plan[0].slices[rank];
                         let _guard = context.enter()?;
 
-                        // Map the shared multicast object once per device across `[0, total_bytes)`.
+                        // Map the shared multicast object once per device at offset 0 across
+                        // `[0, total_bytes)` (matching `SharedMulticast::teardown` and
+                        // `StagingMulticast::drop` 1:1 per CUDA 13 `cuda.h:12900,13046`).
                         let access = sys::CUmemAccessDesc::device(
                             *dev_handle,
                             sys::CU_MEM_ACCESS_FLAGS_PROT_READWRITE,
@@ -763,7 +776,8 @@ impl MulticastBuffer {
                         };
                         *mc_view_slot = Some((context.clone(), mc_addr.into_raw()));
 
-                        // Map each entry's unicast slice into its team range and fill it.
+                        // Map each entry's whole unicast physical allocation at offset 0 into its
+                        // team range (matching `MulticastBuffer::drop` 1:1) and fill it.
                         for (entry_idx, plan) in entry_plan.iter().enumerate() {
                             let phys_handle = plan.slices[rank].2;
                             let uc_addr = plan.team + (rank * plan.bytes) as u64;
@@ -822,7 +836,6 @@ impl Drop for MulticastBuffer {
         }
         let mc_handle = shared.mc_handle;
         let mc_offset = self.mc_offset;
-        let gran = self.granularity;
         let bytes = self.bytes;
         let team = self.team;
         let slices = std::mem::take(&mut self.slices);
@@ -833,65 +846,40 @@ impl Drop for MulticastBuffer {
             let driver = driver()?;
             let mut result = Ok(());
 
-            // Unmap this buffer's multicast/unicast slices and unbind its physical memory in
-            // bounded <= 32 MiB chunks through `enter_driver_op()` before releasing handles so
-            // foreground collectives interleave without blocking teardown on `BACKGROUND_LANE`.
+            // Unmap each device's whole unicast slice (1:1 with `cuMemMap` per `cuda.h:13046`),
+            // unbind this entry's exact `[mc_offset, bytes)` range (1:1 with `cuMulticastBindMem`
+            // per `cuda.h:14021`), and release its physical handle. The shared multicast object's
+            // whole-range `[mc_base, total_bytes)` mapping is unmapped once by `SharedMulticast`
+            // after the final referencing `MulticastBuffer` unbinds.
             for slice in &slices {
                 if reclaim::discarding() {
                     return result;
                 }
                 let step = in_context(slice.context.raw(), |driver| {
                     let mut local = Ok(());
-                    if slice.mc_addr != 0 {
-                        for (addr, len) in
-                            chunk_byte_runs(slice.mc_addr, bytes, gran, MULTICAST_CHUNK_BYTES)
-                        {
-                            if reclaim::discarding() {
-                                return local;
-                            }
-                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                            // SAFETY: `[addr, addr + len)` is this buffer's mapped chunk of the
-                            // shared multicast view.
-                            local = local.and(
-                                driver.check(unsafe { driver.mem_unmap(addr, len) }, "cuMemUnmap"),
-                            );
-                        }
-                    }
                     if slice.uc_addr != 0 {
-                        for (addr, len) in
-                            chunk_byte_runs(slice.uc_addr, bytes, gran, MULTICAST_CHUNK_BYTES)
-                        {
-                            if reclaim::discarding() {
-                                return local;
-                            }
-                            let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                            // SAFETY: `[addr, addr + len)` is a mapped chunk of `uc_addr`.
-                            local = local.and(
-                                driver.check(unsafe { driver.mem_unmap(addr, len) }, "cuMemUnmap"),
-                            );
-                        }
+                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                        // SAFETY: `[uc_addr, uc_addr + bytes)` matches the single whole-entry
+                        // `cuMemMap(uc_addr, bytes, 0, phys_handle, 0)` from `create_batched`.
+                        local = local.and(driver.check(
+                            unsafe { driver.mem_unmap(slice.uc_addr, bytes) },
+                            "cuMemUnmap",
+                        ));
                     }
-                    if driver.supports_multicast() {
-                        for (offset, len) in
-                            chunk_byte_runs(mc_offset as u64, bytes, gran, MULTICAST_CHUNK_BYTES)
-                        {
-                            if reclaim::discarding() {
-                                return local;
-                            }
-                            let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
-                            // SAFETY: `[offset, offset + len)` was bound onto `mc_handle`.
-                            local = local.and(driver.check(
-                                unsafe {
-                                    driver.multicast_unbind(
-                                        mc_handle,
-                                        slice.dev_handle,
-                                        offset as usize,
-                                        len,
-                                    )
-                                },
-                                "cuMulticastUnbind",
-                            ));
-                        }
+                    if driver.supports_multicast() && !reclaim::discarding() {
+                        let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
+                        // SAFETY: `[mc_offset, bytes)` matches `cuMulticastBindMem` 1:1.
+                        local = local.and(driver.check(
+                            unsafe {
+                                driver.multicast_unbind(
+                                    mc_handle,
+                                    slice.dev_handle,
+                                    mc_offset,
+                                    bytes,
+                                )
+                            },
+                            "cuMulticastUnbind",
+                        ));
                     }
                     if !reclaim::discarding() {
                         let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
@@ -904,6 +892,7 @@ impl Drop for MulticastBuffer {
                     local
                 });
                 result = result.and(step);
+                std::thread::yield_now();
             }
 
             if team != 0 && !reclaim::discarding() {
@@ -924,11 +913,13 @@ impl Drop for MulticastBuffer {
                 });
             }
 
-            // Drop `slices` (lowering `PrivateReservation`s after `cuMemRelease` completed) before
-            // dropping `shared` (which frees `mc_views` and releases `mc_handle` once the last
-            // slice referencing it has unmapped and unbound).
+            // Drop `slices` (lowering `PrivateReservation`s after `cuMemRelease` completed), then
+            // tear down `SharedMulticast` if this was the final buffer referencing it so any
+            // multicast `cuMemUnmap`/`cuMemAddressFree`/`cuMemRelease` failure surfaces here.
             drop(slices);
-            drop(shared);
+            if let Ok(mut shared) = Arc::try_unwrap(shared) {
+                result = result.and(shared.teardown());
+            }
             result
         });
     }
@@ -1831,8 +1822,9 @@ pub(super) fn map_and_grant_at(
     Ok(())
 }
 
-/// Maps `handle` at `addr` for `bytes` and grants the access of every descriptor in `access`;
-/// on failure nothing stays mapped and the caller still owns the reservation.
+/// Maps `handle` at `addr` for `bytes` (at `offset = 0`, matching CUDA 13 `cuda.h:12900`) and
+/// grants the access of every descriptor in `access`; on failure nothing stays mapped and the
+/// caller still owns the reservation.
 fn map_and_grant(
     driver: &Driver,
     addr: u64,
@@ -1861,21 +1853,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunk_byte_runs_partitions_large_buffers_on_granule_boundaries() {
+    fn batch_teardown_ranges_match_whole_mapping_and_whole_bind_contract() {
         let g = 2 << 20;
-        assert!(chunk_byte_runs(0x1000_0000, 0, g, MULTICAST_CHUNK_BYTES).is_empty());
+        let mc_base = 0x7000_0000_0000u64;
+        // Multi-entry batch including entries > 32 MiB; CUDA 13 requires whole-object `cuMemUnmap`
+        // for `SharedMulticast` and whole-entry `cuMemUnmap`/`cuMulticastUnbind` per buffer.
+        let extents = [54 << 20, 60 << 20, 4 << 20, 8 << 20];
+        let ranges = batch_teardown_ranges(mc_base, &extents, g).unwrap();
+        assert_eq!(ranges.mc_view, (mc_base, 126 << 20));
         assert_eq!(
-            chunk_byte_runs(0x1000_0000, 3 * g, g, MULTICAST_CHUNK_BYTES),
-            vec![(0x1000_0000, 3 * g)]
-        );
-        // 40 MiB split into 32 MiB + 8 MiB.
-        assert_eq!(
-            chunk_byte_runs(0x2000_0000, 20 * g, g, MULTICAST_CHUNK_BYTES),
+            ranges.entries,
             vec![
-                (0x2000_0000, 16 * g),
-                (0x2000_0000 + (16 * g) as u64, 4 * g)
+                (0, 54 << 20),
+                (54 << 20, 60 << 20),
+                (114 << 20, 4 << 20),
+                (118 << 20, 8 << 20),
             ]
         );
+        let total: usize = ranges.entries.iter().map(|&(_, bytes)| bytes).sum();
+        assert_eq!(total, ranges.mc_view.1);
     }
 
     #[test]
