@@ -2,8 +2,8 @@
 //!
 //! The pure `BufferPool` state machine lives in `hlse-core`. This
 //! module re-exports it, supplies [`limits`] from [`storage::ServerSettings`], records traces to
-//! disk ([`trace`]), and adapts the verification CLI ([`replay`], [`plane`], [`enumeration`]) onto
-//! the shared [`hlse_core::harness`].
+//! disk ([`trace`]), and adapts the verification CLI (`replay`, `plane`, `enumeration`) onto
+//! the shared `hlse_core::harness`.
 
 pub(crate) mod serde_image {
     use hlse_core::buffer_pool::{BufferPool, Output, Snapshot};

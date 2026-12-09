@@ -231,18 +231,32 @@ pub(crate) fn reexec() -> io::Error {
         Ok(image) => image,
         Err(error) => return error,
     };
-    let arguments = std::env::args_os()
+    let arguments = match std::env::args_os()
         .map(|argument| c_string(&argument))
-        .collect::<io::Result<Vec<_>>>();
-    let exec = match (arguments, environment()) {
-        (Ok(arguments), Ok(environment)) => Exec::new(arguments, environment),
-        (Err(error), _) | (_, Err(error)) => return error,
+        .collect::<io::Result<Vec<_>>>()
+    {
+        Ok(arguments) => arguments,
+        Err(error) => return error,
     };
+    let environment = match environment() {
+        Ok(environment) => environment,
+        Err(error) => return error,
+    };
+    let arg_ptrs: Vec<*const libc::c_char> = arguments
+        .iter()
+        .map(|string| string.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
+    let env_ptrs: Vec<*const libc::c_char> = environment
+        .iter()
+        .map(|string| string.as_ptr())
+        .chain(std::iter::once(std::ptr::null()))
+        .collect();
 
-    // SAFETY: the vectors are NUL-terminated arrays of pointers into C strings `exec` owns and
-    // keeps alive across the call; `fexecve` returns only when it fails, leaving the process as
-    // it was.
-    unsafe { libc::fexecve(image.as_raw_fd(), exec.arguments(), exec.environment()) };
+    // SAFETY: `arg_ptrs` and `env_ptrs` are NUL-terminated arrays pointing into `arguments` and
+    // `environment`, which remain alive on the stack across the call; `fexecve` returns only on
+    // error, leaving the process unchanged.
+    unsafe { libc::fexecve(image.as_raw_fd(), arg_ptrs.as_ptr(), env_ptrs.as_ptr()) };
     io::Error::last_os_error()
 }
 
@@ -335,49 +349,6 @@ fn c_string(text: &OsStr) -> io::Result<CString> {
             format!("{} holds a NUL byte", text.to_string_lossy()),
         )
     })
-}
-
-/// The argument and environment vectors of an exec, built before the fork: NUL-terminated
-/// arrays of pointers into the strings they own.
-struct Exec {
-    _strings: Vec<CString>,
-    arguments: Vec<*const libc::c_char>,
-    environment: Vec<*const libc::c_char>,
-}
-
-// SAFETY: the pointers point into the strings `Exec` owns, which nothing mutates; a forked child
-// reads them once, before it executes the image.
-unsafe impl Send for Exec {}
-// SAFETY: as above; the vectors are only read.
-unsafe impl Sync for Exec {}
-
-impl Exec {
-    fn new(arguments: Vec<CString>, environment: Vec<CString>) -> Self {
-        let pointers = |strings: &[CString]| {
-            strings
-                .iter()
-                .map(|string| string.as_ptr())
-                .chain(std::iter::once(std::ptr::null()))
-                .collect::<Vec<_>>()
-        };
-        let argument_pointers = pointers(&arguments);
-        let environment_pointers = pointers(&environment);
-        let mut strings = arguments;
-        strings.extend(environment);
-        Self {
-            _strings: strings,
-            arguments: argument_pointers,
-            environment: environment_pointers,
-        }
-    }
-
-    fn arguments(&self) -> *const *const libc::c_char {
-        self.arguments.as_ptr()
-    }
-
-    fn environment(&self) -> *const *const libc::c_char {
-        self.environment.as_ptr()
-    }
 }
 
 /// The children a server runs, and the executable it runs them from.

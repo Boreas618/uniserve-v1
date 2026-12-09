@@ -86,8 +86,8 @@ struct Storage {
 enum Reach {
     /// Device storage, as the GPU session's mapping of it states its range: copies lease it.
     Device(DeviceRange),
-    /// Host storage at this address of this process: the CPU copies through it.
-    Host(u64),
+    /// Host storage mapped in this process: CPU copies resolve checked pointers via `mapping`.
+    Host,
 }
 
 /// A place of an exposure in its peer's staging. Dropping it returns its bytes to the staging.
@@ -105,12 +105,18 @@ impl Place {
         self.storage.region.slice(self.offset, self.bytes)
     }
 
-    /// The place's first byte in this process, host storage of its chunk.
-    fn host_address(&self) -> Result<u64, String> {
-        match self.storage.reach {
-            Reach::Host(address) => Ok(address + self.offset),
-            Reach::Device(_) => Err("a device staging is copied by the GPU, not the CPU".into()),
+    /// Bounds-checked host pointer to the place's first `bytes` bytes in its chunk.
+    fn host_ptr(&self, bytes: u64, write: bool) -> Result<*mut u8, String> {
+        if !matches!(self.storage.reach, Reach::Host) {
+            return Err("a device staging is copied by the GPU, not the CPU".into());
         }
+        if bytes > self.bytes {
+            return Err(format!(
+                "a staging copy of {bytes} bytes exceeds its place of {} bytes",
+                self.bytes
+            ));
+        }
+        self.storage.mapping.host_ptr(self.offset, bytes, write)
     }
 
     /// A lease of the place's first `bytes` bytes, device storage of its chunk, which shares the
@@ -238,7 +244,11 @@ impl Staging {
         let region = register(self.transport, &mapping, hold.as_ref())?;
         let reach = match &hold {
             Some(hold) => Reach::Device(hold.session()?.device_range(&mapping)?),
-            None => Reach::Host(mapping.host_address()?),
+            None => {
+                // Fault and cache the host mapping before the staging chunk is published.
+                let _ = mapping.host_address()?;
+                Reach::Host
+            }
         };
         tracing::info!(
             ?end,
@@ -307,14 +317,21 @@ pub(super) fn copy(ranges: &[Range<'_>], places: &[Place], way: Way) -> Result<(
     let mut issued: Vec<Event<Recording>> = Vec::new();
     let copied = issue(ranges, places, way, &mut streams, &mut issued);
 
-    // Every copy issued completes before this returns, whether or not a later one failed: the
-    // ranges are the caller's, borrowed for the call alone.
+    // Every copy issued completes before this returns, whether or not an earlier copy or stream
+    // synchronization failed: `ranges` are borrowed for this call alone, so no stream may remain
+    // active after returning.
+    let mut sync_error = None;
     for (device, stream) in &streams {
-        stream
-            .synchronize()
-            .map_err(|error| format!("waiting for a staging copy on {device}: {error}"))?;
+        if let Err(error) = stream.synchronize()
+            && sync_error.is_none()
+        {
+            sync_error = Some(format!("waiting for a staging copy on {device}: {error}"));
+        }
     }
     drop(issued);
+    if let Some(error) = sync_error {
+        return Err(error);
+    }
     copied
 }
 
@@ -366,20 +383,22 @@ fn issue(
                 issued.push(submitted);
             }
             None => {
-                let first = range.mapped.host_address()? + range.offset;
                 let (destination, source) = match way {
-                    Way::Place => (place.host_address()?, first),
-                    Way::Land => (first, place.host_address()?),
+                    Way::Place => (
+                        place.host_ptr(place.bytes, true)?,
+                        range.mapped.host_ptr(range.offset, place.bytes, false)? as *const u8,
+                    ),
+                    Way::Land => (
+                        range.mapped.host_ptr(range.offset, place.bytes, true)?,
+                        place.host_ptr(place.bytes, false)? as *const u8,
+                    ),
                 };
-                // SAFETY: both ranges lie within host mappings of this process that outlive the
-                // copy (the range's allocation, and the place's storage), they do not overlap
-                // (distinct allocations), and no other access to either runs meanwhile, as above.
+                // SAFETY: `host_ptr` validated writable permissions and exact `[offset, offset + bytes)`
+                // bounds inside both host mappings, which outlive the copy; the mappings are
+                // distinct allocations (live storage vs peer staging) and cannot overlap; no other
+                // access runs concurrently.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        source as *const u8,
-                        destination as *mut u8,
-                        bytes,
-                    );
+                    std::ptr::copy_nonoverlapping(source, destination, bytes);
                 }
             }
         }

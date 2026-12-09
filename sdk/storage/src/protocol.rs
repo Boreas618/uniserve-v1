@@ -206,7 +206,7 @@ use crate::runtime::{Open, Opened};
 /// ([`Event::StorageReleased`]).
 ///
 /// In version 40 a quota states the room the stagings the Transfer Server keeps for the
-/// deployment's other hosts may still take on its GPU ([`Quota::transfer_staging`]). In version 41
+/// deployment's other hosts may still take on its GPU (`Quota::transfer_staging`). In version 41
 /// a borrow states the lent blocks' pages by their bytes ([`Lent::pages`]), which a page of an
 /// arena region needs, lying inside a unit. In version 42 a rank's place of an arena region states
 /// the ranges of the model's axes its pages hold, by which a handoff reshards an arena page between
