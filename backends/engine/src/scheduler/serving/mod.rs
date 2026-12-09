@@ -545,22 +545,32 @@ impl Scheduler {
             .map(|(function, positions)| (self.function_number(&function), positions))
     }
 
-    /// The prompt step `named` of request `id`, asked over `view`, ending at the request's reach
-    /// ([`Entry::reach`]) when it would cross it: the request's admission found the blocks of
-    /// every unbounded appended context cached up to there, but no snapshot of an overwritten
-    /// context (a recurrent state) or no blocks of a windowed context there, so it computes
-    /// those positions again for them alone. A step that ends at that block boundary commits the
-    /// snapshot and the windowed blocks there, where the cached blocks end, and every later
-    /// request whose prompt shares those positions starts from them rather than from the last
-    /// boundary a step happened to end at. The positions it computes are the same; only the step
-    /// boundary moves. A request that publishes nothing leaves nothing there, so its steps are
-    /// left as stated.
+    /// The prompt step `named` of request `id`, asked over `view`, ending at the nearest block
+    /// boundary where the commit must leave an overwritten snapshot or sliding-window blocks
+    /// rather than stepping past it:
     ///
-    /// A reach at the prompt's last block boundary inside the record is left alone: every block
-    /// of the prompt's own is cached there, so a snapshot there would serve only a later prompt
-    /// equal to this one through that boundary, and taking it would cost every such request one
-    /// more step (a prompt sent again computes at least its last position, and would compute it
-    /// in a step of its own).
+    /// 1. The request's reach ([`Entry::reach`]): admission found every unbounded appended
+    ///    context cached up to `reach`, yet no snapshot of an overwritten context (a recurrent
+    ///    state) or no blocks of a windowed context there. Whenever stepping straight to
+    ///    `view.prompt` would skip snapshotting `reach` (`view.prompt >= reach + block`) or pass
+    ///    the oldest windowed block still read at `reach`, ending at `reach` commits them where
+    ///    the cached blocks end so later prompts sharing that prefix start there. When a single
+    ///    step to `view.prompt` already lands its snapshot at `reach` and passes no window block
+    ///    read there (for example `reach == last` with `view.prompt % block != 0` and
+    ///    block-aligned windows), the step is left unsplit.
+    /// 2. The prompt's deepest reusable boundary `last = (view.prompt - 1) / block * block` for a
+    ///    fresh prompt (`entry.input.generated_token_ids.is_empty()`) whenever stepping straight
+    ///    to `view.prompt` would pass `last` (in particular, any multi-block prompt whose length
+    ///    is a multiple of `block`, where `last == view.prompt - block`): otherwise a single
+    ///    final step across `last` to `view.prompt` commits its snapshot at `view.prompt` (and
+    ///    passes the oldest windowed block read at `last`), leaving nothing at `last` that an
+    ///    identical reissue of the prompt can restore (since prefix matching stops strictly below
+    ///    `view.prompt`). Ending once at `last` publishes both `last` (for reissues) and
+    ///    `view.prompt` (for longer continuations on the following step).
+    ///
+    /// The positions computed are the same; only the step boundary moves. A request that
+    /// publishes nothing, or a model with neither overwritten nor windowed contexts, is left as
+    /// stated.
     fn end_at_reach(
         &self,
         id: RequestId,
@@ -571,14 +581,49 @@ impl Scheduler {
             return named;
         };
         let issued = view.computed.saturating_add(view.in_flight);
-        let reach = entry.binding.reach as usize;
-        let block = self.arenas.block_size.max(1);
-        let last = view.prompt.saturating_sub(1) / block * block;
-        if issued >= view.prompt || issued >= reach || reach >= last {
+        if issued >= view.prompt {
             return named;
         }
+        let has_overwritten = !self.arenas.overwritten.is_empty();
+        let has_windowed = self.arenas.windows.iter().any(|&w| w > 0);
+        if !has_overwritten && !has_windowed {
+            return named;
+        }
+        let block = self.arenas.block_size.max(1);
+        // Exact predicate matching `Contexts` (`commit_boundary` and `commit_passed`): whether a
+        // single step ending at `view.prompt` fails to preserve an overwritten snapshot at block
+        // boundary `at` or drops the oldest windowed block still read at `at`.
+        let passes_boundary = |at: usize| -> bool {
+            if at <= issued {
+                return false;
+            }
+            if has_overwritten && view.prompt >= at.saturating_add(block) {
+                return true;
+            }
+            self.arenas.windows.iter().copied().any(|w| {
+                if w == 0 {
+                    return false;
+                }
+                let oldest = at.saturating_sub(w) / block;
+                (oldest + 1).saturating_mul(block).saturating_add(w) <= view.prompt
+            })
+        };
+        let reach = entry.binding.reach as usize;
+        let last = view.prompt.saturating_sub(1) / block * block;
+        let stop_at_reach = passes_boundary(reach);
+        let stop_at_last =
+            entry.input.generated_token_ids.is_empty() && last > 0 && passes_boundary(last);
+        let stop = match (stop_at_reach, stop_at_last) {
+            (true, true) => Some(reach.min(last)),
+            (true, false) => Some(reach),
+            (false, true) => Some(last),
+            (false, false) => None,
+        };
+        let Some(stop) = stop else {
+            return named;
+        };
         let (function, positions) = named;
-        let until = u32::try_from(reach - issued).unwrap_or(u32::MAX);
+        let until = u32::try_from(stop - issued).unwrap_or(u32::MAX);
         (function, positions.min(until))
     }
 
