@@ -311,7 +311,6 @@ pub(crate) struct Publisher {
     storage: StorageLaunch,
     rank: u32,
     client: Option<Arc<StorageClient>>,
-    latest: Option<Key>,
     last_published_seq: u128,
 }
 
@@ -321,7 +320,6 @@ impl Publisher {
             storage,
             rank,
             client: None,
-            latest: None,
             last_published_seq: 0,
         }
     }
@@ -405,7 +403,6 @@ impl Publisher {
             vec![key],
             vec![at()],
         )?;
-        self.latest = Some(key);
         tracing::info!(
             epoch = self.storage.epoch,
             bytes = length,
@@ -452,15 +449,26 @@ impl Publisher {
             .nth(tensor.storage as usize)
             .context("the sanitizer reference's storage came with no descriptor")?;
         let mut bytes = vec![0_u8; tensor.bytes as usize];
-        std::fs::File::from(descriptor)
+        let read_result = std::fs::File::from(descriptor)
             .read_exact_at(&mut bytes, tensor.offset)
-            .context("reading the sanitizer reference from its host storage")?;
-        let own: Vec<Key> = self.latest.into_iter().collect();
-        client.retain(
-            "releasing the predecessor's sanitizer reference",
-            own,
-            vec![Location::Host { numa_node: None }],
-        )?;
+            .context("reading the sanitizer reference from its host storage");
+        // `client.get` retains `key` under this caller's `(scope, self.storage.epoch)`. When
+        // reading a predecessor epoch's reference, unretain ONLY that borrowed key so we neither
+        // pin the predecessor's 67 MiB host buffer past retirement nor wipe out a sibling
+        // replica's already-published reference for `self.storage.epoch`. When reading our own
+        // epoch (`epoch == self.storage.epoch`, e.g. multi-replica dedup or same-epoch `verify`),
+        // keep `key` retained.
+        if epoch != self.storage.epoch {
+            let unretain_result = client.unretain(
+                "releasing the predecessor's sanitizer reference",
+                vec![key],
+                vec![Location::Host { numa_node: None }],
+            );
+            read_result?;
+            unretain_result?;
+        } else {
+            read_result?;
+        }
         let published = decode_published(&bytes)?;
         Ok(Some(published))
     }

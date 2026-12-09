@@ -652,6 +652,16 @@ impl Sanitizer {
         })
     }
 
+    /// First rank this engine serves on the current host, matching the
+    /// `(SANITIZER_BASELINE_GROUP, first_rank)` Storage Server scope claimed at startup and opened
+    /// by the sanitizer worker session.
+    fn baseline_rank(&self) -> u32 {
+        crate::process::topology::ranks::members(&self.launch)
+            .ok()
+            .and_then(|members| members.first().map(|&(rank, ..)| rank))
+            .unwrap_or(0)
+    }
+
     /// Advances the core [`SanitizerMachine`] by one input and returns every output it emitted.
     fn step(&self, input: SanitizerInput) -> Vec<SanitizerOutput> {
         let mut state = service::lock(&self.core);
@@ -1009,9 +1019,19 @@ impl Sanitizer {
         // available; fail fast if zero real batches exist (never synthesize fallback tokens or
         // stall waiting on a placeholder source).
         let pinned_batch = if self.has_published() {
-            match published::Publisher::new(self.storage.clone(), 0).read(self.storage.epoch) {
+            match published::Publisher::new(self.storage.clone(), self.baseline_rank())
+                .read(self.storage.epoch)
+            {
                 Ok(Some(published)) => Some(published.batch),
-                Ok(None) | Err(_) => None,
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(
+                        epoch = self.storage.epoch,
+                        error = %format!("{error:#}"),
+                        "sanitizer could not read its own published Gen 0 reference before verify"
+                    );
+                    None
+                }
             }
         } else {
             None
@@ -1163,12 +1183,25 @@ impl Sanitizer {
         // Prefer the exact real `ReplayBatch` published by `predecessor`'s `GoldenRef` on this
         // host so `batch_digest` matches verbatim with zero waiting; otherwise fall back to any
         // cached real batches from the leader (never synthesizing tokens).
-        let batches = match published::Publisher::new(self.storage.clone(), 0).read(predecessor) {
+        let batches = match published::Publisher::new(self.storage.clone(), self.baseline_rank())
+            .read(predecessor)
+        {
             Ok(Some(published)) => vec![published.batch],
-            Ok(None) | Err(_) => replay::cap_fresh_batches(
+            Ok(None) => replay::cap_fresh_batches(
                 service::lock(&self.last_batches).clone(),
                 self.fresh_row_cap(),
             ),
+            Err(error) => {
+                tracing::warn!(
+                    predecessor,
+                    error = %format!("{error:#}"),
+                    "sanitizer could not read predecessor's published Gen 0 reference"
+                );
+                replay::cap_fresh_batches(
+                    service::lock(&self.last_batches).clone(),
+                    self.fresh_row_cap(),
+                )
+            }
         };
         if batches.is_empty() {
             self.complete_run(true, false, early);
