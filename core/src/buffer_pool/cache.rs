@@ -1262,6 +1262,7 @@ impl BufferPool {
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).topology.sessions == old(self).topology.sessions,
             final(self).workload.groups == old(self).workload.groups,
     {
         let cidx = match self.store.cache_find(key) {
@@ -1536,6 +1537,7 @@ impl BufferPool {
                 && self.store.valid(bid).meets(memory)
                 && self.topology.visible(maker, client)
                 && !self.block_in_foreign_dual_mutable(client, bid)
+                && !self.block_in_closed_region(bid)
             {
                 proof {
                     self.store.cache.lemma_wf_lens();

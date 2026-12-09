@@ -1765,3 +1765,255 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
     assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
     assert_eq!(fixture.pool.running_reach(UNITS), 0);
 }
+
+/// Closing a 50,000-block device region via [`BufferPool::end_budgeted`] processes strictly at
+/// most `budget` blocks inline, immediately hides all remaining closed-region blocks from
+/// sibling-session `Pin` and `List` in the same device memory, interleaves sibling `Grow`/`Commit`
+/// cleanly across bounded `step_maintenance` waves, refuses snapshots while mid-drain, and
+/// converges to a verified, snapshottable, format-17 post-drain state.
+#[test]
+fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preserves_invariants() {
+    let key_u32 = |n: u32| -> Key {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_le_bytes());
+        bytes[4] = 0x5B;
+        Key(bytes)
+    };
+
+    const TOTAL_BLOCKS: u32 = 50_000;
+    const BUDGET: usize = 256;
+
+    let mut fixture = Fixture::built(PART, PART, TOTAL_BLOCKS + 64, 8);
+    fixture.attach(1, PREFILL);
+
+    // Populate 50,000 cached paged device blocks in session 1's `UNITS` region.
+    let mut next_pos = 0u32;
+    let mut stamp = 1u64;
+    while next_pos < TOTAL_BLOCKS {
+        let batch_end = (next_pos + 1_000).min(TOTAL_BLOCKS);
+        fixture.number += 1;
+        let grow_id = RequestId(fixture.number);
+        fixture.pool.take(
+            QUEUE,
+            grow_id,
+            Request::Grow {
+                group: PREFILL,
+                stamp,
+                items: vec![(OwnerId(1), vec![(KV, batch_end)])],
+            },
+        );
+        fixture.carry_out();
+        assert!(matches!(
+            fixture.response(grow_id),
+            Some(Completion::Place { .. })
+        ));
+        for pos in next_pos..batch_end {
+            fixture.number += 1;
+            let cid = RequestId(fixture.number);
+            fixture.pool.take(
+                QUEUE,
+                cid,
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: KV,
+                    at: pos,
+                    key: key_u32(pos + 1),
+                    tokens: 64,
+                    after: Vec::new(),
+                },
+            );
+            fixture.carry_out();
+            assert_eq!(fixture.response(cid), Some(Completion::Committed));
+        }
+        next_pos = batch_end;
+        stamp += 1;
+    }
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+
+    // Open sibling session 2 on its own device arena in the same device memory (memory bit 0)
+    // and identical KV representation, modeling a newly switched epoch coexisting during old-epoch
+    // exit.
+    fixture.pool.grant(9, 0, 1 << 20);
+    fixture.pool.grant(10, 0, 1 << 20);
+    let epoch2_kv =
+        fixture
+            .pool
+            .open_region("epoch2_kv", Medium::Device, 9, (PAGE, PAGE), (0, 16, 16));
+    let epoch2_slots =
+        fixture
+            .pool
+            .open_region("epoch2_slots", Medium::Device, 10, (8, 8), (1, 4, 5));
+    let sibling_client: u32 = 2;
+    let sibling_q: QueueId = (sibling_client, 0);
+    let sibling_regions = vec![vec![epoch2_kv], Vec::new(), vec![5, 6], vec![5]];
+    fixture.pool.open(
+        sibling_client,
+        2,
+        false,
+        classes(),
+        vec![(PREFILL, group(0, epoch2_slots, sibling_regions, PART))],
+    );
+    fixture.arena(sibling_q, epoch2_kv, 15);
+
+    // Close session 1 with bounded budget=256: must return immediately after one bounded slice,
+    // keeping 50,000 - 256 blocks queued in maintenance.
+    fixture.pool.end_budgeted(SERVING, BUDGET);
+    while fixture.pool.next_asked().is_some() {}
+    assert!(
+        fixture.pool.has_pending_maintenance(),
+        "50,000-block end_budgeted(256) must yield remainder to bounded maintenance"
+    );
+    assert!(
+        fixture.pool.snapshot().is_err(),
+        "snapshot must remain refused while closed-region drain is pending"
+    );
+    assert_eq!(
+        fixture.pool.holdings()[0].1.len(),
+        TOTAL_BLOCKS as usize - BUDGET,
+        "end_budgeted(256) must evict strictly one bounded wave inline"
+    );
+
+    // Immediate foreground invisibility: while 49,744 closed-region blocks still reside in the
+    // cache awaiting drain, sibling session 2 on the same device memory must observe zero hits
+    // from `Pin` and zero entries from `List`.
+    let mut sreq = 1u64;
+    let mut s_next = || {
+        let id = RequestId(sreq);
+        sreq += 1;
+        id
+    };
+    let attach_id = s_next();
+    fixture.pool.take(
+        sibling_q,
+        attach_id,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: PREFILL,
+        },
+    );
+    let attach_res = fixture.pool.next_completion();
+    assert!(
+        matches!(
+            attach_res,
+            Some((q, id, Completion::Attached { .. })) if q == sibling_q && id == attach_id
+        ),
+        "expected sibling Attached completion, got {attach_res:?}"
+    );
+    let pin_id = s_next();
+    fixture.pool.take(
+        sibling_q,
+        pin_id,
+        Request::Pin {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            keys: vec![key_u32(1_000), key_u32(25_000), key_u32(TOTAL_BLOCKS)],
+        },
+    );
+    match fixture.pool.next_completion() {
+        Some((q, id, Completion::Pinned { blocks, .. })) if q == sibling_q && id == pin_id => {
+            assert!(
+                blocks.is_empty(),
+                "closed-region blocks must be immediately invisible to sibling Pin: {blocks:?}"
+            );
+        }
+        other => panic!("expected empty Pinned completion, got {other:?}"),
+    }
+    let list_id = s_next();
+    fixture.pool.take(sibling_q, list_id, Request::List);
+    match fixture.pool.next_completion() {
+        Some((q, id, Completion::Listing { keys })) if q == sibling_q && id == list_id => {
+            assert!(
+                keys.is_empty(),
+                "closed-region blocks must be immediately invisible to sibling List, got {}",
+                keys.len()
+            );
+        }
+        other => panic!("expected empty Listing completion, got {other:?}"),
+    }
+
+    // Interleave sibling Grow + Commit + Pin on `epoch2_kv` mid-drain.
+    let sibling_key = key_u32(900_001);
+    let grow_id = s_next();
+    fixture.pool.take(
+        sibling_q,
+        grow_id,
+        Request::Grow {
+            group: PREFILL,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, 1)])],
+        },
+    );
+    fixture.carry_out();
+    let grow_res = fixture.pool.next_completion();
+    assert!(
+        matches!(
+            grow_res,
+            Some((q, id, Completion::Place { .. })) if q == sibling_q && id == grow_id
+        ),
+        "expected sibling Place completion, got {grow_res:?}"
+    );
+    let commit_id = s_next();
+    fixture.pool.take(
+        sibling_q,
+        commit_id,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            key: sibling_key,
+            tokens: 64,
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        fixture.pool.next_completion(),
+        Some((sibling_q, commit_id, Completion::Committed))
+    );
+    let detach_id = s_next();
+    fixture.pool.take(
+        sibling_q,
+        detach_id,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(
+        fixture.pool.next_completion(),
+        Some((sibling_q, detach_id, Completion::Done))
+    );
+
+    // Drain remaining 49,744 blocks in bounded waves of 256, verifying exact wave count and
+    // checking full invariants mid-drain and at completion.
+    let mut waves = 0usize;
+    while fixture.pool.step_maintenance(BUDGET) {
+        while fixture.pool.next_asked().is_some() {}
+        waves += 1;
+        if waves == 1 || waves == 100 {
+            assert!(fixture.pool.check().is_ok());
+        }
+        assert!(waves <= 220, "bounded close drain failed to converge");
+    }
+    while fixture.pool.next_asked().is_some() {}
+    // 50,000 - 256 = 49,744 remaining -> 194 full waves returning `true`, plus the final wave
+    // returning `false` (195 waves total).
+    assert_eq!(waves, 194, "expected exact 256-entry bounded wave cadence");
+    assert!(!fixture.pool.has_pending_maintenance());
+    assert!(fixture.pool.check().is_ok());
+
+    // Only sibling session 2's committed block remains cached, and snapshot/resume succeeds under
+    // unchanged wire format 17.
+    assert_eq!(fixture.pool.holdings()[0].1, vec![sibling_key]);
+    assert_eq!(
+        crate::buffer_pool::FORMATS,
+        crate::storage::Versions::new(17, 17)
+    );
+    let snap = fixture
+        .pool
+        .snapshot()
+        .expect("snapshot must succeed after bounded drain completes");
+    let (restored, _) = BufferPool::resume(snap).expect("resume after bounded drain must succeed");
+    assert!(restored.check().is_ok());
+    assert_eq!(restored.holdings()[0].1, vec![sibling_key]);
+}

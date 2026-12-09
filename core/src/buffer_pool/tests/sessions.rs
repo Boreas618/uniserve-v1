@@ -6823,3 +6823,376 @@ fn dual_arena_freed_retry_unpublished_is_bounded_and_defers_to_pending_migrate()
     }
     assert!(pool.check().is_ok());
 }
+
+/// Bounded close of an epoch with dual-arena `(kv_rw, kv_ro)` preserves all blocks published to
+/// shared `kv_ro`, immediately hides unpublished blocks in closed `kv_rw` (including skipping
+/// stale `unpublished` publish retries sourced from closed `kv_rw`), drains `kv_rw` across
+/// bounded `step_maintenance` waves while retiring its ledger cleanly, and drains stale closed
+/// blocks before reopening a region of the same name via `admit`.
+#[test]
+fn bounded_end_dual_arena_preserves_published_ro_hides_unpublished_rw_and_drains_on_reopen() {
+    let key_u32 = |n: u32| -> Key {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&n.to_le_bytes());
+        bytes[4] = 0xD2;
+        Key(bytes)
+    };
+
+    const TOTAL_RW: u32 = 600;
+    const PUBLISHED_RO: u32 = 20;
+    const BUDGET: usize = 64;
+
+    let (mut pool, rw_num, ro_num) = dual_arena_pool(TOTAL_RW, PUBLISHED_RO, 16, false);
+    let q1 = (SERVING, 0);
+    let mut req: u64 = 10;
+    let mut next_req = || {
+        let id = RequestId(req);
+        req += 1;
+        id
+    };
+
+    // Populate 600 blocks in session 1's `kv_rw`.
+    pool.take(
+        q1,
+        next_req(),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q1,
+        next_req(),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(KV, TOTAL_RW)])],
+        },
+    );
+    let grow_alloc = next_allocate(&mut pool).expect("grow asks 600 pages in rw");
+    let rw_offsets: Vec<Option<u64>> = (0..TOTAL_RW).map(|i| Some(u64::from(i) * PAGE)).collect();
+    crate::machine::Machine::take(&mut pool, grow_alloc.answer(rw_offsets));
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Commit first 20 blocks -> publish all 20 into `ro`.
+    for i in 0..PUBLISHED_RO {
+        pool.take(
+            q1,
+            next_req(),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: i,
+                key: key_u32(i + 1),
+                tokens: 16,
+                after: Vec::new(),
+            },
+        );
+        let _ = pool.next_completion();
+        let pub_alloc = next_allocate(&mut pool).expect("ro publish allocate");
+        crate::machine::Machine::take(&mut pool, pub_alloc.answer(vec![Some(u64::from(i) * PAGE)]));
+        let mut mv = None;
+        while let Some(out) = pool.next_asked() {
+            if let Output::Move(m) = out {
+                mv = Some(m);
+            }
+        }
+        crate::machine::Machine::take(&mut pool, mv.expect("publish move").finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+    }
+
+    // Commit remaining 580 blocks while `ro` is full -> they remain in `kv_rw` and park in
+    // `unpublished`.
+    for i in PUBLISHED_RO..TOTAL_RW {
+        pool.take(
+            q1,
+            next_req(),
+            Request::Commit {
+                owner: OwnerId(1),
+                class: KV,
+                at: i,
+                key: key_u32(i + 1),
+                tokens: 16,
+                after: Vec::new(),
+            },
+        );
+        let _ = pool.next_completion();
+        while let Some(out) = pool.next_asked() {
+            if let Output::Allocate(a) = out {
+                let n = a.demands().len();
+                crate::machine::Machine::take(&mut pool, a.answer(vec![None; n]));
+            }
+        }
+    }
+    pool.take(
+        q1,
+        next_req(),
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    // Open session 2 sharing `kv-ro` with its own private `kv-rw-2`.
+    let mut layout2 = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+    layout2.epoch = 2;
+    layout2.regions[0].name = "kv-rw-2".into();
+    layout2.regions[0].space = "kv-rw-2".into();
+    layout2.regions[0].reserved = 0;
+    layout2.regions[0].units = 0;
+    layout2.regions[0].limit = 256;
+    let mut ro2 = layout2.regions[0].clone();
+    ro2.name = "kv-ro".into();
+    ro2.space = "kv-ro".into();
+    ro2.reserved = 0;
+    ro2.units = 0;
+    ro2.limit = TOTAL_RW + PUBLISHED_RO + 16;
+    let ro2_idx = layout2.regions.len() as u8;
+    layout2.regions.push(ro2);
+    layout2.groups[0].regions[0].push(ro2_idx);
+    let opened2 = pool.admit(2, &layout2).expect("session 2 admits");
+    let rw2_num = opened2[0].0;
+    assert_eq!(opened2[usize::from(ro2_idx)].0, ro_num);
+    assert_ne!(rw2_num, rw_num);
+
+    // Session 2 takes over `kv-ro` lease and resizes `kv-rw-2`.
+    let q2 = (2u32, 0u16);
+    let mut req2: u64 = 1;
+    let mut next_req2 = || {
+        let id = RequestId(req2);
+        req2 += 1;
+        id
+    };
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Lease {
+            arena: u32::from(ro_num),
+        },
+    );
+    assert_eq!(pool.next_completion().map(|c| c.2), Some(Completion::Done));
+    while pool.next_asked().is_some() {}
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Resize {
+            arena: u32::from(rw2_num),
+            bytes: 200 * PAGE,
+        },
+    );
+    assert_eq!(
+        pool.next_completion().map(|c| c.2),
+        Some(Completion::Resized { bytes: 200 * PAGE })
+    );
+    while pool.next_asked().is_some() {}
+
+    // Close session 1 with bounded budget=64 -> must yield remainder of `kv_rw` to maintenance,
+    // preserve all 20 published `kv-ro` blocks, and hide all unpublished `kv_rw` blocks immediately.
+    pool.end_budgeted(SERVING, BUDGET);
+    while pool.next_asked().is_some() {}
+    assert!(pool.has_pending_maintenance());
+    assert!(pool.check().is_ok());
+
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    let ro_keys: Vec<Key> = (1..=PUBLISHED_RO).map(key_u32).collect();
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Pin {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            keys: ro_keys,
+        },
+    );
+    match pool.next_completion() {
+        Some((q, _, Completion::Pinned { blocks, .. })) if q == q2 => {
+            assert_eq!(
+                blocks.len(),
+                PUBLISHED_RO as usize,
+                "all 20 published kv_ro blocks must stay immediately pinnable"
+            );
+        }
+        other => panic!("expected 20 pinned ro blocks, got {other:?}"),
+    }
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Pin {
+            owner: OwnerId(1),
+            class: KV,
+            at: PUBLISHED_RO,
+            keys: vec![key_u32(PUBLISHED_RO + 100), key_u32(TOTAL_RW)],
+        },
+    );
+    match pool.next_completion() {
+        Some((q, _, Completion::Pinned { blocks, .. })) if q == q2 => {
+            assert!(
+                blocks.is_empty(),
+                "unpublished blocks in closed kv_rw must be immediately invisible"
+            );
+        }
+        other => panic!("expected 0 pinned rw blocks, got {other:?}"),
+    }
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    let _ = pool.next_completion();
+
+    // Evict 1 block from `ro` mid-drain -> `Effect::Freed` runs `retry_unpublished(ro)` which must
+    // drop stale unpublished items from closed `kv_rw` instead of emitting stale `ro` allocates.
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Evict {
+            keys: vec![key_u32(1)],
+        },
+    );
+    let _ = pool.next_completion();
+    while let Some(out) = pool.next_asked() {
+        assert!(
+            !matches!(out, Output::Allocate(ref a) if a.arena() == Some(u32::from(ro_num))),
+            "stale unpublished items from closed kv_rw must not trigger ro Allocate: {out:?}"
+        );
+    }
+
+    // Drain remaining `kv_rw` blocks via bounded `step_maintenance`.
+    let mut waves = 0usize;
+    while pool.step_maintenance(BUDGET) {
+        while pool.next_asked().is_some() {}
+        waves += 1;
+        assert!(waves < 32);
+    }
+    while pool.next_asked().is_some() {}
+    assert!(!pool.has_pending_maintenance());
+    assert!(pool.check().is_ok());
+    assert_eq!(
+        pool.holdings()[0].1.len(),
+        (PUBLISHED_RO - 1) as usize,
+        "only the 19 surviving kv_ro blocks should remain after kv_rw finishes draining"
+    );
+
+    // Populate 180 unpublished blocks in session 2's `kv-rw-2`, close with budget=32 so `kv-rw-2`
+    // is mid-drain, then immediately reopen a session 3 naming `"kv-rw-2"` by the same name:
+    // `admit` must drain stale closed blocks before reopening so zero stale blocks resurrect.
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(2), vec![(KV, 180)])],
+        },
+    );
+    let grow2 = next_allocate(&mut pool).expect("grow asks 180 pages in rw2");
+    let rw2_offsets: Vec<Option<u64>> = (0..180u32).map(|i| Some(u64::from(i) * PAGE)).collect();
+    crate::machine::Machine::take(&mut pool, grow2.answer(rw2_offsets));
+    let _ = pool.next_completion();
+    for i in 0..180u32 {
+        pool.take(
+            q2,
+            next_req2(),
+            Request::Commit {
+                owner: OwnerId(2),
+                class: KV,
+                at: i,
+                key: key_u32(10_000 + i),
+                tokens: 16,
+                after: Vec::new(),
+            },
+        );
+        let _ = pool.next_completion();
+        while let Some(out) = pool.next_asked() {
+            if let Output::Allocate(a) = out {
+                let n = a.demands().len();
+                crate::machine::Machine::take(&mut pool, a.answer(vec![None; n]));
+            }
+        }
+    }
+    pool.take(
+        q2,
+        next_req2(),
+        Request::Detach {
+            owner: OwnerId(2),
+            after: Vec::new(),
+        },
+    );
+    let _ = pool.next_completion();
+    while pool.next_asked().is_some() {}
+
+    pool.end_budgeted(2, 32);
+    while pool.next_asked().is_some() {}
+    assert!(pool.has_pending_maintenance());
+
+    // Reopen `"kv-rw-2"` by the same name in session 3 while its close drain is still queued.
+    let mut layout3 = layout2;
+    layout3.epoch = 3;
+    let opened3 = pool
+        .admit(3, &layout3)
+        .expect("reopening mid-drain region by name must drain and admit cleanly");
+    assert_eq!(opened3[0].0, rw2_num);
+    assert!(!pool.has_pending_maintenance());
+    assert!(pool.check().is_ok());
+
+    let q3 = (3u32, 0u16);
+    pool.take(
+        q3,
+        RequestId(1),
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = pool.next_completion();
+    pool.take(
+        q3,
+        RequestId(2),
+        Request::Pin {
+            owner: OwnerId(1),
+            class: KV,
+            at: 0,
+            keys: vec![key_u32(10_100), key_u32(10_179)],
+        },
+    );
+    match pool.next_completion() {
+        Some((q, _, Completion::Pinned { blocks, .. })) if q == q3 => {
+            assert!(
+                blocks.is_empty(),
+                "reopening a mid-drain region by name must never resurrect stale blocks"
+            );
+        }
+        other => panic!("expected empty Pinned completion, got {other:?}"),
+    }
+    while pool.next_asked().is_some() {}
+    let snap = pool
+        .snapshot()
+        .expect("snapshot after reopen drain succeeds");
+    let (restored, _) = BufferPool::resume(snap).expect("resume succeeds");
+    assert!(restored.check().is_ok());
+}

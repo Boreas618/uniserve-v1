@@ -257,6 +257,49 @@ impl BlockStore {
         }
     }
 
+    /// Number of keys currently indexed under non-paged region `region` in O(1).
+    pub(crate) fn non_paged_region_len(&self, region: u8) -> usize
+        requires
+            non_paged_keys_wf(self.non_paged_keys),
+    {
+        proof {
+            reveal(non_paged_keys_wf);
+        }
+        match self.non_paged_keys.find(&region) {
+            Some(idx) => {
+                proof {
+                    self.non_paged_keys.lemma_map_view_at(idx as int);
+                }
+                self.non_paged_keys.val_at(idx).len()
+            }
+            None => 0,
+        }
+    }
+
+    /// Returns the `index`-th key currently indexed under non-paged region `region` in O(1),
+    /// or `None` when `index` reaches past the end.
+    pub(crate) fn non_paged_key_at(&self, region: u8, index: usize) -> Option<Key>
+        requires
+            non_paged_keys_wf(self.non_paged_keys),
+    {
+        proof {
+            reveal(non_paged_keys_wf);
+        }
+        let idx = match self.non_paged_keys.find(&region) {
+            Some(i) => i,
+            None => return None,
+        };
+        proof {
+            self.non_paged_keys.lemma_map_view_at(idx as int);
+        }
+        let inner = self.non_paged_keys.val_at(idx);
+        if index < inner.len() {
+            Some(*inner.key_at(index))
+        } else {
+            None
+        }
+    }
+
     /// Snapshots all keys indexed under non-paged region `region` in O(|entries_in_region|).
     pub(crate) fn non_paged_keys_of(&self, region: u8) -> Vec<Key>
         requires

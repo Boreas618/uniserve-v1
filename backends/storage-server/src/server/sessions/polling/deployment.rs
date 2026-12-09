@@ -1646,7 +1646,11 @@ impl Deployment {
         // What the pool produced goes out first: the session's own
         // completions leave with its queue pairs, the others' are kept.
         let mut notices = self.deliver(deployment);
-        self.pool.end(client);
+        if self.watch.watching() {
+            self.pool.end(client);
+        } else {
+            self.pool.end_budgeted(client, MAINTENANCE_BUDGET_PER_TURN);
+        }
         self.watch.acted(deployment, || Input::Close(client));
         self.queues.retain(|queue, _| queue.0 != client);
         // The questions the pool asked the session's allocators as it closed are held with the
@@ -1676,7 +1680,12 @@ impl Deployment {
         let Some(number) = self.pool.region_number(region) else {
             return true;
         };
-        let retired = self.pool.retire_region(number);
+        let retired = if self.watch.watching() {
+            self.pool.retire_region(number)
+        } else {
+            self.pool
+                .retire_region_budgeted(number, MAINTENANCE_BUDGET_PER_TURN)
+        };
         self.watch
             .acted(deployment, || Input::RetireRegion(region.to_owned()));
         // Evictions in a device arena would ask its allocator; a host region's give back units.
@@ -1732,7 +1741,12 @@ impl Deployment {
         let Some(number) = self.pool.region_number(region) else {
             return (true, true);
         };
-        let (retired, unnamed) = self.pool.detach_host(client, number);
+        let (retired, unnamed) = if self.watch.watching() {
+            self.pool.detach_host(client, number)
+        } else {
+            self.pool
+                .detach_host_budgeted(client, number, MAINTENANCE_BUDGET_PER_TURN)
+        };
         self.watch
             .acted(deployment, || Input::DetachHost(client, region.to_owned()));
         self.deliver(deployment);
