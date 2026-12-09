@@ -1171,10 +1171,26 @@ impl Client {
         }
     }
 
-    /// See [`Request::AttachHost`]: attach a temporary switch host region to the open session.
+    /// See [`Request::AttachHost`]: attach a temporary switch host region to the open session,
+    /// returning `(region, active_units)`.
     pub fn attach_host(&mut self, attach: crate::runtime::HostAttachment) -> Result<(u8, u32)> {
+        let (region, units, _) = self.attach_host_with_limit(attach)?;
+        Ok((region, units))
+    }
+
+    /// See [`Request::AttachHost`]: attach a temporary switch host region to the open session,
+    /// returning `(region, active_units, limit_units)` where `limit_units` is the Storage Server's
+    /// authoritative host-part unit ceiling (`0` if omitted by an older server).
+    pub fn attach_host_with_limit(
+        &mut self,
+        attach: crate::runtime::HostAttachment,
+    ) -> Result<(u8, u32, u32)> {
         match self.request(&Request::AttachHost(attach), &[])?.0 {
-            Response::HostAttached { region, units } => Ok((region, units)),
+            Response::HostAttached {
+                region,
+                units,
+                limit,
+            } => Ok((region, units, limit)),
             other => Err(unexpected("attach_host", &other)),
         }
     }

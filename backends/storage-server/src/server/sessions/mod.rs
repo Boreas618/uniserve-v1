@@ -908,13 +908,17 @@ impl Sessions {
             ));
         }
 
-        // The host regions new to the deployment: the server creates and admits
-        // their parts as the ranks of this host ask (`Request::HostPart`).
+        // The host regions new to the deployment: the server creates and admits their parts as
+        // the ranks of this host ask (`Request::HostPart`). Keep each region's index so we adopt
+        // the pool's authoritative `opened.limits[idx]` (`BufferPool::limit_of`), which preserves
+        // the pool's existing `span.1` if a previously retired host region is reopened with a
+        // smaller caller `region.limit`.
         let new: Vec<_> = open
             .regions
             .iter()
-            .filter(|region| region.tier == Medium::Host)
-            .filter(|region| {
+            .enumerate()
+            .filter(|(_, region)| region.tier == Medium::Host)
+            .filter(|(_, region)| {
                 !self
                     .hosts
                     .contains_key(&(deployment.to_owned(), region.name.clone()))
@@ -937,10 +941,21 @@ impl Sessions {
         if let Some(version) = opened.version {
             self.versions.insert(pool, version);
         }
-        for region in new {
+        for (idx, region) in new {
+            let pool_limit = opened
+                .limits
+                .get(idx)
+                .copied()
+                .filter(|&limit| limit > 0)
+                .unwrap_or(region.limit);
+            let effective_limit = if open.groups.is_empty() {
+                pool_limit.max(region.limit)
+            } else {
+                pool_limit
+            };
             self.hosts.insert(
                 (deployment.to_owned(), region.name.clone()),
-                (region.limit, region.unit_bytes, region.part_bytes),
+                (effective_limit, region.unit_bytes, region.part_bytes),
             );
         }
         for region in &open.regions {
@@ -1148,17 +1163,49 @@ impl Sessions {
             return Err(invalid("the engine holds no open session"));
         };
         let (named, payload) = (deployment.to_owned(), attach.clone());
-        let (region, units) = self
+        let (region, units, pool_limit) = self
             .thread
             .call(move |pools| pools.attach_host(&named, pool, &payload))
             .map_err(resource)?
             .map_err(|refusal| invalid(&refusal))?;
         let key = (deployment.to_owned(), attach.region.name.clone());
-        self.hosts.entry(key.clone()).or_insert((
-            attach.region.limit,
-            attach.region.unit_bytes,
-            attach.region.part_bytes,
-        ));
+        // On a head session (`!attach.parts.is_empty()`), this host's `BufferPool` allocates up to
+        // `pool_limit` (`regions[region].span().1`, preserved across retire+reopen even when a
+        // later caller states a smaller `attach.region.limit`). On a cross-node peer host-only
+        // session (`attach.parts.is_empty()`), the remote head's `BufferPool` may allocate up to
+        // `attach.region.limit`, so cover the max of both limits.
+        let authoritative_limit = if attach.parts.is_empty() {
+            pool_limit.max(attach.region.limit)
+        } else if pool_limit > 0 {
+            pool_limit
+        } else {
+            attach.region.limit
+        };
+        let effective_limit = match self.hosts.entry(key.clone()) {
+            std::collections::btree_map::Entry::Occupied(mut occupied) => {
+                let current = occupied.get().0;
+                // Keep the stored host limit aligned with `authoritative_limit` while no backing
+                // memfd has been created yet; once any part exists, preserve its immutable length.
+                let has_parts = self
+                    .parts
+                    .keys()
+                    .any(|(of, name, _)| of == deployment && name == &attach.region.name);
+                if !has_parts && authoritative_limit > current {
+                    occupied.get_mut().0 = authoritative_limit;
+                    authoritative_limit
+                } else {
+                    current
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(vacant) => {
+                vacant.insert((
+                    authoritative_limit,
+                    attach.region.unit_bytes,
+                    attach.region.part_bytes,
+                ));
+                authoritative_limit
+            }
+        };
         self.part_bytes
             .insert(key.clone(), attach.region.part_bytes);
         self.unnamed.retain(|held| *held != key);
@@ -1168,7 +1215,11 @@ impl Sessions {
             names.push(attach.region.name.clone());
         }
         Ok(Handling::Response(
-            Response::HostAttached { region, units },
+            Response::HostAttached {
+                region,
+                units,
+                limit: effective_limit,
+            },
             Vec::new(),
         ))
     }
