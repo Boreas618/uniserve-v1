@@ -28,8 +28,7 @@
 //! the pool's take of a stamped release keeps X1–X4 (`executor/safety.rs`). The parties are
 //! verified in place with zero `assume`, `admit`, or `external_body`.
 
-// The scheduler's imports, `vstd`'s prelude among them.
-use super::*;
+use vstd::prelude::*;
 
 mod group;
 mod rank;
