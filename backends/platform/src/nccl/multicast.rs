@@ -19,7 +19,7 @@ use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use super::UniqueId;
-use super::rendezvous::{DEFAULT_RENDEZVOUS_TIMEOUT, LocalRendezvous};
+use super::rendezvous::{DEFAULT_RENDEZVOUS_TIMEOUT, LocalRendezvous, Participant};
 use crate::driver::{
     CU_MULTICAST_GRANULARITY_MINIMUM, CuMulticastObjectProp, Driver, driver, in_context,
     reserve_addresses,
@@ -1250,8 +1250,7 @@ pub(super) fn rendezvous(
 
     LOCAL_RENDEZVOUS.consensus(
         id.0,
-        size,
-        rank,
+        Participant { rank, size },
         device,
         DEFAULT_RENDEZVOUS_TIMEOUT,
         |devs| Team::try_new(&devs),

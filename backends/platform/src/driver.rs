@@ -200,12 +200,16 @@ macro_rules! driver_table {
         plain {
             $($pfield:ident = $psymbol:literal: fn($($parg:ty),* $(,)?);)*
         }
+        private {
+            $($rfield:ident = $rsymbol:literal: fn($($rarg:ty),* $(,)?);)*
+        }
         timed {
             $($tfield:ident = $tsymbol:literal: fn($($targ:ident: $targ_ty:ty),* $(,)?);)*
         }
     ) => {
         pub(crate) struct Driver {
             $(pub(crate) $pfield: unsafe extern "C" fn($($parg),*) -> CuResult,)*
+            $($rfield: unsafe extern "C" fn($($rarg),*) -> CuResult,)*
             $($tfield: unsafe extern "C" fn($($targ_ty),*) -> CuResult,)*
             /// Optional CUDA Green Context symbols (present on CUDA 12.4+ / 13.0 drivers).
             green_ctx: Option<GreenCtxApi>,
@@ -224,6 +228,7 @@ macro_rules! driver_table {
                     let multicast = MulticastApi::resolve(&library);
                     Ok(Self {
                         $($pfield: symbol(&library, $psymbol)?,)*
+                        $($rfield: symbol(&library, $rsymbol)?,)*
                         $($tfield: symbol(&library, $tsymbol)?,)*
                         green_ctx,
                         multicast,
@@ -235,7 +240,6 @@ macro_rules! driver_table {
             $(
                 #[track_caller]
                 #[inline]
-                #[allow(clippy::too_many_arguments)]
                 pub(crate) unsafe fn $tfield(&self, $($targ: $targ_ty),*) -> CuResult {
                     crate::driver_gate::cuda_call($tsymbol, || {
                         // SAFETY: caller upholds the CUDA driver FFI contract of `$tsymbol`.
@@ -318,6 +322,31 @@ driver_table! {
         graph_node_find_in_clone = "cuGraphNodeFindInClone": fn(*mut Handle, Handle, Handle);
         graph_kernel_node_get_params = "cuGraphKernelNodeGetParams_v2": fn(
             Handle, *mut sys::CUDA_KERNEL_NODE_PARAMS,
+        );
+    }
+    private {
+        // The batch copy and library-load entry points take 8 raw C parameters and are exposed
+        // solely through checked, stall-timed methods below (`memcpy_batch_async` /
+        // `library_load_data`).
+        memcpy_batch_async_fn = "cuMemcpyBatchAsync_v2": fn(
+            *mut u64,
+            *mut u64,
+            *mut usize,
+            usize,
+            *mut sys::CUmemcpyAttributes,
+            *mut usize,
+            usize,
+            Handle,
+        );
+        library_load_data_fn = "cuLibraryLoadData": fn(
+            *mut Handle,
+            *const c_void,
+            *mut i32,
+            *mut *mut c_void,
+            u32,
+            *mut i32,
+            *mut *mut c_void,
+            u32,
         );
     }
     timed {
@@ -410,17 +439,7 @@ driver_table! {
             height: usize,
             stream: Handle,
         );
-        // The batch copies, in their CUDA 13 `_v2` form (no failure index).
-        memcpy_batch_async = "cuMemcpyBatchAsync_v2": fn(
-            dsts: *mut u64,
-            srcs: *mut u64,
-            sizes: *mut usize,
-            count: usize,
-            attrs: *mut sys::CUmemcpyAttributes,
-            attrs_idxs: *mut usize,
-            num_attrs: usize,
-            stream: Handle,
-        );
+        // The 3D batch copy, in its CUDA 13 `_v2` form (no failure index).
         memcpy_3d_batch_async = "cuMemcpy3DBatchAsync_v2": fn(
             count: usize,
             ops: *mut sys::CUDA_MEMCPY3D_BATCH_OP,
@@ -447,17 +466,82 @@ driver_table! {
             stream: Handle,
         );
 
-        library_load_data = "cuLibraryLoadData": fn(
-            library: *mut Handle,
-            code: *const c_void,
-            jit_options: *mut i32,
-            jit_values: *mut *mut c_void,
-            num_jit: u32,
-            lib_options: *mut i32,
-            lib_values: *mut *mut c_void,
-            num_lib: u32,
-        );
         library_unload = "cuLibraryUnload": fn(library: Handle);
+    }
+}
+
+impl Driver {
+    /// Submits one single-attribute `cuMemcpyBatchAsync_v2` batch with stall attribution and
+    /// slice-length validation.
+    ///
+    /// # Safety
+    /// Caller upholds the `cuMemcpyBatchAsync_v2` contract for every device range in
+    /// `(dsts, srcs, sizes)` on `stream`.
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn memcpy_batch_async(
+        &self,
+        dsts: &[u64],
+        srcs: &[u64],
+        sizes: &[usize],
+        attr: &mut sys::CUmemcpyAttributes,
+        stream: Handle,
+    ) -> CuResult {
+        assert!(
+            dsts.len() == sizes.len() && srcs.len() == sizes.len(),
+            "cuMemcpyBatchAsync_v2 slice length mismatch (dsts={}, srcs={}, sizes={})",
+            dsts.len(),
+            srcs.len(),
+            sizes.len()
+        );
+        let mut first = 0_usize;
+        crate::driver_gate::cuda_call("cuMemcpyBatchAsync_v2", || {
+            // SAFETY: lengths match `sizes.len()`; the driver reads the host arrays during the
+            // call without retaining them; `attr` and `first` are valid single-element storage.
+            unsafe {
+                (self.memcpy_batch_async_fn)(
+                    dsts.as_ptr().cast_mut(),
+                    srcs.as_ptr().cast_mut(),
+                    sizes.as_ptr().cast_mut(),
+                    sizes.len(),
+                    attr,
+                    &mut first,
+                    1,
+                    stream,
+                )
+            }
+        })
+    }
+
+    /// Loads one cubin or NUL-terminated PTX image via `cuLibraryLoadData` (no JIT/library
+    /// options) with stall attribution.
+    ///
+    /// # Safety
+    /// `library` must be writable and `code` must point to a valid cubin or NUL-terminated PTX
+    /// image live for the duration of the call.
+    #[track_caller]
+    #[inline]
+    pub(crate) unsafe fn library_load_data(
+        &self,
+        library: *mut Handle,
+        code: *const c_void,
+    ) -> CuResult {
+        crate::driver_gate::cuda_call("cuLibraryLoadData", || {
+            // SAFETY: caller upholds `cuLibraryLoadData` pointer contracts; zero JIT/library
+            // options are supplied.
+            unsafe {
+                (self.library_load_data_fn)(
+                    library,
+                    code,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            }
+        })
     }
 }
 
