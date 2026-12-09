@@ -230,6 +230,94 @@ pub(crate) open spec fn reads_index_live(
     )
 }
 
+/// Pushing `(block, maker)` onto `pre_cache_vals[cidx].device` preserves [`cache_entries_wf`]
+/// when `block` has valid storage and a region distinct from every existing device copy in that
+/// entry. Isolated in a standalone lemma so [`BufferPool::promote_imported_swap`] keeps low SMT
+/// quantifier load without touching rlimits.
+proof fn lemma_cache_entries_wf_push_device(
+    pre_cache_vals: Seq<Entry>,
+    post_cache_vals: Seq<Entry>,
+    blocks: Seq<Option<super::Block>>,
+    cidx: int,
+    new_entry: Entry,
+    block: BlockId,
+    maker: Option<u64>,
+)
+    requires
+        0 <= cidx < pre_cache_vals.len(),
+        post_cache_vals == pre_cache_vals.update(cidx, new_entry),
+        new_entry.device@ == pre_cache_vals[cidx].device@.push((block, maker)),
+        cache_entries_wf(pre_cache_vals, blocks),
+        (block as int) < blocks.len(),
+        blocks[block as int].is_some(),
+        blocks[block as int].unwrap().valid.nonempty_spec(),
+        blocks[block as int].unwrap().has_storage_spec(),
+        forall|d: int|
+            0 <= d < pre_cache_vals[cidx].device@.len() ==> {
+                let ob = (#[trigger] pre_cache_vals[cidx].device@[d]).0;
+                blocks[ob as int].unwrap().region_spec()
+                    != blocks[block as int].unwrap().region_spec()
+            },
+    ensures
+        cache_entries_wf(post_cache_vals, blocks),
+{
+    let pre_entry = pre_cache_vals[cidx];
+    assert forall|ci: int| 0 <= ci < post_cache_vals.len() implies {
+        let dev = (#[trigger] post_cache_vals[ci]).device@;
+        &&& forall|d: int| 0 <= d < dev.len() ==> {
+            let bid = (#[trigger] dev[d]).0;
+            (bid as int) < blocks.len()
+                && blocks[bid as int].is_some()
+                && blocks[bid as int].unwrap().valid.nonempty_spec()
+                && blocks[bid as int].unwrap().has_storage_spec()
+        }
+        &&& forall|d1: int, d2: int|
+            #![trigger dev[d1], dev[d2]]
+            0 <= d1 < d2 < dev.len() ==> {
+                let b1 = dev[d1].0;
+                let b2 = dev[d2].0;
+                blocks[b1 as int].unwrap().region_spec()
+                    != blocks[b2 as int].unwrap().region_spec()
+            }
+    } by {
+        if ci != cidx {
+            assert(post_cache_vals[ci] == pre_cache_vals[ci]);
+        } else {
+            let dev = new_entry.device@;
+            assert forall|d: int| 0 <= d < dev.len() implies {
+                let bid = (#[trigger] dev[d]).0;
+                (bid as int) < blocks.len()
+                    && blocks[bid as int].is_some()
+                    && blocks[bid as int].unwrap().valid.nonempty_spec()
+                    && blocks[bid as int].unwrap().has_storage_spec()
+            } by {
+                if d < pre_entry.device@.len() {
+                    assert(dev[d] == pre_entry.device@[d]);
+                } else {
+                    assert(dev[d].0 == block);
+                }
+            };
+            assert forall|d1: int, d2: int|
+                #![trigger dev[d1], dev[d2]]
+                0 <= d1 < d2 < dev.len()
+            implies {
+                let b1 = dev[d1].0;
+                let b2 = dev[d2].0;
+                blocks[b1 as int].unwrap().region_spec()
+                    != blocks[b2 as int].unwrap().region_spec()
+            } by {
+                if d2 < pre_entry.device@.len() {
+                    assert(dev[d1] == pre_entry.device@[d1]);
+                    assert(dev[d2] == pre_entry.device@[d2]);
+                } else {
+                    assert(dev[d1] == pre_entry.device@[d1]);
+                    assert(dev[d2].0 == block);
+                }
+            };
+        }
+    };
+}
+
 impl BufferPool {
     /// A block's places as pages by the names of their regions.
     fn named_pages(&self, block_id: BlockId) -> Vec<NamedPage>
@@ -3593,63 +3681,15 @@ impl BufferPool {
             };
 
             // 3. `cache_entries_wf` and `fill_copies_cache_wf`.
-            assert(cache_entries_wf(self.store.cache.vals_spec(), self.store.blocks@)) by {
-                assert(cache_entries_wf(pre_cache_vals, self.store.blocks@));
-                assert forall|ci: int| 0 <= ci < self.store.cache.vals_spec().len() implies {
-                    let dev = (#[trigger] self.store.cache.vals_spec()[ci]).device@;
-                    &&& forall|d: int| 0 <= d < dev.len() ==> {
-                        let bid = (#[trigger] dev[d]).0;
-                        (bid as int) < self.store.blocks@.len()
-                            && self.store.blocks@[bid as int].is_some()
-                            && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec()
-                            && self.store.blocks@[bid as int].unwrap().has_storage_spec()
-                    }
-                    &&& forall|d1: int, d2: int|
-                        #![trigger dev[d1], dev[d2]]
-                        0 <= d1 < d2 < dev.len() ==> {
-                            let b1 = dev[d1].0;
-                            let b2 = dev[d2].0;
-                            self.store.blocks@[b1 as int].unwrap().region_spec()
-                                != self.store.blocks@[b2 as int].unwrap().region_spec()
-                        }
-                } by {
-                    if ci != cidx as int {
-                        assert(self.store.cache.vals_spec()[ci] == pre_cache_vals[ci]);
-                    } else {
-                        let dev = new_entry.device@;
-                        assert forall|d: int| 0 <= d < dev.len() implies {
-                            let bid = (#[trigger] dev[d]).0;
-                            (bid as int) < self.store.blocks@.len()
-                                && self.store.blocks@[bid as int].is_some()
-                                && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec()
-                                && self.store.blocks@[bid as int].unwrap().has_storage_spec()
-                        } by {
-                            if d < pre_entry.device@.len() {
-                                assert(dev[d] == pre_entry.device@[d]);
-                            } else {
-                                assert(dev[d].0 == block);
-                            }
-                        };
-                        assert forall|d1: int, d2: int|
-                            #![trigger dev[d1], dev[d2]]
-                            0 <= d1 < d2 < dev.len()
-                        implies {
-                            let b1 = dev[d1].0;
-                            let b2 = dev[d2].0;
-                            self.store.blocks@[b1 as int].unwrap().region_spec()
-                                != self.store.blocks@[b2 as int].unwrap().region_spec()
-                        } by {
-                            if d2 < pre_entry.device@.len() {
-                                assert(dev[d1] == pre_entry.device@[d1]);
-                                assert(dev[d2] == pre_entry.device@[d2]);
-                            } else {
-                                assert(dev[d1] == pre_entry.device@[d1]);
-                                assert(dev[d2].0 == block);
-                            }
-                        };
-                    }
-                };
-            };
+            lemma_cache_entries_wf_push_device(
+                pre_cache_vals,
+                self.store.cache.vals_spec(),
+                self.store.blocks@,
+                cidx as int,
+                new_entry,
+                block,
+                maker,
+            );
             assert(fill_copies_cache_wf(self.workload.copies.vals_spec(), self.store.cache.vals_spec())) by {
                 assert(fill_copies_cache_wf(self.workload.copies.vals_spec(), pre_cache_vals));
                 assert forall|ti: int, ci: int|

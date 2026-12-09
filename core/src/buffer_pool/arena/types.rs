@@ -348,13 +348,13 @@ pub enum Input {
     /// a move's end, so it names the block from now on, which fixes it ([`fixed`]); a pin of the
     /// lessee changes nothing.
     Pin { queue: QueueId, block: BlockId },
-    /// Like [`Input::Pin`], naming `block` for `queue` while probing only the caller-known
-    /// `pages` of `block` in O(pages.len() * log N) to state fixity.
-    PinPages { queue: QueueId, block: BlockId, pages: Vec<Page> },
-    /// Removes `queue`'s name from `block`: when no other queue pair
-    /// outside the lessee still names `block`, any live non-moving page among `pages` is stated
-    /// movable again in O(pages.len() * log N).
-    Unpin { queue: QueueId, block: BlockId, pages: Vec<Page> },
+    /// Pins each caller-supplied live page of `block` against compaction in O(pages.len()) without
+    /// fixing sibling pages of `block` in the same page set (used for cross-ledger dual-arena
+    /// publish copies). Emits [`Output::Fixed`] only on per-page `unfixed -> fixed` transitions.
+    PinPages { block: BlockId, pages: Vec<Page> },
+    /// Releases the per-page publish pin on each page in `pages` in O(pages.len()). Any live page
+    /// of `block` that was pinned and is neither block-fixed nor moving is stated movable again.
+    UnpinPages { block: BlockId, pages: Vec<Page> },
     /// The session of `client` closed: the tables of its queue pairs are gone, and they name no
     /// block any more. A block no other queue pair than the lessee names is movable again; when
     /// `client` is the lessee's, a later lease adds no name for it.
@@ -635,6 +635,7 @@ pub ghost struct ArenasView {
     pub owner: QueueId,
     pub lessee: QueueId,
     pub names: Map<BlockId, Vec<QueueId>>,
+    pub page_pins: Map<(u32, u64, u64), u8>,
     pub lessee_open: bool,
     pub arenas: Seq<ArenaView>,
     pub completed: Seq<Stamp>,

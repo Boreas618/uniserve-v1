@@ -391,6 +391,7 @@ pub(super) proof fn lemma_answered_done(
         post.owner == o.owner,
         post.lessee == o.lessee,
         post.names == o.names,
+        post.page_pins == o.page_pins,
         post.lessee_open == o.lessee_open,
         o.refusals <= post.refusals,
         o.next_id <= post.next_id,
@@ -591,8 +592,24 @@ impl Arenas {
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
+            old(self).publish_demand_counts.wf(),
+            !is_publish_question(old(self).question),
+            spec_publish_index_wf(
+                old(self).question,
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
@@ -604,27 +621,47 @@ impl Arenas {
             return;
         }
         let id = self.next_id;
+        let ghost pre_q = self.question;
+        self.pending_migrate = false;
         self.question = Question::Migrate { id, unplaced: copy_demands(&unplaced), retry };
         self.next_id = id + 1;
         self.outputs.push_back(Output::Migrate(Migrate { id, owner: self.lessee, unplaced }));
+        proof {
+            reveal(spec_publish_index_wf);
+            assert forall|k: (u32, u64, u64)|
+                spec_question_page_count(self.question, k) == spec_question_page_count(pre_q, k) by {};
+        }
     }
 
     /// Closes the open question, and asks for the demands that waited first, if any: active step
-    /// demands take priority over queued publish relocations on the normal hot path.
+    /// demands take priority, followed by any deferred step-end `Migrate` (`#1440` T3), and then
+    /// queued publish relocations.
     pub(super) fn finish_question(&mut self)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
+            old(self).publish_demand_counts.wf(),
+            !is_publish_question(old(self).question),
+            spec_publish_index_wf(
+                old(self).question,
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
-            old(self).view().pending.len() == 0 && old(self).view().pending_publishes.len() == 0 ==> final(self).view() == (ArenasView {
-                question: Question::Idle,
-                ..old(self).view()
-            }),
             old(self).view().pending.len() > 0 && old(self).next_id < u64::MAX ==> {
                 &&& asked_allocate(old(self).view(), final(self).view(), old(self).view().pending[0]@, false)
                 &&& final(self).view().pending == old(self).view().pending.subrange(
@@ -637,7 +674,15 @@ impl Arenas {
                 old(self).view(),
                 final(self).view(),
             ),
-            old(self).view().pending.len() == 0 && old(self).view().pending_publishes.len() > 0 && old(self).next_id < u64::MAX ==> {
+            old(self).view().pending.len() == 0 && old(self).pending_migrate && old(self).next_id < u64::MAX ==> {
+                &&& asked_migrate(old(self).view(), final(self).view(), Seq::empty(), Seq::empty())
+                &&& final(self).view().pending == old(self).view().pending
+                &&& final(self).view().pending_publishes == old(self).view().pending_publishes
+            },
+            old(self).view().pending.len() == 0
+                && !(old(self).pending_migrate && old(self).next_id < u64::MAX)
+                && old(self).view().pending_publishes.len() > 0
+                && old(self).next_id < u64::MAX ==> {
                 &&& asked_publish(old(self).view(), final(self).view(), old(self).view().pending_publishes[0]@)
                 &&& final(self).view().pending == old(self).view().pending
                 &&& final(self).view().pending_publishes == old(self).view().pending_publishes.subrange(
@@ -645,13 +690,27 @@ impl Arenas {
                     old(self).view().pending_publishes.len() as int,
                 )
             },
-            old(self).view().pending.len() == 0 && old(self).view().pending_publishes.len() > 0 && old(self).next_id == u64::MAX ==> exhausted(
+            old(self).view().pending.len() == 0
+                && !(old(self).pending_migrate && old(self).next_id < u64::MAX)
+                && old(self).view().pending_publishes.len() > 0
+                && old(self).next_id == u64::MAX ==> exhausted(
                 old(self).view(),
                 final(self).view(),
             ),
+            old(self).view().pending.len() == 0
+                && !(old(self).pending_migrate && old(self).next_id < u64::MAX)
+                && old(self).view().pending_publishes.len() == 0 ==> final(self).view() == (ArenasView {
+                question: Question::Idle,
+                ..old(self).view()
+            }),
     {
         let ghost pre = self.view();
         self.question = Question::Idle;
+        proof {
+            reveal(spec_publish_index_wf);
+            assert forall|k: (u32, u64, u64)|
+                spec_question_page_count(Question::Idle, k) == spec_question_page_count(pre.question, k) by {};
+        }
         if let Some(demands) = self.pending.pop_front() {
             let ghost mid = self.view();
             self.ask(demands, false);
@@ -663,8 +722,25 @@ impl Arenas {
                     ..pre
                 }));
             }
+        } else if self.pending_migrate && self.next_id < u64::MAX {
+            self.pending_migrate = false;
+            self.ask_migrate(Vec::new(), Vec::new());
+            proof {
+                assert(self.view().pending =~= pre.pending);
+                assert(self.view().pending_publishes =~= pre.pending_publishes);
+            }
         } else if let Some(demands) = self.pending_publishes.pop_front() {
             let ghost mid = self.view();
+            proof {
+                reveal(spec_publish_index_wf);
+                assert forall|k: (u32, u64, u64)|
+                    spec_question_page_count(Question::Publish { id: self.next_id, demands }, k)
+                        + spec_batches_page_count(self.pending_publishes.view(), k)
+                    == spec_batches_page_count(pre.pending_publishes, k) by {
+                    assert(pre.pending_publishes[0] == demands);
+                    assert(self.pending_publishes.view() =~= pre.pending_publishes.subrange(1, pre.pending_publishes.len() as int));
+                };
+            }
             self.ask_publish(demands);
             proof {
                 assert(mid.pending =~= pre.pending);
@@ -675,6 +751,7 @@ impl Arenas {
                 }));
             }
         } else {
+            self.pending_migrate = false;
             proof {
                 assert(self.view().pending =~= pre.pending);
                 assert(self.view().pending_publishes =~= pre.pending_publishes);
@@ -684,21 +761,34 @@ impl Arenas {
 
     /// Closes an allocation question that ended in `Output::Shortage`, draining queued publish
     /// relocations ahead of waiting step demands so committed blocks free `MutableArena` instead
-    /// of starving behind retrying `Grow` allocations.
+    /// of starving behind retrying `Grow` allocations, and firing any deferred step-end `Migrate`
+    /// before returning to `Idle`.
     pub(super) fn finish_question_prefer_publish(&mut self)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
+            old(self).publish_demand_counts.wf(),
+            !is_publish_question(old(self).question),
+            spec_publish_index_wf(
+                old(self).question,
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
-            old(self).view().pending.len() == 0 && old(self).view().pending_publishes.len() == 0 ==> final(self).view() == (ArenasView {
-                question: Question::Idle,
-                ..old(self).view()
-            }),
             old(self).view().pending_publishes.len() > 0 && old(self).next_id < u64::MAX ==> {
                 &&& asked_publish(old(self).view(), final(self).view(), old(self).view().pending_publishes[0]@)
                 &&& final(self).view().pending == old(self).view().pending
@@ -723,11 +813,40 @@ impl Arenas {
                 old(self).view(),
                 final(self).view(),
             ),
+            old(self).view().pending_publishes.len() == 0
+                && old(self).view().pending.len() == 0
+                && old(self).pending_migrate
+                && old(self).next_id < u64::MAX ==> {
+                &&& asked_migrate(old(self).view(), final(self).view(), Seq::empty(), Seq::empty())
+                &&& final(self).view().pending == old(self).view().pending
+                &&& final(self).view().pending_publishes == old(self).view().pending_publishes
+            },
+            old(self).view().pending_publishes.len() == 0
+                && old(self).view().pending.len() == 0
+                && !(old(self).pending_migrate && old(self).next_id < u64::MAX) ==> final(self).view() == (ArenasView {
+                question: Question::Idle,
+                ..old(self).view()
+            }),
     {
         let ghost pre = self.view();
         self.question = Question::Idle;
+        proof {
+            reveal(spec_publish_index_wf);
+            assert forall|k: (u32, u64, u64)|
+                spec_question_page_count(Question::Idle, k) == spec_question_page_count(pre.question, k) by {};
+        }
         if let Some(demands) = self.pending_publishes.pop_front() {
             let ghost mid = self.view();
+            proof {
+                reveal(spec_publish_index_wf);
+                assert forall|k: (u32, u64, u64)|
+                    spec_question_page_count(Question::Publish { id: self.next_id, demands }, k)
+                        + spec_batches_page_count(self.pending_publishes.view(), k)
+                    == spec_batches_page_count(pre.pending_publishes, k) by {
+                    assert(pre.pending_publishes[0] == demands);
+                    assert(self.pending_publishes.view() =~= pre.pending_publishes.subrange(1, pre.pending_publishes.len() as int));
+                };
+            }
             self.ask_publish(demands);
             proof {
                 assert(mid.pending =~= pre.pending);
@@ -748,7 +867,15 @@ impl Arenas {
                     ..pre
                 }));
             }
+        } else if self.pending_migrate && self.next_id < u64::MAX {
+            self.pending_migrate = false;
+            self.ask_migrate(Vec::new(), Vec::new());
+            proof {
+                assert(self.view().pending =~= pre.pending);
+                assert(self.view().pending_publishes =~= pre.pending_publishes);
+            }
         } else {
+            self.pending_migrate = false;
             proof {
                 assert(self.view().pending =~= pre.pending);
                 assert(self.view().pending_publishes =~= pre.pending_publishes);
@@ -799,8 +926,23 @@ impl Arenas {
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
+            old(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                old(self).question,
+                old(self).pending_publishes.view(),
+                old(self).publish_demand_counts.map_view(),
+            ),
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts.wf(),
+            spec_publish_index_wf(
+                final(self).question,
+                final(self).pending_publishes.view(),
+                final(self).publish_demand_counts.map_view(),
+            ),
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
@@ -826,6 +968,11 @@ impl Arenas {
         core::mem::swap(&mut self.question, &mut question);
         if let Question::Waiting { retry, .. } = question {
             let ghost mid = self.view();
+            proof {
+                reveal(spec_publish_index_wf);
+                assert forall|k: (u32, u64, u64)|
+                    spec_question_page_count(Question::Idle, k) == spec_question_page_count(pre.question, k) by {};
+            }
             self.ask(retry, true);
             proof {
                 assert(mid == (ArenasView { question: Question::Idle, ..pre }));
@@ -1302,6 +1449,11 @@ impl Arenas {
             Question::Allocate { second, .. } => second,
             _ => false,
         };
+        proof {
+            reveal(spec_publish_index_wf);
+            assert forall|k: (u32, u64, u64)|
+                spec_question_page_count(self.question, k) == spec_question_page_count(pre.question, k) by {};
+        }
         // The accepted ranges join their arenas.
         let mut p: usize = 0;
         while p < self.arenas.len()

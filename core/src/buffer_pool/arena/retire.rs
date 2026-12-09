@@ -1431,6 +1431,12 @@ impl Arenas {
                 }
             };
             lemma_release_done(pre, done, post, block, pages, after, rid);
+            lemma_flight_index_same_sources(
+                pre.flights,
+                self.flights@,
+                self.all_flight_pages.map_view(),
+                self.external_flight_pages.map_view(),
+            );
         }
     }
 
@@ -1487,6 +1493,10 @@ impl Arenas {
             old(self).pending_publishes.wf(),
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts == old(self).publish_demand_counts,
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
@@ -1589,6 +1599,10 @@ impl Arenas {
                     ==> old(self).view().retirements[m].id != old(self).view().retirements[n].id,
         ensures
             final(self).names == old(self).names,
+            final(self).page_pins == old(self).page_pins,
+            final(self).all_flight_pages == old(self).all_flight_pages,
+            final(self).external_flight_pages == old(self).external_flight_pages,
+            final(self).publish_demand_counts == old(self).publish_demand_counts,
             final(self).outputs.wf(),
             final(self).pending.wf(),
             final(self).pending_publishes.wf(),
@@ -2140,10 +2154,18 @@ impl Arenas {
             Question::Idle => true,
             _ => false,
         };
+        let is_migrate = match self.question {
+            Question::Migrate { .. } => true,
+            _ => false,
+        };
         // A word of 0 the table did not hold is read, not a batch's end: no step of the lessee's
         // session ended for it.
-        if grew && completed > 0 && client == self.lessee.0 && idle && self.next_id < u64::MAX {
-            self.ask_migrate(Vec::new(), Vec::new());
+        if grew && completed > 0 && client == self.lessee.0 {
+            if idle && self.next_id < u64::MAX {
+                self.ask_migrate(Vec::new(), Vec::new());
+            } else if !idle && !is_migrate {
+                self.pending_migrate = true;
+            }
         }
         proof {
             lemma_advance_done(pre, s0, s1, s2, self.view(), client, group, completed, due@);
