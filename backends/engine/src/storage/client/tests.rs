@@ -341,6 +341,8 @@ fn device_accounting_hub_pairs_window_owner_across_slot_registration() {
         }
     }
 
+    impl super::accounting::AccountingSlot for RecordingSlot {}
+
     let events = Arc::new(Mutex::new(Vec::new()));
     let slot1 = Arc::new(RecordingSlot {
         id: 1,
@@ -442,6 +444,7 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
             gpu,
             total,
             client: dedicated,
+            active: AtomicBool::new(true),
         })
     };
 
@@ -531,6 +534,165 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
         token: 2,
     }));
     drop(slot2);
+}
+
+/// Co-resident epoch slots sharing one `EngineHost` OS PID on the same GPU must transfer
+/// `StorageTag::Process` and `StorageTag::Private` ownership cleanly on registration and
+/// retirement without ever double- or triple-counting the same process's HBM in Storage Server.
+#[test]
+fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    let server = StorageServer::start();
+    let gpu = [0x9A_u8; 16];
+    let total = 32_u64 << 30;
+    let limit = 24_u64 << 30;
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model".into(),
+        rank: 0,
+    };
+    // High synthetic device ordinal isolated from other tests and any real CUDA device.
+    let device = DeviceId(918);
+
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: 1,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim1 = head
+        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let claim2 = head
+        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let claim3 = head
+        .claim(Claimant::Head, 3, vec![scope.clone()], Vec::new())
+        .unwrap();
+
+    let connect_slot = |epoch: u64, claim: Claim| -> Arc<ServingAccounting> {
+        let role = Role::Worker {
+            scope: scope.clone(),
+            generation: epoch,
+            claim,
+            epoch,
+        };
+        let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+        main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+        let dedicated =
+            FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false).unwrap();
+        let storage_client = Arc::new(
+            StorageClient::over(
+                main,
+                DEPLOYMENT.into(),
+                Some(scope.clone()),
+                epoch,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+        Arc::new(ServingAccounting {
+            this: storage_client,
+            tag: StorageTag::Private,
+            gpu,
+            total,
+            client: dedicated,
+            active: AtomicBool::new(false),
+        })
+    };
+
+    let totals_by_tag = |client: &StorageClient| -> (u64, u64) {
+        let quota = client
+            .usage_raw(vec![gpu])
+            .unwrap()
+            .quotas
+            .into_iter()
+            .next()
+            .unwrap();
+        let process: u64 = quota
+            .reservations
+            .iter()
+            .filter(|item| item.tag == StorageTag::Process)
+            .map(|item| item.bytes)
+            .sum();
+        let private: u64 = quota
+            .reservations
+            .iter()
+            .filter(|item| item.tag == StorageTag::Private)
+            .map(|item| item.bytes)
+            .sum();
+        (process, private)
+    };
+
+    let hub = Arc::new(DeviceAccountingHub {
+        device,
+        slots: Mutex::new(Vec::new()),
+        window_holder: Mutex::new(None),
+        platform_guard: Mutex::new(None),
+    });
+
+    // Epoch 1 registers first, reserves 2 GiB Private via `platform::private::reserve`, and
+    // settles 5 GiB Process via `MeasuredWindow`.
+    let slot1 = connect_slot(1, claim1);
+    let guard1 = hub.register_slot(1, Arc::clone(&slot1)).unwrap().unwrap();
+    let priv1 =
+        platform::private::reserve(device, 2 << 30, platform::private::NvmlPresence::Counted)
+            .unwrap();
+    let w1 =
+        platform::private::MeasuredWindow::enter(device, StorageTag::Process, 5 << 30).unwrap();
+    w1.settle_total(5 << 30).unwrap();
+    assert_eq!(totals_by_tag(&slot1.this), (5 << 30, 2 << 30));
+
+    // Co-resident Epoch 2 registers on the same GPU: Epoch 1 must immediately be zeroed before
+    // Epoch 2 assumes ownership, keeping total Process == 5 GiB and total Private == 2 GiB
+    // (never 10 GiB / 4 GiB).
+    let slot2 = connect_slot(2, claim2);
+    let guard2 = hub.register_slot(2, Arc::clone(&slot2)).unwrap().unwrap();
+    assert_eq!(totals_by_tag(&slot2.this), (5 << 30, 2 << 30));
+
+    // Epoch 2 grows Private by +1 GiB and Process to 6.5 GiB (e.g. NCCL comm + buffers).
+    let priv2 =
+        platform::private::reserve(device, 1 << 30, platform::private::NvmlPresence::Counted)
+            .unwrap();
+    let w2 =
+        platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6500 << 20).unwrap();
+    w2.settle_total(6500 << 20).unwrap();
+    assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
+
+    // Co-resident Epoch 3 registers while both Epoch 1 and Epoch 2 still exist: neither Epoch 1
+    // nor Epoch 2 may retain duplicate reservations (zero triple-counting).
+    let slot3 = connect_slot(3, claim3);
+    let guard3 = hub.register_slot(3, Arc::clone(&slot3)).unwrap().unwrap();
+    assert_eq!(totals_by_tag(&slot3.this), (6500 << 20, 3 << 30));
+
+    // Epoch 3 fails and drops its guard: ownership returns cleanly to Epoch 2 with no duplicate
+    // reservations.
+    drop(guard3);
+    drop(slot3);
+    assert_eq!(totals_by_tag(&slot2.this), (6500 << 20, 3 << 30));
+
+    // Epoch 2 aborts its communicator (settling Process back to 5 GiB) and drops its 1 GiB
+    // Private reservation before retiring: Epoch 1 regains ownership with exact (5 GiB, 2 GiB).
+    let w3 =
+        platform::private::MeasuredWindow::enter(device, StorageTag::Process, 5 << 30).unwrap();
+    w3.settle_total(5 << 30).unwrap();
+    drop(priv2);
+    drop(guard2);
+    drop(slot2);
+    assert_eq!(totals_by_tag(&slot1.this), (5 << 30, 2 << 30));
+
+    // Final slot unwinds cleanly.
+    drop(priv1);
+    drop(guard1);
+    drop(slot1);
 }
 
 /// Verifies that a single [`StorageClient`] connection runs concurrent RPCs and unsolicited

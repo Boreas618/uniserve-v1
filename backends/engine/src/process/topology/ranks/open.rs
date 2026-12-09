@@ -166,6 +166,9 @@ fn open_rank(
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
     store: &Arc<crate::stats::Store>,
 ) -> Result<(Segments, Option<Segments>)> {
+    if crate::process::control::host::slot_shutting_down() {
+        bail!("epoch slot shutting down");
+    }
     let device = rank.device()?;
     let began = std::time::Instant::now();
     let LoadedRank {
@@ -1083,6 +1086,13 @@ pub(crate) fn spawn_with(
             markers.clone(),
             Arc::clone(&nvtx_ranges),
         )?;
+        // Ownership of the rank's communicators has moved into the spawned worker thread; drop
+        // `TextRank`'s redundant `Arc<ops::Group>` clones immediately so if `warm_up`, `placed`,
+        // or `settle_warm` fails later, `Thread::retire()` holds exclusive ownership and runs
+        // orderly `Group::destroy()` cleanly instead of leaving extra strong refs on `ranks`.
+        let Loaded::Text(text) = &mut rank.loaded;
+        text.group = None;
+        text.block_axes.clear();
         workers.push(Arc::new(worker));
     }
 

@@ -131,6 +131,7 @@ pub(crate) struct SlotContext {
     pub(crate) source_scope: Option<ops::SourceScope>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
+    pub(crate) shutting_down: Option<Arc<AtomicBool>>,
     slot_models: Option<SlotModelMap>,
 }
 
@@ -226,6 +227,22 @@ pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
 /// reclaim discard to `EngineHost` on last-slot exit).
 pub(crate) fn has_runtime() -> bool {
     current_runtime().is_some()
+}
+
+/// Returns `true` when the calling thread belongs to an `EpochSlot` whose orderly shutdown
+/// (`StopEpoch`, `SIGTERM`, or `Shutdown`) has begun.
+pub(crate) fn slot_shutting_down() -> bool {
+    CURRENT_SLOT.with(|cell| {
+        cell.borrow()
+            .shutting_down
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    })
+}
+
+/// Returns `true` when the calling thread has a slot shutdown flag attached to its [`SlotContext`].
+pub(crate) fn has_slot_shutdown() -> bool {
+    CURRENT_SLOT.with(|cell| cell.borrow().shutting_down.is_some())
 }
 
 /// Unpacked payload delivered for one logical `EpochSlot` (either the initial `--launch` slot or a
@@ -877,6 +894,7 @@ pub(crate) fn run_host_session(
             let mut slot_ctx = SlotContext::current();
             slot_ctx.source_scope = Some(source_scope);
             slot_ctx.runtime = Some(runtime);
+            slot_ctx.shutting_down = Some(Arc::clone(&slot_shutting_down));
             let thread = std::thread::Builder::new()
                 .name(format!("epoch-slot-{engine}"))
                 .spawn(move || {

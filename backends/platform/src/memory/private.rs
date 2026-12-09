@@ -973,7 +973,7 @@ impl MeasuredWindow {
     /// settles that exact live total into `self.tag`, and exits the window cleanly, returning
     /// `(settled_bytes, signed_delta)`. When NVML is unavailable (e.g. pure-CPU tests), falls back
     /// to [`Self::settle`].
-    pub(crate) fn settle_observed(self) -> Result<(u64, i64)> {
+    pub fn settle_observed(self) -> Result<(u64, i64)> {
         let _ = crate::reclaim::flush();
         match sample_driver_bytes(self.device)? {
             Some(current) => {

@@ -1440,6 +1440,29 @@ impl Group {
         Ok(communicator.try_destroy()?)
     }
 
+    /// Aborts the group's communicator locally without waiting on peers
+    /// ([`Communicator::abort`]), releasing its NCCL buffers, proxy threads, symmetric buffers,
+    /// and host shared memory when startup fails or cancels before workers start.
+    ///
+    /// Unlike [`Self::destroy`], this is non-collective and does not synchronize `side`, so a rank
+    /// unwinds cleanly even when a peer rank failed or never reached the same collective.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
+    /// or NCCL's abort failure.
+    pub fn abort(self) -> Result<()> {
+        let communicator =
+            Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {
+                operation: "aborting a group's communicator",
+                reason: "a group beside it still holds the communicator".to_owned(),
+            })?;
+        let communicator = communicator
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(communicator.abort()?)
+    }
+
     /// Runs `issue` on the side stream, ordered after everything `stream` issued so far, and
     /// returns the index of the event that marks its end.
     ///

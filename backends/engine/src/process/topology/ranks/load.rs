@@ -326,6 +326,108 @@ pub(crate) struct LoadedRank {
     pub(crate) loaded: Loaded,
 }
 
+impl Drop for LoadedRank {
+    fn drop(&mut self) {
+        let Loaded::Text(text) = &mut self.loaded;
+        // Release unopened/unspawned runners, planning regions, pools, and streams first so any
+        // `Arc<ops::Group>` clones owned solely by this failed startup drop before we check
+        // exclusive ownership.
+        drop(text.runner.take());
+        drop(text.media.take());
+        drop(text.planning.take());
+        drop(text.media_planned.take());
+        drop(self.pool.take());
+        self.streams.clear();
+
+        let group = text.group.take();
+        let block_axes: Vec<Arc<ops::Group>> = text
+            .block_axes
+            .drain(..)
+            .map(|(_, _, group)| group)
+            .collect();
+        abort_unshared_groups(group, block_axes);
+
+        // Release weights and retained primary context before dropping `private`
+        // (`SlotAccountingGuard`) so weight/communicator releases settle while this slot's
+        // accounting hook is still live, and detach `private` before `client` disconnects.
+        drop(self.store.take());
+        drop(self._context.take());
+        drop(self.private.take());
+    }
+}
+
+/// Aborts every `ops::Group` in `group` and `block_axes` whose sole remaining owner is the caller
+/// (meaning startup failed or cancelled before a worker thread took ownership).
+///
+/// On the normal success path, spawned workers already hold their own `Arc<ops::Group>` references
+/// so `Arc::into_inner` returns `None` and this function performs zero CUDA or reclaim calls.
+fn abort_unshared_groups(group: Option<Arc<ops::Group>>, block_axes: Vec<Arc<ops::Group>>) {
+    let mut owned = Vec::new();
+    if let Some(group) = group
+        && let Ok(group) = Arc::try_unwrap(group)
+    {
+        owned.push(group);
+    }
+    for group in block_axes {
+        if let Ok(group) = Arc::try_unwrap(group) {
+            owned.push(group);
+        }
+    }
+    if owned.is_empty() {
+        return;
+    }
+    let _ = platform::reclaim::flush();
+    for group in owned {
+        if let Err(error) = group.abort() {
+            tracing::warn!(
+                %error,
+                "aborting an unspawned rank's communicator during startup unwind failed"
+            );
+        }
+    }
+    let _ = platform::reclaim::flush();
+}
+
+/// Per-block axis communicators formed for a rank placed by blocks.
+type BlockAxes = Vec<(String, hlse::mesh::Axis, Arc<ops::Group>)>;
+
+/// RAII unwind guard holding a rank's freshly created communicators during [`load_rank`] until
+/// ownership transfers into [`LoadedRank`].
+///
+/// Declared after `client` and `private` (`SlotAccountingGuard`) so any early `?` return inside
+/// `load_rank` drops later locals (runners, partitionings, weights), aborts every communicator via
+/// `ncclCommAbort` while `SlotAccountingGuard` is still live, and settles `StorageTag::Process`
+/// down before the slot retires.
+struct RankGroupsGuard {
+    group: Option<Arc<ops::Group>>,
+    block_axes: BlockAxes,
+}
+
+impl RankGroupsGuard {
+    fn new() -> Self {
+        Self {
+            group: None,
+            block_axes: Vec::new(),
+        }
+    }
+
+    fn take(mut self) -> (Option<Arc<ops::Group>>, BlockAxes) {
+        (self.group.take(), std::mem::take(&mut self.block_axes))
+    }
+}
+
+impl Drop for RankGroupsGuard {
+    fn drop(&mut self) {
+        let group = self.group.take();
+        let block_axes: Vec<Arc<ops::Group>> = self
+            .block_axes
+            .drain(..)
+            .map(|(_, _, group)| group)
+            .collect();
+        abort_unshared_groups(group, block_axes);
+    }
+}
+
 /// What a rank computes with.
 pub(crate) enum Loaded {
     /// A rank's unified step runner over its cache.
@@ -682,6 +784,10 @@ pub(crate) fn load_ranks_with_hook(
             }
         }
         if !failures.is_empty() {
+            // Drop every succeeded rank (aborting its unspawned communicators via
+            // `LoadedRank::drop`) and flush cross-rank deferred symmetric teardowns before failing.
+            drop(ranks);
+            let _ = platform::reclaim::flush();
             anyhow::bail!("the ranks' loads failed: {}", failures.join("; "));
         }
         Ok(ranks)
@@ -1020,6 +1126,16 @@ pub(super) fn check_fabric_layout_digests(
     Ok(())
 }
 
+/// Aborts rank startup cleanly when the owning `EpochSlot` has entered orderly shutdown
+/// (`StopEpoch` / `SIGTERM`), allowing [`RankGroupsGuard`] and [`LoadedRank::drop`] to unwind
+/// communicators and `SlotAccountingGuard`s promptly instead of continuing startup work.
+fn check_slot_alive() -> Result<()> {
+    if crate::process::control::host::slot_shutting_down() {
+        bail!("epoch slot shutting down");
+    }
+    Ok(())
+}
+
 /// Loads one rank onto `backing` to its division over `host`, its member of the deployment's host
 /// group, and in an expert union `union`, its member of the union's host group with the union's
 /// join targets. `meets` holds the host meeting of each of the rank's collective groups that meets
@@ -1036,6 +1152,7 @@ fn load_rank(
     let device = model_runner
         .device()
         .context("this rank serves no device")?;
+    check_slot_alive()?;
     // The start's phases are logged with the time since the rank's load began.
     let began = std::time::Instant::now();
     let elapsed_ms = || began.elapsed().as_millis() as u64;
@@ -1119,77 +1236,85 @@ fn load_rank(
         elapsed_ms = elapsed_ms(),
         "the rank's storage client is open"
     );
+    check_slot_alive()?;
 
     // Step 3 + 4 overlapped: open the worker group's communicator (primary context + NCCL +
     // multicast) concurrently with loading the rank's meta model from checkpoint headers.
+    // Guard every created communicator immediately so any later failure or cancellation in
+    // `load_rank` aborts NCCL communicators while `private` (`SlotAccountingGuard`) is still live.
+    let mut groups_guard = RankGroupsGuard::new();
     let meet = meets.into_iter().next().flatten();
     let experts = model_runner.experts();
-    let ((group, group_idx, block_axes, block_checks), (planned, meta)) =
-        std::thread::scope(|scope| -> Result<_> {
-            let model_runner_ref = &model_runner;
-            let experts_ref = &experts;
-            let meta_ctx = crate::process::control::host::SlotContext::current();
-            let meta_thread = std::thread::Builder::new()
-                .name(format!("rank-meta-{}", model_runner_ref.rank()))
-                .spawn_scoped(scope, move || {
-                    let _ctx = meta_ctx.enter();
-                    let planned = MetaWeights::new();
-                    let meta = model_runner_ref
-                        .load_text(&planned, experts_ref)
-                        .context("loading the epoch's model from its checkpoint's headers")?;
-                    Ok::<_, anyhow::Error>((planned, meta))
-                })
-                .context("starting the rank's meta load")?;
-            let (group, group_idx) = match model_runner.parallel_groups()? {
-                Some(collective) => {
-                    let idx = collective.member.map(|(index, _)| index);
-                    let formed = group_over(
-                        &host,
-                        device,
-                        &collective,
-                        client.is_some(),
-                        meet,
-                        step_barrier,
-                    )
-                    .context("forming the worker group's communicator")?;
-                    (formed, idx)
-                }
-                None => (None, None),
-            };
-            // Every rank forms every block's groups in one order, so each identifier broadcast has
-            // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
-            let mut block_axes = Vec::new();
-            let mut block_checks = Vec::new();
-            for kind in model_runner.block_collectives()? {
-                let idx = kind.collective.member.map(|(index, _)| index);
-                let formed = group_over(
+    let ((group_idx, block_checks), (planned, meta)) = std::thread::scope(|scope| -> Result<_> {
+        let model_runner_ref = &model_runner;
+        let experts_ref = &experts;
+        let meta_ctx = crate::process::control::host::SlotContext::current();
+        let meta_thread = std::thread::Builder::new()
+            .name(format!("rank-meta-{}", model_runner_ref.rank()))
+            .spawn_scoped(scope, move || {
+                let _ctx = meta_ctx.enter();
+                let planned = MetaWeights::new();
+                let meta = model_runner_ref
+                    .load_text(&planned, experts_ref)
+                    .context("loading the epoch's model from its checkpoint's headers")?;
+                Ok::<_, anyhow::Error>((planned, meta))
+            })
+            .context("starting the rank's meta load")?;
+        let group_idx = match model_runner.parallel_groups()? {
+            Some(collective) => {
+                let idx = collective.member.map(|(index, _)| index);
+                groups_guard.group = group_over(
                     &host,
                     device,
-                    &kind.collective,
+                    &collective,
                     client.is_some(),
-                    None,
-                    None,
+                    meet,
+                    step_barrier,
                 )
-                .with_context(|| {
-                    format!(
-                        "forming the communicator of block `{}` along the {:?} axis",
-                        kind.block, kind.axis
-                    )
-                })?;
-                block_checks.push((
-                    format!("block `{}` {:?}", kind.block, kind.axis),
-                    idx,
-                    formed.clone(),
-                ));
-                if let Some(formed) = formed {
-                    block_axes.push((kind.block, kind.axis, formed));
-                }
+                .context("forming the worker group's communicator")?;
+                idx
             }
-            let loaded = meta_thread
-                .join()
-                .map_err(|_| anyhow::anyhow!("the rank's meta load panicked"))??;
-            Ok(((group, group_idx, block_axes, block_checks), loaded))
-        })?;
+            None => None,
+        };
+        // Every rank forms every block's groups in one order, so each identifier broadcast has
+        // the whole host group ([`communicator_over`]); a rank keeps the groups that hold it.
+        // Store indices into `groups_guard.block_axes` instead of extra `Arc` clones so
+        // `RankGroupsGuard::drop` always holds exclusive ownership on unwind.
+        let mut block_checks: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
+        for kind in model_runner.block_collectives()? {
+            let idx = kind.collective.member.map(|(index, _)| index);
+            let formed = group_over(
+                &host,
+                device,
+                &kind.collective,
+                client.is_some(),
+                None,
+                None,
+            )
+            .with_context(|| {
+                format!(
+                    "forming the communicator of block `{}` along the {:?} axis",
+                    kind.block, kind.axis
+                )
+            })?;
+            let axis_slot = formed.map(|formed| {
+                let slot = groups_guard.block_axes.len();
+                groups_guard
+                    .block_axes
+                    .push((kind.block.clone(), kind.axis, formed));
+                slot
+            });
+            block_checks.push((
+                format!("block `{}` {:?}", kind.block, kind.axis),
+                idx,
+                axis_slot,
+            ));
+        }
+        let loaded = meta_thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("the rank's meta load panicked"))??;
+        Ok(((group_idx, block_checks), loaded))
+    })?;
     let layout = Arc::new(model_runner.cache_layout(meta.as_ref())?);
     let least = fewest_units(&layout, META_UNIT);
     // The element types the rank keeps each recurrent state in, as the model declared them: the
@@ -1207,6 +1332,7 @@ fn load_rank(
         elapsed_ms = elapsed_ms(),
         "the rank's communicator and meta model are ready"
     );
+    check_slot_alive()?;
     let (meta_config, meta_cache) = meta_owners(&model_runner, meta.as_ref(), &layout)?;
 
     // A member of the expert union takes its place in the union and the multiprocessors its
@@ -1221,7 +1347,8 @@ fn load_rank(
         None => None,
     };
 
-    let has_symmetric = group
+    let has_symmetric = groups_guard
+        .group
         .as_ref()
         .is_some_and(|g| g.communicator().symmetric().is_some());
     let images = model_runner.image_rows(meta.as_ref());
@@ -1260,7 +1387,7 @@ fn load_rank(
         let records = model_runner
             .media_records(&processors, &modules)
             .context("lowering the deployment's largest requests for the rank's profile run")?;
-        let partitionings = model_runner.partitionings(&block_axes);
+        let partitionings = model_runner.partitionings(&groups_guard.block_axes);
         let (mut keys, measured) = profile_media(
             &model_runner,
             (meta.as_ref(), &experts),
@@ -1302,7 +1429,7 @@ fn load_rank(
             Graphs::meta(Arc::clone(&unserved), inputs),
             None,
             &meta_cache,
-            group.clone(),
+            groups_guard.group.clone(),
             meta_member,
             &unserved,
         )?;
@@ -1352,7 +1479,7 @@ fn load_rank(
                         profilers.saturating_sub(1),
                         (&layout, &experts),
                         (&unserved, inputs),
-                        group.as_ref(),
+                        groups_guard.group.as_ref(),
                         has_content,
                     )?,
                 };
@@ -1396,7 +1523,7 @@ fn load_rank(
                     &model_runner,
                     (&meta, &layout),
                     &unserved,
-                    (group.as_ref(), member),
+                    (groups_guard.group.as_ref(), member),
                     has_content,
                 )
                 .context("profiling the widest buckets the deployment's options allow")?
@@ -1446,7 +1573,8 @@ fn load_rank(
     );
 
     if matches!(backing, Backing::Serving { .. }) {
-        let group_digest = group
+        let group_digest = groups_guard
+            .group
             .as_ref()
             .and_then(|g| g.communicator().symmetric())
             .and_then(|heap| heap.layout_digest());
@@ -1460,10 +1588,10 @@ fn load_rank(
                 "verified matching fabric symmetric buffer layout across hosts"
             );
         }
-        for (label, idx, blk_group) in &block_checks {
-            let digest = blk_group
-                .as_ref()
-                .and_then(|g| g.communicator().symmetric())
+        for (label, idx, axis_slot) in &block_checks {
+            let digest = axis_slot
+                .and_then(|slot| groups_guard.block_axes.get(slot))
+                .and_then(|(_, _, g)| g.communicator().symmetric())
                 .and_then(|heap| heap.layout_digest());
             check_fabric_layout_digests(&host, label, *idx, digest).with_context(|| {
                 format!("verifying cross-host fabric symmetric buffer layout for {label}")
@@ -1472,7 +1600,10 @@ fn load_rank(
     }
 
     let (storage, compiler) = match backing {
-        Backing::Serving { storage, compiler } => (storage, compiler),
+        Backing::Serving { storage, compiler } => {
+            check_slot_alive()?;
+            (storage, compiler)
+        }
         Backing::Sanitizer { compiler, .. } => {
             let client = client.context("a sanitizer rank holds its Storage Server client")?;
             let module_keys = crate::modules::kernels::module_keys(&keys)?;
@@ -1525,6 +1656,7 @@ fn load_rank(
             // The arena is sized when the rank opens, from the replay plan it computes
             // (`open_sanitizer_ranks`): until then it states the fewest units of the meta device.
             let units = least;
+            let (group, block_axes) = groups_guard.take();
             return Ok(LoadedRank {
                 model_runner,
                 client: Some(client),
@@ -1564,6 +1696,7 @@ fn load_rank(
             let units = model_runner
                 .arena_capacity(META_UNIT)
                 .map_or(least, |stated| stated.max(least));
+            let (group, block_axes) = groups_guard.take();
             return Ok(LoadedRank {
                 model_runner,
                 client: None,
@@ -1814,6 +1947,7 @@ fn load_rank(
     );
     let kernels =
         Arc::new(crate::modules::kernels::generation(FIRST_GENERATION).with_modules(modules));
+    check_slot_alive()?;
 
     let (model, _) =
         load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
@@ -1834,6 +1968,7 @@ fn load_rank(
     if let Some(hook) = weights_loaded {
         hook.arrive(computes_tokens);
     }
+    check_slot_alive()?;
 
     // Step 10a: the planning pass. Every bucket the serving runner captures is walked once on
     // the device (`Graphs::plan`), before the division and with no capture of the process open:
@@ -1847,14 +1982,14 @@ fn load_rank(
     let mut peaks = peaks;
     // How the rank partitions each function's forwards over its block groups, which the
     // planning runners take as the serving runner does.
-    let partitionings = model_runner.partitionings(&block_axes);
+    let partitionings = model_runner.partitionings(&groups_guard.block_axes);
     let planning = if computes_tokens {
         let profiled = peaks.graph;
         let pass = plan_load(
             &model_runner,
             (&model, &meta_config, &meta_cache),
             (device, &kernels),
-            (group.as_ref(), &union),
+            (groups_guard.group.as_ref(), &union),
             (has_content, &partitionings, &profiles),
             None,
         )?;
@@ -1955,6 +2090,7 @@ fn load_rank(
         None => 0,
     };
     regions.push(("expert transport", transport));
+    check_slot_alive()?;
     let (slots, (units, first)) =
         model_runner.divide(&client, device, &host, model.as_ref(), &layout, &regions)?;
     let replaces = host
@@ -1982,7 +2118,7 @@ fn load_rank(
                 &model_runner,
                 (&model, &meta_config, &meta_cache),
                 (device, &kernels),
-                (group.as_ref(), &union),
+                (groups_guard.group.as_ref(), &union),
                 (has_content, &partitionings, &profiles),
                 Some(held.region),
             )?;
@@ -2005,6 +2141,7 @@ fn load_rank(
         "the rank loaded its model and divided its device's quota"
     );
     let unit = model_runner.segment_granularity(device)?;
+    let (group, block_axes) = groups_guard.take();
     Ok(LoadedRank {
         model_runner,
         client: Some(client),
@@ -2132,6 +2269,7 @@ fn plan_load(
     // Tier-1 `enter_plan` (capture exclusion) and yield once to active serving collectives without
     // holding Tier-2 `driver_gate` across multi-millisecond vendor planning.
     for bucket in &buckets {
+        check_slot_alive()?;
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
         let cost = graphs
             .plan(&runner, bucket, kernels)
@@ -2688,6 +2826,7 @@ fn communicator_over(
     const MAX_NCCL_OOM_ATTEMPTS: usize = 6;
     let mut reclaim_bytes: u64 = 256 << 20;
     for attempt in 0..MAX_NCCL_OOM_ATTEMPTS {
+        check_slot_alive()?;
         let mut own = None;
         for (index, group) in collective.groups.iter().enumerate() {
             let Some(&root) = group.first().filter(|_| group.len() > 1) else {
