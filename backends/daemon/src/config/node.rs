@@ -24,34 +24,6 @@ pub struct Interfaces {
     addresses: Vec<IpAddr>,
 }
 
-/// RAII guard for the linked list returned by `getifaddrs(3)`.
-struct IfAddrs(*mut libc::ifaddrs);
-
-impl IfAddrs {
-    fn list() -> std::io::Result<Self> {
-        let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
-        // SAFETY: `first` is a valid out-pointer; on success `Drop` frees the list with
-        // `freeifaddrs`.
-        if unsafe { libc::getifaddrs(&raw mut first) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(Self(first))
-    }
-
-    fn head(&self) -> *const libc::ifaddrs {
-        self.0
-    }
-}
-
-impl Drop for IfAddrs {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` is the list `getifaddrs` returned, freed once on drop.
-            unsafe { libc::freeifaddrs(self.0) };
-        }
-    }
-}
-
 impl Interfaces {
     /// The addresses `addresses` names, as a host holds them.
     pub fn new(addresses: Vec<IpAddr>) -> Self {
@@ -65,50 +37,14 @@ impl Interfaces {
     ///
     /// Fails when the kernel does not list them.
     pub fn of_host() -> anyhow::Result<Self> {
-        let list =
-            IfAddrs::list().context("listing the addresses of this host's network interfaces")?;
-        let mut addresses = Vec::new();
-        let mut entry = list.head();
-        while !entry.is_null() {
-            // SAFETY: `entry` is a node of `list`, which stays allocated until `list` drops.
-            let interface = unsafe { &*entry };
-            if !interface.ifa_addr.is_null() {
-                // SAFETY: a non-null `ifa_addr` points to a socket address whose family field
-                // states which of the address structures it is.
-                addresses.extend(unsafe { address_of(interface.ifa_addr) });
-            }
-            entry = interface.ifa_next;
-        }
+        let addresses = service::host_interface_addrs()
+            .context("listing the addresses of this host's network interfaces")?;
         Ok(Self { addresses })
     }
 
     /// Whether `address` is one of this host's own.
     pub fn holds(&self, address: IpAddr) -> bool {
         address.is_loopback() || self.addresses.contains(&address)
-    }
-}
-
-/// The IP address of the socket address at `address`; `None` for a family other than IPv4 and
-/// IPv6, such as a link-layer address an interface also lists.
-///
-/// # Safety
-///
-/// `address` points to a socket address of the family its `sa_family` states.
-unsafe fn address_of(address: *const libc::sockaddr) -> Option<IpAddr> {
-    // SAFETY: the caller's contract: `address` points to a socket address.
-    match i32::from(unsafe { (*address).sa_family }) {
-        libc::AF_INET => {
-            // SAFETY: an `AF_INET` socket address is a `sockaddr_in`.
-            let address = unsafe { &*address.cast::<libc::sockaddr_in>() };
-            // `s_addr` holds the address in network order, as its bytes in memory.
-            Some(IpAddr::from(address.sin_addr.s_addr.to_ne_bytes()))
-        }
-        libc::AF_INET6 => {
-            // SAFETY: an `AF_INET6` socket address is a `sockaddr_in6`.
-            let address = unsafe { &*address.cast::<libc::sockaddr_in6>() };
-            Some(IpAddr::from(address.sin6_addr.s6_addr))
-        }
-        _ => None,
     }
 }
 

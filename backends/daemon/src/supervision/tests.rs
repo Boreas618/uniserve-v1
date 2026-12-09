@@ -387,23 +387,12 @@ enum Resumption {
 /// descriptor can be made meanwhile, and restores the limit after.
 fn without_descriptors<T>(during: impl FnOnce() -> T) -> T {
     let open = std::fs::read_dir("/proc/self/fd").unwrap().count();
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: reads this process's limit into `limit`.
-    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
-    assert_eq!(read, 0);
-    let lowered = libc::rlimit {
-        // The directory read above held one descriptor more than remain open.
-        rlim_cur: libc::rlim_t::try_from(open).unwrap().saturating_sub(1),
-        rlim_max: limit.rlim_max,
-    };
-    // SAFETY: sets this process's soft limit, below its hard one.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+    let (soft, hard) = ::service::get_nofile_limit();
+    // The directory read above held one descriptor more than remain open.
+    let lowered = u64::try_from(open).unwrap().saturating_sub(1);
+    ::service::set_nofile_limit(Some(lowered), hard).unwrap();
     let result = during();
-    // SAFETY: restores the limit read above.
-    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    ::service::set_nofile_limit(soft, hard).unwrap();
     result
 }
 
@@ -569,8 +558,7 @@ fn cpu_launch(host: &str, engine: u64, epoch: u64) -> Vec<u8> {
 }
 
 fn pid_alive(pid: u32) -> bool {
-    // SAFETY: `kill(pid, 0)` only checks process existence.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    ::service::signal_process(pid, 0).is_ok()
 }
 
 fn connect_client(address: &str, deployment: &str) -> Connection {
@@ -1360,7 +1348,6 @@ fn member_disconnect_during_exec_fails_without_hanging() {
 /// the whole lease.
 #[test]
 fn a_members_lease_outlasts_a_slow_storage_start_on_the_leaders_node() {
-    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     use storage_server::transfer::calibration::{Calibration, Cost, FORMAT, LinkCost, Method};
 
@@ -1403,9 +1390,7 @@ fn a_members_lease_outlasts_a_slow_storage_start_on_the_leaders_node() {
     .write(&record)
     .unwrap();
     let calibration = dir.path().join("transfer-calibration.json");
-    let path = std::ffi::CString::new(calibration.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `path` is a valid NUL-terminated path for the call's duration.
-    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    ::service::mkfifo(&calibration, 0o600).unwrap();
     settings.server.transfer_calibration = Some(calibration.clone());
 
     // The FIFO's writer: once the leader's start opened it for its first read, it waits the

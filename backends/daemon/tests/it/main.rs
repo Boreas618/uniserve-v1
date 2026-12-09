@@ -3,6 +3,7 @@
 //! them, with real child processes.
 
 #![cfg(test)]
+#![forbid(unsafe_code)]
 
 mod nodes;
 mod supervision;
