@@ -383,14 +383,11 @@ enum Resumption {
     Refused,
 }
 
-/// Runs `during` with the process's limit of open descriptors at the number open now, so no
-/// descriptor can be made meanwhile, and restores the limit after.
+/// Runs `during` with the process's soft descriptor limit at zero, so no new descriptor can be
+/// allocated meanwhile regardless of sparse inherited descriptors, and restores the limit after.
 fn without_descriptors<T>(during: impl FnOnce() -> T) -> T {
-    let open = std::fs::read_dir("/proc/self/fd").unwrap().count();
     let (soft, hard) = ::service::get_nofile_limit();
-    // The directory read above held one descriptor more than remain open.
-    let lowered = u64::try_from(open).unwrap().saturating_sub(1);
-    ::service::set_nofile_limit(Some(lowered), hard).unwrap();
+    ::service::set_nofile_limit(Some(0), hard).unwrap();
     let result = during();
     ::service::set_nofile_limit(soft, hard).unwrap();
     result
