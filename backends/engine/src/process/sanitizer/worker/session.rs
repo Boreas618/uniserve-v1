@@ -117,16 +117,17 @@ impl Session {
         })?
         .context("the sanitizer computes on devices and compiles their modules")?;
 
+        let raw_ranks = model_runner.ranks()?;
+        if raw_ranks.is_empty() {
+            bail!("the sanitizer's launch places no rank on this host");
+        }
+        let expert_union = raw_ranks.iter().any(|rank| rank.union().is_some());
         let (shape_draft, page, served, slots) =
-            build_shape_and_buckets(spec, &model_runner, &launch)?;
-        let model_runners: Vec<ModelRunner> = model_runner
-            .ranks()?
+            build_shape_and_buckets(spec, &model_runner, &launch, expert_union)?;
+        let model_runners: Vec<ModelRunner> = raw_ranks
             .into_iter()
             .map(|rank| rank.with_slots(slots + 1).with_buckets(served.clone()))
             .collect();
-        if model_runners.is_empty() {
-            bail!("the sanitizer's launch places no rank on this host");
-        }
 
         let mut loaded =
             load_golden_ranks(spec, &launch, &compiler, model_runners, &preloaded_devices)?;
@@ -534,6 +535,66 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // If `Session` unwinds without an explicit `Session::teardown` call (e.g. a broken IPC
+        // send), drop any staged candidate runners first so cloned transport region leases clear
+        // before tearing down the golden ranks' expert-exchange transports in parallel.
+        self.staged = None;
+        let ranks = std::mem::take(&mut self.ranks);
+        if !ranks.is_empty() {
+            teardown_ranks(ranks, self.memory_limit, false);
+            let _ = platform::reclaim::flush();
+        }
+    }
+}
+
+/// RAII guard that runs a collective teardown closure on `items` if dropped before [`Self::take`],
+/// preventing sequential main-thread drops of expert-union transports on early `?` error returns.
+struct TeardownGuard<T, F: FnOnce(Vec<T>)> {
+    items: Vec<T>,
+    teardown: Option<F>,
+}
+
+impl<T, F: FnOnce(Vec<T>)> TeardownGuard<T, F> {
+    fn new(items: Vec<T>, teardown: F) -> Self {
+        Self {
+            items,
+            teardown: Some(teardown),
+        }
+    }
+
+    fn take(mut self) -> Vec<T> {
+        self.teardown = None;
+        std::mem::take(&mut self.items)
+    }
+}
+
+impl<T, F: FnOnce(Vec<T>)> std::ops::Deref for TeardownGuard<T, F> {
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl<T, F: FnOnce(Vec<T>)> std::ops::DerefMut for TeardownGuard<T, F> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.items
+    }
+}
+
+impl<T, F: FnOnce(Vec<T>)> Drop for TeardownGuard<T, F> {
+    fn drop(&mut self) {
+        if let Some(teardown) = self.teardown.take() {
+            let items = std::mem::take(&mut self.items);
+            if !items.is_empty() {
+                teardown(items);
+            }
+        }
+    }
+}
+
 /// Stateful controller for the NVML-bounded `PoisonPool` sizing and first-forward reclaim-and-retry
 /// loop during [`Session::load`].
 ///
@@ -674,8 +735,14 @@ impl PoisonPoolSizer {
                 .iter()
                 .map(|rank| progress.watch(rank.model_runner.rank() as usize))
                 .collect();
-            let mut ranks =
-                init_golden_ranks(loaded, memories, watches, &plan.full.pages, arena_budget)?;
+            let memory_limit = self.memory_limit;
+            let mut ranks = TeardownGuard::new(
+                init_golden_ranks(loaded, memories, watches, &plan.full.pages, arena_budget)?,
+                move |ranks| {
+                    teardown_ranks(ranks, memory_limit, false);
+                    let _ = platform::reclaim::flush();
+                },
+            );
 
             // Execute `golden_full` to warm all first-launch CUDA/cuBLASLt runtime handles,
             // check bystander `PoisonPool` integrity on the Gen 0 baseline, and verify exact
@@ -732,7 +799,12 @@ impl PoisonPoolSizer {
                         limit = self.memory_limit,
                         "first-forward NVML plus exact offline diagnostic scratch exceeded sanitizer_config.memory_limit; reclaiming PoisonPool/runner and retrying with exact measured baseline"
                     );
-                    reclaim_oversized_ranks(ranks, loaded, &meta_caches, &base_model_runners);
+                    reclaim_oversized_ranks(
+                        ranks.take(),
+                        loaded,
+                        &meta_caches,
+                        &base_model_runners,
+                    );
                     platform::reclaim::flush()
                         .context("flushing reclaimed sanitizer PoisonPool/runner allocations")?;
                     self.remeasure_after_reclaim(
@@ -792,7 +864,7 @@ impl PoisonPoolSizer {
                 rank.golden_outputs = outputs;
                 rank.golden_poison = poison;
             }
-            return Ok((ranks, plan, full_elapsed));
+            return Ok((ranks.take(), plan, full_elapsed));
         }
     }
 
@@ -1013,6 +1085,7 @@ fn build_shape_and_buckets(
     spec: &SanitizerSpec,
     model_runner: &ModelRunner,
     launch: &proto::config::EngineArgs,
+    expert_union: bool,
 ) -> Result<(ReplayShape, u32, Buckets, u32)> {
     let function = |decode: bool| -> Cow<'static, str> {
         model_runner
@@ -1042,20 +1115,17 @@ fn build_shape_and_buckets(
             .chunked_prefill_size
             .map_or(512, |size| size.get() as u32),
         vocabulary: 0,
+        expert_union,
     };
     let page = model_runner.page_tokens();
 
     // Pre-profile the exact union of buckets for every candidate real batch (and its halved
     // shrink sizes) so any batch chosen by `select_fitting_batch` under `agreed_avail` is
-    // guaranteed to have profiled graphs on every rank.
-    let (mut buckets, slots) = candidate_buckets(&spec.batches, &shape_draft, page)?;
-    buckets.extend(
-        model_runner
-            .buckets()
-            .iter()
-            .filter(|bucket| bucket.is_expert_join())
-            .cloned(),
-    );
+    // guaranteed to have profiled graphs on every rank. When `expert_union` is true, every
+    // replay bucket carries its exact per-step exchange capacity (`tokens.max(1)`) directly and
+    // serving's `expert_join` buckets are omitted so `ModelRunner::join_union` preserves the
+    // compact replay shapes without expanding to serving capacity tiers.
+    let (buckets, slots) = candidate_buckets(&spec.batches, &shape_draft, page)?;
     Ok((shape_draft, page, Buckets::new(buckets), slots))
 }
 
@@ -1133,4 +1203,43 @@ fn measure_post_warmup_baselines(loaded: &[LoadedRank], memory_limit: u64) -> Re
         );
     }
     Ok(baselines)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::rank::run_rank_tasks;
+    use super::TeardownGuard;
+
+    #[test]
+    fn teardown_guard_runs_parallel_collective_release_on_error_and_skips_when_taken() {
+        const RANKS: usize = 4;
+        let released = AtomicUsize::new(0);
+        let barrier = Barrier::new(RANKS);
+
+        // Early error path: dropping the guard without calling `take()` runs the parallel
+        // teardown closure so all 4 ranks meet on the collective release barrier concurrently.
+        let err_path = || -> anyhow::Result<()> {
+            let _guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
+                run_rank_tasks(ranks, "guard-test", |_| {
+                    barrier.wait();
+                    released.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            anyhow::bail!("simulated replay failure");
+        };
+        assert!(err_path().is_err());
+        assert_eq!(released.load(Ordering::Relaxed), RANKS);
+
+        // Success / reclaim handoff path: `take()` disarms the guard so teardown never runs twice.
+        let spurious = AtomicUsize::new(0);
+        let guard = TeardownGuard::new((0..RANKS).collect(), |ranks| {
+            spurious.fetch_add(ranks.len(), Ordering::Relaxed);
+        });
+        let taken = guard.take();
+        assert_eq!(taken.len(), RANKS);
+        assert_eq!(spurious.load(Ordering::Relaxed), 0);
+    }
 }

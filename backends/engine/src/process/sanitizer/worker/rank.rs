@@ -179,11 +179,12 @@ pub(super) fn open_sanitizer_ranks(
     baselines: &[u64],
     memory_limit: u64,
 ) -> Result<Vec<SanitizerRankMemory>> {
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(ranks.len());
-        for (index, rank) in ranks.iter_mut().enumerate() {
-            let baseline = baselines.get(index).copied().unwrap_or(0);
-            let handle =
+    let outcomes: Vec<Result<SanitizerRankMemory>> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = ranks
+            .iter_mut()
+            .enumerate()
+            .map(|(index, rank)| {
+                let baseline = baselines.get(index).copied().unwrap_or(0);
                 spawn_scoped_with_scope(scope, format!("sanitizer-open-{index}"), move || {
                     open_sanitizer_rank(
                         rank,
@@ -194,18 +195,51 @@ pub(super) fn open_sanitizer_ranks(
                         memory_limit,
                     )
                 })
-                .context("starting a sanitizer rank's opening")?;
-            handles.push(handle);
-        }
-        handles
+            })
+            .collect();
+        spawned
             .into_iter()
-            .map(|handle| {
+            .map(|spawn| {
+                let handle = spawn.context("starting a sanitizer rank's opening")?;
                 handle
                     .join()
                     .map_err(|_| anyhow!("a sanitizer rank's opening panicked"))?
             })
-            .collect::<Result<Vec<_>>>()
-    })
+            .collect()
+    });
+    if outcomes.iter().any(Result::is_err) {
+        let mut first_error = None;
+        let items: Vec<_> = ranks
+            .iter_mut()
+            .zip(outcomes)
+            .map(|(rank, outcome)| match outcome {
+                Ok(memory) => (rank, Some(memory)),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    (rank, None)
+                }
+            })
+            .collect();
+        run_rank_tasks(items, "open-abort", |(rank, memory)| {
+            if let Some(memory) = &memory {
+                let _ = memory.stream.synchronize();
+            }
+            let Loaded::Text(text) = &mut rank.loaded;
+            if let Some(mut runner) = text.runner.take() {
+                let member = runner.leave_union();
+                drop(runner);
+                if let Some(member) = member {
+                    let _ = member.release();
+                }
+            }
+            drop(memory);
+        });
+        let _ = platform::reclaim::flush();
+        return Err(first_error.unwrap_or_else(|| anyhow!("opening sanitizer ranks failed")));
+    }
+    outcomes.into_iter().collect()
 }
 
 /// One rank of [`open_sanitizer_ranks`].
@@ -317,7 +351,7 @@ fn open_sanitizer_rank(
         )?,
         None => None,
     };
-    let mut runner = model_runner.runner(
+    let runner = model_runner.runner(
         Arc::clone(&text.model),
         config.clone(),
         graphs,
@@ -327,11 +361,17 @@ fn open_sanitizer_rank(
         member,
         kernels,
     )?;
+    // Publish `runner` into `text` immediately so any later fallible call on this rank returns
+    // without dropping a single rank's expert-exchange transport inline (which would block on the
+    // collective release barrier before sibling ranks join in `open_sanitizer_ranks`).
+    text.config = config;
+    text.cache = cache;
+    let runner = text.runner.insert(runner);
     if text.has_content {
         runner.set_content()?;
     }
     runner.set_partitionings(model_runner.partitionings(&text.block_axes));
-    Forward::graphs(&runner).adopt_profiles(&text.profiles);
+    Forward::graphs(runner).adopt_profiles(&text.profiles);
 
     // Refresh exact measured process GPU memory after runner/stream/allocator setup.
     if let Some(nvml) = measure_nvml(device, "open_sanitizer_rank")? {
@@ -347,9 +387,6 @@ fn open_sanitizer_rank(
         "sanitizer rank opened with exact PoisonPool arena and activation region"
     );
 
-    text.config = config;
-    text.cache = cache;
-    text.runner = Some(runner);
     Ok(SanitizerRankMemory {
         region,
         region_bytes,
@@ -366,8 +403,8 @@ pub(super) fn init_golden_ranks(
     pages: &[u32],
     arena_budget: u64,
 ) -> Result<Vec<GoldenRank>> {
-    std::thread::scope(|scope| -> Result<Vec<GoldenRank>> {
-        let handles: Vec<_> = loaded
+    let outcomes: Vec<Result<GoldenRank>> = std::thread::scope(|scope| {
+        let spawned: Vec<_> = loaded
             .iter_mut()
             .zip(memories)
             .zip(watches)
@@ -384,15 +421,20 @@ pub(super) fn init_golden_ranks(
                         .map(Arc::clone)
                         .context("a sanitizer rank holds no weight store")?;
                     let Loaded::Text(text) = &mut rank.loaded;
-                    let runner = text
-                        .runner
-                        .take()
-                        .context("a sanitizer rank was not opened")?;
+                    if text.runner.is_none() {
+                        anyhow::bail!("a sanitizer rank was not opened");
+                    }
                     let rank_layout = Arc::clone(service::lock(&text.cache).layout());
                     let rank_poison = build_poison_layout(&rank_layout, pages, Some(arena_budget));
                     let tables = poison_tables(&rank_layout, pages, &rank_poison)?;
                     service::lock(&text.cache).sync_tables(&tables, Some(&memory.stream))?;
                     memory.stream.synchronize()?;
+                    // Take `text.runner` only after every fallible step completes so an early
+                    // error leaves the runner in `text.runner` for collective parallel teardown.
+                    let runner = text
+                        .runner
+                        .take()
+                        .context("a sanitizer rank was not opened")?;
 
                     Ok(GoldenRank {
                         model_runner: rank.model_runner.clone(),
@@ -417,18 +459,65 @@ pub(super) fn init_golden_ranks(
                         golden_poison: None,
                     })
                 })
-                .with_context(|| format!("starting sanitizer rank {index}'s thread"))
             })
-            .collect::<Result<Vec<_>>>()?;
-        handles
+            .collect();
+        spawned
             .into_iter()
-            .map(|handle| {
+            .enumerate()
+            .map(|(index, spawn)| {
+                let handle =
+                    spawn.with_context(|| format!("starting sanitizer rank {index}'s thread"))?;
                 handle.join().map_err(|_| {
                     anyhow!("initializing a sanitizer rank's PoisonPool tables panicked")
                 })?
             })
             .collect()
-    })
+    });
+    if outcomes.iter().any(Result::is_err) {
+        let mut first_error = None;
+        let items: Vec<_> = loaded
+            .iter_mut()
+            .zip(outcomes)
+            .map(|(loaded_rank, outcome)| match outcome {
+                Ok(rank) => (loaded_rank, Some(rank)),
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    (loaded_rank, None)
+                }
+            })
+            .collect();
+        run_rank_tasks(items, "init-abort", |(loaded_rank, rank)| match rank {
+            Some(mut rank) => {
+                let _ = rank.stream.synchronize();
+                let member = rank.runner.leave_union();
+                drop(rank.runner);
+                drop(rank.model);
+                drop(rank.cache);
+                drop(rank.region);
+                drop(rank.readback);
+                drop(rank.store);
+                if let Some(member) = member {
+                    let _ = member.release();
+                }
+                drop(rank.stream);
+            }
+            None => {
+                let Loaded::Text(text) = &mut loaded_rank.loaded;
+                if let Some(mut runner) = text.runner.take() {
+                    let member = runner.leave_union();
+                    drop(runner);
+                    if let Some(member) = member {
+                        let _ = member.release();
+                    }
+                }
+            }
+        });
+        let _ = platform::reclaim::flush();
+        return Err(first_error.unwrap_or_else(|| anyhow!("initializing sanitizer ranks failed")));
+    }
+    outcomes.into_iter().collect()
 }
 
 /// Reclaims every byte of oversized `PoisonPool`, `StepPages`, `Slots`, and activation regions
@@ -518,7 +607,7 @@ pub(super) fn teardown_ranks(ranks: Vec<GoldenRank>, memory_limit: u64, poisoned
 /// Executes `work` over every item in `items` on one scoped rank thread per item, always dropping
 /// the queue mutex guard before invoking `work` so collective calls across ranks run concurrently
 /// without serializing or deadlocking on the work queue mutex.
-fn run_rank_tasks<T: Send>(items: Vec<T>, verb: &str, work: impl Fn(T) + Sync) {
+pub(super) fn run_rank_tasks<T: Send>(items: Vec<T>, verb: &str, work: impl Fn(T) + Sync) {
     let pending = Mutex::new(VecDeque::from(items));
     std::thread::scope(|scope| {
         let count = service::lock(&pending).len();

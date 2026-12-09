@@ -512,9 +512,6 @@ pub struct ModelRunner {
     /// Policy decision cached by [`Runner::missing_buckets`] for `batch.id.0` so
     /// [`ModelRunner::choose`] never runs the deployment's runner policy twice for one batch.
     cached_decision: RefCell<Option<(u64, Decision)>>,
-    /// This rank's member of the expert union, for a model whose experts are split across
-    /// ranks.
-    union: Option<Member>,
     /// What the member of the union lends the runner's forwards: the transport's regions, with
     /// which every forward instance of the runner shapes its exchange.
     regions: Option<Regions>,
@@ -537,6 +534,11 @@ pub struct ModelRunner {
     /// unit-stride decode (`stride == 1`) stay at rotation 0, letting [`Runner::settle_slot`] skip
     /// the no-op CUDA copy and stream wait on prefill-only cards.
     slot_rotated: RefCell<Vec<bool>>,
+    /// This rank's member of the expert union, for a model whose experts are split across
+    /// ranks. Declared last so `active`, `regions`, `shapes`, and `models` drop every lease over
+    /// the transport's views before `Member` / `Transport` drops (avoiding active-lease retention
+    /// if a runner unwinds without calling [`Runner::leave_union`]).
+    union: Option<Member>,
 }
 
 /// One shape of a runner: what a kernel generation's options fix of it, and the graphs captured
@@ -949,7 +951,6 @@ impl ModelRunner {
             page_work: None,
             eager: Cell::new(false),
             cached_decision: RefCell::new(None),
-            union: None,
             regions: None,
             stream,
             inputs: Vec::new(),
@@ -958,6 +959,7 @@ impl ModelRunner {
             models: Trial::default(),
             store,
             slot_rotated: RefCell::new(vec![false; slot_count]),
+            union: None,
         };
 
         // Every input tensor lies inside the block the graphs were made for.
@@ -1053,17 +1055,12 @@ impl ModelRunner {
             ));
         }
 
-        self.active.buckets = plan::union_buckets(&Policy::plan_expert_buckets(
-            (
-                self.active.model.builtins(),
-                self.active.model.module().as_ref(),
-            ),
+        self.active.buckets = Self::resolve_union_buckets(
+            &self.active.model,
             &self.active.config.buckets,
-            member.capacity(),
-            member.beside(),
+            &member,
             &self.store,
-            Arc::new(registry::Unreachable),
-        )?)?;
+        )?;
         self.active.policy = Arc::new(Mutex::new(Policy::new(
             (
                 self.active.model.builtins(),
@@ -1079,6 +1076,30 @@ impl ModelRunner {
         self.regions = Some(member.regions());
         self.union = Some(member);
         Ok(())
+    }
+
+    /// Resolves the buckets a member of an expert union executes: preserves explicitly
+    /// capacity-stamped buckets (`capacity > 0`, as supplied by shadow replay) verbatim after
+    /// validating against `member.capacity()`, and expands un-stamped serving buckets
+    /// (`capacity == 0`) across the deployment's capacity classes through
+    /// [`Policy::plan_expert_buckets`].
+    fn resolve_union_buckets(
+        model: &crate::package::PackageModel,
+        configured: &Buckets,
+        member: &Member,
+        store: &Arc<crate::stats::Store>,
+    ) -> Result<Buckets> {
+        if let Some(explicit) = plan::explicit_union_buckets(configured, member.capacity())? {
+            return Ok(explicit);
+        }
+        plan::union_buckets(&Policy::plan_expert_buckets(
+            (model.builtins(), model.module().as_ref()),
+            configured,
+            member.capacity(),
+            member.beside(),
+            store,
+            Arc::new(registry::Unreachable),
+        )?)
     }
 
     /// The shape of `options` (module documentation, "Shapes") computing with `model`, over the
@@ -1130,14 +1151,7 @@ impl ModelRunner {
                     member.capacity()
                 )));
             }
-            buckets = plan::union_buckets(&Policy::plan_expert_buckets(
-                (model.builtins(), model.module().as_ref()),
-                &config.buckets,
-                member.capacity(),
-                member.beside(),
-                &self.store,
-                Arc::new(registry::Unreachable),
-            )?)?;
+            buckets = Self::resolve_union_buckets(model, &config.buckets, member, &self.store)?;
         }
 
         let stream = if device { self.stream.as_ref() } else { None };
@@ -1303,7 +1317,6 @@ impl ModelRunner {
             page_work: None,
             eager: Cell::new(false),
             cached_decision: RefCell::new(None),
-            union: None,
             regions: self.regions.clone(),
             stream: None,
             inputs: Vec::new(),
@@ -1312,6 +1325,7 @@ impl ModelRunner {
             models: Trial::default(),
             store: Arc::clone(&self.store),
             slot_rotated: RefCell::new(vec![false; slot_count]),
+            union: None,
         }
     }
 
