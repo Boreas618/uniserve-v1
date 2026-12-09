@@ -51,7 +51,7 @@
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
@@ -528,18 +528,7 @@ fn holder_in(registry: &Path, gpu: u32) -> io::Result<Option<String>> {
             ));
         }
     };
-    // SAFETY: `flock` is a plain C struct of integers, for which all zero bytes are a value.
-    let mut range: libc::flock = unsafe { std::mem::zeroed() };
-    range.l_type = libc::F_WRLCK as libc::c_short;
-    range.l_whence = libc::SEEK_SET as libc::c_short;
-    range.l_start = libc::off_t::try_from(offset(gpu)).map_err(io::Error::other)?;
-    range.l_len = SLOT as libc::off_t;
-    // SAFETY: fcntl reads and rewrites the lock description it is given, on a descriptor `file`
-    // owns. A test needs no write access: the file stays read-only to this daemon.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_GETLK, &mut range) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if range.l_type == libc::F_UNLCK as libc::c_short {
+    if !service::ofd_is_locked(file.as_fd(), offset(gpu), SLOT)? {
         return Ok(None);
     }
     let mut slot = vec![0; SLOT as usize];
@@ -552,37 +541,13 @@ fn holder_in(registry: &Path, gpu: u32) -> io::Result<Option<String>> {
 /// Takes the open file description lock of `gpu`'s slot in `file` without waiting; whether it
 /// was taken, `false` when another open file description holds it.
 fn lock(file: &File, gpu: u32) -> io::Result<bool> {
-    set_lock(file, gpu, libc::F_WRLCK)
+    service::ofd_try_lock(file.as_fd(), offset(gpu), SLOT)
 }
 
 /// Releases the open file description lock of `gpu`'s slot in `file`, which another open file
 /// description never refuses.
 fn unlock(file: &File, gpu: u32) -> io::Result<()> {
-    set_lock(file, gpu, libc::F_UNLCK).map(drop)
-}
-
-/// Sets the open file description lock of `gpu`'s slot in `file` to `kind` (`F_WRLCK` or
-/// `F_UNLCK`) without waiting; whether it was set, `false` when another open file description
-/// holds a lock that conflicts with it.
-fn set_lock(file: &File, gpu: u32, kind: libc::c_int) -> io::Result<bool> {
-    // SAFETY: `flock` is a plain C struct of integers, for which all zero bytes are a value.
-    let mut range: libc::flock = unsafe { std::mem::zeroed() };
-    range.l_type = kind as libc::c_short;
-    range.l_whence = libc::SEEK_SET as libc::c_short;
-    range.l_start = libc::off_t::try_from(offset(gpu)).map_err(io::Error::other)?;
-    range.l_len = SLOT as libc::off_t;
-    loop {
-        // SAFETY: fcntl reads the lock description it is given, on a descriptor `file` owns.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) } == 0 {
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EAGAIN | libc::EACCES) => return Ok(false),
-            Some(libc::EINTR) => {}
-            _ => return Err(error),
-        }
-    }
+    service::ofd_unlock(file.as_fd(), offset(gpu), SLOT)
 }
 
 /// The node ordinal of the GPU a launch names by `ordinal`: the ordinal itself, or, when the
@@ -756,50 +721,43 @@ mod tests {
         claims.claim(&[0]).unwrap();
     }
 
-    /// A daemon's claims end when it drops them, while a child forked by another thread of its
-    /// process still holds a duplicate of the registration's descriptor: the child holds every
-    /// descriptor of the process from its fork until its exec closes them.
+    /// A daemon's claims end when it drops them, even while a child process still holds a
+    /// duplicate of the registration's open file description: `Drop` explicitly unlocks each slot
+    /// on the open file description instead of relying on closing the last descriptor.
     #[test]
     fn a_dropped_claim_ends_while_a_forked_child_holds_the_descriptor() {
-        use std::io::{Read as _, Write as _};
-        use std::os::fd::AsRawFd as _;
-        use std::os::unix::process::CommandExt as _;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::process::{Command, Stdio};
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join(NODE);
         let mut first = Gpus::open(&path, "first").unwrap();
         first.claim(&[0]).unwrap();
 
-        // The child reports its fork on `forked` and waits on `release` before it executes, so it
-        // holds the registration's descriptor across the drop below.
-        let (mut forked, forked_end) = std::io::pipe().unwrap();
-        let (release_end, mut release) = std::io::pipe().unwrap();
-        let (forked_end, release_end) = (forked_end.as_raw_fd(), release_end.as_raw_fd());
-        let mut command = std::process::Command::new("true");
-        // SAFETY: the closure runs in the forked child between fork and exec and calls only
-        // `write` and `read`, which are async-signal-safe, on descriptors this test holds open
-        // until the child exited.
-        unsafe {
-            command.pre_exec(move || {
-                let mut byte = 0_u8;
-                if libc::write(forked_end, std::ptr::from_ref(&byte).cast(), 1) != 1
-                    || libc::read(release_end, std::ptr::from_mut(&mut byte).cast(), 1) != 1
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        // A spawn returns once its child executed, so it runs on a thread of its own.
-        let child = std::thread::spawn(move || command.spawn().unwrap().wait().unwrap());
-        forked.read_exact(&mut [0]).unwrap();
+        // Pass a duplicate of `first`'s open file description into a child process that signals
+        // readiness on stdout and stays alive until its stdin closes.
+        let held = first.file.try_clone().unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "printf 'ready\\n'; read _ || true"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        service::inherit(&mut command, [held.as_fd()]);
+        let mut child = command.spawn().unwrap();
+        drop(held);
+
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "ready\n");
 
         drop(first);
         let mut second = Gpus::open(&path, "second").unwrap();
         let claimed = second.claim(&[0]);
 
-        release.write_all(&[1]).unwrap();
-        assert!(child.join().unwrap().success());
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        assert!(child.wait().unwrap().success());
         claimed.expect("the dropped claim of GPU 0 ended");
     }
 

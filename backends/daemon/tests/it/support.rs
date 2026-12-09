@@ -3,8 +3,9 @@
 //! `stand-in-engine` binary, the image the tests' nodes run their engines from.
 
 use std::collections::VecDeque;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use daemon::DaemonOptions;
 use proto::process::{
@@ -308,22 +309,8 @@ impl Process {
 
     /// Whether the pidfd turned readable within `milliseconds` (forever for -1).
     fn poll(&self, milliseconds: libc::c_int) -> bool {
-        let mut polled = libc::pollfd {
-            fd: self.pidfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        loop {
-            // SAFETY: one valid pollfd for the call.
-            let ready = unsafe { libc::poll(&mut polled, 1, milliseconds) };
-            if ready >= 0 {
-                return ready > 0;
-            }
-            assert_eq!(
-                std::io::Error::last_os_error().kind(),
-                std::io::ErrorKind::Interrupted
-            );
-        }
+        let timeout = u64::try_from(milliseconds).ok().map(Duration::from_millis);
+        service::poll_readable(self.pidfd.as_fd(), timeout).unwrap()
     }
 }
 

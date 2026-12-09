@@ -150,14 +150,8 @@ fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(Asker, Ex
 /// Waits until process `pid` exited (its pidfd turns readable), without reaping it.
 fn await_exit(pid: u32) {
     let pidfd = pidfd_open(pid).unwrap();
-    let mut ready = [libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    }];
-    // SAFETY: polls one live descriptor for at most 30 s.
-    let polled = unsafe { libc::poll(ready.as_mut_ptr(), 1, 30_000) };
-    assert_eq!(polled, 1, "the process did not exit");
+    let ready = ::service::poll_readable(pidfd.as_fd(), Some(Duration::from_secs(30))).unwrap();
+    assert!(ready, "the process did not exit");
 }
 
 /// Whether process `pid` still runs (exists and is no zombie).
@@ -373,8 +367,7 @@ fn a_killed_process_leaves_none_of_the_nccl_files_it_stated() {
     let pid = written_pid(&marker);
     assert!(segment.exists());
 
-    // SAFETY: kills the stand-in this test started, by the id it wrote.
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let _ = ::service::signal_process(u32::try_from(pid).unwrap(), libc::SIGKILL);
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
     let left = segment.exists();
     let _ = std::fs::remove_file(&segment);
@@ -434,9 +427,7 @@ fn a_session_held_only_by_a_zombie_of_another_parent_ends_with_its_process() {
     supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(5)), 1);
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
     let left = segment.exists();
-    // SAFETY: ends the outsider this test's process started, by the id it wrote; its zombie
-    // child is reaped by whoever adopts it.
-    unsafe { libc::kill(parent, libc::SIGKILL) };
+    let _ = ::service::signal_process(u32::try_from(parent).unwrap(), libc::SIGKILL);
     let _ = std::fs::remove_file(&segment);
     assert!(
         zombie,
@@ -479,8 +470,7 @@ fn a_stop_ends_every_process_of_the_engines_session() {
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
     assert_eq!(exits.len(), 1, "{exits:?}");
     let ran = runs(job);
-    // SAFETY: ends what the test left by its process id, if anything.
-    unsafe { libc::kill(job, libc::SIGKILL) };
+    let _ = ::service::signal_process(u32::try_from(job).unwrap(), libc::SIGKILL);
     assert!(
         !ran,
         "the engine's job outlived the stop that reported the engine ended"
@@ -931,8 +921,7 @@ fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     ));
 
     // The host aborts immediately as `EngineHost` does after sending `sticky_fault: true`.
-    // SAFETY: terminates the `/bin/sleep` child this test started.
-    unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+    let _ = ::service::signal_process(pid, libc::SIGKILL);
 
     let mut collected = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(30);
