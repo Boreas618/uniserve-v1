@@ -671,8 +671,15 @@ impl Scheduler {
         let prompt = entry.prompt.clone();
         let input = &entry.input;
         let resumed = input.generated_token_ids.len();
-        let max_tokens =
-            u32::try_from(input.max_und_tokens.saturating_sub(resumed)).unwrap_or(u32::MAX);
+        // Media requests encode their planned calls as prompt positions and end via
+        // `entry.terminal` on the last call without committing generated tokens; `Serving::arrive`
+        // enforces `stop.max_tokens >= 1` (`S9-040`), so supply `1` for media views while leaving
+        // zero-token token requests rejected.
+        let max_tokens = if entry.media.is_some() {
+            1
+        } else {
+            u32::try_from(input.max_und_tokens.saturating_sub(resumed)).unwrap_or(u32::MAX)
+        };
         let min_tokens =
             u32::try_from(input.sampling.min_tokens.saturating_sub(resumed)).unwrap_or(u32::MAX);
         let seed = input.sampling.seed.unwrap_or(0);
