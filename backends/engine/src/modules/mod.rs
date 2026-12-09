@@ -7,7 +7,7 @@
 pub(crate) mod kernels;
 mod place;
 
-pub use kernels::generation;
+pub use kernels::{generation, meta_generation};
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
