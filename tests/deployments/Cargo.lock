@@ -997,7 +997,6 @@ version = "2.0.0"
 dependencies = [
  "hlse",
  "layers",
- "qwen3-vl",
  "serde",
  "serde_json",
  "thiserror",
