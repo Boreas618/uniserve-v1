@@ -240,25 +240,17 @@ impl DeviceBufferRegistry {
                     let span_bytes = span.bytes.checked_mul(span.rows)?;
                     let src_ptr = src.read_ptr().checked_add(span.source_offset)?;
                     let dst_ptr = dst.write_ptr().checked_add(span.destination_offset)?;
-                    let copy_op = if rows == 1 {
-                        CopyOp::linear(src.device, src_ptr, dst.device, dst_ptr, row_bytes)
-                    } else if src_pitch == row_bytes
-                        && dst_pitch == row_bytes
-                        && let Some(total) = row_bytes.checked_mul(rows)
-                    {
-                        CopyOp::linear(src.device, src_ptr, dst.device, dst_ptr, total)
-                    } else {
-                        CopyOp {
-                            src_device: src.device,
-                            src_ptr,
-                            dst_device: dst.device,
-                            dst_ptr,
-                            row_bytes,
-                            rows,
-                            src_pitch,
-                            dst_pitch,
-                        }
-                    };
+                    let copy_op = CopyOp {
+                        src_device: src.device,
+                        src_ptr,
+                        dst_device: dst.device,
+                        dst_ptr,
+                        row_bytes,
+                        rows,
+                        src_pitch,
+                        dst_pitch,
+                    }
+                    .normalized();
                     ops.push(copy_op);
                     total_bytes = total_bytes.checked_add(span_bytes)?;
                 }

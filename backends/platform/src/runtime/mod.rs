@@ -139,37 +139,6 @@ impl CopyOp {
         }
     }
 
-    /// Constructs a 2D strided device-to-device copy of `rows` rows of `row_bytes` bytes,
-    /// automatically normalizing tightly-packed (`src_pitch == row_bytes && dst_pitch == row_bytes`)
-    /// or single-row descriptors into a contiguous 1D copy.
-    #[must_use]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "legacy 8-arg constructor retained until engine storage callers migrate to CopyOp { .. }.normalized()"
-    )]
-    pub const fn strided(
-        src_device: DeviceId,
-        src_ptr: u64,
-        dst_device: DeviceId,
-        dst_ptr: u64,
-        row_bytes: usize,
-        rows: usize,
-        src_pitch: usize,
-        dst_pitch: usize,
-    ) -> Self {
-        Self {
-            src_device,
-            src_ptr,
-            dst_device,
-            dst_ptr,
-            row_bytes,
-            rows,
-            src_pitch,
-            dst_pitch,
-        }
-        .normalized()
-    }
-
     /// Total bytes transferred by this copy (`row_bytes * rows`).
     #[must_use]
     pub const fn total_bytes(&self) -> usize {
@@ -946,19 +915,40 @@ mod tests {
             CopyOp::linear(DeviceId(1), 0x1000, DeviceId(0), 0x2000, 512),
             CopyOp::linear(DeviceId(1), 0x1200, DeviceId(0), 0x2200, 1024),
             // Tightly packed 2D collapses to contiguous 1D and merges with the preceding run!
-            CopyOp::strided(DeviceId(1), 0x1600, DeviceId(0), 0x2600, 256, 4, 256, 256),
+            CopyOp {
+                src_device: DeviceId(1),
+                src_ptr: 0x1600,
+                dst_device: DeviceId(0),
+                dst_ptr: 0x2600,
+                row_bytes: 256,
+                rows: 4,
+                src_pitch: 256,
+                dst_pitch: 256,
+            }
+            .normalized(),
             // Two adjacent 2D strided ops with matching pitches merge along `rows`.
-            CopyOp::strided(DeviceId(1), 0x8000, DeviceId(0), 0x9000, 128, 3, 512, 256),
-            CopyOp::strided(
-                DeviceId(1),
-                0x8000 + 3 * 512,
-                DeviceId(0),
-                0x9000 + 3 * 256,
-                128,
-                5,
-                512,
-                256,
-            ),
+            CopyOp {
+                src_device: DeviceId(1),
+                src_ptr: 0x8000,
+                dst_device: DeviceId(0),
+                dst_ptr: 0x9000,
+                row_bytes: 128,
+                rows: 3,
+                src_pitch: 512,
+                dst_pitch: 256,
+            }
+            .normalized(),
+            CopyOp {
+                src_device: DeviceId(1),
+                src_ptr: 0x8000 + 3 * 512,
+                dst_device: DeviceId(0),
+                dst_ptr: 0x9000 + 3 * 256,
+                row_bytes: 128,
+                rows: 5,
+                src_pitch: 512,
+                dst_pitch: 256,
+            }
+            .normalized(),
         ];
         let coalesced = coalesce_copy_ops(&raw).expect("valid ops coalesce");
         assert_eq!(coalesced.len(), 2);
@@ -968,7 +958,17 @@ mod tests {
         );
         assert_eq!(
             coalesced[1],
-            CopyOp::strided(DeviceId(1), 0x8000, DeviceId(0), 0x9000, 128, 8, 512, 256)
+            CopyOp {
+                src_device: DeviceId(1),
+                src_ptr: 0x8000,
+                dst_device: DeviceId(0),
+                dst_ptr: 0x9000,
+                row_bytes: 128,
+                rows: 8,
+                src_pitch: 512,
+                dst_pitch: 256,
+            }
+            .normalized()
         );
 
         // Verify invalid overlapping pitch is rejected.
@@ -985,16 +985,19 @@ mod tests {
         assert!(coalesce_copy_ops(&invalid).is_err());
 
         // Verify background chunking splits an oversized 2D op along row boundaries cleanly.
-        let giant_2d = vec![CopyOp::strided(
-            DeviceId(1),
-            0x10_0000,
-            DeviceId(0),
-            0x20_0000,
-            1024,
-            10,
-            4096,
-            2048,
-        )];
+        let giant_2d = vec![
+            CopyOp {
+                src_device: DeviceId(1),
+                src_ptr: 0x10_0000,
+                dst_device: DeviceId(0),
+                dst_ptr: 0x20_0000,
+                row_bytes: 1024,
+                rows: 10,
+                src_pitch: 4096,
+                dst_pitch: 2048,
+            }
+            .normalized(),
+        ];
         let chunks = chunk_background_ops(giant_2d, 64, 3072);
         assert_eq!(chunks.len(), 4, "10 rows at 3 rows/slab => 3+3+3+1");
         assert_eq!(chunks[0][0].rows, 3);
@@ -1012,16 +1015,17 @@ mod tests {
         let rt_bg = Arc::clone(&rt);
         let bg_handle = std::thread::spawn(move || {
             let _ = started_tx.send(());
-            let bg_ops = [CopyOp::strided(
-                DeviceId(1),
-                0x1_0000,
-                DeviceId(0),
-                0x2_0000,
-                1024,
-                4,
-                2048,
-                2048,
-            )];
+            let bg_ops = [CopyOp {
+                src_device: DeviceId(1),
+                src_ptr: 0x1_0000,
+                dst_device: DeviceId(0),
+                dst_ptr: 0x2_0000,
+                row_bytes: 1024,
+                rows: 4,
+                src_pitch: 2048,
+                dst_pitch: 2048,
+            }
+            .normalized()];
             // SAFETY: `MockRuntime` records descriptors without touching device memory.
             let ticket = unsafe {
                 rt_bg

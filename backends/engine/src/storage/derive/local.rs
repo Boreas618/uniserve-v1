@@ -275,31 +275,17 @@ pub(super) fn try_derive_local_copy(
                 // collapsing tightly packed spans to a single 1D linear copy.
                 let src_ptr = src_base + span.source_offset;
                 let dst_ptr = dst_base + span.destination_offset;
-                let copy_op = if row_bytes == 0 || rows == 0 {
-                    platform::runtime::CopyOp::linear(src_device, src_ptr, dst_device, dst_ptr, 0)
-                } else if rows == 1 {
-                    platform::runtime::CopyOp::linear(
-                        src_device, src_ptr, dst_device, dst_ptr, row_bytes,
-                    )
-                } else if src_pitch == row_bytes
-                    && dst_pitch == row_bytes
-                    && let Some(total) = row_bytes.checked_mul(rows)
-                {
-                    platform::runtime::CopyOp::linear(
-                        src_device, src_ptr, dst_device, dst_ptr, total,
-                    )
-                } else {
-                    platform::runtime::CopyOp {
-                        src_device,
-                        src_ptr,
-                        dst_device,
-                        dst_ptr,
-                        row_bytes,
-                        rows,
-                        src_pitch,
-                        dst_pitch,
-                    }
-                };
+                let copy_op = platform::runtime::CopyOp {
+                    src_device,
+                    src_ptr,
+                    dst_device,
+                    dst_ptr,
+                    row_bytes,
+                    rows,
+                    src_pitch,
+                    dst_pitch,
+                }
+                .normalized();
                 ops.push(copy_op);
             }
         }

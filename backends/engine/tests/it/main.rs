@@ -1,7 +1,6 @@
 //! Consolidated integration test binary for `engine`.
 
 #![cfg(test)]
-#![allow(clippy::unwrap_used)]
 
 mod capture_costs;
 mod device;
