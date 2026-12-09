@@ -45,8 +45,8 @@ use crate::storage::{
 use super::pages::{Continuation, Effect};
 use super::util::{bytes32_eq, clone_lender, devices_meet, sat_add_u32, sat_add_u64, str_eq};
 use super::{
-    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Entry, Held, ImportSourceKey,
-    ImportSourceTuple, QueueId, Taken, Target, Validity, table_get,
+    BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Entry, Held, ImportSourceKey, QueueId,
+    Taken, Target, Validity, table_get,
 };
 #[cfg(verus_keep_ghost)]
 use super::{
@@ -123,7 +123,7 @@ pub struct ImportWork {
 ///   otherwise mounts `Held::Private`.
 /// - `copy_index = None`: already deduplicated in `BufferPool::imported_sources` under
 ///   `dedup_source = Some(t)`; zero-copy mounted `Held::Shared` on `ok == true`.
-pub(crate) type ImportSlot = (u8, u32, Option<usize>, Option<ImportSourceTuple>);
+pub(crate) type ImportSlot = (u8, u32, Option<usize>, Option<ImportSourceKey>);
 
 /// An import a task of the pool runs: what it keeps beside its copies until the task starts.
 #[derive(Clone, Debug)]
@@ -1704,7 +1704,7 @@ impl BufferPool {
         requires
             old(self).inv(),
             forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
-                Some(t) => t.0 == client,
+                Some(t) => t.client == client,
                 None => true,
             },
         ensures
@@ -1729,15 +1729,14 @@ impl BufferPool {
                 self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= si <= slots@.len(),
                 forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
-                    Some(t) => t.0 == client,
+                    Some(t) => t.client == client,
                     None => true,
                 },
             decreases slots@.len() - si,
         {
-            let (class, at, copy_idx, source_tup) = slots[si];
+            let (class, at, copy_idx, source_opt) = slots[si];
             if copy_idx.is_none() {
-                if let Some(tup) = source_tup {
-                    let key = ImportSourceKey::from_tuple(tup);
+                if let Some(key) = source_opt {
                     if let Some(iidx) = self.handoffs.imported_sources_find(&key) {
                         let dst_bid = *self.handoffs.imported_sources.val_at(iidx);
                         proof {
@@ -1984,7 +1983,7 @@ impl BufferPool {
                 miss_runs@.len() > 0 ==> memory.0 != 0,
                 0 <= swi <= wanted@.len(),
                 forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
-                    Some(t) => t.0 == client,
+                    Some(t) => t.client == client,
                     None => true,
                 },
             decreases wanted@.len() - swi,
@@ -2026,7 +2025,7 @@ impl BufferPool {
                     miss_runs@.len() > 0 ==> memory.0 != 0,
                     0 <= offset <= count,
                     forall|j: int| 0 <= j < slots@.len() ==> match #[trigger] slots@[j].3 {
-                        Some(t) => t.0 == client,
+                        Some(t) => t.client == client,
                         None => true,
                     },
                 decreases count - offset,
@@ -2060,18 +2059,14 @@ impl BufferPool {
                 };
                 if hit {
                     if let Some(key) = dedup_key {
-                        slots.push((class, pos, None, Some(key.to_tuple())));
+                        slots.push((class, pos, None, Some(key)));
                     }
                 } else {
                     let copy_index = miss_count;
                     if miss_count < usize::MAX {
                         miss_count = miss_count + 1;
                     }
-                    let dedup_tup = match dedup_key {
-                        Some(key) => Some(key.to_tuple()),
-                        None => None,
-                    };
-                    slots.push((class, pos, Some(copy_index), dedup_tup));
+                    slots.push((class, pos, Some(copy_index), dedup_key));
                     let mlen = miss_runs.len();
                     let coalesced = if mlen > 0 {
                         let (c0, a0, n0, r0, s0) = miss_runs[mlen - 1];
@@ -2718,10 +2713,7 @@ impl BufferPool {
     /// `Held::Shared` into `owner`'s table, and appends its stated pages to `runs`.
     fn mount_imported_dedup_copy(
         &mut self,
-        client: ClientId,
-        owner: OwnerId,
-        class: u8,
-        at: u32,
+        (client, owner, class, at): (ClientId, OwnerId, u8, u32),
         write_id: BlockId,
         key: ImportSourceKey,
         runs: &mut Vec<crate::storage::Page>,
@@ -2974,12 +2966,9 @@ impl BufferPool {
     #[verifier::spinoff_prover]
     fn mount_imported_copy_slot(
         &mut self,
-        client: ClientId,
-        owner: OwnerId,
-        class: u8,
-        at: u32,
+        (client, owner, class, at): (ClientId, OwnerId, u8, u32),
         write_id: BlockId,
-        source_opt: Option<ImportSourceTuple>,
+        source_opt: Option<ImportSourceKey>,
         runs: &mut Vec<crate::storage::Page>,
     )
         requires
@@ -3014,17 +3003,14 @@ impl BufferPool {
                 },
     {
         let dedup_key = match source_opt {
-            Some(t) if t.0 == client && self.topology.sessions_find(client).is_some() => {
-                Some(ImportSourceKey::from_tuple(t))
+            Some(key) if key.client == client && self.topology.sessions_find(client).is_some() => {
+                Some(key)
             }
             _ => None,
         };
         if let Some(key) = dedup_key {
             self.mount_imported_dedup_copy(
-                client,
-                owner,
-                class,
-                at,
+                (client, owner, class, at),
                 write_id,
                 key,
                 runs,
@@ -3118,7 +3104,7 @@ impl BufferPool {
             match copy_opt {
                 None => {
                     let key = match source_opt {
-                        Some(t) => ImportSourceKey::from_tuple(t),
+                        Some(key) => key,
                         None => return Some(Completion::Failed),
                     };
                     if key.client != client || self.handoffs.imported_sources_find(&key).is_none() {
@@ -3129,8 +3115,8 @@ impl BufferPool {
                     if copy_index != check_ci || copy_index >= copies.len() {
                         return Some(Completion::Failed);
                     }
-                    if let Some(t) = source_opt {
-                        if t.0 != client {
+                    if let Some(key) = source_opt {
+                        if key.client != client {
                             return Some(Completion::Failed);
                         }
                     }
@@ -3178,8 +3164,7 @@ impl BufferPool {
             let (class, at, copy_opt, source_opt) = importing.slots[si];
             match copy_opt {
                 None => {
-                    if let Some(tup) = source_opt {
-                        let key = ImportSourceKey::from_tuple(tup);
+                    if let Some(key) = source_opt {
                         if key.client == client {
                             self.mount_imported_reused(
                                 client,
@@ -3233,10 +3218,7 @@ impl BufferPool {
                                 assert(held_at(self._ghost_priv@, write_id) >= 1);
                             }
                             self.mount_imported_copy_slot(
-                                client,
-                                importing.owner,
-                                class,
-                                at,
+                                (client, importing.owner, class, at),
                                 write_id,
                                 source_opt,
                                 &mut runs,
@@ -3306,7 +3288,6 @@ impl BufferPool {
         requires
             self.inv(),
     {
-        let want = target.to_tuple();
         let mut ii: usize = 0;
         while ii < self.handoffs.imports.len()
             invariant
@@ -3324,12 +3305,12 @@ impl BufferPool {
             {
                 let (_c, _at, copy_opt, source_opt) = slots[si];
                 if copy_opt.is_none() {
-                    if let Some(tup) = source_opt {
-                        if tup.0 == want.0
-                            && tup.1 == want.1
-                            && tup.2 == want.2
-                            && tup.3 == want.3
-                            && tup.4 == want.4
+                    if let Some(key) = source_opt {
+                        if key.client == target.client
+                            && key.group == target.group
+                            && key.class == target.class
+                            && key.source_client == target.source_client
+                            && key.source_uid == target.source_uid
                         {
                             return true;
                         }
@@ -3744,9 +3725,7 @@ impl BufferPool {
     pub(crate) fn commit_imported(
         &mut self,
         queue: QueueId,
-        owner: OwnerId,
-        class: u8,
-        at: u32,
+        (owner, class, at): (OwnerId, u8, u32),
         key: Key,
         tokens: u16,
         after: &Stamps,

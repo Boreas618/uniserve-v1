@@ -19,7 +19,7 @@ use crate::collections::{
 use crate::key::Key;
 use crate::storage::{Cause, Completion, GroupId, OwnerId, RequestId, Stamps};
 
-use super::util::{contains_u8, div_ceil_u64, sat_add_u64, sort_deadline_tasks};
+use super::util::{DeadlineTask, contains_u8, div_ceil_u64, sat_add_u64, sort_deadline_tasks};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Encoding, Held, Memories, QueueId,
     Taken, Target, Validity,
@@ -1101,11 +1101,9 @@ impl BufferPool {
     }
 
     /// `Prefetch`: brings leading keys not on the host into new host blocks.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prefetch(
         &mut self,
-        queue: QueueId,
-        id: RequestId,
+        (queue, id): (QueueId, RequestId),
         group: GroupId,
         class: u8,
         units: u32,
@@ -2070,7 +2068,7 @@ impl BufferPool {
     {
         self.workload.now = now;
         let expired = self.expire_lends(now);
-        let mut due: Vec<(u64, ((u32, u16), u64))> = Vec::new();
+        let mut due: Vec<DeadlineTask> = Vec::new();
         let mut i: usize = 0;
         while i < self.workload.copies.len()
             invariant

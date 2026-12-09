@@ -44,62 +44,27 @@ pub(crate) const MUTABLE_LEDGER_FIRST_ID: u64 = 1u64 << 48;
 /// Arena index of a live [`Block`] inside [`BufferPool::blocks`].
 pub(crate) type BlockId = usize;
 
-/// Tuple wire form of [`ImportSourceKey`] used inside portable [`image::Snapshot`] and in-flight
-/// [`lends::Import`] records so no extra `serde` derives are required on new domain structs.
-pub(crate) type ImportSourceTuple = (ClientId, GroupId, u8, ClientId, u64);
-
-/// Session-scoped key for cross-layout import deduplication (`BufferPool::imported_sources`):
+/// Session-scoped key for cross-layout import deduplication (`Handoffs::imported_sources`):
 /// identifies one immutable source block (by `source_client` and monotonic `source_uid`) imported
 /// into destination session `client`'s `(group, class)` representation without touching `cache`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImportSourceKey {
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct ImportSourceKey {
     /// Destination session that owns the deduplicated target block (`SessionScopedImportDedup`).
-    pub client: ClientId,
+    pub(crate) client: ClientId,
     /// Destination worker group whose representation the target block holds.
-    pub group: GroupId,
+    pub(crate) group: GroupId,
     /// Destination block class.
-    pub class: u8,
+    pub(crate) class: u8,
     /// Source (predecessor) session that held the immutable source block.
-    pub source_client: ClientId,
+    pub(crate) source_client: ClientId,
     /// Monotonic unique identity of the source [`Block`] (prevents `BlockId` reuse aliasing and
     /// survives snapshot compaction).
-    pub source_uid: u64,
-}
-
-impl ImportSourceKey {
-    pub(crate) open spec fn from_tuple_spec(t: ImportSourceTuple) -> Self {
-        Self {
-            client: t.0,
-            group: t.1,
-            class: t.2,
-            source_client: t.3,
-            source_uid: t.4,
-        }
-    }
-
-    pub(crate) fn to_tuple(self) -> (res: ImportSourceTuple)
-        ensures
-            Self::from_tuple_spec(res) == self,
-    {
-        (self.client, self.group, self.class, self.source_client, self.source_uid)
-    }
-
-    pub(crate) fn from_tuple(t: ImportSourceTuple) -> (res: Self)
-        ensures
-            res == Self::from_tuple_spec(t),
-    {
-        Self {
-            client: t.0,
-            group: t.1,
-            class: t.2,
-            source_client: t.3,
-            source_uid: t.4,
-        }
-    }
+    pub(crate) source_uid: u64,
 }
 
 impl TableKey for ImportSourceKey {
-    open spec fn spec_hash(self) -> u64 {
+    closed spec fn spec_hash(self) -> u64 {
         let h1 = spec_mix64(((self.client as u64) << 32) | (self.source_client as u64));
         let h2 = spec_mix64(((self.group.0 as u64) << 8) | (self.class as u64));
         spec_mix64(h1 ^ h2 ^ spec_mix64(self.source_uid))
@@ -123,7 +88,7 @@ impl TableKey for ImportSourceKey {
 /// The encoding a host copy is written in: the digests of the tensors and of
 /// the layout of the class that wrote it (`Class::tensors`,
 /// `Class::encoding`).
-pub type Encoding = ([u8; 32], [u8; 32]);
+pub(crate) type Encoding = ([u8; 32], [u8; 32]);
 
 /// What a handler responds: a completion now, none until deferred work or a
 /// task produces it, or the cause of a refusal (R1).
@@ -620,7 +585,7 @@ impl Validity {
 /// brought it to.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
-pub struct Block {
+pub(crate) struct Block {
     /// The session class it is a block of; `None` for a slot row.
     pub(crate) class: Option<u8>,
     /// The runs, the first the one it was allocated with: a cached block is
@@ -1560,7 +1525,7 @@ pub(crate) enum Deferred {
 /// One worker group of one engine epoch.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
-pub struct Group {
+pub(crate) struct Group {
     /// The device memory its ranks address, as the number of its bit in a
     /// block's validity.
     pub(crate) memory: u8,
@@ -1597,7 +1562,7 @@ impl Group {
     /// A group whose ranks address the memory of bit `memory`, with the
     /// region of its slot rows and per class its device regions, no
     /// receiving region, no host part, and nothing waiting on it.
-    pub fn new(memory: u8, slots: u8, regions: Vec<Vec<u8>>) -> (res: Self)
+    pub(crate) fn new(memory: u8, slots: u8, regions: Vec<Vec<u8>>) -> (res: Self)
         ensures
             res.deferred_empty_spec(),
             res.memory_spec() == memory,
@@ -1614,7 +1579,7 @@ impl Group {
     }
 
     /// Sets the receiving regions for each class.
-    pub fn with_receives(mut self, receives: Vec<Vec<u8>>) -> (res: Self)
+    pub(crate) fn with_receives(mut self, receives: Vec<Vec<u8>>) -> (res: Self)
         ensures
             Self::same_deferred_spec(self, res),
             res.memory_spec() == self.memory_spec(),
@@ -1624,7 +1589,7 @@ impl Group {
     }
 
     /// Sets the host parts for each class.
-    pub fn with_parts(mut self, parts: Vec<Memories>) -> (res: Self)
+    pub(crate) fn with_parts(mut self, parts: Vec<Memories>) -> (res: Self)
         ensures
             Self::same_deferred_spec(self, res),
             res.memory_spec() == self.memory_spec(),

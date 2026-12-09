@@ -95,8 +95,8 @@ DATA_PLANE_MODEL = rh.ModelSpec(
             mutations=(
                 rh.Mutation(
                     "core/src/buffer_pool/lends.rs",
-                    "            if self.lends.val_at(i).0 <= now {",
-                    "            if false && self.lends.val_at(i).0 <= now {",
+                    "            if self.handoffs.lends.val_at(i).0 <= now {",
+                    "            if false && self.handoffs.lends.val_at(i).0 <= now {",
                 ),
             ),
         ),
@@ -106,11 +106,11 @@ DATA_PLANE_MODEL = rh.ModelSpec(
             mutations=(
                 rh.Mutation(
                     "core/src/buffer_pool/lends.rs",
-                    "        if self.lends_find(client, owner).is_none() {\n"
+                    "        if self.handoffs.lends_find(client, owner).is_none() {\n"
                     "            return None;\n"
                     "        }",
                     "        if false && "
-                    "self.lends_find(client, owner).is_none() {\n"
+                    "self.handoffs.lends_find(client, owner).is_none() {\n"
                     "            return None;\n"
                     "        }",
                 ),
@@ -124,10 +124,10 @@ DATA_PLANE_MODEL = rh.ModelSpec(
                     "core/src/buffer_pool/pages.rs",
                     "                            if "
                     "(prev.0 != lessee.0 || prev.1 != lessee.1) "
-                    "&& self.sessions_find(prev.0).is_some() {",
+                    "&& self.topology.sessions_find(prev.0).is_some() {",
                     "                            if false && "
                     "(prev.0 != lessee.0 || prev.1 != lessee.1) "
-                    "&& self.sessions_find(prev.0).is_some() {",
+                    "&& self.topology.sessions_find(prev.0).is_some() {",
                 ),
             ),
         ),

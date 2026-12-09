@@ -216,6 +216,7 @@ pub(crate) fn segment_eq(a: Segment, b: Segment) -> (res: bool)
 }
 
 /// Tests equality of two `BlockState` values.
+#[cfg(any(verus_keep_ghost, test, feature = "verification"))]
 pub(crate) fn block_state_eq(a: BlockState, b: BlockState) -> (res: bool)
     ensures
         res <==> (a == b),
@@ -1489,6 +1490,7 @@ pub(crate) fn sort_u32_pairs(items: &mut Vec<(u32, u32)>)
 }
 
 /// Bottom-up O(N log N) merge sort on `Vec<(u64, u64)>` lexicographically.
+#[cfg(any(verus_keep_ghost, test, feature = "verification"))]
 pub(crate) fn sort_u64_pairs(items: &mut Vec<(u64, u64)>) {
     let n = items.len();
     if n <= 1 {
@@ -1640,8 +1642,11 @@ pub(crate) fn sort_task_keys(items: &mut Vec<((u32, u16), u64)>)
     }
 }
 
-/// Insertion sort on `Vec<(u64, ((u32, u16), u64))>` (`(deadline, task)`).
-pub(crate) fn sort_deadline_tasks(items: &mut Vec<(u64, ((u32, u16), u64))>) {
+/// Deadline-ordered task key `(deadline_ns, (queue_id, request_id))`.
+pub(crate) type DeadlineTask = (u64, ((u32, u16), u64));
+
+/// Insertion sort on `Vec<DeadlineTask>` (`(deadline, task)`).
+pub(crate) fn sort_deadline_tasks(items: &mut Vec<DeadlineTask>) {
     let n = items.len();
     let mut i: usize = 1;
     while i < n

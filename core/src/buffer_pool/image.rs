@@ -40,7 +40,7 @@ use super::util::push_u64;
 use super::util::{range_end_spec, ranges_wf};
 use super::{
     Block, BlockId, BufferPool, ClientId, Copy, Deferred, Entry, Group, Held, ImportSourceKey,
-    ImportSourceTuple, LedgerId, Memories, Owner, QueueId,
+    LedgerId, Memories, Owner, QueueId,
 };
 
 /// The snapshot formats this build reads, of which it writes the newest.
@@ -78,7 +78,7 @@ pub struct Snapshot {
     /// Each lend as `((session, owner), (end_of_lease, queue_pair_index))`.
     pub(crate) lends: Vec<((ClientId, OwnerId), (u64, u16))>,
     pub(crate) imports: Vec<((QueueId, RequestId), Import)>,
-    pub(crate) imported_sources: Vec<(ImportSourceTuple, BlockId)>,
+    pub(crate) imported_sources: Vec<(ImportSourceKey, BlockId)>,
     pub(crate) next_block_uid: u64,
     pub(crate) borrows: Vec<((u64, ClientId, OwnerId), Vec<BlockId>)>,
     /// The ledger of every queue pair that owns arenas.
@@ -302,7 +302,7 @@ impl Snapshot {
             holds: pairs_map(self.holds@),
             lends: pairs_map(self.lends@),
             imports: pairs_map(self.imports@),
-            imported_sources: pairs_map(snapshot_imported_pairs(self.imported_sources@)),
+            imported_sources: pairs_map(self.imported_sources@),
             next_block_uid: self.next_block_uid,
             borrows: pairs_map(self.borrows@),
             traces: Map::empty(),
@@ -822,45 +822,6 @@ fn check_block_list_pairs<K>(pairs: &Vec<(K, Vec<BlockId>)>, num_blocks: usize) 
     Ok(())
 }
 
-/// Converts raw snapshot `(ImportSourceTuple, BlockId)` pairs into `(ImportSourceKey, BlockId)`.
-pub(crate) open spec fn snapshot_imported_pairs(
-    pairs: Seq<(ImportSourceTuple, BlockId)>,
-) -> Seq<(ImportSourceKey, BlockId)> {
-    Seq::new(
-        pairs.len(),
-        |i: int| (ImportSourceKey::from_tuple_spec(pairs[i].0), pairs[i].1),
-    )
-}
-
-/// Builds `imported_sources` from raw snapshot tuple pairs.
-fn imported_sources_from_tuples(
-    pairs: Vec<(ImportSourceTuple, BlockId)>,
-) -> (res: DenseMap<ImportSourceKey, BlockId>)
-    ensures
-        res.wf(),
-        res.map_view() == pairs_map(snapshot_imported_pairs(pairs@)),
-{
-    let mut converted: Vec<(ImportSourceKey, BlockId)> = Vec::with_capacity(pairs.len());
-    let mut i: usize = 0;
-    while i < pairs.len()
-        invariant
-            0 <= i <= pairs@.len(),
-            converted@.len() == i,
-            forall|j: int| 0 <= j < i ==>
-                #[trigger] converted@[j]
-                    == (ImportSourceKey::from_tuple_spec(pairs@[j].0), pairs@[j].1),
-        decreases pairs@.len() - i,
-    {
-        let (t, bid) = pairs[i];
-        converted.push((ImportSourceKey::from_tuple(t), bid));
-        i = i + 1;
-    }
-    proof {
-        assert(converted@ =~= snapshot_imported_pairs(pairs@));
-    }
-    pairs_into_map(converted)
-}
-
 /// Builds the O(1) reverse index `BlockId -> ImportSourceKey` from `imported_sources`,
 /// failing if two distinct keys reference the same block (which violates `imp <= 1`).
 fn build_imported_by_block(
@@ -980,7 +941,7 @@ fn build_imported_by_block(
 
 /// Validates every block id in `imported_sources` lies in `0..num_blocks`.
 fn check_imported_sources(
-    pairs: &Vec<(ImportSourceTuple, BlockId)>,
+    pairs: &Vec<(ImportSourceKey, BlockId)>,
     num_blocks: usize,
 ) -> Result<(), String> {
     let mut i: usize = 0;
@@ -1916,21 +1877,7 @@ impl BufferPool {
                 if raw_region.id as usize != r {
                     return Err(no_region(r));
                 }
-                let region = match Region::from_snapshot(
-                    raw_region.id,
-                    raw_region.name,
-                    raw_region.tier,
-                    raw_region.space,
-                    raw_region.unit_bytes,
-                    raw_region.part_bytes,
-                    raw_region.memory,
-                    raw_region.closed,
-                    raw_region.free,
-                    raw_region.outside,
-                    raw_region.units,
-                    raw_region.span,
-                    raw_region.returned,
-                ) {
+                let region = match Region::from_snapshot(raw_region) {
                     Some(region) => region,
                     None => return Err(no_region(r)),
                 };
@@ -2014,7 +1961,7 @@ impl BufferPool {
         let holds = pairs_into_map(raw_holds);
         let lends = pairs_into_map(raw_lends);
         let imports = pairs_into_map(raw_imports);
-        let imported_sources = imported_sources_from_tuples(raw_imported_sources);
+        let imported_sources = pairs_into_map(raw_imported_sources);
         let imported_by_block = build_imported_by_block(&imported_sources)?;
         let borrows = pairs_into_map(raw_borrows);
         let ledgers = ledgers_from_snapshot(&raw_ledgers)?;
@@ -2416,12 +2363,14 @@ impl BufferPool {
             self.handoffs.lends.iter().map(|(&k, &v)| (k, v)).collect();
         lends.sort_unstable_by_key(|&((c, o), _)| (c, o));
 
-        let mut imported_sources: Vec<(ImportSourceTuple, BlockId)> =
+        let mut imported_sources: Vec<(ImportSourceKey, BlockId)> =
             Vec::with_capacity(self.handoffs.imported_sources.len());
         for (&k, &bid) in self.handoffs.imported_sources.iter() {
-            imported_sources.push((k.to_tuple(), remap(bid)?));
+            imported_sources.push((k, remap(bid)?));
         }
-        imported_sources.sort_unstable_by_key(|&(k, _)| (k.0, k.1.0, k.2, k.3, k.4));
+        imported_sources.sort_unstable_by_key(|&(k, _)| {
+            (k.client, k.group.0, k.class, k.source_client, k.source_uid)
+        });
 
         let mut classes: Vec<(ClientId, (Vec<Class>, u8))> = self
             .topology

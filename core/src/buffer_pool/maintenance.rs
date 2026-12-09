@@ -62,6 +62,7 @@ pub(crate) enum Maintenance {
     },
     /// Bounded cache/imported eviction for `region` (`whole_region` evicts both device and host
     /// copies in `region`; otherwise evicts paged blocks reaching past `(region, bytes)`).
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     EvictRegion {
         region: u8,
         bytes: u64,
@@ -83,9 +84,9 @@ impl Maintenance {
             Maintenance::ShrinkResize { queue, .. } => queue.0 == client,
             Maintenance::List { queue, .. } => queue.0 == client,
             Maintenance::Evict { queue, .. } => queue.0 == client,
-            Maintenance::EvictRegion { .. }
-            | Maintenance::RollBackSweep { .. }
-            | Maintenance::CommitUpdate { .. } => false,
+            #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
+            Maintenance::EvictRegion { .. } => false,
+            Maintenance::RollBackSweep { .. } | Maintenance::CommitUpdate { .. } => false,
         }
     }
 }
@@ -326,11 +327,8 @@ impl BufferPool {
     #[verifier::spinoff_prover]
     pub(crate) fn evict_region_slice(
         &mut self,
-        region: u8,
-        bytes: u64,
-        whole_region: bool,
-        start_imported: bool,
-        start_index: usize,
+        (region, bytes, whole_region): (u8, u64, bool),
+        (start_imported, start_index): (bool, usize),
         budget: usize,
         flush_due: bool,
     ) -> (res: (bool, bool, usize, usize))
@@ -727,7 +725,7 @@ impl BufferPool {
                     return (None, 0);
                 }
                 let (done, next_imported, next_index, consumed) =
-                    self.evict_region_slice(region, bytes, false, imported, index, budget, true);
+                    self.evict_region_slice((region, bytes, false), (imported, index), budget, true);
                 if done {
                     let result = self.resize_inner(queue, id, arena, bytes, false);
                     match result {
@@ -835,6 +833,7 @@ impl BufferPool {
                     )
                 }
             }
+            #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
             Maintenance::EvictRegion {
                 region,
                 bytes,
@@ -843,11 +842,8 @@ impl BufferPool {
                 index,
             } => {
                 let (done, next_imported, next_index, consumed) = self.evict_region_slice(
-                    region,
-                    bytes,
-                    whole_region,
-                    imported,
-                    index,
+                    (region, bytes, whole_region),
+                    (imported, index),
                     budget,
                     true,
                 );
@@ -1179,6 +1175,7 @@ impl BufferPool {
     /// both device and host copies in `region` for pre-drain before `retire_region`/`end`),
     /// advancing at most `budget` entries inline (`0` = enqueue only; remainder finishes via
     /// [`Self::step_maintenance`]).
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn evict_region_budgeted(&mut self, region: u8, bytes: u64, budget: usize)
         requires
             old(self).inv(),

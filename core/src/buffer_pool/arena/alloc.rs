@@ -13,6 +13,17 @@ use super::{Arenas, BlockId, QueueId};
 
 verus! {
 
+/// Staged result of validating allocator offsets for one answer: accepted and undone ranges per
+/// arena, placed blocks, unplaced demands, retried demands, and the count of refused offsets.
+pub(super) type TakeAnswer = (
+    Vec<Vec<Held>>,
+    Vec<Vec<Held>>,
+    Vec<Place>,
+    Vec<Demand>,
+    Vec<Demand>,
+    u64,
+);
+
 /// The range `x` of the arena at position `p` is a live page of a demand of `demands`.
 pub open spec fn of_demand(v: ArenasView, p: int, x: Held, demands: Seq<Demand>) -> bool {
     exists|d: int|
@@ -1025,14 +1036,7 @@ impl Arenas {
     /// asked to make room for) and all its demands are asked of `allocate` again. Returns the
     /// accepted and undone ranges per arena, the `Place`s, the unplaced demands, the retried
     /// demands and the count of refused offsets.
-    pub(super) fn take_answer(&self, demands: &Vec<Demand>, offsets: &Vec<Option<u64>>) -> (res: (
-        Vec<Vec<Held>>,
-        Vec<Vec<Held>>,
-        Vec<Place>,
-        Vec<Demand>,
-        Vec<Demand>,
-        u64,
-    ))
+    pub(super) fn take_answer(&self, demands: &Vec<Demand>, offsets: &Vec<Option<u64>>) -> (res: TakeAnswer)
         requires
             spec_arenas_wf(self.view()),
         ensures

@@ -559,6 +559,7 @@ impl Arenas {
     }
 
     /// Whether the arenas hold `page` as a live page of block `block`.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub(crate) fn live_at(&self, page: Page, block: BlockId) -> (yes: bool)
         requires
             self.wf(),

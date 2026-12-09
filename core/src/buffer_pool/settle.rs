@@ -694,7 +694,7 @@ impl BufferPool {
             ));
         }
         let ghost pre_eff = *self;
-        if let Some(waits) = self.effect(client, cleared) {
+        if let Some(waits) = self.effect(cleared) {
             let ghost mid_eff = *self;
             self.wait(client, waits);
             proof {
@@ -1365,7 +1365,7 @@ impl BufferPool {
                         self.defer(client, rest, work);
                         progress = true;
                     } else {
-                        match self.effect(client, work) {
+                        match self.effect(work) {
                             Some(waits) => {
                                 let ghost mid_step = *self;
                                 self.wait(client, waits);
@@ -1412,8 +1412,7 @@ impl BufferPool {
 
     /// Deferred work takes effect: every stamp it waited for is reached.
     /// Returns a crossing that cannot start yet (with `rest` empty, weight 1, keeping its ref).
-    #[allow(unused_variables)]
-    fn effect(&mut self, client: ClientId, work: Deferred) -> (res: Option<Deferred>)
+    fn effect(&mut self, work: Deferred) -> (res: Option<Deferred>)
         requires
             old(self).inv(),
             deferred_item_wf(
@@ -1519,7 +1518,7 @@ impl BufferPool {
                 tokens,
                 ..
             } => {
-                let completion = self.share(queue.0, owner, class, at, block, key, tokens);
+                let completion = self.share((queue.0, owner), class, at, block, key, tokens);
                 self.complete(queue, request, completion);
                 None
             }
@@ -1574,11 +1573,9 @@ impl BufferPool {
     /// A commit takes effect: the private block becomes shared under its key.
     /// Consumes the commit's 1 reference to `block` from `ghost_held` and 1 token from `ghost_commit`.
     #[verifier::spinoff_prover]
-    #[allow(clippy::too_many_arguments)]
     fn share(
         &mut self,
-        client: ClientId,
-        owner: OwnerId,
+        (client, owner): (ClientId, OwnerId),
         class: u8,
         at: u32,
         block: BlockId,
@@ -1721,7 +1718,7 @@ impl BufferPool {
         if match_oidx.is_some() {
             self.disown_block(block);
         }
-        self.share_commit_swap(client, owner, class, at, block, cidx, maker, match_oidx);
+        self.share_commit_swap((client, owner), (class, at), block, cidx, maker, match_oidx);
         self.set_block_cached(block, Some(key));
         // Non-trial commits in dual-arena mode (`[rw, ro]`) publish asynchronously into the
         // immutable partner arena via `Move`, leaving trial blocks isolated in `arena_rw`.
@@ -1732,15 +1729,12 @@ impl BufferPool {
     }
 
     /// Atomically transitions `block` from waiting-commit private to device-cached shared in
-    /// `self.store.cache[cidx]` and (when `match_oidx` is `Some`) in `(client, owner)`'s `class` table.
+    /// `self.store.cache[cidx]` and (when `match_oidx` is `Some`) in `(_client, _owner)`'s `class` table.
     #[verifier::spinoff_prover]
-    #[allow(clippy::too_many_arguments, unused_variables)]
     fn share_commit_swap(
         &mut self,
-        client: ClientId,
-        owner: OwnerId,
-        class: u8,
-        at: u32,
+        (_client, _owner): (ClientId, OwnerId),
+        (class, at): (u8, u32),
         block: BlockId,
         cidx: usize,
         maker: Option<u64>,
@@ -1756,7 +1750,7 @@ impl BufferPool {
             old(self).store.blocks@[block as int].unwrap().has_storage_spec(),
             cidx < old(self).store.cache.keys_spec().len(),
             // The owner's session sees the new device copy (P5).
-            spec_visible_client(old(self).topology.sessions.map_view(), maker, client),
+            spec_visible_client(old(self).topology.sessions.map_view(), maker, _client),
             forall|d: int|
                 0 <= d < old(self).store.cache.vals_spec()[cidx as int].device@.len() ==> {
                     let ob = (#[trigger] old(self).store.cache.vals_spec()[cidx as int].device@[d]).0;
@@ -1766,8 +1760,8 @@ impl BufferPool {
             owner_priv_at_ok(
                 old(self).workload.owners.vals_spec(),
                 old(self).workload.owners.map_view(),
-                client,
-                owner,
+                _client,
+                _owner,
                 class,
                 at,
                 block,
@@ -1775,7 +1769,7 @@ impl BufferPool {
             match match_oidx {
                 Some(oidx) => {
                     &&& oidx < old(self).workload.owners.keys_spec().len()
-                    &&& old(self).workload.owners.keys_spec()[oidx as int] == (client, owner)
+                    &&& old(self).workload.owners.keys_spec()[oidx as int] == (_client, _owner)
                     &&& (class as usize) < old(self).workload.owners.vals_spec()[oidx as int].tables@.len()
                     &&& table_lookup_spec(
                         old(self).workload.owners.vals_spec()[oidx as int].tables@[class as int]@,
@@ -1902,13 +1896,13 @@ impl BufferPool {
                 }
             };
             assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.workload.owners.map_view(), o, b)
-                implies owner_pins(pre_owners_map, o, b) || (o == (client, owner) && b == block)
+                implies owner_pins(pre_owners_map, o, b) || (o == (_client, _owner) && b == block)
             by {
                 if let Some((oidx, new_owner)) = new_owner_ghost {
                     self.workload.owners.lemma_map_view_at(oidx as int);
-                    assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
-                    assert(pre_owners_map[(client, owner)] == pre_owners[oidx as int]);
-                    if o == (client, owner) {
+                    assert(self.workload.owners.map_view() =~= pre_owners_map.insert((_client, _owner), new_owner));
+                    assert(pre_owners_map[(_client, _owner)] == pre_owners[oidx as int]);
+                    if o == (_client, _owner) {
                         if (class as int) < pre_owners[oidx as int].tables@.len() {
                             assert(new_owner.tables@ =~= pre_owners[oidx as int].tables@.update(
                                 class as int,
@@ -1935,7 +1929,7 @@ impl BufferPool {
                 self.workload.owners.map_view(),
                 pre_map,
                 self.topology.sessions.map_view(),
-                (client, owner),
+                (_client, _owner),
                 key,
                 new_entry,
                 block,
@@ -1947,7 +1941,7 @@ impl BufferPool {
             assert forall|i: int|
                 0 <= i < self.handoffs.imported_sources.keys_spec().len()
                     && self.handoffs.imported_sources.vals_spec()[i] == block
-            implies (#[trigger] self.handoffs.imported_sources.keys_spec()[i]).client == client
+            implies (#[trigger] self.handoffs.imported_sources.keys_spec()[i]).client == _client
             by {
                 lemma_seq_sum_at(self.handoffs.imported_sources.vals_spec(), i, f_bid_count(block));
                 assert(block_roles_ok_fields(
@@ -1970,7 +1964,7 @@ impl BufferPool {
                 pre_owners_map,
                 self.workload.owners.map_view(),
                 self.topology.sessions.map_view(),
-                client,
+                _client,
                 |b: BlockId| b == block,
             );
             // No load fill writes `block`, which had no device copy, so every load fill stays
@@ -1993,8 +1987,8 @@ impl BufferPool {
             );
             if let Some((oidx, new_owner)) = new_owner_ghost {
                 self.workload.owners.lemma_map_view_at(oidx as int);
-                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
-                assert(pre_owners_map[(client, owner)] == pre_owners[oidx as int]);
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((_client, _owner), new_owner));
+                assert(pre_owners_map[(_client, _owner)] == pre_owners[oidx as int]);
                 assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
                 assert(new_owner.tables@ =~= pre_owners[oidx as int].tables@.update(
                     class as int,
@@ -2006,10 +2000,10 @@ impl BufferPool {
                         self.workload.owners.map_view().dom().contains(ok)
                             && 0 <= c < self.workload.owners.map_view()[ok].tables@.len()
                     implies table_sorted(self.workload.owners.map_view()[ok].tables@[c]@) by {
-                        if ok != (client, owner) {
+                        if ok != (_client, _owner) {
                             assert(self.workload.owners.map_view()[ok].tables@[c] == pre_owners_map[ok].tables@[c]);
                         } else if c != class as int {
-                            assert(new_owner.tables@[c] == pre_owners_map[(client, owner)].tables@[c]);
+                            assert(new_owner.tables@[c] == pre_owners_map[(_client, _owner)].tables@[c]);
                         } else {
                             assert(table_sorted(new_owner.tables@[class as int]@));
                         }
@@ -2082,8 +2076,8 @@ impl BufferPool {
                 pre_owners_map,
                 self.workload.owners.map_view(),
                 new_owner_ghost,
-                client,
-                owner,
+                _client,
+                _owner,
                 class,
                 at,
                 block,

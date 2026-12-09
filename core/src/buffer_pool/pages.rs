@@ -2956,7 +2956,7 @@ impl BufferPool {
                     ));
                 };
             }
-            let blocks = self.grow_item(queue, owner, group, &shapes, set, &items[i].1, &mut demands);
+            let blocks = self.grow_item((queue, owner, group), &shapes, set, &items[i].1, &mut demands);
             if blocks.len() == 0 {
                 self.complete(queue, id, Completion::Place { owner, through, blocks: Vec::new() });
             } else {
@@ -2981,9 +2981,7 @@ impl BufferPool {
     /// names, each only where the owner holds none.
     fn grow_item(
         &mut self,
-        queue: QueueId,
-        owner: OwnerId,
-        group: GroupId,
+        (queue, owner, group): (QueueId, OwnerId, GroupId),
         shapes: &Vec<Shape>,
         set: usize,
         reaches: &Vec<(u8, u32)>,
@@ -3054,7 +3052,7 @@ impl BufferPool {
                             self.workload.groups == old(self).workload.groups,
                         decreases end - position,
                     {
-                        self.grow_block(client, owner, shape, set, through, valid, position as u32, demands, &mut blocks);
+                        self.grow_block((client, owner), shape, (set, through, position as u32), valid, demands, &mut blocks);
                         position = position + 1;
                     }
                 },
@@ -3065,10 +3063,10 @@ impl BufferPool {
                         (false, false)
                     };
                     if live {
-                        self.grow_block(client, owner, shape, set, through, valid, 0, demands, &mut blocks);
+                        self.grow_block((client, owner), shape, (set, through, 0), valid, demands, &mut blocks);
                     }
                     if saved {
-                        self.grow_block(client, owner, shape, set, through, valid, through, demands, &mut blocks);
+                        self.grow_block((client, owner), shape, (set, through, through), valid, demands, &mut blocks);
                     }
                 },
             }
@@ -3083,13 +3081,10 @@ impl BufferPool {
     /// in `blocks` with its class, position and number of pages.
     fn grow_block(
         &mut self,
-        client: ClientId,
-        owner: OwnerId,
+        (client, owner): (ClientId, OwnerId),
         shape: &Shape,
-        set: usize,
-        through: u32,
+        (set, through, position): (usize, u32, u32),
         valid: Validity,
-        position: u32,
         demands: &mut Vec<arena::Demand>,
         blocks: &mut Vec<(BlockId, u8, u32, u32)>,
     )
@@ -4680,7 +4675,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
     {
-        let _ = self.evict_region_slice(region, bytes, false, false, 0, usize::MAX, false);
+        let _ = self.evict_region_slice((region, bytes, false), (false, 0), usize::MAX, false);
     }
 
     /// Evicts all unheld cached blocks residing in any epoch-private [`LEDGER_MUTABLE`] arena
