@@ -377,6 +377,8 @@ impl BufferPool {
             reveal(pending_maintenance_wf);
             reveal(dirty_ledgers_wf);
             reveal(immutable_partners_wf);
+            reveal(trial_keys_wf);
+            reveal(non_paged_keys_wf);
             res.lemma_new_refines_spec_safety();
         }
         res

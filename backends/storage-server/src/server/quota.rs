@@ -229,16 +229,15 @@ fn place_in(
     let storage = ledger.storage(id)?;
     let segment = storages.get(&id).and_then(|backing| backing.record.segment);
     let mut shared = false;
-    let mut retainers: BTreeSet<(ScopeId, u64)> = BTreeSet::new();
+    // Most storages have 1-4 distinct `(scope, epoch)` retainers; collecting into a small sorted
+    // `Vec` avoids three per-storage `BTreeSet` tree allocations on mass `Claim` retirement.
+    let mut retainers: Vec<(ScopeId, u64)> = Vec::new();
     for (key, location) in ledger.storage_tensors(id) {
         if let Some(tensor) = ledger.tensor(*key, *location) {
             shared |= tensor.access == TensorAccess::Shared;
-            retainers.extend(
-                tensor
-                    .retainers
-                    .iter()
-                    .map(|(_, scope, epoch)| (*scope, *epoch)),
-            );
+            for &(_, scope, epoch) in &tensor.retainers {
+                retainers.push((scope, epoch));
+            }
         }
     }
     let mut holder = None;
@@ -246,32 +245,50 @@ fn place_in(
     | StorageState::Allocated(StorageHolder::Proc(proc_id)) = storage.state
         && let Some(process) = ledger.proc(proc_id)
     {
-        retainers.insert((process.identity.scope, process.epoch));
+        retainers.push((process.identity.scope, process.epoch));
         holder = Some(proc_id);
+    }
+    if retainers.len() > 1 {
+        retainers.sort_unstable();
+        retainers.dedup();
     }
     let tag = match (shared, segment) {
         (true, _) => StorageTag::Weights,
         (false, Some(_)) => StorageTag::CacheSegment,
         (false, None) => StorageTag::Exclusive,
     };
-    let scopes: BTreeSet<ScopeId> = retainers.iter().map(|(scope, _)| *scope).collect();
-    let scope = match scopes.iter().collect::<Vec<_>>().as_slice() {
-        [only] => names.scope(**only).cloned(),
-        _ => None,
+    let mut only_scope: Option<ScopeId> = None;
+    let mut multi_scope = false;
+    let mut epochs: Vec<u64> = Vec::with_capacity(retainers.len());
+    for &(scope_id, epoch) in &retainers {
+        match only_scope {
+            None => only_scope = Some(scope_id),
+            Some(prev) if prev == scope_id => {}
+            Some(_) => multi_scope = true,
+        }
+        epochs.push(epoch);
+    }
+    let scope = if multi_scope {
+        None
+    } else {
+        only_scope.and_then(|only| names.scope(only).cloned())
     };
-    let epochs: BTreeSet<u64> = retainers.iter().map(|(_, epoch)| *epoch).collect();
+    if epochs.len() > 1 {
+        epochs.sort_unstable();
+        epochs.dedup();
+    }
     Some(Place {
         quota: (storage.owner, storage.location),
         entry: (
             tag,
             scope,
-            epochs.into_iter().collect(),
+            epochs,
             segment.filter(|_| tag == StorageTag::CacheSegment),
         ),
         bytes: storage.size,
         holder,
         segment,
-        retainers: retainers.into_iter().collect(),
+        retainers,
     })
 }
 

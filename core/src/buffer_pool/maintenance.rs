@@ -12,7 +12,7 @@
 
 use vstd::prelude::*;
 
-use crate::collections::FifoQueue;
+use crate::collections::{DenseMap, FifoQueue};
 #[cfg(verus_keep_ghost)]
 use crate::collections::{lemma_seq_sum_at, seq_sum};
 use crate::key::Key;
@@ -40,7 +40,9 @@ pub(crate) enum Maintenance {
         arena: u32,
         bytes: u64,
         region: u8,
-        imported: bool,
+        candidates: Vec<BlockId>,
+        non_paged_keys: Vec<Key>,
+        in_non_paged: bool,
         index: usize,
     },
     /// Bounded `Request::List` scan across `self.store.cache`.
@@ -67,7 +69,9 @@ pub(crate) enum Maintenance {
         region: u8,
         bytes: u64,
         whole_region: bool,
-        imported: bool,
+        candidates: Vec<BlockId>,
+        non_paged_keys: Vec<Key>,
+        in_non_paged: bool,
         index: usize,
     },
     /// Bounded sweep of unheld copies whose rolled-back trial epoch left `self.topology.trial`.
@@ -312,23 +316,75 @@ impl BufferPool {
         (ci >= self.store.cache.len(), ci, consumed)
     }
 
-    /// Bounded eviction slice over `self.store.cache` (then `self.handoffs.imported_sources`) for `region`.
+    /// Collects the candidate paged block IDs (in `O(log N + |tail|)` from the arena's extent
+    /// tree) and non-paged/host cache keys (in `O(|entries_in_region|)` from
+    /// `self.store.non_paged_keys`) that may reside in `region` past `bytes` (or anywhere in
+    /// `region` when `whole_region == true`).
+    pub(crate) fn collect_region_evict_candidates(
+        &self,
+        region: u8,
+        bytes: u64,
+        whole_region: bool,
+    ) -> (Vec<BlockId>, Vec<Key>)
+        requires
+            self.inv(),
+    {
+        let mut paged_blocks: Vec<BlockId> = Vec::new();
+        if let Some(lidx) = self.arena_ledger(region) {
+            proof {
+                self.paging.ledgers.lemma_map_view_at(lidx as int);
+            }
+            if let Some(ext) = self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
+                let bound = if whole_region { 0u64 } else { bytes };
+                let tail = ext.held_past(bound);
+                let mut seen: DenseMap<BlockId, ()> = DenseMap::new();
+                let mut i: usize = 0;
+                while i < tail.len()
+                    invariant
+                        self.inv(),
+                        seen.wf(),
+                        0 <= i <= tail@.len(),
+                    decreases tail@.len() - i,
+                {
+                    let h = tail[i];
+                    if let super::arena::Hold::Live(_) = h.hold {
+                        let place = (region as u32, h.offset);
+                        if let Some(bid_ref) = self.paging.places.get(&place) {
+                            let bid = *bid_ref as BlockId;
+                            if seen.find(&bid).is_none() {
+                                let _ = seen.insert(bid, ());
+                                paged_blocks.push(bid);
+                            }
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+        }
+        let non_paged_keys = if whole_region {
+            self.store.non_paged_keys_of(region)
+        } else {
+            Vec::new()
+        };
+        (paged_blocks, non_paged_keys)
+    }
+
+    /// Bounded eviction slice over pre-collected candidate paged blocks (`candidates`) and
+    /// non-paged/host cache keys (`non_paged_keys`) for `region`.
     ///
-    /// - When `whole_region == true`: matches `close_region`'s exact host + device predicate on
-    ///   `self.store.cache`, then evicts unheld `imported_sources` reaching past `(region, 0)`.
-    /// - When `whole_region == false`: matches `evict_past(region, bytes)` on `self.store.cache` and
-    ///   `self.handoffs.imported_sources`.
-    /// - Swap-remove safe: when evicting an entry shrinks the map, `index` stays put so the
-    ///   swapped-in tail element is inspected on the very next step.
+    /// - Re-validates every candidate against live cache / `imported_sources` state on execution
+    ///   so online requests interleaving across yields remain sound.
     /// - When `flush_due` is set and at least one entry was evicted, flushes `return_due()` while
     ///   shielding `unpublished` retries.
     ///
-    /// Returns `(done, next_imported, next_index, consumed)`.
+    /// Returns `(done, next_in_non_paged, next_index, consumed)`.
     #[verifier::spinoff_prover]
-    pub(crate) fn evict_region_slice(
+    pub(crate) fn evict_region_candidates_slice(
         &mut self,
         (region, bytes, whole_region): (u8, u64, bool),
-        (start_imported, start_index): (bool, usize),
+        candidates: &Vec<BlockId>,
+        non_paged_keys: &Vec<Key>,
+        (start_in_np, start_index): (bool, usize),
         budget: usize,
         flush_due: bool,
     ) -> (res: (bool, bool, usize, usize))
@@ -346,13 +402,14 @@ impl BufferPool {
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             res.3 <= budget,
     {
-        let mut imported = start_imported;
+        let mut in_np = start_in_np;
         let mut index = start_index;
         let mut consumed: usize = 0;
         let mut any_evicted = false;
+        let imp_bytes = if whole_region { 0u64 } else { bytes };
 
-        if !imported {
-            while consumed < budget
+        if !in_np {
+            while consumed < budget && index < candidates.len()
                 invariant
                     self.inv(),
                     held_eq(self._ghost_held@, old(self)._ghost_held@),
@@ -365,53 +422,124 @@ impl BufferPool {
                     consumed <= budget,
                 decreases budget - consumed,
             {
-                let len_before = self.store.cache.len();
-                if index >= len_before {
-                    imported = true;
-                    index = 0;
-                    break;
+                let bid = candidates[index];
+                if let Some(key) = self.store.cached(bid) {
+                    let blk_region = self.store.region(bid);
+                    let matched = if whole_region {
+                        if self.store.paged(bid) {
+                            self.block_has_page_in(bid, region as u32)
+                                || (blk_region == region
+                                    && !self.block_published_elsewhere(bid, region as u32))
+                        } else {
+                            blk_region == region
+                        }
+                    } else {
+                        self.reaches_past(bid, region as u32, bytes)
+                    };
+                    if matched && self.evict_in(&key, blk_region) {
+                        any_evicted = true;
+                    }
                 }
-                let key = *self.store.cache.key_at(index);
-                let mut target_regions: Vec<u8> = Vec::new();
-                {
-                    let entry = self.store.cache.val_at(index);
-                    if whole_region {
-                        if let Some((hid, _, _)) = entry.host {
-                            if self.store.region(hid) == region {
-                                target_regions.push(region);
+                if let Some(imp_key) = self.handoffs.imported_source_key(bid) {
+                    if self.store.refs(bid) == 1 && self.reaches_past(bid, region as u32, imp_bytes) {
+                        if let Some(imp_idx) = self.handoffs.imported_sources.find(&imp_key) {
+                            if *self.handoffs.imported_sources.val_at(imp_idx) == bid {
+                                proof {
+                                    self.handoffs.imported_sources.lemma_wf_lens();
+                                    self.handoffs.imported_sources.lemma_map_view_at(imp_idx as int);
+                                    lemma_seq_sum_at(
+                                        self.handoffs.imported_sources.vals_spec(),
+                                        imp_idx as int,
+                                        f_bid_count(bid),
+                                    );
+                                    assert(block_refs_ok_fields(
+                                        self.store.blocks@,
+                                        self._ghost_held@,
+                                        self.store.cache.vals_spec(),
+                                        self.workload.owners.vals_spec(),
+                                        self.workload.groups.vals_spec(),
+                                        self.store.holds.vals_spec(),
+                                        self.handoffs.borrows.vals_spec(),
+                                        self.paging.placing.vals_spec(),
+                                        self.workload.copies.vals_spec(),
+                                        self.handoffs.imported_sources.vals_spec(),
+                                        bid,
+                                    ));
+                                    lemma_subcounts_from_principal_refs(
+                                        self.store.cache.vals_spec(),
+                                        self.workload.owners.vals_spec(),
+                                        self.workload.groups.vals_spec(),
+                                        self.workload.copies.vals_spec(),
+                                        bid,
+                                    );
+                                    assert(seq_sum(
+                                        self.workload.owners.vals_spec(),
+                                        f_owner_shared_refs(bid),
+                                    ) == 0);
+                                }
+                                if let Some(rm) = self.imported_sources_remove(&imp_key) {
+                                    self.reclaim(rm);
+                                    any_evicted = true;
+                                }
                             }
+                        }
+                    }
+                }
+                index = index + 1;
+                consumed = consumed + 1;
+            }
+            if index >= candidates.len() {
+                in_np = true;
+                index = 0;
+            }
+        }
+
+        if in_np {
+            while consumed < budget && index < non_paged_keys.len()
+                invariant
+                    self.inv(),
+                    held_eq(self._ghost_held@, old(self)._ghost_held@),
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    keeps_outputs(*old(self), *self),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                    consumed <= budget,
+                decreases budget - consumed,
+            {
+                let key = non_paged_keys[index];
+                let mut matches: usize = 0;
+                if let Some(cidx) = self.store.cache_find(&key) {
+                    proof {
+                        self.store.cache.lemma_wf_lens();
+                    }
+                    let entry = self.store.cache.val_at(cidx);
+                    if let Some((hid, _, _)) = entry.host {
+                        if self.store.region(hid) == region {
+                            matches = matches + 1;
                         }
                     }
                     let mut d: usize = 0;
                     while d < entry.device.len()
                         invariant
                             self.inv(),
-                            index < self.store.cache.keys_spec().len(),
-                            entry == self.store.cache.vals_spec()[index as int],
+                            cidx < self.store.cache.vals_spec().len(),
+                            entry == self.store.cache.vals_spec()[cidx as int],
                             0 <= d <= entry.device@.len(),
                         decreases entry.device@.len() - d,
                     {
                         let id = entry.device[d].0;
-                        let blk_region = self.store.region(id);
-                        let matched = if whole_region {
-                            if self.store.paged(id) {
-                                self.block_has_page_in(id, region as u32)
-                                    || (blk_region == region
-                                        && !self.block_published_elsewhere(id, region as u32))
-                            } else {
-                                blk_region == region
+                        if !self.store.paged(id) && self.store.region(id) == region {
+                            if matches < usize::MAX {
+                                matches = matches + 1;
                             }
-                        } else {
-                            self.reaches_past(id, region as u32, bytes)
-                        };
-                        if matched {
-                            target_regions.push(blk_region);
                         }
                         d = d + 1;
                     }
                 }
-                let mut r: usize = 0;
-                while r < target_regions.len()
+                let mut m: usize = 0;
+                while m < matches
                     invariant
                         self.inv(),
                         held_eq(self._ghost_held@, old(self)._ghost_held@),
@@ -421,85 +549,15 @@ impl BufferPool {
                         self.workload.now == old(self).workload.now,
                         self.topology.regions@.len() == old(self).topology.regions@.len(),
                         regions_units_le(old(self).topology.regions@, self.topology.regions@),
-                        0 <= r <= target_regions@.len(),
-                    decreases target_regions@.len() - r,
+                        0 <= m <= matches,
+                    decreases matches - m,
                 {
-                    if self.evict_in(&key, target_regions[r]) {
+                    if self.evict_in(&key, region) {
                         any_evicted = true;
                     }
-                    r = r + 1;
+                    m = m + 1;
                 }
-                if self.store.cache.len() >= len_before {
-                    index = index + 1;
-                }
-                consumed = consumed + 1;
-            }
-            if !imported && index >= self.store.cache.len() {
-                imported = true;
-                index = 0;
-            }
-        }
-
-        if imported {
-            while consumed < budget
-                invariant
-                    self.inv(),
-                    held_eq(self._ghost_held@, old(self)._ghost_held@),
-                    self._ghost_priv@ == old(self)._ghost_priv@,
-                    self._ghost_commit@ == old(self)._ghost_commit@,
-                    keeps_outputs(*old(self), *self),
-                    self.workload.now == old(self).workload.now,
-                    self.topology.regions@.len() == old(self).topology.regions@.len(),
-                    regions_units_le(old(self).topology.regions@, self.topology.regions@),
-                    consumed <= budget,
-                decreases budget - consumed,
-            {
-                let len_before = self.handoffs.imported_sources.len();
-                if index >= len_before {
-                    break;
-                }
-                let key = *self.handoffs.imported_sources.key_at(index);
-                let bid = *self.handoffs.imported_sources.val_at(index);
-                let imp_bytes = if whole_region { 0u64 } else { bytes };
-                if self.store.refs(bid) == 1 && self.reaches_past(bid, region as u32, imp_bytes) {
-                    proof {
-                        self.handoffs.imported_sources.lemma_wf_lens();
-                        self.handoffs.imported_sources.lemma_map_view_at(index as int);
-                        lemma_seq_sum_at(
-                            self.handoffs.imported_sources.vals_spec(),
-                            index as int,
-                            f_bid_count(bid),
-                        );
-                        assert(block_refs_ok_fields(
-                            self.store.blocks@,
-                            self._ghost_held@,
-                            self.store.cache.vals_spec(),
-                            self.workload.owners.vals_spec(),
-                            self.workload.groups.vals_spec(),
-                            self.store.holds.vals_spec(),
-                            self.handoffs.borrows.vals_spec(),
-                            self.paging.placing.vals_spec(),
-                            self.workload.copies.vals_spec(),
-                            self.handoffs.imported_sources.vals_spec(),
-                            bid,
-                        ));
-                        lemma_subcounts_from_principal_refs(
-                            self.store.cache.vals_spec(),
-                            self.workload.owners.vals_spec(),
-                            self.workload.groups.vals_spec(),
-                            self.workload.copies.vals_spec(),
-                            bid,
-                        );
-                        assert(seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
-                    }
-                    if let Some(rm) = self.imported_sources_remove(&key) {
-                        self.reclaim(rm);
-                        any_evicted = true;
-                    }
-                }
-                if self.handoffs.imported_sources.len() >= len_before {
-                    index = index + 1;
-                }
+                index = index + 1;
                 consumed = consumed + 1;
             }
         }
@@ -510,11 +568,47 @@ impl BufferPool {
             self.restore_unpublished(saved);
         }
 
-        let done = imported && index >= self.handoffs.imported_sources.len();
-        (done, imported, index, consumed)
+        let done = in_np && index >= non_paged_keys.len();
+        (done, in_np, index, consumed)
     }
 
-    /// Bounded sweep of unheld copies whose trial epoch was removed from `self.topology.trial`.
+    /// Evicts all unheld cached and imported blocks in `region` past `bytes` (or the entire
+    /// region when `whole_region == true`) in `O(log N + |blocks_in_region|)` without scanning
+    /// unrelated cache entries.
+    pub(crate) fn evict_region_fast(
+        &mut self,
+        region: u8,
+        bytes: u64,
+        whole_region: bool,
+        flush_due: bool,
+    )
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            !flush_due ==> final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+    {
+        let (candidates, non_paged_keys) =
+            self.collect_region_evict_candidates(region, bytes, whole_region);
+        let _ = self.evict_region_candidates_slice(
+            (region, bytes, whole_region),
+            &candidates,
+            &non_paged_keys,
+            (false, 0),
+            usize::MAX,
+            flush_due,
+        );
+    }
+
+    /// Bounded sweep of unheld copies whose trial epoch was removed from `self.topology.trial`,
+    /// scanning only `self.store.trial_keys` (O(1) no-op in non-trial steady state).
     /// Returns `(done, next_index, consumed, any_evicted)`.
     pub(crate) fn sweep_slice(
         &mut self,
@@ -533,6 +627,9 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             res.2 <= budget,
     {
+        proof {
+            reveal(super::trial_keys_wf);
+        }
         let mut index = start_index;
         let mut consumed: usize = 0;
         let mut any_evicted = false;
@@ -548,20 +645,24 @@ impl BufferPool {
                 consumed <= budget,
             decreases budget - consumed,
         {
-            let len_before = self.store.cache.len();
+            proof {
+                reveal(super::trial_keys_wf);
+            }
+            let len_before = self.store.trial_keys.len();
             if index >= len_before {
                 break;
             }
-            let key = *self.store.cache.key_at(index);
+            let key = *self.store.trial_keys.key_at(index);
             let mut regions: Vec<u8> = Vec::new();
-            {
-                let entry = self.store.cache.val_at(index);
+            let cidx_opt = self.store.cache_find(&key);
+            if let Some(cidx) = cidx_opt {
+                let entry = self.store.cache.val_at(cidx);
                 let mut di: usize = 0;
                 while di < entry.device.len()
                     invariant
                         self.inv(),
-                        index < self.store.cache.keys_spec().len(),
-                        entry == self.store.cache.vals_spec()[index as int],
+                        cidx < self.store.cache.keys_spec().len(),
+                        entry == self.store.cache.vals_spec()[cidx as int],
                         0 <= di <= entry.device@.len(),
                     decreases entry.device@.len() - di,
                 {
@@ -597,15 +698,22 @@ impl BufferPool {
                 }
                 r = r + 1;
             }
-            if self.store.cache.len() >= len_before {
+            proof {
+                reveal(super::trial_keys_wf);
+            }
+            if self.store.trial_keys.len() >= len_before {
                 index = index + 1;
             }
             consumed = consumed + 1;
         }
-        (index >= self.store.cache.len(), index, consumed, any_evicted)
+        proof {
+            reveal(super::trial_keys_wf);
+        }
+        (index >= self.store.trial_keys.len(), index, consumed, any_evicted)
     }
 
-    /// Bounded promotion of trial epoch `epoch` cache entries plus dual-arena publish.
+    /// Bounded promotion of trial epoch `epoch` cache entries plus dual-arena publish,
+    /// scanning only `self.store.trial_keys` (O(1) when no trial entries exist).
     /// Returns `(done, next_index, consumed)`.
     pub(crate) fn commit_update_slice(
         &mut self,
@@ -625,10 +733,13 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             res.2 <= budget,
     {
+        proof {
+            reveal(super::trial_keys_wf);
+        }
         let mut index = start_index;
         let mut consumed: usize = 0;
         let mut promoted: Vec<(BlockId, u8)> = Vec::new();
-        while index < self.store.cache.len() && consumed < budget
+        while consumed < budget
             invariant
                 self.inv(),
                 self._ghost_held@ == old(self)._ghost_held@,
@@ -640,8 +751,23 @@ impl BufferPool {
                 consumed <= budget,
             decreases budget - consumed,
         {
-            self.commit_update_entry(index, epoch, &mut promoted);
-            index = index + 1;
+            proof {
+                reveal(super::trial_keys_wf);
+            }
+            let len_before = self.store.trial_keys.len();
+            if index >= len_before {
+                break;
+            }
+            let key = *self.store.trial_keys.key_at(index);
+            if let Some(cidx) = self.store.cache_find(&key) {
+                self.commit_update_entry(cidx, epoch, &mut promoted);
+            }
+            proof {
+                reveal(super::trial_keys_wf);
+            }
+            if self.store.trial_keys.len() >= len_before {
+                index = index + 1;
+            }
             consumed = consumed + 1;
         }
         let mut pi: usize = 0;
@@ -661,7 +787,10 @@ impl BufferPool {
             self.publish_block_if_dual(OwnerId(0), class, 0, bid);
             pi = pi + 1;
         }
-        (index >= self.store.cache.len(), index, consumed)
+        proof {
+            reveal(super::trial_keys_wf);
+        }
+        (index >= self.store.trial_keys.len(), index, consumed)
     }
 
     /// O(1) check whether `Request::Resize { arena, bytes }` is a ledger-owned shrink owned by
@@ -718,14 +847,22 @@ impl BufferPool {
                 arena,
                 bytes,
                 region,
-                imported,
+                candidates,
+                non_paged_keys,
+                in_non_paged,
                 index,
             } => {
                 if self.topology.sessions_find(queue.0).is_none() {
                     return (None, 0);
                 }
-                let (done, next_imported, next_index, consumed) =
-                    self.evict_region_slice((region, bytes, false), (imported, index), budget, true);
+                let (done, next_in_np, next_index, consumed) = self.evict_region_candidates_slice(
+                    (region, bytes, false),
+                    &candidates,
+                    &non_paged_keys,
+                    (in_non_paged, index),
+                    budget,
+                    true,
+                );
                 if done {
                     let result = self.resize_inner(queue, id, arena, bytes, false);
                     match result {
@@ -743,7 +880,9 @@ impl BufferPool {
                             arena,
                             bytes,
                             region,
-                            imported: next_imported,
+                            candidates,
+                            non_paged_keys,
+                            in_non_paged: next_in_np,
                             index: next_index,
                         }),
                         consumed,
@@ -838,12 +977,16 @@ impl BufferPool {
                 region,
                 bytes,
                 whole_region,
-                imported,
+                candidates,
+                non_paged_keys,
+                in_non_paged,
                 index,
             } => {
-                let (done, next_imported, next_index, consumed) = self.evict_region_slice(
+                let (done, next_in_np, next_index, consumed) = self.evict_region_candidates_slice(
                     (region, bytes, whole_region),
-                    (imported, index),
+                    &candidates,
+                    &non_paged_keys,
+                    (in_non_paged, index),
                     budget,
                     true,
                 );
@@ -855,7 +998,9 @@ impl BufferPool {
                             region,
                             bytes,
                             whole_region,
-                            imported: next_imported,
+                            candidates,
+                            non_paged_keys,
+                            in_non_paged: next_in_np,
                             index: next_index,
                         }),
                         consumed,
@@ -1070,13 +1215,17 @@ impl BufferPool {
             }
             Request::Resize { arena, bytes } => {
                 if let Some(region) = self.resize_shrink_region(queue, arena, bytes) {
+                    let (candidates, non_paged_keys) =
+                        self.collect_region_evict_candidates(region, bytes, false);
                     let item = Maintenance::ShrinkResize {
                         queue,
                         id,
                         arena,
                         bytes,
                         region,
-                        imported: false,
+                        candidates,
+                        non_paged_keys,
+                        in_non_paged: false,
                         index: 0,
                     };
                     self.run_or_enqueue_maintenance(item, budget);
@@ -1190,11 +1339,15 @@ impl BufferPool {
             return;
         }
         let whole_region = bytes == 0;
+        let (candidates, non_paged_keys) =
+            self.collect_region_evict_candidates(region, bytes, whole_region);
         let item = Maintenance::EvictRegion {
             region,
             bytes,
             whole_region,
-            imported: false,
+            candidates,
+            non_paged_keys,
+            in_non_paged: false,
             index: 0,
         };
         self.run_or_enqueue_maintenance(item, budget);

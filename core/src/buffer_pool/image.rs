@@ -1992,14 +1992,111 @@ impl BufferPool {
         let started = vec_into_queue(raw_started);
         let stopped = vec_into_queue(raw_stopped);
 
+        let ghost orig_blocks = blocks;
+        let ghost orig_cache = cache;
+        let ghost orig_holds = holds;
+        let mut store = super::blocks::BlockStore {
+            blocks,
+            free_blocks: Vec::new(),
+            next_block_uid: raw_next_block_uid,
+            cache,
+            trial_keys: DenseMap::new(),
+            non_paged_keys: DenseMap::new(),
+            holds,
+        };
+        proof {
+            reveal(super::non_paged_keys_wf);
+            store.cache.lemma_wf_lens();
+        }
+        let clen = store.cache.len();
+        let mut ci: usize = 0;
+        while ci < clen
+            invariant
+                store.cache.wf(),
+                store.trial_keys.wf(),
+                super::non_paged_keys_wf(store.non_paged_keys),
+                clen == store.cache.keys_spec().len(),
+                clen == store.cache.vals_spec().len(),
+                0 <= ci <= clen,
+                forall|j: int| 0 <= j < ci && super::entry_has_trial(store.cache.vals_spec()[j])
+                    ==> store.trial_keys.dom_spec().contains(#[trigger] store.cache.keys_spec()[j]),
+                store.blocks == orig_blocks,
+                store.free_blocks@ == Seq::<BlockId>::empty(),
+                store.next_block_uid == raw_next_block_uid,
+                store.cache == orig_cache,
+                store.holds == orig_holds,
+            decreases clen - ci,
+        {
+            let key = *store.cache.key_at(ci);
+            let has_trial: bool;
+            let mut host_region: Option<u8> = None;
+            let mut dev_regions: Vec<u8> = Vec::new();
+            {
+                let entry = store.cache.val_at(ci);
+                has_trial = super::blocks::BlockStore::entry_has_trial_exec(entry);
+                if let Some((hid, _, _)) = entry.host {
+                    if hid < store.blocks.len() {
+                        if let Some(b) = &store.blocks[hid] {
+                            host_region = Some(b.region());
+                        }
+                    }
+                }
+                let mut d: usize = 0;
+                while d < entry.device.len()
+                    invariant
+                        0 <= d <= entry.device@.len(),
+                    decreases entry.device@.len() - d,
+                {
+                    let bid = entry.device[d].0;
+                    if bid < store.blocks.len() {
+                        if let Some(b) = &store.blocks[bid] {
+                            if b.paged.is_none() {
+                                dev_regions.push(b.region());
+                            }
+                        }
+                    }
+                    d = d + 1;
+                }
+            }
+            if has_trial {
+                let _ = store.trial_keys.insert(key, ());
+            }
+            if let Some(reg) = host_region {
+                store.non_paged_add(reg, key);
+            }
+            let mut dr: usize = 0;
+            while dr < dev_regions.len()
+                invariant
+                    super::non_paged_keys_wf(store.non_paged_keys),
+                    store.trial_keys.wf(),
+                    store.blocks == orig_blocks,
+                    store.free_blocks@ == Seq::<BlockId>::empty(),
+                    store.next_block_uid == raw_next_block_uid,
+                    store.cache == orig_cache,
+                    store.holds == orig_holds,
+                    forall|j: int| 0 <= j < ci && super::entry_has_trial(store.cache.vals_spec()[j])
+                        ==> store.trial_keys.dom_spec().contains(#[trigger] store.cache.keys_spec()[j]),
+                    has_trial ==> store.trial_keys.dom_spec().contains(key),
+                    0 <= dr <= dev_regions@.len(),
+                decreases dev_regions@.len() - dr,
+            {
+                store.non_paged_add(dev_regions[dr], key);
+                dr = dr + 1;
+            }
+            ci = ci + 1;
+        }
+        proof {
+            reveal(super::trial_keys_wf);
+            assert forall|k: Key|
+                #[trigger] store.cache.dom_spec().contains(k) && super::entry_has_trial(store.cache.map_view()[k])
+            implies store.trial_keys.dom_spec().contains(k) by {
+                let j = choose|j: int| 0 <= j < store.cache.keys_spec().len() && store.cache.keys_spec()[j] == k;
+                store.cache.lemma_map_view_at(j);
+            };
+        }
+
         let mut pool = Self {
-            store: super::blocks::BlockStore {
-                blocks,
-                free_blocks: Vec::new(),
-                next_block_uid: raw_next_block_uid,
-                cache,
-                holds,
-            },
+            store,
             topology: super::topology::Topology {
                 regions,
                 spaces: raw_spaces,

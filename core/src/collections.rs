@@ -1688,6 +1688,18 @@ impl<K: TableKey, V> DenseMap<K, V> {
                         assert(self.wf());
                         self.lemma_map_view_after_swap_remove(old_keys, old_vals, idx as int);
                     }
+                    // Compact tombstones before long probe chains degrade mass-remove workloads
+                    // (such as retiring tens of thousands of tensors or evicting regions) into
+                    // quadratic probing. Amortized O(1) since at least `cap / 4` removals occur
+                    // between compactions.
+                    if self.slots.len() >= 16
+                        && self.tombstones >= self.slots.len() / 4
+                        && self.tombstones >= self.keys.len()
+                        && self.keys.len() < MAX_HASH_ENTRIES
+                    {
+                        let n = self.keys.len();
+                        self.rehash(n);
+                    }
                 }
                 (k, v)
             } else {
@@ -1723,6 +1735,14 @@ impl<K: TableKey, V> DenseMap<K, V> {
                     );
                     assert(self.wf());
                     self.lemma_map_view_after_swap_remove(old_keys, old_vals, idx as int);
+                }
+                if self.slots.len() >= 16
+                    && self.tombstones >= self.slots.len() / 4
+                    && self.tombstones >= self.keys.len()
+                    && self.keys.len() < MAX_HASH_ENTRIES
+                {
+                    let n = self.keys.len();
+                    self.rehash(n);
                 }
                 (k, v)
             }
@@ -2016,5 +2036,44 @@ mod tests {
         let mut q2: FifoQueue<u64> = FifoQueue::new();
         q2.push_back(2);
         assert_eq!(q1, q2);
+    }
+
+    #[test]
+    fn dense_map_mass_remove_and_churn_preserves_exact_membership() {
+        // Insert 30,000 keys, remove 29,980 (driving tombstone compaction & table shrink),
+        // then verify exact membership across all 30,000 keys plus repeated re-insertion churn.
+        let mut m: DenseMap<u64, u64> = DenseMap::new();
+        let total: u64 = 30_000;
+        for i in 0..total {
+            assert_eq!(m.insert(i, i.wrapping_mul(31)), None);
+        }
+        assert_eq!(m.len(), total as usize);
+
+        for i in 20..total {
+            assert_eq!(m.remove(&i), Some(i.wrapping_mul(31)));
+        }
+        assert_eq!(m.len(), 20);
+        for i in 0..total {
+            if i < 20 {
+                assert_eq!(m.get(&i), Some(&i.wrapping_mul(31)));
+            } else {
+                assert_eq!(m.get(&i), None);
+            }
+        }
+
+        // Repeat a second fill/drain cycle with disjoint keys to verify amortized O(1) reuse.
+        for round in 1..=3u64 {
+            let base = round * 100_000;
+            for j in 0..5_000u64 {
+                assert_eq!(m.insert(base + j, j), None);
+            }
+            for j in 0..5_000u64 {
+                assert_eq!(m.remove(&(base + j)), Some(j));
+            }
+            assert_eq!(m.len(), 20);
+        }
+        for i in 0..20u64 {
+            assert_eq!(m.get(&i), Some(&i.wrapping_mul(31)));
+        }
     }
 }

@@ -79,7 +79,7 @@ pub open spec fn page_of(index: u32, h: Held) -> Page {
     Page { arena: index, offset: h.offset, bytes: h.bytes }
 }
 
-pub(super) proof fn lemma_ordered_before(s: Seq<Held>, i: int, j: int)
+pub(crate) proof fn lemma_ordered_before(s: Seq<Held>, i: int, j: int)
     requires
         ordered(s),
         0 <= i < j < s.len(),

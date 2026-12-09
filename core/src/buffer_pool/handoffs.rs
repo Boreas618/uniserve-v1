@@ -721,32 +721,9 @@ impl BufferPool {
         if self.store.refs(id) != 1 {
             return false;
         }
-        let mut found: Option<ImportSourceKey> = None;
-        let mut i: usize = 0;
-        while i < self.handoffs.imported_sources.len()
-            invariant
-                self.inv(),
-                (id as int) < self.store.blocks@.len()
-                    && self.store.blocks@[id as int].is_some()
-                    && self.store.blocks@[id as int].unwrap().refs == 1,
-                0 <= i <= self.handoffs.imported_sources.keys_spec().len(),
-                match found {
-                    Some(k) => self.handoffs.imported_sources.dom_spec().contains(k)
-                        && self.handoffs.imported_sources.map_view()[k] == id,
-                    None => true,
-                },
-            decreases self.handoffs.imported_sources.keys_spec().len() - i,
-        {
-            if *self.handoffs.imported_sources.val_at(i) == id {
-                proof {
-                    self.handoffs.imported_sources.lemma_map_view_at(i as int);
-                }
-                found = Some(*self.handoffs.imported_sources.key_at(i));
-                break;
-            }
-            i = i + 1;
-        }
-        let key = match found {
+        // O(1) lookup via the verified reverse index (`imported_by_block`) instead of scanning
+        // `imported_sources` on every `reclaim` `refs: 2 -> 1` transition.
+        let key = match self.handoffs.imported_source_key(id) {
             Some(k) => k,
             None => return false,
         };

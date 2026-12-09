@@ -165,6 +165,16 @@ impl BufferPool {
                     new_e,
                 );
                 assert(self.store.cache.map_view() =~= old(self).store.cache.map_view().insert(key, new_e));
+                reveal(trial_keys_wf);
+                assert(!entry_has_trial(new_e));
+                lemma_trial_keys_wf_update_key(
+                    old(self).store.cache.map_view(),
+                    self.store.cache.map_view(),
+                    old(self).store.trial_keys,
+                    self.store.trial_keys,
+                    key,
+                    new_e,
+                );
                 lemma_cache_entry_kept(old(self).store.cache.map_view(), key, new_e, None);
                 lemma_fills_visible_cache(
                     self.workload.copies.map_view(),
@@ -215,6 +225,16 @@ impl BufferPool {
             // The device copies are unchanged: every pin stays visible (P5).
             let key = old(self).store.cache.keys_spec()[eidx as int];
             old(self).store.cache.lemma_map_view_at(eidx as int);
+            reveal(trial_keys_wf);
+            assert(entry_has_trial(new_e) == entry_has_trial(pre_e));
+            lemma_trial_keys_wf_update_key(
+                pre_map,
+                self.store.cache.map_view(),
+                old(self).store.trial_keys,
+                self.store.trial_keys,
+                key,
+                new_e,
+            );
             lemma_cache_drop_visible(
                 self.workload.owners.map_view(),
                 self.workload.copies.map_view(),
@@ -377,8 +397,10 @@ impl BufferPool {
         let ghost pre_map = self.store.cache.map_view();
         let ghost pre_cache = self.store.cache.vals_spec();
         let ghost pre_entry = pre_cache[cidx as int];
+        let ghost pre_tk = self.store.trial_keys;
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
+        let key = *self.store.cache.key_at(cidx);
         let mut entry = Entry {
             class: 0,
             device: Vec::new(),
@@ -391,6 +413,33 @@ impl BufferPool {
         let ghost new_entry = entry;
         self.store.cache.swap_val(cidx, &mut entry);
         proof {
+            assert(self.store.trial_keys.wf()) by {
+                reveal(trial_keys_wf);
+            };
+        }
+        self.store.index_pushed_device(key, bid, maker);
+        proof {
+            old(self).store.cache.lemma_map_view_at(cidx as int);
+            assert(self.store.cache.map_view() =~= pre_map.insert(key, new_entry));
+            assert(trial_keys_wf(self.store.cache.map_view(), self.store.trial_keys)) by {
+                if entry_has_trial(new_entry) && maker is None {
+                    if exists|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some {
+                        let d = choose|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some;
+                        assert(d < pre_entry.device@.len());
+                        assert(pre_entry.device@[d] == new_entry.device@[d]);
+                    }
+                    assert(entry_has_trial(pre_entry));
+                    reveal(trial_keys_wf);
+                }
+                lemma_trial_keys_wf_update_key(
+                    pre_map,
+                    self.store.cache.map_view(),
+                    pre_tk,
+                    self.store.trial_keys,
+                    key,
+                    new_entry,
+                );
+            };
             self._ghost_held = Ghost(held_dec(pre_gh, bid, 1));
             self._ghost_priv = Ghost(held_dec(pre_gp, bid, 1));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
@@ -650,6 +699,7 @@ impl BufferPool {
 
     /// Sets the host copy of `self.store.cache` at `cidx` (previously `None`), transferring 1 reference
     /// from `ghost_held` and 1 private token from `ghost_priv` into `self.store.cache` when `host` is `Some((hid, _, _))`.
+    #[verifier::spinoff_prover]
     pub(crate) fn cache_set_host(
         &mut self,
         cidx: usize,
@@ -695,8 +745,10 @@ impl BufferPool {
         let ghost pre_cache = self.store.cache.vals_spec();
         let ghost pre_map = self.store.cache.map_view();
         let ghost pre_entry = pre_cache[cidx as int];
+        let ghost pre_tk = self.store.trial_keys;
         let ghost pre_gh = self._ghost_held@;
         let ghost pre_gp = self._ghost_priv@;
+        let key = *self.store.cache.key_at(cidx);
         let mut entry = Entry {
             class: 0,
             device: Vec::new(),
@@ -709,10 +761,42 @@ impl BufferPool {
         entry.host = host;
         let ghost new_entry = entry;
         self.store.cache.swap_val(cidx, &mut entry);
+        if let Some((hid, maker, _)) = host {
+            if maker.is_some() {
+                proof {
+                    assert(self.store.trial_keys.wf()) by {
+                        reveal(trial_keys_wf);
+                    };
+                }
+                let _ = self.store.trial_keys.insert(key, ());
+            }
+            let reg = self.store.region(hid);
+            self.store.non_paged_add(reg, key);
+        }
         proof {
             // The device copies are unchanged: every pin stays visible (P5).
-            let key = old(self).store.cache.keys_spec()[cidx as int];
             old(self).store.cache.lemma_map_view_at(cidx as int);
+            assert(self.store.cache.map_view() =~= pre_map.insert(key, new_entry));
+            assert(trial_keys_wf(self.store.cache.map_view(), self.store.trial_keys)) by {
+                assert(self.store.trial_keys.wf()) by {
+                    reveal(trial_keys_wf);
+                };
+                if entry_has_trial(new_entry) {
+                    if !match host { Some((_, Some(_), _)) => true, _ => false } {
+                        assert(new_entry.device@ == pre_entry.device@);
+                        assert(entry_has_trial(pre_entry));
+                        reveal(trial_keys_wf);
+                    }
+                }
+                lemma_trial_keys_wf_update_key(
+                    pre_map,
+                    self.store.cache.map_view(),
+                    pre_tk,
+                    self.store.trial_keys,
+                    key,
+                    new_entry,
+                );
+            };
             lemma_cache_drop_visible(
                 self.workload.owners.map_view(),
                 self.workload.copies.map_view(),
@@ -968,7 +1052,9 @@ impl BufferPool {
         let ghost pre_cache = self.store.cache.vals_spec();
         let ghost pre_map = self.store.cache.map_view();
         let ghost pre_entry = pre_cache[cidx as int];
+        let ghost pre_tk = self.store.trial_keys;
         let ghost pre_gh = self._ghost_held@;
+        let key = *self.store.cache.key_at(cidx);
         let mut entry = Entry {
             class: 0,
             device: Vec::new(),
@@ -993,17 +1079,86 @@ impl BufferPool {
             },
         };
         let empty = entry.device.len() == 0 && entry.host.is_none() && !entry.remote;
+        let keep_trial = !empty && super::blocks::BlockStore::entry_has_trial_exec(&entry);
+        let check_np = dev_at.is_none() || !self.store.paged(left);
+        let reg = if check_np { self.store.region(left) } else { 0u8 };
+        let mut still_in_reg = false;
+        if check_np && !empty {
+            if let Some((hid, _, _)) = entry.host {
+                if self.store.region(hid) == reg {
+                    still_in_reg = true;
+                }
+            }
+            let mut di: usize = 0;
+            while !still_in_reg && di < entry.device.len()
+                invariant
+                    0 <= di <= entry.device@.len(),
+                decreases entry.device@.len() - di,
+            {
+                let dbid = entry.device[di].0;
+                if !self.store.paged(dbid) && self.store.region(dbid) == reg {
+                    still_in_reg = true;
+                }
+                di = di + 1;
+            }
+        }
         let ghost new_entry = entry;
         self.store.cache.swap_val(cidx, &mut entry);
         let ghost mid_cache = self.store.cache.vals_spec();
         if empty {
             let _ = self.store.cache.remove_at(cidx);
         }
+        if !keep_trial {
+            proof {
+                reveal(trial_keys_wf);
+            }
+            let _ = self.store.trial_keys.remove(&key);
+        }
+        if check_np && !still_in_reg {
+            self.store.non_paged_remove(reg, &key);
+        }
         proof {
             // Every device copy the entry keeps is one it had: every pin and every load fill
             // stays visible (P5).
-            let key = old(self).store.cache.keys_spec()[cidx as int];
             old(self).store.cache.lemma_map_view_at(cidx as int);
+            reveal(trial_keys_wf);
+            if empty {
+                assert(self.store.cache.map_view() =~= pre_map.remove(key));
+                lemma_trial_keys_wf_remove_key(
+                    pre_map,
+                    self.store.cache.map_view(),
+                    pre_tk,
+                    self.store.trial_keys,
+                    key,
+                );
+            } else {
+                assert(self.store.cache.map_view() =~= pre_map.insert(key, new_entry));
+                if keep_trial {
+                    if exists|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some {
+                        let d = choose|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some;
+                        match dev_at {
+                            Some(at) => {
+                                let pd = if d < at as int { d } else { d + 1 };
+                                assert(pre_entry.device@[pd] == new_entry.device@[d]);
+                            }
+                            None => {
+                                assert(pre_entry.device@[d] == new_entry.device@[d]);
+                            }
+                        }
+                    } else {
+                        assert(new_entry.host == pre_entry.host);
+                    }
+                    assert(entry_has_trial(pre_entry));
+                }
+                lemma_trial_keys_wf_update_key(
+                    pre_map,
+                    self.store.cache.map_view(),
+                    pre_tk,
+                    self.store.trial_keys,
+                    key,
+                    new_entry,
+                );
+            }
             lemma_cache_drop_visible(
                 self.workload.owners.map_view(),
                 self.workload.copies.map_view(),

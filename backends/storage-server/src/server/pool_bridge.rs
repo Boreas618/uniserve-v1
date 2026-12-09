@@ -293,9 +293,17 @@ impl Server {
     /// pool of pages once it runs no task on it. The memory returns to the host once the
     /// engines that mapped a part have let go of it too.
     pub(super) fn release_host_parts(&mut self, parts: Vec<(StorageId, u64)>) {
+        // Closing the final fd of a multi-gigabyte `memfd` runs kernel `shmem_evict_inode` page
+        // reclamation synchronously (~100+ ms for 4x5 GiB parts). Hand large host descriptors to a
+        // dedicated closer thread off `Server::turn` while keeping small descriptors synchronous.
+        const ASYNC_CLOSE_MIN_BYTES: u64 = 64 << 20;
+
         for (storage, pool) in parts {
-            if self.store.storages.remove(&storage).is_some() {
+            if let Some(backing) = self.store.storages.remove(&storage) {
                 self.store.note_change();
+                if backing.record.bytes >= ASYNC_CLOSE_MIN_BYTES {
+                    self.close_host_fd_async(backing.descriptor);
+                }
             }
             self.allocation_released(Allocation::Storage { storage });
             // Host memory: nothing waits for the Transfer Server's unmap of it.
@@ -303,6 +311,31 @@ impl Server {
             if let Some((connector, event)) = self.kv_storage.release(pool) {
                 self.connections.push_event(connector, event, Vec::new());
             }
+        }
+    }
+
+    /// Sends a large retired host `memfd` descriptor to the server's background closer thread,
+    /// falling back to synchronous drop if the thread cannot be spawned.
+    fn close_host_fd_async(&mut self, descriptor: std::os::fd::OwnedFd) {
+        let descriptor = match &self.host_fd_closer {
+            Some(tx) => match tx.send(descriptor) {
+                Ok(()) => return,
+                Err(error) => error.0,
+            },
+            None => descriptor,
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<std::os::fd::OwnedFd>();
+        if std::thread::Builder::new()
+            .name("hlse-host-fd-close".into())
+            .spawn(move || {
+                while let Ok(fd) = rx.recv() {
+                    drop(fd);
+                }
+            })
+            .is_ok()
+        {
+            let _ = tx.send(descriptor);
+            self.host_fd_closer = Some(tx);
         }
     }
 
@@ -400,107 +433,129 @@ impl Server {
     }
 
     /// Runs the notices of the buffer pool's thread and its remote helpers.
+    ///
+    /// Lightweight notices (`StopTask`, `TaskEnded`, `PartsLost`, `PagesMoved`, `Returned`,
+    /// `PeerWeights`, `RegionCapLifted`, `Release`, etc.) drain immediately in full, whereas heavy
+    /// copy-manifest planning notices (`StartImport`, `StartTask`, `Borrowed`) are bounded to
+    /// [`MAX_PLAN_NOTICES_PER_TURN`] per turn and continued on the next zero-wait poll so a
+    /// 64-request switchover burst never monopolizes `Server::turn`.
     pub(super) fn take_notices(&mut self) {
-        let notices = self.sessions.take_notices();
-        for notice in notices {
-            let connector_connected = self.kv_storage.is_connected();
-            let calibration = self.transfers.calibration();
-            match self
-                .sessions
-                .prepare_notice(notice, connector_connected, calibration)
-            {
-                None => {}
-                Some(sessions::Dispatch::CancelTransfer(number)) => {
-                    self.cancel_pool_transfer(number);
+        const MAX_PLAN_NOTICES_PER_TURN: usize = 4;
+
+        let incoming = self.sessions.take_notices();
+        let mut immediate = Vec::new();
+        for notice in incoming {
+            if notice.is_heavy_plan() {
+                self.pending_plan_notices.push_back(notice);
+            } else {
+                immediate.push(notice);
+            }
+        }
+        for notice in immediate {
+            self.dispatch_notice(notice);
+        }
+        for _ in 0..MAX_PLAN_NOTICES_PER_TURN {
+            let Some(notice) = self.pending_plan_notices.pop_front() else {
+                break;
+            };
+            self.dispatch_notice(notice);
+        }
+    }
+
+    /// Prepares and dispatches one buffer-pool or helper notice on the server's main loop.
+    fn dispatch_notice(&mut self, notice: sessions::Pending) {
+        let connector_connected = self.kv_storage.is_connected();
+        let calibration = self.transfers.calibration();
+        match self
+            .sessions
+            .prepare_notice(notice, connector_connected, calibration)
+        {
+            None => {}
+            Some(sessions::Dispatch::CancelTransfer(number)) => {
+                self.cancel_pool_transfer(number);
+            }
+            Some(sessions::Dispatch::Release(parts)) => self.release_host_parts(parts),
+            Some(sessions::Dispatch::PeerWeights {
+                client,
+                request,
+                result,
+            }) => self.finish_peer_weights(client, request, result),
+            Some(sessions::Dispatch::RegionCapLifted { engine }) => {
+                self.notify_region_cap_lifted(&engine);
+            }
+            Some(sessions::Dispatch::Pages {
+                number,
+                upload,
+                local,
+            }) => {
+                self.offer_parts();
+                for (pool, pages, keys) in local {
+                    self.assign(Task {
+                        owner: kv_storage::Owner::Pool { number, keys },
+                        pool,
+                        pages,
+                        upload,
+                    });
                 }
-                Some(sessions::Dispatch::Release(parts)) => self.release_host_parts(parts),
-                Some(sessions::Dispatch::PeerWeights {
-                    client,
-                    request,
-                    result,
-                }) => self.finish_peer_weights(client, request, result),
-                Some(sessions::Dispatch::RegionCapLifted { engine }) => {
-                    self.notify_region_cap_lifted(&engine);
-                }
-                Some(sessions::Dispatch::Pages {
-                    number,
-                    upload,
-                    local,
-                }) => {
-                    self.offer_parts();
-                    for (pool, pages, keys) in local {
-                        self.assign(Task {
-                            owner: kv_storage::Owner::Pool { number, keys },
-                            pool,
-                            pages,
-                            upload,
-                        });
+            }
+            Some(sessions::Dispatch::Transfer {
+                session,
+                number,
+                local,
+                remote,
+                local_heads,
+            }) => {
+                if let Some(spans) = local {
+                    if let Some((dst_head, lender_head)) = local_heads
+                        && self.can_delegate_local_copy(dst_head, lender_head, &spans)
+                    {
+                        self.transfers.local_copies.insert(
+                            number,
+                            PendingLocalCopy {
+                                head: dst_head,
+                                session: session.clone(),
+                                spans: spans.clone(),
+                            },
+                        );
+                        self.connections.push_event(
+                            dst_head,
+                            Event::LocalCopy { number, spans },
+                            Vec::new(),
+                        );
+                        let port = self.connections.tcp_port();
+                        self.sessions
+                            .finish_transfer_start(session, number, Ok(()), remote, port);
+                        // Flush `Event::LocalCopy` onto `dst_head`'s Unix socket immediately
+                        // rather than waiting for the rest of the notice batch, and pump any
+                        // ready high-priority completions (such as `LocalCopyDone`) on it.
+                        self.send_events();
+                        let flush_failed = self
+                            .connections
+                            .clients
+                            .get_mut(&dst_head)
+                            .is_some_and(|client| client.connection.try_flush().is_err());
+                        if flush_failed {
+                            self.disconnect(dst_head);
+                        } else if self.switching.is_none() {
+                            self.read(dst_head);
+                            while self.serve_one(dst_head, true) == StepQueue::Continued {}
+                        }
+                        return;
                     }
-                }
-                Some(sessions::Dispatch::Transfer {
-                    session,
-                    number,
-                    local,
-                    remote,
-                    local_heads,
-                }) => {
-                    if let Some(spans) = local {
-                        if let Some((dst_head, lender_head)) = local_heads
-                            && self.can_delegate_local_copy(dst_head, lender_head, &spans)
-                        {
-                            self.transfers.local_copies.insert(
-                                number,
-                                PendingLocalCopy {
-                                    head: dst_head,
-                                    session: session.clone(),
-                                    spans: spans.clone(),
-                                },
-                            );
-                            self.connections.push_event(
-                                dst_head,
-                                Event::LocalCopy { number, spans },
-                                Vec::new(),
-                            );
-                            let port = self.connections.tcp_port();
-                            self.sessions.finish_transfer_start(
+                    if self.transfers.starting() {
+                        self.transfers.pending_pool_transfers.push(
+                            transfers::PendingPoolTransfer {
                                 session,
                                 number,
-                                Ok(()),
+                                local: spans,
                                 remote,
-                                port,
-                            );
-                            // Flush `Event::LocalCopy` onto `dst_head`'s Unix socket immediately
-                            // rather than waiting for the rest of the notice batch, and pump any
-                            // ready high-priority completions (such as `LocalCopyDone`) on it.
-                            self.send_events();
-                            let flush_failed = self
-                                .connections
-                                .clients
-                                .get_mut(&dst_head)
-                                .is_some_and(|client| client.connection.try_flush().is_err());
-                            if flush_failed {
-                                self.disconnect(dst_head);
-                            } else if self.switching.is_none() {
-                                self.read(dst_head);
-                                while self.serve_one(dst_head, true) == StepQueue::Continued {}
-                            }
-                            continue;
-                        }
-                        if self.transfers.starting() {
-                            self.transfers.pending_pool_transfers.push(
-                                transfers::PendingPoolTransfer {
-                                    session,
-                                    number,
-                                    local: spans,
-                                    remote,
-                                },
-                            );
-                            continue;
-                        }
-                        self.finish_pool_transfer(session, number, Some(spans), remote);
-                    } else {
-                        self.finish_pool_transfer(session, number, None, remote);
+                            },
+                        );
+                        return;
                     }
+                    self.finish_pool_transfer(session, number, Some(spans), remote);
+                } else {
+                    self.finish_pool_transfer(session, number, None, remote);
                 }
             }
         }

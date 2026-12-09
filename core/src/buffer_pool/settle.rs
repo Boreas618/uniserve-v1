@@ -1850,6 +1850,8 @@ impl BufferPool {
             }
             self.workload.owners.swap_val(oidx, &mut found);
         }
+        let ghost pre_tk = self.store.trial_keys;
+        let key = *self.store.cache.key_at(cidx);
         let mut entry = Entry {
             class: 0,
             device: Vec::new(),
@@ -1861,14 +1863,41 @@ impl BufferPool {
         entry.device.push((block, maker));
         let ghost new_entry = entry;
         self.store.cache.swap_val(cidx, &mut entry);
+        if maker.is_some() {
+            proof {
+                reveal(super::trial_keys_wf);
+            }
+            let _ = self.store.trial_keys.insert(key, ());
+        }
+        if !self.store.paged(block) {
+            let reg = self.store.region(block);
+            self.store.non_paged_add(reg, key);
+        }
         proof {
             // The block was neither pinned nor a device copy; its one new pin is the sharing
             // owner's, whose session sees its new device copy (P5).
             let pre_map = old(self).store.cache.map_view();
-            let key = old(self).store.cache.keys_spec()[cidx as int];
+            let pre_entry = pre_cache[cidx as int];
             old(self).store.cache.lemma_map_view_at(cidx as int);
             self.store.cache.lemma_map_view_at(cidx as int);
             assert(self.store.cache.map_view() =~= pre_map.insert(key, new_entry));
+            reveal(super::trial_keys_wf);
+            if super::entry_has_trial(new_entry) && maker is None {
+                if exists|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some {
+                    let d = choose|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some;
+                    assert(d < pre_entry.device@.len());
+                    assert(pre_entry.device@[d] == new_entry.device@[d]);
+                }
+                assert(super::entry_has_trial(pre_entry));
+            }
+            super::lemma_trial_keys_wf_update_key(
+                pre_map,
+                self.store.cache.map_view(),
+                pre_tk,
+                self.store.trial_keys,
+                key,
+                new_entry,
+            );
             assert(block_roles_ok_fields(
                 pre_cache,
                 pre_owners,
