@@ -136,26 +136,30 @@ type Recorded = Vec<(Cow<'static, str>, String, String, u64, u64)>;
 /// its destination ([`ops::InputCopy`]).
 type Copies = Vec<ops::InputCopy>;
 
+/// Per-bucket profile measurements collected by meta profiling or planning walks.
+#[derive(Clone, Debug, Default)]
+pub(super) struct BucketProfile {
+    pub(super) table: Option<Table>,
+    pub(super) shadow: Option<u64>,
+    pub(super) inputs: Option<u64>,
+    pub(super) peak: Option<u64>,
+}
+
 /// What a profile run found of each bucket it ran ([`Graphs::profile_run`]): its launch table,
 /// the most one compared call of it carves from a shadow region, and the values area its input
-/// copies take, with the
-/// furthest byte of the allocator's region and of the input buffer any of its forwards reached. A rank's start runs one profile pass, over graphs that hold no device,
+/// copies take, with the furthest byte of the allocator's region and of the input buffer any of
+/// its forwards reached. A rank's start runs one profile pass, over graphs that hold no device,
 /// its buckets shared among instances of the runner ([`Graphs::profile_buckets`]); the serving
-/// graphs of its runners take its result ([`Graphs::adopt_profiles`]) instead of profiling
-/// again, and every forward instance beside them reads it ([`Graphs::beside`],
-/// [`Graphs::planning`]).
+/// graphs of its runners take its result ([`Graphs::adopt_profiles`]) instead of profiling again,
+/// and every forward instance beside them reads it ([`Graphs::beside`], [`Graphs::planning`]).
 #[derive(Clone, Debug, Default)]
 pub struct Profiles {
-    tables: std::collections::HashMap<Bucket, Table>,
+    pub(super) buckets: std::collections::HashMap<Bucket, BucketProfile>,
     written_layouts: std::collections::HashSet<(DType, usize)>,
-    shadows: std::collections::HashMap<Bucket, u64>,
-    inputs: std::collections::HashMap<Bucket, u64>,
-    /// The furthest byte of the allocator's region each profiled bucket's forward reached.
-    peaks: std::collections::HashMap<Bucket, u64>,
     /// The furthest byte of the allocator's region a profiled forward reached.
-    peak: u64,
+    pub(super) peak: u64,
     /// The furthest byte of the input buffer a profiled forward reached.
-    input_peak: u64,
+    pub(super) input_peak: u64,
 }
 
 impl Profiles {
@@ -166,9 +170,14 @@ impl Profiles {
     /// runner's peak is the furthest any bucket reached.
     pub fn plan_peaks(&mut self, reached: &std::collections::HashMap<Bucket, u64>) {
         for (bucket, bytes) in reached {
-            self.peaks.insert(bucket.clone(), *bytes);
+            self.buckets.entry(bucket.clone()).or_default().peak = Some(*bytes);
         }
-        self.peak = self.peaks.values().copied().max().unwrap_or(0);
+        self.peak = self
+            .buckets
+            .values()
+            .filter_map(|profile| profile.peak)
+            .max()
+            .unwrap_or(0);
     }
 
     /// The profiles of a runner that profiles no bucket (a media rank's, whose calls are profiled
@@ -193,8 +202,7 @@ impl Profiles {
     pub fn peak_for(&self, buckets: &[Bucket]) -> u64 {
         buckets
             .iter()
-            .filter_map(|bucket| self.peaks.get(bucket))
-            .copied()
+            .filter_map(|bucket| self.buckets.get(bucket).and_then(|profile| profile.peak))
             .max()
             .unwrap_or(self.peak)
     }
@@ -204,8 +212,7 @@ impl Profiles {
     pub fn input_peak_for(&self, buckets: &[Bucket]) -> u64 {
         buckets
             .iter()
-            .filter_map(|bucket| self.inputs.get(bucket))
-            .copied()
+            .filter_map(|bucket| self.buckets.get(bucket).and_then(|profile| profile.inputs))
             .max()
             .unwrap_or(self.input_peak)
     }
@@ -221,10 +228,111 @@ impl Profiles {
     pub fn diagnostic_bytes_for(&self, buckets: &[Bucket]) -> u64 {
         buckets
             .iter()
-            .filter_map(|bucket| self.shadows.get(bucket))
-            .copied()
+            .filter_map(|bucket| self.buckets.get(bucket).and_then(|profile| profile.shadow))
             .max()
             .unwrap_or(0)
+    }
+
+    pub(super) fn table(&self, bucket: &Bucket) -> Option<&Table> {
+        self.buckets
+            .get(bucket)
+            .and_then(|profile| profile.table.as_ref())
+    }
+
+    pub(super) fn has_table(&self, bucket: &Bucket) -> bool {
+        self.table(bucket).is_some()
+    }
+
+    pub(super) fn tables(&self) -> impl Iterator<Item = &Table> {
+        self.buckets
+            .values()
+            .filter_map(|profile| profile.table.as_ref())
+    }
+
+    pub(super) fn set_table(&mut self, bucket: Bucket, table: Table) {
+        self.buckets.entry(bucket).or_default().table = Some(table);
+    }
+
+    pub(super) fn ensure_table(&mut self, bucket: &Bucket, table: impl FnOnce() -> Table) {
+        let entry = self.buckets.entry(bucket.clone()).or_default();
+        if entry.table.is_none() {
+            entry.table = Some(table());
+        }
+    }
+
+    pub(super) fn retain_tables(&mut self, mut keep: impl FnMut(&Bucket, &Table) -> bool) {
+        for (bucket, profile) in &mut self.buckets {
+            if let Some(table) = &profile.table
+                && !keep(bucket, table)
+            {
+                profile.table = None;
+            }
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        bucket: &Bucket,
+        table: Table,
+        shadow: u64,
+        inputs: u64,
+        peak: u64,
+    ) {
+        let entry = self.buckets.entry(bucket.clone()).or_default();
+        entry.table = Some(table);
+        entry.shadow = Some(shadow);
+        entry.inputs = Some(inputs);
+        entry.peak = Some(peak);
+    }
+
+    pub(super) fn note_input_bound(&mut self, bucket: &Bucket, bound: u64) {
+        let entry = self.buckets.entry(bucket.clone()).or_default();
+        entry.inputs = Some(entry.inputs.unwrap_or(0).max(bound));
+    }
+
+    pub(super) fn max_inputs(&self) -> u64 {
+        self.buckets
+            .values()
+            .filter_map(|profile| profile.inputs)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn peak_of(&self, bucket: &Bucket) -> Option<u64> {
+        self.buckets.get(bucket).and_then(|profile| profile.peak)
+    }
+
+    pub(super) fn written_layouts(&self) -> &std::collections::HashSet<(DType, usize)> {
+        &self.written_layouts
+    }
+
+    pub(super) fn extend_written_layouts(
+        &mut self,
+        layouts: impl IntoIterator<Item = (DType, usize)>,
+    ) {
+        self.written_layouts.extend(layouts);
+    }
+
+    pub(super) fn adopt(&mut self, other: &Self) {
+        self.peak = self.peak.max(other.peak);
+        self.input_peak = self.input_peak.max(other.input_peak);
+        self.written_layouts
+            .extend(other.written_layouts.iter().copied());
+        for (bucket, incoming) in &other.buckets {
+            let entry = self.buckets.entry(bucket.clone()).or_default();
+            if let Some(table) = &incoming.table {
+                entry.table = Some(table.clone());
+            }
+            if let Some(shadow) = incoming.shadow {
+                entry.shadow = Some(shadow);
+            }
+            if let Some(inputs) = incoming.inputs {
+                entry.inputs = Some(inputs);
+            }
+            if let Some(peak) = incoming.peak {
+                entry.peak = Some(peak);
+            }
+        }
     }
 }
 
@@ -811,11 +919,10 @@ impl Graphs {
         }
 
         let state = self.state.borrow();
-        let (adopted, _) = state.adopted;
-        let furthest = adopted.max(self.profile.peak());
+        let furthest = state.profiles.peak.max(self.profile.peak());
         let reached = captured
             .iter()
-            .map(|bucket| state.peaks.get(bucket).copied().unwrap_or(furthest))
+            .map(|bucket| state.profiles.peak_of(bucket).unwrap_or(furthest))
             .max()
             .unwrap_or(0);
 
@@ -1289,25 +1396,20 @@ impl Graphs {
         let reached = self.profile.reached();
 
         self.keep_profile(bucket, (&table, &copies), (shadow, reached));
-        self.state.borrow_mut().written_layouts.extend(written);
+        self.state
+            .borrow_mut()
+            .profiles
+            .extend_written_layouts(written);
         Ok(table)
     }
 
     /// What the profile runs of these graphs found of every bucket ([`Profiles`]), those they
     /// adopted included.
     pub fn profiles(&self) -> Profiles {
-        let state = self.state.borrow();
-        let (peak, input_peak) = state.adopted;
-
-        Profiles {
-            tables: state.profiles.clone(),
-            written_layouts: state.written_layouts.clone(),
-            shadows: state.shadows.clone(),
-            inputs: state.inputs.clone(),
-            peaks: state.peaks.clone(),
-            peak: peak.max(self.profile.peak()),
-            input_peak: input_peak.max(self.profile.input_peak()),
-        }
+        let mut profiles = self.state.borrow().profiles.clone();
+        profiles.peak = profiles.peak.max(self.profile.peak());
+        profiles.input_peak = profiles.input_peak.max(self.profile.input_peak());
+        profiles
     }
 
     /// Takes `profiles`, the result of a profile run of the same runner over graphs that hold no
@@ -1316,40 +1418,7 @@ impl Graphs {
     /// it sizes the rank's pools, and the serving graphs, their capture instances and their
     /// captures read that pass ([`Graphs::capture`] checks every capture against it).
     pub fn adopt_profiles(&self, profiles: &Profiles) {
-        let mut state = self.state.borrow_mut();
-
-        // The pass's forwards reached what these graphs' own would have: their peaks are these
-        // graphs' ([`Graphs::peak`], [`Graphs::input_peak`]).
-        let (peak, input_peak) = state.adopted;
-        state.adopted = (peak.max(profiles.peak), input_peak.max(profiles.input_peak));
-
-        state.profiles.extend(
-            profiles
-                .tables
-                .iter()
-                .map(|(bucket, table)| (bucket.clone(), table.clone())),
-        );
-        state
-            .written_layouts
-            .extend(profiles.written_layouts.iter().copied());
-        state.shadows.extend(
-            profiles
-                .shadows
-                .iter()
-                .map(|(bucket, shadow)| (bucket.clone(), *shadow)),
-        );
-        state.inputs.extend(
-            profiles
-                .inputs
-                .iter()
-                .map(|(bucket, bound)| (bucket.clone(), *bound)),
-        );
-        state.peaks.extend(
-            profiles
-                .peaks
-                .iter()
-                .map(|(bucket, reached)| (bucket.clone(), *reached)),
-        );
+        self.state.borrow_mut().profiles.adopt(profiles);
     }
 
     /// Keeps `bucket`'s profile: its launch table, the bound of its input copies, the most one
@@ -1361,11 +1430,13 @@ impl Graphs {
         (table, copies): (&Table, &Copies),
         (shadow, reached): (u64, u64),
     ) {
-        let mut state = self.state.borrow_mut();
-        state.profiles.insert(bucket.clone(), table.clone());
-        state.shadows.insert(bucket.clone(), shadow);
-        state.inputs.insert(bucket.clone(), input_bound(copies));
-        state.peaks.insert(bucket.clone(), reached);
+        self.state.borrow_mut().profiles.record(
+            bucket,
+            table.clone(),
+            shadow,
+            input_bound(copies),
+            reached,
+        );
     }
 
     /// What `bucket`'s forward under `kernels` launches over the runner's region ([`Launches`]),
@@ -1410,7 +1481,11 @@ impl Graphs {
         // The context ran this one forward: its peak is the bucket's.
         let reached = context.peak();
         self.keep_profile(bucket, (&table, &copies), (shadow, reached));
-        self.state.borrow_mut().written_layouts.extend(written);
+        self.state
+            .borrow_mut()
+            .profiles
+            .written_layouts
+            .extend(written);
         let launches = Launches {
             table,
             prints,
@@ -1487,12 +1562,12 @@ impl Graphs {
             check_prepared_copies(bucket, &copies, captured)?;
         }
 
-        self.state.borrow_mut().prepared = Some(Prepared::Inputs(
-            bucket.clone(),
+        self.state.borrow_mut().prepared = Some(Prepared {
+            bucket: bucket.clone(),
             slot,
-            chosen.map(|(generation, _, _)| generation),
-            bytes,
-        ));
+            generation: chosen.map(|(generation, _, _)| generation),
+            copy_bytes: bytes,
+        });
         Ok(())
     }
 
@@ -1540,8 +1615,12 @@ impl Graphs {
             return Ok(false);
         }
 
-        self.state.borrow_mut().prepared =
-            Some(Prepared::Inputs(bucket.clone(), slot, Some(generation), 0));
+        self.state.borrow_mut().prepared = Some(Prepared {
+            bucket: bucket.clone(),
+            slot,
+            generation: Some(generation),
+            copy_bytes: 0,
+        });
         Ok(true)
     }
 
@@ -1711,11 +1790,9 @@ impl Graphs {
     fn record_eager_forward(state: &mut State, bucket: &Bucket) {
         let launched = state
             .profiles
-            .get(bucket)
+            .table(bucket)
             .map_or(0, |table| table.len() as u64);
-        state.launches += launched;
-        state.eager += 1;
-        *state.pending.entry((bucket.clone(), None)).or_default() += 1;
+        state.counts.record_eager(bucket, launched);
     }
 
     /// Transfers settled serving counters from `from` into `self`.
@@ -1728,10 +1805,7 @@ impl Graphs {
         held.settle();
         let mut state = self.state.borrow_mut();
         state.uses = std::mem::take(&mut held.uses);
-        state.kernels = std::mem::take(&mut held.kernels);
-        state.launches = held.launches;
-        state.replays = held.replays;
-        state.eager = held.eager;
+        state.counts.take_settled_from(&mut held.counts);
     }
 
     /// Validates that an input tensor of `shape` and `dtype` fits aligned within `self.inputs`.
@@ -1801,7 +1875,7 @@ impl Graphs {
     ) -> Result<()> {
         let stale = {
             let state = self.state.borrow();
-            match state.profiles.get(bucket) {
+            match state.profiles.table(bucket) {
                 None => true,
                 Some(profiled) => self
                     .verify_generation_launches(bucket, profiled, serving, next)
@@ -1835,7 +1909,7 @@ impl Graphs {
             .state
             .borrow()
             .profiles
-            .get(bucket)
+            .table(bucket)
             .cloned()
             .ok_or_else(|| Error::Invariant(format!("bucket {bucket} was not profiled")))?;
         self.verify_generation_launches(bucket, &profiled, serving, next)?;
@@ -1962,7 +2036,7 @@ impl Graphs {
     ) -> Result<Graph> {
         // A bucket captured without a profile run is profiled here: its keys and peaks are
         // then known, and the capture is checked against them like any other.
-        if !self.state.borrow().profiles.contains_key(bucket) {
+        if !self.state.borrow().profiles.has_table(bucket) {
             self.profile(runner, bucket)?;
         }
 
@@ -2287,8 +2361,8 @@ impl Graphs {
     /// The slot holding the inputs prepared for `bucket`, which the caller now issues, the
     /// generation of the graph they were prepared for, and the leading column bytes to copy.
     fn take_prepared(&self, bucket: &Bucket) -> Result<(usize, Option<u64>, u64)> {
-        let Prepared::Inputs(_, slot, generation, copy_bytes) = self.take_step(bucket)?;
-        Ok((slot, generation, copy_bytes))
+        let prepared = self.take_step(bucket)?;
+        Ok((prepared.slot, prepared.generation, prepared.copy_bytes))
     }
 
     /// The step prepared for `bucket`, which the caller now issues.
@@ -2306,7 +2380,7 @@ impl Graphs {
     /// Refuses a capture whose launches are not the profile run's of the same bucket.
     fn check_profile(&self, bucket: &Bucket, table: &Table) -> Result<()> {
         let state = self.state.borrow();
-        let Some(profiled) = state.profiles.get(bucket) else {
+        let Some(profiled) = state.profiles.table(bucket) else {
             return Ok(());
         };
 

@@ -1,6 +1,7 @@
 //! Media call capture planning, fixed captured-state sizing, and context-page helpers.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use hlse::request::Media;
@@ -9,9 +10,11 @@ use platform::Stream;
 use tensor::{DType, Tensor};
 
 use super::super::buckets::Bucket;
+use super::super::graphs::{FirstUses, Graphs, LaunchBarrier};
+use super::slots::Held;
 use crate::batch::{BatchExtent, StepMode};
 use crate::error::{Error, Result};
-use crate::package::PackageModel;
+use crate::package::{MediaCall, PackageModel};
 use crate::storage::context::ContextLayout;
 use crate::storage::pool::KvStorage;
 
@@ -276,4 +279,240 @@ fn one_field(context: &ContextLayout) -> Result<&crate::storage::context::StateF
             layers.len()
         ))),
     }
+}
+
+/// Live graph-capture state, fixed captured-state tensors, and per-function collective barriers
+/// owned by a [`super::MediaRunner`].
+pub(super) struct MediaCaptures {
+    spec: Captures,
+    /// Fixed per-context tensors lent to captured calls at the start of the media region.
+    state: Vec<Option<Tensor>>,
+    /// The generation of kernels each bucket's graph was captured under.
+    captured: HashMap<Bucket, u64>,
+    /// The buckets whose capture failed, whose calls run eagerly.
+    refused: BTreeSet<Bucket>,
+    /// The call a captured bucket's forward computes (`Forward::forward`): record and call index.
+    current: RefCell<Option<(Arc<Media>, u32)>>,
+    /// The native kernels whose first use ran on the device, recorded across captures.
+    used: FirstUses,
+    /// The rows of the request's buffers finished by the last captured call's meta forward.
+    finishing: RefCell<Vec<(String, u32, u32)>>,
+    /// Per-function local collective launch barriers aligning multi-rank captured replays.
+    launch_barriers: BTreeMap<String, Arc<LaunchBarrier>>,
+}
+
+impl MediaCaptures {
+    pub(super) fn new(
+        spec: Captures,
+        buffers: Option<&ops::Context>,
+        stream: Option<&Stream>,
+    ) -> Result<Self> {
+        let state = match buffers {
+            Some(buffers) => {
+                let _guard = buffers.enter();
+                spec.allocate_state(stream)?
+            }
+            None => {
+                let meta = ops::Context::meta(None);
+                let _guard = meta.enter();
+                spec.allocate_state(None)?
+            }
+        };
+        Ok(Self {
+            spec,
+            state,
+            captured: HashMap::new(),
+            refused: BTreeSet::new(),
+            current: RefCell::new(None),
+            used: FirstUses::new(),
+            finishing: RefCell::new(Vec::new()),
+            launch_barriers: BTreeMap::new(),
+        })
+    }
+
+    pub(super) fn captures(&self, function: &str) -> bool {
+        self.spec.captures(function)
+    }
+
+    pub(super) fn planned(&self) -> Vec<(Bucket, Arc<Media>, u32)> {
+        self.spec.planned()
+    }
+
+    pub(super) fn is_refused(&self, bucket: &Bucket) -> bool {
+        self.refused.contains(bucket)
+    }
+
+    pub(super) fn mark_refused(&mut self, bucket: Bucket) {
+        self.refused.insert(bucket);
+    }
+
+    pub(super) fn mark_captured(&mut self, bucket: Bucket, generation: u64) {
+        self.captured.insert(bucket, generation);
+    }
+
+    pub(super) fn is_ready(&self, bucket: &Bucket, serving: u64) -> bool {
+        !self.refused.contains(bucket) && self.captured.get(bucket) == Some(&serving)
+    }
+
+    pub(super) fn is_stale(&self, bucket: &Bucket, serving: u64) -> bool {
+        !self.refused.contains(bucket)
+            && self
+                .captured
+                .get(bucket)
+                .is_some_and(|number| *number != serving)
+    }
+
+    pub(super) fn hold_planned(&mut self, used: FirstUses, refused: BTreeSet<Bucket>) {
+        self.used.extend(used);
+        self.refused.extend(refused);
+    }
+
+    pub(super) fn set_launch_barrier(&mut self, function: String, barrier: Arc<LaunchBarrier>) {
+        self.launch_barriers.insert(function, barrier);
+    }
+
+    pub(super) fn launch_barrier(&self, function: &str) -> Option<Arc<LaunchBarrier>> {
+        self.launch_barriers.get(function).cloned()
+    }
+
+    pub(super) fn set_current(&self, current: Option<(Arc<Media>, u32)>) {
+        *self.current.borrow_mut() = current;
+    }
+
+    pub(super) fn set_finishing(&self, finishing: Vec<(String, u32, u32)>) {
+        *self.finishing.borrow_mut() = finishing;
+    }
+
+    pub(super) fn take_finishing(&self) -> Vec<(String, u32, u32)> {
+        self.finishing.take()
+    }
+
+    /// Verifies and records native first-uses for `bucket` before capturing it.
+    pub(super) fn record_first_uses(
+        &mut self,
+        graphs: &Graphs,
+        bucket: &Bucket,
+        kernels: &Arc<ops::Generation>,
+        warmed: bool,
+    ) -> Result<()> {
+        let first = graphs.first_uses(bucket, None, kernels, &self.used)?;
+        if !first.is_empty() && !warmed {
+            return Err(Error::Invariant(format!(
+                "{} native kernels bucket {bucket} launches under generation {} were neither \
+                 planned at the rank's load nor run by an eager call of it",
+                first.len(),
+                kernels.number()
+            )));
+        }
+        for kernel in &first {
+            self.used
+                .insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
+        }
+        Ok(())
+    }
+
+    /// The call a captured bucket's forward computes: the active `current` call or the bucket's
+    /// planned record at its first call index, lent the fixed captured state.
+    pub(super) fn computed_call(
+        &self,
+        model: &PackageModel,
+        contexts: &[ContextLayout],
+        bucket: &Bucket,
+    ) -> Result<MediaCall> {
+        let (media, index) = match self.current.borrow().clone() {
+            Some(current) => current,
+            None => self.spec.record_of(bucket)?,
+        };
+        captured_call(
+            model,
+            (contexts, &self.state),
+            &bucket.function,
+            (media, index),
+        )
+    }
+
+    /// Builds the `(slot_span, state_span)` device copy pairs bridging a slot's live contexts and
+    /// the fixed captured state tensors.
+    pub(super) fn state_copies(
+        &self,
+        contexts: &[ContextLayout],
+        pages: &[Option<Tensor>],
+        held: &Held,
+        media: &Media,
+        has_device: bool,
+    ) -> Result<Vec<super::super::DeviceCopy>> {
+        let mut copies = Vec::new();
+        for ((context, page), state) in contexts.iter().zip(pages).zip(&self.state) {
+            let Some(state) = state else { continue };
+            let lent = match (context.is_overwrite(), context.is_content()) {
+                (true, _) => page.as_ref(),
+                (false, true) => held.buffer(&context.name),
+                (false, false) => None,
+            };
+            let Some(lent) = lent else {
+                return Err(Error::Invariant(format!(
+                    "a captured call of request shape {}x{}x{} is lent no `{}`",
+                    media.frames, media.width, media.height, context.name
+                )));
+            };
+            if has_device {
+                let length = bytes(lent);
+                copies.push((
+                    super::super::span(lent, length)?,
+                    super::super::span(state, length)?,
+                ));
+            }
+        }
+        Ok(copies)
+    }
+}
+
+/// The call of `function` at `index` of `media` as a captured bucket computes it: lent the fixed
+/// captured state `state` of `contexts` in place of the request's contexts, and no other buffer
+/// of the request's and no prompt ids.
+pub(super) fn captured_call(
+    model: &PackageModel,
+    (contexts, state): (&[ContextLayout], &[Option<Tensor>]),
+    function: &str,
+    (media, index): (Arc<Media>, u32),
+) -> Result<MediaCall> {
+    let workspace = model.workspace(&media)?;
+
+    let contexts = contexts
+        .iter()
+        .zip(state)
+        .map(|(context, state)| {
+            let halves = match (state, context.is_overwrite(), context.is_content()) {
+                (Some(state), true, _) => (None, Some(state.clone())),
+                (Some(state), false, true) => {
+                    let buffer = workspace
+                        .iter()
+                        .find(|buffer| buffer.name == context.name)
+                        .ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "the model states no buffer of the context `{}` of a captured call",
+                                context.name
+                            ))
+                        })?;
+                    let elements = buffer.extents.iter().product::<usize>();
+                    let rows = state
+                        .narrow(0, 0, elements)
+                        .and_then(|rows| rows.reshape(buffer.extents.clone()))
+                        .map_err(|error| Error::Invalid(error.to_string()))?;
+                    (Some(rows.clone()), Some(rows))
+                }
+                _ => (None, None),
+            };
+            Ok((context.name.clone(), halves.0, halves.1))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(MediaCall {
+        function: function.to_owned(),
+        media: Some(media),
+        index,
+        ids: None,
+        offsets: None,
+        contexts,
+        workspace: Vec::new(),
+    })
 }

@@ -231,6 +231,89 @@ impl Cuda {
     }
 }
 
+/// Bidirectional interner mapping concrete [`Bucket`] values to dense [`BucketId`] keys for
+/// [`GraphLifecycle`].
+#[derive(Default)]
+pub(super) struct BucketIds {
+    to_id: HashMap<Bucket, BucketId>,
+    by_id: Vec<Bucket>,
+}
+
+impl BucketIds {
+    pub(super) fn intern(&mut self, bucket: &Bucket) -> BucketId {
+        if let Some(&id) = self.to_id.get(bucket) {
+            return id;
+        }
+        let id = self.by_id.len() as BucketId;
+        self.by_id.push(bucket.clone());
+        self.to_id.insert(bucket.clone(), id);
+        id
+    }
+
+    pub(super) fn lookup(&self, bucket: &Bucket) -> Option<BucketId> {
+        self.to_id.get(bucket).copied()
+    }
+
+    pub(super) fn get(&self, id: BucketId) -> Option<&Bucket> {
+        self.by_id.get(id as usize)
+    }
+}
+
+/// Serving execution counters and deferred operator-launch accounting.
+#[derive(Default)]
+pub(super) struct ExecutionCounts {
+    pub(super) launches: u64,
+    pub(super) replays: u64,
+    pub(super) eager: u64,
+    pending: HashMap<(Bucket, Option<u64>), u64>,
+    kernels: BTreeMap<KernelLaunch, u64>,
+}
+
+impl ExecutionCounts {
+    pub(super) fn record_replay(&mut self, bucket: Bucket, generation: u64, kernel_nodes: u64) {
+        self.launches += kernel_nodes;
+        self.replays += 1;
+        *self.pending.entry((bucket, Some(generation))).or_default() += 1;
+    }
+
+    pub(super) fn record_eager(&mut self, bucket: &Bucket, launched: u64) {
+        self.launches += launched;
+        self.eager += 1;
+        *self.pending.entry((bucket.clone(), None)).or_default() += 1;
+    }
+
+    pub(super) fn settle(
+        &mut self,
+        graphs: &HashMap<(Bucket, u64), Graph>,
+        profiles: &super::Profiles,
+    ) {
+        for ((bucket, generation), forwards) in self.pending.drain() {
+            let table = match generation {
+                Some(generation) => graphs.get(&(bucket, generation)).map(|graph| &graph.table),
+                None => profiles.table(&bucket),
+            };
+            for (operator, key, _) in table.into_iter().flatten() {
+                let launch = KernelLaunch {
+                    operator: operator.as_ref().to_owned(),
+                    kernel: key.clone(),
+                };
+                *self.kernels.entry(launch).or_default() += forwards;
+            }
+        }
+    }
+
+    pub(super) fn take_kernels(&mut self) -> BTreeMap<KernelLaunch, u64> {
+        std::mem::take(&mut self.kernels)
+    }
+
+    pub(super) fn take_settled_from(&mut self, other: &mut Self) {
+        self.kernels = std::mem::take(&mut other.kernels);
+        self.launches = other.launches;
+        self.replays = other.replays;
+        self.eager = other.eager;
+    }
+}
+
 /// What changes while a runner serves.
 pub(super) struct State {
     /// The generation that serves whole: eager forwards launch its kernels, and every bucket not
@@ -238,33 +321,16 @@ pub(super) struct State {
     pub(super) serving: Arc<Generation>,
     /// Authoritative dual-generation graph lifecycle state machine verified in `hlse-core`.
     pub(super) lifecycle: GraphLifecycle,
-    /// Pure bidirectional interner mapping concrete `Bucket` values to dense `BucketId` keys for
-    /// [`Self::lifecycle`] (stateless key mapping, zero state transitions).
-    pub(super) bucket_ids: HashMap<Bucket, BucketId>,
-    pub(super) id_buckets: Vec<Bucket>,
+    /// Bidirectional `Bucket <-> BucketId` interner for [`Self::lifecycle`].
+    pub(super) ids: BucketIds,
     /// Held `Arc<Generation>` handles by generation number (`serving`, `next`, `kept`).
     pub(super) generations: BTreeMap<u64, Arc<Generation>>,
     /// The kernel generation the step being prepared was stamped with ([`Graphs::stamp`]): the
     /// newest generation its replay may take a graph of.
     pub(super) stamp: Option<u64>,
-    /// The launch table of each profiled bucket.
-    pub(super) profiles: HashMap<Bucket, Table>,
-    /// Distinct `(dtype, merged_rank)` layouts written during profiling: what a per-operator
-    /// comparison of the resident shadow sandbox compiles its `difference` kernels for.
-    pub(super) written_layouts: std::collections::HashSet<(tensor::DType, usize)>,
-    /// The most one compared call of each profiled bucket's forward carves from a shadow region
-    /// ([`shadowed`]).
-    pub(super) shadows: HashMap<Bucket, u64>,
-    /// The values area of a slot that holds the copies of each profiled bucket's forward at any
-    /// offsets ([`input_bound`]).
-    pub(super) inputs: HashMap<Bucket, u64>,
-    /// The furthest byte of the allocator's region each profiled bucket's forward reached: what
-    /// a planning walk of the bucket allocates in the planning region after the input tensors
-    /// ([`Graphs::planning_peak`]).
-    pub(super) peaks: HashMap<Bucket, u64>,
-    /// The furthest bytes of the allocator's region and of the input buffer the forwards of a
-    /// profile pass these graphs adopted reached ([`Graphs::adopt_profiles`]).
-    pub(super) adopted: (u64, u64),
+    /// Authoritative per-bucket profile measurements (launch tables, shadow scratch, input
+    /// bounds, peaks, written layouts, and adopted overall peaks).
+    pub(super) profiles: super::Profiles,
     /// The graph of each captured bucket, by the generation it was captured for.
     pub(super) graphs: HashMap<(Bucket, u64), Graph>,
     /// The replays of each bucket since the graphs were made: what orders a generation's
@@ -281,36 +347,22 @@ pub(super) struct State {
     /// The step id for aligning local TP ranks in [`Graphs::replay`]; kept independent of
     /// `step` so [`Graphs::bracket_step`] can consume `step` without suppressing replay alignment.
     pub(super) align_step: Option<u64>,
-    /// The kernels the serving forwards launched since the graphs were made: a replay's
-    /// captured kernel nodes, an eager forward's launches ([`Graphs::launches`]).
-    pub(super) launches: u64,
-    /// The serving forwards since the graphs were made, by how they ran: graphs replayed, and
-    /// forwards run eagerly ([`Graphs::forwards`]).
-    pub(super) replays: u64,
-    pub(super) eager: u64,
-    /// The serving forwards not yet counted by operator and key, by bucket and the generation
-    /// of the graph replayed (`None` for a forward run eagerly, which launched what the
-    /// bucket's profile run did). A step only adds to its entry; [`Graphs::take_kernels`]
-    /// expands the entries through their launch tables, and a graph is expanded before it is
-    /// released ([`State::settle`]).
-    pub(super) pending: HashMap<(Bucket, Option<u64>), u64>,
-    /// The operator launches counted from `pending` and not yet taken.
-    pub(super) kernels: BTreeMap<KernelLaunch, u64>,
+    /// Serving forward counters and deferred operator-launch accounting.
+    pub(super) counts: ExecutionCounts,
 }
 
 /// The step prepared for a bucket ([`Graphs::prepare_inputs`]).
-pub(super) enum Prepared {
-    /// The bucket's inputs, in this slot of the input buffer, for the graph of the generation
-    /// of this number (`None` for an eager forward), with the leading column bytes to copy.
-    Inputs(Bucket, usize, Option<u64>, u64),
+pub(super) struct Prepared {
+    pub(super) bucket: Bucket,
+    pub(super) slot: usize,
+    pub(super) generation: Option<u64>,
+    pub(super) copy_bytes: u64,
 }
 
 impl Prepared {
     /// The bucket the step is of.
     pub(super) const fn bucket(&self) -> &Bucket {
-        match self {
-            Self::Inputs(bucket, _, _, _) => bucket,
-        }
+        &self.bucket
     }
 }
 
@@ -924,7 +976,7 @@ impl Graphs {
             .lifecycle
             .pending_buckets()
             .into_iter()
-            .filter_map(|bid| state.id_buckets.get(bid as usize).cloned())
+            .filter_map(|bid| state.ids.get(bid).cloned())
             .collect();
         out.sort();
         out
@@ -1021,8 +1073,8 @@ impl Graphs {
             }
             if let Some(bid) = state.lifecycle.pending_buckets().first().copied() {
                 let name = state
-                    .id_buckets
-                    .get(bid as usize)
+                    .ids
+                    .get(bid)
                     .map(ToString::to_string)
                     .unwrap_or_else(|| bid.to_string());
                 return Err(Error::Invariant(format!(
@@ -1042,7 +1094,7 @@ impl Graphs {
         })?;
         state.settle();
         for (bid, generation) in plan.evict {
-            if let Some(bucket) = state.id_buckets.get(bid as usize).cloned() {
+            if let Some(bucket) = state.ids.get(bid).cloned() {
                 state.graphs.remove(&(bucket, generation));
             }
         }
@@ -1056,7 +1108,7 @@ impl Graphs {
             .map(|((bucket, _), graph)| (bucket.clone(), graph.table.clone()))
             .collect();
         for (bucket, table) in committed_tables {
-            state.profiles.insert(bucket, table);
+            state.profiles.set_table(bucket, table);
         }
         // Drop stale profiles from uncaptured or `evict_unused`-evicted buckets of a replaced
         // model whose launch tables still reference kernel keys absent from the committed
@@ -1075,7 +1127,7 @@ impl Graphs {
             .filter(|(_, generation)| *generation == number)
             .map(|(bucket, _)| bucket.clone())
             .collect();
-        state.profiles.retain(|bucket, table| {
+        state.profiles.retain_tables(|bucket, table| {
             if committed_buckets.contains(bucket) {
                 return true;
             }
@@ -1143,7 +1195,7 @@ impl Graphs {
         }
         state.settle();
         for (bid, generation) in plan.evict {
-            if let Some(bucket) = state.id_buckets.get(bid as usize).cloned() {
+            if let Some(bucket) = state.ids.get(bid).cloned() {
                 state.graphs.remove(&(bucket, generation));
             }
         }
@@ -1310,7 +1362,7 @@ impl Graphs {
 
         state
             .profiles
-            .values()
+            .tables()
             .flatten()
             .map(|(operator, key, _)| (operator.clone(), key.clone()))
             .collect()
@@ -1318,13 +1370,13 @@ impl Graphs {
 
     /// Distinct `(dtype, merged_rank)` layouts written during the profile runs of these graphs.
     pub fn written_layouts(&self) -> std::collections::HashSet<(DType, usize)> {
-        self.state.borrow().written_layouts.clone()
+        self.state.borrow().profiles.written_layouts().clone()
     }
 
     /// The bytes of device memory a runner of the profiled buckets needs for its region: its
     /// input tensors, and the furthest byte any profiled forward allocated.
     pub fn peak(&self) -> u64 {
-        let (adopted, _) = self.state.borrow().adopted;
+        let adopted = self.state.borrow().profiles.peak;
 
         self.inputs.next_multiple_of(ALIGNMENT) + self.profile.peak().max(adopted)
     }
@@ -1338,13 +1390,7 @@ impl Graphs {
     /// compared, and what its calls would carve takes no part of the region. A bucket of no
     /// profile takes none.
     pub fn shadow_peak(&self, buckets: &[Bucket]) -> u64 {
-        let state = self.state.borrow();
-        buckets
-            .iter()
-            .filter_map(|bucket| state.shadows.get(bucket))
-            .copied()
-            .max()
-            .unwrap_or(0)
+        self.state.borrow().profiles.diagnostic_bytes_for(buckets)
     }
 
     /// The bytes of the values area of one slot of the input buffer: what the host values of
@@ -1354,9 +1400,9 @@ impl Graphs {
     /// ran: its runner profiles a forward that dominates it in both.
     pub fn input_peak(&self) -> u64 {
         let state = self.state.borrow();
-        let bound = state.inputs.values().copied().max().unwrap_or(0);
+        let bound = state.profiles.max_inputs();
         let held = state.buffer.as_ref().map_or(0, InputBuffer::values_bytes);
-        let (_, adopted) = state.adopted;
+        let adopted = state.profiles.input_peak;
 
         bound.max(held).max(self.profile.input_peak()).max(adopted)
     }
@@ -1371,7 +1417,7 @@ impl Graphs {
 
         match state.served(bucket) {
             Some((_, graph)) => Some(graph.table.clone()),
-            None => state.profiles.get(bucket).cloned(),
+            None => state.profiles.table(bucket).cloned(),
         }
     }
 
@@ -1435,40 +1481,9 @@ impl Graphs {
         // Validate graph/executable presence and extract step/alignment metadata before releasing
         // `self.state`, so neither lazy instantiation nor the collective launch barrier ever holds
         // a `RefCell` borrow across blocking driver or peer waits.
-        let (needs_refresh, step, align) = {
-            let mut state = self.state.borrow_mut();
-            let graph = state.graphs.get(&key).ok_or_else(|| {
-                Error::Invariant(format!(
-                    "bucket {bucket} has no graph of generation {generation} to replay"
-                ))
-            })?;
-            let (Some(executable), true) = (graph.executable.as_ref(), state.buffer.is_some())
-            else {
-                return Err(Error::State("the graph holds no executable to replay"));
-            };
-            (
-                executable.needs_refresh(),
-                state.step.take(),
-                state.align_step.take(),
-            )
-        };
-
-        // A graph instantiated at first replay (or renewed after CUPTI/storage changes) runs
-        // `refresh_costs` (`MeasuredWindow` + OOM reclaim retry) BEFORE entering the collective
-        // launch barrier and outside `BACKGROUND_LANE`; `Graph::instantiate` defers to live
-        // serving collectives through `driver_gate::enter_driver_op`.
+        let (needs_refresh, step, align) = self.replay_meta(&key)?;
         if needs_refresh {
-            let mut state = self.state.borrow_mut();
-            let graph = state.graphs.get_mut(&key).ok_or_else(|| {
-                Error::Invariant(format!(
-                    "bucket {bucket} has no graph of generation {generation} to replay"
-                ))
-            })?;
-            let executable = graph
-                .executable
-                .as_mut()
-                .ok_or(Error::State("the graph holds no executable to replay"))?;
-            executable.refresh_costs(cuda.stream.device(), &mut graph.costs)?;
+            self.refresh_for_replay(cuda.stream.device(), &key)?;
         }
 
         // Resolve the backend and enter the collective launch barrier BEFORE issuing H2D input
@@ -1479,26 +1494,82 @@ impl Graphs {
             .borrow()
             .as_ref()
             .map(|(barrier, _)| Arc::clone(barrier));
-        let _launch_permit = match (align, barrier) {
+        let launch_permit = match (align, barrier) {
             (Some(align), Some(barrier)) => Some(barrier.enter(align)?),
             _ => None,
         };
 
+        self.launch_prepared(
+            cuda,
+            &*backend,
+            key,
+            (slot, copy_bytes, step),
+            launch_permit,
+        )
+    }
+
+    /// Extracts `(needs_refresh, step, align_step)` for `key` while verifying the graph and input
+    /// buffer are present, then immediately releases the `self.state` borrow.
+    fn replay_meta(&self, key: &(Bucket, u64)) -> Result<(bool, Option<u64>, Option<u64>)> {
         let mut state = self.state.borrow_mut();
-        let bid = state.lookup_bucket(bucket);
+        let graph = state.graphs.get(key).ok_or_else(|| {
+            Error::Invariant(format!(
+                "bucket {} has no graph of generation {} to replay",
+                key.0, key.1
+            ))
+        })?;
+        let (Some(executable), true) = (graph.executable.as_ref(), state.buffer.is_some()) else {
+            return Err(Error::State("the graph holds no executable to replay"));
+        };
+        Ok((
+            executable.needs_refresh(),
+            state.step.take(),
+            state.align_step.take(),
+        ))
+    }
+
+    /// Instantiates or renews `key`'s executable BEFORE entering the collective launch barrier
+    /// and outside `BACKGROUND_LANE`; `Graph::instantiate` defers to live serving collectives
+    /// through `driver_gate::enter_driver_op`.
+    fn refresh_for_replay(&self, device: platform::DeviceId, key: &(Bucket, u64)) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        let graph = state.graphs.get_mut(key).ok_or_else(|| {
+            Error::Invariant(format!(
+                "bucket {} has no graph of generation {} to replay",
+                key.0, key.1
+            ))
+        })?;
+        let executable = graph
+            .executable
+            .as_mut()
+            .ok_or(Error::State("the graph holds no executable to replay"))?;
+        executable.refresh_costs(device, &mut graph.costs)
+    }
+
+    /// Issues staged H2D input copies, launches the captured executable under `launch_permit`,
+    /// records tracing/lifecycle state, and returns the graph's output tensors.
+    fn launch_prepared(
+        &self,
+        cuda: &Cuda,
+        backend: &dyn tensor::backend::BackendDevice,
+        key: (Bucket, u64),
+        (slot, copy_bytes, step): (usize, u64, Option<u64>),
+        launch_permit: Option<super::barrier::LaunchPermit>,
+    ) -> Result<Vec<Tensor>> {
+        let mut state = self.state.borrow_mut();
+        let bid = state.lookup_bucket(&key.0);
         let State {
             lifecycle,
             graphs,
             buffer,
-            launches,
-            replays,
             uses,
-            pending,
+            counts,
             ..
         } = &mut *state;
         let graph = graphs.get_mut(&key).ok_or_else(|| {
             Error::Invariant(format!(
-                "bucket {bucket} has no graph of generation {generation} to replay"
+                "bucket {} has no graph of generation {} to replay",
+                key.0, key.1
             ))
         })?;
         let (Some(executable), Some(buffer)) = (graph.executable.as_mut(), buffer.as_mut()) else {
@@ -1522,9 +1593,9 @@ impl Graphs {
             cuda.launching.sync_step(step_id);
         }
         let launched = bracket(&cuda.stream, cuda.markers.as_deref(), step, || {
-            executable.launch(&*backend)
+            executable.launch(backend)
         });
-        drop(_launch_permit);
+        drop(launch_permit);
         drop(held);
         launched??;
         cuda.traced_forward()?;
@@ -1532,15 +1603,13 @@ impl Graphs {
         // Record the first launch of this graph handle in `GraphLifecycle` so `evict_unused` sees
         // accurate `rec.launched` state without growing `stream_queue` per step.
         if let Some(bid) = bid
-            && let Some(&gid) = lifecycle.active.get(&(bid, generation))
+            && let Some(&gid) = lifecycle.active.get(&(bid, key.1))
             && lifecycle.graphs.get(&gid).is_some_and(|rec| !rec.launched)
         {
             let _ = lifecycle.launch_graph(gid);
         }
-        *launches += executable.kernel_nodes();
-        *replays += 1;
-        *uses.entry(bucket.clone()).or_default() += 1;
-        *pending.entry((key.0, Some(key.1))).or_default() += 1;
+        *uses.entry(key.0.clone()).or_default() += 1;
+        counts.record_replay(key.0, key.1, executable.kernel_nodes());
 
         Ok(graph.outputs.clone())
     }
@@ -1549,7 +1618,7 @@ impl Graphs {
     /// kernel node of each replayed graph and every launch of each eager forward. Plans and
     /// captures are not serving forwards; graphs that hold no device launch none.
     pub(crate) fn launches(&self) -> u64 {
-        self.state.borrow().launches
+        self.state.borrow().counts.launches
     }
 
     /// The operator launches of the serving forwards since the last take, by operator and
@@ -1558,7 +1627,7 @@ impl Graphs {
     pub fn take_kernels(&self) -> BTreeMap<KernelLaunch, u64> {
         let mut state = self.state.borrow_mut();
         state.settle();
-        std::mem::take(&mut state.kernels)
+        state.counts.take_kernels()
     }
 
     /// The serving forwards of these graphs since they were made, by how they ran: the graphs
@@ -1566,7 +1635,7 @@ impl Graphs {
     /// Plans and captures are not serving forwards; graphs that hold no device run none.
     pub(crate) fn forwards(&self) -> (u64, u64) {
         let state = self.state.borrow();
-        (state.replays, state.eager)
+        (state.counts.replays, state.counts.eager)
     }
 
     // ---- Capture: the capture thread's graphs ----
@@ -1726,13 +1795,10 @@ fn map_prepare_err(res: std::result::Result<(), LifecycleError>, number: u64) ->
 
 /// Inserts an installed `graph` for `(bucket, number)` and updates input-value bounds and profile.
 fn record_installed_graph(state: &mut State, bucket: Bucket, number: u64, graph: Graph) {
-    let bound = input_bound(&graph.copies);
-    let held = state.inputs.entry(bucket.clone()).or_default();
-    *held = (*held).max(bound);
     state
         .profiles
-        .entry(bucket.clone())
-        .or_insert_with(|| graph.table.clone());
+        .note_input_bound(&bucket, input_bound(&graph.copies));
+    state.profiles.ensure_table(&bucket, || graph.table.clone());
     state.graphs.insert((bucket, number), graph);
 }
 
@@ -1744,66 +1810,35 @@ impl State {
         Self {
             serving,
             lifecycle: GraphLifecycle::new(number),
-            bucket_ids: HashMap::new(),
-            id_buckets: Vec::new(),
+            ids: BucketIds::default(),
             generations,
             stamp: None,
-            profiles: HashMap::new(),
-            written_layouts: std::collections::HashSet::new(),
-            shadows: HashMap::new(),
-            inputs: HashMap::new(),
-            peaks: HashMap::new(),
-            adopted: (0, 0),
+            profiles: super::Profiles::default(),
             graphs: HashMap::new(),
             uses: HashMap::new(),
             buffer,
             prepared: None,
             step: None,
             align_step: None,
-            launches: 0,
-            replays: 0,
-            eager: 0,
-            pending: HashMap::new(),
-            kernels: BTreeMap::new(),
+            counts: ExecutionCounts::default(),
         }
     }
 
     /// Interns `bucket` to a dense [`BucketId`] for [`Self::lifecycle`].
     pub(super) fn intern_bucket(&mut self, bucket: &Bucket) -> BucketId {
-        if let Some(&id) = self.bucket_ids.get(bucket) {
-            return id;
-        }
-        let id = self.id_buckets.len() as BucketId;
-        self.id_buckets.push(bucket.clone());
-        self.bucket_ids.insert(bucket.clone(), id);
-        id
+        self.ids.intern(bucket)
     }
 
     /// Looks up an already-interned [`BucketId`].
     pub(super) fn lookup_bucket(&self, bucket: &Bucket) -> Option<BucketId> {
-        self.bucket_ids.get(bucket).copied()
+        self.ids.lookup(bucket)
     }
 
     /// Counts every pending forward by operator and descriptor key, through the launch table of
     /// the graph it replayed or the profile run of the bucket it ran eagerly. A forward whose
     /// table is gone counts nothing; every graph is settled before it is released.
     pub(super) fn settle(&mut self) {
-        for ((bucket, generation), forwards) in self.pending.drain() {
-            let table = match generation {
-                Some(generation) => self
-                    .graphs
-                    .get(&(bucket, generation))
-                    .map(|graph| &graph.table),
-                None => self.profiles.get(&bucket),
-            };
-            for (operator, key, _) in table.into_iter().flatten() {
-                let launch = KernelLaunch {
-                    operator: operator.as_ref().to_owned(),
-                    kernel: key.clone(),
-                };
-                *self.kernels.entry(launch).or_default() += forwards;
-            }
-        }
+        self.counts.settle(&self.graphs, &self.profiles);
     }
 
     /// The graph the serving generation serves `bucket` from, with the generation it was

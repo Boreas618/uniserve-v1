@@ -456,7 +456,7 @@ fn replayed(runner: &mut TinyRunner, rows: usize, stamp: u64) -> (Bucket, Option
     let bucket = runner.prepare_inputs(&batch(&ids, 16), &tables()).unwrap();
 
     let state = runner.graphs.state.borrow();
-    let Some(Prepared::Inputs(_, _, generation, _)) = &state.prepared else {
+    let Some(Prepared { generation, .. }) = &state.prepared else {
         panic!("inputs are prepared");
     };
     (bucket, *generation)
@@ -465,7 +465,7 @@ fn replayed(runner: &mut TinyRunner, rows: usize, stamp: u64) -> (Bucket, Option
 /// The host values the prepared replay's input copies read: the values area of its slot.
 fn prepared_values(graphs: &Graphs, bytes: usize) -> Vec<u8> {
     let mut state = graphs.state.borrow_mut();
-    let Some(Prepared::Inputs(_, slot, _, _)) = &state.prepared else {
+    let Some(Prepared { slot, .. }) = &state.prepared else {
         panic!("inputs are prepared");
     };
     let slot = *slot;
@@ -1250,7 +1250,7 @@ fn planning_peaks_replace_the_profiled_peaks_of_the_walked_buckets() {
     );
     let mut profiles = super::Profiles::default();
     for (bucket, peak) in [(&small, 1_000), (&large, 3_000), (&eager, 2_000)] {
-        profiles.peaks.insert(bucket.clone(), peak);
+        profiles.buckets.entry(bucket.clone()).or_default().peak = Some(peak);
     }
     profiles.peak = 3_000;
 
@@ -1282,8 +1282,8 @@ fn diagnostic_bytes_for_returns_exact_peak_of_requested_buckets() {
     let unprofiled = Bucket::decode(4, true);
 
     let mut profiles = super::Profiles::default();
-    profiles.shadows.insert(prefill.clone(), 77_594_624);
-    profiles.shadows.insert(decode.clone(), 4_194_304);
+    profiles.buckets.entry(prefill.clone()).or_default().shadow = Some(77_594_624);
+    profiles.buckets.entry(decode.clone()).or_default().shadow = Some(4_194_304);
 
     assert_eq!(
         profiles.diagnostic_bytes_for(std::slice::from_ref(&decode)),
@@ -1524,7 +1524,9 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
         .state
         .borrow_mut()
         .profiles
+        .buckets
         .get_mut(&unused)
+        .and_then(|profile| profile.table.as_mut())
         .unwrap()
         .push((
             std::borrow::Cow::Borrowed("all_reduce_add_rms_norm"),
@@ -1616,5 +1618,31 @@ fn region_bytes_for_matches_full_region_bytes_and_prepare_clears_prior_state_on_
     assert!(
         runner.graphs.take_prepared(valid).is_err(),
         "a failing prepare_inputs must clear any previously prepared bucket"
+    );
+}
+
+#[test]
+fn profiles_adopt_merges_partial_bucket_metadata_and_round_trips() {
+    let (runner, _) = captured();
+    let buckets = runner.buckets();
+    let original = runner.graphs.profiles();
+    let b0 = &buckets[0];
+
+    // Adopting a partial profile carrying a higher peak updates that bucket's peak while
+    // retaining the existing profile table and other buckets' recorded peaks/shadows.
+    let mut partial = super::Profiles::default();
+    let boosted = original.peak_for(std::slice::from_ref(b0)) + 4096;
+    partial.plan_peaks(&std::collections::HashMap::from([(b0.clone(), boosted)]));
+    runner.graphs.adopt_profiles(&partial);
+
+    let merged = runner.graphs.profiles();
+    assert_eq!(merged.peak_for(std::slice::from_ref(b0)), boosted);
+    assert!(
+        merged.table(b0).is_some(),
+        "adopting peak-only updates must preserve the bucket's profiled table"
+    );
+    assert_eq!(
+        merged.region_bytes_for(INPUTS, &buckets),
+        merged.region_bytes(INPUTS)
     );
 }

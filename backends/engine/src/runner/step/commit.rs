@@ -184,78 +184,79 @@ impl ModelRunner {
         // A row of one token stands as its prefix or not at all, and a staged row stands whole:
         // only a step of a stride above one moves anything.
         if step.stride > 1 {
-            // One move over every moved field of every layer of every appended context: each
-            // view with its layer's row of its context's slots, so a step launches the moves
-            // once however many contexts the model appends.
-            let fields: usize = pages
-                .iter()
-                .map(|context| context.layers() * context.layout.parts.len())
-                .sum();
-            let mut views = Vec::with_capacity(fields);
-            let mut slots = Vec::with_capacity(fields);
-            for context in pages {
-                let context_slots = context.slots.as_ref().ok_or_else(|| {
-                    Error::Invariant(format!(
-                        "the appended context {} of a step states no cache slots",
-                        context.layout.name
-                    ))
-                })?;
-                // Each layer's fields, layer by layer, each `[pages, entries, entry]`: the fields
-                // whose writer kept the step's drafts (stored in E4M3 with per-page scales) are
-                // written from the step's entries by this context's `CommitEntries`, the others
-                // moved as stored by the step's one `CompactEntries`. A context whose writer keeps
-                // no drafts (`ModelRunner::drafts`) holds no step entries: its E4M3 fields are at
-                // unit scale, whose raw moves are exact.
-                let parts = &context.layout.parts;
-                let (mut kept_views, mut scales, mut entries) =
-                    (Vec::new(), Vec::new(), Vec::new());
-                let mut written = None;
-                for layer in 0..context.layers() {
-                    // `[tokens]`: the slots this layer's tokens write, a row of `[layers, tokens]`.
-                    let layer_slots = context_slots.get(layer)?;
-                    for part in parts {
-                        let (view, flags, scale) = context.entries(layer, &part.name)?;
-                        let (Some(scale), Some(kept)) =
-                            (scale, context.step_entries(layer, &part.name)?)
-                        else {
-                            views.push(ops::operand(&view)?);
-                            slots.push(ops::operand(&layer_slots)?);
-                            continue;
-                        };
-                        let width = part.dims.iter().product::<usize>();
-                        kept_views.push(ops::operand(&view)?);
-                        scales.push(ops::operand(&scale)?);
-                        entries.push(ops::operand(&kept.reshape((tokens, width))?)?);
-                        written.get_or_insert(flags);
-                    }
-                }
-                // The kept fields' writes read the context's `[layers, tokens]` slots whole; they
-                // touch no view the moves touch, so their order against the moves is free.
-                if let Some(written) = written {
-                    ops::call::<ops::progress::CommitEntries>(ops::progress::CommitEntriesArgs {
-                        views: kept_views,
-                        scales,
-                        entries,
-                        written: ops::operand(&written)?,
-                        rows: ops::operand(&progress)?,
-                        slots: ops::operand(context_slots)?,
-                        committed: ops::operand(&committed)?,
-                        from: ops::operand(&cache_from)?,
-                    })?;
-                }
-            }
-            if !views.is_empty() {
-                ops::call::<ops::progress::CompactEntries>(ops::progress::CompactEntriesArgs {
-                    views,
-                    slots,
-                    rows: ops::operand(&progress)?,
-                    into: ops::operand(&cache_into)?,
-                    from: ops::operand(&cache_from)?,
-                })?;
-            }
+            compact_strided_entries(
+                pages,
+                tokens,
+                (&progress, &committed, &cache_from, &cache_into),
+            )?;
         }
         Ok(committed)
     }
+}
+
+/// Commits kept E4M3 draft entries and compacts moved appended-context entries after a strided
+/// verification step.
+fn compact_strided_entries(
+    pages: &[Blocks],
+    tokens: usize,
+    (progress, committed, cache_from, cache_into): (&Tensor, &Tensor, &Tensor, &Tensor),
+) -> Result<()> {
+    let fields: usize = pages
+        .iter()
+        .map(|context| context.layers() * context.layout.parts.len())
+        .sum();
+    let mut views = Vec::with_capacity(fields);
+    let mut slots = Vec::with_capacity(fields);
+    for context in pages {
+        let context_slots = context.slots.as_ref().ok_or_else(|| {
+            Error::Invariant(format!(
+                "the appended context {} of a step states no cache slots",
+                context.layout.name
+            ))
+        })?;
+        let parts = &context.layout.parts;
+        let (mut kept_views, mut scales, mut entries) = (Vec::new(), Vec::new(), Vec::new());
+        let mut written = None;
+        for layer in 0..context.layers() {
+            let layer_slots = context_slots.get(layer)?;
+            for part in parts {
+                let (view, flags, scale) = context.entries(layer, &part.name)?;
+                let (Some(scale), Some(kept)) = (scale, context.step_entries(layer, &part.name)?)
+                else {
+                    views.push(ops::operand(&view)?);
+                    slots.push(ops::operand(&layer_slots)?);
+                    continue;
+                };
+                let width = part.dims.iter().product::<usize>();
+                kept_views.push(ops::operand(&view)?);
+                scales.push(ops::operand(&scale)?);
+                entries.push(ops::operand(&kept.reshape((tokens, width))?)?);
+                written.get_or_insert(flags);
+            }
+        }
+        if let Some(written) = written {
+            ops::call::<ops::progress::CommitEntries>(ops::progress::CommitEntriesArgs {
+                views: kept_views,
+                scales,
+                entries,
+                written: ops::operand(&written)?,
+                rows: ops::operand(progress)?,
+                slots: ops::operand(context_slots)?,
+                committed: ops::operand(committed)?,
+                from: ops::operand(cache_from)?,
+            })?;
+        }
+    }
+    if !views.is_empty() {
+        ops::call::<ops::progress::CompactEntries>(ops::progress::CompactEntriesArgs {
+            views,
+            slots,
+            rows: ops::operand(progress)?,
+            into: ops::operand(cache_into)?,
+            from: ops::operand(cache_from)?,
+        })?;
+    }
+    Ok(())
 }
 
 pub(crate) mod readback {
@@ -772,157 +773,178 @@ pub(crate) mod output {
             )));
         }
 
-        // The scores of the token logits row `logit` chose.
-        let scores = |token: u32, logit: usize| {
-            let (values, ids) = match width {
-                0 => (&[][..], &[][..]),
-                _ => {
-                    let span = logit * width..(logit + 1) * width;
-                    (
-                        read.top_values.get(span.clone()).unwrap_or_default(),
-                        read.top_ids.get(span).unwrap_or_default(),
-                    )
-                }
-            };
-            scored(
-                token,
-                read.logprobs.get(logit).copied().unwrap_or(0.0),
-                position(read.ranks, logit),
-                values,
-                ids,
-                vocabulary,
-            )
+        let mut output = Vec::with_capacity(rows.calls.len());
+        for call in &rows.calls {
+            output.push(build_call_output(
+                rows,
+                call,
+                (stride, vocabulary, width),
+                read,
+            ));
+        }
+        attach_prompt_logprobs(columns, vocabulary, width, read, &mut output);
+        Ok(output)
+    }
+
+    fn build_call_output(
+        rows: &crate::batch::Rows,
+        call: &crate::batch::Row,
+        (stride, vocabulary, width): (usize, u32, usize),
+        read: &Read<'_>,
+    ) -> CallOutput {
+        let failed = |code: ErrorCode| CallOutput {
+            status: CallStatus::Error,
+            error_code: Some(code),
+            ..performed()
         };
-        // Whether logits row `logit` chose a token of the vocabulary from a distribution.
+        let owned = call.rows.start as usize..call.rows.end as usize;
+        let mut chosen = Vec::new();
+        for row in owned.clone() {
+            match stride {
+                0 => {
+                    if rows.logits_rows.get(row).is_some_and(|held| *held >= 0) {
+                        chosen.push((row, row));
+                    }
+                }
+                _ => {
+                    let count = rows
+                        .query_offsets
+                        .get(row..row + 2)
+                        .map_or(0, |span| usize::try_from(span[1] - span[0]).unwrap_or(0));
+                    chosen.extend((0..count.min(stride)).map(|t| (row, row * stride + t)));
+                }
+            }
+        }
         let sampled = |logit: usize| {
             let drawable = read
                 .valid
                 .is_none_or(|valid| valid.get(logit).is_some_and(|flag| *flag != 0));
             read.tokens[logit] < vocabulary && drawable
         };
-        let failed = |code: ErrorCode| CallOutput {
-            status: CallStatus::Error,
-            error_code: Some(code),
-            ..performed()
-        };
-
-        let mut output = Vec::with_capacity(rows.calls.len());
-        for call in &rows.calls {
-            let owned = call.rows.start as usize..call.rows.end as usize;
-            let mut entry = performed();
-
-            // The logits rows of the call's rows: a staged row's own when it samples, a strided
-            // row's every token.
-            let mut chosen = Vec::new();
-            for row in owned.clone() {
-                match stride {
-                    0 => {
-                        if rows.logits_rows.get(row).is_some_and(|held| *held >= 0) {
-                            chosen.push((row, row));
-                        }
-                    }
-                    _ => {
-                        let count = rows
-                            .query_offsets
-                            .get(row..row + 2)
-                            .map_or(0, |span| usize::try_from(span[1] - span[0]).unwrap_or(0));
-                        chosen.extend((0..count.min(stride)).map(|t| (row, row * stride + t)));
-                    }
-                }
-            }
-            if chosen.iter().any(|&(_, logit)| !sampled(logit)) {
-                output.push(failed(ErrorCode::NumericalFault));
-                continue;
-            }
-
-            // What the commit made of the call's rows: a row error with every token sampled is a
-            // statement of the function's the base could not apply.
-            let committed: Vec<u32> = owned.clone().map(|row| read.committed[row]).collect();
-            let held = |row: usize| chosen.iter().filter(|(of, _)| *of == row).count();
-            let beyond = owned.clone().zip(&committed).any(|(row, &count)| {
-                count != ROW_ERROR && stride > 0 && count as usize > held(row)
-            });
-            if committed.contains(&ROW_ERROR) || beyond {
-                tracing::error!(
-                    slot = call.slot,
-                    ?committed,
-                    "the commit refused a row of the call: its standing positions are no path of \
-                     its tokens"
-                );
-                output.push(failed(ErrorCode::InvariantViolation));
-                continue;
-            }
-            entry.committed = committed.iter().sum();
-
-            // A staged row's choice is its committed token; a strided row's committed tokens are its
-            // standing logits rows' choices, in order, as many as it committed.
-            for row in owned {
-                let of_row = chosen
-                    .iter()
-                    .filter(|(of, _)| *of == row)
-                    .map(|(_, logit)| *logit);
-                let standing: Vec<usize> = match stride {
-                    0 => of_row.collect(),
-                    _ => of_row
-                        .filter(|&logit| read.stands[logit] != 0)
-                        .take(read.committed[row] as usize)
-                        .collect(),
-                };
-                for logit in standing {
-                    let token = read.tokens[logit];
-                    entry.tokens.push(token);
-                    entry.token_logprobs.push(scores(token, logit));
-                }
-            }
-            output.push(entry);
+        if chosen.iter().any(|&(_, logit)| !sampled(logit)) {
+            return failed(ErrorCode::NumericalFault);
         }
 
-        if let Some((prompt_logprobs, prompt_ranks)) = read.prompt {
-            let offset = |row: u32| {
-                rows.query_offsets
-                    .get(row as usize)
-                    .map_or(0, |offset| (*offset).max(0) as usize)
+        let committed: Vec<u32> = owned.clone().map(|row| read.committed[row]).collect();
+        let held = |row: usize| chosen.iter().filter(|(of, _)| *of == row).count();
+        let beyond = owned
+            .clone()
+            .zip(&committed)
+            .any(|(row, &count)| count != ROW_ERROR && stride > 0 && count as usize > held(row));
+        if committed.contains(&ROW_ERROR) || beyond {
+            tracing::error!(
+                slot = call.slot,
+                ?committed,
+                "the commit refused a row of the call: its standing positions are no path of \
+                 its tokens"
+            );
+            return failed(ErrorCode::InvariantViolation);
+        }
+
+        let mut entry = performed();
+        entry.committed = committed.iter().sum();
+        for row in owned {
+            let of_row = chosen
+                .iter()
+                .filter(|(of, _)| *of == row)
+                .map(|(_, logit)| *logit);
+            let standing: Vec<usize> = match stride {
+                0 => of_row.collect(),
+                _ => of_row
+                    .filter(|&logit| read.stands[logit] != 0)
+                    .take(read.committed[row] as usize)
+                    .collect(),
             };
-
-            for (call, entry) in rows.calls.iter().zip(&mut output) {
-                if entry.status == CallStatus::Error {
-                    continue;
-                }
-                for token in offset(call.rows.start)..offset(call.rows.end) {
-                    let Some(target) = columns
-                        .targets
-                        .get(token)
-                        .and_then(|target| u32::try_from(*target).ok())
-                    else {
-                        continue;
-                    };
-                    let Some(logprob) = prompt_logprobs.get(token) else {
-                        continue;
-                    };
-
-                    let (values, ids) = match width {
-                        0 => (&[][..], &[][..]),
-                        _ => {
-                            let span = token * width..(token + 1) * width;
-                            (
-                                read.prompt_values.get(span.clone()).unwrap_or_default(),
-                                read.prompt_ids.get(span).unwrap_or_default(),
-                            )
-                        }
-                    };
-                    entry.prompt_logprobs.push(scored(
-                        target,
-                        *logprob,
-                        position(prompt_ranks, token),
-                        values,
-                        ids,
-                        vocabulary,
-                    ));
-                }
+            for logit in standing {
+                let token = read.tokens[logit];
+                entry.tokens.push(token);
+                entry
+                    .token_logprobs
+                    .push(token_scores(read, token, logit, width, vocabulary));
             }
         }
+        entry
+    }
 
-        Ok(output)
+    fn token_scores(
+        read: &Read<'_>,
+        token: u32,
+        logit: usize,
+        width: usize,
+        vocabulary: u32,
+    ) -> Vec<proto::request::TokenLogprob> {
+        let (values, ids) = candidate_slice(read.top_values, read.top_ids, logit, width);
+        scored(
+            token,
+            read.logprobs.get(logit).copied().unwrap_or(0.0),
+            position(read.ranks, logit),
+            values,
+            ids,
+            vocabulary,
+        )
+    }
+
+    fn candidate_slice<'a>(
+        values: &'a [f32],
+        ids: &'a [u32],
+        index: usize,
+        width: usize,
+    ) -> (&'a [f32], &'a [u32]) {
+        match width {
+            0 => (&[], &[]),
+            _ => {
+                let span = index * width..(index + 1) * width;
+                (
+                    values.get(span.clone()).unwrap_or_default(),
+                    ids.get(span).unwrap_or_default(),
+                )
+            }
+        }
+    }
+
+    fn attach_prompt_logprobs(
+        columns: &Columns,
+        vocabulary: u32,
+        width: usize,
+        read: &Read<'_>,
+        output: &mut [CallOutput],
+    ) {
+        let Some((prompt_logprobs, prompt_ranks)) = read.prompt else {
+            return;
+        };
+        let rows = &columns.rows;
+        let offset = |row: u32| {
+            rows.query_offsets
+                .get(row as usize)
+                .map_or(0, |offset| (*offset).max(0) as usize)
+        };
+        for (call, entry) in rows.calls.iter().zip(output) {
+            if entry.status == CallStatus::Error {
+                continue;
+            }
+            for token in offset(call.rows.start)..offset(call.rows.end) {
+                let Some(target) = columns
+                    .targets
+                    .get(token)
+                    .and_then(|target| u32::try_from(*target).ok())
+                else {
+                    continue;
+                };
+                let Some(logprob) = prompt_logprobs.get(token) else {
+                    continue;
+                };
+                let (values, ids) =
+                    candidate_slice(read.prompt_values, read.prompt_ids, token, width);
+                entry.prompt_logprobs.push(scored(
+                    target,
+                    *logprob,
+                    position(prompt_ranks, token),
+                    values,
+                    ids,
+                    vocabulary,
+                ));
+            }
+        }
     }
 
     /// The bit of a `prepare_inputs` row's refusals (`hlse::progress::PrepareArgs::refused`)
