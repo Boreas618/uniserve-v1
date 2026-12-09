@@ -866,6 +866,10 @@ impl Checkpoint {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit tests write temporary safetensors fixtures"
+)]
 mod tests {
     use super::*;
 

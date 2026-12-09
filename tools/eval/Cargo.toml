@@ -50,17 +50,5 @@ toml.workspace = true
 [dev-dependencies]
 axum.workspace = true
 
-# Non-backend tool crate: overrides workspace lints temporarily for the remaining POSIX
-# calls (`flock`, `kill`, `getrusage`) until Wave 2 migrates them to `rustix` / `sdk/service`.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
-
-[lints.clippy]
-clone_on_ref_ptr = "warn"
-large_futures = "warn"
-mem_forget = "warn"
-unwrap_used = "deny"
-expect_used = "deny"
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true
