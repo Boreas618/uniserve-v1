@@ -642,20 +642,24 @@ fn build_probe_epoch(
     Ok(Epoch { ranks })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Borrowed per-side rank map, views, and arena class descriptors used to build one template.
+struct SideClasses<'a> {
+    ranks: &'a BTreeMap<u32, Rank>,
+    views: &'a [RankView<'a>],
+    descs: &'a [&'a ArenaClass],
+}
+
 fn build_class_template(
-    source: &BTreeMap<u32, Rank>,
-    destination: &BTreeMap<u32, Rank>,
+    src: SideClasses<'_>,
+    dst: SideClasses<'_>,
     blocks: &[Blocks<'_>],
-    src_views: &[RankView<'_>],
-    src_descs: &[&ArenaClass],
-    dst_views: &[RankView<'_>],
-    dst_descs: &[&ArenaClass],
     calibration: Calibration<'_>,
 ) -> Result<Option<ClassTemplate>, String> {
-    let source_epoch = build_probe_epoch(src_views, src_descs, 0, Side::Lent)?;
-    let target_epoch = build_probe_epoch(dst_views, dst_descs, 1, Side::Imported)?;
-    let gpus: Vec<Gpu> = dst_views.iter().map(|view| view.gpu).collect();
+    let source = src.ranks;
+    let destination = dst.ranks;
+    let source_epoch = build_probe_epoch(src.views, src.descs, 0, Side::Lent)?;
+    let target_epoch = build_probe_epoch(dst.views, dst.descs, 1, Side::Imported)?;
+    let gpus: Vec<Gpu> = dst.views.iter().map(|view| view.gpu).collect();
     let links = build_links(
         source,
         &source_epoch,
@@ -766,12 +770,9 @@ fn build_class_template(
 
 /// Resolves one template copy entry at `(src_base, dst_base)` against both sides' `RunIndex`es,
 /// splitting cleanly at any run boundary identically to `storage::manifest::BoundManifest::spans`.
-#[allow(clippy::too_many_arguments)]
 fn emit_template_copy(
-    src_view: &RankView<'_>,
-    dst_view: &RankView<'_>,
-    src_base: u64,
-    dst_base: u64,
+    (src_view, src_base): (&RankView<'_>, u64),
+    (dst_view, dst_base): (&RankView<'_>, u64),
     entry: &TemplateCopy,
     transport: Transport,
     placed: &mut Vec<Span>,
@@ -960,13 +961,17 @@ fn try_plan_cached(
             cached
         } else {
             let Some(built) = build_class_template(
-                source,
-                destination,
+                SideClasses {
+                    ranks: source,
+                    views: &src_views,
+                    descs: &src_descs,
+                },
+                SideClasses {
+                    ranks: destination,
+                    views: &dst_views,
+                    descs: &dst_descs,
+                },
                 blocks,
-                &src_views,
-                &src_descs,
-                &dst_views,
-                &dst_descs,
                 calibration,
             )?
             else {
@@ -990,10 +995,8 @@ fn try_plan_cached(
                 let src_base = lent_pages[entry.src_page_idx].1 + entry.src_rel_off;
                 let dst_base = imp_pages[entry.dst_page_idx].1 + entry.dst_rel_off;
                 emit_template_copy(
-                    &src_views[entry.src_rank_idx],
-                    &dst_views[entry.dst_rank_idx],
-                    src_base,
-                    dst_base,
+                    (&src_views[entry.src_rank_idx], src_base),
+                    (&dst_views[entry.dst_rank_idx], dst_base),
                     entry,
                     transport,
                     &mut placed,

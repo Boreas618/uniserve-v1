@@ -126,6 +126,7 @@ impl Server {
             ));
         };
         let holds = self
+            .connections
             .clients
             .get(&id)
             .is_some_and(|client| client.pidfd.is_some())
@@ -145,14 +146,14 @@ impl Server {
     /// Gives the connected Transfer Server `deployment`'s peer secret.
     fn give_peer_secret(&mut self, deployment: &str, secret: PeerSecret) {
         if let Some(transfer_server) = self.transfers.client {
-            self.events.push((
+            self.connections.push_event(
                 transfer_server,
                 Event::Peers {
                     deployment: deployment.to_owned(),
                     secret,
                 },
                 Vec::new(),
-            ));
+            );
         }
     }
 
@@ -200,7 +201,7 @@ impl Server {
                 notifier.peer_weights(id, request, result);
             })
             .map_err(resource)?;
-        self.peer_weights += 1;
+        self.sessions.note_peer_weights_started();
         Ok(Handling::Held)
     }
 
@@ -212,15 +213,13 @@ impl Server {
         request: u64,
         result: Result<RetainedWeights, (ErrorKind, String)>,
     ) {
-        self.peer_weights = self.peer_weights.saturating_sub(1);
+        self.sessions.note_peer_weights_finished();
         let reply = match result {
             Ok(weights) => Response::Weights(weights),
             Err((kind, message)) => Response::Error { kind, message },
         };
         self.respond(id, request, reply, &[]);
-        if let Some(client) = self.clients.get_mut(&id) {
-            client.held = false;
-        }
+        self.connections.clear_held(id);
         self.serve_queue(id);
     }
 
@@ -233,13 +232,13 @@ impl Server {
     ) -> Result<Handling, (ErrorKind, String)> {
         let mut tensors = Vec::new();
         let mut manifests = BTreeMap::<Key, String>::new();
-        for ((key, location), tensor) in self.ledger.list_tensors() {
+        for ((key, location), tensor) in self.store.ledger.list_tensors() {
             if tensor.access != TensorAccess::Shared {
                 continue;
             }
             let (Some(storage), Some(location)) = (
-                self.ledger.storage(tensor.storage),
-                self.names.location(*location),
+                self.store.ledger.storage(tensor.storage),
+                self.store.names.location(*location),
             ) else {
                 continue;
             };
@@ -247,7 +246,7 @@ impl Server {
                 .retainers
                 .iter()
                 .filter_map(|(_, scope, epoch)| {
-                    let scope = self.names.scope(*scope)?;
+                    let scope = self.store.names.scope(*scope)?;
                     (scope.deployment == deployment).then(|| Retainer {
                         scope: scope.clone(),
                         epoch: *epoch,
@@ -261,7 +260,7 @@ impl Server {
             if matches!(location, Location::Host { .. })
                 && meta.name == ::storage::manifest::weights::NAME
                 && !manifests.contains_key(key)
-                && let Some(backing) = self.storages.get(&tensor.storage)
+                && let Some(backing) = self.store.storages.get(&tensor.storage)
             {
                 let length = usize::try_from(tensor.len).map_err(|_| {
                     resource(io::Error::other(

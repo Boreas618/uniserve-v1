@@ -3,7 +3,7 @@
 //! The buffer pool is deterministic in its inputs, so the trace of its inputs
 //! is the trace of everything it did. The buffer pool's thread appends every
 //! input it acts on, in the order it acts, to a buffered file of its own per
-//! deployment ([`Trace`]): the pool it starts from, as the pool's image (an
+//! deployment (`Trace`): the pool it starts from, as the pool's image (an
 //! empty pool, or the pool a restart in place passed on); each session
 //! opened with its `Open`, and each session closed; each request taken, with
 //! its queue pair and its record as it arrived; each value of a `completed`

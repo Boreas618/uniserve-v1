@@ -129,11 +129,9 @@ pub(in crate::server) fn claimed(socket: &Path, epoch: u64) -> Claimed {
 /// the Transfer Server's end, on which it says hello once the server serves ([`hello`]).
 pub(in crate::server) fn transfer_server(server: &mut Server) -> std::os::unix::net::UnixStream {
     let (server_end, client_end) = std::os::unix::net::UnixStream::pair().unwrap();
-    let id = server.next_client;
-    server.next_client += 1;
-    let mut transfer_client = server.admit(server_end).unwrap();
+    let mut transfer_client = super::connections::admit_unix(server_end).unwrap();
     transfer_client.child = Some(::storage::protocol::Child::TransferServer);
-    server.clients.insert(id, transfer_client);
+    server.connections.insert_client(transfer_client);
     client_end
 }
 
@@ -189,14 +187,14 @@ fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
 
     let (s1, _c1) = std::os::unix::net::UnixStream::pair().unwrap();
     let (s2, _c2) = std::os::unix::net::UnixStream::pair().unwrap();
-    let mut head1 = server.admit(s1).unwrap();
-    let mut head2 = server.admit(s2).unwrap();
+    let mut head1 = super::connections::admit_unix(s1).unwrap();
+    let mut head2 = super::connections::admit_unix(s2).unwrap();
     head1.version = LOCAL_COPY_VERSION;
     head2.version = LOCAL_COPY_VERSION;
     head1.pid = 4242;
     head2.pid = 4242;
-    server.clients.insert(1, head1);
-    server.clients.insert(2, head2);
+    server.connections.clients.insert(1, head1);
+    server.connections.clients.insert(2, head2);
 
     let gpu_a = Location::Device { gpu: [1u8; 16] };
     let gpu_b = Location::Device { gpu: [2u8; 16] };
@@ -239,28 +237,28 @@ fn local_copy_delegation_requires_same_pid_v57_and_device_spans() {
     assert!(!server.can_delegate_local_copy(2, 1, &[dev_span.clone(), host_span]));
 
     // Cross-binary / separate process PID => stays on Transfer Server.
-    server.clients.get_mut(&1).unwrap().pid = 9999;
+    server.connections.clients.get_mut(&1).unwrap().pid = 9999;
     assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
-    server.clients.get_mut(&1).unwrap().pid = 4242;
+    server.connections.clients.get_mut(&1).unwrap().pid = 4242;
 
     // Older protocol client => stays on Transfer Server.
-    server.clients.get_mut(&2).unwrap().version = LOCAL_COPY_VERSION - 1;
+    server.connections.clients.get_mut(&2).unwrap().version = LOCAL_COPY_VERSION - 1;
     assert!(!server.can_delegate_local_copy(2, 1, std::slice::from_ref(&dev_span)));
-    server.clients.get_mut(&2).unwrap().version = LOCAL_COPY_VERSION;
+    server.connections.clients.get_mut(&2).unwrap().version = LOCAL_COPY_VERSION;
 
     // Pending local copy completion enforces owning head identity and clears quiescence.
-    server.local_copies.insert(
+    server.transfers.local_copies.insert(
         77,
-        super::PendingLocalCopy {
+        super::transfers::PendingLocalCopy {
             head: 2,
             session: ("model".to_owned(), 2),
             spans: vec![dev_span],
         },
     );
     assert!(server.local_copy_done(1, 77, true, false).is_err());
-    assert!(server.local_copies.contains_key(&77));
+    assert!(server.transfers.local_copies.contains_key(&77));
     assert!(server.local_copy_done(2, 77, true, false).is_ok());
-    assert!(server.local_copies.is_empty());
+    assert!(server.transfers.local_copies.is_empty());
     assert!(server.local_copy_done(2, 77, true, false).is_err());
 }
 
@@ -287,7 +285,7 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     // Connect a head to claim epochs 1 and 2 so workers enter the ledger cleanly.
     let (srv_head, cli_head) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut conn_head = service::Connection::new(cli_head).unwrap();
-    let mut head = server.admit(srv_head).unwrap();
+    let mut head = super::connections::admit_unix(srv_head).unwrap();
     head.version = ::storage::protocol::LOCAL_COPY_VERSION;
     head.role = Some(Role::Head {
         deployment: "dep".to_owned(),
@@ -295,10 +293,10 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
         generation: 1,
         claim: None,
     });
-    server.clients.insert(100, head);
-    let hpid = server.clients[&100].pid;
-    let hpidfd = server.clients[&100].pidfd.clone().unwrap();
-    let hrole = server.clients[&100].role.clone().unwrap();
+    server.connections.clients.insert(100, head);
+    let hpid = server.connections.clients[&100].pid;
+    let hpidfd = server.connections.clients[&100].pidfd.clone().unwrap();
+    let hrole = server.connections.clients[&100].role.clone().unwrap();
     server.enter_ledger(100, &hrole, (hpid, hpidfd));
 
     conn_head
@@ -352,7 +350,7 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     let mut conn_a = service::Connection::new(cli_a).unwrap();
     let mut conn_b = service::Connection::new(cli_b).unwrap();
 
-    let mut head_client = server.admit(srv_a).unwrap();
+    let mut head_client = super::connections::admit_unix(srv_a).unwrap();
     head_client.version = ::storage::protocol::LOCAL_COPY_VERSION;
     head_client.role = Some(Role::Worker {
         scope: scope_a,
@@ -360,13 +358,13 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
         claim: claim1,
         epoch: 1,
     });
-    server.clients.insert(1, head_client);
-    let pid = server.clients[&1].pid;
-    let pidfd = server.clients[&1].pidfd.clone().unwrap();
-    let role = server.clients[&1].role.clone().unwrap();
+    server.connections.clients.insert(1, head_client);
+    let pid = server.connections.clients[&1].pid;
+    let pidfd = server.connections.clients[&1].pidfd.clone().unwrap();
+    let role = server.connections.clients[&1].role.clone().unwrap();
     server.enter_ledger(1, &role, (pid, pidfd));
 
-    let mut holder_client = server.admit(srv_b).unwrap();
+    let mut holder_client = super::connections::admit_unix(srv_b).unwrap();
     holder_client.version = ::storage::protocol::LOCAL_COPY_VERSION;
     holder_client.role = Some(Role::Worker {
         scope: scope_b,
@@ -374,10 +372,10 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
         claim: claim2,
         epoch: 2,
     });
-    server.clients.insert(2, holder_client);
-    let pid2 = server.clients[&2].pid;
-    let pidfd2 = server.clients[&2].pidfd.clone().unwrap();
-    let role2 = server.clients[&2].role.clone().unwrap();
+    server.connections.clients.insert(2, holder_client);
+    let pid2 = server.connections.clients[&2].pid;
+    let pidfd2 = server.connections.clients[&2].pidfd.clone().unwrap();
+    let role2 = server.connections.clients[&2].role.clone().unwrap();
     server.enter_ledger(2, &role2, (pid2, pidfd2));
 
     // Part A: enqueue 3 low-priority `List` requests followed by a high-priority `Usage` request
@@ -412,7 +410,7 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     server.serve_queues();
     server.flush_and_reap();
     assert!(
-        server.pending_low_slice,
+        server.connections.pending_low_slice,
         "remaining low-priority List requests must schedule an immediate follow-up poll"
     );
 
@@ -447,10 +445,10 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     // `poll(2)` does not spin.
     server.serve_queues();
     server.flush_and_reap();
-    assert!(server.pending_low_slice);
+    assert!(server.connections.pending_low_slice);
     server.serve_queues();
     server.flush_and_reap();
-    assert!(!server.pending_low_slice);
+    assert!(!server.connections.pending_low_slice);
     for expected_id in [2_u64, 3_u64] {
         let (msg, _) = conn_a.recv_next_with::<ServerMessage>().unwrap();
         assert!(matches!(
@@ -502,7 +500,7 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
     server.flush_and_reap();
 
     assert!(
-        !server.clients[&1].held,
+        !server.connections.clients[&1].held,
         "multiplexed Role::Head must never set client.held on Handling::Held"
     );
     let (usage_reply, _) = conn_a.recv_next_with::<ServerMessage>().unwrap();
@@ -554,4 +552,60 @@ fn dual_lane_main_loop_preempts_queued_low_priority_requests_and_never_hol_block
         ),
         "suspended WindowBegin (id=20) must settle once window frees, got {window_reply:?}"
     );
+}
+
+#[test]
+fn restore_waiter_enqueues_unepoched_caller_without_epoch_zero_sentinel() {
+    use hlse_core::device_storage::WindowOwner;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (listener, _lock) = bound(&dir.path().join("storage.sock"));
+    let mut server = server_on(listener);
+
+    let dep_id = server.store.names.deployment_id("dep");
+    let gpu = [0x42_u8; 16];
+    let loc = server
+        .store
+        .names
+        .location_id(Location::Device { gpu })
+        .unwrap();
+
+    // Register a daemon head (client 1, epoch 0) and hold a GPU window on client 2 so the
+    // Restore admission suspends in `ReclaimQueue` with `Caller::Deployment(dep_id)`.
+    server.reclaim_proc_connected(1, dep_id, 0, false);
+    server.reclaim_proc_connected(2, dep_id, 1, true);
+    let entered = server
+        .window_begin((2, 1), WindowOwner::Proc(2), gpu)
+        .unwrap();
+    assert!(matches!(entered, super::Handling::Response(_, _)));
+
+    let caller = super::reclaim::Caller::Deployment(dep_id);
+    assert_eq!(caller.deployment(), Some(dep_id));
+    assert_eq!(caller.epoch(), None);
+
+    let held = server.try_enqueue_admission(
+        (1, 7),
+        WindowOwner::Proc(1),
+        caller,
+        loc,
+        (4096, true),
+        super::reclaim::Waiter::Restore {
+            location: loc,
+            deployment: "dep".to_owned(),
+            epoch: 1,
+            needed_bytes: 4096,
+        },
+    );
+    assert!(matches!(held, Some(super::Handling::Held)));
+
+    // Because `Restore` was enqueued with `epoch: None` rather than sentinel `Some(0)`, expiring
+    // epoch 0 must NOT drop the suspended daemon Restore admission.
+    let expired = server.expire_pending_for("dep", 0).unwrap();
+    assert!(matches!(
+        expired,
+        super::Handling::Response(
+            ::storage::protocol::Response::PendingExpired { expired: 0 },
+            _
+        )
+    ));
 }

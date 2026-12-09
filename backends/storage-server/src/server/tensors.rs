@@ -85,10 +85,11 @@ impl Server {
         retire: &[u64],
     ) -> Result<(Handling, Vec<u64>), (ErrorKind, String)> {
         let what = format!("claiming epoch {epoch} of {deployment}");
-        let deployment_id = self.names.deployment_id(deployment);
+        let deployment_id = self.store.names.deployment_id(deployment);
         // The numbers the deployment's epochs name their claimants by: a claimant they no
         // longer name gives its number up.
         let named: BTreeSet<u8> = self
+            .store
             .ledger
             .deployment(deployment_id)
             .into_iter()
@@ -96,10 +97,11 @@ impl Server {
             .flat_map(|(_, claimants)| claimants.iter().map(|(claimant, _)| *claimant))
             .collect();
         let claimant = self
+            .store
             .names
             .claimant_id(deployment_id, claimant, &named)
             .ok_or_else(|| invalid(&format!("{what}: every claimant number is taken")))?;
-        let scopes = self.names.scope_ids(scopes);
+        let scopes = self.store.names.scope_ids(scopes);
         let secret = random_token().map_err(resource)?;
         let input = Input::Claim {
             head: id,
@@ -142,7 +144,7 @@ impl Server {
         scopes: &[Scope],
     ) -> Result<Handling, (ErrorKind, String)> {
         let what = format!("ending epoch {epoch}'s retention of scopes of {deployment}");
-        let scopes = self.names.scope_ids(scopes);
+        let scopes = self.store.names.scope_ids(scopes);
         match self.take(Input::Unclaim {
             head: id,
             epoch,
@@ -259,6 +261,7 @@ impl Server {
             // Every host storage the server holds (a host region's parts among them) was
             // admitted whole as it was created: what it has yet to allocate counts here.
             unallocated: self
+                .store
                 .storages
                 .values()
                 .filter(|storage| matches!(storage.record.location, Location::Host { .. }))
@@ -304,30 +307,24 @@ impl Server {
                 }
             }));
         }
-        let location = self.names.location_id(Location::Device { gpu })?;
+        let location = self.store.names.location_id(Location::Device { gpu })?;
         let owner = match reserver {
             Reserver::Worker { .. } => hlse_core::device_storage::WindowOwner::Proc(id),
             Reserver::Transfer => hlse_core::device_storage::WindowOwner::TransferServer,
         };
         let (raises_bytes, in_quota) = self.reservation_raise_delta(id, &reserver, location, items);
-        let caller_dep_epoch = match reserver {
-            Reserver::Worker { .. } => self.proc_dep_epoch(id),
-            Reserver::Transfer => None,
+        let caller = match reserver {
+            Reserver::Worker { .. } => self.proc_caller(id),
+            Reserver::Transfer => super::reclaim::Caller::Host,
         };
         if raises_bytes > 0
             && (self.must_queue_on(location, owner)
-                || self.compute_shortfall(
-                    caller_dep_epoch,
-                    location,
-                    raises_bytes,
-                    in_quota,
-                    limit,
-                ) > 0)
+                || self.compute_shortfall(caller, location, raises_bytes, in_quota, limit) > 0)
         {
             if let Some(held) = self.try_enqueue_admission(
                 (id, request_id),
                 owner,
-                caller_dep_epoch,
+                caller,
                 location,
                 (raises_bytes, in_quota),
                 super::reclaim::Waiter::Quota {
@@ -343,8 +340,7 @@ impl Server {
                 return Ok(held);
             }
             if self.pending_derive_rounding(location) > 0
-                && self.compute_shortfall(caller_dep_epoch, location, raises_bytes, in_quota, limit)
-                    > 0
+                && self.compute_shortfall(caller, location, raises_bytes, in_quota, limit) > 0
             {
                 return Err((
                     ErrorKind::Quota,
@@ -373,7 +369,7 @@ impl Server {
                 if let Some(held) = self.try_enqueue_admission(
                     (id, request_id),
                     owner,
-                    caller_dep_epoch,
+                    caller,
                     location,
                     (raises_bytes, in_quota),
                     super::reclaim::Waiter::Quota {
@@ -412,6 +408,7 @@ impl Server {
             };
             let cur = match reserver {
                 Reserver::Worker { .. } => self
+                    .store
                     .ledger
                     .list_procs()
                     .find(|(pid, _)| *pid == id)
@@ -423,6 +420,7 @@ impl Server {
                     })
                     .unwrap_or(0),
                 Reserver::Transfer => self
+                    .store
                     .ledger
                     .transfer_reservations()
                     .iter()
@@ -453,14 +451,15 @@ impl Server {
             .filter_map(|(tag, bytes)| Some((tag.slot_id()?, *bytes)))
             .collect();
         let location = self
+            .store
             .names
             .location_id(Location::Device { gpu })
             .map_err(ReserveError::Immediate)?;
         let what = format!("reserving on GPU {}", ::storage::protocol::gpu_name(&gpu));
         if let (Reserver::Worker { deployment }, Some(cap)) = (&reserver, outside_limit) {
-            let dep_id = self.names.deployment_id(deployment);
+            let dep_id = self.store.names.deployment_id(deployment);
             let desired = (cap > 0).then_some(cap);
-            if self.ledger.outside_limit(dep_id, location) != desired {
+            if self.store.ledger.outside_limit(dep_id, location) != desired {
                 match self.take(Input::SetOutsideLimit {
                     deployment: dep_id,
                     gpu: location,
@@ -505,7 +504,7 @@ impl Server {
                 }
                 // The GPU's total as the last process that reserved on it stated it.
                 if total > 0 {
-                    self.totals.insert(gpu, total);
+                    self.store.totals.insert(gpu, total);
                 }
                 Ok(Handling::Response(
                     Response::Usage(Usage {
@@ -555,7 +554,7 @@ impl Server {
         keys: &[Key],
         at: &[Location],
     ) -> Result<Handling, (ErrorKind, String)> {
-        let at = self.names.location_ids(at)?;
+        let at = self.store.names.location_ids(at)?;
         match self.take(Input::Retain {
             proc_id: id,
             keys: keys.to_vec(),
@@ -579,7 +578,7 @@ impl Server {
         keys: &[Key],
         at: &[Location],
     ) -> Result<Handling, (ErrorKind, String)> {
-        let at = self.names.location_ids(at)?;
+        let at = self.store.names.location_ids(at)?;
         match self.take(Input::Unretain {
             proc_id: id,
             keys: keys.to_vec(),
@@ -602,7 +601,7 @@ impl Server {
         mode: Mode,
         at: &[Location],
     ) -> Result<Handling, (ErrorKind, String)> {
-        let at = self.names.location_ids(at)?;
+        let at = self.store.names.location_ids(at)?;
         let grant = match self.take(Input::Get {
             proc_id: id,
             keys: keys.to_vec(),
@@ -620,7 +619,7 @@ impl Server {
         let mut storages = Vec::with_capacity(grant.storages().len());
         let mut attachments = Vec::with_capacity(grant.storages().len());
         for (storage, _, _) in grant.storages() {
-            let Some(backing) = self.storages.get(storage) else {
+            let Some(backing) = self.store.storages.get(storage) else {
                 return Err(invalid(&format!("storage {storage} has no descriptor")));
             };
             index.insert(*storage, storages.len() as u32);
@@ -705,9 +704,9 @@ impl Server {
             // `ReclaimQueue` demand, and in-flight `DeviceStorage` booking match the physical size
             // the Transfer Server allocates (preventing settlement-time rounding overshoot).
             let physical_bytes = self.physical_device_bytes(gpu, bytes)?;
-            let location_id = self.names.location_id(location)?;
+            let location_id = self.store.names.location_id(location)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
-            let caller_dep_epoch = self.proc_dep_epoch(id);
+            let caller = self.proc_caller(id);
             // Opportunistic KV cache segment growth from a serving predecessor (or single-epoch
             // steady state, where no older reclaimable engine epoch exists) must never suspend on
             // `ReclaimQueue`: if a reclaim, overrun, or measurement window is active on the GPU,
@@ -715,15 +714,10 @@ impl Server {
             // `grow` at once and can service incoming `Event::Reclaim` without self-deadlocking.
             // A newer epoch opening its initial KV arena beside an older epoch enters
             // `ReclaimQueue` normally to trigger switch-time reclaim from its predecessor.
-            if segment.is_some() && !self.segment_can_reclaim(location_id, caller_dep_epoch) {
-                let shortfall = self.compute_shortfall(
-                    caller_dep_epoch,
-                    location_id,
-                    physical_bytes,
-                    true,
-                    None,
-                );
-                if self.is_reclaim_target_on(location_id, caller_dep_epoch)
+            if segment.is_some() && !self.segment_can_reclaim(location_id, caller) {
+                let shortfall =
+                    self.compute_shortfall(caller, location_id, physical_bytes, true, None);
+                if self.is_reclaim_target_on(location_id, caller)
                     || (self.pending_derive_rounding(location_id) > 0 && shortfall > 0)
                 {
                     return Err((
@@ -750,13 +744,12 @@ impl Server {
                 }
             }
             if self.must_queue_on(location_id, owner)
-                || self.compute_shortfall(caller_dep_epoch, location_id, physical_bytes, true, None)
-                    > 0
+                || self.compute_shortfall(caller, location_id, physical_bytes, true, None) > 0
             {
                 if let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
-                    caller_dep_epoch,
+                    caller,
                     location_id,
                     (physical_bytes, true),
                     super::reclaim::Waiter::Allocate {
@@ -770,13 +763,7 @@ impl Server {
                     return Ok(held);
                 }
                 if self.pending_derive_rounding(location_id) > 0
-                    && self.compute_shortfall(
-                        caller_dep_epoch,
-                        location_id,
-                        physical_bytes,
-                        true,
-                        None,
-                    ) > 0
+                    && self.compute_shortfall(caller, location_id, physical_bytes, true, None) > 0
                 {
                     return Err((
                         ErrorKind::Quota,
@@ -794,7 +781,7 @@ impl Server {
                     if let Some(held) = self.try_enqueue_admission(
                         (id, request),
                         owner,
-                        caller_dep_epoch,
+                        caller,
                         location_id,
                         (physical_bytes, true),
                         super::reclaim::Waiter::Allocate {
@@ -825,7 +812,7 @@ impl Server {
         settlement_retries: u8,
     ) -> Result<Handling, (ErrorKind, String)> {
         let what = format!("allocating {bytes} bytes of storage");
-        let location_id = self.names.location_id(location)?;
+        let location_id = self.store.names.location_id(location)?;
         let allocate = match self.take(Input::Allocate {
             proc_id: id,
             location: location_id,
@@ -873,7 +860,7 @@ impl Server {
                     }
                     return Err(super::transfers::unavailable());
                 };
-                self.events.push((
+                self.connections.push_event(
                     transfer_server,
                     ::storage::protocol::Event::Allocate {
                         request: allocate.storage(),
@@ -881,8 +868,8 @@ impl Server {
                         bytes,
                     },
                     Vec::new(),
-                ));
-                self.allocating.insert(
+                );
+                self.transfers.allocating.insert(
                     allocate.storage(),
                     Pending {
                         alloc: PendingAlloc::Single { allocate, segment },
@@ -914,17 +901,16 @@ impl Server {
             // front so shortfall calculation, `ReclaimQueue` demand, and in-flight `DeviceStorage`
             // booking match the physical sizes the Transfer Server allocates.
             let (physical_sizes, physical_total) = self.physical_device_batch(gpu, sizes)?;
-            let location_id = self.names.location_id(location)?;
+            let location_id = self.store.names.location_id(location)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
-            let caller_dep_epoch = self.proc_dep_epoch(id);
+            let caller = self.proc_caller(id);
             if self.must_queue_on(location_id, owner)
-                || self.compute_shortfall(caller_dep_epoch, location_id, physical_total, true, None)
-                    > 0
+                || self.compute_shortfall(caller, location_id, physical_total, true, None) > 0
             {
                 if let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
-                    caller_dep_epoch,
+                    caller,
                     location_id,
                     (physical_total, true),
                     super::reclaim::Waiter::AllocateBatch {
@@ -938,13 +924,7 @@ impl Server {
                     return Ok(held);
                 }
                 if self.pending_derive_rounding(location_id) > 0
-                    && self.compute_shortfall(
-                        caller_dep_epoch,
-                        location_id,
-                        physical_total,
-                        true,
-                        None,
-                    ) > 0
+                    && self.compute_shortfall(caller, location_id, physical_total, true, None) > 0
                 {
                     return Err((
                         ErrorKind::Quota,
@@ -962,7 +942,7 @@ impl Server {
                     if let Some(held) = self.try_enqueue_admission(
                         (id, request),
                         owner,
-                        caller_dep_epoch,
+                        caller,
                         location_id,
                         (physical_total, true),
                         super::reclaim::Waiter::AllocateBatch {
@@ -1006,7 +986,7 @@ impl Server {
             "allocating batch of {} storages ({total_bytes} bytes)",
             sizes.len()
         );
-        let location_id = self.names.location_id(location)?;
+        let location_id = self.store.names.location_id(location)?;
         let allocate = match self.take(Input::AllocateBatch {
             proc_id: id,
             location: location_id,
@@ -1061,7 +1041,7 @@ impl Server {
                 };
                 let storages = allocate.storages().to_vec();
                 let first_storage = storages[0].0;
-                self.events.push((
+                self.connections.push_event(
                     transfer_server,
                     ::storage::protocol::Event::AllocateBatch {
                         request: first_storage,
@@ -1069,8 +1049,8 @@ impl Server {
                         storages,
                     },
                     Vec::new(),
-                ));
-                self.allocating.insert(
+                );
+                self.transfers.allocating.insert(
                     first_storage,
                     Pending {
                         alloc: PendingAlloc::Batch(allocate),
@@ -1127,12 +1107,12 @@ impl Server {
                 let (kind, message) = match reason {
                     Refusal::QuotaExceeded => {
                         let deployment = self.deployment_of_proc(id);
-                        match self.names.find_location(&location) {
+                        match self.store.names.find_location(&location) {
                             Some(location) => self.quota_refusal(&deployment, location, what),
                             None => refused(reason, what),
                         }
                     }
-                    Refusal::DeviceExceeded => match self.names.find_location(&location) {
+                    Refusal::DeviceExceeded => match self.store.names.find_location(&location) {
                         Some(location) => self.device_refusal(location, what),
                         None => refused(reason, what),
                     },
@@ -1188,12 +1168,12 @@ impl Server {
                 let (kind, message) = match reason {
                     Refusal::QuotaExceeded => {
                         let deployment = self.deployment_of_proc(id);
-                        match self.names.find_location(&location) {
+                        match self.store.names.find_location(&location) {
                             Some(location) => self.quota_refusal(&deployment, location, what),
                             None => refused(reason, what),
                         }
                     }
-                    Refusal::DeviceExceeded => match self.names.find_location(&location) {
+                    Refusal::DeviceExceeded => match self.store.names.find_location(&location) {
                         Some(location) => self.device_refusal(location, what),
                         None => refused(reason, what),
                     },
@@ -1226,7 +1206,7 @@ impl Server {
         descriptor: Option<OwnedFd>,
     ) {
         if !matches!(
-            self.allocating.get(&storage),
+            self.transfers.allocating.get(&storage),
             Some(Pending {
                 alloc: PendingAlloc::Single { .. },
                 ..
@@ -1243,7 +1223,7 @@ impl Server {
             request,
             gpu,
             settlement_retries,
-        }) = self.allocating.remove(&storage)
+        }) = self.transfers.allocating.remove(&storage)
         else {
             return;
         };
@@ -1270,7 +1250,7 @@ impl Server {
             }
         };
         // A refused grant freed the storage; release any unretained fabric handle immediately.
-        if !self.storages.contains_key(&storage) {
+        if !self.store.storages.contains_key(&storage) {
             if fabric.is_some() {
                 self.storage_released(storage);
             }
@@ -1280,17 +1260,17 @@ impl Server {
             // re-enter `ReclaimQueue` with the exact observed size when reclaimable epochs exist.
             if outcome.quota_or_device_refused
                 && settlement_retries < MAX_SETTLEMENT_RETRIES
-                && self.clients.contains_key(&client)
-                && let Some(loc) = self.names.find_gpu(&gpu)
+                && self.connections.clients.contains_key(&client)
+                && let Some(loc) = self.store.names.find_gpu(&gpu)
             {
                 self.reclaim.clear_freed_gpu(loc);
                 self.on_gpu_space_freed(loc);
-                let caller_dep_epoch = self.proc_dep_epoch(client);
-                if (segment.is_none() || self.segment_can_reclaim(loc, caller_dep_epoch))
+                let caller = self.proc_caller(client);
+                if (segment.is_none() || self.segment_can_reclaim(loc, caller))
                     && let Some(Handling::Held) = self.try_enqueue_admission(
                         (client, request),
                         hlse_core::device_storage::WindowOwner::Proc(client),
-                        caller_dep_epoch,
+                        caller,
                         loc,
                         (bytes, true),
                         super::reclaim::Waiter::Allocate {
@@ -1304,16 +1284,14 @@ impl Server {
                 {
                     return;
                 }
-            } else if let Some(loc) = self.names.find_gpu(&gpu) {
+            } else if let Some(loc) = self.store.names.find_gpu(&gpu) {
                 self.reclaim.note_freed_gpu(loc);
             }
         }
         if let Handling::Response(reply, attachments) = outcome.handling {
             self.respond(client, request, reply, &attachments);
         }
-        if let Some(entry) = self.clients.get_mut(&client) {
-            entry.held = false;
-        }
+        self.connections.clear_held(client);
         self.serve_queue(client);
     }
 
@@ -1328,7 +1306,7 @@ impl Server {
         descriptors: Vec<OwnedFd>,
     ) {
         if !matches!(
-            self.allocating.get(&first_storage),
+            self.transfers.allocating.get(&first_storage),
             Some(Pending {
                 alloc: PendingAlloc::Batch(_),
                 ..
@@ -1347,7 +1325,7 @@ impl Server {
             request,
             gpu,
             settlement_retries,
-        }) = self.allocating.remove(&first_storage)
+        }) = self.transfers.allocating.remove(&first_storage)
         else {
             return;
         };
@@ -1388,18 +1366,18 @@ impl Server {
             }
         };
         for &(storage, _, fabric) in storages {
-            if fabric.is_some() && !self.storages.contains_key(&storage) {
+            if fabric.is_some() && !self.store.storages.contains_key(&storage) {
                 self.storage_released(storage);
             }
         }
-        if !self.storages.contains_key(&first_storage) {
+        if !self.store.storages.contains_key(&first_storage) {
             // If settlement hit `QuotaExceeded` or `DeviceExceeded`, flush the rolled-back batch
             // headroom and re-enter `ReclaimQueue` with the exact observed VMM sizes so older
             // non-exhausted epochs reclaim space before retrying.
             if outcome.quota_or_device_refused
                 && settlement_retries < MAX_SETTLEMENT_RETRIES
-                && self.clients.contains_key(&client)
-                && let Some(loc) = self.names.find_gpu(&gpu)
+                && self.connections.clients.contains_key(&client)
+                && let Some(loc) = self.store.names.find_gpu(&gpu)
             {
                 self.reclaim.clear_freed_gpu(loc);
                 self.on_gpu_space_freed(loc);
@@ -1408,11 +1386,11 @@ impl Server {
                     .iter()
                     .try_fold(0_u64, |acc, &bytes| acc.checked_add(bytes))
                 {
-                    let caller_dep_epoch = self.proc_dep_epoch(client);
+                    let caller = self.proc_caller(client);
                     if let Some(Handling::Held) = self.try_enqueue_admission(
                         (client, request),
                         hlse_core::device_storage::WindowOwner::Proc(client),
-                        caller_dep_epoch,
+                        caller,
                         loc,
                         (observed_total, true),
                         super::reclaim::Waiter::AllocateBatch {
@@ -1426,25 +1404,23 @@ impl Server {
                         return;
                     }
                 }
-            } else if let Some(loc) = self.names.find_gpu(&gpu) {
+            } else if let Some(loc) = self.store.names.find_gpu(&gpu) {
                 self.reclaim.note_freed_gpu(loc);
             }
         }
         if let Handling::Response(reply, attachments) = outcome.handling {
             self.respond(client, request, reply, &attachments);
         }
-        if let Some(entry) = self.clients.get_mut(&client) {
-            entry.held = false;
-        }
+        self.connections.clear_held(client);
         self.serve_queue(client);
     }
 
     /// The Transfer Server ended: every worker allocation (single or batch) it owed fails, and the
     /// request that waits for it learns why.
     pub(super) fn fail_worker_allocations(&mut self) {
-        let requests: Vec<u64> = self.allocating.keys().copied().collect();
+        let requests: Vec<u64> = self.transfers.allocating.keys().copied().collect();
         for request in requests {
-            match self.allocating.get(&request).map(|p| &p.alloc) {
+            match self.transfers.allocating.get(&request).map(|p| &p.alloc) {
                 Some(PendingAlloc::Single { .. }) => self.worker_allocated(
                     request,
                     (0, None),
@@ -1546,9 +1522,10 @@ impl Server {
     /// Whether worker `id` is a worker of its deployment's current head, of an epoch the
     /// deployment holds: only such a worker reaches its deployment's sessions and host regions.
     pub(super) fn current(&self, id: ClientId) -> bool {
-        self.ledger.proc(id).is_some_and(|process| {
+        self.store.ledger.proc(id).is_some_and(|process| {
             process.claim > 0
                 && self
+                    .store
                     .ledger
                     .deployment(process.identity.deployment)
                     .is_some_and(|entry| {
