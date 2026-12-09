@@ -6,8 +6,10 @@ use std::fmt::Display;
 use crate::dtype::{DType, DeviceLocation};
 use crate::layout::{Layout, Shape};
 
-/// Crate-internal sealing trait for [`Context`].
-pub(crate) trait Sealed {}
+mod sealed {
+    /// Sealing supertrait for [`super::Context`].
+    pub trait Sealed {}
+}
 
 #[derive(Debug, Clone)]
 pub struct MatMulUnexpectedStriding {
@@ -216,14 +218,13 @@ macro_rules! bail {
     };
 }
 
-impl<T, E> Sealed for std::result::Result<T, E> where E: std::error::Error {}
-impl<T> Sealed for Option<T> {}
+impl<T, E> sealed::Sealed for std::result::Result<T, E> where E: std::error::Error {}
+impl<T> sealed::Sealed for Option<T> {}
 
 /// Attach more context to an error.
 ///
 /// Inspired by `anyhow::Context`.
-#[allow(private_bounds)]
-pub trait Context<T, E>: Sealed {
+pub trait Context<T, E>: sealed::Sealed {
     /// Wrap the error value with additional context.
     fn context<C>(self, context: C) -> std::result::Result<T, Error>
     where

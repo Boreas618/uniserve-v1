@@ -2,7 +2,7 @@
 //! for as long as it exists, and a launch over memory no lease covers is refused while a capture
 //! is in progress.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![cfg(test)]
 
 use std::sync::{Arc, Weak};
 

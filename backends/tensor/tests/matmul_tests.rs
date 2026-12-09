@@ -2,6 +2,8 @@
 
 #[macro_use]
 mod common;
+#[path = "common/sample.rs"]
+mod sample;
 
 use tensor::{DType, Device, IndexOp, Result, Tensor};
 
@@ -85,8 +87,8 @@ fn matmul_16bit_floats_accumulate_in_f32(device: &Device) -> Result<()> {
 }
 
 fn broadcast_matmul(device: &Device) -> Result<()> {
-    let lhs = common::sample(1, (3, 1, 4, 5), device)?;
-    let rhs = common::sample(2, (6, 5, 2), device)?;
+    let lhs = sample::sample(1, (3, 1, 4, 5), device)?;
+    let rhs = sample::sample(2, (6, 5, 2), device)?;
     let out = lhs.broadcast_matmul(&rhs)?;
     assert_eq!(out.dims(), &[3, 6, 4, 2]);
     for idx1 in 0..3 {
@@ -108,8 +110,8 @@ fn broadcast_matmul(device: &Device) -> Result<()> {
 // per-batch loop.
 fn broadcast_matmul_stride_zero_lhs(device: &Device) -> Result<()> {
     for (b, m, n, k) in [(32, 32, 32, 32), (3, 1, 2, 5), (4, 2, 3, 1), (2, 5, 1, 3)] {
-        let lhs = common::sample(3, (1, m, k), device)?;
-        let rhs = common::sample(4, (b, k, n), device)?;
+        let lhs = sample::sample(3, (1, m, k), device)?;
+        let rhs = sample::sample(4, (b, k, n), device)?;
 
         let out = lhs.broadcast_as((b, m, k))?.matmul(&rhs)?;
         assert_eq!(out.dims(), &[b, m, n]);
@@ -197,12 +199,12 @@ fn zero_matmul_device_validation(device: &Device) -> Result<()> {
 // single 2D matmul instead of copying the rhs. Check the folded path against the per-batch
 // products it stands for, contiguous lhs (folded) and non-contiguous lhs (fallback) alike.
 fn broadcast_matmul_rank2_rhs(device: &Device) -> Result<()> {
-    let rhs = common::sample(5, (5, 2), device)?;
+    let rhs = sample::sample(5, (5, 2), device)?;
     for lhs in [
-        common::sample(6, (3, 4, 5), device)?,
-        common::sample(7, (3, 6, 4, 5), device)?,
-        common::sample(8, (1, 1, 5), device)?,
-        common::sample(9, (3, 5, 4), device)?.transpose(1, 2)?,
+        sample::sample(6, (3, 4, 5), device)?,
+        sample::sample(7, (3, 6, 4, 5), device)?,
+        sample::sample(8, (1, 1, 5), device)?,
+        sample::sample(9, (3, 5, 4), device)?.transpose(1, 2)?,
     ] {
         let out = lhs.broadcast_matmul(&rhs)?;
         let mut dims = lhs.dims().to_vec();

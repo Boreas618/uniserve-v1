@@ -6,6 +6,27 @@ mod common;
 use anyhow::Result;
 use tensor::{Device, IndexOp, Tensor};
 
+fn to_vec0_round(t: &Tensor, digits: i32) -> Result<f32> {
+    let b = 10f32.powi(digits);
+    Ok(f32::round(t.to_scalar::<f32>()? * b) / b)
+}
+
+fn to_vec1_round(t: &Tensor, digits: i32) -> Result<Vec<f32>> {
+    let b = 10f32.powi(digits);
+    Ok(t.to_vec1::<f32>()?
+        .iter()
+        .map(|v| f32::round(v * b) / b)
+        .collect())
+}
+
+fn to_vec2_round(t: &Tensor, digits: i32) -> Result<Vec<Vec<f32>>> {
+    let b = 10f32.powi(digits);
+    Ok(t.to_vec2::<f32>()?
+        .iter()
+        .map(|row| row.iter().map(|v| f32::round(v * b) / b).collect())
+        .collect())
+}
+
 /* This test is based on the following script.
 import torch
 torch.manual_seed(4242)
@@ -48,14 +69,14 @@ fn conv1d(dev: &Device) -> Result<()> {
     let res = t.conv1d(&w, 0, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 2, 3]);
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
         [2.6357, -1.3336, 4.1393, -1.1784, 3.5675, 0.5069]
     );
     let res = t.conv1d(&w, /*padding*/ 1, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 2, 5]);
     // Same as pytorch default padding: use zeros.
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
         [
             2.4509, 2.6357, -1.3336, 4.1393, 0.5657, 1.8091, -1.1784, 3.5675, 0.5069, 3.3352
         ]
@@ -67,11 +88,11 @@ fn conv1d(dev: &Device) -> Result<()> {
     assert_eq!(res.dims(), [3, 2, 5]);
     // Same as pytorch default padding: use zeros.
     assert_eq!(
-        common::to_vec1_round(&res.i(0)?.flatten_all()?, 4)?,
+        to_vec1_round(&res.i(0)?.flatten_all()?, 4)?,
         [0., 0., 0., 0., 0., 0., 0., 0., 0., 0.]
     );
     assert_eq!(
-        common::to_vec1_round(&res.i(1)?.flatten_all()?, 4)?,
+        to_vec1_round(&res.i(1)?.flatten_all()?, 4)?,
         [
             2.4509, 2.6357, -1.3336, 4.1393, 0.5657, 1.8091, -1.1784, 3.5675, 0.5069, 3.3352
         ]
@@ -83,7 +104,7 @@ fn conv1d(dev: &Device) -> Result<()> {
         let res = t.conv_transpose1d(&w, 0, 0, 1, 1, 1)?;
         assert_eq!(res.dims(), [1, 2, 7]);
         assert_eq!(
-            common::to_vec1_round(&res.flatten_all()?, 4)?,
+            to_vec1_round(&res.flatten_all()?, 4)?,
             [
                 0.0699, -1.2899, 8.3018, 5.5873, 2.4572, -2.6143, -0.0706, 1.8765, 4.8318, 1.1538,
                 4.7076, -5.9745, -0.8276, 1.621
@@ -92,7 +113,7 @@ fn conv1d(dev: &Device) -> Result<()> {
         let res = t.conv_transpose1d(&w, 0, 0, 1, 1, 2)?;
         assert_eq!(res.dims(), [1, 4, 7]);
         assert_eq!(
-            common::to_vec2_round(&res.squeeze(0)?, 4)?,
+            to_vec2_round(&res.squeeze(0)?, 4)?,
             [
                 [-1.5596, -1.8099, 2.0407, 4.8764, -0.1743, -0.735, -0.7819],
                 [0.7816, 3.8152, -0.5926, 2.2515, -5.1844, -0.3157, 1.4721],
@@ -109,14 +130,11 @@ fn conv1d_small(dev: &Device) -> Result<()> {
     let w = Tensor::new(&[1f32, 0., 0.], dev)?.reshape((1, 1, 3))?;
     let res = t.conv1d(&w, 0, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 1, 2]);
-    assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
-        [0.4056, -0.8689]
-    );
+    assert_eq!(to_vec1_round(&res.flatten_all()?, 4)?, [0.4056, -0.8689]);
     let res = t.conv1d(&w, /*padding*/ 1, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 1, 4]);
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
         [0.0, 0.4056, -0.8689, -0.0773],
     );
     Ok(())
@@ -180,7 +198,7 @@ fn conv2d(dev: &Device) -> Result<()> {
     let res = t.conv2d(&w, 0, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 2, 3, 3]);
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
         [
             -4.2812, 2.0923, 5.2187, 7.5184, 0.752, -14.9426, 10.0087, 4.391, 0.2918, 1.6715,
             10.389, 3.6023, -4.2808, 0.2672, 5.3646, -5.2023, -2.1955, -9.4075
@@ -192,13 +210,13 @@ fn conv2d(dev: &Device) -> Result<()> {
     };
     assert_eq!(res.dims(), [3, 2, 3, 3]);
     assert_eq!(
-        common::to_vec1_round(&res.i(0)?.flatten_all()?, 4)?,
+        to_vec1_round(&res.i(0)?.flatten_all()?, 4)?,
         [
             0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.
         ]
     );
     assert_eq!(
-        common::to_vec1_round(&res.i(1)?.flatten_all()?, 4)?,
+        to_vec1_round(&res.i(1)?.flatten_all()?, 4)?,
         [
             -4.2812, 2.0923, 5.2187, 7.5184, 0.752, -14.9426, 10.0087, 4.391, 0.2918, 1.6715,
             10.389, 3.6023, -4.2808, 0.2672, 5.3646, -5.2023, -2.1955, -9.4075
@@ -208,10 +226,7 @@ fn conv2d(dev: &Device) -> Result<()> {
     // Dilations.
     let res = t.conv2d(&w, 0, 1, 2, 1)?;
     assert_eq!(res.dims(), [1, 2, 1, 1]);
-    assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
-        [2.45, -2.3504],
-    );
+    assert_eq!(to_vec1_round(&res.flatten_all()?, 4)?, [2.45, -2.3504],);
 
     Ok(())
 }
@@ -251,7 +266,7 @@ fn conv2d_small(dev: &Device) -> Result<()> {
     let res = t.conv2d(&w, 0, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 1, 3, 3]);
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
         [
             0.164, -0.0111, -0.1742, 2.6437, -2.0268, 1.1823, 3.2855, -1.0324, 0.2539
         ]
@@ -259,7 +274,7 @@ fn conv2d_small(dev: &Device) -> Result<()> {
     let res = t.conv2d(&w, 2, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 1, 7, 7]);
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
         [
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.1640,
             -0.0111, -0.1742, 0.0, 0.0, 0.0, 0.0, 2.6437, -2.0268, 1.1823, 0.0, 0.0, 0.0, 0.0,
@@ -282,7 +297,7 @@ fn conv2d_smaller(dev: &Device) -> Result<()> {
     let w = w.reshape((1, 1, 3, 3))?;
     let res = t.conv2d(&w, 0, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 1, 1, 1]);
-    assert_eq!(common::to_vec1_round(&res.flatten_all()?, 4)?, [-0.6197]);
+    assert_eq!(to_vec1_round(&res.flatten_all()?, 4)?, [-0.6197]);
     Ok(())
 }
 
@@ -311,7 +326,7 @@ fn conv2d_non_square(dev: &Device) -> Result<()> {
     let res = t.conv2d(&w, 0, 1, 1, 1)?;
     assert_eq!(res.dims(), [1, 1, 4, 2]);
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
         [
             0.2312, 5.2238, 2.3772, 1.9076, 2.0256, -0.5776, -1.6028, -1.467
         ]
@@ -370,17 +385,17 @@ fn conv2d_sum_of_squares(dev: &Device) -> Result<()> {
     )?;
     let res = t.conv2d(&w, 0, 1, 1, 1)?;
     let loss = res.sqr()?.sum_all()?;
-    assert_eq!(common::to_vec0_round(&loss, 2)?, 741.12f32);
+    assert_eq!(to_vec0_round(&loss, 2)?, 741.12f32);
 
     // Same as before but with stride.
     let res = t.conv2d(&w, 0, 2, 1, 1)?;
     let loss = res.sqr()?.sum_all()?;
-    assert_eq!(common::to_vec0_round(&loss, 2)?, 277.16f32);
+    assert_eq!(to_vec0_round(&loss, 2)?, 277.16f32);
 
     // Replicate the issue from https://github.com/huggingface/candle/issues/1212
     let res = t.i((.., .., 0..4, 0..4))?.conv2d(&w, 0, 2, 1, 1)?;
     let loss = res.sqr()?.sum_all()?;
-    assert_eq!(common::to_vec0_round(&loss, 2)?, 21.12f32);
+    assert_eq!(to_vec0_round(&loss, 2)?, 21.12f32);
 
     Ok(())
 }
@@ -475,8 +490,8 @@ fn conv2d_noncontiguous_kernel(dev: &Device) -> Result<()> {
 
     assert_eq!(res.dims(), [1, 3, 2, 2]);
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
-        common::to_vec1_round(&res_ref.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res_ref.flatten_all()?, 4)?,
     );
     Ok(())
 }
@@ -499,8 +514,8 @@ fn conv1d_noncontiguous_kernel(dev: &Device) -> Result<()> {
 
     assert_eq!(res.dims(), [1, 3, 4]);
     assert_eq!(
-        common::to_vec1_round(&res.flatten_all()?, 4)?,
-        common::to_vec1_round(&res_ref.flatten_all()?, 4)?,
+        to_vec1_round(&res.flatten_all()?, 4)?,
+        to_vec1_round(&res_ref.flatten_all()?, 4)?,
     );
     Ok(())
 }

@@ -412,12 +412,7 @@ fn debug_on_backend_tensor_does_not_read_device_memory() -> Result<()> {
         fn copy2d(
             &self,
             _dst: &mut dyn BackendStorage,
-            _d1: usize,
-            _d2: usize,
-            _src_stride1: usize,
-            _dst_stride1: usize,
-            _src_offset: usize,
-            _dst_offset: usize,
+            _copy: tensor::backend::Copy2d,
         ) -> Result<()> {
             unreachable!()
         }
