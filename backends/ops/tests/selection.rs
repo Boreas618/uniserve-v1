@@ -13,6 +13,10 @@ fn record(root: &std::path::Path, module: &str, problem: &[u8]) -> PathBuf {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test creates and reads temporary kernel-selection root files"
+)]
 fn a_root_carries_choices_between_processes() {
     let base = std::env::temp_dir().join(format!("hlse-selections-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
