@@ -678,11 +678,12 @@ mod tests {
         exposed
     }
 
-    /// Once an engine ended, every series its reports wrote leaves `/metrics`, gauges and counters
-    /// alike, as a gone Prometheus target's series do; the series of another replica's engine stay,
-    /// and so does a series of the same replica that its next engine wrote after the ended engine's
-    /// last report. A replacement's first report brings its replica's series back, its counters
-    /// counting from that report.
+    /// Once an engine ended while another replica still serves, every gauge series its reports
+    /// wrote leaves `/metrics` (keeping the surviving replica's gauges intact), while monotonic
+    /// counters stay cumulative across live replica/topology changes (`DP4 -> TP4`, `DEP4 -> DP4`,
+    /// or replica relaunch) so deployment-wide counter sums never step backward. A replacement's
+    /// reports continue its replica's counters monotonically from the carried baseline, and once
+    /// the final engine in the deployment ends, every gauge and counter leaves `/metrics`.
     #[test]
     fn an_ended_engines_series_leave_the_exposition() {
         let origin = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
@@ -726,7 +727,10 @@ mod tests {
         let running = "hlse_scheduler_running_requests";
         let admitted = "hlse_scheduler_admitted_requests_total";
         assert_eq!(exposed(&recorder, running), [("0".to_owned(), 3.0)]);
-        assert_eq!(exposed(&recorder, admitted), [("0".to_owned(), 2.0)]);
+        assert_eq!(
+            exposed(&recorder, admitted),
+            [("0".to_owned(), 2.0), ("1".to_owned(), 2.0)]
+        );
         // Replica 0's device tier and its empty host tier.
         assert_eq!(
             exposed(&recorder, "hlse_kv_cache_used_pages"),
@@ -734,7 +738,8 @@ mod tests {
         );
 
         // Replica 1's next engine reports, and then the engine it replaced on another relaunch
-        // ends after its own last report: the next engine's series stand.
+        // ends after its own last report: gauges follow the live engine while counters continue
+        // monotonically from the carried baseline (2.0 + 2.0 + 2.0 = 6.0).
         let relaunched = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
         let replaced = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
         tick(3);
@@ -749,8 +754,17 @@ mod tests {
         );
         assert_eq!(
             exposed(&recorder, admitted),
-            [("0".to_owned(), 2.0), ("1".to_owned(), 4.0)]
+            [("0".to_owned(), 2.0), ("1".to_owned(), 6.0)]
         );
+
+        // Once the remaining surviving engines end, every gauge and monotonic counter leaves
+        // `/metrics` cleanly while the store keeps their history.
+        tick(6);
+        first(Stats::Ended);
+        relaunched(Stats::Ended);
+        assert!(exposed(&recorder, running).is_empty());
+        assert!(exposed(&recorder, admitted).is_empty());
+        assert!(exposed(&recorder, "hlse_kv_cache_used_pages").is_empty());
     }
 
     #[test]
