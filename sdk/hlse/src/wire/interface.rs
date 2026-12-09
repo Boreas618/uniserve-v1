@@ -150,14 +150,17 @@ fn decode_reply<R: DeserializeOwned>(reply: &[u8]) -> Result<R> {
 /// Per-instance registration table backing wasm32 interface dispatch with bounded integer indices
 /// instead of raw pointers crossing the Wasm ABI.
 ///
-/// Each slot holds `Option<Handler>` inside `RefCell<Vec<Option<Handler>>>`. Dispatch moves the
-/// handler out of its slot and drops the table borrow before invoking it, then puts it back on
-/// return — zero `unsafe`, re-entrant calls into distinct entries work freely, same-entry
-/// re-entrancy fails cleanly instead of aliasing `&mut`, and a Wasm `unreachable` trap (which
-/// skips stack `Drop`s under `panic = "abort"`) never poisons the table's `RefCell` borrow flag.
+/// Each entry lives in its own heap-allocated `Pin<Box<UnsafeCell<Handler>>>` so growing the table
+/// never moves an active entry, and the table's `RefCell` borrow is released before invoking the
+/// handler. Under wasm32 `panic = "abort"`, a Wasm trap (such as a refused `base::tensor_dtype`
+/// panic) unwinds straight to the host without running guest stack `Drop`s or post-call restore
+/// code — so neither holding a `RefCell` guard nor `Option::take`-removing the slot can survive a
+/// trap in a reused built-in instance. Non-reentrancy for the same `(origin, entry)` is enforced
+/// on the host stack (`StoreState::calls` in `backends/registry`), which always unwinds on traps.
 #[cfg(target_arch = "wasm32")]
 mod table {
-    use std::cell::RefCell;
+    use std::cell::{RefCell, UnsafeCell};
+    use std::pin::Pin;
 
     use super::Interface;
     use crate::{abi, base};
@@ -165,7 +168,7 @@ mod table {
     type Handler = Box<dyn FnMut(u32, &[u8]) -> Vec<u8>>;
 
     thread_local! {
-        static REGISTRATIONS: RefCell<Vec<Option<Handler>>> =
+        static REGISTRATIONS: RefCell<Vec<Pin<Box<UnsafeCell<Handler>>>>> =
             const { RefCell::new(Vec::new()) };
     }
 
@@ -181,7 +184,7 @@ mod table {
         let entry = REGISTRATIONS.with(|table| {
             let mut slots = table.borrow_mut();
             let index = slots.len();
-            slots.push(Some(handler));
+            slots.push(Box::pin(UnsafeCell::new(handler)));
             index
         });
         base::register(I::NAME, key, entry, trampoline);
@@ -194,21 +197,19 @@ mod table {
     }
 
     fn dispatch(entry: usize, method: u32, input: &[u8]) -> Vec<u8> {
-        let taken =
-            REGISTRATIONS.with(|table| table.borrow_mut().get_mut(entry).and_then(Option::take));
-        let Some(mut handler) = taken else {
+        let ptr = REGISTRATIONS.with(|table| table.borrow().get(entry).map(|slot| slot.get()));
+        let Some(ptr) = ptr else {
             return abi::encode(&Err::<(), String>(format!(
-                "unknown or unavailable interface registration {entry}"
+                "unknown interface registration {entry}"
             )))
             .unwrap_or_default();
         };
-        let reply = handler(method, input);
-        REGISTRATIONS.with(|table| {
-            if let Some(slot) = table.borrow_mut().get_mut(entry) {
-                *slot = Some(handler);
-            }
-        });
-        reply
+        // SAFETY: `entry` was bounds-checked against `REGISTRATIONS`, each slot is heap-pinned in
+        // its own `Pin<Box<UnsafeCell<Handler>>>` for the lifetime of the Wasm instance (so table
+        // growth never moves it and traps never delete or poison it), the Wasm instance runs
+        // single-threaded, and the host's `StoreState::calls` stack rejects same-entry re-entrancy.
+        let handler = unsafe { &mut *ptr };
+        handler(method, input)
     }
 }
 

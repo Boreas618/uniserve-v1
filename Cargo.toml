@@ -393,7 +393,7 @@ reason = "performs device and host-memory outputs itself (allocates, copies, lau
 
 [[workspace.metadata.rules.pending.unsafe]]
 crates = ["hlse"]
-reason = "the guest half of the module boundary: the imports and exports of `abi.rs`, `base.rs` and `entropy.rs`, and the remaining raw handle bridges in `kernel.rs` and `runtime/processor.rs`"
+reason = "the guest half of the module boundary: the imports and exports of `abi.rs`, `base.rs` and `entropy.rs`, the trap-safe per-instance dispatch table in `wire/interface.rs`, and the remaining raw handle bridges in `kernel.rs` and `runtime/processor.rs`"
 
 [[workspace.metadata.rules.pending.unsafe]]
 crates = ["ops"]
