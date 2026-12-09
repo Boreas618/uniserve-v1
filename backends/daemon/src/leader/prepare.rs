@@ -289,7 +289,10 @@ fn resolve_through(
     mut download: Option<download::Client>,
 ) -> anyhow::Result<Checkpoints> {
     let model = resolve_one(
-        (config.model.as_deref(), config.model_dir.as_deref()),
+        (
+            config.checkpoint.model.as_deref(),
+            config.checkpoint.model_dir.as_deref(),
+        ),
         locks.model.as_deref(),
         &mut download,
         cancel,
@@ -298,7 +301,10 @@ fn resolve_through(
     let root = RootFile::of(&model.directory)
         .with_context(|| format!("reading the format of `{}`", crate::config::model(config)))?;
     let adapter = resolve_one(
-        (config.lora.as_deref(), config.lora_dir.as_deref()),
+        (
+            config.checkpoint.lora.as_deref(),
+            config.checkpoint.lora_dir.as_deref(),
+        ),
         locks.adapter.as_deref(),
         &mut download,
         cancel,
@@ -306,7 +312,7 @@ fn resolve_through(
 
     // A drafter released as a checkpoint of its own is a transformers checkpoint: the engines
     // open its shard set and `config.json` as the model's `drafter` component.
-    let speculative = &config.speculative_config;
+    let speculative = &config.engine.speculative;
     let drafter = resolve_one(
         (
             speculative.model.as_deref(),
@@ -681,7 +687,7 @@ mod tests {
         .unwrap();
         let recorder = Recorder::new(store, 1);
         let observer = Arc::new(Observer::new(crate::updates::observe::span(
-            &Config::default().update_config,
+            &Config::default().service.update,
         )));
         let report = |running: u64, kv_pages: u64| Stats::Scheduler {
             epoch: 1,
@@ -818,10 +824,9 @@ mod tests {
 
     /// A configuration serving the checkpoint directory `directory`.
     fn serving_directory(directory: &Path) -> Config {
-        Config {
-            model_dir: Some(directory.to_path_buf()),
-            ..Config::default()
-        }
+        let mut config = Config::default();
+        config.checkpoint.model_dir = Some(directory.to_path_buf());
+        config
     }
 
     const PIPELINE_INDEX: &str = r#"{"_class_name": "MiniMaxH3ModularPipeline"}"#;
@@ -871,7 +876,7 @@ mod tests {
 
         let chat = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
         let mut config = serving_directory(chat.path());
-        config.video_config.max_seconds = Some(5.0);
+        config.checkpoint.video.max_seconds = Some(5.0);
         let checkpoints = resolve_through(&config, &Locks::default(), None, None).unwrap();
         assert_eq!(checkpoints.kind(), ModelKind::Chat);
         let engine = prepare_engine(&config, &stated, &checkpoints, media_installed).unwrap();
@@ -937,11 +942,9 @@ mod tests {
             )
         };
         let (model, lora, base) = publish_all(first);
-        let config = Config {
-            model: Some("Org/Export".to_owned()),
-            lora: Some("Org/Adapter/vsa".to_owned()),
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.checkpoint.model = Some("Org/Export".to_owned());
+        config.checkpoint.lora = Some("Org/Adapter/vsa".to_owned());
 
         let resolved = resolve_through(
             &config,
@@ -1027,8 +1030,8 @@ mod tests {
         let target = holding(&[("config.json", r#"{"architectures": ["Qwen3ForCausalLM"]}"#)]);
         let pinned = publish(hub.path(), "Org/Drafter", (first, None), &drafter_files);
         let mut config = serving_directory(target.path());
-        config.speculative_config.num_draft_tokens = 7;
-        config.speculative_config.model = Some("Org/Drafter".to_owned());
+        config.engine.speculative.num_draft_tokens = 7;
+        config.engine.speculative.model = Some("Org/Drafter".to_owned());
 
         let resolved = resolve_through(
             &config,
@@ -1064,8 +1067,8 @@ mod tests {
         assert_eq!(restored, resolved);
 
         let local = holding(&drafter_files);
-        config.speculative_config.model = None;
-        config.speculative_config.model_dir = Some(local.path().to_path_buf());
+        config.engine.speculative.model = None;
+        config.engine.speculative.model_dir = Some(local.path().to_path_buf());
         let resolved = resolve_through(&config, &Locks::default(), None, None).unwrap();
         assert!(
             resolved.locks().is_empty(),
@@ -1081,7 +1084,7 @@ mod tests {
         assert_eq!(launch.speculative.drafter(), Some(local.path()));
 
         let weights_alone = holding(&[("model.safetensors", "")]);
-        config.speculative_config.model_dir = Some(weights_alone.path().to_path_buf());
+        config.engine.speculative.model_dir = Some(weights_alone.path().to_path_buf());
         let error = resolve_through(&config, &Locks::default(), None, None).unwrap_err();
         assert!(format!("{error:#}").contains("drafter"), "{error:#}");
     }
@@ -1134,10 +1137,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (script, pid) = silent_child(directory.path());
         let client = spawn_stand_in(&script);
-        let config = Config {
-            model: Some("Org/Model".to_owned()),
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.checkpoint.model = Some("Org/Model".to_owned());
         let started = Instant::now();
         let fetched = resolve_within(
             &config,

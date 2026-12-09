@@ -170,40 +170,40 @@ impl Replica {
             )));
         }
         let running = self.hold.client().ok_or(UpdateError::NoEngine)?;
-        if current.asleep && !target.asleep {
+        if current.controls.asleep && !target.controls.asleep {
             self.wake(&running).await?;
         }
-        if current.paused != target.paused {
-            if target.paused {
+        if current.controls.paused != target.controls.paused {
+            if target.controls.paused {
                 self.pause();
             } else {
                 self.resume();
             }
         }
-        if current.moe_config.expert_order != target.moe_config.expert_order {
+        if current.engine.moe.expert_order != target.engine.moe.expert_order {
             experts::reorder(
                 self.ordinal,
                 &running,
-                &current.moe_config.expert_order,
-                &target.moe_config.expert_order,
+                &current.engine.moe.expert_order,
+                &target.engine.moe.expert_order,
                 || {
                     if let Some(served) = service::lock(&self.serving).0.as_mut() {
                         served.engine_config.moe.expert_order =
-                            target.moe_config.expert_order.clone();
+                            target.engine.moe.expert_order.clone();
                     }
                 },
             )
             .await?;
         }
-        if current.flush != target.flush {
+        if current.controls.flush != target.controls.flush {
             self.flush_cache(&running);
         }
-        if current.migration_config.max_migrations != target.migration_config.max_migrations {
-            self.set_max_migrations(target.migration_config.max_migrations);
+        if current.service.migration.max_migrations != target.service.migration.max_migrations {
+            self.set_max_migrations(target.service.migration.max_migrations);
         }
-        if current.kv_cache_config.checkpoint_interval != target.kv_cache_config.checkpoint_interval
+        if current.engine.kv_cache.checkpoint_interval != target.engine.kv_cache.checkpoint_interval
         {
-            self.set_checkpoint_interval(target.kv_cache_config.checkpoint_interval.get());
+            self.set_checkpoint_interval(target.engine.kv_cache.checkpoint_interval.get());
         }
         let shares = |config: &EngineConfig| {
             let groups: BTreeMap<String, f64> = config
@@ -248,7 +248,7 @@ impl Replica {
                 "the schedulers take the step values at their next step"
             );
         }
-        if !current.asleep && target.asleep {
+        if !current.controls.asleep && target.controls.asleep {
             self.sleep(&running).await?;
         }
         {

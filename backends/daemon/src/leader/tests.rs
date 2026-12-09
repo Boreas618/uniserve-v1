@@ -297,19 +297,17 @@ async fn a_handoff_to_a_lost_replica_continues_where_the_schedule_routes_it() {
 }
 
 fn rank_devices(ranks: std::ops::Range<u32>) -> Vec<String> {
-    let kind = crate::config::Config::default().device_config.device;
+    let kind = crate::config::Config::default().placement.device.device;
     ranks
         .map(|rank| kind.rank_device(rank).to_string())
         .collect()
 }
 
 fn deployment(tensor: usize, data: usize, experts: bool) -> proto::config::EngineConfig {
-    let mut options = crate::config::Config {
-        tensor_parallel_size: std::num::NonZeroUsize::new(tensor).unwrap(),
-        data_parallel_size: std::num::NonZeroUsize::new(data).unwrap(),
-        ..Default::default()
-    };
-    options.moe_config.expert_parallel = experts;
+    let mut options = crate::config::Config::default();
+    options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(tensor).unwrap();
+    options.placement.data_parallel_size = std::num::NonZeroUsize::new(data).unwrap();
+    options.engine.moe.expert_parallel = experts;
     crate::config::engine_config(&options).expect("the configuration resolves")
 }
 
@@ -336,12 +334,10 @@ fn independent_replicas_keep_their_assigned_tensor_parallel_ranks() {
 
 #[test]
 fn replicas_on_another_host_run_their_engine_there() {
-    let mut options = crate::config::Config {
-        data_parallel_size: std::num::NonZeroUsize::new(4).unwrap(),
-        hosts: vec!["host-1".to_owned()],
-        ..Default::default()
-    };
-    options.device_config.worker_hosts = vec!["host-2".to_owned()];
+    let mut options = crate::config::Config::default();
+    options.placement.data_parallel_size = std::num::NonZeroUsize::new(4).unwrap();
+    options.placement.hosts = vec!["host-1".to_owned()];
+    options.placement.device.worker_hosts = vec!["host-2".to_owned()];
     let config = crate::config::engine_config(&options).expect("the configuration resolves");
 
     let replicas = replica_configs(&config).unwrap();

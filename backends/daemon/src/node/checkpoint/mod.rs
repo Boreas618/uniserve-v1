@@ -740,7 +740,7 @@ pub(crate) async fn exec(
     };
     let checkpoint = LeaderCheckpoint {
         stated: stated.paths(),
-        api_key: options.server_config.api_key.clone(),
+        api_key: options.service.server.api_key.clone(),
         processes,
         instance,
         deployment,
@@ -1657,7 +1657,7 @@ async fn restore(
         (Some(change), None) => Next::Converge(change),
         (None, None) => Next::Serve,
     };
-    config.server_config.api_key = api_key;
+    config.service.server.api_key = api_key;
     let stated = Stated::from_paths(stated);
     // An older daemon image that predates `previous_build` still records each replica's engine
     // build in `served.engine_config.executable`; infer the previous build from adopted replicas
@@ -1723,14 +1723,14 @@ async fn restore(
 
     let mut replicas = restore_controls(replicas, &mut fds).or_refuse(predecessor);
     let leader_host = crate::config::leader_host(&config);
-    if network.is_some() || !config.hosts.is_empty() {
+    if network.is_some() || !config.placement.hosts.is_empty() {
         // When a single-node deployment grows to several nodes (or retries after an earlier
         // grow's rollback), the resumed leader adopts `hosts[0]` as its host identity. Rewrite
         // adopted single-node launches whose recorded host is not in `config.hosts` so
         // `serving_nodes_of` and GPU-claim reconstruction match the resumed host name without
         // touching replicas already placed on a member host.
         for (replica, _) in &mut replicas {
-            rename_single_node_launch(&mut replica.served, &config.hosts, &leader_host);
+            rename_single_node_launch(&mut replica.served, &config.placement.hosts, &leader_host);
         }
     }
     let service_fds = service_fds
@@ -1794,7 +1794,7 @@ async fn restore(
             previous: supervisor_previous,
             window,
         },
-        config.admin_config.node_lease,
+        config.service.admin.node_lease,
         network,
         adopted_launches,
     )
@@ -1904,7 +1904,7 @@ async fn bind_moved_client_listener(
     bound_at: &AdminConfig,
     config: &Config,
 ) -> anyhow::Result<Option<Listener>> {
-    let stated = &config.admin_config;
+    let stated = &config.service.admin;
     let address = |admin: &AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
     if address(bound_at) == address(stated) {
         return Ok(None);

@@ -395,7 +395,7 @@ impl Revisions {
             .with_context(|| format!("revision {number} records no built-in package snapshot"))?;
         let mut package = Package::from_files(files, source)
             .with_context(|| format!("reading revision {number}'s package"))?;
-        package.config.builtins = Some(builtins);
+        package.config.engine.builtins = Some(builtins);
         Ok((package, record))
     }
 
@@ -420,7 +420,7 @@ impl Revisions {
             self.serve_with(number, &builtins)?;
             record.builtins = Some(builtins.clone());
         }
-        package.config.builtins = Some(builtins);
+        package.config.engine.builtins = Some(builtins);
         Ok((package, record))
     }
 
@@ -459,7 +459,7 @@ impl Revisions {
             submitter: submitter.to_owned(),
             source: package.source.clone(),
             checkpoints: checkpoints.clone(),
-            builtins: package.config.builtins.clone(),
+            builtins: package.config.engine.builtins.clone(),
             hlse: super::hlse_version(),
             effect: if image {
                 Some(Effect::Daemon)
@@ -1136,7 +1136,7 @@ mod tests {
             digest: "1111111111111111".to_owned(),
             kernels: proto::config::Kernels::new(),
         };
-        first.config.builtins = Some(recorded.clone());
+        first.config.engine.builtins = Some(recorded.clone());
         let one = revisions
             .begin(
                 &first,
@@ -1150,7 +1150,7 @@ mod tests {
         revisions.converged(one, 0.1, false).unwrap();
 
         let (loaded, record) = revisions.load(one).unwrap();
-        assert_eq!(loaded.config.builtins.as_ref(), Some(&recorded));
+        assert_eq!(loaded.config.engine.builtins.as_ref(), Some(&recorded));
         assert_eq!(record.builtins.as_ref(), Some(&recorded));
     }
 
@@ -1198,7 +1198,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
         let mut first = package("model = \"m\"\n");
-        first.config.package = Some(proto::config::Package {
+        first.config.engine.package = Some(proto::config::Package {
             directory: "/srv/qwen3".to_owned(),
             digest: "1111111111111111".to_owned(),
             kernels: proto::config::Kernels::new(),
@@ -1216,12 +1216,12 @@ mod tests {
         revisions.converged(one, 0.1, false).unwrap();
 
         let mut second = first.clone();
-        second.config.package = Some(proto::config::Package {
+        second.config.engine.package = Some(proto::config::Package {
             directory: "/srv/qwen3".to_owned(),
             digest: "2222222222222222".to_owned(),
             kernels: proto::config::Kernels::new(),
         });
-        second.config.builtins = Some(proto::config::Package {
+        second.config.engine.builtins = Some(proto::config::Package {
             directory: "/srv/hlse/packages/builtins".to_owned(),
             digest: "3333333333333333".to_owned(),
             kernels: proto::config::Kernels::new(),
@@ -1470,7 +1470,7 @@ mod tests {
             })
         );
         let (loaded, _) = new.load(r2).unwrap();
-        assert_eq!(loaded.config.hosts, vec!["b".to_owned()]);
+        assert_eq!(loaded.config.placement.hosts, vec!["b".to_owned()]);
 
         // Old leader removes its state directory completely (`OldEmpty`).
         old.remove_all().unwrap();

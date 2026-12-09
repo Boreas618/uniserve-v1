@@ -1022,12 +1022,11 @@ async fn an_exec_keeps_the_migrations_a_request_survived() {
         Arrival::Submitted(_) => Vec::new(),
         Arrival::TakenOver(_) => vec![migratable(MigrationCause::Transfer, 0, &[])],
     });
+    let mut config = crate::config::Config::default();
+    config.checkpoint.model = Some("sim-model".into());
+    config.service.migration.max_migrations = 1;
     let leader = crate::test_support::leader_serving(
-        crate::config::Config {
-            model: Some("sim-model".into()),
-            migration_config: crate::config::MigrationConfig { max_migrations: 1 },
-            ..crate::config::Config::default()
-        },
+        config,
         crate::config::ModelKind::Chat,
         vec![Arc::new(engine)],
     );

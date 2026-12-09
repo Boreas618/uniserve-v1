@@ -145,20 +145,21 @@ fn the_daemons_own_step_options_send_no_step_values() {
         proto::reload::changes(Some(&served), &target)
     };
     for daemon in [
-        changed(&|target| target.paused = true),
-        changed(&|target| target.asleep = true),
-        changed(&|target| target.flush = 1),
-        changed(&|target| target.served_model_name = Some("renamed".to_owned())),
+        changed(&|target| target.controls.paused = true),
+        changed(&|target| target.controls.asleep = true),
+        changed(&|target| target.controls.flush = 1),
+        changed(&|target| target.checkpoint.served_model_name = Some("renamed".to_owned())),
         changed(&|target| {
             target
+                .controls
                 .adapters
                 .insert("sql".to_owned(), "/adapters/sql".to_owned());
         }),
         changed(&|target| {
-            target.server_config.request_timeout = Some(Duration::from_secs(45));
+            target.service.server.request_timeout = Some(Duration::from_secs(45));
         }),
-        changed(&|target| target.update_config.share = 0.5),
-        changed(&|target| target.migration_config.max_migrations = 8),
+        changed(&|target| target.service.update.share = 0.5),
+        changed(&|target| target.service.migration.max_migrations = 8),
     ] {
         assert_eq!(
             Effects::of(&daemon).heaviest(),
@@ -168,14 +169,14 @@ fn the_daemons_own_step_options_send_no_step_values() {
         assert!(!tunes(&daemon), "{daemon:?}");
     }
     for engine_step in [
-        changed(&|target| target.max_num_batched_tokens = std::num::NonZeroUsize::new(4096)),
+        changed(&|target| target.engine.max_num_batched_tokens = std::num::NonZeroUsize::new(4096)),
         changed(&|target| {
-            target.scheduler_config.starvation_timeout = Duration::from_secs(45);
+            target.engine.scheduler.starvation_timeout = Duration::from_secs(45);
         }),
         changed(&|target| {
-            target.scheduler_config.schedule_fuel = std::num::NonZeroU64::new(25_000_000).unwrap();
+            target.engine.scheduler.schedule_fuel = std::num::NonZeroU64::new(25_000_000).unwrap();
         }),
-        changed(&|target| target.kv_cache_config.lease = Duration::from_secs(90)),
+        changed(&|target| target.engine.kv_cache.lease = Duration::from_secs(90)),
     ] {
         assert_eq!(
             Effects::of(&engine_step).heaviest(),
@@ -187,21 +188,22 @@ fn the_daemons_own_step_options_send_no_step_values() {
     // A token budget wider than the serving one reaches prefill tiers the serving epoch did not
     // capture: a new epoch, whose ranks capture them. A narrower one is a step value.
     let mut budgeted = served.clone();
-    budgeted.max_num_batched_tokens = std::num::NonZeroUsize::new(4096);
+    budgeted.engine.max_num_batched_tokens = std::num::NonZeroUsize::new(4096);
     for (width, effect) in [(8192, Effect::Epoch), (2048, Effect::Step)] {
         let mut target = budgeted.clone();
-        target.max_num_batched_tokens = std::num::NonZeroUsize::new(width);
+        target.engine.max_num_batched_tokens = std::num::NonZeroUsize::new(width);
         let changes = proto::reload::changes(Some(&budgeted), &target);
         assert_eq!(Effects::of(&changes).heaviest(), Some(effect), "{width}");
     }
     let mut unset = budgeted.clone();
-    unset.max_num_batched_tokens = None;
+    unset.engine.max_num_batched_tokens = None;
     let changes = proto::reload::changes(Some(&budgeted), &unset);
     assert_eq!(Effects::of(&changes).heaviest(), Some(Effect::Epoch));
 
     let order = changed(&|target| {
         target
-            .moe_config
+            .engine
+            .moe
             .expert_order
             .insert("model.layers.0.mlp".to_owned(), vec![1, 0]);
     });
@@ -289,7 +291,7 @@ async fn an_unchanged_package_converges_unchanged() {
     assert!(leader.updater().in_flight().is_none(), "no update started");
 
     let fewer = changed(&leader, |config| {
-        config.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
+        config.engine.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
     });
     let moved = apply(&leader, fewer).await;
     assert!(
@@ -310,7 +312,7 @@ async fn an_epoch_change_beside_a_busy_operations_thread_keeps_the_serving_engin
     let engine = replica.client().expect("the replica serves an engine");
 
     let fewer = changed(&leader, |config| {
-        config.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
+        config.engine.max_running_requests = std::num::NonZeroUsize::new(3).unwrap();
     });
     let moved = tokio::time::timeout(Duration::from_secs(30), apply(&leader, fewer))
         .await
@@ -440,24 +442,22 @@ fn weight_peers_lists_other_serving_hosts_storage_endpoints() {
 /// `world_hosts` places the target epoch on the new host cleanly.
 #[test]
 fn explicit_worker_groups_on_another_host_defaults_engine_host() {
-    let config = Config {
-        hosts: vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()],
-        worker_groups: Some(vec![proto::config::WorkerGroupConfig {
-            id: proto::config::WorkerGroupId("engine".to_owned()),
-            role: proto::config::WorkerGroupRole::Model,
-            copies: 1,
-            ranks: (0..4)
-                .map(|gpu| proto::config::WorkerRank {
-                    host: "10.0.0.2".to_owned(),
-                    device: proto::config::RankDevice::cuda(gpu),
-                })
-                .collect(),
-            blocks: proto::config::WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, 4),
-            queue_depth: 1,
-            mem_fraction_static: None,
-        }]),
-        ..Config::default()
-    };
+    let mut config = Config::default();
+    config.placement.hosts = vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()];
+    config.placement.worker_groups = Some(vec![proto::config::WorkerGroupConfig {
+        id: proto::config::WorkerGroupId("engine".to_owned()),
+        role: proto::config::WorkerGroupRole::Model,
+        copies: 1,
+        ranks: (0..4)
+            .map(|gpu| proto::config::WorkerRank {
+                host: "10.0.0.2".to_owned(),
+                device: proto::config::RankDevice::cuda(gpu),
+            })
+            .collect(),
+        blocks: proto::config::WorkerGroupConfig::single_block(proto::config::DEFAULT_BLOCK, 4),
+        queue_depth: 1,
+        mem_fraction_static: None,
+    }]);
     let engine = crate::config::engine_config(&config).unwrap();
     assert_eq!(engine.parallel.engine_host, "10.0.0.2");
     let hosts = crate::engine::control::world_hosts(&engine).unwrap();
@@ -698,11 +698,10 @@ async fn a_tensor_degree_change_places_each_rank_on_the_gpu_holding_its_rows() {
         (8_u64, &wider[..], MODEL_BYTES / 2),
         (4, &narrower[..], MODEL_BYTES / 4),
     ] {
-        let config = Config {
-            model: Some("/models/dense".to_owned()),
-            tensor_parallel_size: std::num::NonZeroUsize::new(target as usize).unwrap(),
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.checkpoint.model = Some("/models/dense".to_owned());
+        config.placement.tensor_parallel_size =
+            std::num::NonZeroUsize::new(target as usize).unwrap();
         let mut engine = crate::config::engine_config(&config).unwrap();
         let numbered = rank_devices(&engine);
         let description = retained_description(target, held, &numbered);
@@ -753,11 +752,9 @@ async fn a_tensor_degree_change_places_each_rank_on_the_gpu_holding_its_rows() {
 /// why: no rank is placed in another order instead.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_description_refuses_the_change_naming_its_host() {
-    let config = Config {
-        model: Some("/models/dense".to_owned()),
-        tensor_parallel_size: std::num::NonZeroUsize::new(8).unwrap(),
-        ..Config::default()
-    };
+    let mut config = Config::default();
+    config.checkpoint.model = Some("/models/dense".to_owned());
+    config.placement.tensor_parallel_size = std::num::NonZeroUsize::new(8).unwrap();
     let engine = crate::config::engine_config(&config).unwrap();
     let supervision = crate::test_support::Supervision::describing(
         |_| Ok(()),
@@ -1033,14 +1030,12 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
     const REQUESTS: usize = 3;
     const BUILD: &str = "2.0.0+target";
 
-    let options = Config {
-        served_model_name: Some(crate::test_support::SERVED_MODEL.to_owned()),
-        logging_config: crate::config::LoggingConfig {
-            log_requests: false,
-            log_stats: false,
-            ..crate::config::LoggingConfig::default()
-        },
-        ..Config::default()
+    let mut options = Config::default();
+    options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
+    options.service.logging = crate::config::LoggingConfig {
+        log_requests: false,
+        log_stats: false,
+        ..crate::config::LoggingConfig::default()
     };
     let host = crate::config::leader_host(&options);
 
@@ -1092,7 +1087,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         vec![Some(Arc::new(predecessor))],
         &options,
         crate::config::ModelKind::Chat,
-        Arc::new(Observer::new(observe_span(&options.update_config))),
+        Arc::new(Observer::new(observe_span(&options.service.update))),
         crate::test_support::recorder(),
         Arc::clone(&updater),
         Arc::clone(&epochs),
@@ -1193,7 +1188,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         Arc::clone(&leader.replicas),
         Arc::clone(&leader.replicas()[0]),
         Arc::clone(&updater),
-        options.update_config.clone(),
+        options.service.update.clone(),
     );
     let mut following = tokio::spawn(async move {
         Box::pin(registry.follow_epoch(&first, &follower, 1, &update_options, epoch_target)).await;
@@ -1289,8 +1284,8 @@ async fn a_lost_engine_that_does_not_start_again_leaves_the_replica_holding() {
 #[test]
 fn a_targets_predecessor_names_the_modules_its_engines_serve() {
     let mut config = Config::default();
-    config.builtins = Some(package("b", "k"));
-    config.package = Some(proto::config::Package {
+    config.engine.builtins = Some(package("b", "k"));
+    config.engine.package = Some(proto::config::Package {
         directory: "/srv/deployments/model".to_owned(),
         digest: "m".to_owned(),
         kernels: proto::config::Kernels::new(),
@@ -1341,11 +1336,11 @@ fn a_targets_predecessor_names_the_modules_its_engines_serve() {
     let legacy_foreign = predecessor_serving(4, &config, Some(foreign_build), None, false, 0);
     assert!(legacy_foreign.abi_identity.is_empty());
 
-    config.package = None;
+    config.engine.package = None;
     let alone = predecessor_serving(4, &config, Some(&own_build), None, false, 0);
     assert_eq!((alone.package, alone.package_digest.as_str()), (None, ""));
 
-    config.builtins = None;
+    config.engine.builtins = None;
     assert!(
         predecessor_serving(4, &config, Some(&own_build), None, false, 0)
             .builtins
@@ -1370,14 +1365,12 @@ async fn run_generation_trial_rollback_scenario(
     const LAUNCH: u64 = 1;
     const BUILD: &str = "2.0.0+gen";
 
-    let options = Config {
-        served_model_name: Some(crate::test_support::SERVED_MODEL.to_owned()),
-        logging_config: crate::config::LoggingConfig {
-            log_requests: false,
-            log_stats: false,
-            ..crate::config::LoggingConfig::default()
-        },
-        ..Config::default()
+    let mut options = Config::default();
+    options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
+    options.service.logging = crate::config::LoggingConfig {
+        log_requests: false,
+        log_stats: false,
+        ..crate::config::LoggingConfig::default()
     };
     let host = crate::config::leader_host(&options);
     let epochs = Arc::new(crate::epoch::Epochs::default());
@@ -1456,7 +1449,7 @@ async fn run_generation_trial_rollback_scenario(
         vec![Some(Arc::new(client))],
         &options,
         crate::config::ModelKind::Chat,
-        Arc::new(Observer::new(observe_span(&options.update_config))),
+        Arc::new(Observer::new(observe_span(&options.service.update))),
         crate::test_support::recorder(),
         Arc::clone(&updater),
         Arc::clone(&epochs),
@@ -1531,7 +1524,7 @@ async fn run_generation_trial_rollback_scenario(
 
     let replica = Arc::clone(&leader.replicas()[0]);
     let follower = Arc::clone(&updater);
-    let update_opts = options.update_config.clone();
+    let update_opts = options.service.update.clone();
     let mut following = tokio::spawn(async move {
         replica
             .follow_generation(&follower, number, &update_opts, target, 2, Built::default())
@@ -1732,10 +1725,8 @@ async fn soft_fault_generation_trial_rollback_terminates_emitted_streams_and_res
 async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unset() {
     use proto::replay::{ReplayBatch, ReplayKind, ReplayRow};
 
-    let options = Config {
-        served_model_name: Some(crate::test_support::SERVED_MODEL.to_owned()),
-        ..Config::default()
-    };
+    let mut options = Config::default();
+    options.checkpoint.served_model_name = Some(crate::test_support::SERVED_MODEL.to_owned());
     let epochs = Arc::new(crate::epoch::Epochs::default());
     let (_engines, link) =
         crate::test_support::Engines::link(testkit::process::Refusals::default());
@@ -1751,7 +1742,7 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
         vec![None],
         &options,
         crate::config::ModelKind::Chat,
-        Arc::new(Observer::new(observe_span(&options.update_config))),
+        Arc::new(Observer::new(observe_span(&options.service.update))),
         crate::test_support::recorder(),
         updater,
         epochs,

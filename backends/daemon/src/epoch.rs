@@ -378,10 +378,8 @@ mod tests {
     #[test]
     fn a_change_of_the_models_files_is_an_epoch_change() {
         let serving = Epoch::of(Config::default()).expect("the configuration resolves");
-        let other = Config {
-            model: Some("org/other-model".to_owned()),
-            ..Default::default()
-        };
+        let mut other = Config::default();
+        other.checkpoint.model = Some("org/other-model".to_owned());
         assert_eq!(
             change(
                 &serving,
@@ -474,13 +472,11 @@ mod tests {
     /// launch's step values state them as the deployment does.
     #[test]
     fn the_steps_budget_is_a_step_value() {
-        let mut config = Config {
-            max_num_batched_tokens: NonZeroUsize::new(4096),
-            ..Default::default()
-        };
-        config.scheduler_config.chunked_prefill_size = NonZeroUsize::new(1024);
-        config.scheduler_config.max_batch = NonZeroUsize::new(16).unwrap();
-        config.scheduler_config.max_queued_requests = NonZeroUsize::new(8);
+        let mut config = Config::default();
+        config.engine.max_num_batched_tokens = NonZeroUsize::new(4096);
+        config.engine.scheduler.chunked_prefill_size = NonZeroUsize::new(1024);
+        config.engine.scheduler.max_batch = NonZeroUsize::new(16).unwrap();
+        config.engine.scheduler.max_queued_requests = NonZeroUsize::new(8);
         let tuning = proto::config::Tuning::of(
             &crate::config::engine_config(&config).expect("the configuration resolves"),
             5,
@@ -516,47 +512,47 @@ mod tests {
         // The daemon's own options: a `Host` change.
         let host_daemon: Vec<Case> =
             vec![("logging_config.log_requests", |config: &mut Config| {
-                config.logging_config.log_requests = true
+                config.service.logging.log_requests = true
             })];
         // The values that build an engine: an `Epoch` change.
         let epoch: Vec<Case> = vec![
             ("max_running_requests", |config: &mut Config| {
-                config.max_running_requests = NonZeroUsize::new(4).unwrap()
+                config.engine.max_running_requests = NonZeroUsize::new(4).unwrap()
             }),
             ("max_model_len", |config: &mut Config| {
-                config.max_model_len = Some(NonZeroU32::new(2048).unwrap())
+                config.checkpoint.max_model_len = Some(NonZeroU32::new(2048).unwrap())
             }),
             // Every processor reads the chat options as it opens.
             ("chat_config", |config: &mut Config| {
-                config.chat_config.template = Some(proto::config::ChatTemplateSource::Inline(
+                config.checkpoint.chat.template = Some(proto::config::ChatTemplateSource::Inline(
                     "{{messages}}".to_owned(),
                 ))
             }),
             // A larger share is divided by a new epoch's ranks.
             ("mem_fraction_static", |config: &mut Config| {
-                config.mem_fraction_static = 0.9
+                config.engine.mem_fraction_static = 0.9
             }),
             ("lora", |config: &mut Config| {
-                config.lora = Some("org/adapter".to_owned())
+                config.checkpoint.lora = Some("org/adapter".to_owned())
             }),
             // The device arena is mapped when an epoch opens.
             ("kv_cache_config.arena_bytes", |config: &mut Config| {
-                config.kv_cache_config.arena_bytes = std::num::NonZeroU64::new(8 << 30)
+                config.engine.kv_cache.arena_bytes = std::num::NonZeroU64::new(8 << 30)
             }),
             ("kv_cache_config.write_protection", |config: &mut Config| {
-                config.kv_cache_config.write_protection = proto::config::WriteProtection::Off
+                config.engine.kv_cache.write_protection = proto::config::WriteProtection::Off
             }),
             // A process subscribes to CUPTI for its counters only as it starts.
             ("profiling_config.counters", |config: &mut Config| {
-                config.profiling_config.counters = false
+                config.diagnostics.profiling.counters = false
             }),
             // A process checks its device interface from its first device operation on.
             ("worker_config.device_check", |config: &mut Config| {
-                config.worker_config.device_check = true
+                config.engine.worker.device_check = true
             }),
             // The processor's options size the requests an engine profiles at its start.
             ("mm_processor_kwargs", |config: &mut Config| {
-                config.mm_processor_kwargs.insert(
+                config.checkpoint.mm_processor_kwargs.insert(
                     "enlarge_references".to_owned(),
                     serde_json::Value::from(true),
                 );
@@ -566,14 +562,14 @@ mod tests {
         let package: Vec<Case> = vec![
             // The options the graphs are captured with.
             ("max_logprobs", |config: &mut Config| {
-                config.max_logprobs = 5
+                config.engine.max_logprobs = 5
             }),
             (
                 "speculative_config.num_draft_tokens",
-                |config: &mut Config| config.speculative_config.num_draft_tokens = 4,
+                |config: &mut Config| config.engine.speculative.num_draft_tokens = 4,
             ),
             ("cuda_graph_config", |config: &mut Config| {
-                config.cuda_graph_config.decode_batch_sizes = Some(vec![
+                config.engine.cuda_graph.decode_batch_sizes = Some(vec![
                     NonZeroU32::new(1).unwrap(),
                     NonZeroU32::new(4).unwrap(),
                 ])
@@ -585,124 +581,124 @@ mod tests {
             (
                 "scheduler_config.chunked_prefill_size",
                 |config: &mut Config| {
-                    config.scheduler_config.chunked_prefill_size = NonZeroUsize::new(2048)
+                    config.engine.scheduler.chunked_prefill_size = NonZeroUsize::new(2048)
                 },
             ),
             ("scheduler_config.max_batch", |config: &mut Config| {
-                config.scheduler_config.max_batch = NonZeroUsize::new(8).unwrap()
+                config.engine.scheduler.max_batch = NonZeroUsize::new(8).unwrap()
             }),
             (
                 "scheduler_config.max_queued_requests",
                 |config: &mut Config| {
-                    config.scheduler_config.max_queued_requests = NonZeroUsize::new(8)
+                    config.engine.scheduler.max_queued_requests = NonZeroUsize::new(8)
                 },
             ),
             ("scheduler_config.schedule_fuel", |config: &mut Config| {
-                config.scheduler_config.schedule_fuel =
+                config.engine.scheduler.schedule_fuel =
                     std::num::NonZeroU64::new(50_000_000).unwrap()
             }),
             (
                 "scheduler_config.starvation_timeout",
                 |config: &mut Config| {
-                    config.scheduler_config.starvation_timeout = std::time::Duration::from_secs(15)
+                    config.engine.scheduler.starvation_timeout = std::time::Duration::from_secs(15)
                 },
             ),
             (
                 "scheduler_config.prefetch_min_tokens",
-                |config: &mut Config| config.scheduler_config.prefetch_min_tokens = 512,
+                |config: &mut Config| config.engine.scheduler.prefetch_min_tokens = 512,
             ),
             ("max_num_batched_tokens", |config: &mut Config| {
-                config.max_num_batched_tokens = NonZeroUsize::new(4096)
+                config.engine.max_num_batched_tokens = NonZeroUsize::new(4096)
             }),
             // What every main process reads beside its batches, and what the next start of a
             // process reads: no option of these sizes a storage or shapes a graph.
             ("worker_config.watchdog_timeout", |config: &mut Config| {
-                config.worker_config.watchdog_timeout = std::time::Duration::from_secs(60)
+                config.engine.worker.watchdog_timeout = std::time::Duration::from_secs(60)
             }),
             ("worker_config.join_timeout", |config: &mut Config| {
-                config.worker_config.join_timeout = std::time::Duration::from_secs(60)
+                config.engine.worker.join_timeout = std::time::Duration::from_secs(60)
             }),
             ("sanitizer_config.enabled", |config: &mut Config| {
-                config.sanitizer_config.enabled = false
+                config.diagnostics.sanitizer.enabled = false
             }),
             ("sanitizer_config.timeout", |config: &mut Config| {
-                config.sanitizer_config.timeout = std::time::Duration::from_secs(60)
+                config.diagnostics.sanitizer.timeout = std::time::Duration::from_secs(60)
             }),
             ("sanitizer_config.memory_limit", |config: &mut Config| {
-                config.sanitizer_config.memory_limit = 1 << 30
+                config.diagnostics.sanitizer.memory_limit = 1 << 30
             }),
             ("sanitizer_config.replay_tokens", |config: &mut Config| {
-                config.sanitizer_config.replay_tokens = proto::config::positive(4096)
+                config.diagnostics.sanitizer.replay_tokens = proto::config::positive(4096)
             }),
             ("sanitizer_config.tolerance", |config: &mut Config| {
-                config.sanitizer_config.tolerance = 3.0
+                config.diagnostics.sanitizer.tolerance = 3.0
             }),
             ("worker_config.report_period", |config: &mut Config| {
-                config.worker_config.report_period = std::time::Duration::from_millis(250)
+                config.engine.worker.report_period = std::time::Duration::from_millis(250)
             }),
             ("worker_config.copy_budget", |config: &mut Config| {
-                config.worker_config.copy_budget = 64 << 20
+                config.engine.worker.copy_budget = 64 << 20
             }),
             ("device_config.queue_depth", |config: &mut Config| {
-                config.device_config.queue_depth = NonZeroUsize::new(4).unwrap()
+                config.placement.device.queue_depth = NonZeroUsize::new(4).unwrap()
             }),
             ("profiling_config.nvtx_ranges", |config: &mut Config| {
-                config.profiling_config.nvtx_ranges = true
+                config.diagnostics.profiling.nvtx_ranges = true
             }),
             ("profiling_config.kernel_records", |config: &mut Config| {
-                config.profiling_config.kernel_records =
+                config.diagnostics.profiling.kernel_records =
                     Some(std::path::PathBuf::from("/var/tmp/kernel-records"))
             }),
             // KV cache scheduling policies read per step.
             (
                 "kv_cache_config.boundary_interval",
                 |config: &mut Config| {
-                    config.kv_cache_config.boundary_interval = NonZeroU32::new(32).unwrap()
+                    config.engine.kv_cache.boundary_interval = NonZeroU32::new(32).unwrap()
                 },
             ),
             (
                 "kv_cache_config.checkpoint_interval",
                 |config: &mut Config| {
-                    config.kv_cache_config.checkpoint_interval = NonZeroU32::new(128).unwrap()
+                    config.engine.kv_cache.checkpoint_interval = NonZeroU32::new(128).unwrap()
                 },
             ),
             (
                 "kv_cache_config.prefetch_timeout_base",
                 |config: &mut Config| {
-                    config.kv_cache_config.prefetch_timeout_base =
+                    config.engine.kv_cache.prefetch_timeout_base =
                         std::time::Duration::from_millis(500)
                 },
             ),
             (
                 "kv_cache_config.prefetch_timeout_per_ki_token",
                 |config: &mut Config| {
-                    config.kv_cache_config.prefetch_timeout_per_ki_token =
+                    config.engine.kv_cache.prefetch_timeout_per_ki_token =
                         std::time::Duration::from_millis(100)
                 },
             ),
             ("kv_cache_config.lease", |config: &mut Config| {
-                config.kv_cache_config.lease = std::time::Duration::from_secs(10)
+                config.engine.kv_cache.lease = std::time::Duration::from_secs(10)
             }),
             // Switched off, a capability the epoch laid out storage for goes unused.
             ("kv_cache_config.prefix_caching", |config: &mut Config| {
-                config.kv_cache_config.prefix_caching = false
+                config.engine.kv_cache.prefix_caching = false
             }),
             ("kv_cache_config.host_tier", |config: &mut Config| {
-                config.kv_cache_config.host_tier = false
+                config.engine.kv_cache.host_tier = false
             }),
             // A smaller share of the GPUs is given back by the serving engines' caches.
             ("mem_fraction_static", |config: &mut Config| {
-                config.mem_fraction_static = 0.5
+                config.engine.mem_fraction_static = 0.5
             }),
             // Daemon-local policies read live on the next request or update.
             ("server_config.request_id_headers", |config: &mut Config| {
-                config.server_config.request_id_headers = true
+                config.service.server.request_id_headers = true
             }),
             ("update_config", |config: &mut Config| {
-                config.update_config.transfer_slowdown = Some(0.25)
+                config.service.update.transfer_slowdown = Some(0.25)
             }),
             ("migration_config.max_migrations", |config: &mut Config| {
-                config.migration_config.max_migrations = 8
+                config.service.migration.max_migrations = 8
             }),
         ];
 
@@ -760,7 +756,7 @@ mod tests {
         // none and between two counts.
         let drafting = |drafts: u32| {
             let mut config = Config::default();
-            config.speculative_config.num_draft_tokens = drafts;
+            config.engine.speculative.num_draft_tokens = drafts;
             Epoch::of(config).expect("the configuration resolves")
         };
         assert_eq!(change(&drafting(2), &drafting(4)), Change::Generation);
@@ -769,7 +765,7 @@ mod tests {
         // the drafts' drafter is: another one is a generation as well.
         let separate = |directory: &str| {
             let mut config = drafting(2).config;
-            config.speculative_config.model_dir = Some(directory.into());
+            config.engine.speculative.model_dir = Some(directory.into());
             Epoch::of(config).expect("the configuration resolves")
         };
         assert_eq!(change(&drafting(2), &separate("/a")), Change::Generation);
@@ -777,8 +773,8 @@ mod tests {
         assert!(!drafting(2).engine.requires_epoch(&separate("/a").engine));
         // Switched on, the capability needs the storage a new epoch lays out.
         let mut uncached = Config::default();
-        uncached.kv_cache_config.prefix_caching = false;
-        uncached.kv_cache_config.host_tier = false;
+        uncached.engine.kv_cache.prefix_caching = false;
+        uncached.engine.kv_cache.host_tier = false;
         let uncached = Epoch::of(uncached).expect("the configuration resolves");
         assert_eq!(change(&uncached, &base), Change::Epoch, "switching on");
         for (what, edit) in &package {

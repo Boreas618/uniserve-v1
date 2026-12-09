@@ -5,13 +5,11 @@ use crate::config::Config;
 /// deployment's ranks name them, with the interfaces the leader states and none it does not.
 #[test]
 fn a_launch_places_the_process_on_the_engine_hosts_devices() {
-    let mut options = Config {
-        model: Some("model".to_owned()),
-        hosts: vec!["host-0".to_owned()],
-        tensor_parallel_size: std::num::NonZeroUsize::new(2).unwrap(),
-        ..Default::default()
-    };
-    options.device_config.devices = vec![6, 7];
+    let mut options = Config::default();
+    options.checkpoint.model = Some("model".to_owned());
+    options.placement.hosts = vec!["host-0".to_owned()];
+    options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(2).unwrap();
+    options.placement.device.devices = vec![6, 7];
     let args = EngineArgs::new(
         crate::config::engine_config(&options).expect("the configuration resolves"),
     );
@@ -40,13 +38,11 @@ fn a_launch_places_the_process_on_the_engine_hosts_devices() {
 /// host's first and holding rank 0, each with its own run of the group's ranks.
 #[test]
 fn a_group_over_two_hosts_is_one_process_per_host() {
-    let mut options = Config {
-        model: Some("model".to_owned()),
-        hosts: vec!["host-0".to_owned()],
-        tensor_parallel_size: std::num::NonZeroUsize::new(4).unwrap(),
-        ..Default::default()
-    };
-    options.device_config.worker_hosts = vec!["host-1".to_owned()];
+    let mut options = Config::default();
+    options.checkpoint.model = Some("model".to_owned());
+    options.placement.hosts = vec!["host-0".to_owned()];
+    options.placement.tensor_parallel_size = std::num::NonZeroUsize::new(4).unwrap();
+    options.placement.device.worker_hosts = vec!["host-1".to_owned()];
     let config = crate::config::engine_config(&options).expect("the configuration resolves");
     let hosts = world_hosts(&config).expect("the hosts of the group");
     assert_eq!(
@@ -96,11 +92,9 @@ fn group(
 fn two_host_launches(
     groups: Vec<proto::config::WorkerGroupConfig>,
 ) -> Vec<(String, u32, Vec<u32>, u32, bool, u64)> {
-    let options = Config {
-        model: Some("model".to_owned()),
-        hosts: vec!["host-0".to_owned()],
-        ..Default::default()
-    };
+    let mut options = Config::default();
+    options.checkpoint.model = Some("model".to_owned());
+    options.placement.hosts = vec!["host-0".to_owned()];
     let mut config = crate::config::engine_config(&options).expect("the configuration resolves");
     config.parallel.worker_groups = groups;
     let args = EngineArgs::new(config);
@@ -225,13 +219,11 @@ fn a_targets_launch_states_its_generation_and_whether_it_parks() {
         "model".into(),
     )
     .unwrap();
-    let mut options = Config {
-        model: Some("model".to_owned()),
-        served_model_name: Some("model".to_owned()),
-        hosts: vec!["host-0".to_owned()],
-        ..Default::default()
-    };
-    options.device_config.devices = vec![0];
+    let mut options = Config::default();
+    options.checkpoint.model = Some("model".to_owned());
+    options.checkpoint.served_model_name = Some("model".to_owned());
+    options.placement.hosts = vec!["host-0".to_owned()];
+    options.placement.device.devices = vec![0];
     let mut args = EngineArgs::new(
         crate::config::engine_config(&options).expect("the configuration resolves"),
     );
@@ -277,14 +269,12 @@ fn every_replica_of_an_epoch_is_launched_in_its_number() {
         "model".into(),
     )
     .unwrap();
-    let mut options = Config {
-        model: Some("model".to_owned()),
-        served_model_name: Some("model".to_owned()),
-        hosts: vec!["host-0".to_owned()],
-        data_parallel_size: std::num::NonZeroUsize::new(2).unwrap(),
-        ..Default::default()
-    };
-    options.device_config.devices = vec![0, 1];
+    let mut options = Config::default();
+    options.checkpoint.model = Some("model".to_owned());
+    options.checkpoint.served_model_name = Some("model".to_owned());
+    options.placement.hosts = vec!["host-0".to_owned()];
+    options.placement.data_parallel_size = std::num::NonZeroUsize::new(2).unwrap();
+    options.placement.device.devices = vec![0, 1];
     let config = crate::config::engine_config(&options).expect("the configuration resolves");
 
     // The deployment's first epoch is numbered as its first engine is.

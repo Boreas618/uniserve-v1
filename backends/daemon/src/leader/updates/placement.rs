@@ -45,9 +45,9 @@ const DESCRIBE_BOUND: Duration =
 /// other than CUDA, or an order of CUDA devices): such ranks run where they are stated, and the
 /// leader places only ranks that state none.
 pub(super) fn states_devices(target: &Config) -> bool {
-    target.worker_groups.is_some()
-        || target.device_config.device != DeviceKind::Cuda
-        || !target.device_config.devices.is_empty()
+    target.placement.worker_groups.is_some()
+        || target.placement.device.device != DeviceKind::Cuda
+        || !target.placement.device.devices.is_empty()
 }
 
 /// The GPU each placed rank moves to: by host and the CUDA ordinal the configuration numbers
