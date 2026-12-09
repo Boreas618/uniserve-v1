@@ -997,6 +997,10 @@ mod generation_tests {
     /// Two concurrent epoch slots holding distinct `Build` and `Sources` scopes never overwrite
     /// each other when updating sources or creating generations on their own threads.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns threads to verify thread-local SourceScope isolation"
+    )]
     fn source_scopes_isolate_build_and_sources_across_concurrent_slots() {
         use std::sync::Barrier;
         use std::thread;

@@ -902,8 +902,10 @@ mod tests {
     /// validates with each host it names as the engine's, as the node of that host reads it, and places no rank
     /// on a CPU, which a node refuses: a main process serves CUDA devices.
     #[test]
-    // Walks the workspace `configs/` directory to validate every published deployment package.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test walks workspace configs/ to validate every published deployment package"
+    )]
     fn published_deployments_place() {
         let root = std::path::Path::new(crate::WORKSPACE).join("configs");
         let mut files = 0;

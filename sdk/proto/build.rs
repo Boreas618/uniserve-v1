@@ -20,8 +20,10 @@
 //! relative to the workspace root and its length, so the digest depends on
 //! neither where the tree is checked out nor how files split their bytes.
 
-// Build script reads workspace sources and invokes `cargo locate-project` at compile time.
-#![allow(clippy::disallowed_methods)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "build script reads workspace sources and invokes `cargo locate-project` at compile time"
+)]
 
 use std::io;
 use std::path::{Path, PathBuf};

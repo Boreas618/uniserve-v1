@@ -2,10 +2,11 @@
 //! processes they start.
 
 #![cfg(test)]
-// Integration tests spawn `hlse` binaries, create temporary deployment fixtures, and inspect live
-// sockets directly; production CLI code in `cli/src/` obeys the disallowed-OS-calls policy via
-// `service`.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#![expect(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    reason = "integration tests spawn hlse binaries, create temporary deployment fixtures, and probe live sockets"
+)]
 
 mod architecture;
 mod engine;

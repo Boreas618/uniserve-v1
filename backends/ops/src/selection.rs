@@ -538,6 +538,10 @@ mod tests {
 
     /// Threads that propose at once, as the ranks of one process do, all leave with one choice.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns scoped threads to verify concurrent proposal agreement"
+    )]
     fn concurrent_proposals_agree_on_one() {
         let module = "the-concurrent-module";
         let chosen: Vec<Vec<u8>> = std::thread::scope(|scope| {
