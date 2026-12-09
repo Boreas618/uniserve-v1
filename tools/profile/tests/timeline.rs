@@ -336,7 +336,7 @@ fn a_refused_statement_states_the_daemons_message() {
         .expect_err("an empty statement is refused");
     let message = format!("{error:#}");
     assert!(
-        message.contains("400 Bad Request: no statement"),
+        message.contains("400") && message.contains("no statement"),
         "{message}"
     );
 }

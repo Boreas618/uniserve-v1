@@ -1219,14 +1219,9 @@ fn the_measurement_lock_is_one_domain_with_the_launchers() {
         .append(true)
         .open(&lock)
         .expect("the lock opens");
-    // SAFETY: flock(2) on a descriptor this test owns.
-    let held = unsafe {
-        libc::flock(
-            std::os::fd::AsRawFd::as_raw_fd(&holder),
-            libc::LOCK_EX | libc::LOCK_NB,
-        )
-    };
-    assert_eq!(held, 0);
+    let held = service::try_lock_exclusive(std::os::fd::AsFd::as_fd(&holder))
+        .expect("the lock is acquired");
+    assert!(held);
     let (status, stderr) = run_point(
         &config,
         "text-standin",

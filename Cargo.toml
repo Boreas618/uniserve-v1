@@ -94,7 +94,7 @@ exclude = [
 [workspace.package]
 version = "2.0.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.99.1"
 license = "Apache-2.0"
 readme = "README.md"
 
@@ -131,7 +131,6 @@ allocators = { path = "packages/allocators" }
 chat = { path = "packages/chat" }
 accept = { path = "packages/kernels/accept" }
 builtin-kernels = { path = "packages/kernels/builtin-kernels" }
-ergo = { path = "packages/models/ergo" }
 fused-layers = { path = "packages/kernels/fused-layers" }
 qwen3 = { path = "packages/models/qwen3" }
 qwen36 = { path = "packages/models/qwen36" }
@@ -152,17 +151,14 @@ controllers = { path = "packages/controllers" }
 testkit = { path = "tests/crates/testkit" }
 nn-testing = { path = "tests/crates/nn-testing" }
 hlse-testing = { path = "tests/crates/hlse-testing" }
-mock = { path = "tests/packages/mock" }
 
 # ---- Third-party dependencies ----
 actson = "2.1.0"
 anyhow = "1.0.100"
 arc-swap = "1.9.0"
-async-trait = "0.1.89"
 axum = { version = "0.8.4", features = ["multipart"] }
 base64 = "0.22.1"
 bitflags = { version = "2.10.0", features = ["serde"] }
-blake3 = "1.8.7"
 bytemuck = "1.25.0"
 bytes = "1.11.1"
 cbindgen = { version = "=0.29.4", default-features = false }
@@ -427,12 +423,8 @@ crates = ["proto"]
 reason = "holds and writes memory files (`shared_memory.rs`, `media.rs`), and its tests read configuration files"
 
 [[workspace.metadata.rules.pending.disallowed]]
-crates = ["weights"]
-reason = "opens and reads checkpoint files (`reads`, `shards`, `checkpoint`)"
-
-[[workspace.metadata.rules.pending.disallowed]]
 crates = ["ops"]
-reason = "reads the compile cache's files and the clock (`dispatch.rs`, `context.rs`)"
+reason = "reads the clock in `StepBarrier::wait` (`base.rs`), and its tests use threads, files, and a compiler subprocess"
 
 [profile.dev]
 panic = "abort"

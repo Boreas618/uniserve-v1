@@ -12,9 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-async-trait.workspace = true
 clap.workspace = true
-hf-hub.workspace = true
 # The Hub client: listings and file downloads with connect and idle timeouts.
 reqwest.workspace = true
 serde.workspace = true
