@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::driver::{self, Handle};
-use crate::memory::vmm::VirtualRange;
 use crate::sys::cuda as sys;
 use crate::{DeviceGuard, DeviceId, Error, Function, PrimaryContext, Result, Stream, reclaim};
 
@@ -46,7 +45,7 @@ static GRAPH_DRIVER_LOCK: Mutex<()> = Mutex::new(());
 
 #[track_caller]
 fn enter_graph_op(tag: &'static str) -> impl Drop {
-    VirtualRange::enter_serialized(&GRAPH_DRIVER_LOCK, tag)
+    crate::driver_gate::enter_serialized_defer_heavy(&GRAPH_DRIVER_LOCK, tag)
 }
 
 /// What a template graph, its executable and its nodes share: the `CUgraph`,
@@ -135,10 +134,6 @@ impl Graph {
     /// to stay alive for the executable's node parameters to be updatable,
     /// which the returned value guarantees by holding it.
     pub fn instantiate(&self) -> Result<GraphExec> {
-        // Defer background warm-up/capture graph instantiation outside `GRAPH_DRIVER_LOCK` and
-        // `driver_gate` while a heavy GPU step is running on this device. Foreground serving
-        // threads (e.g. `refresh_for_replay`) hold `ForegroundServingGuard` and bypass deferral.
-        crate::driver_gate::wait_heavy_step_idle(self.core.device);
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
@@ -151,6 +146,9 @@ impl Graph {
                 "cuGraphInstantiateWithFlags",
             )?;
         }
+        // Cooperatively yield after releasing `driver_gate` and `GRAPH_DRIVER_LOCK` so bursts of
+        // background warm-up graph instantiations interleave cleanly with serving collectives.
+        std::thread::yield_now();
         Ok(GraphExec {
             core: Arc::clone(&self.core),
             raw,
@@ -197,7 +195,6 @@ impl Graph {
     /// The driver's refusal of the copy, of a node's parameters, or of a function of another
     /// context than the template's.
     pub fn with_functions(&self, functions: &[(&Function, Retarget<'_>)]) -> Result<(Self, usize)> {
-        crate::driver_gate::wait_heavy_step_idle(self.core.device);
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut raw = std::ptr::null_mut();
@@ -402,6 +399,11 @@ impl GraphExec {
         // The launch resolves the executable in the stream's context; the
         // calling thread may have none.
         let _context = stream.enter()?;
+        // Arm any pending heavy GPU step on this thread strictly AFTER lazy graph refresh /
+        // `MeasuredWindow` and strictly BEFORE `cuGraphLaunch` + `exit_collective_submit()`,
+        // closing the race where a Side-B waiter wakes on `exit_collective_submit` into a freshly
+        // launched heavy prefill.
+        crate::driver_gate::arm_pending_heavy_step();
         driver.check(
             // SAFETY: the executable is live while this value is, and the
             // stream is a live handle.
@@ -420,7 +422,6 @@ impl GraphExec {
     ///
     /// The driver's refusal, with the update's result code when it states one.
     pub fn update(&self, graph: &Graph) -> Result<()> {
-        crate::driver_gate::wait_heavy_step_idle(self.core.device);
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut info = driver::ExecUpdateInfo {

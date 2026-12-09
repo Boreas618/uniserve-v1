@@ -49,16 +49,27 @@ struct LibraryDriverOp {
 impl LibraryDriverOp {
     #[track_caller]
     fn enter(device: &Device, tag: &'static str) -> Result<Self> {
-        let serial = lock(&LIBRARY_DRIVER_LOCK);
-        let context = device.enter()?;
-        let plan = crate::driver_gate::enter_plan(tag);
-        let gate = crate::driver_gate::enter_driver_op(tag);
-        Ok(Self {
-            _gate: gate,
-            _plan: plan,
-            _context: context,
-            _serial: serial,
-        })
+        let budget = crate::driver_gate::HeavyDeferBudget::new();
+        loop {
+            budget.wait_idle();
+            let serial = lock(&LIBRARY_DRIVER_LOCK);
+            let context = device.enter()?;
+            let plan = crate::driver_gate::enter_plan(tag);
+            if let Some(gate) = crate::driver_gate::try_enter_driver_op_unless_heavy(tag, &budget) {
+                return Ok(Self {
+                    _gate: gate,
+                    _plan: plan,
+                    _context: context,
+                    _serial: serial,
+                });
+            }
+            // A heavy GPU step started on some device while we waited on `LIBRARY_DRIVER_LOCK`,
+            // `capture_plan_gate`, or Side A; drop all locks in reverse order before parking so
+            // foreground captures and collectives are never blocked.
+            drop(plan);
+            drop(context);
+            drop(serial);
+        }
     }
 }
 
@@ -89,9 +100,9 @@ impl Drop for LoadedLibrary {
             if reclaim::discarding() {
                 return Ok(());
             }
-            // Defer `cuLibraryUnload` (which implicitly syncs in-flight GPU work inside
-            // `libcuda.so`) outside `LIBRARY_DRIVER_LOCK`, `capture_plan_gate`, and `driver_gate`
-            // while a heavy GPU step is executing on `device`.
+            // Defer `cuLibraryUnload` (which implicitly syncs in-flight GPU work across contexts
+            // inside `libcuda.so`) outside `LIBRARY_DRIVER_LOCK`, `capture_plan_gate`, and
+            // `driver_gate` while any heavy GPU step is executing in this process.
             crate::driver_gate::wait_heavy_step_idle(device.id());
             if reclaim::discarding() {
                 return Ok(());
@@ -143,10 +154,6 @@ impl Library {
         code.push(0);
 
         let driver = driver::driver()?;
-        // Defer background `cuLibraryLoadData` outside `LIBRARY_DRIVER_LOCK`, `capture_plan_gate`,
-        // and `driver_gate` while a heavy GPU step is running on `device` (no-op on foreground
-        // serving threads).
-        crate::driver_gate::wait_heavy_step_idle(device.id());
         let mut raw = std::ptr::null_mut();
         {
             let _op = LibraryDriverOp::enter(device, "cuLibraryLoadData")?;
@@ -157,6 +164,9 @@ impl Library {
                 "cuLibraryLoadData",
             )?;
         }
+        // Cooperatively yield after releasing `driver_gate`, `capture_plan_gate`, and
+        // `LIBRARY_DRIVER_LOCK` so multi-module candidate loads interleave cleanly with serving.
+        std::thread::yield_now();
 
         Ok(Self {
             loaded: Arc::new(LoadedLibrary {
@@ -311,7 +321,6 @@ impl Function {
     /// shared-memory size it may be launched with.
     pub fn set_attribute(&self, attribute: FunctionAttribute, value: i32) -> Result<()> {
         let driver = driver::driver()?;
-        crate::driver_gate::wait_heavy_step_idle(self.device.id());
         let _op = LibraryDriverOp::enter(&self.device, "cuFuncSetAttribute")?;
         driver.check(
             // SAFETY: the function is live while its library is; the value is
