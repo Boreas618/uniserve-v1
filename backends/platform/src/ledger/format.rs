@@ -15,25 +15,24 @@ impl DeviceLedger {
             if id == UNTRACKED_STREAM {
                 return "untracked".to_owned();
             }
-            self.stream_handles
-                .get(id)
+            self.streams
+                .stream_handle(id)
                 .map_or_else(|| format!("#{id}"), |handle| format!("{handle:#x}"))
         };
         let range = |id: usize| -> String {
-            self.range_keys
-                .get(id)
-                .map_or_else(|| format!("#{id}"), ToString::to_string)
+            self.ranges
+                .key(id)
+                .map_or_else(|| format!("#{id}"), |key| key.to_string())
         };
         let rank = |id: usize| -> String {
-            self.rank_keys
-                .get(id)
-                .map_or_else(|| format!("#{id}"), ToString::to_string)
+            self.ranks
+                .key(id)
+                .map_or_else(|| format!("#{id}"), |key| key.to_string())
         };
         let point = |id: usize| -> String {
-            self.points
-                .iter()
-                .find(|&(_, &(model, _))| model == id)
-                .map_or_else(|| format!("#{id}"), |(point, _)| point.to_string())
+            self.streams
+                .find_point_by_model(id)
+                .map_or_else(|| format!("#{id}"), |point| point.to_string())
         };
         let lease = |id: usize| -> String {
             self.leases
@@ -42,15 +41,15 @@ impl DeviceLedger {
                 .map_or_else(|| format!("#{id}"), |(lease, _)| lease.to_string())
         };
         let unit = |id: usize| -> String {
-            self.unit_addrs.get(id).map_or_else(
+            self.tables.unit_addr(id).map_or_else(
                 || format!("#{id}"),
-                |&address| Range::Address(address).to_string(),
+                |address| Range::Address(address).to_string(),
             )
         };
         let entry = |id: usize| -> String {
-            self.entry_keys.get(id).map_or_else(
+            self.tables.entry_key(id).map_or_else(
                 || format!("#{id}"),
-                |&(handle, arena, class, slot, position)| {
+                |(handle, arena, class, slot, position)| {
                     format!(
                         "{handle:#x}/{}/{class}.{slot}.{position}",
                         Range::Address(arena)

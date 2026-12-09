@@ -25,7 +25,7 @@ use std::marker::PhantomData;
 
 use super::subscriber::{self, API_ENTER, DRIVER_DOMAIN};
 use crate::Result;
-use crate::sys::cupti::CUpti_CallbackData as CallbackData;
+use crate::sys::cupti as sys;
 
 /// The watched driver calls, by name and generated callback id. Every
 /// call here returns only once the device work it waits for completed.
@@ -115,15 +115,8 @@ impl Drop for BlockingWatch {
 }
 
 /// The dispatch's part: counts a watched call entered on a watched thread.
-///
-/// # Safety
-/// `data` is the `CUpti_CallbackData` of a driver API callback.
-unsafe fn on_driver_call(cbid: u32, data: *const CallbackData) {
-    if DEPTH.get() == 0 {
-        return;
-    }
-    // SAFETY: CUPTI passes the call's callback data, valid during the callback.
-    if unsafe { (*data).callbackSite } != API_ENTER {
+fn on_driver_call(cbid: u32, site: sys::CUpti_ApiCallbackSite) {
+    if DEPTH.get() == 0 || site != API_ENTER {
         return;
     }
     if let Some(index) = WATCHED.iter().position(|&(watched, _)| watched == cbid) {
@@ -203,6 +196,27 @@ mod tests {
     use crate::cupti::activity::StreamActivity;
     use crate::memory::copy::memset_d8;
     use crate::{DeviceAllocation, DeviceId, Stream, lock};
+
+    #[test]
+    fn on_driver_call_counts_only_watched_enter_sites_inside_scope() {
+        let sync_cbid = WATCHED
+            .iter()
+            .find(|&&(_, name)| name == "cuStreamSynchronize")
+            .map(|&(cbid, _)| cbid)
+            .expect("cuStreamSynchronize is watched");
+        let before = Calls::current();
+        on_driver_call(sync_cbid, API_ENTER);
+        assert_eq!(Calls::current(), before);
+
+        let scope = Watched::enter();
+        on_driver_call(sync_cbid, sys::CUPTI_API_EXIT);
+        assert_eq!(scope.blocking_calls(), 0);
+        on_driver_call(u32::MAX, API_ENTER);
+        assert_eq!(scope.blocking_calls(), 0);
+        on_driver_call(sync_cbid, API_ENTER);
+        assert_eq!(scope.calls(), vec![("cuStreamSynchronize", 1)]);
+        drop(scope);
+    }
 
     #[test]
     #[ignore = "requires a CUDA device"]
