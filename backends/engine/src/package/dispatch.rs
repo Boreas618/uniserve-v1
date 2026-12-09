@@ -60,7 +60,12 @@ impl Kernels {
     ///
     /// A module that does not instantiate.
     pub(crate) fn new(builtins: &Module, module: Option<&Module>) -> weights::Result<Self> {
-        let (objects, host) = super::host::tensor_objects(TensorHost::new(Files::default()));
+        let store = Arc::new(crate::stats::Store::new());
+        let (objects, host) = super::host::tensor_objects(
+            TensorHost::new(Files::default()),
+            &store,
+            Arc::new(registry::Unreachable),
+        );
         let registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
         // The instance opens no model: its one use is the kernels and answers it registers.

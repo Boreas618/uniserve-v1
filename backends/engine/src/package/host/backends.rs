@@ -222,9 +222,13 @@ impl RequestRecords for TensorHost {
 /// The device is a service every module instance of the store is lent when it starts. The
 /// checkpoint is lent to a model for the call that opens it, and lent on to a kernel of the
 /// other module that a load in that call resolves to.
-pub(crate) fn tensor_objects(host: TensorHost) -> (Objects, Arc<Mutex<TensorHost>>) {
+pub(crate) fn tensor_objects(
+    host: TensorHost,
+    store: &Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
+) -> (Objects, Arc<Mutex<TensorHost>>) {
     let host = Arc::new(Mutex::new(host));
-    let mut objects = crate::stats::objects();
+    let mut objects = store.objects(egress);
     objects.register_backend(CheckpointBackend(Arc::clone(&host)));
     objects.register_backend(TensorBackend(Arc::clone(&host)));
     objects.register_backend_service(DeviceBackend(Arc::clone(&host)), Access::Write);

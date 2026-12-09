@@ -165,12 +165,15 @@ pub(crate) fn graph_buckets_with_modules(
         expert_capacity: 0,
         expert_beside: 0,
     };
+    let store = Arc::new(crate::stats::Store::new());
     let buckets = crate::runner::policy::Policy::plan_buckets(
         (builtins_mod, package_mod),
         &[],
         (rows_bound, tokens_bound),
         &options,
         true,
+        &store,
+        Arc::new(registry::Unreachable),
     )?;
     if buckets.is_empty() {
         bail!("the deployment's runner plans no graph bucket");

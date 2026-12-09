@@ -771,7 +771,13 @@ impl ModelRunner {
         let readback = stream
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
-        let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
+        let store = Arc::new(crate::stats::Store::new());
+        let policy = Policy::new(
+            (model.builtins(), model.module().as_ref()),
+            buckets.iter(),
+            &store,
+            Arc::new(registry::Unreachable),
+        )?;
         let drafts = Self::keeps_drafts(&model, &cache)?;
         let runner = Self {
             active: Form {
@@ -804,7 +810,7 @@ impl ModelRunner {
             kept: None,
             next_model: None,
             kept_model: None,
-            store: Arc::new(crate::stats::Store::new()),
+            store,
         };
 
         // Every input tensor lies inside the block the graphs were made for.
@@ -917,6 +923,8 @@ impl ModelRunner {
             &self.active.config.buckets,
             member.capacity(),
             member.beside(),
+            &self.store,
+            Arc::new(registry::Unreachable),
         )?)?;
         self.active.policy = Arc::new(Mutex::new(Policy::new(
             (
@@ -924,6 +932,8 @@ impl ModelRunner {
                 self.active.model.module().as_ref(),
             ),
             self.active.buckets.iter(),
+            &self.store,
+            Arc::new(registry::Unreachable),
         )?));
         // A union's members meet in each step's agreement; a capture runs no exchange, and a
         // planning walk issues none, so no forward meets the members on its own.
@@ -987,6 +997,8 @@ impl ModelRunner {
                 &config.buckets,
                 member.capacity(),
                 member.beside(),
+                &self.store,
+                Arc::new(registry::Unreachable),
             )?)?;
         }
 
@@ -1038,7 +1050,12 @@ impl ModelRunner {
         // shape while it holds them.
         let state = self.shape_state(&config, device)?;
 
-        let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
+        let policy = Policy::new(
+            (model.builtins(), model.module().as_ref()),
+            buckets.iter(),
+            &self.store,
+            Arc::new(registry::Unreachable),
+        )?;
         let drafts = Self::keeps_drafts(model, &self.cache)?;
         Ok(Form {
             model: Arc::clone(model),
@@ -1500,6 +1517,8 @@ impl ModelRunner {
         let policy = Policy::new(
             (model.builtins(), model.module().as_ref()),
             self.active.buckets.iter(),
+            &self.store,
+            Arc::new(registry::Unreachable),
         )?;
         let drafts = Self::keeps_drafts(model, &self.cache)?;
         let mut shape = self.active.for_capture(Arc::clone(model), graphs);
