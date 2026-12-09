@@ -1181,9 +1181,16 @@ impl Contexts {
         // A waiting request holds no step and no cell (`req_inv`). It starts at the deepest
         // block-aligned depth every context reaches, and continues from the tails its group
         // holds inside the next block, if every context holds one. Moving `req.digests` out here
-        // avoids cloning every block digest vector right before admission drops them.
+        // avoids cloning every block digest vector right before admission drops them; a request
+        // that skips reading the prefix cache (`skip_reading_prefix_cache`, such as an imported
+        // continuation) keeps its precomputed digests until its first `Commit` so `land_filled`
+        // reuses them without re-hashing every imported block.
         let ghost orig = *self;
-        let given = self.take_given_memos(request);
+        let given = if self.reqs[request].skip_reading_prefix_cache {
+            self.empty_memos()
+        } else {
+            self.take_given_memos(request)
+        };
         let ghost pre = *self;
         let (d, reach, memos) = self.start_depth(request, given);
         let e = self.tail_end(request, d);
@@ -1191,7 +1198,9 @@ impl Contexts {
         let (mapped, live, cloned) = self.map_prefix(request, d, e, &memos);
         proof {
             lemma_admit_preserves(pre, *self, request);
-            lemma_admit_same_except_digests(orig, pre, *self, request);
+            if !orig.reqs@[request as int].skip_reading_prefix_cache {
+                lemma_admit_same_except_digests(orig, pre, *self, request);
+            }
         }
 
         let ghost mid = *self;
@@ -1363,14 +1372,18 @@ impl Contexts {
             assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
                 &&& rr < pre.reqs@.len()
                 &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
-                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& (self.reqs@[rr].state == pre.reqs@[rr].state
+                    || self.reqs@[rr].state == RequestState::Waiting
+                    || self.reqs@[rr].state == RequestState::Running)
                 &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
                 &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
                 &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
             } by {
-                assert(self.reqs@[r as int].digests.is_none());
-                assert(rr != r as int);
-                assert(self.reqs@[rr] == pre.reqs@[rr]);
+                if rr == r as int {
+                    assert(self.reqs@[rr].state == RequestState::Running);
+                } else {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
             };
             lemma_digests_frame(pre, *self);
             lemma_tail_count_same_shared(pre, *self);
@@ -2297,8 +2310,11 @@ impl Contexts {
             &mut group,
             Ghost((r as int, pre.reqs@.len() as int)),
         );
-        // The digests hashed beforehand served this admission; a later one is of another record.
-        req.digests = None;
+        // The digests hashed beforehand served this admission; a request that skipped reading
+        // the prefix cache keeps them until its first `Commit` so `land_filled` reuses them.
+        if !req.skip_reading_prefix_cache {
+            req.digests = None;
+        }
         req.state = RequestState::Running;
         req.n = e;
         self.held.set_and_swap(g, &mut group.held);
@@ -2434,14 +2450,18 @@ impl Contexts {
             assert forall|rr: int| 0 <= rr < self.reqs@.len() && (#[trigger] self.reqs@[rr]).digests.is_some() implies {
                 &&& rr < pre.reqs@.len()
                 &&& self.reqs@[rr].digests == pre.reqs@[rr].digests
-                &&& self.reqs@[rr].state == pre.reqs@[rr].state
+                &&& (self.reqs@[rr].state == pre.reqs@[rr].state
+                    || self.reqs@[rr].state == RequestState::Waiting
+                    || self.reqs@[rr].state == RequestState::Running)
                 &&& self.reqs@[rr].salt@ == pre.reqs@[rr].salt@
                 &&& self.reqs@[rr].rec@ == pre.reqs@[rr].rec@
                 &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
             } by {
-                assert(self.reqs@[r as int].digests.is_none());
-                assert(rr != r as int);
-                assert(self.reqs@[rr] == pre.reqs@[rr]);
+                if rr == r as int {
+                    assert(self.reqs@[rr].state == RequestState::Running);
+                } else {
+                    assert(self.reqs@[rr] == pre.reqs@[rr]);
+                }
             };
             lemma_digests_frame(pre, *self);
             lemma_tail_count_same_shared(pre, *self);
@@ -2502,6 +2522,7 @@ impl Contexts {
             final(req).n == old(req).n,
             spec_same_record(*final(req), *old(req)),
             final(req).steps@ == old(req).steps@,
+            final(req).digests == old(req).digests,
             Contexts::group_held_ok(final(group).held, final(group).holders@, slot.1, self.decls@.len() as int, self.num_indices as int),
             Contexts::group_unheld_ok(final(group).unheld, self.shared@[span.g as int].map_view(), final(group).held.map_view()),
             forall|d2: Key, cell: (int, int, int)|
@@ -2616,6 +2637,7 @@ impl Contexts {
                 req.n == p.n,
                 spec_same_record(*req, p),
                 req.steps@ == p.steps@,
+                req.digests == p.digests,
                 spec_req_shape(*req, nc as int, ni, b as nat),
                 req.pval@ == p.pval@,
                 forall|cc: int, k: int| 0 <= cc < c && 0 <= k < ni ==>

@@ -182,19 +182,20 @@ impl Scheduler {
         }
         let contexts = self.serving.contexts();
         let ver = contexts.version();
-        let tier_len = contexts.tier_blocks().len();
-        let mut tier_keys: HashSet<storage::Key> = HashSet::with_capacity(tier_len);
         let mut tier_overwritten_ctxs: HashSet<usize> = HashSet::new();
-        if tier_len > 0 {
-            for (digest, shared) in contexts.tier_blocks() {
-                tier_keys.insert(storage::Key(digest.0));
-                if self
-                    .arenas
-                    .contexts
-                    .get(shared.ctx)
-                    .is_some_and(|class| self.arenas.overwritten.contains(class))
+        let missing_device_overwritten: usize = overwritten_ctxs
+            .iter()
+            .filter(|&&(_, class)| self.blocks.catalogue.class_count(class) == 0)
+            .count();
+        if missing_device_overwritten > 0 && contexts.tier_blocks().len() > 0 {
+            for (_, shared) in contexts.tier_blocks() {
+                if self.arenas.contexts.get(shared.ctx).is_some_and(|class| {
+                    self.arenas.overwritten.contains(class)
+                        && self.blocks.catalogue.class_count(*class) == 0
+                }) && tier_overwritten_ctxs.insert(shared.ctx)
+                    && tier_overwritten_ctxs.len() == missing_device_overwritten
                 {
-                    tier_overwritten_ctxs.insert(shared.ctx);
+                    break;
                 }
             }
         }
@@ -228,7 +229,7 @@ impl Scheduler {
                     let exact_snap_key = storage::Key(snap.0);
                     anchors.push((exact_snap_key, exact_app_key));
                     if self.blocks.catalogue.id_of(&exact_snap_key).is_some()
-                        || tier_keys.contains(&exact_snap_key)
+                        || contexts.has_tier_block(&snap)
                     {
                         continue;
                     }
@@ -246,7 +247,7 @@ impl Scheduler {
                     };
                     let snap_key = storage::Key(snap.0);
                     if self.blocks.catalogue.id_of(&snap_key).is_some()
-                        || tier_keys.contains(&snap_key)
+                        || contexts.has_tier_block(&snap)
                     {
                         anchors.push((snap_key, storage::Key(app_digests[k - 1].0)));
                         break;
@@ -257,9 +258,10 @@ impl Scheduler {
         for (snap_key, app_key) in anchors {
             self.blocks.catalogue.anchor_snapshot(snap_key, app_key);
         }
+        let contexts = self.serving.contexts();
         self.blocks
             .catalogue
-            .prune_snapshot_anchors(|key| tier_keys.contains(key));
+            .prune_snapshot_anchors(|key| contexts.has_tier_block(&hlse_core::key::Key(key.0)));
     }
 
     /// Synchronizes shared-prefix overwritten snapshot anchors across active running requests
@@ -335,41 +337,156 @@ impl Scheduler {
         if reps.is_empty() {
             return;
         }
-        let ver = self.serving.contexts().version();
-        let decls: Vec<ContextDecl> = self.serving.contexts().decls().to_vec();
-        let max_after = decls.iter().map(|d| d.after).max().unwrap_or(0);
-        for (home, id, lo) in reps {
-            // Only hash through the deepest shared block `(lo + 1)` (+ `max_after` lookahead)
-            // rather than the entire unshared suffix of the representative's prompt.
-            let prefix_tokens = lo
-                .saturating_add(1)
-                .saturating_mul(self.arenas.block_size)
-                .saturating_add(max_after);
-            let inputs: Vec<_> = self
-                .image_inputs(id, home)
-                .into_iter()
-                .filter(|p| p.offset + p.length <= prefix_tokens)
-                .collect();
-            let Some((salt_bytes, prompt)) = self.requests.get(&id).map(|entry| {
-                let len = prefix_tokens.min(entry.prompt.len());
-                (
-                    salt(&self.key_root(home), &entry.input),
-                    entry.prompt[..len].to_vec(),
-                )
-            }) else {
-                continue;
-            };
-            if let Some(chained) = hlse_core::contexts::Chained::new(
-                salt_bytes,
-                prompt,
-                inputs,
-                self.arenas.block_size,
-                ver,
-                &decls,
-            ) {
-                self.anchor_shared_prefix_snapshots(home, &chained);
+        let overwritten_ctxs: Vec<(usize, u8)> = self
+            .arenas
+            .contexts
+            .iter()
+            .enumerate()
+            .filter_map(|(ctx, &class)| {
+                self.arenas
+                    .overwritten
+                    .contains(&class)
+                    .then_some((ctx, class))
+            })
+            .collect();
+        if overwritten_ctxs.is_empty() {
+            return;
+        }
+        let contexts = self.serving.contexts();
+        let mut tier_overwritten_ctxs: HashSet<usize> = HashSet::new();
+        let missing_device_overwritten: usize = overwritten_ctxs
+            .iter()
+            .filter(|&&(_, class)| self.blocks.catalogue.class_count(class) == 0)
+            .count();
+        if missing_device_overwritten > 0 && contexts.tier_blocks().len() > 0 {
+            for (_, shared) in contexts.tier_blocks() {
+                if self.arenas.contexts.get(shared.ctx).is_some_and(|class| {
+                    self.arenas.overwritten.contains(class)
+                        && self.blocks.catalogue.class_count(*class) == 0
+                }) && tier_overwritten_ctxs.insert(shared.ctx)
+                    && tier_overwritten_ctxs.len() == missing_device_overwritten
+                {
+                    break;
+                }
             }
         }
+        let mut anchors: Vec<(storage::Key, storage::Key)> = Vec::new();
+        let mut unslotted_reps: Vec<(usize, RequestId, usize)> = Vec::new();
+        for (home, id, lo) in reps {
+            // Derive snapshot digests directly from the request's already-maintained `Contexts`
+            // block hash chain (`req.chain[k]`) in O(1) per boundary without re-hashing prompt
+            // tokens on the scheduler thread.
+            let Some(slot) = self.serving.slot(id.0) else {
+                unslotted_reps.push((home, id, lo));
+                continue;
+            };
+            let Some(entry) = self.requests.get(&id) else {
+                continue;
+            };
+            let mut boundaries: Vec<usize> = Vec::new();
+            let mut prev_holders = 0usize;
+            for idx in 0..=lo {
+                let h = entry
+                    .binding
+                    .shared
+                    .get(&(first_appended, idx))
+                    .map_or(0, |key| {
+                        self.handoff
+                            .adopted_holders
+                            .effective_holder_count(contexts, home, key)
+                    });
+                if prev_holders >= 1 && h < prev_holders {
+                    boundaries.push(idx - 1);
+                }
+                prev_holders = h;
+                if h == 0 {
+                    break;
+                }
+            }
+            if prev_holders >= 1 {
+                boundaries.push(lo);
+            }
+            for boundary_idx in boundaries {
+                let Some(&exact_app_key) =
+                    entry.binding.shared.get(&(first_appended, boundary_idx))
+                else {
+                    continue;
+                };
+                for &(ctx, class) in &overwritten_ctxs {
+                    let exact_k = boundary_idx + 1;
+                    if let Some(snap) = contexts.snapshot_digest(slot, ctx, exact_k) {
+                        let exact_snap_key = storage::Key(snap.0);
+                        anchors.push((exact_snap_key, exact_app_key));
+                        if self.blocks.catalogue.id_of(&exact_snap_key).is_some()
+                            || contexts.has_tier_block(&snap)
+                        {
+                            continue;
+                        }
+                    }
+                    if self.blocks.catalogue.class_count(class) == 0
+                        && !tier_overwritten_ctxs.contains(&ctx)
+                    {
+                        continue;
+                    }
+                    for k in (1..=boundary_idx).rev() {
+                        let Some(snap) = contexts.snapshot_digest(slot, ctx, k) else {
+                            continue;
+                        };
+                        let snap_key = storage::Key(snap.0);
+                        if (self.blocks.catalogue.id_of(&snap_key).is_some()
+                            || contexts.has_tier_block(&snap))
+                            && let Some(&app_key) =
+                                entry.binding.shared.get(&(first_appended, k - 1))
+                        {
+                            anchors.push((snap_key, app_key));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for (snap_key, app_key) in anchors {
+            self.blocks.catalogue.anchor_snapshot(snap_key, app_key);
+        }
+        if !unslotted_reps.is_empty() {
+            let ver = self.serving.contexts().version();
+            let decls: Vec<ContextDecl> = self.serving.contexts().decls().to_vec();
+            let max_after = decls.iter().map(|d| d.after).max().unwrap_or(0);
+            for (home, id, lo) in unslotted_reps {
+                let prefix_tokens = lo
+                    .saturating_add(1)
+                    .saturating_mul(self.arenas.block_size)
+                    .saturating_add(max_after);
+                let inputs: Vec<_> = self
+                    .image_inputs(id, home)
+                    .into_iter()
+                    .filter(|p| p.offset + p.length <= prefix_tokens)
+                    .collect();
+                let Some((salt_bytes, prompt)) = self.requests.get(&id).map(|entry| {
+                    let len = prefix_tokens.min(entry.prompt.len());
+                    (
+                        salt(&self.key_root(home), &entry.input),
+                        entry.prompt[..len].to_vec(),
+                    )
+                }) else {
+                    continue;
+                };
+                if let Some(chained) = hlse_core::contexts::Chained::new(
+                    salt_bytes,
+                    prompt,
+                    inputs,
+                    self.arenas.block_size,
+                    ver,
+                    &decls,
+                ) {
+                    self.anchor_shared_prefix_snapshots(home, &chained);
+                }
+            }
+        }
+        let contexts = self.serving.contexts();
+        self.blocks
+            .catalogue
+            .prune_snapshot_anchors(|key| contexts.has_tier_block(&hlse_core::key::Key(key.0)));
     }
 
     /// Serves `request`, a warm-up request of the engine, like a request from the daemon under an
@@ -468,6 +585,9 @@ impl Scheduler {
                 })
                 .collect();
             for id in continuations {
+                if self.chains.is_hashing(id) {
+                    continue;
+                }
                 if self.enter(id, None) == Entering::Waits {
                     break;
                 }

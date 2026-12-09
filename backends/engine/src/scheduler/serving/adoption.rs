@@ -21,13 +21,14 @@
 //! lent under another key root publishes nothing it commits (`Arrival::no_write`), so no other
 //! request of this scheduler maps KV its kernels did not compute.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use hlse_core::serving::Import;
 use proto::request::RequestId;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
+use super::super::handoff::BlockRanges;
 
 /// A continuation's in-place adoption while its `Take` answers are outstanding.
 pub(in crate::scheduler) struct Adoption {
@@ -37,8 +38,8 @@ pub(in crate::scheduler) struct Adoption {
     import: Import,
     /// The `Take` requests submitted and not answered yet.
     takes: usize,
-    /// The positions the takes held, `(class, position)`.
-    taken: BTreeSet<(u8, u32)>,
+    /// The positions the takes held, as coalesced `[start, end)` ranges per class.
+    taken: BlockRanges,
     /// The blocks the takes asked for.
     named: u64,
 }
@@ -145,9 +146,10 @@ impl Scheduler {
                 );
                 continue;
             }
-            let held = already_held.and_then(|held| held.get(&class));
             if self.arenas.overwritten.contains(&class) {
-                if checkpoint > 0 && held.is_none_or(|held| !held.contains(&checkpoint)) {
+                if checkpoint > 0
+                    && already_held.is_none_or(|held| !held.contains(class, checkpoint))
+                {
                     runs.push((class, checkpoint, 1));
                 }
                 continue;
@@ -159,7 +161,7 @@ impl Scheduler {
                 first.max(u32::try_from(top.saturating_sub(window) / block).unwrap_or(u32::MAX))
             };
             if end > at {
-                runs.extend(super::precopy::lacking(held, class, at, end));
+                runs.extend(super::precopy::lacking(already_held, class, at, end));
             }
         }
 
@@ -202,7 +204,7 @@ impl Scheduler {
                 lender: (lend.session, lend.owner),
                 import,
                 takes,
-                taken: BTreeSet::new(),
+                taken: BlockRanges::default(),
                 named,
             },
         );
@@ -230,10 +232,8 @@ impl Scheduler {
             return;
         };
         if let Completion::Taken { blocks } = completion {
-            for index in 0..blocks.len() {
-                let position = at.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
-                adoption.taken.insert((class, position));
-            }
+            let count = u32::try_from(blocks.len()).unwrap_or(u32::MAX);
+            adoption.taken.insert_range(class, at, count);
         }
         adoption.takes = adoption.takes.saturating_sub(1);
         if adoption.takes == 0 {
@@ -270,9 +270,7 @@ impl Scheduler {
         self.handoff.adoptions_done.insert(owner);
         if current {
             let held = self.handoff.adopted.entry(owner).or_default();
-            for &(class, position) in &adoption.taken {
-                held.entry(class).or_default().insert(position);
-            }
+            held.merge_from(&adoption.taken);
             if !adoption.taken.is_empty() {
                 self.handoff.in_place.insert(owner, adoption.taken);
             }

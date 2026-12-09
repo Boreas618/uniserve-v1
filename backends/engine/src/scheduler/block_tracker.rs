@@ -140,6 +140,17 @@ impl PublishTable {
         self.by_owner.contains_key(&owner)
     }
 
+    /// Iterates `(class, key)` entries in still-unsettled `Publish`es that already obtained a
+    /// `Blocks` identity (`Some(Some(_))`) before `publish.learned(ids)` ran.
+    pub(super) fn unlearned_identities(&self) -> impl Iterator<Item = (u8, Key)> + '_ {
+        self.entries.values().flat_map(|publishing| {
+            publishing
+                .blocks
+                .iter()
+                .filter_map(|&(_, class, _, key, id)| id.flatten().map(|_| (class, key)))
+        })
+    }
+
     /// Whether no `Publish` has unanswered commits in flight.
     pub(super) fn is_empty(&self) -> bool {
         self.by_owner.is_empty()
@@ -302,7 +313,7 @@ pub(super) struct EvictionQueue {
 impl EvictionQueue {
     /// Drops any pending or retry eviction entries for `keys` (for example after a catalogue
     /// listing or shrink confirms the pool already dropped or freshly holds them).
-    pub(super) fn clear_retries(&mut self, keys: &HashSet<Key>) {
+    pub(super) fn clear_retries<S: std::hash::BuildHasher>(&mut self, keys: &HashSet<Key, S>) {
         if keys.is_empty()
             || (self.pending_evicts.is_empty()
                 && self.kept.is_empty()

@@ -2273,3 +2273,132 @@ fn free_slot_hint_reuses_lowest_forgotten_slot_and_skips_done() {
     assert_eq!(add(&mut m, 0, vec![15, 16]), 4);
     m.check().unwrap();
 }
+
+#[test]
+fn chained_extend_prefix_and_snapshot_digest_match_full_rehash() {
+    let decls = vec![
+        kv(),
+        ContextDecl::new("swa", Kind::Append, 4, false),
+        ContextDecl::new("content", Kind::Append, 0, true),
+        mtp(),
+        recurrent(),
+    ];
+    let block = 4usize;
+    let ver = 7usize;
+    let salt = vec![0xAB, 0xCD, 0xEF];
+    let trunk: Vec<u32> = (1..=16).collect(); // 4 full blocks
+    let mut full = trunk.clone();
+    full.extend(101..=114); // 3 more full blocks + 2 tail tokens
+
+    let trunk_chain =
+        Chained::new(salt.clone(), trunk.clone(), Vec::new(), block, ver, &decls).unwrap();
+    let extended = Chained::extend_prefix(&trunk_chain, full.clone(), ver, &decls).unwrap();
+    let direct = Chained::new(salt.clone(), full.clone(), Vec::new(), block, ver, &decls).unwrap();
+
+    assert_eq!(extended.prompt(), full.as_slice());
+    assert_eq!(extended.block_digests(), direct.block_digests());
+    for k in 1..=(full.len() / block) {
+        assert_eq!(
+            extended.snapshot_digest(ver, 4, k),
+            direct.snapshot_digest(ver, 4, k),
+            "snapshot mismatch at block boundary k={k}"
+        );
+    }
+
+    // Verify `Contexts::snapshot_digest` on a live slotted request matches `Chained::snapshot_digest`.
+    let mut m = Contexts::new(block, 64, 64, 2, decls.clone(), 1);
+    let m_ver = m.ver;
+    let r = add_chained(
+        &mut m,
+        full.clone(),
+        Chained::new(Vec::new(), full.clone(), Vec::new(), block, m_ver, &decls),
+    );
+    let _ = admit_request(&mut m, r);
+    let _ = step(&mut m, r, full.len(), vec![999]);
+    let expected =
+        Chained::new(Vec::new(), full.clone(), Vec::new(), block, m.ver, &decls).unwrap();
+    for k in 1..=(full.len() / block) {
+        assert_eq!(
+            m.snapshot_digest(r, 4, k),
+            expected.snapshot_digest(m.ver, 4, k),
+            "Contexts::snapshot_digest mismatch at k={k}"
+        );
+    }
+    m.check().unwrap();
+}
+
+#[test]
+fn skip_reading_prefix_cache_preserves_digests_through_admit_for_commit() {
+    let decls = vec![
+        kv(),
+        ContextDecl::new("swa", Kind::Append, 4, false),
+        ContextDecl::new("content", Kind::Append, 0, true),
+        recurrent(),
+    ];
+    let block = 4usize;
+    let prompt: Vec<u32> = (10..34).collect(); // 6 full blocks = 24 tokens
+
+    // Reference machine without precomputed digests.
+    let mut m_ref = Contexts::new(block, 64, 64, 2, decls.clone(), 1);
+    let r_ref = match take(
+        &mut m_ref,
+        Input::AddRequest {
+            home: 0,
+            prompt: prompt.clone(),
+            inputs: Vec::new(),
+            salt: vec![1, 2, 3],
+            skip_reading_prefix_cache: true,
+            no_write: false,
+            chain: None,
+        },
+    )
+    .as_slice()
+    {
+        [Output::Added { request }] => *request,
+        other => panic!("unexpected AddRequest output: {other:?}"),
+    };
+    let _ = take(&mut m_ref, Input::Admit { request: r_ref });
+    let ref_landed = step(&mut m_ref, r_ref, prompt.len(), vec![77]);
+
+    // Machine with precomputed `Chained` and `skip_reading_prefix_cache = true`:
+    // digests survive `Admit` for `Commit` memo reuse and clear once `Commit` runs.
+    let mut m_memo = Contexts::new(block, 64, 64, 2, decls.clone(), 1);
+    let chain = Chained::new(
+        vec![1, 2, 3],
+        prompt.clone(),
+        Vec::new(),
+        block,
+        m_memo.ver,
+        &decls,
+    );
+    let r_memo = match take(
+        &mut m_memo,
+        Input::AddRequest {
+            home: 0,
+            prompt: prompt.clone(),
+            inputs: Vec::new(),
+            salt: vec![1, 2, 3],
+            skip_reading_prefix_cache: true,
+            no_write: false,
+            chain,
+        },
+    )
+    .as_slice()
+    {
+        [Output::Added { request }] => *request,
+        other => panic!("unexpected AddRequest output: {other:?}"),
+    };
+    assert!(m_memo.requests()[r_memo].digests.is_some());
+    let _ = take(&mut m_memo, Input::Admit { request: r_memo });
+    assert!(
+        m_memo.requests()[r_memo].digests.is_some(),
+        "skip_reading_prefix_cache Admit must preserve precomputed digests for Commit"
+    );
+    let memo_landed = step(&mut m_memo, r_memo, prompt.len(), vec![77]);
+    assert!(
+        m_memo.requests()[r_memo].digests.is_none(),
+        "Commit must clear req.digests after consuming them"
+    );
+    assert_eq!(memo_landed.published, ref_landed.published);
+    m_memo.check().unwrap();
+}

@@ -50,9 +50,15 @@ pub(super) struct HashJob {
     pub(super) decls: Arc<[ContextDecl]>,
 }
 
+/// Unit of background work executed on the [`Chains`] hashing thread pool.
+enum QueueItem {
+    Prompt(Job),
+    Task(Box<dyn FnOnce() + Send + 'static>),
+}
+
 /// The chains of the waiting requests, hashed or under way.
 pub(super) struct Chains {
-    jobs: Option<crossbeam_channel::Sender<Job>>,
+    jobs: Option<crossbeam_channel::Sender<QueueItem>>,
     threads: Vec<JoinHandle<()>>,
     /// Coalescing wakeup pinged whenever any background hash completes so the scheduler loop
     /// never blocks waiting on `recv()`.
@@ -99,7 +105,7 @@ impl Chains {
     /// other threads leave ([`threads`]).
     pub(super) fn start(&mut self, threads: NonZeroUsize) {
         self.stop();
-        let (jobs, queue) = crossbeam_channel::unbounded::<Job>();
+        let (jobs, queue) = crossbeam_channel::unbounded::<QueueItem>();
         let mut handles = Vec::with_capacity(threads.get());
         for index in 0..threads.get() {
             let queue = queue.clone();
@@ -107,21 +113,29 @@ impl Chains {
             let started = std::thread::Builder::new()
                 .name(format!("chains-{index}"))
                 .spawn(move || {
-                    for job in queue {
-                        if job.cancelled.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        let chain = Chained::new(
-                            job.salt,
-                            job.prompt,
-                            Vec::new(),
-                            job.block_size,
-                            job.version,
-                            &job.decls,
-                        );
-                        // A request that ended before its admission left no receiver.
-                        if job.done.send(chain).is_ok() {
-                            let _ = ready.try_send(());
+                    for item in queue {
+                        match item {
+                            QueueItem::Prompt(job) => {
+                                if job.cancelled.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                let chain = Chained::new(
+                                    job.salt,
+                                    job.prompt,
+                                    Vec::new(),
+                                    job.block_size,
+                                    job.version,
+                                    &job.decls,
+                                );
+                                // A request that ended before its admission left no receiver.
+                                if job.done.send(chain).is_ok() {
+                                    let _ = ready.try_send(());
+                                }
+                            }
+                            QueueItem::Task(work) => {
+                                work();
+                                let _ = ready.try_send(());
+                            }
                         }
                     }
                 });
@@ -174,11 +188,28 @@ impl Chains {
             done,
         };
         // Threads that ended leave the arrival to hash its record itself.
-        if jobs.send(job).is_ok()
+        if jobs.send(QueueItem::Prompt(job)).is_ok()
             && let Some(Entry::InFlight { cancelled: old, .. }) =
                 self.pending.insert(id, Entry::InFlight { cancelled, rx })
         {
             old.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Runs `work` on the background hashing pool and pings [`Self::ready`] upon completion.
+    /// Returns `Some(work)` synchronously when no background hashing threads are running (such as
+    /// in single-threaded unit tests), letting the caller execute it inline.
+    pub(super) fn spawn_task(
+        &self,
+        work: Box<dyn FnOnce() + Send + 'static>,
+    ) -> Option<Box<dyn FnOnce() + Send + 'static>> {
+        let Some(jobs) = &self.jobs else {
+            return Some(work);
+        };
+        match jobs.send(QueueItem::Task(work)) {
+            Ok(()) => None,
+            Err(crossbeam_channel::SendError(QueueItem::Task(work))) => Some(work),
+            Err(crossbeam_channel::SendError(QueueItem::Prompt(_))) => None,
         }
     }
 

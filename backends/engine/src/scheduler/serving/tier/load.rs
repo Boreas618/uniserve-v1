@@ -190,7 +190,7 @@ impl Scheduler {
 
     /// Room returned to the pool (an eviction, a release, a detach or an arena's resize): the
     /// blocks whose loads found none are asked again.
-    pub(in crate::scheduler::serving) fn load_room(&mut self) {
+    pub(in crate::scheduler) fn load_room(&mut self) {
         let mut loads = Vec::new();
         for loading in &mut self.tier.loading {
             for index in std::mem::take(&mut loading.short) {
