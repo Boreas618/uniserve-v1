@@ -24,10 +24,12 @@ pub mod config;
 pub mod layer;
 mod model;
 pub mod mtp;
+pub mod processor;
 
 pub use config::{Config, LayerType, TextConfig};
 pub use layer::DecoderLayer;
 pub use model::{Qwen4Exp, Qwen4ExpState};
+pub use processor::Qwen4ExpProcessor;
 
 use hlse::register;
 
@@ -36,5 +38,5 @@ pub const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
 
 /// Registers the model and its processors for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    register::model::with_processor::<Qwen4Exp, qwen3_vl::QwenProcessor<Qwen4Exp>>(ARCHITECTURE);
+    register::model::with_processor::<Qwen4Exp, Qwen4ExpProcessor>(ARCHITECTURE);
 }
