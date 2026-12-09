@@ -160,6 +160,7 @@ impl Server {
     pub(crate) fn trace_hello(&mut self, id: ClientId) {
         self.traced(|server| {
             let role = server
+                .connections
                 .clients
                 .get(&id)
                 .and_then(|client| client.role.as_ref());
@@ -189,8 +190,8 @@ impl Server {
     /// Server's process and its tasks, and whether a switchover is under way.
     fn trace_state(&self) -> Value {
         json!({
-            "ledger": ledger_image(self.ledger.image()),
-            "names": serde_json::to_value(&self.names).unwrap_or(Value::Null),
+            "ledger": ledger_image(self.store.ledger.image()),
+            "names": serde_json::to_value(&self.store.names).unwrap_or(Value::Null),
             // The Transfer Server's process is up from its hello until it is reaped.
             "transfer": {
                 "up": self.transfers.process.pid().is_some() && self.transfers.process.has_connected(),
@@ -211,7 +212,7 @@ impl Server {
                 let hex: String = key.0.iter().map(|byte| format!("{byte:02x}")).collect();
                 let at = at
                     .as_ref()
-                    .map(|location| match self.names.find_location(location) {
+                    .map(|location| match self.store.names.find_location(location) {
                         Some(id) => json!(id),
                         // A location the server has not seen holds no copy.
                         None => json!("unknown"),

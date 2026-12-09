@@ -312,6 +312,9 @@ pub(crate) struct Sessions {
     /// Bounded cache of verified 1-block handoff copy templates avoiding repeated full
     /// `Manifest::compute` solves across concurrent imports of the same layout pair.
     import_templates: arena::TemplateCache,
+    /// In-flight helper threads reading another host's retained weights (`Request::PeerWeights`)
+    /// that will deliver `Notice::PeerWeights` via [`Self::notifier`].
+    peer_weights: usize,
 }
 
 /// One rank's part of a host region: the storage that holds it, its bytes
@@ -650,7 +653,23 @@ impl Sessions {
             transports: settings.handoff_transports.clone(),
             secrets: Secrets::default(),
             import_templates: arena::TemplateCache::new(),
+            peer_weights: 0,
         })
+    }
+
+    /// Records a newly spawned `peer-weights` helper thread delivering via [`Self::notifier`].
+    pub(super) fn note_peer_weights_started(&mut self) {
+        self.peer_weights += 1;
+    }
+
+    /// Records completion of one `peer-weights` helper thread.
+    pub(super) fn note_peer_weights_finished(&mut self) {
+        self.peer_weights = self.peer_weights.saturating_sub(1);
+    }
+
+    /// Whether no `peer-weights` helper threads are currently in flight.
+    pub(super) fn peer_weights_idle(&self) -> bool {
+        self.peer_weights == 0
     }
 
     /// The current mutation version of `places`, tracked by a handover's pre-copy phase.

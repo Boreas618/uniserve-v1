@@ -3,9 +3,9 @@
 //!
 //! [`Storage::serve`] binds the deployment's storage socket in its runtime directory, with its
 //! TCP endpoint for other hosts when the settings name one, publishes the readiness record
-//! beside the socket, and serves on a thread of its own until it is stopped or handed over to a
-//! successor process ([`Handle::hand_to`], `super::succession`); [`Storage::take`] serves a
-//! server a predecessor process hands over. The server runs its children from the process's own
+//! beside the socket, and serves on a thread of its own until it is stopped or switched over to a
+//! successor process ([`Handle::switch_to`], `super::succession`); [`Storage::take`] serves a
+//! server restored from a predecessor process. The server runs its children from the process's own
 //! executable image ([`crate::child`]): with connector settings the Mooncake connector, and
 //! always its Transfer Server, each started again when it ends.
 
@@ -228,8 +228,8 @@ impl Storage {
         self.record.settings.restarts(settings)
     }
 
-    /// A handle of the running server that asks it for a handover from any thread
-    /// ([`Handle::hand_to`]) while this owner keeps serving.
+    /// A handle of the running server that asks it for a switchover from any thread
+    /// ([`Handle::switch_to`]) while this owner keeps serving.
     pub fn handle(&self) -> Handle {
         Handle {
             control: Arc::clone(&self.control),
@@ -308,10 +308,10 @@ impl Server {
         let mut host = BTreeMap::<Retainer, u64>::new();
         let mut counted = BTreeSet::<(StorageId, Retainer)>::new();
         let mut tensors = Vec::new();
-        for ((key, location), tensor) in self.ledger.list_tensors() {
+        for ((key, location), tensor) in self.store.ledger.list_tensors() {
             let (Some(storage), Some(location)) = (
-                self.ledger.storage(tensor.storage),
-                self.names.location(*location),
+                self.store.ledger.storage(tensor.storage),
+                self.store.names.location(*location),
             ) else {
                 continue;
             };
@@ -320,7 +320,7 @@ impl Server {
                 .iter()
                 .filter_map(|(_, scope, epoch)| {
                     Some(Retainer {
-                        scope: self.names.scope(*scope)?.clone(),
+                        scope: self.store.names.scope(*scope)?.clone(),
                         epoch: *epoch,
                     })
                 })
@@ -356,7 +356,7 @@ impl Server {
                 access: sharing_of(tensor.access),
                 writer: tensor
                     .writer
-                    .and_then(|writer| self.peers.get(&writer).map(|(pid, _)| *pid)),
+                    .and_then(|writer| self.connections.peers.get(&writer).map(|(pid, _)| *pid)),
                 publisher: tensor.publisher.1,
                 private: self.private_epoch(tensor.publisher.0, tensor.publisher.1),
             });
@@ -392,11 +392,12 @@ impl Server {
             // The deployments a head claimed: the ledger knows a deployment from a worker's
             // hello on, and records a claim's head only while it is connected.
             deployments: self
+                .store
                 .ledger
                 .list_deployments()
                 .filter(|(_, entry)| entry.claim > 0)
                 .map(|(deployment, entry)| DeploymentListing {
-                    deployment: self.names.deployment(*deployment).to_owned(),
+                    deployment: self.store.names.deployment(*deployment).to_owned(),
                     head_connected: entry.head.is_some(),
                 })
                 .collect(),

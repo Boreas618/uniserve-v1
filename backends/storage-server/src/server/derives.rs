@@ -105,6 +105,7 @@ impl Server {
         location: hlse_core::device_storage::LocationId,
     ) -> u64 {
         let gran = self
+            .store
             .names
             .gpu(location)
             .map_or(1, |gpu| self.gpu_granularity(gpu));
@@ -239,7 +240,7 @@ impl Server {
             });
             match &span.source {
                 Region::Tensor { key, at: Some(at) } => {
-                    sources[target].insert((*key, self.names.location_id(*at)?));
+                    sources[target].insert((*key, self.store.names.location_id(*at)?));
                 }
                 Region::Remote { region, .. } if matches!(**region, Region::Tensor { .. }) => {}
                 _ => {
@@ -276,23 +277,23 @@ impl Server {
             let Location::Device { gpu } = location else {
                 continue;
             };
-            let loc = self.names.location_id(*location)?;
+            let loc = self.store.names.location_id(*location)?;
             let gran = self.gpu_granularity(*gpu);
             let aligned = tensor.bytes.max(1).next_multiple_of(gran);
             let entry = per_gpu_bytes.entry(loc).or_insert(0);
             *entry = entry.saturating_add(aligned);
         }
         let owner = hlse_core::device_storage::WindowOwner::Proc(id);
-        let caller_dep_epoch = self.proc_dep_epoch(id);
+        let caller = self.proc_caller(id);
         for (&loc, &needed_bytes) in &per_gpu_bytes {
-            let shortfall = self.compute_shortfall(caller_dep_epoch, loc, needed_bytes, true, None);
+            let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
             let must_queue = Some(loc) != dequeued_from && self.must_queue_on(loc, owner);
             if (shortfall > 0 || must_queue)
                 && Some(loc) != dequeued_from
                 && let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
-                    caller_dep_epoch,
+                    caller,
                     loc,
                     (needed_bytes, true),
                     super::reclaim::Waiter::Derive {
@@ -313,7 +314,7 @@ impl Server {
         self.derives.next += 1;
         let mut targets: Vec<(Region, Derive)> = Vec::with_capacity(tensors.len());
         for ((location, tensor), sources) in tensors.iter().zip(sources) {
-            let location_id = self.names.location_id(*location)?;
+            let location_id = self.store.names.location_id(*location)?;
             let input = Input::Derive {
                 proc_id: id,
                 key: tensor.key,
@@ -357,7 +358,7 @@ impl Server {
                 && let Some(held) = self.try_enqueue_admission(
                     (id, request),
                     owner,
-                    caller_dep_epoch,
+                    caller,
                     location_id,
                     (needed_bytes, true),
                     super::reclaim::Waiter::Derive {
@@ -394,7 +395,7 @@ impl Server {
             else {
                 continue;
             };
-            self.events.push((
+            self.connections.push_event(
                 transfer_server,
                 Event::Allocate {
                     request: derive.storage(),
@@ -402,7 +403,7 @@ impl Server {
                     bytes: derive.bytes(),
                 },
                 Vec::new(),
-            ));
+            );
             self.derives.allocating.insert(derive.storage(), tag);
         }
         self.derives.active.insert(
@@ -455,7 +456,7 @@ impl Server {
             .targets
             .iter()
             .find(|(_, derive)| derive.storage() == storage)
-            .and_then(|(_, derive)| self.names.gpu(derive.location()));
+            .and_then(|(_, derive)| self.store.names.gpu(derive.location()));
         match (failure, descriptor, gpu) {
             (None, Some(descriptor), Some(gpu)) => {
                 let record = StorageRecord {
@@ -540,8 +541,7 @@ impl Server {
             .submit_for(
                 super::transfers::Owner::Derive { number: tag },
                 &deployment,
-                &spans,
-                &rounds,
+                (&spans, &rounds),
                 Priority::Background,
                 None,
                 &targets,
@@ -581,7 +581,7 @@ impl Server {
             self.end_derive(tag, failure);
             return;
         }
-        if !self.clients.contains_key(&deriving.client) {
+        if !self.connections.clients.contains_key(&deriving.client) {
             self.end_derive(
                 tag,
                 Some("the worker disconnected during derivation".to_owned()),
