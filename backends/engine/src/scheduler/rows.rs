@@ -37,7 +37,7 @@ use crate::batch::{
     ValidationResult,
 };
 
-use super::entry::ImageBlock;
+use super::images::ImageBlock;
 use super::{Scheduler, images};
 
 /// The sampler's parameter columns of one row.
@@ -87,12 +87,9 @@ impl Scheduler {
         // The batch starts each request's sampling state on its slot and restores its state:
         // its later rows on the group continue them.
         for row in rows {
-            if let Some(entry) = self.cache.get_mut(&RequestId(row.request)) {
-                entry.seen = true;
-                entry.restore = None;
-                if let Some((_, to)) = row.staged {
-                    entry.scored = entry.scored.max(to);
-                }
+            if let Some(entry) = self.requests.get_mut(&RequestId(row.request)) {
+                entry.cursor.mark_launched(row.staged.map(|(_, to)| to));
+                entry.binding.restore = None;
             }
         }
         Ok(batch)
@@ -116,6 +113,7 @@ impl Scheduler {
             return row.base;
         };
         let before: usize = self
+            .exec
             .launched
             .values()
             .map(|launched| launched.pending_bound(row.request, step))
@@ -142,7 +140,7 @@ impl Scheduler {
             if row.staged.is_some() {
                 continue;
             }
-            let Some(entry) = self.cache.get(&RequestId(row.request)) else {
+            let Some(entry) = self.requests.get(&RequestId(row.request)) else {
                 continue;
             };
             let index = call.rows.start as usize;
@@ -189,7 +187,7 @@ impl Scheduler {
     fn append_row(&self, batch: &mut ScheduleOutput, row: &LaunchRow) -> Option<()> {
         let id = RequestId(row.request);
         let capacity = &self.group(batch.group)?.capacity;
-        let entry = self.cache.get(&id)?;
+        let entry = self.requests.get(&id)?;
         let (owner, _) = entry.owner?;
         let slot = self.pair.slot_of(owner)?;
         let record = self.serving.requests().get(row.request)?;
@@ -267,7 +265,7 @@ impl Scheduler {
                         None
                     };
                     match next {
-                        Some(token) if position >= entry.scored => {
+                        Some(token) if position >= entry.cursor.scored => {
                             i32::try_from(token).unwrap_or(-1)
                         }
                         _ => -1,
@@ -320,7 +318,7 @@ impl Scheduler {
 
         // The request's first row on the group starts its sampling state there: the tokens its
         // penalties count, its bias row, and the token ids before the row its model reads.
-        let new_slot = if entry.seen {
+        let new_slot = if entry.cursor.seen {
             None
         } else {
             let history = capacity.token_history as usize;
@@ -351,7 +349,7 @@ impl Scheduler {
         };
         // A row that starts the request on its slot, or continues it after a resumption, from
         // a cached prefix of overwritten contexts first restores the checkpoint it ends at.
-        let restore = entry.restore;
+        let restore = entry.binding.restore;
 
         let columns = &batch.columns;
         let index = u32::try_from(columns.rows.calls.len()).ok()?;
@@ -445,10 +443,10 @@ impl Scheduler {
     ///
     /// The first rule of the batch [`ScheduleOutput::check`] finds broken.
     fn seal(&self, batch: &mut ScheduleOutput) -> ValidationResult<()> {
-        batch.kernels = self.generations.kernels();
-        batch.schedule = self.generations.schedule();
-        batch.revision = self.budget.revision;
-        batch.copy_budget = self.budget.copy_budget;
+        batch.kernels = self.policy.generations.kernels();
+        batch.schedule = self.policy.generations.schedule();
+        batch.revision = self.policy.budget.revision;
+        batch.copy_budget = self.policy.budget.copy_budget;
         batch.new_slots.sort_unstable_by_key(|new| new.slot);
         if let Some(shape) = self.shape(batch) {
             batch.shape = shape;

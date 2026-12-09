@@ -1,0 +1,3265 @@
+//! Scheduler drain, shrink, and lifecycle unit tests.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use proto::config::DeviceKind;
+use proto::request::MigrationCause;
+use storage::runtime::{
+    self, Class, Completion, Context, Group, GroupId, Location, Medium, Open, Opened, Page, Region,
+    Registers, Request, RequestId, Segments,
+};
+use storage::{Key, QueuePair};
+
+use super::arenas::MAX_RESIZE_LEASE_RETRIES;
+use super::lifecycle::{Drain, LENT_GIVE_BACK_GRACE};
+use super::*;
+use crate::batch::capacity::CapturedShapes;
+use crate::batch::{BatchExtent, BatchOutput, Generations, Shape, StepMode, TimingCounters};
+use crate::scheduler::types::tests::{built_in, capacity, tuned};
+
+const PAGE: u64 = 4096;
+
+/// Minimal synchronous executor recording batches and mapped completions for CPU scheduler
+/// unit tests without spawning worker threads or opening any GPU device.
+#[derive(Default)]
+struct RecordingExecutor {
+    submitted: Arc<Mutex<Vec<ScheduleOutput>>>,
+    mapped: Arc<Mutex<Vec<Completion>>>,
+    stamped: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Executor for RecordingExecutor {
+    fn submit(&self, batch: ScheduleOutput) {
+        self.submitted.lock().unwrap().push(batch);
+    }
+
+    fn map(
+        &self,
+        _group: GroupId,
+        _slot: u32,
+        _id: RequestId,
+        _request: Option<Request>,
+        completion: Completion,
+    ) {
+        self.mapped.lock().unwrap().push(completion);
+    }
+
+    fn stamp(&self, _group: GroupId, requests: Vec<Request>) {
+        self.stamped.lock().unwrap().extend(requests);
+    }
+}
+
+type SharedBatches = Arc<Mutex<Vec<ScheduleOutput>>>;
+type SharedCompletions = Arc<Mutex<Vec<Completion>>>;
+
+fn make_scheduler() -> (Scheduler, QueuePair, SharedBatches, SharedCompletions) {
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 2,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots 1".to_owned(),
+                tier: Medium::Device,
+                space: "slots 1".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 2), (1, 4)],
+        segments: vec![Segments::default(), Segments::default()],
+        limits: vec![4, 4],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+
+    let mut cap = capacity();
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![Shape {
+        function: Cow::Borrowed("prefill"),
+        mode: StepMode::default(),
+        rows: 16,
+        tokens: 64,
+        extent: BatchExtent::None,
+    }]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+
+    let executor = RecordingExecutor::default();
+    let submitted = Arc::clone(&executor.submitted);
+    let mapped = Arc::clone(&executor.mapped);
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let scheduler = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits::default(),
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(executor),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("scheduler builds on CPU");
+    (scheduler, pool, submitted, mapped)
+}
+
+fn drain_requests(pool: &mut QueuePair) -> Vec<(RequestId, Request)> {
+    let mut out = Vec::new();
+    let mut record = Vec::new();
+    while pool.next_request(&mut record).unwrap() {
+        out.push(Request::decode(&record).unwrap());
+    }
+    out
+}
+
+fn push_completion(pool: &mut QueuePair, id: RequestId, completion: Completion) {
+    let mut record = Vec::new();
+    completion.encode(id, &mut record);
+    assert!(pool.complete(&record).unwrap());
+}
+
+/// Drives the initial startup catalogue `Request::List` so `catalogue_known` is set and the
+/// queue pair has zero outstanding ring reservation before a test begins.
+fn finish_initial_listing(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    keys: Vec<(Key, u8, u16, u8, u64, u64)>,
+) {
+    sched.step();
+    let reqs = drain_requests(pool);
+    if let Some(list_id) = reqs
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::List).then_some(*id))
+    {
+        push_completion(pool, list_id, Completion::Listing { keys });
+        sched.step();
+        let _ = drain_requests(pool);
+    } else if !keys.is_empty() {
+        sched.apply(Message::Relist);
+        sched.step();
+        let reqs = drain_requests(pool);
+        let list_id = reqs
+            .iter()
+            .find_map(|(id, req)| matches!(req, Request::List).then_some(*id))
+            .expect("Relist submits Request::List");
+        push_completion(pool, list_id, Completion::Listing { keys });
+        sched.step();
+        let _ = drain_requests(pool);
+    }
+}
+
+/// Regression for W-1 Part (b): when a shrinking drain's `Resize(0)` returns `bytes > 0`
+/// while `self.aside` holds keys:
+///   1. The shrinking `Owed::Drain` resize emits `Request::List` (`relist_shrunk`);
+///   2. Even while `self.aside` remains non-empty, `retry_drain_shrink` neither re-submits
+///      `self.aside` in a tight `Request::Evict` spin loop nor spins `Resize(0)` in the same
+///      step;
+///   3. Once `DRAIN_TICK` elapses, `self.aside` does not starve the retried `Resize(0)`;
+///   4. When the catalogue confirms the key was evicted by `evict_past`, `forget_shrunk`
+///      purges stale `self.aside` keys and `Resize(0) -> 0` completes the drain cleanly.
+#[test]
+fn draining_shrink_syncs_catalogue_and_never_spins_aside_or_starves_resize_zero() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    let clock = Clock::driven();
+    sched.set_clock(clock.clone());
+    let cached_key = Key([0x42; 32]);
+
+    // Seed the scheduler with one cached block via the initial catalogue listing.
+    finish_initial_listing(&mut sched, &mut pool, vec![(cached_key, 0, 16, 0, 1, 0)]);
+
+    // Begin a shrinking drain (`shrink = true, lend = false`).
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        true,
+        false,
+        reply_tx,
+    ));
+
+    // Answer every `Evict` with `keys: []` (pool keeps `cached_key` while idle -> moves into
+    // `self.aside`) and answer any `give_back` resize with `PAGE` (shrinks `2*PAGE -> PAGE`,
+    // keeping `given == PAGE` so we cleanly reach the final `drain.shrinking` `Resize(0)`
+    // pass with zero backlogged `Request::List`s).
+    let mut final_resize_id = None;
+    for _ in 0..12 {
+        sched.step();
+        let batch = drain_requests(&mut pool);
+        for (id, req) in batch {
+            match req {
+                Request::Evict { .. } => {
+                    push_completion(&mut pool, id, Completion::Evicted { keys: Vec::new() });
+                }
+                Request::List => {
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Listing {
+                            keys: vec![(cached_key, 0, 16, 0, 1, 0)],
+                        },
+                    );
+                }
+                Request::Resize { arena: 0, bytes: 0 } => {
+                    if sched
+                        .lifecycle
+                        .draining
+                        .as_ref()
+                        .is_some_and(|drain| drain.shrinking.is_some())
+                    {
+                        final_resize_id = Some(id);
+                    } else {
+                        // First `give_back` resize (`2*PAGE -> PAGE`) leaves 1 unit so the
+                        // final `drain.shrinking` pass still asks `Resize(0)` with
+                        // `asked (0) < given (PAGE)`.
+                        push_completion(&mut pool, id, Completion::Resized { bytes: PAGE });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if final_resize_id.is_some() {
+            break;
+        }
+    }
+    let final_resize_id =
+        final_resize_id.expect("drain enters final Resize(0) even when key is in aside");
+    assert!(
+        !sched.blocks.evicts.aside.is_empty(),
+        "cached_key must be parked in self.aside before short final Resize(0)"
+    );
+
+    // Answer the first final `Resize(0)` short (`bytes = PAGE`, with `asked = 0 < given = PAGE`):
+    // (1) Shrinking `Owed::Drain` must submit `Request::List` (`relist_shrunk`), and must
+    // neither spin `Request::Evict` nor immediately spin `Resize(0)` in the same step.
+    push_completion(
+        &mut pool,
+        final_resize_id,
+        Completion::Resized { bytes: PAGE },
+    );
+    sched.step();
+    let after_short = drain_requests(&mut pool);
+    let shrunk_list_id = after_short
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::List).then_some(*id))
+        .expect("shrinking Owed::Drain must trigger relist_shrunk()");
+    assert!(
+        after_short
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Evict { .. })),
+        "short final Resize must not spin Evict for aside keys: {after_short:?}"
+    );
+    assert!(
+        after_short
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Resize { .. })),
+        "short final Resize must respect DRAIN_TICK backoff instead of spinning same-step: {after_short:?}"
+    );
+
+    // Answer `Request::List` STILL holding `cached_key` so `self.aside` stays non-empty and
+    // ring capacity opens up for subsequent requests; also drain any trailing `List`.
+    push_completion(
+        &mut pool,
+        shrunk_list_id,
+        Completion::Listing {
+            keys: vec![(cached_key, 0, 16, 0, 1, 0)],
+        },
+    );
+    assert!(!sched.blocks.evicts.aside.is_empty());
+
+    // (2) Pump 3 tight steps before `DRAIN_TICK`: zero `Request::Evict` spam AND zero
+    // premature `Request::Resize(0)` spin!
+    for _ in 0..3 {
+        sched.step();
+        let burst = drain_requests(&mut pool);
+        assert!(
+            burst
+                .iter()
+                .all(|(_, req)| !matches!(req, Request::Evict { .. })),
+            "aside keys must never spin Request::Evict during retry_drain_shrink: {burst:?}"
+        );
+        assert!(
+            burst
+                .iter()
+                .all(|(_, req)| !matches!(req, Request::Resize { .. })),
+            "retry_drain_shrink must respect DRAIN_TICK backoff before elapsing: {burst:?}"
+        );
+        for (id, req) in burst {
+            if matches!(req, Request::List) {
+                push_completion(
+                    &mut pool,
+                    id,
+                    Completion::Listing {
+                        keys: vec![(cached_key, 0, 16, 0, 1, 0)],
+                    },
+                );
+            }
+        }
+    }
+
+    // (3) Advance past `DRAIN_TICK` while `self.aside` is STILL non-empty: `retry_drain_shrink`
+    // MUST emit `Resize(0)` without being starved by `self.aside` and without `Evict` spam.
+    clock.advance(DRAIN_TICK + Duration::from_millis(5));
+    sched.step();
+    let after_tick = drain_requests(&mut pool);
+    assert!(
+        after_tick
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Evict { .. })),
+        "DRAIN_TICK retry must not re-submit aside keys: {after_tick:?}"
+    );
+    let retry_resize_id = after_tick
+        .iter()
+        .find_map(|(id, req)| match req {
+            Request::Resize { arena: 0, bytes: 0 } => Some(*id),
+            _ => None,
+        })
+        .expect("self.aside must not starve retried Resize(0) after DRAIN_TICK");
+
+    // (4) Answer the retried `Resize(0)` short once more (`bytes = PAGE`) -> triggers
+    // `relist_shrunk()`; answer THAT `Listing` empty (`evict_past` evicted `cached_key`) ->
+    // `forget_shrunk` purges `self.aside` to empty!
+    push_completion(
+        &mut pool,
+        retry_resize_id,
+        Completion::Resized { bytes: PAGE },
+    );
+    sched.step();
+    let second_list_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::List).then_some(id))
+        .expect("second shrinking Owed::Drain emits relist_shrunk()");
+    push_completion(
+        &mut pool,
+        second_list_id,
+        Completion::Listing { keys: Vec::new() },
+    );
+    sched.step();
+    assert!(
+        sched.blocks.evicts.aside.is_empty(),
+        "forget_shrunk must purge stale evicted keys from self.aside"
+    );
+
+    // (5) Advance past `DRAIN_TICK`, answer final `Resize(0)` with `bytes == 0`, drain finishes.
+    clock.advance(DRAIN_TICK + Duration::from_millis(5));
+    sched.step();
+    let final_zero_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| match req {
+            Request::Resize { arena: 0, bytes: 0 } => Some(id),
+            _ => None,
+        })
+        .expect("final retried Resize(0)");
+    push_completion(&mut pool, final_zero_id, Completion::Resized { bytes: 0 });
+    sched.step();
+    assert_eq!(
+        reply_rx.try_recv(),
+        Ok(()),
+        "drain must complete cleanly once Resize(0) returns 0"
+    );
+}
+
+/// Regression for W-1 Part (b) move-carrier race: `respond_to_drain` must wait for any
+/// queued pool-initiated `Completion::Move` and its pending carrier batch to complete before
+/// issuing the final `Resize(0)`.
+#[test]
+fn drain_final_shrink_waits_for_queued_move_and_pending_carrier() {
+    let (mut sched, mut pool, submitted, mapped) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Deliver an unsolicited `Completion::Move` and step once so the scheduler maps the move
+    // onto group 0 and launches its empty carrier batch (`in_flight == 1`).
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Move {
+            id: 7,
+            page: Page {
+                arena: 0,
+                offset: PAGE,
+                bytes: PAGE,
+            },
+            to: Location::Page(Page {
+                arena: 0,
+                offset: 0,
+                bytes: PAGE,
+            }),
+            after: Vec::new(),
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert_eq!(
+        mapped.lock().unwrap().len(),
+        1,
+        "move was mapped to executor"
+    );
+    let carrier = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("empty carrier batch submitted for mapped move");
+
+    // Now begin a shrinking drain while the carrier batch is in flight (`in_flight == 1`).
+    // Also queue a second `Completion::Move` that cannot start until the first carrier ends.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Move {
+            id: 8,
+            page: Page {
+                arena: 0,
+                offset: 0,
+                bytes: PAGE,
+            },
+            to: Location::Page(Page {
+                arena: 0,
+                offset: PAGE,
+                bytes: PAGE,
+            }),
+            after: Vec::new(),
+        },
+    );
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        true,
+        false,
+        reply_tx,
+    ));
+
+    // While carrier #1 is in flight (and move #2 waits in `pair.moves`), drain must NOT enter
+    // the final `shrinking` `Resize(0)` pass.
+    sched.step();
+    let while_busy = drain_requests(&mut pool);
+    assert!(
+        sched
+            .lifecycle
+            .draining
+            .as_ref()
+            .is_some_and(|drain| drain.shrinking.is_none()),
+        "drain must not enter final shrinking pass while carrier/move is active: {while_busy:?}"
+    );
+    // Answer any `give_back` resize if emitted (none expected while `reach == PAGE`, or handle).
+    for (id, req) in while_busy {
+        if let Request::Resize { arena: 0, .. } = req {
+            push_completion(&mut pool, id, Completion::Resized { bytes: 2 * PAGE });
+        }
+    }
+
+    // Complete carrier #1: move #2 is now mapped and carrier #2 launches (`in_flight == 1`);
+    // drain must STILL wait for carrier #2 before entering the final `shrinking` pass!
+    sched.apply(Message::Output(
+        carrier,
+        Ok(BatchOutput {
+            calls: Vec::new(),
+            timing: TimingCounters::default(),
+            forward_stats: None,
+        }),
+    ));
+    sched.step();
+    let between_carriers = drain_requests(&mut pool);
+    for (id, req) in between_carriers {
+        if let Request::Resize { arena: 0, .. } = req {
+            push_completion(&mut pool, id, Completion::Resized { bytes: 2 * PAGE });
+        }
+    }
+    assert!(
+        sched
+            .lifecycle
+            .draining
+            .as_ref()
+            .is_some_and(|drain| drain.shrinking.is_none()),
+        "drain must still wait for second queued move's carrier batch"
+    );
+    let carrier2 = submitted
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("second move carrier submitted once first finished");
+
+    // Complete carrier #2: zero batches/moves remain, so `respond_to_drain` enters final
+    // `shrinking` and immediately submits `Request::Resize { arena: 0, bytes: 0 }`.
+    sched.apply(Message::Output(
+        carrier2,
+        Ok(BatchOutput {
+            calls: Vec::new(),
+            timing: TimingCounters::default(),
+            forward_stats: None,
+        }),
+    ));
+    sched.step();
+    let after_carrier2 = drain_requests(&mut pool);
+    let resize_id = after_carrier2
+        .iter()
+        .find_map(|(id, req)| match req {
+            Request::Resize { arena: 0, bytes: 0 } => Some(*id),
+            _ => None,
+        })
+        .expect("completing final move carrier immediately triggers final Resize(0)");
+    assert!(
+        sched
+            .lifecycle
+            .draining
+            .as_ref()
+            .is_some_and(|drain| drain.shrinking.is_some())
+    );
+
+    push_completion(&mut pool, resize_id, Completion::Resized { bytes: 0 });
+    sched.step();
+    assert_eq!(reply_rx.try_recv(), Ok(()));
+}
+
+/// Builds a minimal CPU [`Scheduler`] with a dual-arena KV pair (`arena 0 = kv_rw`,
+/// `arena 1 = kv_ro`) and returns `(scheduler, pool_end, outputs)`.
+fn make_dual_scheduler(rw_units: u32, ro_units: u32) -> (Scheduler, QueuePair, Receiver<Output>) {
+    let (sched, pool, out_rx, _) = make_dual_scheduler_stamped(rw_units, ro_units);
+    (sched, pool, out_rx)
+}
+
+/// Variant of [`make_dual_scheduler`] that also returns the executor's stamped-request queue
+/// so tests can flush worker-stamped pool requests (`Commit`, `Release`, `Detach`).
+fn make_dual_scheduler_stamped(
+    rw_units: u32,
+    ro_units: u32,
+) -> (
+    Scheduler,
+    QueuePair,
+    Receiver<Output>,
+    Arc<Mutex<Vec<Request>>>,
+) {
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: rw_units,
+                limit: 8192,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: ro_units,
+                limit: 8192,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots 1".to_owned(),
+                tier: Medium::Device,
+                space: "slots 1".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, rw_units), (1, ro_units), (2, 4)],
+        segments: vec![
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+        ],
+        limits: vec![8192, 8192, 4],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+
+    let mut cap = capacity();
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![Shape {
+        function: Cow::Borrowed("prefill"),
+        mode: StepMode::default(),
+        rows: 16,
+        tokens: 64,
+        extent: BatchExtent::None,
+    }]);
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+
+    let (out_tx, out_rx) = crossbeam_channel::unbounded();
+    let executor = RecordingExecutor::default();
+    let stamped = Arc::clone(&executor.stamped);
+    let scheduler = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits::default(),
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(executor),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("dual-arena scheduler builds on CPU");
+    (scheduler, pool, out_rx, stamped)
+}
+
+fn flush_stamped(sched: &mut Scheduler, stamped: &Arc<Mutex<Vec<Request>>>) {
+    let reqs: Vec<Request> = std::mem::take(&mut *stamped.lock().unwrap());
+    if !reqs.is_empty() {
+        sched.apply(Message::Submit(reqs));
+        sched.step();
+    }
+}
+
+/// Regression for `#716`: when `DualExpandPolicy` holds phantom `free_units` (e.g., from a
+/// peer-capped `kv_ro` extent) while `ro_sessions == 2`, `expand_arena`'s deferral path must
+/// settle via `PoolFree` + `CancelExpand` so:
+///   1. Zero `Request::Lease` or `Request::Resize` is submitted to the buffer pool;
+///   2. Phantom `free_units` is zeroed to match the buffer pool's reached extents;
+///   3. `in_flight` clears and subsequent expansion requests are refused by `SharedSession`
+///      instead of spinning `Output::ExpandArena`.
+#[test]
+fn cancel_expand_clears_phantom_free_units_and_stops_shared_session_spin_without_lease() {
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(665, 6170);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Seed phantom `pool_units = 7194` (359 units above `rw_mapped + ro_mapped = 6835`) while
+    // `ro_sessions == 2`, reproducing the `#716` `from_free == true` bypass of `SharedSession`.
+    sched.apply(Message::RegionSessions(0, 1));
+    sched.apply(Message::RegionSessions(1, 2));
+    sched.apply(Message::PoolCapacity(0, 7194));
+    assert_eq!(sched.arenas.expand.free_units(0), 359);
+    assert!(
+        sched.request_arena_expansion(1, PAGE, false, 0),
+        "phantom free_units triggers one ExpandArena before operations thread observes free=0"
+    );
+    assert!(matches!(
+        out_rx.try_recv(),
+        Ok(Output::ExpandArena {
+            target: 1,
+            donor: 0,
+            ..
+        })
+    ));
+    assert!(sched.arenas.expand.is_expanding(1));
+
+    // Operations thread discovers `free_segs == 0 && ro_sessions == 2` and settles locally.
+    sched.apply(Message::RegionSessions(0, 1));
+    sched.apply(Message::RegionSessions(1, 2));
+    sched.apply(Message::PoolFree(0, 0));
+    sched.apply(Message::CancelExpand {
+        target: 1,
+        free_units: 0,
+        donor_pinned: false,
+    });
+    sched.step();
+
+    let emitted_reqs = drain_requests(&mut pool);
+    assert!(
+        emitted_reqs
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::Resize { .. })),
+        "deferred expand settlement must never submit Request::Lease or Request::Resize: \
+         {emitted_reqs:?}"
+    );
+    assert_eq!(
+        sched.arenas.expand.pool_units(0),
+        Some(665 + 6170),
+        "phantom free_units must be collapsed to authoritative mapped_sum + 0"
+    );
+    assert_eq!(sched.arenas.expand.free_units(0), 0);
+    assert!(!sched.arenas.expand.is_expanding(1));
+    assert!(
+        !sched.request_arena_expansion(1, PAGE, false, 0),
+        "once phantom free_units == 0 and ro_sessions == 2, DualExpandPolicy must refuse via \
+         SharedSession without spinning ExpandArena"
+    );
+    assert!(out_rx.try_recv().is_err());
+}
+
+/// Regression for `NoPinnedDonorSpin` on local `CancelExpand { donor_pinned: true }`: marks
+/// the donor pinned without issuing a no-op `Request::Lease`/`Request::Resize`, then unlocks
+/// cleanly once `DonorFreed` arrives.
+#[test]
+fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(665, 6170);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    assert_eq!(sched.arenas.expand.free_units(0), 0);
+    assert!(sched.request_arena_expansion(0, PAGE, false, 0));
+    assert!(matches!(
+        out_rx.try_recv(),
+        Ok(Output::ExpandArena {
+            target: 0,
+            donor: 1,
+            ..
+        })
+    ));
+
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        free_units: 0,
+        donor_pinned: true,
+    });
+    sched.step();
+
+    let emitted_reqs = drain_requests(&mut pool);
+    assert!(
+        emitted_reqs
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Lease { .. } | Request::Resize { .. })),
+        "pinned-donor local settlement must not submit Request::Lease or Request::Resize: \
+         {emitted_reqs:?}"
+    );
+    assert!(!sched.arenas.expand.is_expanding(0));
+    assert!(
+        !sched.request_arena_expansion(0, PAGE, false, 0),
+        "donor_pinned must suppress immediate re-expansion"
+    );
+
+    sched.expand_donor_freed(1);
+    assert!(
+        sched.request_arena_expansion(0, PAGE, false, 0),
+        "DonorFreed on donor arena must unlock subsequent expansion"
+    );
+}
+
+/// Regression for `#716`: when `Request::Resize` (e.g., during `Promote` -> `ask_resizes`)
+/// is refused with `Completion::Refused { cause: Cause::Class }` due to transient lease
+/// contention on a shared region, the scheduler must re-acquire the lease (`Request::Lease` +
+/// `Request::Resize`) and deliver `Owed::Reply` once the retry succeeds.
+#[test]
+fn resize_refused_with_cause_class_reacquires_lease_and_delivers_reply() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(0, 3, reply_tx));
+    sched.step();
+
+    let first_batch = drain_requests(&mut pool);
+    let lease_id = first_batch
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::Lease { arena: 0 }).then_some(*id))
+        .expect("initial Message::Resize submits Request::Lease");
+    let resize_id = first_batch
+        .iter()
+        .find_map(|(id, req)| {
+            matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE).then_some(*id)
+        })
+        .expect("initial Message::Resize submits Request::Resize");
+
+    // Simulate a peer epoch stealing the shared arena's lease between `Lease` and `Resize`.
+    push_completion(&mut pool, lease_id, Completion::Done);
+    push_completion(
+        &mut pool,
+        resize_id,
+        Completion::Refused {
+            cause: runtime::Cause::Class,
+        },
+    );
+    sched.step();
+
+    assert!(
+        reply_rx.try_recv().is_err(),
+        "first Cause::Class refusal retries rather than settling prematurely"
+    );
+    assert!(
+        sched.resizing(0),
+        "pending resize stays tracked while retry is in flight"
+    );
+
+    let retry_batch = drain_requests(&mut pool);
+    let retry_lease = retry_batch
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::Lease { arena: 0 }).then_some(*id))
+        .expect("Cause::Class refusal must re-submit Request::Lease");
+    let retry_resize = retry_batch
+        .iter()
+        .find_map(|(id, req)| {
+            matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE).then_some(*id)
+        })
+        .expect("Cause::Class refusal must re-submit Request::Resize");
+
+    push_completion(&mut pool, retry_lease, Completion::Done);
+    push_completion(
+        &mut pool,
+        retry_resize,
+        Completion::Resized { bytes: 3 * PAGE },
+    );
+    sched.step();
+
+    assert_eq!(
+        reply_rx.try_recv(),
+        Ok(3),
+        "retried Resize must deliver the reached units to Owed::Reply"
+    );
+    assert!(!sched.resizing(0));
+    assert_eq!(sched.allocator.bytes(0), 3 * PAGE);
+}
+
+/// Regression for `#716`: if `Request::Resize` is refused past `MAX_RESIZE_LEASE_RETRIES` or
+/// with a non-`Class` cause (such as `Cause::Size`), the scheduler must pop `self.resizing`
+/// and reply with current arena units so `OpenAdmissionJob` can never hang on `replied.recv()`.
+#[test]
+fn resize_refused_settles_reply_and_clears_resizing_when_retries_exhausted_or_non_class() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // (a) Exhaust all `MAX_RESIZE_LEASE_RETRIES` retries on persistent `Cause::Class`.
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(0, 3, reply_tx));
+    sched.step();
+    for attempt in 0..=MAX_RESIZE_LEASE_RETRIES {
+        let batch = drain_requests(&mut pool);
+        let lease_id = batch
+            .iter()
+            .find_map(|(id, req)| matches!(req, Request::Lease { arena: 0 }).then_some(*id))
+            .expect("attempt submits Request::Lease");
+        let resize_id = batch
+            .iter()
+            .find_map(|(id, req)| {
+                matches!(req, Request::Resize { arena: 0, bytes } if *bytes == 3 * PAGE)
+                    .then_some(*id)
+            })
+            .expect("attempt submits Request::Resize");
+        push_completion(&mut pool, lease_id, Completion::Done);
+        push_completion(
+            &mut pool,
+            resize_id,
+            Completion::Refused {
+                cause: runtime::Cause::Class,
+            },
+        );
+        sched.step();
+        if attempt < MAX_RESIZE_LEASE_RETRIES {
+            assert!(reply_rx.try_recv().is_err());
+            assert!(sched.resizing(0));
+        }
+    }
+    assert!(
+        drain_requests(&mut pool).is_empty(),
+        "no further retry submitted once MAX_RESIZE_LEASE_RETRIES is exhausted"
+    );
+    assert!(!sched.resizing(0));
+    assert_eq!(
+        reply_rx.try_recv(),
+        Ok(2),
+        "exhausted retries must settle Owed::Reply with current arena units"
+    );
+
+    // (b) Non-`Class` refusal (`Cause::Size`) settles immediately without retrying.
+    let (reply_tx2, reply_rx2) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(0, 3, reply_tx2));
+    sched.step();
+    let batch = drain_requests(&mut pool);
+    let lease_id = batch
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::Lease { arena: 0 }).then_some(*id))
+        .expect("Resize submits Request::Lease");
+    let resize_id = batch
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::Resize { arena: 0, .. }).then_some(*id))
+        .expect("Resize submits Request::Resize");
+    push_completion(&mut pool, lease_id, Completion::Done);
+    push_completion(
+        &mut pool,
+        resize_id,
+        Completion::Refused {
+            cause: runtime::Cause::Size,
+        },
+    );
+    sched.step();
+    assert!(
+        drain_requests(&mut pool).is_empty(),
+        "non-Class refusal must not retry Lease+Resize"
+    );
+    assert!(!sched.resizing(0));
+    assert_eq!(
+        reply_rx2.try_recv(),
+        Ok(2),
+        "non-Class refusal must settle Owed::Reply immediately"
+    );
+}
+
+/// Regression test for `#746` Stage 5 (Bug X-2): when a same-layout successor maps only a
+/// prefix of shared `kv_ro` (`opened.segments[kv_ro] == 2` while `opened.regions[kv_ro] == 4`),
+/// the scheduler must:
+/// 1. detect `class_exceeds_mapped(0) == true` immediately and cap allocator placement quota
+///    at `2 * PAGE`,
+/// 2. install `hold_shrink(kv_ro, 2 * PAGE)` when `Promote`'s `Resize(kv_ro, 2)` stops short
+///    at `4 * PAGE` (rather than `kept = asked.max(given) == 4 * PAGE`),
+/// 3. skip `Request::Take` in `adopt_in_place` so lent requests fall back to TransferServer
+///    `Import` instead of adopting unmapped blocks past `2 * PAGE`, and
+/// 4. clear `class_exceeds_mapped(0)` once `kv_ro` shrinks down to `2 * PAGE`.
+#[test]
+fn partial_mapped_shared_kv_holds_shrink_and_skips_take_until_shrunk() {
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 4,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv-rw".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 2,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv-ro".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 2,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(runtime::Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 256)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![runtime::Group {
+            id: group_id,
+            memory: "m".to_owned(),
+            slots: 2,
+            regions: vec![vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    // Predecessor holds 4 segments (`4 * PAGE`) in shared `kv_ro`, while `sync_mapped_tables`
+    // trimmed this successor's `opened.segments[1]` to the 2 segments its ranks mapped.
+    let opened = Opened {
+        version: Some(runtime::VERSIONS.newest()),
+        session: 4,
+        regions: vec![(0, 2), (1, 4), (2, 4)],
+        segments: vec![
+            Vec::new(),
+            vec![
+                (
+                    storage::Segment {
+                        epoch: 1,
+                        ordinal: 0,
+                    },
+                    0,
+                    1,
+                ),
+                (
+                    storage::Segment {
+                        epoch: 1,
+                        ordinal: 1,
+                    },
+                    1,
+                    1,
+                ),
+            ],
+            Vec::new(),
+        ],
+        limits: vec![8, 8, 5],
+        registers: vec![Registers { completed: vec![0] }],
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.functions.insert("prefill".to_owned(), 2);
+    cap.buckets = CapturedShapes::from(vec![Shape {
+        function: Cow::Borrowed("prefill"),
+        mode: StepMode::default(),
+        rows: 2,
+        tokens: 64,
+        extent: BatchExtent::None,
+    }]);
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let config = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        proto::config::DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits::default(),
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(config, cap)],
+        built_in(),
+        Box::new(RecordingExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .unwrap();
+    let clock = Clock::driven();
+    sched.set_clock(clock.clone());
+
+    // Complete the initial startup catalogue `Request::List` so the queue pair has zero
+    // outstanding ring reservation.
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // 1. Immediately detects `allocator.bytes(1) == 4*PAGE > mapped_limit == 2*PAGE` and
+    //    caps allocator placement quota at `2*PAGE`.
+    assert!(sched.class_exceeds_mapped(0));
+    assert_eq!(sched.allocator.bytes(1), 4 * PAGE);
+    assert_eq!(sched.allocator.usage(1).1, 2 * PAGE);
+
+    // 2. Promote sends `Resize(1, 2)` which stops short at `4*PAGE` because predecessor's
+    //    lent owners still pin blocks in `[2..4)`: `hold_shrink(1, 2*PAGE)` MUST install!
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 2, reply_tx));
+    sched.step();
+    let batch = drain_requests(&mut pool);
+    let lease_id = batch
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::Lease { arena: 1 }).then_some(*id))
+        .expect("Resize submits Lease");
+    let resize_id = batch
+        .iter()
+        .find_map(|(id, req)| matches!(req, Request::Resize { arena: 1, .. }).then_some(*id))
+        .expect("Resize submits Resize");
+    push_completion(&mut pool, lease_id, Completion::Done);
+    push_completion(
+        &mut pool,
+        resize_id,
+        Completion::Resized { bytes: 4 * PAGE },
+    );
+    sched.step();
+    assert_eq!(reply_rx.try_recv(), Ok(4));
+    assert!(
+        sched.arenas.bounds.iter().any(|b| b.arena == 1),
+        "short Promote shrink past mapped_limit must install hold_shrink(1, 2*PAGE)"
+    );
+    assert!(sched.class_exceeds_mapped(0));
+
+    // 3. While `class_exceeds_mapped(0)` is true, admitting a lent request must submit ZERO
+    //    `Request::Take` (falling back to TransferServer `Import` instead of adopting blocks
+    //    that may lie past `mapped_limit`).
+    let _ = drain_requests(&mut pool);
+    let lent = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(7),
+        trace: 0,
+        prompt_token_ids: vec![1; 32],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 2,
+            owner: 99,
+            tokens: 32,
+            stored: 0,
+            root: None,
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(lent)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    assert!(
+        !reqs.iter().any(|(_, r)| matches!(r, Request::Take { .. })),
+        "lent request must NOT submit Request::Take while kv_ro exceeds mapped_limit: {reqs:?}"
+    );
+
+    // 4. `retry_mapped_shrink` retries `Request::Resize(1, 2*PAGE)` once its 50 ms backoff
+    //    elapses, and once the pool answers `Resized(2*PAGE)` both `bounds` and
+    //    `class_exceeds_mapped(0)` clear cleanly.
+    clock.advance(Duration::from_millis(60));
+    sched.step();
+    let retry_reqs = drain_requests(&mut pool);
+    let retry_resize_id = retry_reqs
+        .iter()
+        .find_map(|(id, req)| {
+            matches!(
+                req,
+                Request::Resize {
+                    arena: 1,
+                    bytes
+                } if *bytes == 2 * PAGE
+            )
+            .then_some(*id)
+        })
+        .expect("retry_mapped_shrink must re-submit Resize(1, 2*PAGE)");
+    push_completion(
+        &mut pool,
+        retry_resize_id,
+        Completion::Resized { bytes: 2 * PAGE },
+    );
+    sched.step();
+    assert!(sched.arenas.bounds.is_empty());
+    assert!(!sched.class_exceeds_mapped(0));
+    assert!(sched.arenas.mapped_shrink_retry_at.is_none());
+}
+
+/// Behavioral test for the Minimal-Copy Dual-Arena Partition (`#897` Pillar 4A): when a
+/// same-layout continuation's pre-copy holder already populated private `kv_rw` suffix block
+/// `{2}`, admission still runs `Request::Take` for the missing shared `kv_ro` prefix `{0..2}`
+/// (and dirty tail `{3}`), unions both sets, and submits `Request::Import` ONLY for `{3}`.
+#[test]
+fn same_layout_continuation_unions_precopy_holder_and_in_place_take_before_import() {
+    let (mut sched, mut pool, outputs) = make_dual_scheduler(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    // 1. Run pre-copy: the pool lists ONLY the private `kv_rw` suffix block `{2}` of
+    //    predecessor owner `(session=2, owner=99)` (skipping shared `kv_ro` blocks `{0..2}`).
+    let (precopy_tx, precopy_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Precopy(precopy_tx));
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    let owners_id = reqs
+        .iter()
+        .find_map(|(id, r)| matches!(r, Request::Owners).then_some(*id))
+        .expect("Precopy submits Request::Owners");
+    let suffix_runs = vec![(2u32, OwnerId(99), 0u8, 2u32, 1u32)];
+    push_completion(
+        &mut pool,
+        owners_id,
+        Completion::Owners {
+            runs: suffix_runs.clone(),
+        },
+    );
+    sched.step();
+
+    // Answer holder `Attach` and pre-copy `Import` for block `{2}`.
+    let reqs = drain_requests(&mut pool);
+    let mut holder_owner = None;
+    for (id, req) in reqs {
+        match req {
+            Request::Attach { owner, .. } => {
+                holder_owner = Some(owner);
+                push_completion(&mut pool, id, Completion::Done);
+            }
+            Request::Import { owner, tables, .. } => {
+                assert_eq!(tables, vec![(0, 2, 1)]);
+                holder_owner = Some(owner);
+                push_completion(
+                    &mut pool,
+                    id,
+                    Completion::Imported {
+                        pages: vec![Page {
+                            arena: 0,
+                            offset: 0,
+                            bytes: PAGE,
+                        }],
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+    let holder_owner = holder_owner.expect("precopy attached holder owner");
+    sched.step();
+
+    // Round 1 lists the same runs (converged, 0 missing) -> pre-copy completes.
+    let reqs = drain_requests(&mut pool);
+    let owners2 = reqs
+        .iter()
+        .find_map(|(id, r)| matches!(r, Request::Owners).then_some(*id))
+        .expect("Precopy submits Round 1 Request::Owners");
+    push_completion(&mut pool, owners2, Completion::Owners { runs: suffix_runs });
+    sched.step();
+    assert_eq!(precopy_rx.try_recv(), Ok(()));
+
+    // 2. Admit the lent continuation covering 4 blocks (`64` prompt tokens, `56` lent tokens):
+    //    whole blocks `{0..2}` live in shared `kv_ro`, whole block `{2}` is already in
+    //    `holder_owner` from precopy, and partial block `{3}` (`56 % 16 = 8`) is the dirty tail.
+    let lent = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(7),
+        trace: 0,
+        prompt_token_ids: vec![1; 4 * 16],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 2,
+            owner: 99,
+            tokens: 56,
+            stored: 0,
+            root: None,
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(lent)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+
+    // Expect `Request::Take` ONLY for the missing whole-block run `(0, 0, 2)` (NOT `{2}`).
+    let reqs = drain_requests(&mut pool);
+    let takes: Vec<(RequestId, OwnerId, u8, u32, u32)> = reqs
+        .iter()
+        .filter_map(|(id, r)| match *r {
+            Request::Take {
+                owner,
+                class,
+                at,
+                count,
+                ..
+            } => Some((*id, owner, class, at, count)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        takes
+            .iter()
+            .map(|&(_, o, c, a, n)| (o, c, a, n))
+            .collect::<Vec<_>>(),
+        vec![(holder_owner, 0, 0, 2)],
+        "Take must query only non-precopied whole blocks on the adopted holder owner; reqs={reqs:?} outputs={:?}",
+        outputs.try_iter().collect::<Vec<_>>()
+    );
+
+    // Pool grants the 2 shared `kv_ro` blocks `{0..2}` in place.
+    for (id, _, _, _, _) in takes {
+        let blocks = (0..2)
+            .map(|idx| {
+                vec![Page {
+                    arena: 1,
+                    offset: idx * PAGE,
+                    bytes: PAGE,
+                }]
+            })
+            .collect();
+        push_completion(&mut pool, id, Completion::Taken { blocks });
+    }
+    sched.step();
+
+    // Final `Request::Import` must request ONLY the single dirty tail block `(0, 3, 1)`!
+    let reqs = drain_requests(&mut pool);
+    let imports: Vec<_> = reqs
+        .into_iter()
+        .filter_map(|(_, r)| match r {
+            Request::Import { owner, tables, .. } => Some((owner, tables)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        imports,
+        vec![(holder_owner, vec![(0, 3, 1)])],
+        "Import must copy only the dirty tail after unioning precopy holder and in-place Take"
+    );
+}
+
+/// Regression for cross-layout post-switch `prefix_seed` self-eviction (`#1015`/`#1016`):
+/// while a dual-arena immutable partner (`kv_ro`) maps zero bytes or carries outstanding
+/// `Message::Growing` post-switch growth with `free_pool == 0`, neither proactive
+/// `refill_immutable` nor reactive `relieve_immutable_publish` (triggered via `Upcall`) may
+/// evict seeded appended KV blocks or overwritten recurrent snapshots from `Serving`. Once
+/// `Message::Growing(ro, None)` clears growth with `bytes(ro) > 0`, steady-state LRU eviction
+/// in `kv_ro` resumes normally.
+#[test]
+fn dual_immutable_zero_or_growing_preserves_seeded_blocks_until_growth_completes() {
+    // Use slab-granularity (`2 MiB`) units/pages so the built-in `slab` allocator models
+    // real whole-slab room on `kv-rw` and `kv-ro`.
+    const SEG: u64 = 2 << 20;
+    let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+    let group_id = GroupId(0);
+    let layout = Open {
+        oldest: runtime::VERSIONS.oldest(),
+        newest: Some(runtime::VERSIONS.newest()),
+        epoch: 3,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-rw".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: SEG,
+                part_bytes: SEG,
+                reserved: 0,
+                units: 32,
+                limit: 8192,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-ro".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: SEG,
+                part_bytes: SEG,
+                reserved: 0,
+                units: 0,
+                limit: 8192,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots 1".to_owned(),
+                tier: Medium::Device,
+                space: "slots 1".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(SEG, 64)],
+            },
+            Class {
+                units: 1,
+                host: None,
+                tensors: [1; 32],
+                encoding: [1; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(SEG, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 2,
+        groups: vec![Group {
+            id: group_id,
+            memory: "memory".to_owned(),
+            slots: 16,
+            regions: vec![vec![0, 1], vec![0, 1], Vec::new()],
+            receives: Vec::new(),
+            parts: Vec::new(),
+        }],
+        schedulers: vec![vec![group_id]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 32), (1, 0), (2, 4)],
+        segments: vec![
+            Segments::default(),
+            Segments::default(),
+            Segments::default(),
+        ],
+        limits: vec![8192, 8192, 4],
+        registers: vec![Registers { completed: vec![0] }],
+        session: 1,
+        version: Some(runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+
+    let mut cap = capacity();
+    cap.kv_cache = Some(proto::config::KvCacheConfig {
+        block_size: std::num::NonZeroU32::new(16),
+        host_tier: false,
+        ..proto::config::KvCacheConfig::default()
+    });
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+        Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+        Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+        Shape::decode(16, true),
+        Shape::decode(16, false),
+    ]);
+    cap.cache_groups = vec![
+        (crate::batch::cache::ContextPolicy::append(), 16),
+        (crate::batch::cache::ContextPolicy::overwrite(), 16),
+    ];
+    cap.seeds = vec![Key([0x11; 32]), Key([0x22; 32])];
+
+    let group_cfg = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        1,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .remove(0);
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let mut sched = Scheduler::new(
+        SchedulerConfig {
+            max_running_requests: 16,
+            ..Default::default()
+        },
+        GenerationLimits::default(),
+        &layout,
+        &opened,
+        0,
+        engine,
+        vec![(group_cfg, cap)],
+        built_in(),
+        Box::new(RecordingExecutor::default()),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("build dual-arena hybrid test scheduler");
+
+    // Seed 2 appended KV blocks (class 0) + 1 overwritten GDN snapshot (class 1) into
+    // `Serving`.
+    let kv0 = Key([0xa1; 32]);
+    let kv1 = Key([0xa2; 32]);
+    let gdn_snap = Key([0xb1; 32]);
+    finish_initial_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (kv1, 0, 16, 0, 1, 0),
+            (kv0, 0, 16, 0, 1, 0),
+            (gdn_snap, 1, 16, 0, 1, 0),
+        ],
+    );
+    assert_eq!(sched.serving.contexts().shared_blocks(0).len(), 3);
+
+    // (1) Before `Message::Growing` is even registered, `kv_ro` maps zero bytes (`ro == 0`):
+    //     admit a running request so `refill_group` has non-empty class demand and enters
+    //     `refill_immutable`. Neither proactive `refill_immutable` nor reactive `Upcall`
+    //     (`relieve_immutable_publish`) may evict the seeded blocks while `ro == 0`.
+    let req = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(1),
+        trace: 0,
+        prompt_token_ids: vec![7; 32],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 4,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            read: false,
+            write: false,
+            ..Default::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(req)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    assert_eq!(sched.allocator.bytes(1), 0);
+    let evicts_at_zero: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+        .collect();
+    assert!(
+        evicts_at_zero.is_empty(),
+        "ro == 0 must never trigger self-eviction of seeded prefix cache: {evicts_at_zero:?}"
+    );
+    assert_eq!(
+        sched.serving.contexts().shared_blocks(0).len(),
+        3,
+        "all 3 seeded blocks (KV + GDN snapshot) must survive while ro == 0"
+    );
+
+    let ro_publish_demand = storage::runtime::Demand {
+        owner: OwnerId(1),
+        context: 0,
+        position: 0,
+        arena: 1,
+        bytes: SEG,
+        align: 64,
+        optional: false,
+        copy_of: None,
+    };
+
+    // Reactive `Upcall` with unplaced publish demand in `kv_ro == 0`: must not evict.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![ro_publish_demand],
+            held: Some(Vec::new()),
+        },
+    );
+    sched.step();
+    let evicts_upcall_zero: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+        .collect();
+    assert!(
+        evicts_upcall_zero.is_empty(),
+        "Upcall publish miss while ro == 0 must not evict seeded blocks: {evicts_upcall_zero:?}"
+    );
+    assert_eq!(sched.serving.contexts().shared_blocks(0).len(), 3);
+
+    // (2) Partial post-switch growth arrives (`kv_ro` grows to 1 full segment, still below
+    //     target with `Message::Growing(1, Some(16))` active): occupy that 1 segment and send
+    //     an unplaced `Upcall` (reproducing `retry_unpublished` on first segment grant) ->
+    //     neither `refill_immutable` nor `relieve_immutable_publish` may evict seeded blocks!
+    sched.apply(Message::Growing(1, Some(16)));
+    let (rx_tx, _rx_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Resize(1, 1, rx_tx));
+    sched.step();
+    for (id, r) in drain_requests(&mut pool) {
+        if matches!(r, Request::Resize { arena: 1, .. }) {
+            push_completion(&mut pool, id, Completion::Resized { bytes: SEG });
+        }
+    }
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert_eq!(sched.allocator.bytes(1), SEG);
+
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 2,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![ro_publish_demand],
+            held: Some(vec![Page {
+                arena: 1,
+                offset: 0,
+                bytes: SEG,
+            }]),
+        },
+    );
+    sched.step();
+    assert_eq!(sched.allocator.usage(1), (SEG, SEG));
+    let evicts_while_growing: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+        .collect();
+    assert!(
+        evicts_while_growing.is_empty(),
+        "active Message::Growing on kv_ro must suppress self-eviction during retry_unpublished: {evicts_while_growing:?}"
+    );
+    assert_eq!(
+        sched.serving.contexts().shared_blocks(0).len(),
+        3,
+        "all 3 seeded blocks (KV + GDN snapshot) must survive partial post-switch kv_ro growth"
+    );
+
+    // (3) Post-switch growth completes (`Message::Growing(1, None)`): steady-state LRU
+    //     eviction in full `kv_ro` resumes normally on the next step.
+    sched.apply(Message::Growing(1, None));
+    sched.step();
+    let steady_evicts: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+        .collect();
+    assert!(
+        !steady_evicts.is_empty(),
+        "once growth completes and kv_ro is full, steady-state LRU eviction must resume"
+    );
+    assert!(
+        sched.serving.contexts().shared_blocks(0).len() < 3,
+        "steady-state eviction must reclaim at least one seeded block once growth completes"
+    );
+}
+
+/// Regression for stale eviction retry cleanup (`#1015`/`#1016`): re-learning a previously
+/// kept/set-aside key via `Message::Relist` (`catalogued`) or re-committing it via
+/// `Completion::Committed` / `Completion::Duplicate` must clear it from `pending_evicts`,
+/// `kept`, `aside`, and `asked_idle`, preventing subsequent `Completion::Freed` from spamming
+/// `Request::Evict` for an actively cached block.
+#[test]
+fn relearning_or_committing_clears_stale_eviction_retries() {
+    let (mut sched, mut pool, _, _) = make_scheduler();
+    let key_relist = Key([0x51; 32]);
+    let key_commit = Key([0x52; 32]);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Populate every eviction retry container with both keys, simulating keys previously
+    // reclaimed by `Serving` while `BufferPool` kept them due to live holders.
+    for key in [key_relist, key_commit] {
+        sched.blocks.evicts.pending_evicts.push(key);
+        sched.blocks.evicts.kept.push(key);
+        sched.blocks.evicts.aside.push(key);
+        sched.blocks.evicts.asked_idle.insert(key);
+    }
+
+    // (1) `Message::Relist` -> `catalogued()` learns `key_relist`: must purge `key_relist`
+    //     from all 4 eviction retry structures while leaving `key_commit` untouched.
+    sched.apply(Message::Relist);
+    sched.step();
+    let list_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, Request::List).then_some(id))
+        .expect("Relist submits Request::List");
+    push_completion(
+        &mut pool,
+        list_id,
+        Completion::Listing {
+            keys: vec![(key_relist, 0, 16, 0, 1, 0)],
+        },
+    );
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert!(!sched.blocks.evicts.pending_evicts.contains(&key_relist));
+    assert!(!sched.blocks.evicts.kept.contains(&key_relist));
+    assert!(!sched.blocks.evicts.aside.contains(&key_relist));
+    assert!(!sched.blocks.evicts.asked_idle.contains(&key_relist));
+    assert!(sched.blocks.evicts.aside.contains(&key_commit));
+
+    // (2) `Completion::Duplicate` for `Request::Commit { key: key_commit }`: must purge
+    //     `key_commit` from all 4 eviction retry structures as well.
+    sched.pair.submit_unstamped_commit(Request::Commit {
+        owner: OwnerId(9),
+        class: 0,
+        at: 0,
+        key: key_commit,
+        tokens: 16,
+        after: Vec::new(),
+    });
+    sched.pair.flush(sched.executor.as_ref());
+    sched.pair.post().expect("post commit");
+    let commit_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, r)| matches!(r, Request::Commit { .. }).then_some(id))
+        .expect("submitted Request::Commit");
+    push_completion(&mut pool, commit_id, Completion::Duplicate);
+    sched.step();
+    let _ = drain_requests(&mut pool);
+    assert!(!sched.blocks.evicts.pending_evicts.contains(&key_commit));
+    assert!(!sched.blocks.evicts.kept.contains(&key_commit));
+    assert!(!sched.blocks.evicts.aside.contains(&key_commit));
+    assert!(!sched.blocks.evicts.asked_idle.contains(&key_commit));
+
+    // (3) Subsequent `Completion::Freed` must submit ZERO `Request::Evict` for either key.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Freed {
+            pages: vec![Page {
+                arena: 0,
+                offset: 0,
+                bytes: PAGE,
+            }],
+        },
+    );
+    sched.step();
+    let evicts: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, r)| matches!(r, Request::Evict { .. }))
+        .collect();
+    assert!(
+        evicts.is_empty(),
+        "freed places must not re-evict keys cleared by catalogued/committed: {evicts:?}"
+    );
+}
+
+/// Derives the exact published block keys (`at = 0, 1, 2`) for `prompt` on `make_dual_scheduler`
+/// by running one lent import whose `Take` returns empty so every whole block emits `Commit`.
+fn derive_dual_prefix_keys(prompt: &[u32], lent_tokens: u32) -> Vec<storage::Key> {
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(512, 512);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+    let _ = drain_requests(&mut pool);
+
+    let root = sched.lend_root_for_test(0);
+    let lent = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(100),
+        trace: 0,
+        prompt_token_ids: prompt.to_vec(),
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 2,
+            owner: 50,
+            tokens: lent_tokens,
+            stored: 0,
+            root: Some(root),
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(lent)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut commits: Vec<(u32, storage::Key)> = Vec::new();
+    for _ in 0..8 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        let reqs = drain_requests(&mut pool);
+        if reqs.is_empty() {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import { .. } => {
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Imported {
+                            pages: vec![Page {
+                                arena: 0,
+                                offset: 0,
+                                bytes: PAGE,
+                            }],
+                        },
+                    );
+                }
+                Request::Commit {
+                    class: 0, at, key, ..
+                } => {
+                    commits.push((at, key));
+                    push_completion(&mut pool, id, Completion::Committed);
+                }
+                _ => {}
+            }
+        }
+    }
+    commits.sort_unstable_by_key(|(at, _)| *at);
+    commits.into_iter().map(|(_, key)| key).collect()
+}
+
+/// Drives a same-layout lent continuation through `Attach`, in-place `Take` of all whole
+/// blocks (`0..take_blocks`), and tail `Import` on `sched`, returning its `OwnerId`.
+fn land_in_place_continuation(
+    sched: &mut Scheduler,
+    pool: &mut QueuePair,
+    request_id: u64,
+    prompt: &[u32],
+    lent_tokens: u32,
+    take_blocks: u64,
+) -> OwnerId {
+    let root = sched.lend_root_for_test(0);
+    let lent = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(request_id),
+        trace: 0,
+        prompt_token_ids: prompt.to_vec(),
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 2,
+            owner: 99,
+            tokens: lent_tokens,
+            stored: 0,
+            root: Some(root),
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(lent)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut attached_owner = None;
+    let mut took = false;
+    let mut imported = false;
+    for _ in 0..8 {
+        if imported {
+            // Pause batch dispatch while landing `Completion::Imported` so the continuation
+            // finishes `Publish` and remains idle (`steps.len() == 0`) with no uncompleted GPU
+            // batch in flight.
+            sched.lifecycle.paused = true;
+        }
+        sched.step();
+        if imported {
+            sched.lifecycle.paused = false;
+            break;
+        }
+        let reqs = drain_requests(pool);
+        for (id, req) in reqs {
+            match req {
+                Request::Attach { owner, .. } => {
+                    attached_owner = Some(owner);
+                    push_completion(pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Take { count, .. } => {
+                    assert_eq!(u64::from(count), take_blocks);
+                    took = true;
+                    let blocks = (0..take_blocks)
+                        .map(|idx| {
+                            vec![Page {
+                                arena: 1,
+                                offset: idx * PAGE,
+                                bytes: PAGE,
+                            }]
+                        })
+                        .collect();
+                    push_completion(pool, id, Completion::Taken { blocks });
+                }
+                Request::Import { .. } => {
+                    imported = true;
+                    push_completion(
+                        pool,
+                        id,
+                        Completion::Imported {
+                            pages: vec![Page {
+                                arena: 0,
+                                offset: 0,
+                                bytes: PAGE,
+                            }],
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(took, "continuation must run in-place Request::Take");
+    assert!(imported, "continuation must finish Import");
+    attached_owner.expect("continuation attached owner")
+}
+
+/// Regression for Stage 2 (`same_layout_epoch`) steady-state eviction cascade:
+/// when `self.growth` is empty (`free_pool == 0`, `kv_ro` full) and a same-layout continuation
+/// takes already-catalogued shared prefix blocks via `Request::Take`, `core::contexts` keeps
+/// those duplicate cells as `Cell::Own` (`contexts.holder_count == 0`). `AdoptedHolders` must
+/// keep `effective_holder_count > 0` and exclude them from `effective_unheld_named_count` /
+/// `evict_in` until the continuation releases or finishes, preventing `block 0` from being
+/// forgotten from `Serving` while `BufferPool` keeps it (`refs >= 2`).
+#[test]
+fn steady_state_in_place_adopted_continuation_protects_shared_prefix_from_eviction_until_release() {
+    let prompt = vec![1u32; 4 * 16];
+    let prefix_keys = derive_dual_prefix_keys(&prompt, 56);
+    assert_eq!(
+        prefix_keys.len(),
+        3,
+        "56 lent tokens span 3 full 16-token blocks"
+    );
+    let cold_key = storage::Key([0xCC; 32]);
+
+    let (mut sched, mut pool, _, stamped) = make_dual_scheduler_stamped(512, 512);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+
+    // Seed catalogue in `BufferPool::list` order: shared prefix blocks `0..3` oldest (front of
+    // LRU), unrelated cold block newest (back of LRU). With 512 free `kv_ro` units (one full
+    // 2 MiB slab > step headroom), initial listing and continuation adoption retain all 4
+    // blocks cleanly before we simulate steady-state full `kv_ro` occupancy.
+    finish_initial_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (prefix_keys[0], 0, 16, 1, 1, 0),
+            (prefix_keys[1], 0, 16, 1, 1, 0),
+            (prefix_keys[2], 0, 16, 1, 1, 0),
+            (cold_key, 0, 16, 1, 1, 0),
+        ],
+    );
+    let _ = drain_requests(&mut pool);
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 4);
+
+    // Land the same-layout continuation via in-place `Take` (`blocks 0..3`) + tail `Import`.
+    let _cont_owner = land_in_place_continuation(&mut sched, &mut pool, 7, &prompt, 56, 3);
+
+    // Now fill all 512 pages of `kv_ro` (arena 1, 1 full 2 MiB slab) in steady state
+    // (`self.growth` empty, `free_pool == 0`) so `refill_immutable` sees `ro_room == 0` and
+    // invokes `evict_in`.
+    let ro_pages: Vec<Page> = (0..512)
+        .map(|idx| Page {
+            arena: 1,
+            offset: idx * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    let _ = sched
+        .allocator
+        .answer((1, false), Some(1), &[], Some(ro_pages), |_| None)
+        .expect("seed full kv_ro occupancy");
+    assert!(sched.arenas.growth.is_empty());
+    assert_eq!(sched.free_pool_bytes(0, 1), 0);
+
+    // `core::contexts` kept duplicate `Cell::Own` (`holder_count == 0`), yet effective holder
+    // counts and unheld counts accurately reflect the live in-place continuation.
+    for key in &prefix_keys {
+        assert_eq!(
+            sched
+                .serving
+                .contexts()
+                .holder_count(0, &hlse_core::key::Key(key.0)),
+            0,
+            "core::contexts keeps already-catalogued taken block as Cell::Own"
+        );
+        assert_eq!(
+            sched.effective_holder_count(0, key),
+            1,
+            "effective_holder_count must include active in-place adopted continuation"
+        );
+    }
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 1);
+    assert!(sched.has_effective_unheld_named(0, 0));
+
+    // First `refill()` under full `kv_ro` must evict ONLY `cold_key` and never touch prefix
+    // blocks `0..3` even though `block 0` sat at the oldest head of the LRU queue.
+    sched.refill();
+    sched.flush_evicts();
+    sched.pair.post().unwrap();
+    let mut evicts_1 = Vec::new();
+    for (id, req) in drain_requests(&mut pool) {
+        if let Request::Evict { keys } = req {
+            evicts_1.extend(keys.iter().copied());
+            push_completion(&mut pool, id, Completion::Evicted { keys });
+        }
+    }
+    assert_eq!(
+        evicts_1,
+        vec![cold_key],
+        "refill must skip in-place held prefix blocks and evict only cold_key"
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    // Mark `cold_key`'s returning reservation settled while `kv_ro` remains full so both the
+    // next refill (while held) and the final refill (after release) see `returning == 0`.
+    sched.blocks.reserve.arrived([(1, PAGE)]);
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+    assert!(!sched.has_effective_unheld_named(0, 0));
+
+    // Second `refill()` with zero genuinely unheld blocks must emit ZERO evictions.
+    sched.refill();
+    sched.flush_evicts();
+    sched.pair.post().unwrap();
+    let evicts_2: Vec<storage::Key> = drain_requests(&mut pool)
+        .into_iter()
+        .flat_map(|(_, req)| match req {
+            Request::Evict { keys } => keys,
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(
+        evicts_2.is_empty(),
+        "refill must not evict in-place held shared prefix blocks when no cold blocks remain: {evicts_2:?}"
+    );
+
+    // A fresh arrival with the same prompt must immediately map and `Pin` all 3 shared prefix
+    // blocks (48-token prefix cache hit, zero miss).
+    let fresh = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(8),
+        trace: 0,
+        prompt_token_ids: prompt,
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(fresh)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.admit();
+    sched.lifecycle.paused = true;
+    sched.step();
+    let mut pinned_keys = Vec::new();
+    for (id, req) in drain_requests(&mut pool) {
+        match req {
+            Request::Attach { .. } => {
+                push_completion(&mut pool, id, Completion::Attached { slot: 1 });
+            }
+            Request::Pin {
+                class: 0,
+                at: 0,
+                keys,
+                ..
+            } => {
+                let blocks = (0..keys.len() as u64)
+                    .map(|idx| {
+                        vec![Page {
+                            arena: 1,
+                            offset: idx * PAGE,
+                            bytes: PAGE,
+                        }]
+                    })
+                    .collect();
+                pinned_keys = keys;
+                push_completion(&mut pool, id, Completion::Pinned { blocks, host: 0 });
+            }
+            _ => {}
+        }
+    }
+    sched.step();
+    sched.lifecycle.paused = false;
+    assert_eq!(
+        pinned_keys, prefix_keys,
+        "fresh arrival must still hit all 3 shared prefix blocks after steady-state refill"
+    );
+    // Overlapping `Contexts` (`Cell::Shared`, count 1) + `AdoptedHolders` (count 1) = 2, and
+    // unheld count remains 0 without underflow.
+    for key in &prefix_keys {
+        assert_eq!(sched.effective_holder_count(0, key), 2);
+    }
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+
+    // Once the continuation ends (`Forget`), `adopted_holders` drains to empty while req 8
+    // still holds `Cell::Shared` (`effective_holder_count == 1`).
+    sched.take(Input::Cancelled { request: 7 });
+    sched.perform();
+    assert!(sched.handoff.adopted_holders.is_empty());
+    for key in &prefix_keys {
+        assert_eq!(sched.effective_holder_count(0, key), 1);
+    }
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+
+    // Once req 8 also ends, all 3 shared prefix blocks become cleanly unheld and evictable.
+    sched.take(Input::Cancelled { request: 8 });
+    sched.perform();
+    sched.pair.flush(sched.executor.as_ref());
+    let detaches: Vec<Request> = std::mem::take(&mut *stamped.lock().unwrap());
+    if !detaches.is_empty() {
+        sched.apply(Message::Submit(detaches));
+    }
+    sched.pair.post().unwrap();
+    let _ = drain_requests(&mut pool);
+    for key in &prefix_keys {
+        assert_eq!(sched.effective_holder_count(0, key), 0);
+    }
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+    assert!(sched.has_effective_unheld_named(0, 0));
+
+    // Once an unrelated request arrives under full `kv_ro`, `refill()` has active step demand
+    // again and resumes normal LRU eviction of the now-unheld prefix blocks.
+    let unrelated = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(9),
+        trace: 0,
+        prompt_token_ids: vec![9u32; 4 * 16],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(unrelated)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.refill();
+    sched.flush_evicts();
+    sched.pair.post().unwrap();
+    let evicts_after_release: Vec<storage::Key> = drain_requests(&mut pool)
+        .into_iter()
+        .flat_map(|(_, req)| match req {
+            Request::Evict { keys } => keys,
+            _ => Vec::new(),
+        })
+        .collect();
+    let evicted_set: HashSet<storage::Key> = evicts_after_release.into_iter().collect();
+    let expected_set: HashSet<storage::Key> = prefix_keys.into_iter().collect();
+    assert_eq!(
+        evicted_set, expected_set,
+        "shared prefix blocks must resume normal LRU eviction once all holders leave"
+    );
+}
+
+/// Preempting a same-layout continuation (`Output::Release`) must symmetrically drop its
+/// `AdoptedHolders` entries so the released blocks immediately return to unheld capacity.
+#[test]
+fn preempting_in_place_adopted_continuation_releases_adopted_holders() {
+    let prompt = vec![1u32; 4 * 16];
+    let prefix_keys = derive_dual_prefix_keys(&prompt, 56);
+    assert_eq!(prefix_keys.len(), 3);
+
+    let (mut sched, mut pool, _) = make_dual_scheduler(512, 512);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+
+    finish_initial_listing(
+        &mut sched,
+        &mut pool,
+        prefix_keys
+            .iter()
+            .map(|&key| (key, 0, 16, 1, 1, 0))
+            .collect(),
+    );
+    let _ = drain_requests(&mut pool);
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+
+    let _cont_owner = land_in_place_continuation(&mut sched, &mut pool, 7, &prompt, 56, 3);
+    for key in &prefix_keys {
+        assert_eq!(
+            sched
+                .serving
+                .contexts()
+                .holder_count(0, &hlse_core::key::Key(key.0)),
+            0
+        );
+        assert_eq!(sched.effective_holder_count(0, key), 1);
+    }
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 0);
+    assert!(!sched.has_effective_unheld_named(0, 0));
+
+    // Preempt the continuation: `Output::Release` must clear `adopted_shared` and return all
+    // 3 blocks to zero effective holders.
+    sched.take(Input::Preempt { request: 7 });
+    sched.perform();
+    assert!(
+        sched.serving.preempted().contains(&7),
+        "idle continuation must be preempted cleanly"
+    );
+    assert!(
+        sched.handoff.adopted_holders.is_empty(),
+        "preemption must clear all in-place adopted holder counts"
+    );
+    for key in &prefix_keys {
+        assert_eq!(sched.effective_holder_count(0, key), 0);
+    }
+    assert_eq!(sched.effective_unheld_named_count(0, 0), 3);
+    assert!(sched.has_effective_unheld_named(0, 0));
+}
+
+/// Behavioral test for same-layout shared `kv_ro` (`bytes > 0`, `RegionSessions >= 2`) during
+/// active `Message::Growing`: both proactive `refill_immutable` and reactive
+/// `relieve_immutable_publish` must recycle cold unheld blocks in place while preserving
+/// `AdoptedHolders`-protected shared prefixes, whereas unshared cross-layout `kv_ro`
+/// (`RegionSessions <= 1`) still suppresses eviction while `Message::Growing` is active.
+#[test]
+fn shared_kv_ro_recycles_cold_unheld_blocks_during_growing_while_preserving_adopted_prefix() {
+    let prompt = vec![1u32; 4 * 16];
+    let prefix_keys = derive_dual_prefix_keys(&prompt, 56);
+    assert_eq!(prefix_keys.len(), 3);
+    let cold_1 = Key([0xe1; 32]);
+    let cold_2 = Key([0xe2; 32]);
+    let unshared_seed = Key([0xe3; 32]);
+
+    let (mut sched, mut pool, _) = make_dual_scheduler(512, 512);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+
+    // Catalogue 3 shared prefix blocks + 2 cold unheld blocks in `kv_ro`.
+    let mut initial_keys: Vec<(Key, u8, u16, u8, u64, u64)> = prefix_keys
+        .iter()
+        .map(|&key| (key, 0, 16, 1, 1, 0))
+        .collect();
+    initial_keys.push((cold_1, 0, 16, 1, 1, 0));
+    initial_keys.push((cold_2, 0, 16, 1, 1, 0));
+    finish_initial_listing(&mut sched, &mut pool, initial_keys);
+    let _ = drain_requests(&mut pool);
+
+    // Land an in-place continuation holding all 3 shared prefix blocks via `AdoptedHolders`.
+    let _cont_owner = land_in_place_continuation(&mut sched, &mut pool, 7, &prompt, 56, 3);
+    let _ = drain_requests(&mut pool);
+
+    // Fill `kv_ro` (`arena 1`: 512 * PAGE = 1 full 2 MiB slab), zero free pool, and activate
+    // `Message::Growing(1, Some(1024))` with `Message::RegionSessions(1, 2)` (same-layout S2
+    // shared `kv_ro` waiting for predecessor retirement).
+    // Fill `kv_ro` (`arena 1`: 512 * PAGE = 1 full 2 MiB slab), zero free pool, and activate
+    // `Message::Growing(1, Some(1024))` while `kv_ro` is still unshared (`RegionSessions == 1`).
+    sched.apply(Message::RegionSessions(0, 1));
+    sched.apply(Message::RegionSessions(1, 1));
+    sched.apply(Message::PoolCapacity(0, 1024));
+    sched.apply(Message::Growing(1, Some(1024)));
+    let ro_full_pages: Vec<Page> = (0..512u64)
+        .map(|i| Page {
+            arena: 1,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    let ro_publish_demand = storage::runtime::Demand {
+        owner: OwnerId(99),
+        context: 0,
+        position: 0,
+        arena: 1,
+        bytes: PAGE,
+        align: 256,
+        optional: false,
+        copy_of: None,
+    };
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(ro_full_pages.clone()),
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    let evicts_while_unshared: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, req)| matches!(req, Request::Evict { .. }))
+        .collect();
+    assert!(
+        evicts_while_unshared.is_empty(),
+        "unshared kv_ro (`sessions <= 1`) must not evict during Growing: {evicts_while_unshared:?}"
+    );
+    assert_eq!(sched.allocator.usage(1), (512 * PAGE, 512 * PAGE));
+    assert_eq!(sched.free_pool_bytes(0, 1), 0);
+    assert!(sched.arenas.growth.contains_key(&1));
+    assert_eq!(sched.region_sessions(1), 1);
+
+    // (1) Switch to shared `kv_ro` (`Message::RegionSessions(1, 2)`, same-layout S2 waiting
+    //     for predecessor retirement): proactive `refill()` (`refill_immutable`) must recycle
+    //     both cold unheld blocks immediately despite active `Message::Growing`, while keeping
+    //     all 3 `AdoptedHolders`-protected shared prefix blocks intact.
+    sched.apply(Message::RegionSessions(1, 2));
+    assert_eq!(sched.region_sessions(1), 2);
+    sched.refill();
+    sched.flush_evicts();
+    sched.pair.post().unwrap();
+    let mut evicts_1 = Vec::new();
+    for (id, req) in drain_requests(&mut pool) {
+        if let Request::Evict { keys } = req {
+            evicts_1.extend(keys.iter().copied());
+            push_completion(&mut pool, id, Completion::Evicted { keys });
+        }
+    }
+    assert_eq!(
+        evicts_1.iter().copied().collect::<HashSet<_>>(),
+        [cold_1, cold_2].into_iter().collect::<HashSet<_>>(),
+        "shared kv_ro (`sessions >= 2`, `bytes > 0`) must recycle cold unheld blocks during Growing"
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    for _ in 0..2 {
+        sched.blocks.reserve.arrived([(1, PAGE)]);
+    }
+    for key in &prefix_keys {
+        assert!(
+            sched.blocks.catalogue.id_of(key).is_some(),
+            "AdoptedHolders prefix block must remain intact"
+        );
+    }
+
+    // (2) Re-learn a cold unheld block while temporarily `RegionSessions == 1` (so `step()`
+    //     does not pre-evict it), switch back to `RegionSessions(1, 2)`, and deliver an
+    //     unplaced publish `Completion::Upcall` (`relieve_immutable_publish`): must recycle
+    //     `cold_2` despite active `Message::Growing`, while preserving all 3 `AdoptedHolders`
+    //     prefix blocks.
+    sched.apply(Message::RegionSessions(1, 1));
+    sched.apply(Message::Relist);
+    sched.lifecycle.paused = true;
+    sched.step();
+    let list_id_shared = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::List).then_some(id))
+        .expect("Relist submits Request::List");
+    let mut relist_shared: Vec<(Key, u8, u16, u8, u64, u64)> = prefix_keys
+        .iter()
+        .map(|&key| (key, 0, 16, 1, 1, 0))
+        .collect();
+    relist_shared.push((cold_2, 0, 16, 1, 1, 0));
+    push_completion(
+        &mut pool,
+        list_id_shared,
+        Completion::Listing {
+            keys: relist_shared,
+        },
+    );
+    sched.step();
+    sched.lifecycle.paused = false;
+    let _ = drain_requests(&mut pool);
+    assert!(sched.blocks.catalogue.id_of(&cold_2).is_some());
+
+    sched.apply(Message::RegionSessions(1, 2));
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 2,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![ro_publish_demand],
+            held: Some(ro_full_pages.clone()),
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    let mut evicts_2 = Vec::new();
+    for (id, req) in drain_requests(&mut pool) {
+        if let Request::Evict { keys } = req {
+            evicts_2.extend(keys.iter().copied());
+            push_completion(&mut pool, id, Completion::Evicted { keys });
+        }
+    }
+    assert_eq!(
+        evicts_2,
+        vec![cold_2],
+        "reactive Upcall publish relief on shared kv_ro must recycle cold_2 during Growing"
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    sched.blocks.reserve.arrived([(1, PAGE)]);
+    for key in &prefix_keys {
+        assert!(
+            sched.blocks.catalogue.id_of(key).is_some(),
+            "AdoptedHolders prefix block must remain intact after reactive publish relief"
+        );
+    }
+
+    // (3) Unshared cross-layout `kv_ro` (`RegionSessions(1, 1)`) with `Message::Growing`
+    //     active must STILL suppress both proactive and reactive eviction to protect seeded
+    //     prefix blocks while post-switch growth is in progress.
+    sched.apply(Message::RegionSessions(1, 1));
+    sched.apply(Message::Relist);
+    sched.lifecycle.paused = true;
+    sched.step();
+    let list_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, Request::List).then_some(id))
+        .expect("Relist submits Request::List");
+    let mut relist_keys: Vec<(Key, u8, u16, u8, u64, u64)> = prefix_keys
+        .iter()
+        .map(|&key| (key, 0, 16, 1, 1, 0))
+        .collect();
+    relist_keys.push((unshared_seed, 0, 16, 1, 1, 0));
+    push_completion(
+        &mut pool,
+        list_id,
+        Completion::Listing { keys: relist_keys },
+    );
+    sched.step();
+    sched.lifecycle.paused = false;
+    let _ = drain_requests(&mut pool);
+    assert!(sched.blocks.catalogue.id_of(&unshared_seed).is_some());
+
+    sched.refill();
+    sched.flush_evicts();
+    sched.pair.post().unwrap();
+    let evicts_unshared_refill: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, req)| matches!(req, Request::Evict { .. }))
+        .collect();
+    assert!(
+        evicts_unshared_refill.is_empty(),
+        "unshared kv_ro (`sessions <= 1`) must preserve seeded blocks during Growing: {evicts_unshared_refill:?}"
+    );
+
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 3,
+            migrate: false,
+            arena: Some(1),
+            demands: vec![ro_publish_demand],
+            held: Some(ro_full_pages),
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    let evicts_unshared_upcall: Vec<_> = drain_requests(&mut pool)
+        .into_iter()
+        .filter(|(_, req)| matches!(req, Request::Evict { .. }))
+        .collect();
+    assert!(
+        evicts_unshared_upcall.is_empty(),
+        "unshared kv_ro Upcall must preserve seeded blocks during Growing: {evicts_unshared_upcall:?}"
+    );
+    assert!(sched.blocks.catalogue.id_of(&unshared_seed).is_some());
+}
+
+/// Behavioral test for event-driven tail-evacuation pacing during a large shrinking
+/// `Message::Bound`: `refill_immutable` must cap per-wave eviction/demotion below the bound to
+/// the bounded sliding window rather than dumping all unheld blocks into `pending_stores` in
+/// one step, and must advance to the next window once the active wave settles.
+#[test]
+fn shrinking_bound_caps_tail_evacuation_refill_to_sliding_window() {
+    let (mut sched, mut pool, _) = make_dual_scheduler(512, 2048);
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+
+    // Tune `copy_budget = 32 * PAGE` -> `bound_tail_evac_window(PAGE, horizon=2)` = `4` pages.
+    let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
+    custom_tuning.copy_budget = 32 * PAGE;
+    sched.policy.tuning.store(Arc::new(custom_tuning));
+    sched.policy.budget.copy_budget = 32 * PAGE;
+
+    // Catalogue 20 unheld cold blocks in `kv_ro`.
+    let cold_keys: Vec<Key> = (1..=20u8).map(|i| Key([i; 32])).collect();
+    finish_initial_listing(
+        &mut sched,
+        &mut pool,
+        cold_keys.iter().map(|&k| (k, 0, 16, 1, 1, 0)).collect(),
+    );
+    let _ = drain_requests(&mut pool);
+
+    // Attach temporary switch-time host tier for class 0 so `evict_in` routes via `Demote`.
+    let (host_tx, host_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, host_tx));
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    assert_eq!(host_rx.try_recv(), Ok(()));
+
+    // Add one running request so `immutable_class_rooms` has active demand (1 block/step).
+    let req = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(1),
+        trace: 0,
+        prompt_token_ids: vec![7; 32],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy {
+            read: false,
+            write: false,
+            ..Default::default()
+        },
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: None,
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(req)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.admit();
+
+    // Populate `kv_ro` (`arena 1`, 2048 pages): fill all 512 pages below `bound = 512 * PAGE`
+    // AND place 100 movable live tail pages past `512 * PAGE`.
+    let mut held_pages: Vec<Page> = (0..512u64)
+        .map(|i| Page {
+            arena: 1,
+            offset: i * PAGE,
+            bytes: PAGE,
+        })
+        .collect();
+    for i in 0..100u64 {
+        held_pages.push(Page {
+            arena: 1,
+            offset: (512 + i) * PAGE,
+            bytes: PAGE,
+        });
+    }
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Upcall {
+            question: 1,
+            migrate: false,
+            arena: Some(1),
+            demands: Vec::new(),
+            held: Some(held_pages),
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    let _ = drain_requests(&mut pool);
+    assert_eq!(
+        sched
+            .allocator
+            .tail_pages_past_bound(1, 512 * PAGE)
+            .get(&PAGE)
+            .copied(),
+        Some(100)
+    );
+
+    // Start a non-yielding shrinking bound (`2048 -> 512` units) on `kv_ro`.
+    let (bound_tx, _bound_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Bound(
+        1,
+        512,
+        Instant::now() + Duration::from_secs(30),
+        false,
+        bound_tx,
+    ));
+    let _ = drain_requests(&mut pool);
+
+    // Wave 1: `refill()` must cap `tail_pages_past_bound` (`100`) to `window = 4` plus the
+    // group's 1-step demand (`64 / 16 == 4` blocks, total `8`), NOT all 20 cold blocks in one
+    // burst.
+    let expected_wave = 8;
+    sched.refill();
+    sched.flush_stores();
+    sched.pair.post().unwrap();
+    let wave1_demoting = sched.tier.eviction_demotes.len();
+    assert_eq!(
+        wave1_demoting, expected_wave,
+        "first refill wave under shrinking bound must cap demotions to step_demand (4) + sliding window (4)"
+    );
+    assert_eq!(
+        sched.tier.storing.len(),
+        expected_wave,
+        "storing queue must not absorb all 20 cold blocks in one burst"
+    );
+
+    // Complete Wave 1's `Request::Store` directly as `Stored`: Wave 2 advances incrementally
+    // within the same bounded window once returning room settles.
+    let mut wave1_store_ids = Vec::new();
+    for (id, req) in drain_requests(&mut pool) {
+        if let Request::Store { keys, .. } = req {
+            wave1_store_ids.push((id, keys));
+        }
+    }
+    assert!(!wave1_store_ids.is_empty());
+    for (id, keys) in wave1_store_ids {
+        push_completion(&mut pool, id, Completion::Stored { keys });
+    }
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    let _ = drain_requests(&mut pool);
+    for _ in 0..wave1_demoting {
+        sched.blocks.reserve.arrived([(1, PAGE)]);
+    }
+    sched.refill();
+    sched.flush_stores();
+    sched.pair.post().unwrap();
+    let wave2_demoting = sched.tier.eviction_demotes.len();
+    assert!(
+        wave2_demoting > 0 && wave2_demoting <= expected_wave,
+        "second refill wave must advance incrementally within the same bounded window (<={expected_wave}), got {wave2_demoting}"
+    );
+}
+
+/// Regression for cross-layout cutover freeze (`P0-2`): during a shrinking lending drain,
+/// `give_back()` must NOT eagerly issue `Resize(0)` (`BufferPool::evict_past`) while lent
+/// owners are actively returning; once `drain.lent` stalls past `LENT_GIVE_BACK_GRACE`, it
+/// breaks a tight-memory catch-22 cleanly, and once the last `Completion::Returned` arrives it
+/// enters the final shrink immediately.
+#[test]
+fn lending_drain_defers_give_back_during_active_cutover_and_breaks_stall() {
+    let (mut sched, mut pool, _submitted, _mapped) = make_scheduler();
+    let cached_key = Key([0x99; 32]);
+    finish_initial_listing(&mut sched, &mut pool, vec![(cached_key, 0, 16, 0, 1, 0)]);
+
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    // Enter the drained serving state (`self.serving.drained() == true`), then simulate an
+    // active shrinking lending drain right after all running requests were lent
+    // (`!drain.lent.is_empty()`).
+    sched.take(Input::Drain {
+        deadline: Some(0),
+        lend: true,
+        fallback: None,
+        wave_limit: Some(usize::MAX),
+    });
+    sched.perform();
+    assert!(sched.serving.drained());
+
+    let lent_a = OwnerId(42);
+    let lent_b = OwnerId(43);
+    let mut lent = HashMap::new();
+    lent.insert(lent_a, 777);
+    lent.insert(lent_b, 778);
+    sched.lifecycle.draining = Some(Drain {
+        reply: reply_tx,
+        cause: MigrationCause::Drain,
+        lent,
+        shrink: true,
+        lend: true,
+        flushing: false,
+        flushed_published: false,
+        flushed_aside: false,
+        shrinking: None,
+        retry_shrink: Vec::new(),
+        retry_shrink_at: None,
+        giving: Vec::new(),
+        lent_evicted: HashSet::new(),
+        lent_shrunk: false,
+        lent_progress_at: None,
+        deferred_lends: Vec::new(),
+        deferred_lends_since: None,
+    });
+
+    // Immediately after lending completes, `step()` -> `give_back()` MUST defer `Resize(0)` so
+    // the old engine never freezes the BufferPool loop during the successor's cutover wave.
+    sched.step();
+    let immediate = drain_requests(&mut pool);
+    assert!(
+        immediate
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Resize { .. })),
+        "active cutover must not emit eager Resize(0) while lent owners are returning: {immediate:?}"
+    );
+    let armed = sched
+        .lifecycle
+        .draining
+        .as_ref()
+        .and_then(|d| d.lent_progress_at)
+        .expect("give_back arms lent_progress_at on first entry");
+
+    // Age `lent_progress_at` near the deadline, then simulate `Completion::Returned` for
+    // `lent_a`: progress refreshes `lent_progress_at` and keeps `Resize(0)` deferred while
+    // `lent_b` is still returning.
+    let near_stale = armed - LENT_GIVE_BACK_GRACE + Duration::from_millis(5);
+    sched.lifecycle.draining.as_mut().unwrap().lent_progress_at = Some(near_stale);
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Returned { owner: lent_a },
+    );
+    sched.step();
+    let after_progress = drain_requests(&mut pool);
+    assert!(
+        after_progress
+            .iter()
+            .all(|(_, req)| !matches!(req, Request::Resize { .. })),
+        "active Completion::Returned progress must keep give_back deferred: {after_progress:?}"
+    );
+    assert!(
+        sched
+            .lifecycle
+            .draining
+            .as_ref()
+            .and_then(|d| d.lent_progress_at)
+            .is_some_and(|t| t > near_stale),
+        "Completion::Returned must refresh lent_progress_at"
+    );
+
+    // If `Completion::Returned` stalls past `LENT_GIVE_BACK_GRACE` (tight-memory catch-22),
+    // `step()` -> `give_back()` breaks the stall automatically by issuing `Resize(0)`.
+    sched.lifecycle.draining.as_mut().unwrap().lent_progress_at =
+        Some(Instant::now() - LENT_GIVE_BACK_GRACE - Duration::from_millis(5));
+    sched.step();
+    let stalled = drain_requests(&mut pool);
+    assert!(
+        stalled
+            .iter()
+            .any(|(_, req)| matches!(req, Request::Resize { arena: 0, bytes: 0 })),
+        "stalled tight-memory catch-22 must emit Resize(0) after LENT_GIVE_BACK_GRACE: {stalled:?}"
+    );
+}
+
+/// Regression for P0-3 (`adopt_in_place` cross-layout `Request::Take` skip): when the Storage
+/// Server reports `RegionSessions(kv_ro, 1)` for a foreign-session lend (`lend.session !=
+/// self.session`), no other session shares `kv_ro` so `adopt_in_place` skips `Request::Take`
+/// and submits `Request::Import` immediately. When `RegionSessions(kv_ro, 2)` is active
+/// (same-layout shared `kv_ro`), `adopt_in_place` still submits `Request::Take` first.
+#[test]
+fn cross_layout_unshared_region_skips_in_place_take_while_shared_keeps_take() {
+    let make_lent_request = |req_id: u64, lent_owner: u64| proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(req_id),
+        trace: 0,
+        prompt_token_ids: vec![1; 3 * 16],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 2,
+            owner: lent_owner,
+            tokens: 40,
+            stored: 0,
+            root: None,
+        }),
+        extras: Default::default(),
+    };
+
+    // (a) Unshared cross-layout `kv_ro` (`RegionSessions(1, 1)`): skips `Request::Take` and
+    //     submits `Request::Import` directly.
+    let (mut sched_cross, mut pool_cross, _outputs_cross) = make_dual_scheduler(8, 8);
+    sched_cross
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched_cross.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched_cross.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched_cross, &mut pool_cross, Vec::new());
+    sched_cross.apply(Message::RegionSessions(0, 1));
+    sched_cross.apply(Message::RegionSessions(1, 1));
+    sched_cross.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(make_lent_request(101, 501))),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched_cross.step();
+    let reqs_cross = drain_requests(&mut pool_cross);
+    assert!(
+        reqs_cross
+            .iter()
+            .all(|(_, r)| !matches!(r, Request::Take { .. })),
+        "unshared cross-layout kv_ro must skip Request::Take: {reqs_cross:?}"
+    );
+    assert!(
+        reqs_cross
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Import { .. })),
+        "unshared cross-layout kv_ro must proceed directly to Request::Import: {reqs_cross:?}"
+    );
+
+    // (b) Shared same-layout `kv_ro` (`RegionSessions(1, 2)`): still submits `Request::Take`.
+    let (mut sched_same, mut pool_same, _outputs_same) = make_dual_scheduler(8, 8);
+    sched_same
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched_same.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched_same.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched_same, &mut pool_same, Vec::new());
+    sched_same.apply(Message::RegionSessions(0, 1));
+    sched_same.apply(Message::RegionSessions(1, 2));
+    sched_same.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(make_lent_request(102, 502))),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched_same.step();
+    let reqs_same = drain_requests(&mut pool_same);
+    assert!(
+        reqs_same
+            .iter()
+            .any(|(_, r)| matches!(r, Request::Take { .. })),
+        "shared same-layout kv_ro must keep in-place Request::Take: {reqs_same:?}"
+    );
+}
+
+/// Regression for P0-4 (same-layout pre-drain `kv_rw -> kv_ro` promotion flush): on a
+/// dual-arena same-layout lending drain (`shrink = false, lend = true`), `Scheduler::lend`
+/// must briefly defer `Request::Lend` while in-flight `kv_rw -> kv_ro` promotions finish so
+/// committed checkpoints land in shared `kv_ro` before Epoch 2 runs `Request::Take`, flush
+/// all deferred lends as soon as promotions settle, and still respect
+/// `DRAIN_PROMOTION_FLUSH_CAP` so cutover never stalls.
+#[test]
+fn same_layout_lending_drain_flushes_pending_dual_promotions_before_lend() {
+    // (a) Defer until active promotion carrier finishes, then immediately submit `Request::Lend`.
+    let (mut sched, mut pool, _outputs, stamped) = make_dual_scheduler_stamped(8, 8);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let owner = land_in_place_continuation(&mut sched, &mut pool, 201, &[1; 3 * 16], 40, 2);
+    stamped.lock().unwrap().clear();
+
+    // Queue a `kv_rw -> kv_ro` promotion move and let `step()` launch its carrier batch.
+    push_completion(
+        &mut pool,
+        RequestId(0),
+        Completion::Move {
+            id: 99,
+            page: Page {
+                arena: 0,
+                offset: 0,
+                bytes: PAGE,
+            },
+            to: Location::Page(Page {
+                arena: 1,
+                offset: 0,
+                bytes: PAGE,
+            }),
+            after: Vec::new(),
+        },
+    );
+    sched.lifecycle.paused = true;
+    sched.step();
+    sched.lifecycle.paused = false;
+    assert_eq!(
+        sched.groups[0].in_flight, 1,
+        "promotion move should launch one carrier batch"
+    );
+    let carrier_id = BatchId(sched.exec.next_batch_raw() - 1);
+
+    // Start a same-layout lending drain (`shrink = false, lend = true`) with immediate deadline.
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        false,
+        true,
+        reply_tx,
+    ));
+    sched.step();
+
+    assert!(
+        stamped
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|req| !matches!(req, Request::Lend { .. })),
+        "same-layout drain must defer Request::Lend while dual-arena promotion carrier runs"
+    );
+    assert_eq!(
+        sched
+            .lifecycle
+            .draining
+            .as_ref()
+            .map(|d| d.deferred_lends.len()),
+        Some(1),
+        "expected 1 deferred lend waiting on dual-arena promotion"
+    );
+
+    // Finish the carrier batch -> `has_pending_dual_promotions()` clears and `Request::Lend`
+    // flushes immediately.
+    let carrier_batch = ScheduleOutput {
+        id: carrier_id,
+        group: GroupId(0),
+        function: Cow::Borrowed("prefill"),
+        kernels: 1,
+        schedule: 1,
+        revision: 0,
+        copy_budget: 0,
+        shape: Shape {
+            function: Cow::Borrowed("prefill"),
+            mode: StepMode::default(),
+            rows: 0,
+            tokens: 0,
+            extent: BatchExtent::None,
+        },
+        requests: Vec::new(),
+        columns: crate::batch::Columns::default(),
+        media: Vec::new(),
+        new_slots: Vec::new(),
+    };
+    sched.apply(Message::Output(
+        carrier_batch,
+        Ok(BatchOutput {
+            calls: Vec::new(),
+            timing: TimingCounters::default(),
+            forward_stats: None,
+        }),
+    ));
+    sched.step();
+
+    assert!(
+        sched
+            .lifecycle
+            .draining
+            .as_ref()
+            .is_some_and(|d| d.deferred_lends.is_empty()),
+        "deferred lends must flush once promotion carrier completes"
+    );
+    assert!(
+        stamped
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner)),
+        "flushed Request::Lend must target the drained owner"
+    );
+
+    // (b) Bounded wait (`DRAIN_PROMOTION_FLUSH_CAP`): if a promotion stays pending past the
+    //     cap, `step()` flushes `Request::Lend` anyway so cutover never stalls.
+    let (mut sched2, mut pool2, _outputs2, stamped2) = make_dual_scheduler_stamped(8, 8);
+    sched2
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched2.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched2.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    finish_initial_listing(&mut sched2, &mut pool2, Vec::new());
+    let owner2 = land_in_place_continuation(&mut sched2, &mut pool2, 202, &[2; 3 * 16], 40, 2);
+    stamped2.lock().unwrap().clear();
+    sched2.groups[0].in_flight = 1;
+    let (reply_tx2, _reply_rx2) = crossbeam_channel::bounded(1);
+    sched2.apply(Message::Drain(
+        MigrationCause::Drain,
+        Some(Instant::now()),
+        false,
+        true,
+        reply_tx2,
+    ));
+    sched2.step();
+    assert_eq!(
+        sched2
+            .lifecycle
+            .draining
+            .as_ref()
+            .map(|d| d.deferred_lends.len()),
+        Some(1)
+    );
+    sched2
+        .lifecycle
+        .draining
+        .as_mut()
+        .unwrap()
+        .deferred_lends_since =
+        Some(Instant::now() - DRAIN_PROMOTION_FLUSH_CAP - Duration::from_millis(5));
+    sched2.step();
+    assert!(
+        stamped2
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|req| matches!(req, Request::Lend { owner: o, .. } if *o == owner2)),
+        "deferred lend must flush once DRAIN_PROMOTION_FLUSH_CAP elapses"
+    );
+}
+
+#[test]
+fn handoff_admit_and_lend_flush_stats_without_waiting_for_report_period() {
+    let (mut sched, mut pool, out_rx, stamped) = make_dual_scheduler_stamped(64, 64);
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    sched.policy.config.report_period = Duration::from_secs(60);
+    sched.obs.published = Instant::now();
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    let drain_stats = |rx: &crossbeam_channel::Receiver<Output>| -> Vec<u64> {
+        let mut running = Vec::new();
+        while let Ok(out) = rx.try_recv() {
+            if let Output::Stats(stats) = out {
+                running.push(stats.num_running_reqs);
+            }
+        }
+        running
+    };
+    let _ = drain_stats(&out_rx);
+
+    // Steady idle step within the 60 s report_period emits no `Output::Stats`.
+    sched.step();
+    assert!(drain_stats(&out_rx).is_empty());
+
+    // 1. Admitting a handed-off request (`lend: Some(..)`) flushes `Output::Stats` immediately
+    //    with `num_running_reqs == 1`, without waiting for `report_period`.
+    let handed_in = proto::request::GenerationRequest {
+        request_id: proto::request::RequestId(42),
+        trace: 0,
+        prompt_token_ids: vec![7; 32],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 2,
+            owner: 99,
+            tokens: 16,
+            stored: 0,
+            root: None,
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(handed_in)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    let mut admit_stats = Vec::new();
+    for _ in 0..8 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        admit_stats.extend(drain_stats(&out_rx));
+        let reqs = drain_requests(&mut pool);
+        if reqs.is_empty() {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                Request::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                Request::Take { .. } => {
+                    push_completion(&mut pool, id, Completion::Taken { blocks: Vec::new() });
+                }
+                Request::Import { .. } => {
+                    // Pause before completing the import so `RecordingExecutor` does not keep
+                    // a follow-up prefill batch perpetually in flight ahead of the lend drain.
+                    sched.lifecycle.paused = true;
+                    push_completion(
+                        &mut pool,
+                        id,
+                        Completion::Imported {
+                            pages: vec![Page {
+                                arena: 0,
+                                offset: 0,
+                                bytes: PAGE,
+                            }],
+                        },
+                    );
+                }
+                Request::Commit { .. } => {
+                    push_completion(&mut pool, id, Completion::Committed);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        admit_stats.contains(&1),
+        "handoff admission must flush Output::Stats immediately with running=1, got {admit_stats:?}"
+    );
+
+    // 2. Draining with `lend = true` hands the request off (`End::Handed`) and immediately
+    //    flushes `Output::Stats` with `num_running_reqs == 0` within the same 60 s window.
+    let (reply_tx, _reply_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::Drain(
+        MigrationCause::Handoff,
+        Some(Instant::now()),
+        false,
+        true,
+        reply_tx,
+    ));
+    let mut saw_lend = false;
+    let mut lend_stats = Vec::new();
+    for _ in 0..8 {
+        sched.step();
+        flush_stamped(&mut sched, &stamped);
+        lend_stats.extend(drain_stats(&out_rx));
+        let reqs = drain_requests(&mut pool);
+        if reqs.is_empty() && saw_lend {
+            break;
+        }
+        for (id, req) in reqs {
+            if matches!(req, Request::Lend { .. }) {
+                saw_lend = true;
+                push_completion(&mut pool, id, Completion::Done);
+            }
+        }
+    }
+    assert!(saw_lend, "drain with lend=true must issue Request::Lend");
+    assert!(
+        lend_stats.contains(&0),
+        "End::Handed must flush Output::Stats immediately with running=0, got {lend_stats:?}"
+    );
+}

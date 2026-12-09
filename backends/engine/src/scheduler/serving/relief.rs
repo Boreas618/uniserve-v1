@@ -76,17 +76,17 @@ impl Scheduler {
         let Some(group) = self.groups.get(index) else {
             return 0;
         };
-        let block = self.block_size.max(1);
+        let block = self.arenas.block_size.max(1);
 
         // Blocks fewer than this many fit in every arena visited so far; `u64::MAX` for no bound.
         let mut blocks = u64::MAX;
-        for (first, &class) in self.contexts.iter().enumerate() {
+        for (first, &class) in self.arenas.contexts.iter().enumerate() {
             let Some((arena, ..)) = self.context_pages(group, first, class) else {
                 continue;
             };
 
             // Visit each arena once, at the first context whose pages lie in it.
-            let seen = self.contexts[..first]
+            let seen = self.arenas.contexts[..first]
                 .iter()
                 .enumerate()
                 .any(|(context, &class)| {
@@ -119,7 +119,7 @@ impl Scheduler {
         let (held, size) = self.joint_usage(arena);
         let mut room = size.saturating_sub(held);
         let mut fixed: u64 = 0;
-        for (context, &class) in self.contexts.iter().enumerate() {
+        for (context, &class) in self.arenas.contexts.iter().enumerate() {
             let Some((at, bytes, pages, _)) = self.context_pages(group, context, class) else {
                 continue;
             };
@@ -139,7 +139,7 @@ impl Scheduler {
         let (mut reached, mut need) = (0u64, fixed);
         loop {
             let (mut slope, mut next) = (0u64, u64::MAX);
-            for (context, &class) in self.contexts.iter().enumerate() {
+            for (context, &class) in self.arenas.contexts.iter().enumerate() {
                 let Some((at, bytes, _, most)) = self.context_pages(group, context, class) else {
                     continue;
                 };
@@ -177,13 +177,13 @@ impl Scheduler {
         context: usize,
         class: u8,
     ) -> Option<(u32, u64, u64, u64)> {
-        let shape = self.layout_classes.get(usize::from(class))?;
+        let shape = self.arenas.layout_classes.get(usize::from(class))?;
         let &region = group.regions(class).first()?;
         let bytes = self.class_block_bytes(class);
-        let block = self.block_size.max(1);
+        let block = self.arenas.block_size.max(1);
         let (fixed, most) = match shape.context {
             Some(runtime::Context::Appended { .. }) => {
-                let window = self.windows.get(context).copied().unwrap_or(0);
+                let window = self.arenas.windows.get(context).copied().unwrap_or(0);
                 if window == 0 {
                     (0, u64::MAX)
                 } else {
@@ -198,8 +198,8 @@ impl Scheduler {
 
     /// The loads under way into requests of group `index`.
     pub(super) fn loading_in(&self, index: usize) -> impl Iterator<Item = &Loading> {
-        self.loading.iter().filter(move |loading| {
-            self.homes.get(&RequestId(loading.load.request())) == Some(&index)
+        self.tier.loading.iter().filter(move |loading| {
+            self.requests.homes.get(&RequestId(loading.load.request())) == Some(&index)
         })
     }
 
@@ -208,6 +208,7 @@ impl Scheduler {
     /// blocks cover the same positions.
     fn load_placed(&self, loading: &Loading) -> usize {
         let copying: Vec<(u8, u32)> = self
+            .tier
             .load_copies
             .values()
             .filter(|(owner, ..)| *owner == loading.owner)
@@ -239,7 +240,7 @@ impl Scheduler {
 
     /// The positions of waiting request `id`'s record: its prompt and the tokens it generated.
     pub(super) fn waiting_record(&self, id: RequestId) -> usize {
-        let prompt = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
+        let prompt = self.requests.get(&id).map_or(0, |entry| entry.prompt.len());
         self.record_len(id.0).max(prompt)
     }
 
@@ -249,7 +250,7 @@ impl Scheduler {
     /// ([`Scheduler::promised`]) and those of the records of the requests loading there that
     /// their loads have not placed.
     pub(super) fn spare_positions(&self, index: usize) -> usize {
-        let block = self.block_size.max(1);
+        let block = self.arenas.block_size.max(1);
         let loading: usize = self
             .loading_in(index)
             .map(|loading| {
@@ -268,20 +269,21 @@ impl Scheduler {
     /// loaded is given back and the load waits to start again ([`Scheduler::withdraw_load`]).
     fn yield_load(&mut self, id: RequestId) {
         let Some(position) = self
+            .tier
             .loading
             .iter()
             .position(|loading| RequestId(loading.load.request()) == id)
         else {
             return;
         };
-        let loading = &mut self.loading[position];
+        let loading = &mut self.tier.loading[position];
         loading.yielding = true;
         for index in std::mem::take(&mut loading.short) {
             if let Some(block) = loading.blocks.get_mut(index) {
                 block.3 = Some(false);
             }
         }
-        if self.loading[position]
+        if self.tier.loading[position]
             .blocks
             .iter()
             .all(|block| block.3.is_some())
@@ -342,12 +344,16 @@ impl Scheduler {
             .serving
             .view(id.0)
             .is_some_and(|view| view.computed >= view.prompt);
-        let writes = self.cache.get(&id).is_none_or(|entry| entry.writes);
+        let writes = self
+            .requests
+            .get(&id)
+            .is_none_or(|entry| entry.binding.writes);
 
         // The step's pages per size: those its `Grow` places past what the request holds, of
         // every class, so a recurrent state's checkpoint page counts beside the appended blocks;
         // a load lacks the blocks the pool found no room for.
         let loading = self
+            .tier
             .loading
             .iter()
             .find(|loading| RequestId(loading.load.request()) == id);
@@ -359,7 +365,10 @@ impl Scheduler {
             None => {
                 let held = self.serving.view(id.0).map_or(0, |view| view.computed);
                 // A request no step of which launched yet (`Entry::seen`) holds no live page.
-                let starts = self.cache.get(&id).is_some_and(|entry| !entry.seen);
+                let starts = self
+                    .requests
+                    .get(&id)
+                    .is_some_and(|entry| !entry.cursor.seen);
                 self.step_lack(index, (held, top), (writes, starts))
             }
         };
@@ -409,6 +418,7 @@ impl Scheduler {
         // In dual-arena mode (`[rw, ro]`), request expansion from the shared free pool or donor
         // arena whenever `rw` runs short of the target pages before preempting running requests.
         let unheld_bytes: u64 = self
+            .arenas
             .contexts
             .iter()
             .enumerate()
@@ -423,7 +433,8 @@ impl Scheduler {
                 && arena == rw
             {
                 if bytes > 0 {
-                    self.rw_shortage_bytes
+                    self.arenas
+                        .rw_shortage_bytes
                         .entry(rw)
                         .and_modify(|current| *current = (*current).max(bytes))
                         .or_insert(bytes);
@@ -454,7 +465,10 @@ impl Scheduler {
                 .serving
                 .view(request.0)
                 .map_or(0, |view| view.computed.saturating_add(view.in_flight));
-            let writes = self.cache.get(&request).is_none_or(|entry| entry.writes);
+            let writes = self
+                .requests
+                .get(&request)
+                .is_none_or(|entry| entry.binding.writes);
             self.needs_places(index, held_pos, writes)
                 .unwrap_or_default()
         };
@@ -462,8 +476,8 @@ impl Scheduler {
         // giving way once their copies in flight end: the request waits for them rather than
         // take more victims than its step lacks.
         let mut freed = credited;
-        for request in &self.yielding {
-            if self.homes.get(request) == Some(&index) {
+        for request in &self.exec.yielding {
+            if self.requests.homes.get(request) == Some(&index) {
                 freed.add_all(&held_places(*request), 1);
             }
         }
@@ -482,7 +496,7 @@ impl Scheduler {
         let growing = self.below_reach(index);
         let preempted_now = self.serving.preempted();
         let is_continuation = |req: RequestId| {
-            self.cache
+            self.requests
                 .get(&req)
                 .is_some_and(|entry| entry.input.lend.is_some())
         };
@@ -501,6 +515,7 @@ impl Scheduler {
             ArenaRole::Mutable
         };
         let class_cache_roles: HashMap<u8, ArenaRole> = self
+            .arenas
             .contexts
             .iter()
             .copied()
@@ -540,9 +555,9 @@ impl Scheduler {
         // `core::serving::plan_shortage_relief`.
         let mut candidate_places: HashMap<RequestId, Places> = HashMap::new();
         let mut candidates: Vec<ReliefCandidate> = Vec::new();
-        for (&request, &home) in &self.homes {
+        for (&request, &home) in &self.requests.homes {
             if home != index
-                || self.yielding.contains(&request)
+                || self.exec.yielding.contains(&request)
                 || preempted_now.contains(&request.0)
                 || self.serving.view(request.0).is_none()
             {
@@ -551,7 +566,10 @@ impl Scheduler {
             let places = held_places(request);
             let held_rw = places.total_pages();
             let oversized = self.serving.view(request.0).is_some_and(|view| {
-                let writes = self.cache.get(&request).is_none_or(|entry| entry.writes);
+                let writes = self
+                    .requests
+                    .get(&request)
+                    .is_none_or(|entry| entry.binding.writes);
                 view.computed < view.prompt && !self.fits_now(index, view.prompt, writes)
             });
             candidates.push(ReliefCandidate {
@@ -605,7 +623,7 @@ impl Scheduler {
         // size and at least [`RELIEF_WINDOW`], so the schedule's order chooses among more than it
         // takes while its work stays independent of the published blocks' count. Each block's
         // time is when it was released.
-        let mut classes: Vec<u8> = self.contexts.clone();
+        let mut classes: Vec<u8> = self.arenas.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
         let mut blocks: Vec<(usize, Block)> = Vec::new();
@@ -638,7 +656,7 @@ impl Scheduler {
             if let Some((rw, ro)) = dual {
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 if self.free_pool_bytes(rw, ro) > 0
-                    || (self.expand.is_expanding(rw) && ro_size > ro_held)
+                    || (self.arenas.expand.is_expanding(rw) && ro_size > ro_held)
                 {
                     continue;
                 }
@@ -660,14 +678,14 @@ impl Scheduler {
             if self.groups.len() <= 1 {
                 window = window.min(unheld_for_class);
             }
-            if self.overwritten.contains(&class) {
+            if self.arenas.overwritten.contains(&class) {
                 self.ensure_shared_prefix_snapshots_anchored();
             }
             let contexts = self.serving.contexts();
-            let adopted_holders = &self.adopted_holders;
-            let eviction_demotes = &self.eviction_demotes;
-            let storing = &self.storing;
-            let oldest = self.blocks.oldest_unheld_skipping(
+            let adopted_holders = &self.handoff.adopted_holders;
+            let eviction_demotes = &self.tier.eviction_demotes;
+            let storing = &self.tier.storing;
+            let oldest = self.blocks.catalogue.oldest_unheld_skipping(
                 class,
                 window,
                 |key| adopted_holders.effective_holder_count(contexts, index, key),
@@ -682,7 +700,7 @@ impl Scheduler {
                     BlockId(id as u64),
                     0,
                     at,
-                    u32::try_from(self.block_size).unwrap_or(u32::MAX),
+                    u32::try_from(self.arenas.block_size).unwrap_or(u32::MAX),
                 );
                 blocks.push((id, lent));
                 block_pages.insert(id, places.clone());
@@ -739,7 +757,7 @@ impl Scheduler {
                 Ok(victims) => victims,
                 Err(fault) => return self.schedule_failed(fault),
             };
-        self.shortages.insert(index);
+        self.exec.shortages.insert(index);
 
         let mut evicted = false;
         let mut preempted = false;
@@ -789,7 +807,7 @@ impl Scheduler {
                             newly_freed.add_all(places, 1);
                             preempted = true;
                         } else {
-                            self.yielding.insert(request);
+                            self.exec.yielding.insert(request);
                             yielding = true;
                         }
                         // The short request giving way itself needs no room any more.
@@ -830,7 +848,7 @@ impl Scheduler {
                 group = index,
                 top,
                 held_requests = self.groups.get(index).map_or(0, |group| group.held),
-                published = self.blocks.len(),
+                published = self.blocks.catalogue.len(),
                 ?arenas,
                 "a shortage found nothing that gives way"
             );
@@ -851,7 +869,7 @@ impl Scheduler {
 
     /// The pages of one block of class `class` on group `index` placed in explicit arena `arena`.
     pub(super) fn class_places_in(&self, class: u8, arena: u32) -> Option<Places> {
-        let shape = self.layout_classes.get(usize::from(class))?;
+        let shape = self.arenas.layout_classes.get(usize::from(class))?;
         let mut places = Places::default();
         for &(bytes, align) in &shape.pages {
             places.add((arena, bytes, align), 1);
@@ -872,8 +890,8 @@ impl Scheduler {
     /// `index`: what a block of a request's record takes across its appended classes.
     fn block_places(&self, index: usize) -> Places {
         let mut places = Places::default();
-        for &class in &self.contexts {
-            if self.overwritten.contains(&class) {
+        for &class in &self.arenas.contexts {
+            if self.arenas.overwritten.contains(&class) {
                 continue;
             }
             if let Some(each) = self.class_places(index, class) {
@@ -899,14 +917,14 @@ impl Scheduler {
         (held, top): (usize, usize),
         (writes, starts): (bool, bool),
     ) -> Places {
-        let block = self.block_size.max(1);
+        let block = self.arenas.block_size.max(1);
         let lacking = top.div_ceil(block).saturating_sub(held / block).max(1);
         let mut lack = Places::default();
-        for &class in &self.contexts {
+        for &class in &self.arenas.contexts {
             let Some(each) = self.class_places(index, class) else {
                 continue;
             };
-            let blocks = if self.overwritten.contains(&class) {
+            let blocks = if self.arenas.overwritten.contains(&class) {
                 usize::from(writes) + usize::from(starts)
             } else {
                 lacking
@@ -920,7 +938,7 @@ impl Scheduler {
     /// class one step may place ([`Scheduler::step_blocks`]).
     fn step_reserve(&self, index: usize) -> Places {
         let mut reserve = Places::default();
-        for &class in &self.contexts {
+        for &class in &self.arenas.contexts {
             let Some(each) = self.class_places(index, class) else {
                 continue;
             };
@@ -946,12 +964,12 @@ impl Scheduler {
     /// block's end (the checkpoint the step writes there) and on its first step (its live page),
     /// at most one a step ([`Scheduler::steps_checkpoints`]).
     pub(super) fn steps_blocks(&self, index: usize, class: u8, steps: usize) -> usize {
-        if self.overwritten.contains(&class) {
+        if self.arenas.overwritten.contains(&class) {
             return self.steps_checkpoints(index, steps);
         }
         let (tokens, requests) = self.steps_bounds(index, steps);
         tokens
-            .div_ceil(self.block_size.max(1))
+            .div_ceil(self.arenas.block_size.max(1))
             .saturating_add(requests)
     }
 
@@ -977,7 +995,7 @@ impl Scheduler {
         request: RequestId,
         view: &hlse_core::serving::RequestView,
     ) -> usize {
-        let max_width = 1 + self.config.draft_tokens;
+        let max_width = 1 + self.policy.config.draft_tokens;
         if view.computed.saturating_add(view.in_flight) < view.prompt {
             return max_width;
         }
@@ -985,6 +1003,7 @@ impl Scheduler {
             return (stated as usize).min(max_width);
         }
         if let Some((_, bound)) = self
+            .exec
             .launched
             .values()
             .filter_map(|launched| {
@@ -999,9 +1018,9 @@ impl Scheduler {
     }
 
     fn steps_checkpoints(&self, index: usize, steps: usize) -> usize {
-        let block = self.block_size.max(1);
-        let chunk = usize::try_from(self.budget.chunk).unwrap_or(usize::MAX);
-        let max_width = 1 + self.config.draft_tokens;
+        let block = self.arenas.block_size.max(1);
+        let chunk = usize::try_from(self.policy.budget.chunk).unwrap_or(usize::MAX);
+        let max_width = 1 + self.policy.config.draft_tokens;
         let prefill = chunk.saturating_mul(steps);
         // The pages a request from `computed` of `prompt` positions places at step width `width`.
         let pages = |prompt: usize, computed: usize, width: usize, starts: bool| {
@@ -1015,15 +1034,16 @@ impl Scheduler {
         };
 
         let running = self
+            .requests
             .homes
             .iter()
             .filter(|&(_, &home)| home == index)
             .filter_map(|(request, _)| {
                 let view = self.serving.view(request.0)?;
-                let entry = self.cache.get(request);
+                let entry = self.requests.get(request);
                 // A request no step of which launched yet (its slot not started, `Entry::seen`)
                 // places its live page with its first step's `Grow`.
-                let starts = entry.is_some_and(|entry| !entry.seen);
+                let starts = entry.is_some_and(|entry| !entry.cursor.seen);
                 let reserved = view.computed + view.in_flight;
                 let width = self.request_decode_width(*request, &view);
 
@@ -1031,7 +1051,7 @@ impl Scheduler {
                 // live page included, and none counted again for the next steps.
                 let unanswered = entry
                     .and_then(|entry| entry.owner)
-                    .and_then(|(owner, _)| self.growing.get(&owner))
+                    .and_then(|(owner, _)| self.exec.growing.get(&owner))
                     .filter(|grow| grow.group() as usize == index);
                 Some(match unanswered {
                     Some(grow) => (
@@ -1042,17 +1062,19 @@ impl Scheduler {
                 })
             });
         let waiting = self
+            .requests
             .waiting
             .iter()
-            .filter_map(|request| self.cache.get(request))
+            .filter_map(|request| self.requests.get(request))
             .map(|entry| ((0, 0), pages(entry.prompt.len(), 0, max_width, true)));
         let resuming = self
+            .requests
             .preempted
             .iter()
             .filter_map(|request| self.serving.view(request.0))
             .map(|view| ((0, 0), pages(view.prompt, 0, max_width, true)));
 
-        let calls = self.budget.calls.saturating_mul(steps);
+        let calls = self.policy.budget.calls.saturating_mul(steps);
         overwritten_demand(running.chain(waiting).chain(resuming), calls)
     }
 
@@ -1065,8 +1087,8 @@ impl Scheduler {
     /// computes at most the step's tokens (`Budget::tokens`) of at most its calls
     /// (`Budget::calls`). A waiting request may start on any group, so each group counts it.
     fn steps_bounds(&self, index: usize, steps: usize) -> (usize, usize) {
-        let chunk = usize::try_from(self.budget.chunk).unwrap_or(usize::MAX);
-        let max_width = 1 + self.config.draft_tokens;
+        let chunk = usize::try_from(self.policy.budget.chunk).unwrap_or(usize::MAX);
+        let max_width = 1 + self.policy.config.draft_tokens;
         let prefill = chunk.saturating_mul(steps);
         // The positions a request computes over the steps: what is left of its prompt, at most
         // the chunks of the steps, and a decode's positions in every step.
@@ -1079,6 +1101,7 @@ impl Scheduler {
         };
 
         let running = self
+            .requests
             .homes
             .iter()
             .filter(|&(_, &home)| home == index)
@@ -1088,11 +1111,13 @@ impl Scheduler {
                 Some(positions(view.prompt, view.computed, width))
             });
         let waiting = self
+            .requests
             .waiting
             .iter()
-            .filter_map(|request| self.cache.get(request))
+            .filter_map(|request| self.requests.get(request))
             .map(|entry| positions(entry.prompt.len(), 0, max_width));
         let resuming = self
+            .requests
             .preempted
             .iter()
             .filter_map(|request| self.serving.view(request.0))
@@ -1104,8 +1129,8 @@ impl Scheduler {
             .fold((0usize, 0usize), |(tokens, requests), positions| {
                 (tokens.saturating_add(positions), requests + 1)
             });
-        let budget = usize::try_from(self.budget.tokens).unwrap_or(usize::MAX);
-        let calls = self.budget.calls;
+        let budget = usize::try_from(self.policy.budget.tokens).unwrap_or(usize::MAX);
+        let calls = self.policy.budget.calls;
         (
             tokens.min(budget.saturating_mul(steps)),
             requests.min(calls.saturating_mul(steps)),
@@ -1116,7 +1141,7 @@ impl Scheduler {
     /// request's blocks give way too, so that its resumption finds the room the shortage took
     /// rather than its own blocks.
     fn reclaim_unheld(&mut self, index: usize) {
-        let mut classes: Vec<u8> = self.contexts.clone();
+        let mut classes: Vec<u8> = self.arenas.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
         let mut unheld: Vec<usize> = Vec::new();
@@ -1153,14 +1178,14 @@ impl Scheduler {
             } else {
                 usize::MAX
             };
-            if self.overwritten.contains(&class) {
+            if self.arenas.overwritten.contains(&class) {
                 self.ensure_shared_prefix_snapshots_anchored();
             }
             let contexts = self.serving.contexts();
-            let adopted_holders = &self.adopted_holders;
-            let eviction_demotes = &self.eviction_demotes;
-            let storing = &self.storing;
-            let oldest = self.blocks.oldest_unheld_skipping(
+            let adopted_holders = &self.handoff.adopted_holders;
+            let eviction_demotes = &self.tier.eviction_demotes;
+            let storing = &self.tier.storing;
+            let oldest = self.blocks.catalogue.oldest_unheld_skipping(
                 class,
                 limit,
                 |key| adopted_holders.effective_holder_count(contexts, index, key),
@@ -1176,10 +1201,10 @@ impl Scheduler {
         let mut demote_keys = Vec::new();
         for &block in &unheld {
             if let Some(key) = self.can_demote_on_evict(block) {
-                if self.storing.contains_key(&key) {
-                    self.eviction_demotes.insert(key);
+                if self.tier.storing.contains_key(&key) {
+                    self.tier.eviction_demotes.insert(key);
                 } else {
-                    self.offered.insert(key);
+                    self.tier.offered.insert(key);
                     self.take(Input::Demote { block });
                     demote_keys.push(key);
                 }
@@ -1189,8 +1214,8 @@ impl Scheduler {
         }
         self.perform();
         for key in demote_keys {
-            if self.storing.contains_key(&key) {
-                self.eviction_demotes.insert(key);
+            if self.tier.storing.contains_key(&key) {
+                self.tier.eviction_demotes.insert(key);
             }
         }
         self.flush_stores();
@@ -1200,35 +1225,38 @@ impl Scheduler {
     /// and forgets one that ended meanwhile. Its group resumes nothing in this step, as in the
     /// step of a shortage that preempted at once.
     pub(in crate::scheduler) fn preempt_yielding(&mut self) {
-        if self.yielding.is_empty() {
+        if self.exec.yielding.is_empty() {
             return;
         }
         let preemptible = self.serving.preemptible();
-        let mut yielding: Vec<RequestId> = self.yielding.iter().copied().collect();
+        let mut yielding: Vec<RequestId> = self.exec.yielding.iter().copied().collect();
         yielding.sort_unstable_by_key(|request| request.0);
         for request in yielding {
             if self.serving.view(request.0).is_none()
                 || self.serving.preempted().contains(&request.0)
             {
-                self.yielding.remove(&request);
+                self.exec.yielding.remove(&request);
                 continue;
             }
             if !preemptible.contains(&request.0) || self.has_in_flight_pins(request) {
                 continue;
             }
-            self.yielding.remove(&request);
+            self.exec.yielding.remove(&request);
             // The places its pages hold, which its preemption gives back.
-            let home = self.homes.get(&request).copied();
+            let home = self.requests.homes.get(&request).copied();
             let places = home.map(|home| {
                 let computed = self.serving.view(request.0).map_or(0, |view| view.computed);
-                let writes = self.cache.get(&request).is_none_or(|entry| entry.writes);
+                let writes = self
+                    .requests
+                    .get(&request)
+                    .is_none_or(|entry| entry.binding.writes);
                 self.needs_places(home, computed, writes)
                     .unwrap_or_default()
             });
             self.preempt(request);
             if let (Some(home), Some(places)) = (home, places) {
                 self.adjust_credited(home, request, &places, &Places::default());
-                self.shortages.insert(home);
+                self.exec.shortages.insert(home);
                 self.reclaim_unheld(home);
             }
         }
@@ -1256,7 +1284,7 @@ impl Scheduler {
         let mut victims: Vec<RequestId> = holders
             .into_iter()
             .map(RequestId)
-            .filter(|req| !self.yielding.contains(req))
+            .filter(|req| !self.exec.yielding.contains(req))
             .collect();
         if victims.is_empty() {
             return;
@@ -1268,12 +1296,12 @@ impl Scheduler {
                 self.preempt(req);
                 preempted_any = true;
             } else {
-                self.yielding.insert(req);
+                self.exec.yielding.insert(req);
             }
         }
         if preempted_any {
             let group_index = index;
-            self.shortages.insert(group_index);
+            self.exec.shortages.insert(group_index);
             self.reclaim_unheld(group_index);
             self.perform();
             self.flush_evicts();
@@ -1292,13 +1320,14 @@ impl Scheduler {
         consumed: &Places,
     ) {
         let waiting: Vec<OwnerId> = self
+            .exec
             .growing
             .iter()
             .filter(|(_, grow)| grow.group() as usize == index && grow.request() != exclude.0)
             .map(|(owner, _)| *owner)
             .collect();
         for owner in waiting {
-            let credit = self.credited.entry(owner).or_default();
+            let credit = self.exec.credited.entry(owner).or_default();
             credit.add_all(added, 1);
             *credit = credit.beyond(consumed);
         }
@@ -1307,8 +1336,8 @@ impl Scheduler {
     /// Ends request `id` where the cache is full (`FinishReason::CacheCapacity`), its committed
     /// tokens sent.
     fn end_at_capacity(&mut self, id: RequestId) {
-        if let Some(entry) = self.cache.get_mut(&id) {
-            entry.cancelled = Some(FinishReason::CacheCapacity);
+        if let Some(entry) = self.requests.get_mut(&id) {
+            entry.delivery.cancelled = Some(FinishReason::CacheCapacity);
         }
         self.take(Input::Cancelled { request: id.0 });
         self.perform();
@@ -1334,14 +1363,14 @@ impl Scheduler {
         (room, after_moves, vacancy): (&Places, &Places, Option<&[Vacancy]>),
     ) {
         let now = self.clock.now();
-        let should_warn = match self.shortage_warned.get(&id) {
+        let should_warn = match self.obs.shortage_warned.get(&id) {
             Some(&(at, _)) => {
                 now.saturating_duration_since(at) >= std::time::Duration::from_secs(1)
             }
             None => true,
         };
         if !should_warn {
-            if let Some((_, suppressed)) = self.shortage_warned.get_mut(&id) {
+            if let Some((_, suppressed)) = self.obs.shortage_warned.get_mut(&id) {
                 *suppressed = suppressed.saturating_add(1);
             }
             if !tracing::enabled!(tracing::Level::DEBUG) {
@@ -1363,12 +1392,13 @@ impl Scheduler {
             .collect();
         // Count named blocks with zero effective holders per context (excluding blocks held
         // in-place by migrated continuations).
-        let unheld: usize = (0..self.contexts.len())
+        let unheld: usize = (0..self.arenas.contexts.len())
             .map(|context| self.effective_unheld_named_count(index, context))
             .sum();
-        let held_blocks = self.blocks.len().saturating_sub(unheld);
+        let held_blocks = self.blocks.catalogue.len().saturating_sub(unheld);
         if should_warn {
             let suppressed = self
+                .obs
                 .shortage_warned
                 .insert(id, (now, 0))
                 .map_or(0, |(_, count)| count);
@@ -1382,9 +1412,9 @@ impl Scheduler {
                 ?pages,
                 // The page sizes the allocator's last answer placed nowhere: the class that lacked.
                 unplaced = ?self.allocator.unplaced_all(),
-                published = self.blocks.len(),
+                published = self.blocks.catalogue.len(),
                 published_held = held_blocks,
-                published_unheld = self.blocks.len() - held_blocks,
+                published_unheld = self.blocks.catalogue.len() - held_blocks,
                 running = self.groups.get(index).map_or(0, |group| group.held),
                 "a request's pages found no room"
             );
@@ -1396,9 +1426,9 @@ impl Scheduler {
                 answer,
                 ?pages,
                 unplaced = ?self.allocator.unplaced_all(),
-                published = self.blocks.len(),
+                published = self.blocks.catalogue.len(),
                 published_held = held_blocks,
-                published_unheld = self.blocks.len() - held_blocks,
+                published_unheld = self.blocks.catalogue.len() - held_blocks,
                 running = self.groups.get(index).map_or(0, |group| group.held),
                 "a request's pages found no room"
             );
@@ -1448,9 +1478,9 @@ impl Scheduler {
             .any(|group| group.in_flight > 0 || !group.queued.is_empty())
             || self.pair.owes()
             || self.pair.evicting()
-            || !self.pending_evicts.is_empty()
-            || !self.kept.is_empty()
-            || !self.eviction_demotes.is_empty()
+            || !self.blocks.evicts.pending_evicts.is_empty()
+            || !self.blocks.evicts.kept.is_empty()
+            || !self.tier.eviction_demotes.is_empty()
     }
 
     /// Whether the free bytes of group `index`'s arenas, what they hold now less what is held
@@ -1477,10 +1507,10 @@ impl Scheduler {
     /// its class's page sizes; `None` for no such group.
     fn needs_places(&self, index: usize, top: usize, writes: bool) -> Option<Places> {
         let group = self.groups.get(index)?;
-        let block = self.block_size.max(1);
+        let block = self.arenas.block_size.max(1);
         let mut needs = Places::default();
-        for (context, &class) in self.contexts.iter().enumerate() {
-            let Some(shape) = self.layout_classes.get(usize::from(class)) else {
+        for (context, &class) in self.arenas.contexts.iter().enumerate() {
+            let Some(shape) = self.arenas.layout_classes.get(usize::from(class)) else {
                 continue;
             };
             let Some(places) = self.class_places(index, class) else {
@@ -1488,7 +1518,7 @@ impl Scheduler {
             };
             let blocks = match shape.context {
                 Some(runtime::Context::Appended { .. }) => {
-                    let window = self.windows.get(context).copied().unwrap_or(0);
+                    let window = self.arenas.windows.get(context).copied().unwrap_or(0);
                     let all = top.div_ceil(block);
                     if window == 0 {
                         all
@@ -1533,7 +1563,7 @@ impl Scheduler {
     pub(super) fn numbered_holds(&self, index: usize, top: usize, writes: bool) -> bool {
         self.needs(index, top, writes).is_some_and(|needs| {
             needs.into_iter().all(|(arena, need)| {
-                let numbered = self.numbered_bytes.get(&arena).copied().unwrap_or(0);
+                let numbered = self.arenas.numbered_bytes.get(&arena).copied().unwrap_or(0);
                 need <= self.reach(arena).max(numbered)
             })
         })
@@ -1551,15 +1581,21 @@ impl Scheduler {
         if let Some((rw, ro)) = self.dual_pair(arena) {
             let (_, pool) = self.joint_usage(rw);
             let growing = self
+                .arenas
                 .growth
                 .get(&rw)
                 .copied()
                 .unwrap_or(0)
-                .max(self.growth.get(&ro).copied().unwrap_or(0));
+                .max(self.arenas.growth.get(&ro).copied().unwrap_or(0));
             return pool.max(growing);
         }
         let held = self.allocator.bytes(arena);
-        self.growth.get(&arena).copied().unwrap_or(held).max(held)
+        self.arenas
+            .growth
+            .get(&arena)
+            .copied()
+            .unwrap_or(held)
+            .max(held)
     }
 
     /// Whether an arena of group `index` holds fewer bytes now than it reaches through growth
@@ -1569,7 +1605,7 @@ impl Scheduler {
         let Some(group) = self.groups.get(index) else {
             return false;
         };
-        self.contexts.iter().any(|&class| {
+        self.arenas.contexts.iter().any(|&class| {
             group.regions(class).first().is_some_and(|&region| {
                 let arena = self.arena(region);
                 if let Some((rw, ro)) = self.dual_pair(arena) {
@@ -1577,7 +1613,7 @@ impl Scheduler {
                         .allocator
                         .bytes(rw)
                         .saturating_add(self.allocator.bytes(ro));
-                    mapped < self.reach(rw) || self.expand.is_expanding(rw)
+                    mapped < self.reach(rw) || self.arenas.expand.is_expanding(rw)
                 } else {
                     self.allocator.bytes(arena) < self.reach(arena)
                 }
@@ -1590,12 +1626,12 @@ impl Scheduler {
     /// again ([`Scheduler::readmit`]). An answer held about it is dropped: the machine answers no
     /// question about a preempted request.
     pub(super) fn preempt(&mut self, id: RequestId) {
-        if let Some(entry) = self.cache.get_mut(&id) {
-            entry.held = None;
+        if let Some(entry) = self.requests.get_mut(&id) {
+            entry.delivery.held = None;
         }
         self.take(Input::Preempt { request: id.0 });
         if self.serving.preempted().contains(&id.0) {
-            self.preempted.insert(id);
+            self.requests.preempted.insert(id);
             self.count_preempted();
         }
     }
@@ -1626,10 +1662,10 @@ impl Scheduler {
         // head-of-line blocking preempted requests belonging to other groups with spare room.
         let mut blocked_groups = std::collections::HashSet::new();
         for id in named {
-            if !self.preempted.contains(&id) || !self.serving.preempted().contains(&id.0) {
+            if !self.requests.preempted.contains(&id) || !self.serving.preempted().contains(&id.0) {
                 continue;
             }
-            let Some(&home) = self.homes.get(&id) else {
+            let Some(&home) = self.requests.homes.get(&id) else {
                 continue;
             };
             if blocked_groups.contains(&home) {
@@ -1645,7 +1681,7 @@ impl Scheduler {
             // request in a step that preempted): the published blocks no request holds give way
             // to the short request's pages first (a short `Grow` reclaims them,
             // [`Scheduler::relieve`]).
-            if self.shortages.contains(&home) {
+            if self.exec.shortages.contains(&home) {
                 blocked_groups.insert(home);
                 continue;
             }
@@ -1653,7 +1689,7 @@ impl Scheduler {
                 blocked_groups.insert(home);
                 continue;
             }
-            self.preempted.remove(&id);
+            self.requests.preempted.remove(&id);
             self.take(Input::Resume { request: id.0 });
             self.perform();
         }
@@ -1673,6 +1709,7 @@ impl Scheduler {
     /// positions still count free.
     fn promised(&self, index: usize) -> usize {
         let unreserved: usize = self
+            .requests
             .homes
             .iter()
             .filter(|(_, home)| **home == index)
@@ -1683,6 +1720,7 @@ impl Scheduler {
             })
             .sum();
         let growing: usize = self
+            .exec
             .growing
             .values()
             .filter(|grow| grow.group() as usize == index)

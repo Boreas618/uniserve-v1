@@ -32,17 +32,18 @@ impl Scheduler {
         }
         // A batch that completed may be the stamp a kept block's release waited for or a carrier
         // batch that finished moving pre-detach reloaded blocks out of `kv_rw`.
-        self.asked_idle.clear();
+        self.blocks.evicts.asked_idle.clear();
         self.evict_kept();
         self.flush_superseded_reclaims(false);
         self.advance_switch_host_detach();
-        if self.draining.is_some() && self.groups.iter().all(|group| group.in_flight == 0) {
+        if self.lifecycle.draining.is_some() && self.groups.iter().all(|group| group.in_flight == 0)
+        {
             self.flush_deferred_lends();
             self.give_back();
             self.retry_drain_shrink(true);
             self.respond_to_drain();
         }
-        let Some((key, positions)) = self.batches.remove(&batch.id) else {
+        let Some((key, positions)) = self.exec.batches.remove(&batch.id) else {
             // A carrier of copies alone: what its workers observed is all its output holds.
             if let Ok(output) = &output {
                 self.count_observed(output);
@@ -55,8 +56,8 @@ impl Scheduler {
             Err(error) => {
                 tracing::error!(batch = batch.id.0, %error, "a batch failed: its rows fail");
                 for id in &batch.requests {
-                    if let Some(entry) = self.cache.get_mut(id) {
-                        entry.terminal.get_or_insert(Event::Error {
+                    if let Some(entry) = self.requests.get_mut(id) {
+                        entry.delivery.terminal.get_or_insert(Event::Error {
                             message: format!("batch {} failed: {error}", batch.id.0),
                         });
                     }
@@ -83,9 +84,10 @@ impl Scheduler {
                     if call.status == CallStatus::Ok {
                         self.media_landed(&batch, row, *id, call);
                         self.count_speculation(&batch, row, call);
-                        if let Some(entry) = self.cache.get_mut(id) {
+                        if let Some(entry) = self.requests.get_mut(id) {
                             if entry.input.sampling.generated_logprobs_requested() {
-                                entry.scores = call.token_logprobs.iter().cloned().collect();
+                                entry.delivery.scores =
+                                    call.token_logprobs.iter().cloned().collect();
                             }
                             if entry.input.sampling.prompt_logprobs_requested()
                                 && !call.prompt_logprobs.is_empty()
@@ -147,8 +149,8 @@ impl Scheduler {
                             ),
                         }
                     };
-                    if let Some(entry) = self.cache.get_mut(id) {
-                        entry.terminal.get_or_insert(terminal);
+                    if let Some(entry) = self.requests.get_mut(id) {
+                        entry.delivery.terminal.get_or_insert(terminal);
                     }
                     outcomes.push(RowOutcome::Failed);
                 }
@@ -158,11 +160,11 @@ impl Scheduler {
             }
         }
 
-        let Some(launched) = self.launched.get_mut(&key) else {
+        let Some(launched) = self.exec.launched.get_mut(&key) else {
             return;
         };
         if launched.record_part(positions, outcomes)
-            && let Some(launched) = self.launched.remove(&key)
+            && let Some(launched) = self.exec.launched.remove(&key)
         {
             self.finish_launch(launched, Some(batch.id.0));
         }
@@ -182,13 +184,13 @@ impl Scheduler {
     /// The events of the tokens `Requests` committed to request `id` that are not sent yet, each
     /// with its scores when the request asks for them, counted as sent.
     fn token_events(&mut self, id: RequestId) -> Vec<Event> {
-        let Some(entry) = self.cache.get_mut(&id) else {
+        let Some(entry) = self.requests.get_mut(&id) else {
             return Vec::new();
         };
-        let tokens = std::mem::take(&mut entry.unsent);
+        let tokens = std::mem::take(&mut entry.delivery.unsent);
         // The first tokens a lent request's continuation commits here end the handoff: an epoch
         // switch's timeline reads it as the target's first step of the request.
-        if entry.sent == 0 && !tokens.is_empty() && entry.input.lend.is_some() {
+        if entry.delivery.sent == 0 && !tokens.is_empty() && entry.input.lend.is_some() {
             tracing::info!(
                 request = id.0,
                 tokens = tokens.len(),
@@ -201,7 +203,7 @@ impl Scheduler {
         let mut events = Vec::with_capacity(tokens.len());
         for token in tokens {
             let candidates = if scored {
-                entry.scores.pop_front().map(|mut entries| {
+                entry.delivery.scores.pop_front().map(|mut entries| {
                     requested_candidates(&mut entries, count);
                     entries
                 })
@@ -219,9 +221,9 @@ impl Scheduler {
                     candidates,
                 });
             }
-            entry.sent = entry.sent.saturating_add(1);
+            entry.delivery.sent = entry.delivery.sent.saturating_add(1);
         }
-        entry.emitted = self.clock.now();
+        entry.timing.emitted = self.clock.now();
         events
     }
 
@@ -230,12 +232,13 @@ impl Scheduler {
     /// client reads it, are sent together, as the last step's unit.
     pub(super) fn end(&mut self, id: RequestId, end: End) {
         let eos = self
+            .requests
             .homes
             .get(&id)
             .and_then(|home| self.groups.get(*home))
             .map(|group| group.capacity.eos_token_ids.clone())
             .unwrap_or_default();
-        let Some(entry) = self.cache.get_mut(&id) else {
+        let Some(entry) = self.requests.get_mut(&id) else {
             return;
         };
         let mut reason = FinishReason::MaxTokens;
@@ -244,34 +247,36 @@ impl Scheduler {
         // counts it (vLLM's `num_generation_tokens` counts the stop token).
         let mut unsent_eos = 0;
         if end == End::Stopped {
-            let last = entry.unsent.last().copied();
+            let last = entry.delivery.unsent.last().copied();
             if let Some(last) = last
                 && !entry.input.sampling.ignore_eos
                 && eos.contains(&last)
             {
                 reason = FinishReason::Eos;
                 unsent_eos = 1;
-                entry.unsent.pop();
+                entry.delivery.unsent.pop();
             } else if let Some(last) = last
-                && entry.input.generated_token_ids.len() + entry.sent as usize + entry.unsent.len()
+                && entry.input.generated_token_ids.len()
+                    + entry.delivery.sent as usize
+                    + entry.delivery.unsent.len()
                     < entry.input.max_und_tokens
             {
                 reason = FinishReason::Stop;
                 stop_reason = Some(StopReason::Token(last));
             }
         }
-        let cancelled = entry.cancelled.take();
-        let chosen = entry.terminal.take();
+        let cancelled = entry.delivery.cancelled.take();
+        let chosen = entry.delivery.terminal.take();
         let mut unit = self.token_events(id);
 
         // The owner whose commits a migration's terminal waits for, if any are on their way.
         let committing = self
-            .cache
+            .requests
             .get(&id)
             .and_then(|entry| entry.owner)
             .map(|(owner, _)| owner)
             .filter(|owner| self.commits_pending(*owner));
-        let Some(entry) = self.cache.get_mut(&id) else {
+        let Some(entry) = self.requests.get_mut(&id) else {
             return;
         };
         let finished = |reason: FinishReason, stop_reason: Option<StopReason>, entry: &Entry| {
@@ -280,7 +285,7 @@ impl Scheduler {
                 stop_reason,
                 prompt_tokens: entry.input.prompt_token_ids.len(),
                 completion_tokens: entry.input.generated_token_ids.len()
-                    + entry.sent as usize
+                    + entry.delivery.sent as usize
                     + unsent_eos,
             }
         };
@@ -311,8 +316,9 @@ impl Scheduler {
             }),
             // A drain evicted the request: it may continue elsewhere from the tokens it was sent.
             (None, End::Evicted) => {
-                self.stats_dirty = true;
+                self.obs.stats_dirty = true;
                 let cause = self
+                    .lifecycle
                     .draining
                     .as_ref()
                     .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause);
@@ -322,7 +328,7 @@ impl Scheduler {
                 // blocks up before they are published. It waits for the owner's commits.
                 match committing {
                     Some(owner) => {
-                        self.migrations.insert(id, (owner, terminal));
+                        self.handoff.migrations.insert(id, (owner, terminal));
                     }
                     None => terminals.push(terminal),
                 }
@@ -330,8 +336,8 @@ impl Scheduler {
             // The request's positions were lent to the replica that continues it, which the
             // migratable event names, for the cause the lend stated (a P/D handoff, or a drain).
             (None, End::Handed) => {
-                self.stats_dirty = true;
-                let (lend, cause) = match &entry.lent {
+                self.obs.stats_dirty = true;
+                let (lend, cause) = match &entry.handoff.lent {
                     Some((lend, cause)) => (Some(lend.clone()), *cause),
                     None => (None, proto::request::MigrationCause::Handoff),
                 };
@@ -343,13 +349,13 @@ impl Scheduler {
                 });
             }
         }
-        entry.ended = true;
+        entry.delivery.ended = true;
         unit.extend(terminals);
         self.send_events(id, unit);
         // A refused arrival was never held: nothing forgets it but its end, which detaches the
         // owner its arrival attached.
         if end == End::Refused {
-            let home = self.homes.remove(&id);
+            let home = self.requests.homes.remove(&id);
             match self.remove_entry(id).and_then(|entry| entry.owner) {
                 Some((owner, _)) => {
                     self.pair.submit(runtime::Request::Detach {
@@ -358,7 +364,7 @@ impl Scheduler {
                     });
                     match home {
                         Some(home) => {
-                            self.detaching.insert(owner, home);
+                            self.exec.detaching.insert(owner, home);
                         }
                         None => self.unhold(home),
                     }
@@ -372,8 +378,8 @@ impl Scheduler {
     /// Ends request `id` on the daemon's word: one still waiting is gone at once; one the machine
     /// holds ends there, its steps in flight running on with their outputs dropped.
     pub(in crate::scheduler) fn cancel(&mut self, id: RequestId, reason: FinishReason) {
-        if self.waiting.contains(&id) {
-            self.waiting.retain(|waiting| *waiting != id);
+        if self.requests.waiting.contains(&id) {
+            self.requests.waiting.retain(|waiting| *waiting != id);
             self.chains.cancel(id);
             if let Some(entry) = self.remove_entry(id) {
                 let event = Event::Finished {
@@ -382,19 +388,19 @@ impl Scheduler {
                     prompt_tokens: entry.input.prompt_token_ids.len(),
                     completion_tokens: entry.input.generated_token_ids.len(),
                 };
-                if !entry.warm_up {
+                if !entry.delivery.warm_up {
                     self.send_unheld(id, event);
                 }
             }
             return;
         }
-        let Some(entry) = self.cache.get_mut(&id) else {
+        let Some(entry) = self.requests.get_mut(&id) else {
             return;
         };
-        if entry.ended {
+        if entry.delivery.ended {
             return;
         }
-        entry.cancelled = Some(reason);
+        entry.delivery.cancelled = Some(reason);
         self.take(Input::Cancelled { request: id.0 });
         self.perform();
     }
@@ -402,8 +408,8 @@ impl Scheduler {
     /// Events of a request its consumer took: their credit returns, up to the consumer's window,
     /// and a question held for credit is answered once its step's events fit.
     pub(in crate::scheduler) fn consumed(&mut self, id: RequestId, events: u32) {
-        if let Some(entry) = self.cache.get_mut(&id) {
-            entry.credit = entry.credit.saturating_add(events).min(entry.window);
+        if let Some(entry) = self.requests.get_mut(&id) {
+            entry.delivery.replenish(events);
         }
         self.release_held(id);
     }

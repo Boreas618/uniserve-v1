@@ -53,7 +53,7 @@ impl Scheduler {
     pub(super) fn lent_here(&self, lend: &proto::request::Lend) -> bool {
         lend.endpoint
             .as_ref()
-            .is_none_or(|endpoint| Some(endpoint) == self.config.storage.as_ref())
+            .is_none_or(|endpoint| Some(endpoint) == self.policy.config.storage.as_ref())
     }
 
     /// Whether a cross-session lend (`lend.session != self.session`) is provably unable to adopt
@@ -63,26 +63,27 @@ impl Scheduler {
     /// in-place region on the continuation's home group, no foreign session shares that region
     /// and every `Request::Take` would return zero blocks.
     fn skips_in_place_take(&self, owner: OwnerId, lend: &proto::request::Lend) -> bool {
-        if lend.session == self.session {
+        if lend.session == self.handoff.session {
             return false;
         }
         let Some(home) = self
             .request_of(owner)
-            .and_then(|id| self.homes.get(&id).copied())
+            .and_then(|id| self.requests.homes.get(&id).copied())
         else {
             return false;
         };
         let Some(group) = self.groups.get(home) else {
             return false;
         };
-        for &class in &self.contexts {
+        for &class in &self.arenas.contexts {
             for &region in group.regions(class) {
-                let Some(&num) = self.region_numbers.get(usize::from(region)) else {
+                let Some(&num) = self.arenas.region_numbers.get(usize::from(region)) else {
                     continue;
                 };
                 let arena = u32::from(num);
                 let in_place_arena = self.dual_pair(arena).map_or(arena, |(_, ro)| ro);
                 if self
+                    .arenas
                     .region_sessions
                     .get(&in_place_arena)
                     .is_some_and(|&sessions| sessions <= 1)
@@ -116,23 +117,23 @@ impl Scheduler {
                 realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
                 "a lent request's committed blocks are taken in place"
             );
-            self.adoptions_done.insert(owner);
-            self.adopted.entry(owner).or_default();
+            self.handoff.adoptions_done.insert(owner);
+            self.handoff.adopted.entry(owner).or_default();
             self.import(import);
             return;
         }
 
         let (base, top) = import.positions();
-        let block = self.block_size.max(1);
+        let block = self.arenas.block_size.max(1);
         let first = u32::try_from(base / block).unwrap_or(u32::MAX);
         // Only whole blocks below `top` are committed: the block `top` ends in, when it ends
         // inside one, is the lent owner's private tail, which the import copies.
         let end = u32::try_from(top / block).unwrap_or(u32::MAX);
         let checkpoint = self.checkpoint(RequestId(request), base, top);
 
-        let already_held = self.adopted.get(&owner);
+        let already_held = self.handoff.adopted.get(&owner);
         let mut runs: Vec<(u8, u32, u32)> = Vec::new();
-        for (context, &class) in self.contexts.iter().enumerate() {
+        for (context, &class) in self.arenas.contexts.iter().enumerate() {
             if self.class_exceeds_mapped(class) {
                 tracing::info!(
                     request,
@@ -145,13 +146,13 @@ impl Scheduler {
                 continue;
             }
             let held = already_held.and_then(|held| held.get(&class));
-            if self.overwritten.contains(&class) {
+            if self.arenas.overwritten.contains(&class) {
                 if checkpoint > 0 && held.is_none_or(|held| !held.contains(&checkpoint)) {
                     runs.push((class, checkpoint, 1));
                 }
                 continue;
             }
-            let window = self.windows.get(context).copied().unwrap_or(0);
+            let window = self.arenas.windows.get(context).copied().unwrap_or(0);
             let at = if window == 0 {
                 first
             } else {
@@ -174,8 +175,8 @@ impl Scheduler {
                 realtime_ms = crate::profiling::markers::realtime() / 1_000_000,
                 "a lent request's committed blocks are taken in place"
             );
-            self.adoptions_done.insert(owner);
-            self.adopted.entry(owner).or_default();
+            self.handoff.adoptions_done.insert(owner);
+            self.handoff.adopted.entry(owner).or_default();
             self.import(import);
             return;
         }
@@ -192,10 +193,10 @@ impl Scheduler {
         }
         // The request's batches wait for the takes' answers, as they wait for a map's pins: the
         // executor's tables hold the taken pages once an answer is read.
-        if let Some(entry) = self.cache.get_mut(&RequestId(request)) {
-            entry.unanswered += u32::try_from(takes).unwrap_or(u32::MAX);
+        if let Some(entry) = self.requests.get_mut(&RequestId(request)) {
+            entry.binding.admission.unanswered += u32::try_from(takes).unwrap_or(u32::MAX);
         }
-        self.adoptions.insert(
+        self.handoff.adoptions.insert(
             owner,
             Adoption {
                 lender: (lend.session, lend.owner),
@@ -209,7 +210,8 @@ impl Scheduler {
 
     /// Whether a `Take` of `owner` belongs to an adoption.
     pub(super) fn adoption_taking(&self, owner: OwnerId) -> bool {
-        self.adoptions
+        self.handoff
+            .adoptions
             .get(&owner)
             .is_some_and(|adoption| adoption.takes > 0)
     }
@@ -224,7 +226,7 @@ impl Scheduler {
         at: u32,
         completion: &Completion,
     ) {
-        let Some(adoption) = self.adoptions.get_mut(&owner) else {
+        let Some(adoption) = self.handoff.adoptions.get_mut(&owner) else {
             return;
         };
         if let Completion::Taken { blocks } = completion {
@@ -244,7 +246,7 @@ impl Scheduler {
     /// omit ([`Scheduler::adopted`]) and the request's to publish without a commit
     /// ([`Scheduler::in_place`]), and the import is taken again.
     fn adopted_in_place(&mut self, owner: OwnerId) {
-        let Some(adoption) = self.adoptions.remove(&owner) else {
+        let Some(adoption) = self.handoff.adoptions.remove(&owner) else {
             return;
         };
         tracing::info!(
@@ -262,17 +264,17 @@ impl Scheduler {
         // its import fails ([`Scheduler::import`]).
         let id = RequestId(adoption.import.request());
         let current = self
-            .cache
+            .requests
             .get(&id)
             .is_some_and(|entry| entry.owner.is_some_and(|(held, _)| held == owner));
-        self.adoptions_done.insert(owner);
+        self.handoff.adoptions_done.insert(owner);
         if current {
-            let held = self.adopted.entry(owner).or_default();
+            let held = self.handoff.adopted.entry(owner).or_default();
             for &(class, position) in &adoption.taken {
                 held.entry(class).or_default().insert(position);
             }
             if !adoption.taken.is_empty() {
-                self.in_place.insert(owner, adoption.taken);
+                self.handoff.in_place.insert(owner, adoption.taken);
             }
         }
         self.import(adoption.import);

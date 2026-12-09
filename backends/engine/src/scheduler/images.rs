@@ -49,7 +49,31 @@ use storage::key::{Digest, encoder_output};
 use crate::batch::{Capacity, Numerics, VisionRows};
 
 use super::Scheduler;
-use super::entry::{Entry, ImageBlock};
+use super::entry::Entry;
+
+/// One image's block in a request's record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ImageBlock {
+    /// The record position of the block's first row.
+    pub(super) offset: usize,
+    /// The block's rows: one record position each.
+    pub(super) rows: usize,
+    /// The logical position every row of the block rotates from.
+    pub(super) start: u32,
+    /// The logical positions the image takes: the text after it continues this much later.
+    pub(super) positions: u32,
+    /// The client's digest of the image (`ImageInput::digest`).
+    pub(super) digest: [u8; 32],
+    /// The image's encoded file.
+    pub(super) image: Arc<[u8]>,
+}
+
+impl ImageBlock {
+    /// The record position after the block's last row.
+    pub(super) fn end(&self) -> usize {
+        self.offset + self.rows
+    }
+}
 
 /// A request's record laid out around its images: the record's prompt and the image blocks in
 /// it, in record order.
@@ -375,7 +399,7 @@ impl Scheduler {
                     .to_owned(),
             );
         }
-        let limit = self.budget.tokens as usize;
+        let limit = self.policy.budget.tokens as usize;
         for (index, block) in entry.images.iter().enumerate() {
             if block.rows > limit {
                 return Err(format!(
@@ -405,7 +429,7 @@ impl Scheduler {
     /// that encodes them here.
     pub(super) fn hosts_images(&self, index: usize, id: RequestId) -> bool {
         let encoded = self
-            .cache
+            .requests
             .get(&id)
             .is_some_and(|entry| !entry.images.is_empty() && !imports_images(entry));
         !encoded || encodes(&self.groups[index].capacity)
@@ -418,7 +442,7 @@ impl Scheduler {
     /// encoding's own name, so that no block over an image is keyed as plain text.
     pub(super) fn image_inputs(&mut self, id: RequestId, home: usize) -> Vec<Placeholder> {
         if self
-            .cache
+            .requests
             .get(&id)
             .is_none_or(|entry| entry.images.is_empty())
         {
@@ -431,8 +455,8 @@ impl Scheduler {
             .to_owned();
         let identity = capacity.encoder_identity.clone();
         let function = self.function_number(&function);
-        self.cache.get(&id).map_or_else(Vec::new, |entry| {
-            placeholders(&entry.images, function, &identity, &self.numerics)
+        self.requests.get(&id).map_or_else(Vec::new, |entry| {
+            placeholders(&entry.images, function, &identity, &self.policy.numerics)
         })
     }
 
@@ -446,7 +470,11 @@ impl Scheduler {
         view: RequestView,
         named: (String, u32),
     ) -> (String, u32) {
-        let Some(entry) = self.cache.get(&id).filter(|entry| !entry.images.is_empty()) else {
+        let Some(entry) = self
+            .requests
+            .get(&id)
+            .filter(|entry| !entry.images.is_empty())
+        else {
             return named;
         };
         let issued = view.computed.saturating_add(view.in_flight);
@@ -465,7 +493,7 @@ impl Scheduler {
                 .last()
                 .is_some_and(|block| block.end() == first);
         if opens && issued == first {
-            let home = self.homes.get(&id).copied().unwrap_or(0);
+            let home = self.requests.homes.get(&id).copied().unwrap_or(0);
             if let Some(progress) = self
                 .groups
                 .get(home)
@@ -483,7 +511,7 @@ impl Scheduler {
             &entry.images,
             issued,
             positions,
-            self.budget.tokens as usize,
+            self.policy.budget.tokens as usize,
         );
         let held = if held == 0 { positions } else { held };
         (function, u32::try_from(held).unwrap_or(u32::MAX))
@@ -495,7 +523,7 @@ impl Scheduler {
         requests
             .iter()
             .filter_map(|&id| {
-                let entry = self.cache.get(&RequestId(id))?;
+                let entry = self.requests.get(&RequestId(id))?;
                 if entry.images.is_empty() {
                     return None;
                 }
