@@ -328,13 +328,15 @@ impl Policy {
         (rows_bound, tokens_bound): (u32, u32),
         options: &RunnerOptions,
         sampled: bool,
+        store: &Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
     ) -> Result<Buckets> {
         let encoded_options = hlse::abi::encode(options).map_err(refused)?;
         let state = Arc::new(Mutex::new(State {
             options: encoded_options,
             ..State::default()
         }));
-        let mut objects = crate::stats::objects();
+        let mut objects = store.objects(egress);
         objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
@@ -363,6 +365,8 @@ impl Policy {
         base: &Buckets,
         capacity: u32,
         beside: u32,
+        store: &Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
     ) -> Result<Buckets> {
         let functions_owned = base.functions();
         let functions: Vec<&str> = functions_owned.iter().map(String::as_str).collect();
@@ -403,6 +407,8 @@ impl Policy {
             (rows_bound.max(1), tokens_bound.max(1)),
             &options,
             sampled,
+            store,
+            egress,
         )
     }
 
@@ -418,6 +424,8 @@ impl Policy {
     pub(crate) fn new<'a>(
         (builtins, module): (&Module, Option<&Module>),
         buckets: impl IntoIterator<Item = &'a Bucket>,
+        store: &Arc<crate::stats::Store>,
+        egress: Arc<dyn registry::Egress>,
     ) -> Result<Self> {
         let mut prepared: Vec<Shape> = Vec::new();
         for shape in buckets.into_iter().filter_map(shape) {
@@ -430,7 +438,7 @@ impl Policy {
             prepared: prepared.clone(),
             ..State::default()
         }));
-        let mut objects = crate::stats::objects();
+        let mut objects = store.objects(egress);
         objects.register_backend_service(RunnerBackend(Arc::clone(&state)), Access::Write);
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
@@ -551,10 +559,20 @@ mod tests {
         ]
     }
 
+    fn open_policy<'a>(buckets: impl IntoIterator<Item = &'a Bucket>) -> Policy {
+        Policy::new(
+            (builtins(), None),
+            buckets,
+            &Arc::new(crate::stats::Store::new()),
+            Arc::new(registry::Unreachable),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn the_built_in_runner_replays_a_strided_step_as_one_graph() {
         let buckets = buckets();
-        let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
+        let mut policy = open_policy(buckets.iter());
         assert!(buckets.iter().all(|bucket| policy.captures(bucket)));
 
         let requests = [proto::request::RequestId(1), proto::request::RequestId(2)];
@@ -575,7 +593,7 @@ mod tests {
     #[test]
     fn a_deployment_computes_each_decode_step_once() {
         let buckets = [Bucket::decode(1, true)];
-        let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
+        let mut policy = open_policy(buckets.iter());
 
         let decisions = policy
             .run("decode", 1, &[proto::request::RequestId(1)], 3)
@@ -587,7 +605,7 @@ mod tests {
     #[test]
     fn the_runner_serves_the_shapes_its_warm_up_returned() {
         let buckets = buckets();
-        let policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
+        let policy = open_policy(buckets.iter());
 
         assert!(buckets.iter().all(|bucket| policy.serves(&bucket.shape())));
     }
@@ -596,7 +614,7 @@ mod tests {
     fn a_shape_cut_into_microbatches_is_replayed_with_its_parts() {
         let cut = Bucket::decode(8, true).in_parts(2);
         let buckets = [Bucket::decode(1, true), cut.clone()];
-        let mut policy = Policy::new((builtins(), None), buckets.iter()).unwrap();
+        let mut policy = open_policy(buckets.iter());
 
         // The parts are part of the shape: the same rows run whole are no shape the base
         // prepared, and the runner captured none of them.

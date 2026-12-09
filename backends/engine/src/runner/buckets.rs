@@ -1178,12 +1178,15 @@ mod tests {
     #[test]
     fn the_admission_bound_is_the_largest_warmed_bucket_and_never_the_build_configs() {
         let builtins = registry::tree_builtins().expect("built-in packages build");
+        let store = std::sync::Arc::new(crate::stats::Store::new());
         let buckets = crate::runner::policy::Policy::plan_buckets(
             (builtins, None),
             &["decode", "prefill"],
             (256, 1_000_000),
             &hlse::runner::RunnerOptions::default(),
             true,
+            &store,
+            std::sync::Arc::new(registry::Unreachable),
         )
         .expect("the built-in runner plans default sizes");
         let (rows, tokens) = buckets.bounds();

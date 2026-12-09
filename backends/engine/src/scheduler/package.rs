@@ -340,6 +340,8 @@ impl Schedule {
                     next.module.as_ref(),
                     checkpoint,
                     self.drafts,
+                    &self.store,
+                    Arc::clone(&self.egress),
                 )?,
                 None => None,
             };
@@ -581,6 +583,8 @@ impl Schedule {
             serving.module.as_ref(),
             &checkpoint,
             drafts,
+            &self.store,
+            Arc::clone(&self.egress),
         )?;
         self.binding.serving_mut().model = model;
         self.checkpoint = Some(checkpoint);
@@ -620,6 +624,8 @@ impl Schedule {
             serving.module.as_ref(),
             checkpoint,
             drafts,
+            &self.store,
+            Arc::clone(&self.egress),
         ) {
             Ok(model) => {
                 self.binding.serving_mut().model = model;
@@ -885,9 +891,18 @@ fn opened(
     module: Option<&Module>,
     checkpoint: &Arc<weights::Checkpoint>,
     drafts: u32,
+    store: &Arc<crate::stats::Store>,
+    egress: Arc<dyn registry::Egress>,
 ) -> Result<Option<Next>, Fault> {
-    Next::open(builtins, module, Arc::clone(checkpoint), drafts)
-        .map_err(|error| Fault::Model(error.to_string()))
+    Next::open(
+        builtins,
+        module,
+        Arc::clone(checkpoint),
+        drafts,
+        store,
+        egress,
+    )
+    .map_err(|error| Fault::Model(error.to_string()))
 }
 
 /// The object table of a schedule's instance: `store` and `egress`, with the scheduler's queue
@@ -925,7 +940,14 @@ fn served(
     let registry = Registry::with_builtins(&builtins, module.as_ref(), objects, budget)
         .map_err(Fault::Package)?;
     let model = match checkpoint {
-        Some(checkpoint) => opened(&builtins, module.as_ref(), checkpoint, drafts)?,
+        Some(checkpoint) => opened(
+            &builtins,
+            module.as_ref(),
+            checkpoint,
+            drafts,
+            store,
+            Arc::clone(egress),
+        )?,
         None => None,
     };
 
