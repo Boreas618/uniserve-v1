@@ -1,6 +1,8 @@
 //! Predecessor-side shared-prefix extraction, resolution, and pinning.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::mpsc;
+use std::time::Instant;
 
 use crossbeam_channel::Sender;
 use hlse_core::contexts::{Chained, ContextDecl};
@@ -9,7 +11,8 @@ use storage::runtime::{self, Completion, OwnerId};
 
 use super::{
     CandidatePrefix, MAX_SEED_PREFIXES, PIN_CHUNK_BLOCKS, PinnedSharedPrefix, PinningOwner,
-    PrefixPin, SEED_TIMEOUT, appended_block_range, common_prefix_len,
+    PrefixPin, PrefixPinPhase, SEED_TIMEOUT, appended_block_range, common_prefix_len,
+    hash_prefix_trie,
 };
 use crate::scheduler::Scheduler;
 
@@ -54,22 +57,130 @@ impl Scheduler {
 
         let ver = self.serving.contexts().version();
         let decls = self.serving.contexts().decls().to_vec();
-        let tier_set: HashSet<hlse_core::key::Key> =
-            if self.serving.contexts().tier_blocks().len() == 0 {
-                HashSet::new()
-            } else {
-                self.serving
-                    .contexts()
-                    .tier_blocks()
-                    .map(|(k, _)| k)
-                    .collect()
-            };
-        let mut shared_sets: HashMap<usize, HashSet<hlse_core::key::Key>> = HashMap::new();
+        let block_size = self.arenas.block_size;
+        let deadline = self.clock.now() + SEED_TIMEOUT;
+
+        let hash_items: Vec<(Vec<u8>, Vec<u32>)> = candidates
+            .iter()
+            .map(|candidate| {
+                let root = self.key_root(candidate.home);
+                let salt = crate::scheduler::serving::isolation_salt(
+                    &root,
+                    candidate.isolation_key,
+                    candidate.adapter,
+                );
+                (salt, candidate.prompt_prefix.clone())
+            })
+            .collect();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let decls_bg = decls.clone();
+        let work = Box::new(move || {
+            let chains = hash_prefix_trie(&hash_items, block_size, ver, &decls_bg);
+            let _ = tx.send(chains);
+        });
+
+        // Offload trie hashing onto the background `chains` pool so `Message::PinSharedPrefixes`
+        // never blocks the live predecessor scheduler thread; run inline (still incrementally
+        // through `hash_prefix_trie`) when no background threads are started (single-threaded
+        // tests).
+        if let Some(inline_work) = self.chains.spawn_task(work) {
+            inline_work();
+            let chains = rx.try_recv().unwrap_or_default();
+            self.submit_prefix_pins(reply, deadline, ver, decls, candidates, chains);
+        } else {
+            self.handoff.prefix_pin = Some(PrefixPin {
+                reply,
+                deadline,
+                phase: PrefixPinPhase::Hashing {
+                    rx,
+                    ver,
+                    decls,
+                    candidates,
+                },
+            });
+        }
+    }
+
+    /// Polls any in-flight background trie hash for an active `PrefixPin`, submitting the resolved
+    /// `Attach`/`Pin`/`Load` buffer-pool requests as soon as hashing finishes.
+    pub(super) fn poll_prefix_pin_hashing(&mut self) {
+        let ready = match self.handoff.prefix_pin.as_ref().map(|p| &p.phase) {
+            Some(PrefixPinPhase::Hashing { rx, .. }) => match rx.try_recv() {
+                Ok(chains) => Some(Ok(chains)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            _ => None,
+        };
+        let Some(result) = ready else {
+            return;
+        };
+        let Some(pin) = self.handoff.prefix_pin.take() else {
+            return;
+        };
+        let PrefixPin {
+            reply,
+            deadline,
+            phase:
+                PrefixPinPhase::Hashing {
+                    ver,
+                    decls,
+                    candidates,
+                    ..
+                },
+        } = pin
+        else {
+            return;
+        };
+        match result {
+            Ok(chains) => {
+                self.submit_prefix_pins(reply, deadline, ver, decls, candidates, chains);
+            }
+            Err(()) => {
+                let _ = reply.send(Vec::new());
+            }
+        }
+    }
+
+    /// Resolves resident device/host blocks for each hashed candidate prefix and submits helper
+    /// owner `Attach` + `Pin`/`Load` operations to the buffer pool.
+    fn submit_prefix_pins(
+        &mut self,
+        reply: Sender<Vec<PinnedSharedPrefix>>,
+        deadline: Instant,
+        ver: usize,
+        decls: Vec<ContextDecl>,
+        candidates: Vec<CandidatePrefix>,
+        chains: Vec<Option<Chained>>,
+    ) {
+        let current_ver = self.serving.contexts().version();
+        let (ver, decls, chains) = if current_ver == ver && chains.len() == candidates.len() {
+            (ver, decls, chains)
+        } else {
+            // Declaration version changed while hashing in the background: recompute incrementally
+            // under the current declaration so every resolved key matches the catalogue.
+            let decls = self.serving.contexts().decls().to_vec();
+            let hash_items: Vec<(Vec<u8>, Vec<u32>)> = candidates
+                .iter()
+                .map(|candidate| {
+                    let root = self.key_root(candidate.home);
+                    let salt = crate::scheduler::serving::isolation_salt(
+                        &root,
+                        candidate.isolation_key,
+                        candidate.adapter,
+                    );
+                    (salt, candidate.prompt_prefix.clone())
+                })
+                .collect();
+            let chains = hash_prefix_trie(&hash_items, self.arenas.block_size, current_ver, &decls);
+            (current_ver, decls, chains)
+        };
+
         let mut covered_by_home: HashMap<usize, HashSet<(u8, hlse_core::key::Key)>> =
             HashMap::new();
         let mut owners: HashMap<OwnerId, PinningOwner> = HashMap::new();
 
-        for candidate in candidates {
+        for (candidate, chained) in candidates.into_iter().zip(chains) {
             let home = candidate.home;
             if self
                 .groups
@@ -84,30 +195,10 @@ impl Scheduler {
                 );
                 continue;
             }
-            let root = self.key_root(home);
-            let salt = crate::scheduler::serving::isolation_salt(
-                &root,
-                candidate.isolation_key,
-                candidate.adapter,
-            );
-            let Some(chained) = Chained::new(
-                salt,
-                candidate.prompt_prefix.clone(),
-                Vec::new(),
-                self.arenas.block_size,
-                ver,
-                &decls,
-            ) else {
+            let Some(chained) = chained else {
                 continue;
             };
 
-            let shared_set = shared_sets.entry(home).or_insert_with(|| {
-                self.serving
-                    .contexts()
-                    .shared_blocks(home)
-                    .map(|(k, _)| k)
-                    .collect()
-            });
             let covered = covered_by_home.entry(home).or_default();
 
             // Select the deepest block depth `k <= candidate.blocks` where EVERY required block
@@ -122,8 +213,8 @@ impl Scheduler {
                 covered: new_covered,
             }) = self.resolve_resident_prefix_ops(
                 &chained,
+                home,
                 (&decls, ver, candidate.blocks),
-                (shared_set, &tier_set),
                 covered,
             )
             else {
@@ -132,8 +223,8 @@ impl Scheduler {
                     home,
                     candidate_blocks = candidate.blocks,
                     holders = candidate.holders,
-                    shared_blocks = shared_set.len(),
-                    tier_blocks = tier_set.len(),
+                    shared_blocks = self.serving.contexts().shared_blocks(home).len(),
+                    tier_blocks = self.serving.contexts().tier_blocks().len(),
                     "predecessor cross-layout prefix pin skipped candidate: required blocks or \
                      overwritten snapshot unavailable or already covered"
                 );
@@ -201,9 +292,11 @@ impl Scheduler {
 
         let pin = PrefixPin {
             reply,
-            deadline: self.clock.now() + SEED_TIMEOUT,
-            owners,
-            load_copies: HashMap::new(),
+            deadline,
+            phase: PrefixPinPhase::Pinning {
+                owners,
+                load_copies: HashMap::new(),
+            },
         };
         if pin.is_done() {
             self.finish_prefix_pin(pin);
@@ -240,6 +333,13 @@ impl Scheduler {
         let Some(pin) = self.handoff.prefix_pin.as_mut() else {
             return false;
         };
+        let PrefixPinPhase::Pinning {
+            owners,
+            load_copies,
+        } = &mut pin.phase
+        else {
+            return false;
+        };
 
         let mut follow_up_pin: Option<(OwnerId, u8, u32, Vec<Key>)> = None;
         let mut carrier_group: Option<runtime::GroupId> = None;
@@ -252,8 +352,8 @@ impl Scheduler {
                     keys,
                 }),
                 Completion::Pinned { blocks, .. },
-            ) if pin.owners.contains_key(owner) => {
-                if let Some(state) = pin.owners.get_mut(owner) {
+            ) if owners.contains_key(owner) => {
+                if let Some(state) = owners.get_mut(owner) {
                     if blocks.len() < keys.len() {
                         tracing::info!(
                             scheduler = self.policy.index,
@@ -275,7 +375,7 @@ impl Scheduler {
                     owner, class, at, ..
                 }),
                 other,
-            ) if pin.owners.contains_key(owner) => {
+            ) if owners.contains_key(owner) => {
                 tracing::info!(
                     scheduler = self.policy.index,
                     owner = owner.0,
@@ -284,16 +384,16 @@ impl Scheduler {
                     ?other,
                     "predecessor cross-layout prefix pin failed; dropping prefix"
                 );
-                if let Some(state) = pin.owners.get_mut(owner) {
+                if let Some(state) = owners.get_mut(owner) {
                     state.failed = true;
                     state.pending_ops = state.pending_ops.saturating_sub(1);
                 }
                 true
             }
             (Some(runtime::Request::Load { owner, .. }), Completion::Copy { group, .. })
-                if pin.owners.contains_key(owner) =>
+                if owners.contains_key(owner) =>
             {
-                pin.load_copies.insert(number.0, *owner);
+                load_copies.insert(number.0, *owner);
                 carrier_group = Some(*group);
                 true
             }
@@ -308,7 +408,7 @@ impl Scheduler {
                     keys,
                 }),
                 Completion::Loaded,
-            ) if pin.owners.contains_key(owner) => {
+            ) if owners.contains_key(owner) => {
                 follow_up_pin = Some((*owner, *class, *at, keys.clone()));
                 true
             }
@@ -317,7 +417,7 @@ impl Scheduler {
                     owner, class, at, ..
                 }),
                 other,
-            ) if pin.owners.contains_key(owner) => {
+            ) if owners.contains_key(owner) => {
                 tracing::info!(
                     scheduler = self.policy.index,
                     owner = owner.0,
@@ -326,17 +426,17 @@ impl Scheduler {
                     ?other,
                     "predecessor cross-layout prefix host load failed; dropping prefix"
                 );
-                if let Some(state) = pin.owners.get_mut(owner) {
+                if let Some(state) = owners.get_mut(owner) {
                     state.failed = true;
                     state.pending_ops = state.pending_ops.saturating_sub(1);
                 }
                 true
             }
             (Some(runtime::Request::Finish { copy, .. }), completion)
-                if pin.load_copies.contains_key(&copy.0) =>
+                if load_copies.contains_key(&copy.0) =>
             {
-                if let Some(owner) = pin.load_copies.remove(&copy.0)
-                    && let Some(state) = pin.owners.get_mut(&owner)
+                if let Some(owner) = load_copies.remove(&copy.0)
+                    && let Some(state) = owners.get_mut(&owner)
                 {
                     if !matches!(completion, Completion::Loaded | Completion::Duplicate) {
                         tracing::info!(
@@ -385,13 +485,17 @@ impl Scheduler {
     /// Completes a predecessor `PrefixPin`, detaching any failed helper owners and replying with
     /// all verified [`PinnedSharedPrefix`] descriptors.
     fn finish_prefix_pin(&mut self, pin: PrefixPin) {
+        let PrefixPinPhase::Pinning { owners, .. } = pin.phase else {
+            let _ = pin.reply.send(Vec::new());
+            return;
+        };
         let decls = self.serving.contexts().decls().to_vec();
         let mut ready = Vec::new();
         let mut ready_owners = Vec::new();
         // Emit pinned prefixes in monotonic `OwnerId` order (matching candidate priority:
         // shared internal branches first, then active request leaves) so target seeding
         // imports shared trunks first deterministically if slots or capacity tighten.
-        let mut ordered: Vec<PinningOwner> = pin.owners.into_values().collect();
+        let mut ordered: Vec<PinningOwner> = owners.into_values().collect();
         ordered.sort_by_key(|state| state.owner.0);
         for state in ordered {
             if state.failed {
@@ -433,12 +537,14 @@ impl Scheduler {
     }
 
     pub(super) fn abort_prefix_pin(&mut self, pin: PrefixPin) {
-        for (_, state) in pin.owners {
-            self.exec.detaching.insert(state.owner, state.home);
-            self.pair.submit(runtime::Request::Detach {
-                owner: state.owner,
-                after: Vec::new(),
-            });
+        if let PrefixPinPhase::Pinning { owners, .. } = pin.phase {
+            for (_, state) in owners {
+                self.exec.detaching.insert(state.owner, state.home);
+                self.pair.submit(runtime::Request::Detach {
+                    owner: state.owner,
+                    after: Vec::new(),
+                });
+            }
         }
         let _ = pin.reply.send(Vec::new());
     }
@@ -587,16 +693,17 @@ impl Scheduler {
     }
 
     /// Resolves the deepest usable block depth `k <= max_blocks` for `chained` whose required
-    /// appended blocks and overwritten boundary snapshot(s) are all present in `shared_set`
-    /// (device -> `Request::Pin`) or `tier_set` (host -> `Request::Load`), omitting any
-    /// `(class, digest)` block already queued by a higher-priority candidate in `covered`.
+    /// appended blocks and overwritten boundary snapshot(s) are all present on `home`'s device
+    /// catalogue (`Request::Pin`) or host tier (`Request::Load`), omitting any `(class, digest)`
+    /// block already queued by a higher-priority candidate in `covered`.
     fn resolve_resident_prefix_ops(
         &self,
         chained: &Chained,
+        home: usize,
         (decls, ver, max_blocks): (&[ContextDecl], usize, usize),
-        (shared_set, tier_set): (&HashSet<hlse_core::key::Key>, &HashSet<hlse_core::key::Key>),
         covered: &HashSet<(u8, hlse_core::key::Key)>,
     ) -> Option<ResidentPrefixOps> {
+        let contexts = self.serving.contexts();
         let block_digests = chained.block_digests();
         let has_overwritten = !self.arenas.overwritten.is_empty();
 
@@ -615,8 +722,8 @@ impl Scheduler {
                         snapshots_ok = false;
                         break;
                     };
-                    let in_device = shared_set.contains(&snap);
-                    let in_host = tier_set.contains(&snap)
+                    let in_device = contexts.shared_entry(home, &snap).is_some();
+                    let in_host = contexts.has_tier_block(&snap)
                         && (self.tier.hosted.contains(&class)
                             || self.tier.switch_hosted.contains(&class));
                     if !in_device && !in_host {
@@ -648,9 +755,9 @@ impl Scheduler {
                         all_ok = false;
                         break;
                     };
-                    let in_device = shared_set.contains(&snap);
+                    let in_device = contexts.shared_entry(home, &snap).is_some();
                     let in_host = !in_device
-                        && tier_set.contains(&snap)
+                        && contexts.has_tier_block(&snap)
                         && (self.tier.hosted.contains(&class)
                             || self.tier.switch_hosted.contains(&class));
                     if !in_device && !in_host {
@@ -689,8 +796,8 @@ impl Scheduler {
                 let mut cur_table: Option<(u32, u32)> = None;
                 for (pos, digest) in digests.iter().enumerate().take(end).skip(start) {
                     let at = u32::try_from(pos).ok()?;
-                    let in_device = shared_set.contains(digest);
-                    let in_host = !in_device && host_allowed && tier_set.contains(digest);
+                    let in_device = contexts.shared_entry(home, digest).is_some();
+                    let in_host = !in_device && host_allowed && contexts.has_tier_block(digest);
                     if !in_device && !in_host {
                         all_ok = false;
                         break;

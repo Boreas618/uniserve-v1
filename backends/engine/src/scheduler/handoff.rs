@@ -1,13 +1,178 @@
 //! Cross-epoch migration, lending, in-place adoption, and shared-prefix handoff tracking.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::hash_map::Entry as MapEntry;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use proto::request::{Event, RequestId};
 use storage::Key;
 use storage::runtime::{self, OwnerId};
 
+use super::catalogue::FastBuildHasher;
 use super::{Scheduler, prefix_seed, serving};
+
+/// Sorted, disjoint, non-adjacent half-open `[start, end)` block-position ranges per context class,
+/// replacing per-block `BTreeSet`s so contiguous `Take`, `Import`, and pre-copy runs stay O(1) per
+/// run rather than O(blocks * log(blocks)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::scheduler) struct BlockRanges {
+    by_class: BTreeMap<u8, Vec<(u32, u32)>>,
+}
+
+impl BlockRanges {
+    /// Inserts the half-open block range `[start, start + count)` for `class`, coalescing adjacent
+    /// or overlapping intervals.
+    pub(in crate::scheduler) fn insert_range(&mut self, class: u8, start: u32, count: u32) {
+        if count == 0 {
+            return;
+        }
+        let end = start.saturating_add(count);
+        if end <= start {
+            return;
+        }
+        let ranges = self.by_class.entry(class).or_default();
+        if let Some(last) = ranges.last_mut() {
+            if last.1 < start {
+                ranges.push((start, end));
+                return;
+            }
+            if last.1 == start {
+                last.1 = end;
+                return;
+            }
+        } else {
+            ranges.push((start, end));
+            return;
+        }
+        let idx = ranges.partition_point(|&(_, r_end)| r_end < start);
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut j = idx;
+        while j < ranges.len() && ranges[j].0 <= merged_end {
+            merged_start = merged_start.min(ranges[j].0);
+            merged_end = merged_end.max(ranges[j].1);
+            j += 1;
+        }
+        ranges.splice(idx..j, std::iter::once((merged_start, merged_end)));
+    }
+
+    /// Merges every range of `other` into `self`.
+    pub(in crate::scheduler) fn merge_from(&mut self, other: &Self) {
+        for (&class, ranges) in &other.by_class {
+            for &(start, end) in ranges {
+                self.insert_range(class, start, end.saturating_sub(start));
+            }
+        }
+    }
+
+    /// Whether `(class, pos)` lies within any stored range.
+    pub(in crate::scheduler) fn contains(&self, class: u8, pos: u32) -> bool {
+        let Some(ranges) = self.by_class.get(&class) else {
+            return false;
+        };
+        let idx = ranges.partition_point(|&(_, end)| end <= pos);
+        ranges
+            .get(idx)
+            .is_some_and(|&(start, end)| start <= pos && pos < end)
+    }
+
+    /// Removes a single position `(class, pos)` if present, returning whether it was removed.
+    pub(in crate::scheduler) fn remove_pos(&mut self, class: u8, pos: u32) -> bool {
+        let Some(ranges) = self.by_class.get_mut(&class) else {
+            return false;
+        };
+        let idx = ranges.partition_point(|&(_, end)| end <= pos);
+        let Some(&(start, end)) = ranges.get(idx) else {
+            return false;
+        };
+        if pos < start || pos >= end {
+            return false;
+        }
+        if start == pos && pos.saturating_add(1) == end {
+            ranges.remove(idx);
+            if ranges.is_empty() {
+                self.by_class.remove(&class);
+            }
+        } else if start == pos {
+            ranges[idx].0 = pos.saturating_add(1);
+        } else if pos.saturating_add(1) == end {
+            ranges[idx].1 = pos;
+        } else {
+            ranges[idx].1 = pos;
+            ranges.insert(idx + 1, (pos.saturating_add(1), end));
+        }
+        true
+    }
+
+    /// Returns the maximal runs `(class, at, count)` within `[first, end)` of `class` that `self`
+    /// does not cover.
+    pub(in crate::scheduler) fn lacking(
+        &self,
+        class: u8,
+        first: u32,
+        end: u32,
+    ) -> Vec<(u8, u32, u32)> {
+        if first >= end {
+            return Vec::new();
+        }
+        let Some(ranges) = self.by_class.get(&class) else {
+            return vec![(class, first, end - first)];
+        };
+        let mut runs = Vec::new();
+        let mut cursor = first;
+        let idx = ranges.partition_point(|&(_, r_end)| r_end <= first);
+        for &(r_start, r_end) in &ranges[idx..] {
+            if r_start >= end {
+                break;
+            }
+            if r_start > cursor {
+                runs.push((class, cursor, r_start - cursor));
+            }
+            cursor = cursor.max(r_end);
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            runs.push((class, cursor, end - cursor));
+        }
+        runs
+    }
+
+    /// Iterates every stored contiguous run as `(class, at, count)`.
+    pub(in crate::scheduler) fn runs(&self) -> impl Iterator<Item = (u8, u32, u32)> + '_ {
+        self.by_class.iter().flat_map(|(&class, ranges)| {
+            ranges
+                .iter()
+                .map(move |&(start, end)| (class, start, end.saturating_sub(start)))
+        })
+    }
+
+    /// Per-class count of covered block positions.
+    pub(in crate::scheduler) fn class_counts(&self) -> impl Iterator<Item = (u8, u64)> + '_ {
+        self.by_class.iter().map(|(&class, ranges)| {
+            let count: u64 = ranges
+                .iter()
+                .map(|&(start, end)| u64::from(end.saturating_sub(start)))
+                .sum();
+            (class, count)
+        })
+    }
+
+    /// Total number of block positions covered across all classes.
+    pub(in crate::scheduler) fn len(&self) -> usize {
+        self.by_class
+            .values()
+            .flat_map(|ranges| ranges.iter())
+            .map(|&(start, end)| end.saturating_sub(start) as usize)
+            .sum()
+    }
+
+    /// Whether no positions are covered.
+    pub(in crate::scheduler) fn is_empty(&self) -> bool {
+        self.by_class.is_empty()
+    }
+}
 
 /// Wire payload, arena byte needs, and latency timestamps of an active handoff import whose
 /// lifecycle state (`pending`, `submitted`, shortage-wait, priority order) is owned by
@@ -42,46 +207,66 @@ pub(super) struct Moving {
 #[derive(Default)]
 pub(super) struct AdoptedHolders {
     /// `(group, key) -> (ctx, holder_count)` for active in-place adopted `Cell::Own` cells.
-    counts: HashMap<(usize, Key), (usize, usize)>,
+    counts: HashMap<(usize, Key), (usize, usize), FastBuildHasher>,
     /// `(group, ctx) -> keys` with `holder_count > 0`, enabling O(1) fast-path unheld checks.
-    by_ctx: HashMap<(usize, usize), HashSet<Key>>,
+    by_ctx: HashMap<(usize, usize), HashSet<Key, FastBuildHasher>, FastBuildHasher>,
 }
 
 impl AdoptedHolders {
     /// Records one in-place adopted holder of `key` in `(group, ctx)`.
     pub(super) fn increment(&mut self, group: usize, ctx: usize, key: Key) {
-        match self.counts.get_mut(&(group, key)) {
-            Some((_, count)) => {
-                *count = count.saturating_add(1);
+        match self.counts.entry((group, key)) {
+            MapEntry::Occupied(mut entry) => {
+                entry.get_mut().1 = entry.get().1.saturating_add(1);
             }
-            None => {
-                self.counts.insert((group, key), (ctx, 1));
+            MapEntry::Vacant(entry) => {
+                entry.insert((ctx, 1));
                 self.by_ctx.entry((group, ctx)).or_default().insert(key);
             }
         }
     }
 
-    /// Removes one in-place adopted holder of `key` in `group`, pruning zero-count entries.
-    pub(super) fn decrement(&mut self, group: usize, key: Key) {
-        let remove_ctx = match self.counts.get_mut(&(group, key)) {
-            Some((recorded_ctx, count)) => {
-                *count = count.saturating_sub(1);
-                (*count == 0).then_some(*recorded_ctx)
+    /// Removes one in-place adopted holder of `key` in `group` in a single hash lookup, pruning
+    /// zero-count entries and returning the remaining adopted holder count for `(group, key)`.
+    pub(super) fn decrement(&mut self, group: usize, key: Key) -> usize {
+        match self.counts.entry((group, key)) {
+            MapEntry::Occupied(mut entry) => {
+                let (recorded_ctx, count) = *entry.get();
+                let next = count.saturating_sub(1);
+                if next == 0 {
+                    entry.remove();
+                    let empty = if let Some(keys) = self.by_ctx.get_mut(&(group, recorded_ctx)) {
+                        keys.remove(&key);
+                        keys.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        self.by_ctx.remove(&(group, recorded_ctx));
+                    }
+                    0
+                } else {
+                    entry.get_mut().1 = next;
+                    next
+                }
             }
-            None => return,
-        };
-        if let Some(recorded_ctx) = remove_ctx {
-            self.counts.remove(&(group, key));
-            let empty = if let Some(keys) = self.by_ctx.get_mut(&(group, recorded_ctx)) {
-                keys.remove(&key);
-                keys.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.by_ctx.remove(&(group, recorded_ctx));
-            }
+            MapEntry::Vacant(_) => 0,
         }
+    }
+
+    /// O(1) check whether no in-place adopted holders are currently tracked.
+    #[inline]
+    pub(super) fn is_empty_fast(&self) -> bool {
+        self.counts.is_empty()
+    }
+
+    /// Iterates `(ctx, key)` currently held by at least one in-place adopted continuation on
+    /// `group`.
+    pub(super) fn keys_for_group(&self, group: usize) -> impl Iterator<Item = (usize, Key)> + '_ {
+        self.counts
+            .iter()
+            .filter(move |&(&(g, _), _)| g == group)
+            .map(|(&(_, key), &(ctx, _))| (ctx, key))
     }
 
     /// Number of active in-place adopted `Cell::Own` holders of `key` on `group`.
@@ -192,11 +377,11 @@ pub(super) struct HandoffState {
     /// In-place adoptions of lent requests' committed blocks whose pool answers are outstanding.
     pub(super) adoptions: serving::Adoptions,
     /// Positions already held by a continuation's owner before `Import` (pre-copy + in-place).
-    pub(super) adopted: HashMap<OwnerId, BTreeMap<u8, BTreeSet<u32>>>,
+    pub(super) adopted: HashMap<OwnerId, BlockRanges>,
     /// Continuation owners whose in-place `Request::Take` adoption pass has already completed.
     pub(super) adoptions_done: HashSet<OwnerId>,
     /// Blocks a continuation's owner took in place from its lent owner (`(class, position)`).
-    pub(super) in_place: HashMap<OwnerId, BTreeSet<(u8, u32)>>,
+    pub(super) in_place: HashMap<OwnerId, BlockRanges>,
     /// In-place `Request::Take` shared blocks whose `core::contexts` cells remained `Cell::Own`.
     pub(super) adopted_holders: AdoptedHolders,
     /// Active pre-copy operation (`Message::Precopy`), if any.
@@ -293,7 +478,7 @@ impl Scheduler {
                     .adopted_shared
                     .insert((context, index), (group, key))
                 {
-                    self.handoff.adopted_holders.decrement(old_group, old_key);
+                    let _ = self.handoff.adopted_holders.decrement(old_group, old_key);
                 }
                 self.handoff.adopted_holders.increment(group, context, key);
                 if first_appended == Some(context) {
@@ -307,13 +492,83 @@ impl Scheduler {
     }
 
     /// Releases all in-place adopted holder counts owned by request `id` (for example after a
-    /// cross-group migration's old owner finishes lending and leaves the source group).
+    /// cross-group migration's old owner finishes lending and leaves the source group), updating
+    /// LRU order and active shrink bounds for any key that just lost its last effective holder.
     pub(in crate::scheduler) fn clear_adopted_holders_for_request(&mut self, id: RequestId) {
         let Some(entry) = self.requests.get_mut(&id) else {
             return;
         };
-        for (_, (group, key)) in std::mem::take(&mut entry.binding.adopted_shared) {
-            self.handoff.adopted_holders.decrement(group, key);
+        if entry.binding.adopted_shared.is_empty() {
+            return;
         }
+        let adopted = std::mem::take(&mut entry.binding.adopted_shared);
+        let now = Instant::now();
+        let has_bounds = !self.arenas.bounds.is_empty();
+        let mut unheld_for_bounds = Vec::new();
+        let contexts = self.serving.contexts();
+        for (group, key) in adopted.into_descending_values() {
+            let rem = self.handoff.adopted_holders.decrement(group, key);
+            if rem == 0 && contexts.holder_count(group, &hlse_core::key::Key(key.0)) == 0 {
+                self.blocks.catalogue.release_by_key(&key, now);
+                if has_bounds {
+                    unheld_for_bounds.push(key);
+                }
+            }
+        }
+        for key in unheld_for_bounds {
+            self.note_unheld_key_for_bounds(key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlockRanges;
+
+    #[test]
+    fn block_ranges_coalesces_splits_and_computes_lacking_runs() {
+        let mut ranges = BlockRanges::default();
+        assert!(ranges.is_empty());
+        assert_eq!(ranges.lacking(0, 0, 10), vec![(0, 0, 10)]);
+
+        // Insert disjoint `(class, first, count)` intervals and bridge them out of order.
+        ranges.insert_range(0, 2, 3);
+        ranges.insert_range(0, 7, 3);
+        ranges.insert_range(0, 5, 2);
+        assert_eq!(ranges.runs().collect::<Vec<_>>(), vec![(0, 2, 8)]);
+        assert_eq!(ranges.lacking(0, 0, 12), vec![(0, 0, 2), (0, 10, 2)]);
+        assert!(ranges.contains(0, 2));
+        assert!(ranges.contains(0, 9));
+        assert!(!ranges.contains(0, 10));
+
+        // Removing a middle position splits the run cleanly; removing boundaries trims it.
+        assert!(ranges.remove_pos(0, 5));
+        assert!(!ranges.remove_pos(0, 5));
+        assert_eq!(
+            ranges.runs().collect::<Vec<_>>(),
+            vec![(0, 2, 3), (0, 6, 4)]
+        );
+        assert!(ranges.remove_pos(0, 2));
+        assert!(ranges.remove_pos(0, 9));
+        assert_eq!(
+            ranges.runs().collect::<Vec<_>>(),
+            vec![(0, 3, 2), (0, 6, 3)]
+        );
+        assert_eq!(
+            ranges.lacking(0, 0, 10),
+            vec![(0, 0, 3), (0, 5, 1), (0, 9, 1)]
+        );
+
+        // Removing the single element of a 1-wide run deletes the run completely.
+        ranges.insert_range(1, 42, 1);
+        assert_eq!(
+            ranges
+                .runs()
+                .filter(|&(c, _, _)| c == 1)
+                .collect::<Vec<_>>(),
+            vec![(1, 42, 1)]
+        );
+        assert!(ranges.remove_pos(1, 42));
+        assert_eq!(ranges.runs().filter(|&(c, _, _)| c == 1).count(), 0);
     }
 }

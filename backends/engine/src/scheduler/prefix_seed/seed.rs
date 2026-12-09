@@ -1,17 +1,115 @@
 //! Target-side cross-layout shared-prefix import, commit, and catalogue refresh.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
 
 use crossbeam_channel::Sender;
-use hlse_core::contexts::Chained;
+use hlse_core::contexts::{Chained, ContextDecl};
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::{
-    PinnedSharedPrefix, PrefixSeed, SEED_TIMEOUT, SeedOwnerPhase, SeedSummary, SeedingOwner,
-    TargetCommits, decls_keying_compatible,
+    PinnedSharedPrefix, PrefixSeed, SEED_TIMEOUT, SeedCommitPlan, SeedOwnerPhase, SeedSummary,
+    SeedingOwner, TargetCommits, decls_keying_compatible, hash_prefix_trie,
 };
 use crate::scheduler::Scheduler;
+
+/// Target layout metadata captured once so target-rooted commit planning can run off the
+/// scheduler thread on the `chains` hashing pool.
+struct CommitPlanContext {
+    ver: usize,
+    block_size: usize,
+    decls: Vec<ContextDecl>,
+    contexts: Vec<u8>,
+    overwritten: Vec<u8>,
+    first_appended: Option<usize>,
+}
+
+/// One queued target seed owner's inputs to the background trie commit planner.
+struct CommitPlanSpec {
+    owner: OwnerId,
+    salt: Vec<u8>,
+    prompt_prefix: Vec<u32>,
+    blocks: usize,
+    tables: Vec<(u8, u32, u32)>,
+}
+
+/// Builds target-rooted commits and snapshot anchors for a batch of owners using trie-incremental
+/// hashing ([`hash_prefix_trie`]).
+fn build_target_commit_map(
+    specs: Vec<CommitPlanSpec>,
+    ctx: &CommitPlanContext,
+) -> HashMap<OwnerId, TargetCommits> {
+    let hash_items: Vec<(Vec<u8>, Vec<u32>)> = specs
+        .iter()
+        .map(|spec| (spec.salt.clone(), spec.prompt_prefix.clone()))
+        .collect();
+    let chains = hash_prefix_trie(&hash_items, ctx.block_size, ctx.ver, &ctx.decls);
+    let mut map = HashMap::with_capacity(specs.len());
+    for (spec, chained) in specs.into_iter().zip(chains) {
+        let target_commits = match chained {
+            Some(chained) => target_commits_from_chained(
+                &chained,
+                ctx.ver,
+                spec.blocks,
+                &spec.tables,
+                &ctx.contexts,
+                &ctx.overwritten,
+                ctx.first_appended,
+            ),
+            None => TargetCommits::default(),
+        };
+        map.insert(spec.owner, target_commits);
+    }
+    map
+}
+
+/// Extracts target-rooted `(class, at, key)` commits (descending block position order) and
+/// `(snapshot_key, appended_key)` branch anchors from one hashed [`Chained`] prefix.
+fn target_commits_from_chained(
+    chained: &Chained,
+    ver: usize,
+    blocks: usize,
+    tables: &[(u8, u32, u32)],
+    contexts: &[u8],
+    overwritten: &[u8],
+    first_appended: Option<usize>,
+) -> TargetCommits {
+    let block_digests = chained.block_digests();
+    let anchor_app_key = first_appended
+        .and_then(|ctx| block_digests.get(ctx))
+        .and_then(|digests| blocks.checked_sub(1).and_then(|idx| digests.get(idx)))
+        .map(|digest| Key(digest.0));
+    let mut commits = Vec::new();
+    let mut snapshot_anchors = Vec::new();
+    for &(class, at, count) in tables {
+        let Some(ctx) = contexts.iter().position(|&c| c == class) else {
+            continue;
+        };
+        if overwritten.contains(&class) {
+            if count == 1
+                && let Some(digest) = chained.snapshot_digest(ver, ctx, blocks)
+            {
+                let snap_key = Key(digest.0);
+                commits.push((class, at, snap_key));
+                if let Some(app_key) = anchor_app_key {
+                    snapshot_anchors.push((snap_key, app_key));
+                }
+            }
+        } else if let Some(digests) = block_digests.get(ctx) {
+            for offset in (0..count).rev() {
+                let pos = at.saturating_add(offset);
+                if let Some(digest) = digests.get(pos as usize) {
+                    commits.push((class, pos, Key(digest.0)));
+                }
+            }
+        }
+    }
+    TargetCommits {
+        commits,
+        snapshot_anchors,
+    }
+}
 
 impl Scheduler {
     /// catalogue before replying with [`SeedSummary`].
@@ -145,16 +243,85 @@ impl Scheduler {
             return;
         }
 
+        // Kick off target-rooted trie hashing immediately on the background `chains` pool so it
+        // overlaps with Phase 1 GPU `Request::Import` copies instead of stalling the scheduler
+        // thread when the final `Completion::Imported` arrives.
+        let ver = self.serving.contexts().version();
+        let plan_ctx = CommitPlanContext {
+            ver,
+            block_size: self.arenas.block_size,
+            decls: target_decls,
+            contexts: self.arenas.contexts.clone(),
+            overwritten: self.arenas.overwritten.clone(),
+            first_appended: self.first_appended(),
+        };
+        let specs: Vec<CommitPlanSpec> = owners
+            .values()
+            .map(|state| {
+                let root = self.key_root(state.home);
+                let salt = crate::scheduler::serving::isolation_salt(
+                    &root,
+                    state.prefix.isolation_key,
+                    state.prefix.adapter,
+                );
+                CommitPlanSpec {
+                    owner: state.owner,
+                    salt,
+                    prompt_prefix: state.prefix.prompt_prefix.clone(),
+                    blocks: state.prefix.blocks,
+                    tables: state.prefix.tables.clone(),
+                }
+            })
+            .collect();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let work = Box::new(move || {
+            let commits = build_target_commit_map(specs, &plan_ctx);
+            let _ = tx.send(commits);
+        });
+        let commit_plan = if let Some(inline_work) = self.chains.spawn_task(work) {
+            inline_work();
+            SeedCommitPlan::Ready {
+                commits: rx.try_recv().unwrap_or_default(),
+                ver,
+            }
+        } else {
+            SeedCommitPlan::Hashing { rx, ver }
+        };
+
         self.handoff.prefix_seed = Some(PrefixSeed {
             reply,
             began,
             deadline: began + SEED_TIMEOUT,
             owners,
+            commit_plan,
             seeded_prefixes: 0,
             imported_blocks: 0,
             committed_blocks: 0,
             awaiting_lists: None,
         });
+    }
+
+    /// Polls any in-flight background target-rooted trie hash for an active `PrefixSeed`,
+    /// advancing Phase 2 commits as soon as both all GPU imports and the background hash finish.
+    pub(super) fn poll_prefix_seed_hashing(&mut self) {
+        let updated = match self.handoff.prefix_seed.as_ref().map(|s| &s.commit_plan) {
+            Some(SeedCommitPlan::Hashing { rx, ver }) => match rx.try_recv() {
+                Ok(commits) => Some(SeedCommitPlan::Ready { commits, ver: *ver }),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(SeedCommitPlan::Ready {
+                    commits: HashMap::new(),
+                    ver: usize::MAX,
+                }),
+            },
+            _ => None,
+        };
+        if let Some(plan) = updated {
+            if let Some(seed) = self.handoff.prefix_seed.as_mut() {
+                seed.commit_plan = plan;
+            }
+            self.advance_prefix_seed_phase2();
+            self.finish_prefix_seed_if_done();
+        }
     }
 
     /// Invoked right after `self.responded` processes a `Request::List` completion so a target
@@ -282,84 +449,139 @@ impl Scheduler {
             });
         }
 
-        // Phase 1 -> Phase 2 barrier: submit `Request::Commit { after: [] }` only once EVERY
-        // sibling `seed_owner`'s `Request::Import` has finished, guaranteeing
-        // `BufferPool::has_inflight_import_reuse` is false across overlapping multi-group
-        // shared prefixes, and deduplicating identical `(home, class, key)` commits across owners.
+        // Poll background trie hashing first so Phase 2 submits immediately if hashing finished
+        // before or alongside the final `Completion::Imported`.
+        self.poll_prefix_seed_hashing();
+        self.advance_prefix_seed_phase2();
+        self.finish_prefix_seed_if_done();
+        true
+    }
+
+    /// Phase 1 -> Phase 2 barrier: submits `Request::Commit { after: [] }` once EVERY sibling
+    /// `seed_owner`'s `Request::Import` has finished AND the overlapped target-rooted trie commit
+    /// plan is ready, guaranteeing `BufferPool::has_inflight_import_reuse` is false across
+    /// overlapping multi-group shared prefixes while deduplicating identical `(home, class, key)`
+    /// commits across owners.
+    fn advance_prefix_seed_phase2(&mut self) {
         let ready_to_commit = self.handoff.prefix_seed.as_ref().is_some_and(|seed| {
-            seed.owners
-                .values()
-                .all(|o| !matches!(o.phase, SeedOwnerPhase::Importing))
+            matches!(seed.commit_plan, SeedCommitPlan::Ready { .. })
+                && seed
+                    .owners
+                    .values()
+                    .all(|o| !matches!(o.phase, SeedOwnerPhase::Importing))
                 && seed
                     .owners
                     .values()
                     .any(|o| matches!(o.phase, SeedOwnerPhase::Imported))
         });
-        if ready_to_commit {
-            let mut imported_owners: Vec<(OwnerId, usize, PinnedSharedPrefix)> = self
-                .handoff
-                .prefix_seed
-                .as_ref()
-                .map(|seed| {
-                    seed.owners
-                        .values()
-                        .filter(|o| matches!(o.phase, SeedOwnerPhase::Imported))
-                        .map(|o| (o.owner, o.home, o.prefix.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            // Commit deeper leaf suffixes BEFORE shallower shared trunks so leaf blocks sit at the
-            // oldest LRU end (evicted first under pressure) and shared trunk roots stay at the
-            // newest LRU end (matching `build_target_commits` descending-position order).
-            imported_owners
-                .sort_by_key(|(owner, _, prefix)| (std::cmp::Reverse(prefix.blocks), owner.0));
+        if !ready_to_commit {
+            return;
+        }
+        let mut imported_owners: Vec<(OwnerId, usize, PinnedSharedPrefix)> = self
+            .handoff
+            .prefix_seed
+            .as_ref()
+            .map(|seed| {
+                seed.owners
+                    .values()
+                    .filter(|o| matches!(o.phase, SeedOwnerPhase::Imported))
+                    .map(|o| (o.owner, o.home, o.prefix.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Commit deeper leaf suffixes BEFORE shallower shared trunks so leaf blocks sit at the
+        // oldest LRU end (evicted first under pressure) and shared trunk roots stay at the newest
+        // LRU end (matching descending-position commit order).
+        imported_owners
+            .sort_by_key(|(owner, _, prefix)| (std::cmp::Reverse(prefix.blocks), owner.0));
 
-            let tokens = u16::try_from(self.arenas.block_size).unwrap_or(u16::MAX);
-            let mut seen_commits: HashSet<(usize, u8, Key)> = HashSet::new();
-            for (owner, home, prefix) in imported_owners {
-                let TargetCommits {
-                    commits: raw_commits,
-                    snapshot_anchors,
-                } = self.build_target_commits(home, &prefix);
-                let commits: Vec<(u8, u32, Key)> = raw_commits
-                    .into_iter()
-                    .filter(|&(class, _, key)| seen_commits.insert((home, class, key)))
-                    .collect();
-                for (snap_key, app_key) in snapshot_anchors {
-                    self.blocks.catalogue.anchor_snapshot(snap_key, app_key);
+        let current_ver = self.serving.contexts().version();
+        let precomputed =
+            self.handoff.prefix_seed.as_mut().and_then(|seed| {
+                match std::mem::replace(&mut seed.commit_plan, SeedCommitPlan::Consumed) {
+                    SeedCommitPlan::Ready { commits, ver } if ver == current_ver => Some(commits),
+                    _ => None,
                 }
-                if commits.is_empty() {
-                    if let Some(seed) = self.handoff.prefix_seed.as_mut()
-                        && let Some(state) = seed.owners.get_mut(&owner)
-                    {
-                        state.phase = SeedOwnerPhase::Done;
+            });
+        let mut commit_map = precomputed.unwrap_or_else(|| {
+            let plan_ctx = CommitPlanContext {
+                ver: current_ver,
+                block_size: self.arenas.block_size,
+                decls: self.serving.contexts().decls().to_vec(),
+                contexts: self.arenas.contexts.clone(),
+                overwritten: self.arenas.overwritten.clone(),
+                first_appended: self.first_appended(),
+            };
+            let specs: Vec<CommitPlanSpec> = imported_owners
+                .iter()
+                .map(|(owner, home, prefix)| {
+                    let root = self.key_root(*home);
+                    let salt = crate::scheduler::serving::isolation_salt(
+                        &root,
+                        prefix.isolation_key,
+                        prefix.adapter,
+                    );
+                    CommitPlanSpec {
+                        owner: *owner,
+                        salt,
+                        prompt_prefix: prefix.prompt_prefix.clone(),
+                        blocks: prefix.blocks,
+                        tables: prefix.tables.clone(),
                     }
-                    self.exec.detaching.insert(owner, home);
-                    self.pair.submit(runtime::Request::Detach {
+                })
+                .collect();
+            build_target_commit_map(specs, &plan_ctx)
+        });
+
+        let tokens = u16::try_from(self.arenas.block_size).unwrap_or(u16::MAX);
+        let mut seen_commits: HashSet<(usize, u8, Key)> = HashSet::new();
+        for (owner, home, _) in imported_owners {
+            let TargetCommits {
+                commits: raw_commits,
+                snapshot_anchors,
+            } = commit_map.remove(&owner).unwrap_or_default();
+            let commits: Vec<(u8, u32, Key)> = raw_commits
+                .into_iter()
+                .filter(|&(class, _, key)| seen_commits.insert((home, class, key)))
+                .collect();
+            for (snap_key, app_key) in snapshot_anchors {
+                self.blocks.catalogue.anchor_snapshot(snap_key, app_key);
+            }
+            if commits.is_empty() {
+                if let Some(seed) = self.handoff.prefix_seed.as_mut()
+                    && let Some(state) = seed.owners.get_mut(&owner)
+                {
+                    state.phase = SeedOwnerPhase::Done;
+                }
+                self.exec.detaching.insert(owner, home);
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+            } else {
+                let count = commits.len();
+                for (class, at, key) in commits {
+                    self.pair.submit_unstamped_commit(runtime::Request::Commit {
                         owner,
+                        class,
+                        at,
+                        key,
+                        tokens,
                         after: Vec::new(),
                     });
-                } else {
-                    let count = commits.len();
-                    for (class, at, key) in commits {
-                        self.pair.submit_unstamped_commit(runtime::Request::Commit {
-                            owner,
-                            class,
-                            at,
-                            key,
-                            tokens,
-                            after: Vec::new(),
-                        });
-                    }
-                    if let Some(seed) = self.handoff.prefix_seed.as_mut()
-                        && let Some(state) = seed.owners.get_mut(&owner)
-                    {
-                        state.phase = SeedOwnerPhase::Committing { remaining: count };
-                    }
+                }
+                if let Some(seed) = self.handoff.prefix_seed.as_mut()
+                    && let Some(state) = seed.owners.get_mut(&owner)
+                {
+                    state.phase = SeedOwnerPhase::Committing { remaining: count };
                 }
             }
         }
+    }
 
+    /// Transitions a `PrefixSeed` whose owners are all `Done` into its final catalogue `List`
+    /// refresh (or completes immediately if zero blocks committed).
+    fn finish_prefix_seed_if_done(&mut self) {
         let all_owners_done = self.handoff.prefix_seed.as_ref().is_some_and(|seed| {
             seed.awaiting_lists.is_none()
                 && seed
@@ -417,7 +639,6 @@ impl Scheduler {
                 });
             }
         }
-        true
     }
 
     pub(super) fn abort_prefix_seed(&mut self, seed: PrefixSeed) {
@@ -440,73 +661,5 @@ impl Scheduler {
                 .saturating_duration_since(seed.began)
                 .as_millis() as u64,
         });
-    }
-
-    /// Builds target-rooted `(class, at, target_key)` commits and `(snapshot_key, appended_key)`
-    /// branch anchors for every block held by `seed_owner` after `Completion::Imported`.
-    ///
-    /// Appended blocks are emitted in descending block-position order (`at + count - 1` down to
-    /// `at`) so leaf blocks enter `BufferPool::cache`, `list_catalogue`, and `Blocks::unheld` at
-    /// the oldest LRU end ahead of block 0, preserving prefix roots under future steady-state
-    /// eviction (matching `Scheduler::forget`). Overwritten boundary snapshots are anchored to the
-    /// first appended context's final prefix block so `Blocks::is_shared_prefix_snapshot` protects
-    /// them behind private blocks.
-    fn build_target_commits(&self, home: usize, prefix: &PinnedSharedPrefix) -> TargetCommits {
-        let ver = self.serving.contexts().version();
-        let decls = self.serving.contexts().decls();
-        let root = self.key_root(home);
-        let salt =
-            crate::scheduler::serving::isolation_salt(&root, prefix.isolation_key, prefix.adapter);
-        let Some(chained) = Chained::new(
-            salt,
-            prefix.prompt_prefix.clone(),
-            Vec::new(),
-            self.arenas.block_size,
-            ver,
-            decls,
-        ) else {
-            return TargetCommits::default();
-        };
-
-        let block_digests = chained.block_digests();
-        let anchor_app_key = self
-            .first_appended()
-            .and_then(|ctx| block_digests.get(ctx))
-            .and_then(|digests| {
-                prefix
-                    .blocks
-                    .checked_sub(1)
-                    .and_then(|idx| digests.get(idx))
-            })
-            .map(|digest| Key(digest.0));
-        let mut commits = Vec::new();
-        let mut snapshot_anchors = Vec::new();
-        for &(class, at, count) in &prefix.tables {
-            let Some(ctx) = self.arenas.contexts.iter().position(|&c| c == class) else {
-                continue;
-            };
-            if self.arenas.overwritten.contains(&class) {
-                if count == 1
-                    && let Some(digest) = chained.snapshot_digest(ver, ctx, prefix.blocks)
-                {
-                    let snap_key = Key(digest.0);
-                    commits.push((class, at, snap_key));
-                    if let Some(app_key) = anchor_app_key {
-                        snapshot_anchors.push((snap_key, app_key));
-                    }
-                }
-            } else if let Some(digests) = block_digests.get(ctx) {
-                for offset in (0..count).rev() {
-                    let pos = at.saturating_add(offset);
-                    if let Some(digest) = digests.get(pos as usize) {
-                        commits.push((class, pos, Key(digest.0)));
-                    }
-                }
-            }
-        }
-        TargetCommits {
-            commits,
-            snapshot_anchors,
-        }
     }
 }

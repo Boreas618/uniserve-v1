@@ -2,6 +2,7 @@
 //! cross-group migration.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Instant;
 
 use hlse_core::serving::{Input, Map, Publish, Reclaim, Release};
 use proto::request::RequestId;
@@ -94,6 +95,7 @@ impl Scheduler {
         let mut blocks = Vec::with_capacity(publish.blocks().len());
         let mut all_in_place = true;
         let mut adopted_own: Vec<(usize, usize, Key)> = Vec::new();
+        let now = Instant::now();
         for (context, index, key) in publish.blocks() {
             let Some(&class) = self.arenas.contexts.get(*context) else {
                 continue;
@@ -105,9 +107,9 @@ impl Scheduler {
             // pool takes no commit of a block the owner holds shared.
             let taken = in_place
                 .as_mut()
-                .is_some_and(|taken| taken.remove(&(class, at)));
+                .is_some_and(|taken| taken.remove_pos(class, at));
             if tail.is_none() && taken {
-                let identity = self.blocks.catalogue.identity(key, class);
+                let identity = self.blocks.catalogue.identity_at(key, class, now);
                 if self.arenas.overwritten.contains(&class) {
                     self.checkpoint_published(owner, at, identity);
                 }
@@ -697,12 +699,6 @@ impl Scheduler {
         );
         self.preempt(id);
 
-        let tier: std::collections::HashSet<hlse_core::key::Key> = self
-            .serving
-            .contexts()
-            .tier_blocks()
-            .map(|(digest, _)| digest)
-            .collect();
         let mut evict_tier = Vec::new();
         for block in missing.into_iter().flat_map(|(.., blocks)| blocks) {
             let Some(key) = self.blocks.catalogue.key_of(block) else {
@@ -710,6 +706,7 @@ impl Scheduler {
             };
             self.blocks.evicts.vanished.insert(block);
             let digest = hlse_core::key::Key(key.0);
+            let in_tier = self.serving.contexts().has_tier_block(&digest);
             let class = self.blocks.catalogue.class_of(block);
             let hosted = class.is_some_and(|c| {
                 self.tier.hosted.contains(&c) || self.tier.switch_hosted.contains(&c)
@@ -720,10 +717,10 @@ impl Scheduler {
                 // both device and host tier so resumption cannot livelock re-loading a missing
                 // block.
                 self.take(Input::Reclaim { block });
-                if tier.contains(&digest) {
+                if in_tier {
                     evict_tier.push(digest);
                 }
-            } else if tier.contains(&digest) {
+            } else if in_tier {
                 self.take(Input::Demote { block });
             } else {
                 self.take(Input::Reclaim { block });
@@ -912,40 +909,88 @@ impl Scheduler {
         else {
             return;
         };
-        let mut cells: Vec<(usize, usize)> = release.cells().clone();
-        cells.sort_unstable();
+        let raw_cells = release.cells();
+        let sorted_owned: Vec<(usize, usize)>;
+        let cells: &[(usize, usize)] = if raw_cells.windows(2).all(|w| w[0] <= w[1]) {
+            raw_cells.as_slice()
+        } else {
+            let mut copy = raw_cells.clone();
+            copy.sort_unstable();
+            sorted_owned = copy;
+            sorted_owned.as_slice()
+        };
         let home = self.requests.homes.get(&id).copied();
+        let now = Instant::now();
+        let has_bounds = !self.arenas.bounds.is_empty();
         let mut unheld_shared = false;
+        let mut unheld_for_bounds: Vec<Key> = Vec::new();
         if let Some(entry) = self.requests.get_mut(&id) {
             let contexts = self.serving.contexts();
+            let has_adopted = !entry.binding.adopted_shared.is_empty();
+            let any_global_adopted = !self.handoff.adopted_holders.is_empty_fast();
             // Release in descending `(context, index)` order so leaf/tail blocks enter the oldest
             // end of each class's LRU queue ahead of earlier prefix blocks (protecting block 0 of
             // a prefix hash chain when a request releases its full range together). `cells` stays
             // sorted ascending for coalesced span release below.
             for cell in cells.iter().rev() {
-                if let Some((adopted_group, adopted_key)) =
-                    entry.binding.adopted_shared.remove(cell)
+                let adopted =
+                    if has_adopted {
+                        entry.binding.adopted_shared.remove(cell).map(
+                            |(adopted_group, adopted_key)| {
+                                let rem = self
+                                    .handoff
+                                    .adopted_holders
+                                    .decrement(adopted_group, adopted_key);
+                                (adopted_group, adopted_key, rem)
+                            },
+                        )
+                    } else {
+                        None
+                    };
+                if let Some(key) = entry.binding.shared.remove(cell) {
+                    // Only touch the global LRU catalogue when the block actually drops to zero
+                    // effective holders (or when `home` is unknown), avoiding O(shared_prefix)
+                    // redundant `VecDeque` pushes and catalogue probes while sibling requests
+                    // still hold the shared prefix.
+                    let now_unheld = match home {
+                        Some(h) => {
+                            let ctx_holders = contexts.holder_count(h, &hlse_core::key::Key(key.0));
+                            if ctx_holders > 0 {
+                                false
+                            } else {
+                                let adopted_holders = match adopted {
+                                    Some((ag, ak, rem)) if ag == h && ak == key => rem,
+                                    _ if !any_global_adopted => 0,
+                                    _ => self.handoff.adopted_holders.holder_count(h, &key),
+                                };
+                                adopted_holders == 0
+                            }
+                        }
+                        None => true,
+                    };
+                    if now_unheld && self.blocks.catalogue.release_by_key(&key, now) {
+                        if home.is_some() {
+                            unheld_shared = true;
+                        }
+                        if has_bounds {
+                            unheld_for_bounds.push(key);
+                        }
+                    }
+                } else if let Some((ag, ak, 0)) = adopted
+                    && contexts.holder_count(ag, &hlse_core::key::Key(ak.0)) == 0
+                    && self.blocks.catalogue.release_by_key(&ak, now)
                 {
-                    self.handoff
-                        .adopted_holders
-                        .decrement(adopted_group, adopted_key);
-                }
-                // A shared block whose cell leaves may have lost its last holder: it enters the
-                // eviction order the reserve and the relief read.
-                if let Some(key) = entry.binding.shared.remove(cell)
-                    && let Some(block) = self.blocks.catalogue.id_of(&key)
-                {
-                    self.blocks.catalogue.release(block);
-                    if home.is_some_and(|h| {
-                        self.handoff
-                            .adopted_holders
-                            .effective_holder_count(contexts, h, &key)
-                            == 0
-                    }) {
+                    if home == Some(ag) {
                         unheld_shared = true;
+                    }
+                    if has_bounds {
+                        unheld_for_bounds.push(ak);
                     }
                 }
             }
+        }
+        for key in unheld_for_bounds {
+            self.note_unheld_key_for_bounds(key);
         }
         if unheld_shared && let Some(home) = home {
             self.notify_group_ro_donor_freed(home);
@@ -955,7 +1000,15 @@ impl Scheduler {
         // pages the pool placed, of none of which the machine has a cell: it computes its record
         // again when it resumes, and its next `Grow` places the live pages anew. A live page no
         // placement gave (a `Grow` answered `Shortage`) is no stray, so no release names it.
-        let released = self.cells(cells.iter().copied());
+        let has_strays = self
+            .requests
+            .get(&id)
+            .is_some_and(|entry| !entry.binding.strays.is_empty());
+        let released = if has_strays && !self.arenas.overwritten.is_empty() {
+            self.cells(cells.iter().copied())
+        } else {
+            Vec::new()
+        };
         let preempted = self.serving.preempted().contains(&id.0);
         if preempted {
             // The runs of shared blocks its maps named that wait for their commits are the
@@ -1000,7 +1053,7 @@ impl Scheduler {
             .into_iter()
             .map(|(class, at)| (class, at, 1))
             .collect();
-        for (context, index) in cells {
+        for &(context, index) in cells {
             let Some(&class) = self.arenas.contexts.get(context) else {
                 continue;
             };
@@ -1266,15 +1319,13 @@ impl Scheduler {
         for &class in &self.arenas.contexts {
             if self.arenas.overwritten.contains(&class) {
                 tables.push((class, 0, 1));
-                let held = held.and_then(|held| held.get(&class));
-                if checkpoint > 0 && held.is_none_or(|held| !held.contains(&checkpoint)) {
+                if checkpoint > 0 && held.is_none_or(|held| !held.contains(class, checkpoint)) {
                     tables.push((class, checkpoint, 1));
                 }
                 continue;
             }
             let first = u32::try_from(base / block).unwrap_or(u32::MAX);
             let end = u32::try_from(top.div_ceil(block)).unwrap_or(u32::MAX);
-            let held = held.and_then(|held| held.get(&class));
             tables.extend(super::precopy::lacking(held, class, first, end));
         }
         // Every position is the owner's already: nothing moves, and the step lands as imported, as a
@@ -1705,7 +1756,7 @@ impl Scheduler {
             .binding
             .shared
             .iter()
-            .map(|(&cell, key)| (key.0, cell))
+            .map(|(cell, key)| (key.0, cell))
             .collect();
         let commits: Vec<(u8, u32, Key, Option<Option<usize>>)> = migrate
             .copied()

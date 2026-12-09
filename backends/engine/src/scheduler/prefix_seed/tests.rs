@@ -1872,3 +1872,207 @@ fn cross_layout_16_lane_trie_seeds_shared_trunk_and_all_unique_suffixes_with_del
         );
     }
 }
+
+/// Verifies that with background `Chains` workers enabled (`hash_prompts_on`), both
+/// `PinSharedPrefixes` and `SeedSharedPrefixes` hash their prefix tries off the scheduler thread,
+/// overlap target hashing with Phase 1 `Request::Import`, and converge to bit-for-bit identical
+/// KV and recurrent snapshot digests via `Scheduler::step()`.
+#[test]
+fn prefix_seed_off_thread_trie_hashing_overlaps_and_matches_direct_chained() {
+    use std::num::NonZeroUsize;
+
+    let (mut source, mut source_pool, _source_stamped) =
+        hybrid_scheduler(1, 1, 0x31, 0x41, 1, false, true);
+    let (mut target, mut target_pool, target_stamped) =
+        hybrid_scheduler(2, 2, 0x32, 0x41, 2, false, true);
+    source.groups[0].capacity.slots = 64;
+    target.groups[0].capacity.slots = 64;
+    source.hash_prompts_on(NonZeroUsize::new(2).unwrap());
+    target.hash_prompts_on(NonZeroUsize::new(2).unwrap());
+
+    let shared_trunk: Vec<u32> = (100..109).collect(); // 9 tokens = 2 full blocks + 1 lookahead (`after = 1`)
+    let lane_prompts: Vec<Vec<u32>> = (0..4u32)
+        .map(|lane| {
+            let mut p = shared_trunk.clone();
+            p.extend((0..8u32).map(|j| 2000 + lane * 100 + j));
+            p
+        })
+        .collect();
+
+    let source_ver = source.serving.contexts().version();
+    let source_decls = source.serving.contexts().decls();
+    let source_salt = isolation_salt(&source.key_root(0), None, 0);
+    let mut listing_map = BTreeMap::new();
+    for prompt in &lane_prompts {
+        let chain = Chained::new(
+            source_salt.clone(),
+            prompt.clone(),
+            Vec::new(),
+            4,
+            source_ver,
+            source_decls,
+        )
+        .expect("source lane Chained");
+        for &d in &chain.block_digests()[0] {
+            listing_map.insert((Key(d.0), 0), (Key(d.0), 0, 4, 0, 1, 0));
+        }
+        for &d in &chain.block_digests()[2] {
+            listing_map.insert((Key(d.0), 2), (Key(d.0), 2, 4, 0, 1, 0));
+        }
+        for k in [2usize, 4] {
+            let snap = chain.snapshot_digest(source_ver, 1, k).expect("snap");
+            listing_map.insert((Key(snap.0), 1), (Key(snap.0), 1, 4, 0, 1, 0));
+        }
+    }
+    finish_initial_list(
+        &mut source,
+        &mut source_pool,
+        listing_map.into_values().collect(),
+    );
+    finish_initial_list(&mut target, &mut target_pool, Vec::new());
+
+    for (lane, prompt) in lane_prompts.iter().enumerate() {
+        insert_active_request(&mut source, (lane + 1) as u64, prompt.clone(), None, 16);
+    }
+    source.requests.waiting.clear();
+    let _ = drain_requests(&mut source_pool);
+
+    // Source pins via off-thread trie hash; wait on `chains.ready()` (no sleep) then drive `step`.
+    let (pin_tx, pin_rx) = crossbeam_channel::bounded(1);
+    source.apply(Message::PinSharedPrefixes(pin_tx));
+    let mut slot = 1u32;
+    let mut source_pins = Vec::new();
+    for _ in 0..32 {
+        if pin_rx.is_full() {
+            break;
+        }
+        let reqs = drain_requests(&mut source_pool);
+        if reqs.is_empty() {
+            let _ = source
+                .chains
+                .ready()
+                .recv_timeout(std::time::Duration::from_millis(50));
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut source_pool, id, Completion::Attached { slot });
+                    slot += 1;
+                }
+                PoolRequest::Pin { keys, .. } => {
+                    source_pins.push(id);
+                    push_completion(
+                        &mut source_pool,
+                        id,
+                        Completion::Pinned {
+                            blocks: vec![vec![]; keys.len()],
+                            host: 0,
+                        },
+                    );
+                }
+                other => panic!("unexpected source request: {other:?}"),
+            }
+        }
+        source.step();
+    }
+    let pinned = pin_rx.try_recv().expect("source off-thread pin replied");
+    assert_eq!(pinned.len(), 5, "1 shared trunk + 4 leaves");
+    assert!(!source_pins.is_empty());
+
+    // Target seeds with off-thread commit-plan hashing overlapping Phase 1 `Import`.
+    let (seed_tx, seed_rx) = crossbeam_channel::bounded(1);
+    target.apply(Message::SeedSharedPrefixes(pinned, seed_tx));
+    target.step();
+
+    // Phase 1 imports submit immediately before target commit hashing finishes.
+    let mut target_catalogue = Vec::new();
+    let mut tslot = 1u32;
+    let mut phase1_imports = 0usize;
+    let mut phase2_commits = 0usize;
+    for _ in 0..64 {
+        if seed_rx.is_full() {
+            break;
+        }
+        let reqs = drain_requests(&mut target_pool);
+        if reqs.is_empty() {
+            let stamped = take_stamped(&target_stamped);
+            if !stamped.is_empty() {
+                target.apply(Message::Submit(stamped));
+            } else {
+                let _ = target
+                    .chains
+                    .ready()
+                    .recv_timeout(std::time::Duration::from_millis(50));
+            }
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut target_pool, id, Completion::Attached { slot: tslot });
+                    tslot += 1;
+                }
+                PoolRequest::Import { .. } => {
+                    phase1_imports += 1;
+                    push_completion(
+                        &mut target_pool,
+                        id,
+                        Completion::Imported { pages: Vec::new() },
+                    );
+                }
+                PoolRequest::Commit {
+                    class, key, tokens, ..
+                } => {
+                    phase2_commits += 1;
+                    target_catalogue.push((key, class, tokens, 0u8, 1u64, 0u64));
+                    push_completion(&mut target_pool, id, Completion::Committed);
+                }
+                PoolRequest::Detach { .. } => {
+                    push_completion(&mut target_pool, id, Completion::Done);
+                }
+                PoolRequest::List => {
+                    push_completion(
+                        &mut target_pool,
+                        id,
+                        Completion::Listing {
+                            keys: target_catalogue.clone(),
+                        },
+                    );
+                }
+                other => panic!("unexpected target request: {other:?}"),
+            }
+        }
+        target.step();
+    }
+
+    let summary = seed_rx.try_recv().expect("target off-thread seed replied");
+    assert_eq!(summary.prefixes, 5);
+    assert_eq!(phase1_imports, 5, "5 prefix owners imported in Phase 1");
+    assert_eq!(phase2_commits, 25, "5 trunk + 4 * 5 leaf delta blocks");
+    assert_eq!(summary.imported_blocks, 25);
+    assert_eq!(summary.committed_blocks, 25);
+
+    let target_ver = target.serving.contexts().version();
+    let target_decls = target.serving.contexts().decls();
+    let target_salt = isolation_salt(&target.key_root(0), None, 0);
+    for (lane, prompt) in lane_prompts.iter().enumerate() {
+        let chain = Chained::new(
+            target_salt.clone(),
+            prompt.clone(),
+            Vec::new(),
+            4,
+            target_ver,
+            target_decls,
+        )
+        .expect("direct target Chained");
+        let snap2 = chain.snapshot_digest(target_ver, 1, 2).expect("snap k=2");
+        let snap4 = chain.snapshot_digest(target_ver, 1, 4).expect("snap k=4");
+        assert!(
+            target.serving.contexts().shared_entry(0, &snap2).is_some(),
+            "lane {lane} missing shared trunk snapshot k=2"
+        );
+        assert!(
+            target.serving.contexts().shared_entry(0, &snap4).is_some(),
+            "lane {lane} missing leaf snapshot k=4"
+        );
+    }
+}

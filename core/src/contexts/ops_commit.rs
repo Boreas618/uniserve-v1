@@ -657,12 +657,73 @@ proof fn lemma_land_held_inv(pre: Contexts, post: Contexts, r: int, g: int)
     };
 }
 
+/// Precomputed block digests for context `c` of request `r` over its pre-commit record.
+/// Kept opaque across `land`, `land_row`, `land_range`, and `land_cell` so Z3 only unfolds
+/// the digest quantifier inside `land_filled`.
+#[verifier::opaque]
+spec fn commit_memo_ok(pre: Contexts, r: int, c: int, memo: Seq<Key>) -> bool {
+    let p = pre.reqs@[r];
+    let decl = pre.decls@[c];
+    let b = pre.block_size as int;
+    &&& (memo.len() == 0 || memo.len() * b + (decl.after as int) <= p.rec@.len())
+    &&& forall|i: int| 0 <= i < memo.len() ==> (#[trigger] memo[i]).0@ == spec_block_digest(
+        pre.ver as nat,
+        c as nat,
+        decl.by_content,
+        decl.after as nat,
+        p.salt@,
+        p.rec@,
+        p.inputs@,
+        i,
+        pre.block_size as nat,
+    )
+}
+
+/// Precomputed per-context block digest table for request `r` across `land`'s context loop.
+#[verifier::opaque]
+spec fn commit_memos_ok(pre: Contexts, r: int, memos: Option<Seq<Seq<Key>>>) -> bool {
+    match memos {
+        Some(m) => {
+            &&& m.len() == pre.decls@.len()
+            &&& forall|c: int| 0 <= c < m.len() ==> commit_memo_ok(pre, r, c, #[trigger] m[c])
+        },
+        None => true,
+    }
+}
+
+proof fn lemma_commit_memo_slice(
+    pre: Contexts,
+    r: int,
+    c: int,
+    memos: Option<Seq<Seq<Key>>>,
+    memo: Seq<Key>,
+)
+    requires
+        0 <= c < pre.decls@.len(),
+        commit_memos_ok(pre, r, memos),
+        match memos {
+            Some(m) => memo == m[c],
+            None => memo.len() == 0,
+        },
+    ensures
+        commit_memo_ok(pre, r, c, memo),
+{
+    reveal(commit_memos_ok);
+    match memos {
+        Some(_) => {},
+        None => {
+            reveal(commit_memo_ok);
+        },
+    }
+}
+
 /// Read-only commit context shared across [`Contexts::land_row`], [`Contexts::land_range`],
 /// [`Contexts::land_cell`], [`Contexts::land_filled`], and [`Contexts::land_snapshot`].
 struct CommitEnv<'a> {
     rec: &'a Vec<Token>,
     inputs: &'a Vec<Placeholder>,
     chain: &'a Vec<Key>,
+    memo: &'a [Key],
     ver: usize,
     b: usize,
     n: usize,
@@ -905,6 +966,46 @@ impl Contexts {
             assert(req == p);
         }
 
+        // Consume any precomputed prompt block digests retained across `Admit` (for example by an
+        // imported continuation with `skip_reading_prefix_cache == true`) before `req.rec` grows
+        // so `land_filled` reuses them without re-hashing every prefix block.
+        let digests = req.digests.take();
+        let memos = match digests {
+            Some(d) => {
+                proof {
+                    reveal(Contexts::digests_inv);
+                    assert(pre.reqs@[r as int].digests == Some(d));
+                }
+                d.into_memos(
+                    ver,
+                    &self.decls,
+                    Ghost(p.salt@),
+                    Ghost(p.rec@),
+                    Ghost(p.inputs@),
+                    Ghost(b as nat),
+                )
+            },
+            None => None,
+        };
+        let ghost g_memos: Option<Seq<Seq<Key>>> = match &memos {
+            Some(m) => Some(Seq::new(m@.len(), |cc: int| m@[cc]@)),
+            None => None,
+        };
+        proof {
+            reveal(commit_memos_ok);
+            match g_memos {
+                Some(m) => {
+                    assert forall|cc: int| 0 <= cc < m.len() implies
+                        commit_memo_ok(pre, r as int, cc, #[trigger] m[cc])
+                    by {
+                        reveal(commit_memo_ok);
+                    };
+                },
+                None => {},
+            }
+        }
+        let empty_memo: Vec<Key> = Vec::new();
+
         // The step leaves the record `rec ++ out` (`r2`); the chain values extend over it.
         let mut landed = req.steps.remove(0);
         let ghost r2 = landed.record@;
@@ -1071,6 +1172,18 @@ impl Contexts {
                 req.group == p.group,
                 req.steps@ == commit_rest(p),
                 req.live@ == p.live@,
+                req.digests.is_none(),
+                commit_memos_ok(pre, r as int, g_memos),
+                match (&memos, g_memos) {
+                    (Some(m), Some(gm)) => {
+                        &&& m@.len() == nc
+                        &&& gm.len() == nc
+                        &&& forall|cc: int| 0 <= cc < nc ==> gm[cc] == (#[trigger] m@[cc])@
+                    },
+                    (None, None) => true,
+                    _ => false,
+                },
+                empty_memo@.len() == 0,
                 req.snap_slot@.len() == nc,
                 forall|cc: int|
                     0 <= cc < nc && pre.decls@[cc].kind == Kind::Overwrite
@@ -1104,10 +1217,18 @@ impl Contexts {
             if matches!(decl.kind, Kind::Append) {
                 let mut row: Vec<Cell> = Vec::new();
                 req.tab.set_and_swap(c, &mut row);
+                let memo: &[Key] = match &memos {
+                    Some(m) => m[c].as_slice(),
+                    None => empty_memo.as_slice(),
+                };
+                proof {
+                    lemma_commit_memo_slice(pre, r as int, c as int, g_memos, memo@);
+                }
                 let env = CommitEnv {
                     rec: &req.rec,
                     inputs: &req.inputs,
                     chain: &req.chain,
+                    memo,
                     ver,
                     b,
                     n,
@@ -1134,6 +1255,7 @@ impl Contexts {
                     rec: &req.rec,
                     inputs: &req.inputs,
                     chain: &req.chain,
+                    memo: empty_memo.as_slice(),
                     ver,
                     b,
                     n,
@@ -1311,11 +1433,7 @@ impl Contexts {
                     &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
                 } by {
                     if rr == r as int {
-                        assert(after_rel.reqs@[rr].digests == pre.reqs@[rr].digests);
-                        assert(pre.reqs@[rr].digests.is_none()) by {
-                            reveal(Contexts::digests_inv);
-                            assert(pre.reqs@[rr].state == RequestState::Running);
-                        };
+                        assert(after_rel.reqs@[rr].digests.is_none());
                     } else {
                         assert(self.reqs@[rr] == after_rel.reqs@[rr]);
                         assert(after_rel.reqs@[rr] == pre.reqs@[rr]);
@@ -1378,10 +1496,7 @@ impl Contexts {
                     &&& self.reqs@[rr].inputs@ == pre.reqs@[rr].inputs@
                 } by {
                     if rr == r as int {
-                        assert(pre.reqs@[rr].digests.is_none()) by {
-                            reveal(Contexts::digests_inv);
-                            assert(pre.reqs@[rr].state == RequestState::Running);
-                        };
+                        assert(self.reqs@[rr].digests.is_none());
                     } else {
                         assert(self.reqs@[rr] == pre.reqs@[rr]);
                     }
@@ -1536,6 +1651,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             env.inputs@ == env._pre@.reqs@[env._r@].inputs@,
             env.chain@.len() == (env.rec@.len() as int) / (env.b as int) + 1,
             forall|j: int| 0 <= j < env.chain@.len() ==> (#[trigger] env.chain@[j]).0@ == spec_chain(env._pre@.reqs@[env._r@].salt@, env.rec@, env.inputs@, j as nat, env.b as nat),
+            commit_memo_ok(env._pre@, env._r@, bounds.c as int, env.memo@),
             old(out).map.wf(),
             old(out).inserted.wf(),
             Contexts::group_held_ok(old(group).held, old(group).holders@, env._pre@.reqs@.len() as int, env._pre@.decls@.len() as int, env._pre@.num_indices as int),
@@ -1737,6 +1853,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             env.inputs@ == env._pre@.reqs@[env._r@].inputs@,
             env.chain@.len() == (env.rec@.len() as int) / (env.b as int) + 1,
             forall|j: int| 0 <= j < env.chain@.len() ==> (#[trigger] env.chain@[j]).0@ == spec_chain(env._pre@.reqs@[env._r@].salt@, env.rec@, env.inputs@, j as nat, env.b as nat),
+            commit_memo_ok(env._pre@, env._r@, span.c as int, env.memo@),
             old(row)@.len() == env._pre@.num_indices,
             forall|k2: int| span.start as int <= k2 < span.end as int ==>
                 (#[trigger] old(row)@[k2]) == env._pre@.reqs@[env._r@].tab@[span.c as int]@[k2],
@@ -1827,6 +1944,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
                 env.inputs@ == p.inputs@,
                 env.chain@.len() == (env.rec@.len() as int) / (env.b as int) + 1,
                 forall|j: int| 0 <= j < env.chain@.len() ==> (#[trigger] env.chain@[j]).0@ == spec_chain(p.salt@, env.rec@, env.inputs@, j as nat, env.b as nat),
+                commit_memo_ok(pre, r, c as int, env.memo@),
                 row@.len() == ni,
                 row0.len() == ni,
                 forall|k2: int| start as int <= k2 < end as int ==> row0[k2] == p.tab@[c as int]@[k2],
@@ -1897,6 +2015,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             env.inputs@ == env._pre@.reqs@[env._r@].inputs@,
             env.chain@.len() == (env.rec@.len() as int) / (env.b as int) + 1,
             forall|j: int| 0 <= j < env.chain@.len() ==> (#[trigger] env.chain@[j]).0@ == spec_chain(env._pre@.reqs@[env._r@].salt@, env.rec@, env.inputs@, j as nat, env.b as nat),
+            commit_memo_ok(env._pre@, env._r@, pos.c as int, env.memo@),
             old(row)@.len() == env._pre@.num_indices,
             old(row)@[pos.k as int] == env._pre@.reqs@[env._r@].tab@[pos.c as int]@[pos.k as int],
             old(out).map.wf(),
@@ -2073,6 +2192,7 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             env.inputs@ == env._pre@.reqs@[env._r@].inputs@,
             env.chain@.len() == (env.rec@.len() as int) / (env.b as int) + 1,
             forall|j: int| 0 <= j < env.chain@.len() ==> (#[trigger] env.chain@[j]).0@ == spec_chain(env._pre@.reqs@[env._r@].salt@, env.rec@, env.inputs@, j as nat, env.b as nat),
+            commit_memo_ok(env._pre@, env._r@, c as int, env.memo@),
             old(out).map.wf(),
             old(out).inserted.wf(),
             commit_map_at(env._pre@, env._pre@.reqs@[env._r@], env._snaps@, old(out).map.map_view(), c as int, k as int),
@@ -2109,19 +2229,45 @@ proof fn lemma_commit_tail_count(pre: Contexts, post: Contexts, r: usize, snaps:
             assert(!commit_unheld(pre, p, c as int, k as int));
         }
         let ghost m0 = out.map.map_view();
-        let rec_chain = keys::RecordChain {
-            tokens: env.rec.as_slice(),
-            inputs: env.inputs.as_slice(),
-            chain: env.chain,
-            _salt: Ghost(p.salt@),
+        let d = if k < env.memo.len() {
+            proof {
+                reveal(commit_memo_ok);
+                assert((k as int + 1) * (b as int) + (decl.after as int) <= p.rec@.len()) by (nonlinear_arith)
+                    requires
+                        0 <= k,
+                        (k as int) < env.memo@.len(),
+                        b >= 1,
+                        env.memo@.len() * (b as int) + (decl.after as int) <= p.rec@.len();
+                assert(env.rec@.subrange(0, p.rec@.len() as int) =~= p.rec@);
+                lemma_block_digest_extend(
+                    ver as nat,
+                    c as nat,
+                    decl.by_content,
+                    decl.after as nat,
+                    p.salt@,
+                    p.rec@,
+                    env.rec@,
+                    p.inputs@,
+                    k as int,
+                    b as nat,
+                );
+            }
+            env.memo[k]
+        } else {
+            let rec_chain = keys::RecordChain {
+                tokens: env.rec.as_slice(),
+                inputs: env.inputs.as_slice(),
+                chain: env.chain,
+                _salt: Ghost(p.salt@),
+            };
+            keys::block_digest(
+                keys::DigestScope { ver, ctx: c, block_size: b },
+                decl.by_content,
+                decl.after,
+                &rec_chain,
+                k,
+            )
         };
-        let d = keys::block_digest(
-            keys::DigestScope { ver, ctx: c, block_size: b },
-            decl.by_content,
-            decl.after,
-            &rec_chain,
-            k,
-        );
         let ghost key = block_key_spec(pre.ver as nat, c as nat, decl.by_content, decl.after as nat, env.rec@, k as int, b as int);
         let form = if decl.by_content { KeyForm::Content } else { KeyForm::Prefix };
         let block_key = BlockKey { ver, ctx: c, form, digest: d, tokens: Ghost(key.tokens) };

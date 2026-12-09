@@ -269,6 +269,11 @@ impl Contexts {
         keys.iter().zip(vals.iter()).map(|(k, v)| (*k, v))
     }
 
+    /// O(1) lookup of the shared-block entry for `digest` in `group`.
+    pub fn shared_entry(&self, group: usize, digest: &crate::key::Key) -> Option<&Shared> {
+        self.shared.get(group).and_then(|map| map.get(digest))
+    }
+
     /// Number of running-request table cells in `group` holding the shared block under `digest`
     /// (O(1) lookup against the verified exact holder index).
     pub fn holder_count(&self, group: usize, digest: &crate::key::Key) -> usize {
@@ -295,6 +300,25 @@ impl Contexts {
             .iter()
             .zip(self.tier.vals().iter())
             .map(|(k, v)| (*k, v))
+    }
+
+    /// O(1) membership check for `digest` in the host tier catalogue.
+    pub fn has_tier_block(&self, digest: &crate::key::Key) -> bool {
+        self.tier.contains_key(digest)
+    }
+
+    /// Computes the snapshot digest of overwritten context `ctx` at block-aligned depth `k`
+    /// (`0 <= k < req.chain.len()`) directly from request `slot`'s already-maintained chain
+    /// without re-hashing the prompt tokens.
+    pub fn snapshot_digest(&self, slot: usize, ctx: usize, k: usize) -> Option<crate::key::Key> {
+        let chain_k = self.reqs.get(slot)?.chain.get(k)?;
+        Some(super::keys::final_digest(
+            self.ver,
+            ctx,
+            KeyForm::Snapshot,
+            chain_k,
+            &[],
+        ))
     }
 
     /// Number of steps currently in flight for `request` (`0` if out of range).
