@@ -421,9 +421,12 @@ impl Serving {
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
             spec_same_answers(*old(self), *final(self)),
-            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==>
-                (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
-                    == old(self).entries@[s].unwrap().shortage_wait,
+            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==> {
+                &&& (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
+                    == old(self).entries@[s].unwrap().shortage_wait
+                &&& final(self).entries@[s].unwrap().handoff
+                    == old(self).entries@[s].unwrap().handoff
+            },
     {
         match self.take_entry(slot) {
             Some(mut e) => {
@@ -478,6 +481,7 @@ impl Serving {
                 &&& b.prompt == a.prompt
                 &&& b.reserved == reserved
                 &&& b.rows == rows
+                &&& b.handoff == a.handoff
             }),
     {
         match self.take_entry(slot) {
@@ -558,6 +562,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
             final(self).entries@.len() == old(self).entries@.len(),
             forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
                 #[trigger] final(self).entries@[s] == old(self).entries@[s],
@@ -581,6 +586,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
             final(self).entries@.len() == old(self).entries@.len(),
             forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
                 #[trigger] final(self).entries@[s] == old(self).entries@[s],
@@ -605,6 +611,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
             final(self).entries@.len() == old(self).entries@.len(),
             forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
                 #[trigger] final(self).entries@[s] == old(self).entries@[s],
@@ -631,6 +638,7 @@ impl Serving {
             final(self).wf(),
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
+            spec_same_answers(*old(self), *final(self)),
             final(self).entries@.len() == old(self).entries@.len(),
             forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
                 #[trigger] final(self).entries@[s] == old(self).entries@[s],

@@ -142,7 +142,7 @@ impl Serving {
     /// Whether `p` can launch now ([`spec_launchable`]).
     pub(super) fn launchable(&self, p: &Planned) -> (res: bool)
         requires
-            self.spec_inv(),
+            self.wf(),
         ensures
             res ==> spec_launchable(*self, *p),
     {
@@ -191,16 +191,23 @@ impl Serving {
     /// Withdraws the reservation the request of `p` holds in the pending answer, if it holds one.
     /// A reservation the pool has not placed leaves the cells only it reserved unreleased, kept
     /// with the request until the pool answers its `Grow` ([`Unanswered`]).
-    #[verifier::spinoff_prover]
-    pub(super) fn withdraw_planned(&mut self, p: &Planned)
+    pub(super) fn withdraw_planned(&mut self, p: &Planned, Ghost(tail): Ghost<Seq<Planned>>)
         requires
-            old(self).spec_inv(),
+            old(self).wf(),
+            old(self).spec_linked(Set::empty()),
+            spec_answered(*old(self), seq![*p] + tail),
         ensures
-            final(self).spec_inv(),
+            final(self).wf(),
+            final(self).spec_linked(Set::empty()),
+            spec_answered(*final(self), tail),
     {
         let ghost pre = *self;
         let slot = p.row.slot;
         let request = p.row.request;
+        proof {
+            lemma_answered_head_facts(pre, *p, tail);
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+        }
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             return;
         }
@@ -254,13 +261,18 @@ impl Serving {
             };
             assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_conclude(pre, *self, slot as int, request, Set::empty());
+            assert(spec_entries_indexed(pre)) by {
+                assert forall|k: int| 0 <= k < pre.entries@.len() && (#[trigger] pre.entries@[k]) is Some implies {
+                    let id = pre.entries@[k].unwrap().id;
+                    &&& pre.ids.map_view().dom().contains(id)
+                    &&& pre.ids.map_view()[id] == k
+                } by {
+                    assert(pre.spec_link(k, spec_lag(Set::empty(), k)));
+                };
+            };
+            lemma_answered_pop_held_front(pre, *self, *p, tail);
         }
         self.hand_withdrawn(slot, request, group, unplaced, through, drained.dropped);
-        let ghost before = *self;
-        self.drop_planned(request);
-        proof {
-            lemma_same_links(before, *self, Set::empty());
-        }
     }
 
     /// Hands over what a withdrawal of the newest step of the request in `slot` leaves to the
@@ -269,7 +281,6 @@ impl Serving {
     /// wait with the request for the answer to its `Grow` through position `through`
     /// ([`Unanswered`]), and the request is no candidate of a decision until it arrives. Withdrawn
     /// placed, the pool holds them whatever happens next, and they are released now.
-    #[verifier::spinoff_prover]
     fn hand_withdrawn(
         &mut self,
         slot: usize,
@@ -280,33 +291,43 @@ impl Serving {
         dropped: Vec<(usize, usize)>,
     )
         requires
-            old(self).spec_inv(),
+            old(self).wf(),
+            old(self).spec_linked(Set::empty()),
             slot < old(self).entries@.len(),
         ensures
-            final(self).spec_inv(),
+            final(self).wf(),
+            final(self).spec_linked(Set::empty()),
+            spec_same_answers(*old(self), *final(self)),
+            forall|h: Seq<Planned>| spec_answered(*old(self), h) ==> #[trigger] spec_answered(*final(self), h),
     {
-        let ghost before = *self;
+        let ghost pre = *self;
         let mut held = self.take_held(slot);
+        let ghost after_take = *self;
         proof {
-            lemma_same_marks(before, *self, Set::empty());
+            lemma_same_marks(pre, after_take, Set::empty());
         }
         if unplaced {
             // The scheduler holds no positions for the request, and it is asked again with the
             // answer.
             let mut cells = dropped;
             cells.append(&mut held);
-            let ghost before = *self;
             self.set_unanswered(slot, Some(Unanswered { through, cells }));
+            let ghost after_set = *self;
             proof {
-                lemma_same_marks(before, *self, Set::empty());
+                lemma_same_marks(after_take, after_set, Set::empty());
             }
             self.demand(request, 0);
         } else if held.len() > 0 {
-            let ghost before = *self;
             self.emit(Output::Release(Release { request, slot, group, cells: held }));
             proof {
-                lemma_same_links(before, *self, Set::empty());
+                lemma_same_links(after_take, *self, Set::empty());
             }
+        }
+        proof {
+            assert(spec_same_answers(pre, *self));
+            assert forall|h: Seq<Planned>| spec_answered(pre, h) implies #[trigger] spec_answered(*self, h) by {
+                lemma_same_answers(pre, *self, h);
+            };
         }
     }
 }
@@ -382,7 +403,6 @@ pub(super) proof fn lemma_in_flight_eq(a: Seq<crate::requests::ActiveStep>, b: S
 
 /// The scheduler launched the answer `batches` whose rows `planned` `Requests` already holds in
 /// flight (their slots `lagged`): the agreements hold of every slot again.
-#[verifier::spinoff_prover]
 pub(super) proof fn lemma_launched(
     pre: Serving,
     post: Serving,
@@ -484,6 +504,96 @@ pub(super) proof fn lemma_launched(
     };
 }
 
+/// Moving `taken_row` of `request` from `o0` (yielding `o1`) to the back of `a0` keeps the exact
+/// same set of planned rows and pairwise distinct requests.
+proof fn lemma_defer_rows(
+    o0: Seq<Planned>,
+    o1: Seq<Planned>,
+    a0: Seq<Planned>,
+    taken_row: Planned,
+    request: RequestId,
+)
+    requires
+        spec_removed_req(o0, o1, request),
+        taken_row.row.request == request,
+        o0.contains(taken_row),
+        forall|i: int, j: int| 0 <= i < j < (o0 + a0).len()
+            ==> (#[trigger] (o0 + a0)[i]).row.request != (#[trigger] (o0 + a0)[j]).row.request,
+    ensures
+        ({
+            let r0 = o0 + a0;
+            let r1 = o1 + a0.push(taken_row);
+            &&& forall|i: int, j: int| 0 <= i < j < r1.len()
+                ==> (#[trigger] r1[i]).row.request != (#[trigger] r1[j]).row.request
+            &&& forall|i: int| 0 <= i < r1.len() ==> r0.contains(#[trigger] r1[i])
+            &&& forall|i: int| 0 <= i < r0.len() ==> r1.contains(#[trigger] r0[i])
+        }),
+{
+    let r0 = o0 + a0;
+    let r1 = o1 + a0.push(taken_row);
+    assert forall|i: int, j: int| 0 <= i < j < o0.len()
+        implies (#[trigger] o0[i]).row.request != (#[trigger] o0[j]).row.request by {
+        assert(r0[i] == o0[i] && r0[j] == o0[j]);
+    };
+    assert forall|i: int, j: int| 0 <= i < j < a0.len()
+        implies (#[trigger] a0[i]).row.request != (#[trigger] a0[j]).row.request by {
+        assert(r0[o0.len() + i] == a0[i] && r0[o0.len() + j] == a0[j]);
+    };
+    let t_idx = choose|k: int| 0 <= k < o0.len() && o0[k] == taken_row;
+    assert forall|i: int| 0 <= i < a0.len() implies (#[trigger] a0[i]).row.request != request by {
+        assert(r0[t_idx] == o0[t_idx] && r0[o0.len() + i] == a0[i]);
+    };
+    assert forall|i: int, j: int| 0 <= i < j < r1.len()
+        implies (#[trigger] r1[i]).row.request != (#[trigger] r1[j]).row.request by {
+        if i < o1.len() && j < o1.len() {
+            assert(r1[i] == o1[i] && r1[j] == o1[j]);
+        } else if i < o1.len() && j < o1.len() + a0.len() {
+            let aj = j - o1.len();
+            assert(r1[i] == o1[i] && r1[j] == a0[aj]);
+            let k0 = choose|k0: int| 0 <= k0 < o0.len() && o0[k0] == o1[i];
+            assert(r0[k0] == o1[i] && r0[o0.len() + aj] == a0[aj]);
+        } else if i < o1.len() {
+            assert(r1[i] == o1[i] && r1[j] == taken_row);
+        } else if j < o1.len() + a0.len() {
+            assert(r1[i] == a0[i - o1.len()] && r1[j] == a0[j - o1.len()]);
+        } else {
+            assert(r1[i] == a0[i - o1.len()] && r1[j] == taken_row);
+        }
+    };
+    assert forall|i: int| 0 <= i < r1.len() implies r0.contains(#[trigger] r1[i]) by {
+        if i < o1.len() {
+            let k0 = choose|k0: int| 0 <= k0 < o0.len() && o0[k0] == o1[i];
+            assert(r0[k0] == r1[i]);
+        } else if i < o1.len() + a0.len() {
+            let ai = i - o1.len();
+            assert(r0[o0.len() + ai] == r1[i]);
+        } else {
+            assert(r0[t_idx] == r1[i]);
+        }
+    };
+    assert forall|i: int| 0 <= i < r0.len() implies r1.contains(#[trigger] r0[i]) by {
+        if i < o0.len() {
+            if o0[i].row.request == request {
+                assert(i == t_idx) by {
+                    if i < t_idx {
+                        assert(o0[i].row.request != o0[t_idx].row.request);
+                    } else if t_idx < i {
+                        assert(o0[t_idx].row.request != o0[i].row.request);
+                    }
+                };
+                assert(r1[r1.len() - 1] == r0[i]);
+            } else {
+                assert(o1.contains(o0[i]));
+                let k1 = choose|k1: int| 0 <= k1 < o1.len() && o1[k1] == o0[i];
+                assert(r1[k1] == r0[i]);
+            }
+        } else {
+            let ai = i - o0.len();
+            assert(r1[o1.len() + ai] == r0[i]);
+        }
+    };
+}
+
 impl Serving {
     // -----------------------------------------------------------------------
     // The step's decision: reserve, place, launch
@@ -547,6 +657,7 @@ impl Serving {
                     implies self.ids.map_view().dom().contains(id) by {
                     assert(before.scheduler.spec_requests_map().dom().contains(id));
                 };
+                lemma_same_answers(before, *self, Seq::empty());
             }
             return;
         }
@@ -557,14 +668,24 @@ impl Serving {
         let mut bi: usize = 0;
         while bi < batches.len() && failed.is_none()
             invariant
-                self.spec_inv(),
+                self.wf(),
+                self.spec_linked(Set::empty()),
+                self.pending is None,
+                spec_answered(*self, planned@),
+                forall|j: int| 0 <= j < planned@.len()
+                    ==> crate::scheduler::spec_batches_mention(batches@, (#[trigger] planned@[j]).row.request),
             decreases batches@.len() - bi,
         {
             let group = batches[bi].group;
             let mut wi: usize = 0;
             while wi < batches[bi].work.len() && failed.is_none()
                 invariant
-                    self.spec_inv(),
+                    self.wf(),
+                    self.spec_linked(Set::empty()),
+                    self.pending is None,
+                    spec_answered(*self, planned@),
+                    forall|j: int| 0 <= j < planned@.len()
+                        ==> crate::scheduler::spec_batches_mention(batches@, (#[trigger] planned@[j]).row.request),
                     bi < batches@.len(),
                 decreases batches@[bi as int].work@.len() - wi,
             {
@@ -599,6 +720,7 @@ impl Serving {
                     break;
                 }
                 let ghost before = *self;
+                let ghost old_planned = planned@;
                 proof {
                     assert(spec_pick_enabled(self.contexts, slot, bound));
                     assert(before.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
@@ -652,10 +774,17 @@ impl Serving {
                     None
                 };
                 let encodes = encodes_of(&self.contexts.reqs[slot].inputs, base, top);
-                planned.push(Planned {
+                let row = Planned {
                     group,
                     row: LaunchRow { request, slot, function, bound, base, staged, samples: top >= prompt, encodes },
-                });
+                };
+                planned.push(row);
+                proof {
+                    assert(crate::scheduler::spec_batches_mention(batches@, request)) by {
+                        assert(batches@[bi as int].work@[wi as int].request == request);
+                    };
+                    lemma_answered_push_held(before, *self, old_planned, planned@.last());
+                }
                 wi += 1;
             }
             bi += 1;
@@ -664,14 +793,27 @@ impl Serving {
         match failed {
             Some(fault) => {
                 // Withdraw what was reserved: the answer changes nothing.
+                proof {
+                    assert(planned@.subrange(0, planned@.len() as int) =~= planned@);
+                }
                 let mut k: usize = 0;
                 while k < planned.len()
                     invariant
-                        self.spec_inv(),
+                        self.wf(),
+                        self.spec_linked(Set::empty()),
+                        k <= planned@.len(),
+                        spec_answered(*self, planned@.subrange(k as int, planned@.len() as int)),
                     decreases planned@.len() - k,
                 {
-                    self.withdraw_planned(&planned[k]);
+                    let ghost tail = planned@.subrange(k as int + 1, planned@.len() as int);
+                    proof {
+                        assert(seq![planned@[k as int]] + tail =~= planned@.subrange(k as int, planned@.len() as int));
+                    }
+                    self.withdraw_planned(&planned[k], Ghost(tail));
                     k += 1;
+                }
+                proof {
+                    assert(planned@.subrange(planned@.len() as int, planned@.len() as int) =~= Seq::<Planned>::empty());
                 }
                 let ghost withdrawn = *self;
                 self.emit(Output::Fault(fault));
@@ -681,16 +823,17 @@ impl Serving {
             },
             None => {
                 let ghost reserved = *self;
+                let ghost planned_seq = planned@;
                 self.pending = Some((batches, planned));
                 proof {
                     lemma_same_links(reserved, *self, Set::empty());
+                    lemma_answered_swap_open_held(reserved, *self, planned_seq, Seq::empty());
                 }
             },
         }
     }
 
     /// The pool's answer to a reservation.
-    #[verifier::spinoff_prover]
     pub(super) fn grown(&mut self, grown: Grown)
         requires
             old(self).spec_inv(),
@@ -734,36 +877,147 @@ impl Serving {
             }
             return;
         }
+        if placed {
+            self.grown_placed(request, slot, group, rows, through);
+        } else {
+            self.grown_short(request, slot, group, rows);
+        }
+    }
+
+    /// The pool placed the reservation of `request` in `slot`.
+    fn grown_placed(&mut self, request: RequestId, slot: usize, group: GroupId, rows: usize, through: usize)
+        requires
+            old(self).spec_inv(),
+            slot < old(self).entries@.len(),
+            slot < old(self).contexts.reqs@.len(),
+            old(self).entries@[slot as int] is Some,
+            old(self).entries@[slot as int].unwrap().id == request,
+            old(self).entries@[slot as int].unwrap().reserved,
+            old(self).entries@[slot as int].unwrap().ended is None,
+            old(self).entries@[slot as int].unwrap().group == group,
+            old(self).entries@[slot as int].unwrap().rows == rows,
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
         proof {
             assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_except(pre, Set::empty(), slot as int);
         }
         let mut none: Vec<(usize, usize)> = Vec::new();
-        if placed {
-            // Whether the request's newest step is the reservation this answer places.
-            let count = self.contexts.reqs[slot].steps.len();
-            let awaiting = count > 0 && !self.contexts.reqs[slot].steps[count - 1].placed;
-            self.contexts.take(CtxInput::Placed { request: slot, through });
-            let ghost taken = self.contexts;
-            let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+        // Whether the request's newest step is the reservation this answer places.
+        let count = self.contexts.reqs[slot].steps.len();
+        let awaiting = count > 0 && !self.contexts.reqs[slot].steps[count - 1].placed;
+        self.contexts.take(CtxInput::Placed { request: slot, through });
+        let ghost taken = self.contexts;
+        let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+        proof {
+            reveal(spec_placed);
+            lemma_ctx_frame(pre, *self, slot as int, request);
+            let r = self.requests.records_spec()[request];
+            let c0 = pre.contexts.reqs@[slot as int];
+            let c = self.contexts.reqs@[slot as int];
+            let e = pre.entries@[slot as int].unwrap();
+            assert(r == pre.requests.records_spec()[request]);
+            assert(spec_runs(r, c0, e, pre.spec_scheduled(request), 0));
+            if !spec_stutter(pre.contexts, taken) {
+                assert(spec_placed(pre.contexts, taken, slot, through));
+            }
+            assert(c.steps@.len() == c0.steps@.len());
+            assert forall|i: int| 0 <= i < c.steps@.len() implies {
+                &&& (#[trigger] c.steps@[i]).bound == c0.steps@[i].bound
+                &&& c.steps@[i].forwarded == c0.steps@[i].forwarded
+                &&& c0.steps@[i].placed ==> c.steps@[i].placed
+            } by {};
+            assert forall|i: int| 0 <= i < r.steps@.len() implies {
+                &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
+                &&& c.steps@[i].placed
+                &&& !c.steps@[i].forwarded
+                &&& r.steps@[i].ranks_done.set_view() =~= Set::<u32>::empty()
+                &&& !r.steps@[i].context_committed
+                &&& r.steps@[i].committed == 0
+            } by {
+                assert(r.steps@[i].bound == c0.steps@[i].bound);
+                assert(c0.steps@[i].placed);
+            };
+            assert(c.steps@.last() == c.steps@[c.steps@.len() - 1]);
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(pre, *self, slot as int, request, Set::empty());
+        }
+        // The pool holds what it placed: the cells a commit left to this answer are released.
+        let count = self.contexts.reqs[slot].steps.len();
+        if awaiting && count > 0 && self.contexts.reqs[slot].steps[count - 1].placed {
+            let ghost before = *self;
+            let held = self.take_held(slot);
             proof {
-                reveal(spec_placed);
-                lemma_ctx_frame(pre, *self, slot as int, request);
-                let r = self.requests.records_spec()[request];
-                let c0 = pre.contexts.reqs@[slot as int];
-                let c = self.contexts.reqs@[slot as int];
-                let e = pre.entries@[slot as int].unwrap();
-                assert(r == pre.requests.records_spec()[request]);
-                assert(spec_runs(r, c0, e, pre.spec_scheduled(request), 0));
-                if !spec_stutter(pre.contexts, taken) {
-                    assert(spec_placed(pre.contexts, taken, slot, through));
+                lemma_same_marks(before, *self, Set::empty());
+            }
+            if held.len() > 0 {
+                let ghost before = *self;
+                self.emit(Output::Release(Release { request, slot, group, cells: held }));
+                proof {
+                    lemma_same_links(before, *self, Set::empty());
                 }
-                assert(c.steps@.len() == c0.steps@.len());
-                assert forall|i: int| 0 <= i < c.steps@.len() implies {
-                    &&& (#[trigger] c.steps@[i]).bound == c0.steps@[i].bound
-                    &&& c.steps@[i].forwarded == c0.steps@[i].forwarded
-                    &&& c0.steps@[i].placed ==> c.steps@[i].placed
-                } by {};
+            }
+        }
+    }
+
+    /// The pool answered short on the reservation of `request` in `slot`: the reservation's step
+    /// is dropped and its positions released; the request stays ready with the positions the model
+    /// stated.
+    fn grown_short(&mut self, request: RequestId, slot: usize, group: GroupId, rows: usize)
+        requires
+            old(self).spec_inv(),
+            slot < old(self).entries@.len(),
+            slot < old(self).contexts.reqs@.len(),
+            old(self).entries@[slot as int] is Some,
+            old(self).entries@[slot as int].unwrap().id == request,
+            old(self).entries@[slot as int].unwrap().reserved,
+            old(self).entries@[slot as int].unwrap().ended is None,
+            old(self).entries@[slot as int].unwrap().group == group,
+            old(self).entries@[slot as int].unwrap().rows == rows,
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost pre = *self;
+        proof {
+            assert(pre.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_except(pre, Set::empty(), slot as int);
+        }
+        let mut none: Vec<(usize, usize)> = Vec::new();
+        let before_len = self.contexts.reqs[slot].steps.len();
+        self.contexts.take(CtxInput::Short { request: slot });
+        let ghost taken = self.contexts;
+        let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+        let shorted = slot < self.contexts.reqs.len() && self.contexts.reqs[slot].steps.len() < before_len;
+        let ghost shrunk = *self;
+        if shorted {
+            self.set_marks(slot, false, rows);
+        }
+        proof {
+            reveal(spec_short);
+            let r = self.requests.records_spec()[request];
+            let c0 = pre.contexts.reqs@[slot as int];
+            let c = self.contexts.reqs@[slot as int];
+            let e = pre.entries@[slot as int].unwrap();
+            assert(r == pre.requests.records_spec()[request]);
+            assert(spec_runs(r, c0, e, pre.spec_scheduled(request), 0));
+            lemma_ctx_frame(pre, shrunk, slot as int, request);
+            lemma_same_frame(shrunk, *self, slot as int, request);
+            lemma_frame_trans(pre, shrunk, *self, slot as int, request);
+            if shorted {
+                // The short reservation was the last step, the only one not placed.
+                assert(!spec_stutter(pre.contexts, taken));
+                assert(spec_short(pre.contexts, taken, slot));
+                if c0.steps@.last().placed {
+                    lemma_all_placed(c0.steps@);
+                } else {
+                    assert forall|i: int| 0 <= i < c0.steps@.len() - 1 implies (#[trigger] c0.steps@[i]).placed by {
+                        assert(r.steps@[i].bound == c0.steps@[i].bound);
+                    };
+                    lemma_placed_but_last(c0.steps@);
+                }
+                assert(c.steps@ == c0.steps@.subrange(0, c0.steps@.len() - 1));
                 assert forall|i: int| 0 <= i < r.steps@.len() implies {
                     &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
                     &&& c.steps@[i].placed
@@ -772,109 +1026,53 @@ impl Serving {
                     &&& !r.steps@[i].context_committed
                     &&& r.steps@[i].committed == 0
                 } by {
-                    assert(r.steps@[i].bound == c0.steps@[i].bound);
-                    assert(c0.steps@[i].placed);
+                    assert(c.steps@[i] == c0.steps@[i]);
                 };
-                assert(c.steps@.last() == c.steps@[c.steps@.len() - 1]);
-                assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
-                lemma_conclude(pre, *self, slot as int, request, Set::empty());
+            } else {
+                assert(c.steps@.len() >= c0.steps@.len());
+                if !spec_stutter(pre.contexts, taken) {
+                    assert(spec_short(pre.contexts, taken, slot));
+                    assert(false);
+                }
             }
-            // The pool holds what it placed: the cells a commit left to this answer are released.
-            let count = self.contexts.reqs[slot].steps.len();
-            if awaiting && count > 0 && self.contexts.reqs[slot].steps[count - 1].placed {
-                let ghost before = *self;
-                let held = self.take_held(slot);
-                proof {
-                    lemma_same_marks(before, *self, Set::empty());
-                }
-                if held.len() > 0 {
-                    let ghost before = *self;
-                    self.emit(Output::Release(Release { request, slot, group, cells: held }));
-                    proof {
-                        lemma_same_links(before, *self, Set::empty());
-                    }
-                }
+            assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
+            lemma_conclude(pre, *self, slot as int, request, Set::empty());
+        }
+        if shorted {
+            // The pool gave up what only the short reservation made private: the cells a
+            // commit left to this answer are forgotten.
+            let ghost before_held = *self;
+            let _ = self.take_held(slot);
+            proof {
+                lemma_same_marks(before_held, *self, Set::empty());
+            }
+            let ghost before_drop = *self;
+            let stated = self.drop_planned(request);
+            proof {
+                lemma_same_links(before_drop, *self, Set::empty());
+                assert(spec_entries_indexed(pre)) by {
+                    assert forall|k: int| 0 <= k < pre.entries@.len() && (#[trigger] pre.entries@[k]) is Some implies {
+                        let id = pre.entries@[k].unwrap().id;
+                        &&& pre.ids.map_view().dom().contains(id)
+                        &&& pre.ids.map_view()[id] == k
+                    } by {
+                        assert(pre.spec_link(k, spec_lag(Set::empty(), k)));
+                    };
+                };
+                lemma_answered_wf(pre, Seq::empty());
+                assert(spec_rows(before_drop, Seq::empty()) =~= spec_rows(pre, Seq::empty()));
+                lemma_answered_drop_one(pre, *self, slot as int, request);
+            }
+            // A row set aside left the scheduler without the request's stated positions:
+            // it holds them again, so the request stays ready, as any short row's does.
+            if let Some(stated) = stated {
+                self.restate(slot, request, stated);
             }
         } else {
-            // The reservation's step is dropped and its positions released; the request stays
-            // ready with the positions the model stated.
-            let before_len = self.contexts.reqs[slot].steps.len();
-            self.contexts.take(CtxInput::Short { request: slot });
-            let ghost taken = self.contexts;
-            let _ = self.drain_contexts(request, slot, group, rows, &mut none);
-            let shorted = slot < self.contexts.reqs.len() && self.contexts.reqs[slot].steps.len() < before_len;
-            let ghost shrunk = *self;
-            if shorted {
-                self.set_marks(slot, false, rows);
-            }
+            let ghost before = *self;
+            self.refuse();
             proof {
-                reveal(spec_short);
-                let r = self.requests.records_spec()[request];
-                let c0 = pre.contexts.reqs@[slot as int];
-                let c = self.contexts.reqs@[slot as int];
-                let e = pre.entries@[slot as int].unwrap();
-                assert(r == pre.requests.records_spec()[request]);
-                assert(spec_runs(r, c0, e, pre.spec_scheduled(request), 0));
-                lemma_ctx_frame(pre, shrunk, slot as int, request);
-                lemma_same_frame(shrunk, *self, slot as int, request);
-                lemma_frame_trans(pre, shrunk, *self, slot as int, request);
-                if shorted {
-                    // The short reservation was the last step, the only one not placed.
-                    assert(!spec_stutter(pre.contexts, taken));
-                    assert(spec_short(pre.contexts, taken, slot));
-                    if c0.steps@.last().placed {
-                        lemma_all_placed(c0.steps@);
-                    } else {
-                        assert forall|i: int| 0 <= i < c0.steps@.len() - 1 implies (#[trigger] c0.steps@[i]).placed by {
-                            assert(r.steps@[i].bound == c0.steps@[i].bound);
-                        };
-                        lemma_placed_but_last(c0.steps@);
-                    }
-                    assert(c.steps@ == c0.steps@.subrange(0, c0.steps@.len() - 1));
-                    assert forall|i: int| 0 <= i < r.steps@.len() implies {
-                        &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
-                        &&& c.steps@[i].placed
-                        &&& !c.steps@[i].forwarded
-                        &&& r.steps@[i].ranks_done.set_view() =~= Set::<u32>::empty()
-                        &&& !r.steps@[i].context_committed
-                        &&& r.steps@[i].committed == 0
-                    } by {
-                        assert(c.steps@[i] == c0.steps@[i]);
-                    };
-                } else {
-                    assert(c.steps@.len() >= c0.steps@.len());
-                    if !spec_stutter(pre.contexts, taken) {
-                        assert(spec_short(pre.contexts, taken, slot));
-                        assert(false);
-                    }
-                }
-                assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
-                lemma_conclude(pre, *self, slot as int, request, Set::empty());
-            }
-            if shorted {
-                // The pool gave up what only the short reservation made private: the cells a
-                // commit left to this answer are forgotten.
-                let ghost before = *self;
-                let _ = self.take_held(slot);
-                proof {
-                    lemma_same_marks(before, *self, Set::empty());
-                }
-                let ghost before = *self;
-                let stated = self.drop_planned(request);
-                proof {
-                    lemma_same_links(before, *self, Set::empty());
-                }
-                // A row set aside left the scheduler without the request's stated positions:
-                // it holds them again, so the request stays ready, as any short row's does.
-                if let Some(stated) = stated {
-                    self.restate(slot, request, stated);
-                }
-            } else {
-                let ghost before = *self;
-                self.refuse();
-                proof {
-                    lemma_same_links(before, *self, Set::empty());
-                }
+                lemma_same_links(before, *self, Set::empty());
             }
         }
     }
@@ -905,6 +1103,7 @@ impl Serving {
         };
         let ghost taken = *self;
         proof {
+            assert(spec_same_answers(pre, taken));
             lemma_same_marks(pre, taken, Set::empty());
         }
         if let Some(u) = unanswered {
@@ -934,10 +1133,16 @@ impl Serving {
         };
         let mut aside: Vec<(Work, Planned, u32)> = Vec::new();
         core::mem::swap(&mut aside, &mut self.aside);
+        let ghost aside_rows = aside@.map_values(|a: (Work, Planned, u32)| a.1);
         proof {
             lemma_same_links(pre, *self, Set::empty());
+            assert(spec_rows(*self, planned@ + aside_rows) =~= spec_rows(pre, Seq::empty()));
+            lemma_answered_same_rows(pre, *self, Seq::empty(), planned@ + aside_rows);
         }
         if planned.len() == 0 && aside.len() == 0 {
+            proof {
+                assert(planned@ + aside_rows =~= Seq::<Planned>::empty());
+            }
             let ghost taken = *self;
             self.refuse();
             proof {
@@ -946,30 +1151,50 @@ impl Serving {
             return;
         }
         let mut k: usize = 0;
+        proof {
+            assert(planned@.subrange(0, planned@.len() as int) + aside_rows =~= planned@ + aside_rows);
+        }
         while k < planned.len()
             invariant
-                self.spec_inv(),
+                self.wf(),
+                self.spec_linked(Set::empty()),
+                k <= planned@.len(),
+                spec_answered(*self, planned@.subrange(k as int, planned@.len() as int) + aside_rows),
             decreases planned@.len() - k,
         {
-            self.withdraw_planned(&planned[k]);
-            self.ask_next(planned[k].row.slot);
+            let ghost tail = planned@.subrange(k as int + 1, planned@.len() as int) + aside_rows;
             proof {
-                assert(self.spec_linked(Set::empty()));
+                assert(seq![planned@[k as int]] + tail =~= planned@.subrange(k as int, planned@.len() as int) + aside_rows);
             }
+            self.withdraw_planned(&planned[k], Ghost(tail));
+            self.ask_next(planned[k].row.slot);
             k += 1;
+        }
+        proof {
+            assert(planned@.subrange(planned@.len() as int, planned@.len() as int) + aside_rows =~= aside_rows);
+            assert(aside_rows.subrange(0, aside_rows.len() as int) =~= aside_rows);
         }
         let mut k: usize = 0;
         while k < aside.len()
             invariant
-                self.spec_inv(),
+                self.wf(),
+                self.spec_linked(Set::empty()),
+                k <= aside@.len(),
+                aside_rows == aside@.map_values(|a: (Work, Planned, u32)| a.1),
+                spec_answered(*self, aside_rows.subrange(k as int, aside_rows.len() as int)),
             decreases aside@.len() - k,
         {
-            self.withdraw_planned(&aside[k].1);
-            self.ask_next(aside[k].1.row.slot);
+            let ghost tail = aside_rows.subrange(k as int + 1, aside_rows.len() as int);
             proof {
-                assert(self.spec_linked(Set::empty()));
+                assert(aside_rows[k as int] == aside@[k as int].1);
+                assert(seq![aside@[k as int].1] + tail =~= aside_rows.subrange(k as int, aside_rows.len() as int));
             }
+            self.withdraw_planned(&aside[k].1, Ghost(tail));
+            self.ask_next(aside[k].1.row.slot);
             k += 1;
+        }
+        proof {
+            assert(aside_rows.subrange(aside_rows.len() as int, aside_rows.len() as int) =~= Seq::<Planned>::empty());
         }
     }
 
@@ -1010,21 +1235,53 @@ impl Serving {
             Some(stated) => stated,
             None => 0,
         };
+        proof {
+            lemma_answered_wf(pre, Seq::empty());
+            lemma_answered_distinct(pre, Seq::empty());
+        }
         match self.take_planned(request) {
             Some((work, row)) => {
                 let slot = row.row.slot;
+                let ghost taken_row = row;
+                let ghost after_take = *self;
                 self.aside.push((work, row, stated));
                 proof {
                     lemma_same_links(pre, *self, Set::empty());
+                    let o0 = pre.pending.unwrap().1@;
+                    let o1 = match after_take.pending {
+                        Some(p) => p.1@,
+                        None => Seq::<Planned>::empty(),
+                    };
+                    let a0 = pre.aside@.map_values(|a: (Work, Planned, u32)| a.1);
+                    let a1 = self.aside@.map_values(|a: (Work, Planned, u32)| a.1);
+                    assert(a1 =~= a0.push(taken_row));
+                    assert(spec_rows(pre, Seq::empty()) =~= o0 + a0);
+                    assert(spec_rows(*self, Seq::empty()) =~= o1 + a0.push(taken_row));
+                    assert(spec_aside_wf(self.aside@)) by {
+                        assert forall|i: int| 0 <= i < self.aside@.len()
+                            implies (#[trigger] self.aside@[i]).0.request == self.aside@[i].1.row.request by {
+                            if i < pre.aside@.len() {
+                                assert(self.aside@[i] == pre.aside@[i]);
+                            }
+                        };
+                    };
+                    lemma_defer_rows(o0, o1, a0, taken_row, request);
+                    lemma_answered_repack(pre, *self, Seq::empty(), Seq::empty());
                 }
                 // While aside the scheduler holds no positions of the request: no decision
                 // picks it, as none picks a request whose row waits in the open answer.
                 self.restate(slot, request, 0);
             },
             None => {
-                self.refuse();
                 proof {
                     lemma_same_links(pre, *self, Set::empty());
+                    assert(spec_rows(*self, Seq::empty()) =~= spec_rows(pre, Seq::empty()));
+                    lemma_answered_same_rows(pre, *self, Seq::empty(), Seq::empty());
+                }
+                let ghost after_take = *self;
+                self.refuse();
+                proof {
+                    lemma_same_links(after_take, *self, Set::empty());
                 }
             },
         }
@@ -1034,9 +1291,13 @@ impl Serving {
     /// `request`, the request in `slot` (`Demand`), which keeps the steps it counts in flight.
     pub(super) fn restate(&mut self, slot: usize, request: RequestId, pending: u32)
         requires
-            old(self).spec_inv(),
+            old(self).wf(),
+            old(self).spec_linked(Set::empty()),
         ensures
-            final(self).spec_inv(),
+            final(self).wf(),
+            final(self).spec_linked(Set::empty()),
+            spec_same_answers(*old(self), *final(self)),
+            forall|h: Seq<Planned>| spec_answered(*old(self), h) ==> #[trigger] spec_answered(*final(self), h),
     {
         let ghost pre = *self;
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
@@ -1078,6 +1339,10 @@ impl Serving {
             assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
             assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_conclude(before, *self, slot as int, request, Set::empty());
+            assert(spec_same_answers(before, *self));
+            assert forall|h: Seq<Planned>| spec_answered(before, h) implies #[trigger] spec_answered(*self, h) by {
+                lemma_same_answers(before, *self, h);
+            };
         }
     }
 
@@ -1095,22 +1360,59 @@ impl Serving {
         if self.pending.is_some() || self.aside.len() == 0 {
             return;
         }
+        proof {
+            lemma_answered_wf(pre, Seq::empty());
+            lemma_answered_distinct(pre, Seq::empty());
+        }
+        let ghost orig_aside = pre.aside@;
+        let ghost orig_rows = orig_aside.map_values(|a: (Work, Planned, u32)| a.1);
+        proof {
+            assert(spec_rows(pre, Seq::empty()) =~= orig_rows);
+            assert forall|i: int, j: int| 0 <= i < j < orig_aside.len()
+                implies (#[trigger] orig_aside[i]).1.row.request != (#[trigger] orig_aside[j]).1.row.request by {
+                assert(orig_rows[i] == orig_aside[i].1 && orig_rows[j] == orig_aside[j].1);
+            };
+        }
         let mut held: Vec<(Work, Planned, u32)> = Vec::new();
         core::mem::swap(&mut held, &mut self.aside);
         let mut rest = reversed(held);
         let mut joined: Vec<(Work, Planned, u32)> = Vec::new();
         let mut waiting: Vec<(Work, Planned, u32)> = Vec::new();
         let mut batches: Vec<Batch> = Vec::new();
-        let mut planned: Vec<Planned> = Vec::new();
         while rest.len() > 0
             invariant
                 self.wf(),
+                spec_aside_wf(orig_aside),
+                orig_rows == orig_aside.map_values(|a: (Work, Planned, u32)| a.1),
+                forall|i: int, j: int| 0 <= i < j < orig_aside.len()
+                    ==> (#[trigger] orig_aside[i]).1.row.request != (#[trigger] orig_aside[j]).1.row.request,
+                rest@.len() <= orig_aside.len(),
+                forall|i: int| 0 <= i < rest@.len()
+                    ==> #[trigger] rest@[i] == orig_aside[orig_aside.len() - 1 - i],
+                spec_aside_wf(waiting@),
+                spec_aside_wf(joined@),
+                forall|j: int| 0 <= j < joined@.len()
+                    ==> crate::scheduler::spec_batches_mention(batches@, (#[trigger] joined@[j]).1.row.request),
+                forall|i: int| 0 <= i < waiting@.len()
+                    ==> exists|k: int| 0 <= k < orig_aside.len() - rest@.len() && orig_aside[k] == #[trigger] waiting@[i],
+                forall|i: int| 0 <= i < joined@.len()
+                    ==> exists|k: int| 0 <= k < orig_aside.len() - rest@.len() && orig_aside[k] == #[trigger] joined@[i],
+                forall|k: int| 0 <= k < orig_aside.len() - rest@.len()
+                    ==> waiting@.contains(#[trigger] orig_aside[k]) || joined@.contains(orig_aside[k]),
+                forall|i: int, j: int| 0 <= i < j < (waiting@ + joined@).len()
+                    ==> (#[trigger] (waiting@ + joined@)[i]).1.row.request
+                        != (#[trigger] (waiting@ + joined@)[j]).1.row.request,
             decreases rest@.len(),
         {
-            let (work, row, stated) = match rest.pop() {
-                Some(r) => r,
-                None => break,
-            };
+            let ghost cur_idx = orig_aside.len() - rest@.len();
+            let ghost pre_waiting = waiting@;
+            let ghost pre_joined = joined@;
+            if let Some((work, row, stated)) = rest.pop() {
+            proof {
+                assert((work, row, stated) == orig_aside[cur_idx]);
+                assert(orig_aside[cur_idx].0.request == orig_aside[cur_idx].1.row.request);
+                assert(work.request == row.row.request);
+            }
             let slot = row.row.slot;
             let placed = slot < self.contexts.reqs.len() && self.contexts.reqs[slot].steps.len() > 0
                 && self.contexts.reqs[slot].steps[self.contexts.reqs[slot].steps.len() - 1].placed;
@@ -1129,46 +1431,209 @@ impl Serving {
                     }
                     bi += 1;
                 }
+                let ghost pre_batches = batches@;
                 if let Some(i) = at {
                     let mut batch = batches.remove(i);
-                    batch.work.push(work.clone());
+                    batch.work.push(Work { request: work.request, tokens: work.tokens });
                     batches.insert(i, batch);
+                    proof {
+                        assert forall|r: RequestId| crate::scheduler::spec_batches_mention(pre_batches, r)
+                            implies #[trigger] crate::scheduler::spec_batches_mention(batches@, r) by {
+                            let (b, w) = choose|b: int, w: int|
+                                0 <= b < pre_batches.len()
+                                && 0 <= w < pre_batches[b].work@.len()
+                                && (#[trigger] pre_batches[b].work@[w]).request == r;
+                            if b == i as int {
+                                assert(batches@[i as int].work@[w].request == r);
+                            } else {
+                                assert(batches@[b] == pre_batches[b]);
+                                assert(batches@[b].work@[w].request == r);
+                            }
+                        };
+                        let new_w = batches@[i as int].work@.len() - 1;
+                        assert(batches@[i as int].work@[new_w].request == row.row.request);
+                    }
                 } else {
                     let mut work_of: Vec<Work> = Vec::new();
-                    work_of.push(work.clone());
+                    work_of.push(Work { request: work.request, tokens: work.tokens });
                     batches.push(Batch { group: row.group, work: work_of });
+                    proof {
+                        assert forall|r: RequestId| crate::scheduler::spec_batches_mention(pre_batches, r)
+                            implies #[trigger] crate::scheduler::spec_batches_mention(batches@, r) by {
+                            let (b, w) = choose|b: int, w: int|
+                                0 <= b < pre_batches.len()
+                                && 0 <= w < pre_batches[b].work@.len()
+                                && (#[trigger] pre_batches[b].work@[w]).request == r;
+                            assert(batches@[b] == pre_batches[b]);
+                            assert(batches@[b].work@[w].request == r);
+                        };
+                        let last_b = batches@.len() - 1;
+                        assert(batches@[last_b].work@[0].request == row.row.request);
+                    }
                 }
-                planned.push(row.clone());
                 joined.push((work, row, stated));
+                proof {
+                    let comb0 = pre_waiting + pre_joined;
+                    let comb1 = waiting@ + joined@;
+                    assert(comb1 =~= comb0.push(orig_aside[cur_idx]));
+                    assert forall|i: int, j: int| 0 <= i < j < comb1.len()
+                        implies (#[trigger] comb1[i]).1.row.request != (#[trigger] comb1[j]).1.row.request by {
+                        if j < comb0.len() {
+                            assert(comb1[i] == comb0[i] && comb1[j] == comb0[j]);
+                        } else {
+                            assert(comb1[j] == orig_aside[cur_idx]);
+                            let ki = if i < pre_waiting.len() {
+                                assert(exists|k: int| 0 <= k < cur_idx && orig_aside[k] == pre_waiting[i]);
+                                choose|k: int| 0 <= k < cur_idx && orig_aside[k] == pre_waiting[i]
+                            } else {
+                                assert(exists|k: int| 0 <= k < cur_idx && orig_aside[k] == pre_joined[i - pre_waiting.len()]);
+                                choose|k: int| 0 <= k < cur_idx && orig_aside[k] == pre_joined[i - pre_waiting.len()]
+                            };
+                            assert(orig_aside[ki].1.row.request != orig_aside[cur_idx].1.row.request);
+                        }
+                    };
+                    assert forall|k: int| 0 <= k < cur_idx + 1
+                        implies waiting@.contains(#[trigger] orig_aside[k]) || joined@.contains(orig_aside[k]) by {
+                        if k == cur_idx {
+                            assert(joined@[joined@.len() - 1] == orig_aside[cur_idx]);
+                        } else if pre_joined.contains(orig_aside[k]) {
+                            let idx = choose|idx: int| 0 <= idx < pre_joined.len() && pre_joined[idx] == orig_aside[k];
+                            assert(joined@[idx] == orig_aside[k]);
+                        }
+                    };
+                }
             } else {
                 waiting.push((work, row, stated));
+                proof {
+                    let comb0 = pre_waiting + pre_joined;
+                    let comb1 = waiting@ + joined@;
+                    let pw = pre_waiting.len();
+                    assert forall|i: int, j: int| 0 <= i < j < comb1.len()
+                        implies (#[trigger] comb1[i]).1.row.request != (#[trigger] comb1[j]).1.row.request by {
+                        if i == pw {
+                            assert(comb1[i] == orig_aside[cur_idx]);
+                            assert(exists|k: int| 0 <= k < cur_idx && orig_aside[k] == pre_joined[j - pw - 1]);
+                            let kj = choose|k: int| 0 <= k < cur_idx && orig_aside[k] == pre_joined[j - pw - 1];
+                            assert(orig_aside[kj].1.row.request != orig_aside[cur_idx].1.row.request);
+                        } else if j == pw {
+                            assert(comb1[j] == orig_aside[cur_idx]);
+                            assert(exists|k: int| 0 <= k < cur_idx && orig_aside[k] == pre_waiting[i]);
+                            let ki = choose|k: int| 0 <= k < cur_idx && orig_aside[k] == pre_waiting[i];
+                            assert(orig_aside[ki].1.row.request != orig_aside[cur_idx].1.row.request);
+                        } else {
+                            let mi = if i < pw { i } else { i - 1 };
+                            let mj = if j < pw { j } else { j - 1 };
+                            assert(comb1[i] == comb0[mi] && comb1[j] == comb0[mj] && mi < mj);
+                        }
+                    };
+                    assert forall|k: int| 0 <= k < cur_idx + 1
+                        implies waiting@.contains(#[trigger] orig_aside[k]) || joined@.contains(orig_aside[k]) by {
+                        if k == cur_idx {
+                            assert(waiting@[waiting@.len() - 1] == orig_aside[cur_idx]);
+                        } else if pre_waiting.contains(orig_aside[k]) {
+                            let idx = choose|idx: int| 0 <= idx < pre_waiting.len() && pre_waiting[idx] == orig_aside[k];
+                            assert(waiting@[idx] == orig_aside[k]);
+                        }
+                    };
+                }
+            }
             }
         }
-        if planned.len() > 0 && self.scheduler.formed(&batches) {
+        let ghost comb = waiting@ + joined@;
+        let ghost comb_rows = comb.map_values(|a: (Work, Planned, u32)| a.1);
+        let ghost joined_rows = joined@.map_values(|a: (Work, Planned, u32)| a.1);
+        proof {
+            assert(rest@.len() == 0);
+            assert(comb_rows.len() == comb.len());
+            assert(orig_rows.len() == orig_aside.len());
+            assert forall|i: int, j: int| 0 <= i < j < comb_rows.len()
+                implies (#[trigger] comb_rows[i]).row.request != (#[trigger] comb_rows[j]).row.request by {
+                assert(comb_rows[i] == comb[i].1 && comb_rows[j] == comb[j].1);
+            };
+            assert forall|i: int| 0 <= i < comb_rows.len() implies orig_rows.contains(#[trigger] comb_rows[i]) by {
+                let k = if i < waiting@.len() {
+                    let ghost w = waiting@[i];
+                    assert(exists|k: int| 0 <= k < orig_aside.len() - rest@.len() && orig_aside[k] == w);
+                    choose|k: int| 0 <= k < orig_aside.len() - rest@.len() && orig_aside[k] == w
+                } else {
+                    let ghost j = joined@[i - waiting@.len()];
+                    assert(exists|k: int| 0 <= k < orig_aside.len() - rest@.len() && orig_aside[k] == j);
+                    choose|k: int| 0 <= k < orig_aside.len() - rest@.len() && orig_aside[k] == j
+                };
+                assert(orig_rows[k] == comb_rows[i]);
+            };
+            assert forall|k: int| 0 <= k < orig_rows.len() implies comb_rows.contains(#[trigger] orig_rows[k]) by {
+                assert(waiting@.contains(orig_aside[k]) || joined@.contains(orig_aside[k]));
+                if waiting@.contains(orig_aside[k]) {
+                    let i = choose|i: int| 0 <= i < waiting@.len() && waiting@[i] == orig_aside[k];
+                    assert(comb[i] == waiting@[i]);
+                    assert(comb_rows[i] == orig_rows[k]);
+                } else {
+                    assert(joined@.contains(orig_aside[k]));
+                    let i = choose|i: int| 0 <= i < joined@.len() && joined@[i] == orig_aside[k];
+                    assert(comb[waiting@.len() + i] == joined@[i]);
+                    assert(comb_rows[waiting@.len() + i] == orig_rows[k]);
+                }
+            };
+        }
+        if joined.len() > 0 && self.scheduler.formed(&batches) {
             self.aside = waiting;
             proof {
                 lemma_same_links(pre, *self, Set::empty());
+                assert(spec_rows(*self, joined_rows) =~= comb_rows);
+                lemma_answered_repack(pre, *self, Seq::empty(), joined_rows);
             }
             // The scheduler holds each joined request's stated positions again, from which the
             // launch takes the row's.
             let mut k: usize = 0;
             while k < joined.len()
                 invariant
-                    self.spec_inv(),
+                    self.wf(),
+                    self.spec_linked(Set::empty()),
+                    self.pending is None,
+                    spec_answered(*self, joined_rows),
                 decreases joined@.len() - k,
             {
                 self.restate(joined[k].1.row.slot, joined[k].1.row.request, joined[k].2);
                 k += 1;
             }
+            let mut planned: Vec<Planned> = Vec::with_capacity(joined.len());
+            let mut rev = reversed(joined);
+            while rev.len() > 0
+                invariant
+                    planned@.len() + rev@.len() == joined_rows.len(),
+                    forall|i: int| 0 <= i < rev@.len()
+                        ==> (#[trigger] rev@[i]).1 == joined_rows[joined_rows.len() - 1 - i],
+                    forall|i: int| 0 <= i < planned@.len()
+                        ==> #[trigger] planned@[i] == joined_rows[i],
+                decreases rev@.len(),
+            {
+                match rev.pop() {
+                    Some((_, row, _)) => planned.push(row),
+                    None => {},
+                }
+            }
             let ghost restated = *self;
+            proof {
+                assert(planned@ =~= joined_rows);
+            }
             self.pending = Some((batches, planned));
             proof {
                 lemma_same_links(restated, *self, Set::empty());
+                lemma_answered_swap_open_held(restated, *self, joined_rows, Seq::empty());
             }
         } else {
             // No room for the placed rows' batches yet: every row stays aside, in its order.
+            let ghost orig_waiting = waiting@;
+            let ghost orig_joined = joined@;
             let mut back = reversed(joined);
             while back.len() > 0
+                invariant
+                    waiting@.len() + back@.len() == orig_waiting.len() + orig_joined.len(),
+                    waiting@.len() >= orig_waiting.len(),
+                    forall|i: int| 0 <= i < back@.len()
+                        ==> #[trigger] back@[i] == orig_joined[orig_joined.len() - 1 - i],
+                    waiting@ =~= orig_waiting + orig_joined.subrange(0, waiting@.len() - orig_waiting.len()),
                 decreases back@.len(),
             {
                 match back.pop() {
@@ -1176,9 +1641,24 @@ impl Serving {
                     None => {},
                 }
             }
+            proof {
+                assert(waiting@ =~= comb);
+                assert(spec_aside_wf(waiting@)) by {
+                    assert forall|i: int| 0 <= i < waiting@.len()
+                        implies (#[trigger] waiting@[i]).0.request == waiting@[i].1.row.request by {
+                        if i < orig_waiting.len() {
+                            assert(waiting@[i] == orig_waiting[i]);
+                        } else {
+                            assert(waiting@[i] == orig_joined[i - orig_waiting.len()]);
+                        }
+                    };
+                };
+            }
             self.aside = waiting;
             proof {
                 lemma_same_links(pre, *self, Set::empty());
+                assert(spec_rows(*self, Seq::empty()) =~= comb_rows);
+                lemma_answered_repack(pre, *self, Seq::empty(), Seq::empty());
             }
         }
         self.try_launch();
@@ -1288,6 +1768,7 @@ impl Serving {
         };
         proof {
             lemma_same_links(pre, *self, Set::empty());
+            lemma_answered_swap_open_held(pre, *self, Seq::empty(), planned@);
         }
 
         // The answer as the scheduler now judges it, and every row of it, checked in `O(B)`.
@@ -1302,7 +1783,9 @@ impl Serving {
         let mut k: usize = 0;
         while k < planned.len() && valid
             invariant
-                self.spec_inv(),
+                self.wf(),
+                self.spec_linked(Set::empty()),
+                spec_answered(*self, planned@),
                 k <= planned@.len(),
                 mentioned.wf(),
                 seen_slots.wf(),
@@ -1403,25 +1886,37 @@ impl Serving {
             self.refuse();
             proof {
                 lemma_same_links(taken, *self, Set::empty());
+                lemma_same_answers(taken, *self, planned@);
+                assert(planned@.subrange(0, planned@.len() as int) =~= planned@);
             }
             let mut k: usize = 0;
             while k < planned.len()
                 invariant
-                    self.spec_inv(),
+                    self.wf(),
+                    self.spec_linked(Set::empty()),
+                    k <= planned@.len(),
+                    spec_answered(*self, planned@.subrange(k as int, planned@.len() as int)),
                 decreases planned@.len() - k,
             {
-                self.withdraw_planned(&planned[k]);
-                self.ask_next(planned[k].row.slot);
+                let ghost tail = planned@.subrange(k as int + 1, planned@.len() as int);
                 proof {
-                    assert(self.spec_linked(Set::empty()));
+                    assert(seq![planned@[k as int]] + tail =~= planned@.subrange(k as int, planned@.len() as int));
                 }
+                self.withdraw_planned(&planned[k], Ghost(tail));
+                self.ask_next(planned[k].row.slot);
                 k += 1;
+            }
+            proof {
+                assert(planned@.subrange(planned@.len() as int, planned@.len() as int) =~= Seq::<Planned>::empty());
             }
             return;
         }
         let ghost scheduled = self.scheduler;
 
         // `Requests`: each work's step is in flight; the scheduler counts them once it launches.
+        proof {
+            assert(planned@.subrange(0, planned@.len() as int) =~= planned@);
+        }
         let ghost mut lagged: Set<int> = Set::empty();
         let mut k: usize = 0;
         while k < planned.len()
@@ -1429,6 +1924,7 @@ impl Serving {
                 k <= planned@.len(),
                 self.wf(),
                 self.spec_linked(lagged),
+                spec_answered(*self, planned@.subrange(k as int, planned@.len() as int)),
                 self.scheduler == scheduled,
                 scheduled.spec_question() < u64::MAX,
                 scheduled.spec_batches_formed(batches@),
@@ -1504,6 +2000,18 @@ impl Serving {
                 };
                 assert(self.spec_link(slot as int, spec_lag(l2, slot as int)));
                 lemma_conclude(before, *self, slot as int, request, l2);
+                let ghost tail = planned@.subrange(k as int + 1, planned@.len() as int);
+                assert(seq![planned@[k as int]] + tail =~= planned@.subrange(k as int, planned@.len() as int));
+                assert(spec_entries_indexed(before)) by {
+                    assert forall|idx: int| 0 <= idx < before.entries@.len() && (#[trigger] before.entries@[idx]) is Some implies {
+                        let id = before.entries@[idx].unwrap().id;
+                        &&& before.ids.map_view().dom().contains(id)
+                        &&& before.ids.map_view()[id] == idx
+                    } by {
+                        assert(before.spec_link(idx, spec_lag(lagged, idx)));
+                    };
+                };
+                lemma_answered_pop_held_front(before, *self, planned@[k as int], tail);
                 assert forall|j: int| k < j < planned@.len() implies spec_launchable(*self, #[trigger] planned@[j]) by {
                     let pj = planned@[j];
                     let x = pj.row.request;
@@ -1524,6 +2032,9 @@ impl Serving {
             }
             k += 1;
         }
+        proof {
+            assert(planned@.subrange(planned@.len() as int, planned@.len() as int) =~= Seq::<Planned>::empty());
+        }
 
         // The scheduler launches the answer and counts every row of it.
         let ghost before = *self;
@@ -1533,6 +2044,7 @@ impl Serving {
         proof {
             assert(Scheduler::spec_picked_accepted(before.scheduler, taken, before.scheduler.spec_question(), batches@));
             lemma_launched(before, *self, taken, lagged, planned@, batches@);
+            lemma_same_answers(before, *self, Seq::empty());
         }
 
         // Bucket planned rows by group in one `O(B)` pass (preserving row order per group).

@@ -263,6 +263,8 @@ pub(super) proof fn lemma_counted_out(
         post.contexts.reqs@ == pre.contexts.reqs@,
         post.entries@ == pre.entries@,
         post.ids.map_view() == pre.ids.map_view(),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
         forall|j: int| 0 <= j < members.len() ==> spec_member(pre, group, #[trigger] members[j]),
         forall|j: int| 0 <= j < members.len()
             ==> crate::scheduler::spec_vec_contains(done, (#[trigger] members[j]).0),
@@ -273,7 +275,9 @@ pub(super) proof fn lemma_counted_out(
             ==> exists|j: int| 0 <= j < members.len() && (#[trigger] members[j]).0 == r,
     ensures
         post.spec_linked(lagged),
+        spec_answered(post, Seq::empty()),
 {
+    lemma_same_answers(pre, post, Seq::empty());
     let m0 = pre.scheduler.spec_requests_map();
     let m1 = post.scheduler.spec_requests_map();
     assert(m1.dom() == m0.dom());
@@ -323,6 +327,7 @@ impl Serving {
         requires
             old(self).wf(),
             spec_linked_except(pre, l, slot as int),
+            spec_answered(*old(self), Seq::empty()),
             spec_frame(pre, *old(self), slot as int, id),
             slot < pre.entries@.len(),
             pre.entries@[slot as int] is Some,
@@ -340,6 +345,7 @@ impl Serving {
         ensures
             final(self).wf(),
             final(self).spec_linked(l.remove(slot as int)),
+            spec_answered(*final(self), Seq::empty()),
             final(self).entries@.len() == old(self).entries@.len(),
             forall|s: int| 0 <= s < old(self).entries@.len() && s != slot
                 ==> #[trigger] final(self).entries@[s] == old(self).entries@[s],
@@ -518,6 +524,7 @@ impl Serving {
             invariant
                 self.wf(),
                 self.spec_linked(l),
+                spec_answered(*self, Seq::empty()),
             decreases outcomes@.len(),
         {
             let _ = outcomes.pop();
@@ -529,6 +536,7 @@ impl Serving {
             invariant
                 self.wf(),
                 self.spec_linked(l),
+                spec_answered(*self, Seq::empty()),
                 by_req.wf(),
                 i <= rows@.len(),
                 outcomes@.len() <= i,
@@ -556,6 +564,7 @@ impl Serving {
             invariant
                 self.wf(),
                 self.spec_linked(l),
+                spec_answered(*self, Seq::empty()),
                 by_req.wf(),
                 k <= members@.len(),
                 spec_member_slots(l, members@, k as int),
@@ -651,6 +660,7 @@ impl Serving {
         requires
             old(self).wf(),
             old(self).spec_linked(l),
+            spec_answered(*old(self), Seq::empty()),
             l.contains(slot as int),
             slot < old(self).entries@.len(),
             old(self).entries@[slot as int] is Some,
@@ -658,6 +668,7 @@ impl Serving {
         ensures
             final(self).wf(),
             final(self).spec_linked(l.remove(slot as int)),
+            spec_answered(*final(self), Seq::empty()),
             final(self).entries@.len() == old(self).entries@.len(),
             forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==> {
                 &&& (#[trigger] final(self).entries@[s]).is_some() == old(self).entries@[s].is_some()
@@ -696,6 +707,7 @@ impl Serving {
         self.set_marks(slot, reserved, rows - 1);
         proof {
             lemma_same_frame(pre, *self, slot as int, request);
+            lemma_same_answers(pre, *self, Seq::empty());
         }
         let (tokens, named) = match outcome {
             RowOutcome::Failed => {
@@ -708,6 +720,9 @@ impl Serving {
         // `Contexts`: the oldest step ran on the device and lands.
         let mut held: Vec<(usize, usize)> = Vec::new();
         let landed = self.land_row(slot, request, group, rows - 1, &tokens, &mut held, Ghost(pre), Ghost(c0));
+        proof {
+            lemma_same_answers(pre, *self, Seq::empty());
+        }
         let (n, m, length) = match landed {
             Some(landed) => landed,
             None => {
@@ -719,6 +734,9 @@ impl Serving {
         // `Requests`: the same positions commit, and the tokens are recorded.
         let ghost toks = tokens@;
         let recorded = self.record_row(Ghost(slot as int), request, n, m, tokens, named, Ghost(pre), Ghost(r0));
+        proof {
+            lemma_same_answers(pre, *self, Seq::empty());
+        }
         match recorded {
             None => {
                 self.end_framed(slot, End::Failed, Ghost(pre), Ghost(l), Ghost(request));
@@ -797,6 +815,8 @@ impl Serving {
             final(self).scheduler == old(self).scheduler,
             final(self).entries@ == old(self).entries@,
             final(self).ids == old(self).ids,
+            final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).contexts.reqs@.len() == old(self).contexts.reqs@.len(),
             final(self).contexts.reqs@[slot as int].state != RequestState::Free,
             match res {
@@ -915,6 +935,8 @@ impl Serving {
             final(self).scheduler == old(self).scheduler,
             final(self).entries@ == old(self).entries@,
             final(self).ids == old(self).ids,
+            final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).requests.records_spec().dom().contains(request),
             res == Some(false) ==> {
                 let r = final(self).requests.records_spec()[request];

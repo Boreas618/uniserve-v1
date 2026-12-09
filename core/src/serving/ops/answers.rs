@@ -18,10 +18,14 @@ impl Serving {
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
             spec_same_answers(*old(self), *final(self)),
-            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==>
-                (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
-                    == old(self).entries@[s].unwrap().shortage_wait,
+            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==> {
+                &&& (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
+                    == old(self).entries@[s].unwrap().shortage_wait
+                &&& final(self).entries@[s].unwrap().handoff
+                    == old(self).entries@[s].unwrap().handoff
+            },
             forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
+            forall|h: Seq<Planned>| spec_answered(*old(self), h) ==> #[trigger] spec_answered(*final(self), h),
     {
         if slot >= self.entries.len() || slot >= self.contexts.reqs.len() {
             return;
@@ -70,10 +74,14 @@ impl Serving {
             Self::spec_same_machines(*old(self), *final(self)),
             spec_same_marks(*old(self), *final(self)),
             spec_same_answers(*old(self), *final(self)),
-            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==>
-                (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
-                    == old(self).entries@[s].unwrap().shortage_wait,
+            forall|s: int| 0 <= s < old(self).entries@.len() && old(self).entries@[s] is Some ==> {
+                &&& (#[trigger] final(self).entries@[s]).unwrap().shortage_wait
+                    == old(self).entries@[s].unwrap().shortage_wait
+                &&& final(self).entries@[s].unwrap().handoff
+                    == old(self).entries@[s].unwrap().handoff
+            },
             forall|l: Set<int>| old(self).spec_linked(l) ==> #[trigger] final(self).spec_linked(l),
+            forall|h: Seq<Planned>| spec_answered(*old(self), h) ==> #[trigger] spec_answered(*final(self), h),
     {
         let ghost pre = *self;
         let computed = self.contexts.reqs[slot].n;
@@ -95,6 +103,9 @@ impl Serving {
         proof {
             assert forall|l: Set<int>| pre.spec_linked(l) implies #[trigger] self.spec_linked(l) by {
                 lemma_same_marks(pre, *self, l);
+            };
+            assert forall|h: Seq<Planned>| spec_answered(pre, h) implies #[trigger] spec_answered(*self, h) by {
+                lemma_same_answers(pre, *self, h);
             };
         }
     }
@@ -212,9 +223,13 @@ impl Serving {
     /// a candidate of the step's decision. Changes nothing for any other request.
     pub(super) fn demand(&mut self, request: RequestId, pending: u32)
         requires
-            old(self).spec_inv(),
+            old(self).wf(),
+            old(self).spec_linked(Set::empty()),
         ensures
-            final(self).spec_inv(),
+            final(self).wf(),
+            final(self).spec_linked(Set::empty()),
+            spec_same_answers(*old(self), *final(self)),
+            forall|h: Seq<Planned>| spec_answered(*old(self), h) ==> #[trigger] spec_answered(*final(self), h),
             final(self).entries@ == old(self).entries@,
             final(self).contexts == old(self).contexts,
             final(self).ids == old(self).ids,
@@ -264,6 +279,9 @@ impl Serving {
             assert(spec_runs(r, c, e, self.spec_scheduled(request), 0));
             assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_conclude(before, *self, slot as int, request, Set::empty());
+            assert forall|h: Seq<Planned>| spec_answered(before, h) implies #[trigger] spec_answered(*self, h) by {
+                lemma_same_answers(before, *self, h);
+            };
         }
     }
 }

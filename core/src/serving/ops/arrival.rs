@@ -82,9 +82,13 @@ pub(super) proof fn lemma_refused_arrival(pre: Serving, post: Serving, slot: int
         post.scheduler.spec_requests_map() == pre.scheduler.spec_requests_map(),
         post.entries@ == pre.entries@,
         post.ids.map_view() == pre.ids.map_view(),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
     ensures
         post.spec_linked(Set::empty()),
+        spec_answered(post, Seq::empty()),
 {
+    lemma_same_answers(pre, post, Seq::empty());
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(Set::empty(), s)) by {
         assert(pre.spec_link(s, spec_lag(Set::empty(), s)));
         if s == slot {
@@ -133,10 +137,14 @@ pub(super) proof fn lemma_arrived(pre: Serving, post: Serving, slot: int, id: Re
         forall|s: int| pre.entries@.len() <= s < post.entries@.len() && s != slot ==> (#[trigger] post.entries@[s]) is None,
         post.entries@[slot] is Some,
         post.entries@[slot].unwrap().id == id,
+        !spec_own_reservation(post.entries@[slot]),
         post.ids.map_view() == pre.ids.map_view().insert(id, slot as usize),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
         post.spec_link(slot, 0),
     ensures
         post.spec_linked(Set::empty()),
+        spec_answered(post, Seq::empty()),
 {
     let l = Set::<int>::empty();
     assert(pre.entries@.len() <= pre.contexts.reqs@.len());
@@ -145,6 +153,7 @@ pub(super) proof fn lemma_arrived(pre: Serving, post: Serving, slot: int, id: Re
             assert(pre.spec_link(slot, spec_lag(l, slot)));
         }
     };
+    lemma_answered_add_entry(pre, post, slot, id);
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(l, s)) by {
         if s != slot {
             if s < pre.entries@.len() {
@@ -448,6 +457,8 @@ impl Serving {
             old(self).scheduler == pre.scheduler,
             old(self).entries@ == pre.entries@,
             old(self).ids == pre.ids,
+            old(self).pending == pre.pending,
+            old(self).aside@ == pre.aside@,
             0 <= slot <= pre.contexts.reqs@.len(),
             old(self).contexts.reqs@.len() == if slot < pre.contexts.reqs@.len() { pre.contexts.reqs@.len() } else { pre.contexts.reqs@.len() + 1 },
             forall|s: int| 0 <= s < pre.contexts.reqs@.len() && s != slot ==> #[trigger] old(self).contexts.reqs@[s] == pre.contexts.reqs@[s],

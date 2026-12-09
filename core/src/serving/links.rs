@@ -201,7 +201,7 @@ impl Serving {
                 &&& self.ids.map_view()[e.id] == s
                 &&& records.dom().contains(e.id)
                 &&& match e.ended {
-                    Some(_) => spec_ended(records[e.id], c, self.spec_scheduled(e.id)),
+                    Some(_) => !e.reserved && spec_ended(records[e.id], c, self.spec_scheduled(e.id)),
                     None => spec_live(records[e.id], c, e, self.spec_scheduled(e.id), lag),
                 }
             },
@@ -233,12 +233,13 @@ impl Serving {
             ==> #[trigger] self.spec_link(s, spec_lag(lagged, s))
     }
 
-    /// The machine's invariant: every machine's own, and every agreement between them. The
-    /// reservations agreement ([`spec_answered`]) is stated beside it and checked by
-    /// [`Serving::check`]; its proof over every input is still to come.
+    /// The machine's invariant: every machine's own, every agreement between them, and the
+    /// reservations agreement ([`spec_answered`], kept opaque so transitions that leave
+    /// `pending`/`aside`/reservations untouched pass at zero SMT cost via [`lemma_same_answers`]).
     pub open(crate) spec fn spec_inv(&self) -> bool {
         &&& self.wf()
         &&& self.spec_linked(Set::empty())
+        &&& spec_answered(*self, Seq::empty())
     }
 }
 
@@ -252,25 +253,47 @@ pub(crate) open spec fn spec_rows(s: Serving, held: Seq<Planned>) -> Seq<Planned
     open + s.aside@.map_values(|a: (Work, Planned, u32)| a.1) + held
 }
 
-/// The reservations agreement: a request holds a reservation of a step of its own exactly when
-/// one row waiting to launch is its, in the open answer or set aside (or held in hand, `held`),
-/// never in both; every such row names a request `Serving` holds. An importing request's
-/// reservation is the step another host computed ([`Handoff::Import`]), which no row holds.
+/// Every open-answer row is named by its batches (`pending.0` mentions every row of `pending.1`).
+pub(crate) open spec fn spec_pending_wf(pending: Option<(Vec<Batch>, Vec<Planned>)>) -> bool {
+    match pending {
+        Some(p) => forall|i: int| 0 <= i < p.1@.len()
+            ==> crate::scheduler::spec_batches_mention(p.0@, (#[trigger] p.1@[i]).row.request),
+        None => true,
+    }
+}
+
+/// Every deferred row's `Work` and `Planned` name the same request.
+pub(crate) open spec fn spec_aside_wf(aside: Seq<(Work, Planned, u32)>) -> bool {
+    forall|i: int| 0 <= i < aside.len()
+        ==> (#[trigger] aside[i]).0.request == aside[i].1.row.request
+}
+
+/// The reservations agreement (opaque): a request holds a reservation of a step of its own
+/// exactly when one row waiting to launch is its, in the open answer or set aside (or held in
+/// hand, `held`), never in both; every such row names a request `Serving` holds at that row's
+/// slot; and `pending`/`aside` stay internally consistent. An importing request's reservation is
+/// the step another host computed ([`Handoff::Import`]), which no row holds.
+#[verifier::opaque]
 pub(crate) open spec fn spec_answered(s: Serving, held: Seq<Planned>) -> bool {
     let rows = spec_rows(s, held);
     &&& forall|i: int, j: int| 0 <= i < j < rows.len()
         ==> (#[trigger] rows[i]).row.request != (#[trigger] rows[j]).row.request
-    &&& forall|i: int| 0 <= i < rows.len() ==> spec_row_reserved(s, (#[trigger] rows[i]).row.request)
+    &&& forall|i: int| 0 <= i < rows.len() ==> spec_row_reserved(s, #[trigger] rows[i])
     &&& forall|k: int| 0 <= k < s.entries@.len() && spec_own_reservation(#[trigger] s.entries@[k])
         ==> exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).row.request == s.entries@[k].unwrap().id
+    &&& spec_pending_wf(s.pending)
+    &&& spec_aside_wf(s.aside@)
 }
 
-/// `Serving` holds `id`, and its entry holds a reservation.
-pub(crate) open spec fn spec_row_reserved(s: Serving, id: RequestId) -> bool {
+/// `Serving` holds `p`'s request at `p`'s slot, and its entry holds a reservation of its own.
+pub(crate) open spec fn spec_row_reserved(s: Serving, p: Planned) -> bool {
+    let id = p.row.request;
+    let slot = p.row.slot as int;
     &&& s.ids.map_view().dom().contains(id)
-    &&& 0 <= s.ids.map_view()[id] < s.entries@.len()
-    &&& s.entries@[s.ids.map_view()[id] as int] is Some
-    &&& s.entries@[s.ids.map_view()[id] as int].unwrap().reserved
+    &&& s.ids.map_view()[id] == slot
+    &&& 0 <= slot < s.entries@.len()
+    &&& spec_own_reservation(s.entries@[slot])
+    &&& s.entries@[slot].unwrap().id == id
 }
 
 /// The entry holds a reservation of a step of its own: not the step of another host it imports.
@@ -278,6 +301,25 @@ pub(crate) open spec fn spec_own_reservation(entry: Option<Entry>) -> bool {
     &&& entry is Some
     &&& entry.unwrap().reserved
     &&& entry.unwrap().handoff != Some(Handoff::Import)
+}
+
+/// `after` is `before` with every row of `request` removed, preserving distinctness when `before`
+/// had distinct requests.
+pub(crate) open spec fn spec_removed_req(
+    before: Seq<Planned>,
+    after: Seq<Planned>,
+    request: RequestId,
+) -> bool {
+    &&& forall|i: int| 0 <= i < after.len() ==> {
+        &&& (#[trigger] after[i]).row.request != request
+        &&& before.contains(after[i])
+    }
+    &&& forall|i: int| 0 <= i < before.len() && (#[trigger] before[i]).row.request != request
+        ==> after.contains(before[i])
+    &&& (forall|i: int, j: int| 0 <= i < j < before.len()
+            ==> (#[trigger] before[i]).row.request != (#[trigger] before[j]).row.request)
+        ==> (forall|i: int, j: int| 0 <= i < j < after.len()
+            ==> (#[trigger] after[i]).row.request != (#[trigger] after[j]).row.request)
 }
 
 /// The agreements hold for every slot but `slot`, whose own may not hold.
@@ -392,7 +434,7 @@ pub(crate) proof fn lemma_all_placed(steps: Seq<crate::contexts::Step>)
 
 /// What the reservations agreement reads of `post` is what it reads of `pre`: the same rows wait
 /// to launch, the same requests are held in the same slots, and each slot's entry has the same
-/// request, reservation and copy between hosts.
+/// request and own-reservation status (`spec_own_reservation`).
 pub(crate) open spec fn spec_same_answers(pre: Serving, post: Serving) -> bool {
     &&& post.pending == pre.pending
     &&& post.aside@ == pre.aside@
@@ -402,8 +444,7 @@ pub(crate) open spec fn spec_same_answers(pre: Serving, post: Serving) -> bool {
         &&& (#[trigger] post.entries@[s]).is_some() == pre.entries@[s].is_some()
         &&& pre.entries@[s].is_some() ==> {
             &&& post.entries@[s].unwrap().id == pre.entries@[s].unwrap().id
-            &&& post.entries@[s].unwrap().reserved == pre.entries@[s].unwrap().reserved
-            &&& post.entries@[s].unwrap().handoff == pre.entries@[s].unwrap().handoff
+            &&& spec_own_reservation(post.entries@[s]) == spec_own_reservation(pre.entries@[s])
         }
     }
 }
@@ -416,16 +457,501 @@ pub(crate) proof fn lemma_same_answers(pre: Serving, post: Serving, held: Seq<Pl
     ensures
         spec_answered(post, held),
 {
+    reveal(spec_answered);
     assert(spec_rows(post, held) =~= spec_rows(pre, held));
     let rows = spec_rows(post, held);
-    assert forall|i: int| 0 <= i < rows.len() implies spec_row_reserved(post, (#[trigger] rows[i]).row.request) by {
-        assert(spec_row_reserved(pre, rows[i].row.request));
-        let s = pre.ids.map_view()[rows[i].row.request];
-        assert(pre.entries@[s as int] is Some);
+    assert forall|i: int| 0 <= i < rows.len() implies spec_row_reserved(post, #[trigger] rows[i]) by {
+        assert(spec_row_reserved(pre, rows[i]));
+        let s = rows[i].row.slot as int;
+        assert(pre.entries@[s] is Some);
     };
     assert forall|k: int| 0 <= k < post.entries@.len() && spec_own_reservation(#[trigger] post.entries@[k])
         implies exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).row.request == post.entries@[k].unwrap().id by {
         assert(spec_own_reservation(pre.entries@[k]));
+    };
+}
+
+/// Extracts `spec_pending_wf` and `spec_aside_wf` from opaque `spec_answered`.
+pub(crate) proof fn lemma_answered_wf(s: Serving, held: Seq<Planned>)
+    requires
+        spec_answered(s, held),
+    ensures
+        spec_pending_wf(s.pending),
+        spec_aside_wf(s.aside@),
+{
+    reveal(spec_answered);
+}
+
+/// Extracts pairwise distinctness of `spec_rows(s, held)` requests from opaque `spec_answered`.
+pub(crate) proof fn lemma_answered_distinct(s: Serving, held: Seq<Planned>)
+    requires
+        spec_answered(s, held),
+    ensures
+        forall|i: int, j: int| 0 <= i < j < spec_rows(s, held).len()
+            ==> (#[trigger] spec_rows(s, held)[i]).row.request
+                != (#[trigger] spec_rows(s, held)[j]).row.request,
+{
+    reveal(spec_answered);
+}
+
+/// Repacking `pending`/`aside`/`held` with identical `spec_rows` sequence keeps `spec_answered`.
+pub(crate) proof fn lemma_answered_same_rows(
+    pre: Serving,
+    post: Serving,
+    held_pre: Seq<Planned>,
+    held_post: Seq<Planned>,
+)
+    requires
+        spec_answered(pre, held_pre),
+        post.ids.map_view() == pre.ids.map_view(),
+        post.entries@ == pre.entries@,
+        spec_pending_wf(post.pending),
+        spec_aside_wf(post.aside@),
+        spec_rows(post, held_post) =~= spec_rows(pre, held_pre),
+    ensures
+        spec_answered(post, held_post),
+{
+    reveal(spec_answered);
+}
+
+/// Extracts `spec_row_reserved` for the head of `held` from opaque `spec_answered`.
+pub(crate) proof fn lemma_answered_head_facts(s: Serving, p: Planned, tail: Seq<Planned>)
+    requires
+        spec_answered(s, seq![p] + tail),
+    ensures
+        spec_row_reserved(s, p),
+{
+    reveal(spec_answered);
+    let rows = spec_rows(s, seq![p] + tail);
+    let open = match s.pending {
+        Some(pending) => pending.1@,
+        None => Seq::<Planned>::empty(),
+    };
+    let aside_rows = s.aside@.map_values(|a: (Work, Planned, u32)| a.1);
+    let idx = (open.len() + aside_rows.len()) as int;
+    assert(rows[idx] == p);
+}
+
+/// Adding a new unreserved entry at `slot` for an absent `id` keeps `spec_answered`.
+pub(crate) proof fn lemma_answered_add_entry(pre: Serving, post: Serving, slot: int, id: RequestId)
+    requires
+        spec_answered(pre, Seq::empty()),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
+        !pre.ids.map_view().dom().contains(id),
+        0 <= slot,
+        slot < pre.entries@.len() ==> pre.entries@[slot] is None,
+        post.entries@.len() == if slot < pre.entries@.len() { pre.entries@.len() as int } else { slot + 1 },
+        forall|s: int| 0 <= s < pre.entries@.len() && s != slot ==> #[trigger] post.entries@[s] == pre.entries@[s],
+        forall|s: int| pre.entries@.len() <= s < post.entries@.len() && s != slot ==> (#[trigger] post.entries@[s]) is None,
+        !spec_own_reservation(post.entries@[slot]),
+        post.ids.map_view() == pre.ids.map_view().insert(id, slot as usize),
+    ensures
+        spec_answered(post, Seq::empty()),
+{
+    reveal(spec_answered);
+    assert(spec_rows(post, Seq::empty()) =~= spec_rows(pre, Seq::empty()));
+    let rows = spec_rows(post, Seq::empty());
+    assert forall|i: int| 0 <= i < rows.len() implies spec_row_reserved(post, #[trigger] rows[i]) by {
+        assert(spec_row_reserved(pre, rows[i]));
+        let r = rows[i].row.request;
+        let s = rows[i].row.slot as int;
+        assert(r != id);
+        assert(pre.entries@[s] is Some);
+        assert(s != slot);
+        assert(post.ids.map_view()[r] == pre.ids.map_view()[r]);
+        assert(post.entries@[s] == pre.entries@[s]);
+    };
+    assert forall|k: int| 0 <= k < post.entries@.len() && spec_own_reservation(#[trigger] post.entries@[k])
+        implies exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).row.request == post.entries@[k].unwrap().id by {
+        assert(k != slot);
+        assert(k < pre.entries@.len());
+        assert(spec_own_reservation(pre.entries@[k]));
+    };
+}
+
+/// Every occupied entry slot is mapped back to that slot by `ids`.
+pub(crate) open spec fn spec_entries_indexed(s: Serving) -> bool {
+    forall|k: int| 0 <= k < s.entries@.len() && (#[trigger] s.entries@[k]) is Some ==> {
+        let id = s.entries@[k].unwrap().id;
+        &&& s.ids.map_view().dom().contains(id)
+        &&& s.ids.map_view()[id] == k
+    }
+}
+
+/// Removing an unreserved entry at `slot` (`id`) keeps `spec_answered`.
+pub(crate) proof fn lemma_answered_remove_entry(pre: Serving, post: Serving, slot: int, id: RequestId)
+    requires
+        spec_entries_indexed(pre),
+        spec_answered(pre, Seq::empty()),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
+        0 <= slot < pre.entries@.len(),
+        pre.entries@[slot] is Some,
+        pre.entries@[slot].unwrap().id == id,
+        !spec_own_reservation(pre.entries@[slot]),
+        post.entries@ == pre.entries@.update(slot, None),
+        post.ids.map_view() == pre.ids.map_view().remove(id),
+    ensures
+        spec_answered(post, Seq::empty()),
+{
+    reveal(spec_answered);
+    assert(spec_rows(post, Seq::empty()) =~= spec_rows(pre, Seq::empty()));
+    let rows = spec_rows(post, Seq::empty());
+    assert forall|i: int| 0 <= i < rows.len() implies spec_row_reserved(post, #[trigger] rows[i]) by {
+        assert(spec_row_reserved(pre, rows[i]));
+        let r = rows[i].row.request;
+        let s = rows[i].row.slot as int;
+        assert(s != slot);
+        assert(pre.entries@[s] is Some);
+        assert(pre.entries@[s].unwrap().id == r);
+        assert(r != id) by {
+            if r == id {
+                assert(pre.ids.map_view()[id] == slot);
+                assert(pre.ids.map_view()[r] == s);
+            }
+        };
+        assert(post.ids.map_view().dom().contains(r));
+        assert(post.ids.map_view()[r] == s);
+        assert(post.entries@[s] == pre.entries@[s]);
+    };
+    assert forall|k: int| 0 <= k < post.entries@.len() && spec_own_reservation(#[trigger] post.entries@[k])
+        implies exists|i: int| 0 <= i < rows.len() && (#[trigger] rows[i]).row.request == post.entries@[k].unwrap().id by {
+        assert(k != slot);
+        assert(spec_own_reservation(pre.entries@[k]));
+    };
+}
+
+/// Repacking `pending`/`aside`/`held` without changing `ids` or `entries`, keeping distinct
+/// requests, the exact same set of rows, and `pending`/`aside` well-formedness, keeps
+/// `spec_answered`.
+pub(crate) proof fn lemma_answered_repack(
+    pre: Serving,
+    post: Serving,
+    held_pre: Seq<Planned>,
+    held_post: Seq<Planned>,
+)
+    requires
+        spec_answered(pre, held_pre),
+        post.ids.map_view() == pre.ids.map_view(),
+        post.entries@ == pre.entries@,
+        spec_pending_wf(post.pending),
+        spec_aside_wf(post.aside@),
+        ({
+            let r0 = spec_rows(pre, held_pre);
+            let r1 = spec_rows(post, held_post);
+            &&& forall|i: int, j: int| 0 <= i < j < r1.len()
+                ==> (#[trigger] r1[i]).row.request != (#[trigger] r1[j]).row.request
+            &&& forall|i: int| 0 <= i < r1.len() ==> r0.contains(#[trigger] r1[i])
+            &&& forall|i: int| 0 <= i < r0.len() ==> r1.contains(#[trigger] r0[i])
+        }),
+    ensures
+        spec_answered(post, held_post),
+{
+    reveal(spec_answered);
+    let r0 = spec_rows(pre, held_pre);
+    let r1 = spec_rows(post, held_post);
+    assert forall|i: int| 0 <= i < r1.len() implies spec_row_reserved(post, #[trigger] r1[i]) by {
+        assert(r0.contains(r1[i]));
+        let j = choose|j: int| 0 <= j < r0.len() && r0[j] == r1[i];
+        assert(spec_row_reserved(pre, r0[j]));
+    };
+    assert forall|k: int| 0 <= k < post.entries@.len() && spec_own_reservation(#[trigger] post.entries@[k])
+        implies exists|i: int| 0 <= i < r1.len() && (#[trigger] r1[i]).row.request == post.entries@[k].unwrap().id by {
+        assert(spec_own_reservation(pre.entries@[k]));
+        let j = choose|j: int| 0 <= j < r0.len() && (#[trigger] r0[j]).row.request == pre.entries@[k].unwrap().id;
+        assert(r1.contains(r0[j]));
+        let i = choose|i: int| 0 <= i < r1.len() && r1[i] == r0[j];
+        assert(r1[i].row.request == post.entries@[k].unwrap().id);
+    };
+}
+
+/// Moving rows between `pending` (prefix) and `held` (suffix) with the same `aside`, `ids`, and
+/// `entries` keeps `spec_answered` (`A + P <-> P + A`).
+pub(crate) proof fn lemma_answered_swap_open_held(
+    pre: Serving,
+    post: Serving,
+    held_pre: Seq<Planned>,
+    held_post: Seq<Planned>,
+)
+    requires
+        spec_answered(pre, held_pre),
+        post.ids.map_view() == pre.ids.map_view(),
+        post.entries@ == pre.entries@,
+        post.aside@ == pre.aside@,
+        spec_pending_wf(post.pending),
+        (pre.pending is None && post.pending is Some && held_post == Seq::<Planned>::empty()
+            && post.pending.unwrap().1@ == held_pre)
+        || (pre.pending is Some && post.pending is None && held_pre == Seq::<Planned>::empty()
+            && held_post == pre.pending.unwrap().1@),
+    ensures
+        spec_answered(post, held_post),
+{
+    reveal(spec_answered);
+    let r0 = spec_rows(pre, held_pre);
+    let r1 = spec_rows(post, held_post);
+    let a = pre.aside@.map_values(|x: (Work, Planned, u32)| x.1);
+    let p = if pre.pending is None { held_pre } else { held_post };
+    assert(post.aside@.map_values(|x: (Work, Planned, u32)| x.1) =~= a);
+    if pre.pending is None {
+        assert(r0 =~= a + p);
+        assert(r1 =~= p + a);
+    } else {
+        assert(r0 =~= p + a);
+        assert(r1 =~= a + p);
+    }
+    assert forall|i: int, j: int| 0 <= i < j < r1.len()
+        implies (#[trigger] r1[i]).row.request != (#[trigger] r1[j]).row.request by {
+        if pre.pending is None {
+            let mi = if i < p.len() { a.len() + i } else { i - p.len() };
+            let mj = if j < p.len() { a.len() + j } else { j - p.len() };
+            assert(r1[i] == r0[mi] && r1[j] == r0[mj] && mi != mj);
+            if mi < mj {
+                assert(r0[mi].row.request != r0[mj].row.request);
+            } else {
+                assert(r0[mj].row.request != r0[mi].row.request);
+            }
+        } else {
+            let mi = if i < a.len() { p.len() + i } else { i - a.len() };
+            let mj = if j < a.len() { p.len() + j } else { j - a.len() };
+            assert(r1[i] == r0[mi] && r1[j] == r0[mj] && mi != mj);
+            if mi < mj {
+                assert(r0[mi].row.request != r0[mj].row.request);
+            } else {
+                assert(r0[mj].row.request != r0[mi].row.request);
+            }
+        }
+    };
+    assert forall|i: int| 0 <= i < r1.len() implies r0.contains(#[trigger] r1[i]) by {
+        if pre.pending is None {
+            let mi = if i < p.len() { a.len() + i } else { i - p.len() };
+            assert(r0[mi] == r1[i]);
+        } else {
+            let mi = if i < a.len() { p.len() + i } else { i - a.len() };
+            assert(r0[mi] == r1[i]);
+        }
+    };
+    assert forall|i: int| 0 <= i < r0.len() implies r1.contains(#[trigger] r0[i]) by {
+        if pre.pending is None {
+            let mi = if i < a.len() { p.len() + i } else { i - a.len() };
+            assert(r1[mi] == r0[i]);
+        } else {
+            let mi = if i < p.len() { a.len() + i } else { i - p.len() };
+            assert(r1[mi] == r0[i]);
+        }
+    };
+    lemma_answered_repack(pre, post, held_pre, held_post);
+}
+
+/// Reserving one unreserved slot `p.row.slot` (`p.row.request`) and appending `p` to `held`
+/// keeps `spec_answered`.
+pub(crate) proof fn lemma_answered_push_held(
+    pre: Serving,
+    post: Serving,
+    held: Seq<Planned>,
+    p: Planned,
+)
+    requires
+        spec_answered(pre, held),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
+        post.ids.map_view() == pre.ids.map_view(),
+        post.entries@.len() == pre.entries@.len(),
+        ({
+            let slot = p.row.slot as int;
+            let id = p.row.request;
+            &&& 0 <= slot < pre.entries@.len()
+            &&& pre.ids.map_view().dom().contains(id)
+            &&& pre.ids.map_view()[id] == slot
+            &&& !spec_own_reservation(pre.entries@[slot])
+            &&& spec_own_reservation(post.entries@[slot])
+            &&& post.entries@[slot].unwrap().id == id
+            &&& forall|s: int| 0 <= s < pre.entries@.len() && s != slot
+                ==> #[trigger] post.entries@[s] == pre.entries@[s]
+        }),
+    ensures
+        spec_answered(post, held.push(p)),
+{
+    reveal(spec_answered);
+    let slot = p.row.slot as int;
+    let id = p.row.request;
+    let r0 = spec_rows(pre, held);
+    let r1 = spec_rows(post, held.push(p));
+    assert(r1 =~= r0.push(p));
+    assert forall|i: int| 0 <= i < r0.len() implies (#[trigger] r0[i]).row.request != id by {
+        assert(spec_row_reserved(pre, r0[i]));
+        if r0[i].row.request == id {
+            assert(r0[i].row.slot == slot);
+            assert(spec_own_reservation(pre.entries@[slot]));
+        }
+    };
+    assert forall|i: int, j: int| 0 <= i < j < r1.len()
+        implies (#[trigger] r1[i]).row.request != (#[trigger] r1[j]).row.request by {
+        if j == r0.len() {
+            assert(r1[i] == r0[i]);
+            assert(r1[j] == p);
+        } else {
+            assert(r1[i] == r0[i] && r1[j] == r0[j]);
+        }
+    };
+    assert forall|i: int| 0 <= i < r1.len() implies spec_row_reserved(post, #[trigger] r1[i]) by {
+        if i < r0.len() {
+            assert(r1[i] == r0[i]);
+            assert(spec_row_reserved(pre, r0[i]));
+            assert(r0[i].row.slot as int != slot);
+            assert(post.entries@[r0[i].row.slot as int] == pre.entries@[r0[i].row.slot as int]);
+        } else {
+            assert(r1[i] == p);
+        }
+    };
+    assert forall|k: int| 0 <= k < post.entries@.len() && spec_own_reservation(#[trigger] post.entries@[k])
+        implies exists|i: int| 0 <= i < r1.len() && (#[trigger] r1[i]).row.request == post.entries@[k].unwrap().id by {
+        if k == slot {
+            assert(r1[r0.len() as int] == p);
+        } else {
+            assert(spec_own_reservation(pre.entries@[k]));
+            let i = choose|i: int| 0 <= i < r0.len() && (#[trigger] r0[i]).row.request == pre.entries@[k].unwrap().id;
+            assert(r1[i] == r0[i]);
+        }
+    };
+}
+
+/// Clearing the own reservation of the head `p` of `held = seq![p] + tail` and popping `p` from
+/// `held` keeps `spec_answered`.
+pub(crate) proof fn lemma_answered_pop_held_front(
+    pre: Serving,
+    post: Serving,
+    p: Planned,
+    tail: Seq<Planned>,
+)
+    requires
+        spec_entries_indexed(pre),
+        spec_answered(pre, seq![p] + tail),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
+        post.ids.map_view() == pre.ids.map_view(),
+        post.entries@.len() == pre.entries@.len(),
+        ({
+            let slot = p.row.slot as int;
+            &&& 0 <= slot < pre.entries@.len()
+            &&& !spec_own_reservation(post.entries@[slot])
+            &&& forall|s: int| 0 <= s < pre.entries@.len() && s != slot
+                ==> #[trigger] post.entries@[s] == pre.entries@[s]
+        }),
+    ensures
+        spec_answered(post, tail),
+{
+    reveal(spec_answered);
+    let slot = p.row.slot as int;
+    let id = p.row.request;
+    let open = match pre.pending {
+        Some(pending) => pending.1@,
+        None => Seq::<Planned>::empty(),
+    };
+    let aside_rows = pre.aside@.map_values(|a: (Work, Planned, u32)| a.1);
+    let prefix = open + aside_rows;
+    let r0 = spec_rows(pre, seq![p] + tail);
+    let r1 = spec_rows(post, tail);
+    assert(r0 =~= prefix + seq![p] + tail);
+    assert(r1 =~= prefix + tail);
+    let pidx = prefix.len() as int;
+    assert(r0[pidx] == p);
+    assert(spec_row_reserved(pre, p));
+    assert forall|i: int, j: int| 0 <= i < j < r1.len()
+        implies (#[trigger] r1[i]).row.request != (#[trigger] r1[j]).row.request by {
+        let mi = if i < pidx { i } else { i + 1 };
+        let mj = if j < pidx { j } else { j + 1 };
+        assert(r1[i] == r0[mi] && r1[j] == r0[mj] && mi < mj);
+    };
+    assert forall|i: int| 0 <= i < r1.len() implies spec_row_reserved(post, #[trigger] r1[i]) by {
+        let mi = if i < pidx { i } else { i + 1 };
+        assert(r1[i] == r0[mi]);
+        assert(spec_row_reserved(pre, r0[mi]));
+        assert(mi != pidx);
+        if mi < pidx {
+            assert(r0[mi].row.request != r0[pidx].row.request);
+        } else {
+            assert(r0[pidx].row.request != r0[mi].row.request);
+        }
+        assert(r0[mi].row.slot as int != slot) by {
+            if r0[mi].row.slot as int == slot {
+                assert(pre.entries@[slot].unwrap().id == r0[mi].row.request);
+                assert(pre.entries@[slot].unwrap().id == id);
+            }
+        };
+        assert(post.entries@[r0[mi].row.slot as int] == pre.entries@[r0[mi].row.slot as int]);
+    };
+    assert forall|k: int| 0 <= k < post.entries@.len() && spec_own_reservation(#[trigger] post.entries@[k])
+        implies exists|i: int| 0 <= i < r1.len() && (#[trigger] r1[i]).row.request == post.entries@[k].unwrap().id by {
+        assert(k != slot);
+        assert(spec_own_reservation(pre.entries@[k]));
+        let mi = choose|mi: int| 0 <= mi < r0.len() && (#[trigger] r0[mi]).row.request == pre.entries@[k].unwrap().id;
+        assert(mi != pidx) by {
+            if mi == pidx {
+                assert(pre.entries@[k] is Some);
+                assert(pre.entries@[k].unwrap().id == id);
+                assert(pre.ids.map_view()[id] == k);
+                assert(pre.ids.map_view()[id] == slot);
+            }
+        };
+        let i = if mi < pidx { mi } else { mi - 1 };
+        assert(r1[i] == r0[mi]);
+    };
+}
+
+/// Clearing the own reservation of `slot` (`id`) and removing all rows of `id` from
+/// `pending`/`aside` keeps `spec_answered`.
+pub(crate) proof fn lemma_answered_drop_one(pre: Serving, post: Serving, slot: int, id: RequestId)
+    requires
+        spec_entries_indexed(pre),
+        spec_answered(pre, Seq::empty()),
+        post.ids.map_view() == pre.ids.map_view(),
+        post.entries@.len() == pre.entries@.len(),
+        0 <= slot < pre.entries@.len(),
+        pre.entries@[slot] is Some,
+        pre.entries@[slot].unwrap().id == id,
+        pre.ids.map_view().dom().contains(id),
+        pre.ids.map_view()[id] == slot,
+        !spec_own_reservation(post.entries@[slot]),
+        forall|s: int| 0 <= s < pre.entries@.len() && s != slot
+            ==> #[trigger] post.entries@[s] == pre.entries@[s],
+        spec_removed_req(spec_rows(pre, Seq::empty()), spec_rows(post, Seq::empty()), id),
+        spec_pending_wf(post.pending),
+        spec_aside_wf(post.aside@),
+    ensures
+        spec_answered(post, Seq::empty()),
+{
+    reveal(spec_answered);
+    let r0 = spec_rows(pre, Seq::empty());
+    let r1 = spec_rows(post, Seq::empty());
+    assert forall|i: int| 0 <= i < r1.len() implies spec_row_reserved(post, #[trigger] r1[i]) by {
+        assert(r0.contains(r1[i]));
+        let j = choose|j: int| 0 <= j < r0.len() && r0[j] == r1[i];
+        assert(spec_row_reserved(pre, r0[j]));
+        assert(r1[i].row.request != id);
+        assert(r1[i].row.slot as int != slot) by {
+            if r1[i].row.slot as int == slot {
+                assert(pre.entries@[slot].unwrap().id == r1[i].row.request);
+            }
+        };
+        assert(post.entries@[r1[i].row.slot as int] == pre.entries@[r1[i].row.slot as int]);
+    };
+    assert forall|k: int| 0 <= k < post.entries@.len() && spec_own_reservation(#[trigger] post.entries@[k])
+        implies exists|i: int| 0 <= i < r1.len() && (#[trigger] r1[i]).row.request == post.entries@[k].unwrap().id by {
+        assert(k != slot);
+        assert(spec_own_reservation(pre.entries@[k]));
+        let j = choose|j: int| 0 <= j < r0.len() && (#[trigger] r0[j]).row.request == pre.entries@[k].unwrap().id;
+        assert(r0[j].row.request != id) by {
+            if r0[j].row.request == id {
+                assert(pre.entries@[k] is Some);
+                assert(pre.entries@[k].unwrap().id == id);
+                assert(pre.ids.map_view()[id] == k);
+                assert(pre.ids.map_view()[id] == slot);
+            }
+        };
+        assert(r1.contains(r0[j]));
+        let i = choose|i: int| 0 <= i < r1.len() && r1[i] == r0[j];
+        assert(r1[i].row.request == post.entries@[k].unwrap().id);
     };
 }
 

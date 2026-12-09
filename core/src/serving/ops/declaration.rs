@@ -180,10 +180,13 @@ pub(super) proof fn lemma_replaced(pre: Serving, replaced: Contexts, post: Servi
         post.scheduler == pre.scheduler,
         post.entries@ == pre.entries@,
         post.ids == pre.ids,
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
     ensures
         post.spec_inv(),
 {
     reveal(spec_replace);
+    lemma_same_answers(pre, post, Seq::empty());
     assert forall|s: int| 0 <= s < post.entries@.len() implies #[trigger] post.spec_link(s, spec_lag(Set::empty(), s)) by {
         assert(pre.spec_link(s, spec_lag(Set::empty(), s)));
         let c0 = pre.contexts.reqs@[s];
