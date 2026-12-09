@@ -5,8 +5,8 @@
 use std::ops::Range;
 
 use layers::nn::{
-    Columns, ExpertShape, GatedDeltaMoeLayer, GatedDeltaNet, HyperConnection, IndexedMoeLayer,
-    IndexedShape, Linear, Moe, PleLayer, Rotary, Routing, RowLinear, SparseMoe, StreamShape,
+    Columns, GatedDeltaMoeLayer, GatedDeltaNet, HyperConnection, IndexedMoeLayer, Linear, Moe,
+    PleLayer, Rotary, RowLinear, SparseMoe, SparseMoeConfig,
 };
 use layers::prelude::*;
 use layers::quantization::Quantization;
@@ -74,7 +74,11 @@ impl DecoderLayer {
     ) -> Result<Self> {
         let stacked = block.is_empty();
         let eps = config.rms_norm_eps;
-        let shape = (config.hidden_size, config.hc_count, config.hc_lowrank);
+        let shape = (
+            config.hidden_size,
+            config.hyper.hc_count,
+            config.hyper.hc_lowrank,
+        );
 
         let mixer = match kind {
             LayerType::FullAttention => Mixer::Attention(Box::new(Attention::new(
@@ -92,7 +96,14 @@ impl DecoderLayer {
                 mesh,
             )?)),
         };
-        let mlp = sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?;
+        let mlp = sparse_moe(
+            config.hidden_size,
+            &config.moe,
+            weights.at("mlp"),
+            quantization,
+            mesh,
+            block,
+        )?;
         let fused = match (stacked, mlp.nvfp4_stacks()) {
             (false, Some(routed)) => fused(config, weights.clone(), kind, routed, mesh)?,
             _ => None,
@@ -125,8 +136,8 @@ impl DecoderLayer {
             mlp,
             fused,
             ordinal,
-            streams: config.hc_count,
-            mrope_axes: config.mrope_axes(),
+            streams: config.hyper.hc_count,
+            mrope_axes: config.rope_parameters.mrope_axes(),
         })
     }
 
@@ -274,17 +285,8 @@ fn fused(
     routed: layers::nn::Nvfp4Stacks<'_>,
     mesh: &DeviceMesh,
 ) -> Result<Option<Fused>> {
-    let streams = StreamShape {
-        streams: config.hc_count,
-        hidden: config.hidden_size,
-        rank: config.hc_lowrank,
-    };
-    let experts = ExpertShape {
-        experts: config.num_experts,
-        top: config.num_experts_per_tok,
-        width: config.moe_intermediate_size,
-        shared: config.shared_expert_intermediate_size,
-    };
+    let streams = config.hyper.stream_shape(config.hidden_size);
+    let experts = config.moe.expert_shape();
     Ok(match kind {
         LayerType::LinearAttention => {
             let delta = config.gated_delta(weights.dtype());
@@ -296,16 +298,9 @@ fn fused(
             }
         }
         LayerType::FullAttention => {
-            let attention = IndexedShape {
-                heads: config.num_attention_heads,
-                kv_heads: config.num_key_value_heads,
-                head_dim: config.head_dim,
-                index_heads: config.indexer_n_heads,
-                index_dim: config.indexer_head_dim,
-                ratio: config.indexer_compress_ratio,
-                budget: config.indexer_budget,
-                capacity: config.ring_capacity(),
-            };
+            let attention = config
+                .indexer
+                .shape(config.attention, config.indexer.ring_capacity());
             let eps = config.rms_norm_eps;
             match IndexedMoeLayer::serves(streams, attention, experts, eps, mesh)? {
                 true => Some(Fused::Indexed(Box::new(IndexedMoeLayer::new(
@@ -326,13 +321,17 @@ fn fused(
 /// ([`DeviceMesh::expert_tensor`]); the shared expert is split as a dense layer is, over the
 /// whole tensor group.
 fn sparse_moe(
-    config: &TextConfig,
+    hidden_size: usize,
+    config: &SparseMoeConfig,
     weights: Weights<'_>,
     quantization: &Quantization,
     mesh: &DeviceMesh,
     block: String,
 ) -> Result<SparseMoe> {
-    let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
+    let (experts, intermediate) = (
+        config.routed.num_experts,
+        config.routed.moe_intermediate_size,
+    );
     let width = mesh.expert_tensor();
     if !experts.is_multiple_of(mesh.experts.parts as usize)
         || !intermediate.is_multiple_of(width.parts as usize)
@@ -343,29 +342,17 @@ fn sparse_moe(
         )));
     }
 
-    let routing = Routing {
-        experts,
-        top: config.num_experts_per_tok,
-        // The router's weights are the softmax over the selected logits.
-        renormalize: true,
-        // The block routes one row of the hidden width a token, read through the layer's
-        // hyper-connection: not the forward's streams, which are `hc_count` times as wide.
-        hidden: config.hidden_size,
-        block,
-    };
+    // The router's weights are the softmax over the selected logits; the block routes one row of
+    // `hidden_size` a token, read through the layer's hyper-connection.
+    let routing = config.routed.routing(hidden_size, true, block);
     let columns = width.range(intermediate);
     let held = routing.held(mesh, columns.len())?;
     // The decoder stack's experts are stored one module an expert (NVFP4); the drafter's as
     // Hugging Face's two BF16 stacks.
     let stacks = weights.at("experts");
     let stacks = match stacks.at("gate_up_proj").holds()? {
-        true => held.stacked(&stacks, (config.hidden_size, intermediate), &columns)?,
-        false => held.modules(
-            &stacks,
-            quantization,
-            (experts, config.hidden_size),
-            &columns,
-        )?,
+        true => held.stacked(&stacks, (hidden_size, intermediate), &columns)?,
+        false => held.modules(&stacks, quantization, (experts, hidden_size), &columns)?,
     };
     // Fuse the MoE router (`[experts, hidden]`), shared-expert gate padded to 8 rows (keeping `N`
     // and every strided output slice 16-byte aligned for Blackwell `tcgen05` GEMM, `topk_softmax`,
@@ -380,7 +367,7 @@ fn sparse_moe(
     let shared_weights = weights.at("shared_expert");
     let fused_in = Linear::concat(
         quantization,
-        config.hidden_size,
+        hidden_size,
         &[
             (weights.at("gate"), std::slice::from_ref(&gate_run)),
             (
@@ -395,7 +382,7 @@ fn sparse_moe(
         shared_weights.at("down_proj"),
         quantization,
         config.shared_expert_intermediate_size,
-        config.hidden_size,
+        hidden_size,
         mesh.tensor,
     )?;
 

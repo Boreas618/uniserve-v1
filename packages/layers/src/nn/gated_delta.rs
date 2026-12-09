@@ -59,6 +59,41 @@ impl LayerType {
     }
 }
 
+/// Hugging Face checkpoint fields for gated delta linear-attention layers, normalized into
+/// [`GatedDeltaConfig`] once at model open time.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct LinearAttentionConfig {
+    pub linear_num_key_heads: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_value_head_dim: usize,
+    pub linear_conv_kernel_dim: usize,
+    /// Optional output gate mode (`"sigmoid"` or `"silu"`; SiLU when omitted).
+    #[serde(default)]
+    pub output_gate_type: Option<String>,
+    /// Optional state matrix dtype (`mamba_ssm_dtype`, e.g. `"float32"`).
+    #[serde(default, deserialize_with = "state_dtype")]
+    pub mamba_ssm_dtype: Option<DType>,
+}
+
+impl LinearAttentionConfig {
+    /// Resolves the numerical [`GatedDeltaConfig`] over activations of `activations`.
+    #[must_use]
+    pub fn gated_delta(&self, eps: f32, axes: usize, activations: DType) -> GatedDeltaConfig {
+        GatedDeltaConfig {
+            key_heads: self.linear_num_key_heads,
+            key_dim: self.linear_key_head_dim,
+            value_heads: self.linear_num_value_heads,
+            value_dim: self.linear_value_head_dim,
+            width: self.linear_conv_kernel_dim,
+            eps,
+            sigmoid_gate: self.output_gate_type.as_deref() == Some("sigmoid"),
+            axes,
+            state: self.mamba_ssm_dtype.unwrap_or(activations),
+        }
+    }
+}
+
 /// Shape and numerics of a gated delta network.
 #[derive(Clone, Copy, Debug)]
 pub struct GatedDeltaConfig {
@@ -318,7 +353,48 @@ impl GatedDeltaNet {
 
 #[cfg(test)]
 mod tests {
-    use super::LayerType;
+    use hlse::tensor::DType;
+
+    use super::{LayerType, LinearAttentionConfig};
+
+    #[test]
+    fn linear_attention_config_resolves_defaults_and_rejects_unknown_state_dtype() {
+        let minimal: LinearAttentionConfig = serde_json::from_value(serde_json::json!({
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4
+        }))
+        .unwrap();
+        let gd = minimal.gated_delta(1e-6, 0, DType::Bf16);
+        assert!(!gd.sigmoid_gate);
+        assert_eq!(gd.state, DType::Bf16);
+
+        let explicit: LinearAttentionConfig = serde_json::from_value(serde_json::json!({
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "output_gate_type": "sigmoid",
+            "mamba_ssm_dtype": "float32"
+        }))
+        .unwrap();
+        let gd = explicit.gated_delta(1e-6, 1, DType::Bf16);
+        assert!(gd.sigmoid_gate);
+        assert_eq!(gd.state, DType::F32);
+
+        let bad = serde_json::from_value::<LinearAttentionConfig>(serde_json::json!({
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "mamba_ssm_dtype": "float8_e4m3fn"
+        }));
+        assert!(bad.is_err());
+    }
 
     #[test]
     fn hybrid_layer_types_validate_count_and_assign_ordinals() {

@@ -164,10 +164,12 @@ impl Model for Qwen36 {
             &config.quantization,
         )?
         .with_images(ImageRules::open(checkpoint)?)?;
-        let rope = text.rope_parameters.rotary(text.head_dim)?;
+        let rope = text.rope_parameters.rotary(text.attention.head_dim)?;
         let drafts = checkpoint.drafts();
-        let draft_kv = (text.mtp_num_hidden_layers > 0)
-            .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype));
+        let draft_kv = text
+            .mtp
+            .enabled()
+            .then(|| (text.kv_heads(mesh), text.attention.head_dim, text.dtype));
         let mtp = if drafts > 0 {
             Some(Mtp::open(&config, checkpoint, mesh, drafts)?)
         } else {

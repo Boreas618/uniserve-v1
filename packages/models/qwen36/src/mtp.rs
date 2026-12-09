@@ -40,12 +40,7 @@ impl Mtp {
         drafts: usize,
     ) -> Result<Self> {
         let text = &config.text_config;
-        if text.mtp_num_hidden_layers != 1 {
-            return Err(Error::new(format!(
-                "Qwen3.6 MTP expects 1 multi-token-prediction layer, checkpoint declares {}",
-                text.mtp_num_hidden_layers
-            )));
-        }
+        text.mtp.expect_layers("Qwen3.6", 1)?;
         let dtype = text.dtype;
         let mtp = checkpoint.weights(dtype).at("mtp");
         let eps = text.rms_norm_eps;

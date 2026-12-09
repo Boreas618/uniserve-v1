@@ -35,11 +35,9 @@ use std::ops::Range;
 
 use hlse::checkpoint::Selection;
 use hlse::compute::{self, Arg, File, Grid, Source, Value, collective};
-use layers::nn::{ChosenRoutes, RmsNorm};
+use layers::nn::{ChosenRoutes, RmsNorm, SparseMoeConfig};
 use layers::prelude::*;
 use layers::quantization::{Quantization, Scheme};
-
-use crate::config::TextConfig;
 
 const NRANKS: u32 = 4;
 const HIDDEN: usize = 2048;
@@ -113,7 +111,8 @@ impl RouteLin {
     /// Returns `Ok(None)` cleanly whenever the layer shape, TP degree, norm kind, or quantization
     /// scheme falls outside the exact dense BF16 TP4 contract.
     pub(crate) fn try_open(
-        config: &TextConfig,
+        hidden_size: usize,
+        moe: &SparseMoeConfig,
         mlp: Weights<'_>,
         quantization: &Quantization,
         mesh: &DeviceMesh,
@@ -122,9 +121,9 @@ impl RouteLin {
     ) -> Result<Option<Self>> {
         if !compute::properties().is_ok_and(|properties| properties.capability >= (9, 0))
             || mesh.tensor.parts != NRANKS
-            || config.hidden_size != HIDDEN
-            || config.num_experts != EXPERTS
-            || config.shared_expert_intermediate_size != SHARED_INTERMEDIATE
+            || hidden_size != HIDDEN
+            || moe.routed.num_experts != EXPERTS
+            || moe.shared_expert_intermediate_size != SHARED_INTERMEDIATE
             || mlp.dtype() != DType::Bf16
             || !post_attention_layernorm.is_centred()
             || post_attention_layernorm.weight().dtype() != DType::Bf16

@@ -4,8 +4,8 @@ use hlse::checkpoint::DRAFTER;
 use hlse::progress::Rule;
 use layers::nn::dspark::{self, Drafter};
 use layers::nn::{
-    Attention, Embedding, Head, Heads, Linear, Moe, Partial, Rotary, Rotation, Routing, RowLinear,
-    Scoring, StackedNames, UngatedMlp, attention_context, distribution, sample,
+    Attention, Embedding, Head, Linear, Moe, Partial, Rotary, Rotation, RowLinear, Scoring,
+    StackedNames, UngatedMlp, attention_context, distribution, sample,
 };
 use layers::ops::{
     Accept, AcceptArgs, AllReduceGatedResidualNorm, AllReduceGatedResidualNormArgs,
@@ -116,14 +116,10 @@ struct DecoderLayer {
 /// expert-parallel tensor group or a rank of no split holds them; each route's output
 /// normalized by its expert's own norm before the routes' sum.
 fn experts(config: &Config, weights: &Weights<'_>, mesh: &DeviceMesh, layer: usize) -> Result<Moe> {
-    let (hidden, width) = (config.hidden_size, config.moe_intermediate_size);
-    let routing = Routing {
-        experts: config.num_experts,
-        top: config.num_experts_per_tok,
-        renormalize: true,
-        hidden,
-        block: format!("layers.{layer}.feed_forward"),
-    };
+    let moe = &config.moe;
+    let routed = moe.sparse.routed;
+    let (hidden, width) = (config.hidden_size, routed.moe_intermediate_size);
+    let routing = routed.routing(hidden, true, format!("layers.{layer}.feed_forward"));
     let columns = mesh.expert_tensor().range(width);
     let held = routing.held(mesh, columns.len())?;
     let stacks = held.stacked_mxfp4(
@@ -143,12 +139,12 @@ fn experts(config: &Config, weights: &Weights<'_>, mesh: &DeviceMesh, layer: usi
         .at("scale")
         .with_dtype(DType::F32);
     let norms = held.rows(&table, hidden)?;
-    let bias = vector(weights.at("router_bias"), config.num_experts)?;
+    let bias = vector(weights.at("router_bias"), routed.num_experts)?;
 
     Moe::new(stacks, routing, &held, mesh)?
         .scoring(Scoring::Sigmoid {
             bias,
-            scale: config.moe_routed_scaling_factor,
+            scale: moe.moe_routed_scaling_factor,
             rounded: true,
         })
         .activation(activation::RELU2)
@@ -168,13 +164,8 @@ impl DecoderLayer {
             1 => Parallel::None,
             _ => Parallel::Column(tensor),
         };
-        let heads = Heads {
-            heads: config.num_attention_heads,
-            kv_heads: config.num_key_value_heads,
-            head_dim: config.head_dim,
-            max_kv_len: config.max_position_embeddings,
-        };
-        let local = config.is_local(layer);
+        let heads = config.attention.heads.heads(config.max_position_embeddings);
+        let local = config.attention.is_local(layer);
         let attention = Attention::fused(
             weights.at("attention"),
             ("wqkv", "wo"),
@@ -187,28 +178,25 @@ impl DecoderLayer {
         let attention = match local {
             true => attention
                 .rotation(Rotation::Pairs)
-                .window(config.local_attention_window),
+                .window(config.attention.local_attention_window),
             false => attention
                 .rotation(Rotation::None)
-                .scaled(config.global_attention_scale),
+                .scaled(config.attention.global_attention_scale),
         };
 
         let ffn = weights.at("feed_forward");
-        let feed_forward = match config.routes(layer) {
+        let feed_forward = match config.moe.routes(layer) {
             false => FeedForward::Dense(Box::new(UngatedMlp::of_modules(
                 (ffn.at("up"), ffn.at("down")),
                 &Quantization::DENSE,
-                (hidden, config.first_dense_intermediate_size),
+                (hidden, config.moe.first_dense_intermediate_size),
                 parallel,
             )?)),
             true => {
-                let shared = config.shared_intermediate_size;
-                let router = Linear::transposed(
-                    ffn.at("gate_kernel"),
-                    hidden,
-                    config.num_experts,
-                    Parallel::None,
-                )?;
+                let shared = config.moe.sparse.shared_expert_intermediate_size;
+                let num_experts = config.moe.sparse.routed.num_experts;
+                let router =
+                    Linear::transposed(ffn.at("gate_kernel"), hidden, num_experts, Parallel::None)?;
                 let shared_up =
                     Linear::transposed(ffn.at("shared_up_proj"), hidden, shared, parallel)?;
                 let router_w = router
@@ -229,7 +217,7 @@ impl DecoderLayer {
                         tensor,
                     )?,
                     shared_norm: vector(ffn.at("shared_expert_output_norm").at("scale"), hidden)?,
-                    num_experts: config.num_experts,
+                    num_experts,
                     shared_local,
                     experts: experts(config, &ffn, mesh, layer)?,
                 }))
@@ -335,7 +323,7 @@ impl Model for Ergo {
         let mut counts = [0_usize; 2];
         let layers = (0..config.num_hidden_layers)
             .map(|layer| {
-                let class = usize::from(!config.is_local(layer));
+                let class = usize::from(!config.attention.is_local(layer));
                 let slot = counts[class];
                 counts[class] += 1;
                 DecoderLayer::new(&config, weights.at("layers").at(layer), mesh, (layer, slot))
@@ -357,7 +345,7 @@ impl Model for Ergo {
 
         // A sliding-window layer's context keeps its window behind a step's first query, and a
         // verification's queries reach `drafts` positions past it.
-        let window = config.local_attention_window + drafts;
+        let window = config.attention.local_attention_window + drafts;
         Ok(Self {
             embed_tokens: Embedding::vocab_parallel(
                 weights.at("tok_embeddings").with_dtype(DType::F32),
@@ -375,11 +363,11 @@ impl Model for Ergo {
                 mesh.tensor,
             )?
             .fp32(),
-            rotary: Rotary::new(config.rope_theta, config.head_dim)?,
+            rotary: Rotary::new(config.attention.rope_theta, config.attention.heads.head_dim)?,
             eps: config.rms_norm_eps,
             kv: (
-                Slice::of(mesh.tensor, config.num_key_value_heads),
-                config.head_dim,
+                Slice::of(mesh.tensor, config.attention.heads.num_key_value_heads),
+                config.attention.heads.head_dim,
                 [(counts[0], window), (counts[1], 0)],
             ),
             drafter: drafter.map(|drafter| (drafter, mesh.tensor)),

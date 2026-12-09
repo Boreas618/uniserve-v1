@@ -19,6 +19,7 @@ use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::context;
 use hlse::model::Proposal;
 use hlse::progress::Rule;
+use serde::Deserialize;
 
 use crate::nn::attention_context;
 use crate::ops::{Accept, AcceptArgs, DEFAULT_SPAN, IndexSelect, IndexSelectArgs, KEYS};
@@ -31,6 +32,33 @@ const MTP_STEP_CUDA: Source = Source::Cuda {
     ],
     module: "build",
 };
+
+/// Multi-token prediction (MTP) drafter layer count declared by a checkpoint
+/// (`mtp_num_hidden_layers`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct MtpConfig {
+    #[serde(default)]
+    pub mtp_num_hidden_layers: usize,
+}
+
+impl MtpConfig {
+    /// Whether the checkpoint carries at least one MTP drafter layer.
+    #[must_use]
+    pub const fn enabled(self) -> bool {
+        self.mtp_num_hidden_layers > 0
+    }
+
+    /// Validates that the checkpoint declares exactly `expected` drafter layers for `model`.
+    pub fn expect_layers(self, model: &str, expected: usize) -> Result<()> {
+        if self.mtp_num_hidden_layers != expected {
+            return Err(Error::new(format!(
+                "{model}'s drafter is {expected} layer(s), and the checkpoint declares {}",
+                self.mtp_num_hidden_layers
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Where one pass of the drafter writes and reads its draft cache.
 ///
@@ -554,5 +582,18 @@ mod tests {
             err.to_string().contains("exceeding configured capacity 3"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn mtp_config_defaults_disabled_and_validates_expected_layers() {
+        let absent: MtpConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!absent.enabled());
+        assert!(absent.expect_layers("Qwen3.6", 1).is_err());
+
+        let single: MtpConfig =
+            serde_json::from_value(serde_json::json!({"mtp_num_hidden_layers": 1})).unwrap();
+        assert!(single.enabled());
+        single.expect_layers("Qwen3.6", 1).unwrap();
+        assert!(single.expect_layers("Qwen3.6", 2).is_err());
     }
 }

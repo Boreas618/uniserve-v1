@@ -3,7 +3,7 @@
 //! into the residual stream. The decoder stack and the multi-token-prediction drafter compose
 //! the same layer.
 
-use layers::nn::{GatedDeltaNet, Heads, Partial, RmsNorm, SparseMoe};
+use layers::nn::{GatedDeltaNet, Partial, RmsNorm, SparseMoe};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 
@@ -52,12 +52,7 @@ impl DecoderLayer {
                 quantization,
                 config.hidden_size,
                 mesh,
-                Heads {
-                    heads: config.num_attention_heads,
-                    kv_heads: config.num_key_value_heads,
-                    head_dim: config.head_dim,
-                    max_kv_len: config.max_position_embeddings,
-                },
+                config.attention.heads(config.max_position_embeddings),
                 eps,
             )?),
             LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
@@ -79,7 +74,8 @@ impl DecoderLayer {
             Mixer::Linear(network) => network.out_proj_weight(),
         };
         let route_lin = RouteLin::try_open(
-            config,
+            config.hidden_size,
+            &config.moe,
             weights.at("mlp"),
             quantization,
             mesh,
@@ -95,7 +91,14 @@ impl DecoderLayer {
             )?,
             mixer,
             post_attention_layernorm,
-            mlp: sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?,
+            mlp: sparse_moe(
+                config.hidden_size,
+                &config.moe,
+                weights.at("mlp"),
+                quantization,
+                mesh,
+                block,
+            )?,
             route_lin,
             ordinal,
         })

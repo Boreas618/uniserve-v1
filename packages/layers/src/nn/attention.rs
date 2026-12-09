@@ -10,6 +10,7 @@ use hlse::context::{Context, Slice};
 use hlse::kernel::call;
 use hlse::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
 use hlse::tensor::{DType, Tensor};
+use serde::Deserialize;
 
 use super::linear::{Linear, Partial, RowLinear, split_of};
 use super::norm::RmsNorm;
@@ -18,6 +19,49 @@ use crate::ops::{
     concat,
 };
 use crate::quantization::{Quantization, Scheme};
+
+/// Shared grouped-query attention dimensions (`num_attention_heads`, `num_key_value_heads`,
+/// `head_dim`), deserialized directly from Hugging Face model configurations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct AttentionConfig {
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+}
+
+impl AttentionConfig {
+    /// Whole-rank [`Heads`] bound to `max_kv_len`.
+    #[must_use]
+    pub const fn heads(self, max_kv_len: usize) -> Heads {
+        Heads {
+            heads: self.num_attention_heads,
+            kv_heads: self.num_key_value_heads,
+            head_dim: self.head_dim,
+            max_kv_len,
+        }
+    }
+
+    /// Number of key/value heads held by a rank under `split` ([`kv_split`]).
+    pub fn kv_heads(self, split: Split) -> Result<usize> {
+        Ok(self.num_key_value_heads
+            / kv_split(split, self.num_attention_heads, self.num_key_value_heads)?.parts as usize)
+    }
+
+    /// Key/value head slice held by a rank under `split`, or an empty slice when the split is
+    /// invalid (for context declaration before layer construction refuses it).
+    #[must_use]
+    pub fn kv_slice_or_empty(self, split: Split) -> Slice {
+        let total = self.num_key_value_heads;
+        kv_split(split, self.num_attention_heads, total).map_or(
+            Slice {
+                extent: total,
+                start: 0,
+                count: 0,
+            },
+            |kv| Slice::of(kv, total),
+        )
+    }
+}
 
 /// Attention head dimensions and KV context bound.
 #[derive(Clone, Copy, Debug)]
@@ -999,5 +1043,35 @@ mod tests {
                 assert!(model.kv_slice(split).is_err(), "{parts} ranks");
             }
         }
+    }
+
+    #[test]
+    fn attention_config_deserializes_hf_fields_and_computes_kv_slices() {
+        let config: AttentionConfig = serde_json::from_value(serde_json::json!({
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 128
+        }))
+        .unwrap();
+        let heads = config.heads(8192);
+        assert_eq!(
+            (
+                heads.heads,
+                heads.kv_heads,
+                heads.head_dim,
+                heads.max_kv_len
+            ),
+            (16, 4, 128, 8192)
+        );
+        assert_eq!(config.kv_heads(rank(2, 0)).unwrap(), 2);
+        assert_eq!(
+            config.kv_slice_or_empty(rank(2, 1)),
+            Slice {
+                extent: 4,
+                start: 2,
+                count: 2
+            }
+        );
+        assert_eq!(config.kv_slice_or_empty(rank(6, 0)).count, 0);
     }
 }
