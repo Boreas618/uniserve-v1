@@ -455,7 +455,7 @@ impl Table {
     /// Marks stale every series of the metric `name` whose labels `matches` admits and whose
     /// latest write is earlier than `before` (nanoseconds since the Unix epoch), in every
     /// revision: each loses its current value, which the Prometheus exposition reads
-    /// ([`Self::prometheus_rows`]), until it is written again, and keeps its buckets, which
+    /// (`Store::prometheus_snapshot_json`), until it is written again, and keeps its buckets, which
     /// queries of its history read. A Prometheus server marks a series stale the same way when
     /// the target that exposed it no longer does (a staleness marker).
     pub(crate) fn mark_stale(
@@ -588,6 +588,29 @@ impl Table {
         }
     }
 
+    /// The highest revision currently present in the table (`0` when empty).
+    pub(crate) fn latest_revision(&self) -> u64 {
+        self.latest_revision
+    }
+
+    /// Running totals still present in the table for `revision`, keyed by `(name, labels)`.
+    /// Used after [`Self::forget`] to reconcile the lock-free live projection with remaining
+    /// buckets.
+    pub(crate) fn revision_totals(
+        &self,
+        revision: u64,
+    ) -> HashMap<(String, Labels), Option<Bucket>> {
+        let mut totals = HashMap::new();
+        for (name, metric) in &self.metrics {
+            for (labels, revisions) in &metric.series {
+                if let Some(data) = revisions.get(&revision) {
+                    totals.insert((name.clone(), labels.clone()), data.total.clone());
+                }
+            }
+        }
+        totals
+    }
+
     /// The instrument of a metric name, if it has been written.
     pub(crate) fn instrument(&self, name: &str) -> Option<Instrument> {
         self.metrics.get(name).map(|metric| metric.instrument)
@@ -628,64 +651,6 @@ impl Table {
             None => {
                 for entry in self.metrics.values() {
                     each(entry);
-                }
-            }
-        }
-    }
-
-    /// Visits one already-folded bucket per `(name, labels)` series across all
-    /// held revisions, matching `telemetry::prometheus::exposition` in O(series)
-    /// time without scanning historical time buckets.
-    ///
-    /// Omits `hlse_expert_tokens_total`: on MoE models (e.g. 40 layers x 256 experts =
-    /// 10,240 series) that per-expert routing counter is a high-cardinality SQL profiling
-    /// series (queried through `/admin/query` over the `stats` table, `docs/admin.md`),
-    /// not a low-cardinality Prometheus scrape metric.
-    pub(crate) fn prometheus_rows<'a>(
-        &'a self,
-        mut visit: impl FnMut(&'a str, Instrument, &'a Labels, u64, &Bucket),
-    ) {
-        let latest_revision = self.latest_revision;
-
-        for (name, entry) in &self.metrics {
-            if name == "hlse_expert_tokens_total" {
-                continue;
-            }
-            // High-cardinality per-kernel profiling histograms (`kernel_seconds`, 30+ kernels x
-            // 60 buckets) are exported on `/metrics` only while recorded on the active revision;
-            // once a latency probe is detached, stale probe revisions stop inflating `/metrics`.
-            let active_revision_only = name == "kernel_seconds";
-            let instrument = entry.instrument;
-            for (labels, revisions) in &entry.series {
-                if active_revision_only && !revisions.contains_key(&latest_revision) {
-                    continue;
-                }
-                let mut combined: Option<(u64, Bucket)> = None;
-                for (&revision, data) in revisions {
-                    if active_revision_only && revision != latest_revision {
-                        continue;
-                    }
-                    let Some(total) = &data.total else {
-                        continue;
-                    };
-                    match &mut combined {
-                        None => combined = Some((revision, total.clone())),
-                        Some((best_rev, acc)) => {
-                            if instrument == Instrument::Gauge {
-                                if (total.start, revision) >= (acc.start, *best_rev) {
-                                    *best_rev = revision;
-                                    *acc = total.clone();
-                                }
-                            } else {
-                                *best_rev = (*best_rev).max(revision);
-                                acc.start = acc.start.max(total.start);
-                                acc.value.fold(&total.value, instrument);
-                            }
-                        }
-                    }
-                }
-                if let Some((revision, bucket)) = combined {
-                    visit(name.as_str(), instrument, labels, revision, &bucket);
                 }
             }
         }

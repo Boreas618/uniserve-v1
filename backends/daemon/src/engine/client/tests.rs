@@ -520,6 +520,73 @@ async fn an_engines_sink_is_told_last_that_the_engine_ended() {
     assert!(!client.is_serving());
 }
 
+/// A local engine's `State` announcement carrying scheduler `AtomicPage` descriptors over
+/// `SCM_RIGHTS` hands mapped shared atomic pages to the stats sink so the daemon observes live
+/// counter updates with zero IPC round trips.
+#[tokio::test]
+async fn state_announcement_transfers_live_atomic_pages_over_unix_socket() {
+    use proto::report::live;
+    use service::AtomicPage;
+    use std::sync::atomic::Ordering;
+
+    let supervision = Supervision::serve(|_| Ok(()));
+    let (pages_tx, pages_rx) = std::sync::mpsc::channel();
+    let pages_tx = Mutex::new(pages_tx);
+    let (daemon, engine) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = Connection::new(daemon).unwrap();
+    let writer = reader.writer().unwrap();
+    let _client = EngineClient::new(
+        reader,
+        writer,
+        1,
+        engine_info(),
+        EngineState::Starting,
+        Box::new(move |report| {
+            if let Stats::LivePages(pages) = report {
+                let _ = lock(&pages_tx).send(pages);
+            }
+        }),
+        supervised(7, &supervision),
+    )
+    .unwrap();
+
+    let engine_page = AtomicPage::create(live::SLOTS).unwrap();
+    let fd = engine_page.descriptor().unwrap();
+    let mut link = Connection::new(engine).unwrap();
+    let frame = wire::FromEngine {
+        kind: Some(from_engine::Kind::State(wire::State {
+            state: wire::EngineState::Serving as i32,
+            info: Some(wire::EngineInfo {
+                limits: Some(wire::GenerationLimits::default()),
+                schedulers: 1,
+                capacity: Some(wire::BatchCapacity::default()),
+                segments: Vec::new(),
+                prefix_seeds: Vec::new(),
+                stats_period_ms: 1000,
+            }),
+            error: String::new(),
+        })),
+    };
+    link.send_with(&frame, &[fd]).unwrap();
+    link.flush().unwrap();
+
+    let received = pages_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("daemon stats sink must receive LivePages");
+    assert_eq!(received.len(), 1);
+
+    engine_page.fetch_add(live::GENERATION_TOKENS, 77, Ordering::Release);
+    engine_page.store(live::NUM_RUNNING_REQS, 5, Ordering::Release);
+    assert_eq!(
+        received[0].load(live::GENERATION_TOKENS, Ordering::Acquire),
+        77
+    );
+    assert_eq!(
+        received[0].load(live::NUM_RUNNING_REQS, Ordering::Acquire),
+        5
+    );
+}
+
 /// Recording the engine's reports of itself never holds back a request's events: a step the
 /// engine writes after a report reaches the request's stream while the statistics sink is
 /// still recording that report.

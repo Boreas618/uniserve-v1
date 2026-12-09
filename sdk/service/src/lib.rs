@@ -77,7 +77,7 @@ pub use directories::{
     cache_directory, data_directory, deployment, keep_kernel_source, kernel_source, source_copies,
 };
 pub use endpoint::{Endpoint, EndpointError};
-pub use mapping::Mapping;
+pub use mapping::{AtomicPage, Mapping};
 pub use os::{
     Lifeline, ReadFile, SignalWatch, UnixSocket, dup_fd_cloexec, get_nofile_limit,
     host_interface_addrs, memfd, mkfifo, ofd_is_locked, ofd_try_lock, ofd_unlock, peak_rss_bytes,

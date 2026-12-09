@@ -379,6 +379,9 @@ pub enum Stats {
         /// One entry per checker the process runs.
         checked: Vec<wire::Conformance>,
     },
+    /// Shared-memory lock-free atomic counter pages attached by a local engine's schedulers,
+    /// in scheduler index order (`0..schedulers`).
+    LivePages(Vec<std::sync::Arc<service::AtomicPage>>),
     /// The engine's request link ended, and every request it carried was answered: the engine
     /// reports nothing more, and what it reported no longer stands. The last report a sink
     /// receives.

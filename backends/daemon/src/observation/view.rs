@@ -242,7 +242,7 @@ fn labelled(labels: &super::Labels) -> String {
 ///
 /// Counters add and histograms merge across every selected series (label sets and revisions).
 /// Gauges collapse across revisions of the same label set by keeping the latest
-/// `(bucket.start, revision)` per bucket and overall (matching `Table::prometheus_rows`), then
+/// `(bucket.start, revision)` per bucket and overall (matching Prometheus exposition), then
 /// add across distinct label sets.
 struct Fold<'a> {
     window: Window,

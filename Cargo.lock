@@ -994,9 +994,11 @@ name = "daemon"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "builder",
  "bytes",
  "clap",
+ "crossbeam-channel",
  "download",
  "futures",
  "hlse",
