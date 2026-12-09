@@ -20,6 +20,7 @@
 
 use vstd::prelude::*;
 
+use super::invariants::DueSet;
 use super::{Held, Hold, Page};
 
 #[cfg(verus_keep_ghost)]
@@ -806,9 +807,57 @@ impl Extents {
         };
     }
 
+    /// Up to `limit` held ranges starting at the first range with `offset >= cursor`, in offset
+    /// order, in `O(log n + limit)` time. Returns `(batch, has_more, next_cursor)` where
+    /// `has_more` is true iff another range follows `batch` and `next_cursor` is that next
+    /// range's offset.
+    pub(crate) fn held_from_bounded(&self, cursor: u64, limit: usize) -> (res: (Vec<Held>, bool, u64))
+        requires
+            ordered(self@),
+        ensures
+            res.0@.len() <= limit,
+    {
+        let (mut li, mut lj) = self.seek(cursor);
+        let n = self.leaves.len();
+        let mut v: Vec<Held> = Vec::new();
+        if limit == 0 {
+            if li < n {
+                let next_off = self.leaves[li][lj].offset;
+                return (v, true, next_off);
+            }
+            return (v, false, cursor);
+        }
+        while li < n && v.len() < limit
+            invariant
+                ordered(self@),
+                leaves_wf(self.leaves@, self.retired@),
+                n == self.leaves@.len(),
+                li <= n,
+                li < n ==> lj < self.leaves@[li as int]@.len(),
+                v@.len() <= limit,
+            decreases limit - v@.len(),
+        {
+            let leaf_len = self.leaves[li].len();
+            let e = self.leaves[li][lj];
+            v.push(e);
+            lj = lj + 1;
+            if lj >= leaf_len {
+                li = li + 1;
+                lj = 0;
+            }
+        }
+        if li < n {
+            let next_off = self.leaves[li][lj].offset;
+            (v, true, next_off)
+        } else {
+            (v, false, cursor)
+        }
+    }
+
     /// Every held range reaching strictly past `bound_bytes` (`offset + bytes > bound_bytes`),
     /// in offset order, in `O(log n + |tail|)` time without scanning ranges wholly below
     /// `bound_bytes`.
+    #[verifier::spinoff_prover]
     pub(crate) fn held_past(&self, bound_bytes: u64) -> (v: Vec<Held>)
         requires
             ordered(self@),
@@ -1858,9 +1907,10 @@ impl Extents {
 
     /// Drops every range retired under one of the retirements `due`, pushing its page to
     /// `freed`; reads the marked leaves alone.
-    pub(crate) fn compact(&mut self, due: &Vec<u64>, index: u32, freed: &mut Vec<Page>)
+    pub(super) fn compact(&mut self, due: &Vec<u64>, due_set: &DueSet, index: u32, freed: &mut Vec<Page>)
         requires
             ordered(old(self)@),
+            due_set.wf(due@),
         ensures
             ordered(final(self)@),
             forall|x: Held| final(self)@.contains(x) <==> (old(self)@.contains(x) && !is_due(x.hold, due@)),
@@ -1892,6 +1942,7 @@ impl Extents {
                 leaves_wf(s, r),
                 w == flat(s),
                 ordered(w),
+                due_set.wf(due@),
                 leaves_wf(self.leaves@, self.retired@),
                 compacted(s, due@, i as int, flat(self.leaves@)),
                 forall|x: Held| flat(s.take(i as int)).contains(x) && is_due(x.hold, due@) ==> freed@.contains(page_of(index, x)),
@@ -1911,7 +1962,7 @@ impl Extents {
             }
             let ghost pre_freed = freed@;
             let kept = if marked {
-                super::compact(&leaf, due, index, freed)
+                super::compact(&leaf, due, due_set, index, freed)
             } else {
                 proof {
                     assert forall|x: Held| src.contains(x) implies !is_due(x.hold, due@) by {

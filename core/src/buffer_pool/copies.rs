@@ -2200,7 +2200,11 @@ impl BufferPool {
                     self.workload.groups.val_at(gidx).regions[entry_class as usize].as_slice(),
                     breg,
                 );
-                if in_own && self.store.valid(bid).meets(memory) && self.topology.visible(dev_maker, client) {
+                if in_own
+                    && self.store.valid(bid).meets(memory)
+                    && self.topology.visible(dev_maker, client)
+                    && !self.block_in_closed_region(bid)
+                {
                     proof {
                         lemma_seq_sum_at(
                             self.store.cache.vals_spec()[cidx as int].device@,

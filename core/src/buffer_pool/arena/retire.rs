@@ -1485,9 +1485,10 @@ impl Arenas {
     }
 
     /// Takes the ranges retired under `due` out of every arena; returns their pages.
-    pub(super) fn compact_all(&mut self, due: &Vec<u64>) -> (freed: Vec<Page>)
+    pub(super) fn compact_all(&mut self, due: &Vec<u64>, due_set: &DueSet) -> (freed: Vec<Page>)
         requires
             spec_arenas_wf(old(self).view()),
+            due_set.wf(due@),
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
@@ -1519,6 +1520,7 @@ impl Arenas {
                 0 <= a <= self.arenas@.len(),
                 pre == old(self).view(),
                 spec_arenas_wf(pre),
+                due_set.wf(due@),
                 self.outputs.wf(),
                 self.pending.wf(),
                 self.pending_publishes.wf(),
@@ -1544,7 +1546,7 @@ impl Arenas {
                 assert(arena_wf(pre.arenas[a as int].held, pre.arenas[a as int].bytes));
             }
             let index = self.arenas[a].index;
-            self.arenas[a].held.compact(due, index, &mut freed);
+            self.arenas[a].held.compact(due, due_set, index, &mut freed);
             let ghost kept = self.arenas@[a as int].held@;
             proof {
                 lemma_bounded_cover(kept, pre.arenas[a as int].held, pre.arenas[a as int].held, pre.arenas[a as int].bytes);
@@ -1588,11 +1590,12 @@ impl Arenas {
     }
 
     /// Drops the retirements numbered in `due`; the others stay, in order.
-    pub(super) fn drop_retirements(&mut self, due: &Vec<u64>)
+    pub(super) fn drop_retirements(&mut self, due: &Vec<u64>, due_set: &DueSet)
         requires
             old(self).outputs.wf(),
             old(self).pending.wf(),
             old(self).pending_publishes.wf(),
+            due_set.wf(due@),
             forall|m: int, n: int|
                 #![trigger old(self).view().retirements[m], old(self).view().retirements[n]]
                 0 <= m < old(self).view().retirements.len() && 0 <= n < old(self).view().retirements.len() && m != n
@@ -1618,6 +1621,7 @@ impl Arenas {
             invariant
                 records == pre.retirements,
                 pre == old(self).view(),
+                due_set.wf(due@),
                 forall|m: int, n: int|
                     #![trigger records[m], records[n]]
                     0 <= m < records.len() && 0 <= n < records.len() && m != n ==> records[m].id != records[n].id,
@@ -1645,7 +1649,7 @@ impl Arenas {
                     assert(r == records[consumed]);
                     assert(records.subrange(0, consumed + 1) =~= records.subrange(0, consumed).push(r));
                 }
-                if !contains_id(due, r.id) {
+                if !due_set.contains(due, r.id) {
                     proof {
                         assert forall|m: int| 0 <= m < kept.len() implies (#[trigger] kept[m]).id != r.id by {
                             assert(kept.contains(kept[m]));
@@ -1683,9 +1687,10 @@ impl Arenas {
     /// Collects, for each distinct foreign previous mover `m != self.lessee` whose retirement is in
     /// `due`, the pages retired under that mover's due retirements. Zero arena scans when no due
     /// retirement names a foreign mover (the steady-state hot path).
-    pub(super) fn collect_due_mover_pages(&self, due: &Vec<u64>) -> (groups: Vec<(QueueId, Vec<Page>)>)
+    pub(super) fn collect_due_mover_pages(&self, due: &Vec<u64>, due_set: &DueSet) -> (groups: Vec<(QueueId, Vec<Page>)>)
         requires
             spec_arenas_wf(self.view()),
+            due_set.wf(due@),
             forall|m: int, n: int|
                 #![trigger self.view().retirements[m], self.view().retirements[n]]
                 0 <= m < self.view().retirements.len() && 0 <= n < self.view().retirements.len() && m != n
@@ -1718,6 +1723,7 @@ impl Arenas {
             invariant
                 0 <= ri <= self.retirements@.len(),
                 v == self.view(),
+                due_set.wf(due@),
                 forall|k: int| 0 <= k < movers@.len() ==> (#[trigger] movers@[k]) != v.lessee,
                 forall|k: int| 0 <= k < ri
                     && contains_id_spec(due@, (#[trigger] v.retirements[k]).id)
@@ -1728,7 +1734,7 @@ impl Arenas {
         {
             let r = &self.retirements[ri];
             if let Some(m) = r.mover {
-                if (m.0 != self.lessee.0 || m.1 != self.lessee.1) && contains_id(due, r.id) {
+                if (m.0 != self.lessee.0 || m.1 != self.lessee.1) && due_set.contains(due, r.id) {
                     if !contains_queue(&movers, m) {
                         let ghost pre_m = movers@;
                         movers.push(m);
@@ -1780,6 +1786,7 @@ impl Arenas {
                 0 <= mi <= movers@.len(),
                 v == self.view(),
                 spec_arenas_wf(v),
+                due_set.wf(due@),
                 forall|k: int| 0 <= k < movers@.len() ==> (#[trigger] movers@[k]) != v.lessee,
                 forall|k: int| 0 <= k < v.retirements.len()
                     && contains_id_spec(due@, (#[trigger] v.retirements[k]).id)
@@ -1814,6 +1821,7 @@ impl Arenas {
                 invariant
                     0 <= k <= self.retirements@.len(),
                     v == self.view(),
+                    due_set.wf(due@),
                     forall|r: u64| #[trigger] sub_due@.contains(r) ==> due@.contains(r),
                     forall|j: int| 0 <= j < k
                         && contains_id_spec(due@, (#[trigger] v.retirements[j]).id)
@@ -1823,7 +1831,7 @@ impl Arenas {
             {
                 let r = &self.retirements[k];
                 if let Some(rm) = r.mover {
-                    if rm.0 == m.0 && rm.1 == m.1 && contains_id(due, r.id) {
+                    if rm.0 == m.0 && rm.1 == m.1 && due_set.contains(due, r.id) {
                         let ghost pre_sd = sub_due@;
                         sub_due.push(r.id);
                         proof {
@@ -1846,6 +1854,7 @@ impl Arenas {
                 }
                 k = k + 1;
             }
+            let sub_due_set = DueSet::new(&sub_due);
             let mut pages: Vec<Page> = Vec::new();
             let mut a: usize = 0;
             while a < self.arenas.len()
@@ -1853,6 +1862,7 @@ impl Arenas {
                     0 <= a <= self.arenas@.len(),
                     v == self.view(),
                     spec_arenas_wf(v),
+                    sub_due_set.wf(sub_due@),
                     forall|r: u64| #[trigger] sub_due@.contains(r) ==> due@.contains(r),
                     forall|j: int| 0 <= j < pages@.len() ==> taken(v, due@, #[trigger] pages@[j]),
                     forall|b: int, x: Held|
@@ -1873,6 +1883,7 @@ impl Arenas {
                         held@ == v.arenas[a as int].held,
                         index == v.arenas[a as int].index,
                         v == self.view(),
+                        sub_due_set.wf(sub_due@),
                         forall|r: u64| #[trigger] sub_due@.contains(r) ==> due@.contains(r),
                         forall|j: int| 0 <= j < pages@.len() ==> taken(v, due@, #[trigger] pages@[j]),
                         forall|b: int, x: Held|
@@ -1884,7 +1895,7 @@ impl Arenas {
                 {
                     let e = held[hi];
                     let matched = match e.hold {
-                        Hold::Retired { retirement } => contains_id(&sub_due, retirement),
+                        Hold::Retired { retirement } => sub_due_set.contains(&sub_due, retirement),
                         _ => false,
                     };
                     if matched {
@@ -2027,12 +2038,13 @@ impl Arenas {
             assert(advanced_due(pre, s0, due@, client, group, completed));
         }
         if due.len() > 0 {
-            let mut mover_groups = self.collect_due_mover_pages(&due);
+            let due_set = DueSet::new(&due);
+            let mut mover_groups = self.collect_due_mover_pages(&due, &due_set);
             let ghost mg = mover_groups@;
             vec_reverse(&mut mover_groups);
-            let freed = self.compact_all(&due);
+            let freed = self.compact_all(&due, &due_set);
             let ghost sc = self.view();
-            self.drop_retirements(&due);
+            self.drop_retirements(&due, &due_set);
             let ghost sr = self.view();
             while mover_groups.len() > 0
                 invariant
@@ -2192,11 +2204,12 @@ impl Arenas {
         if due.len() == 0 {
             return;
         }
-        let mut mover_groups = self.collect_due_mover_pages(&due);
+        let due_set = DueSet::new(&due);
+        let mut mover_groups = self.collect_due_mover_pages(&due, &due_set);
         vec_reverse(&mut mover_groups);
-        let freed = self.compact_all(&due);
+        let freed = self.compact_all(&due, &due_set);
         let ghost sc = self.view();
-        self.drop_retirements(&due);
+        self.drop_retirements(&due, &due_set);
         let ghost sr = self.view();
         while mover_groups.len() > 0
             invariant
