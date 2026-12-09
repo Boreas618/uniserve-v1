@@ -114,7 +114,7 @@ impl RootFile {
     /// When the file cannot be read, is not JSON, or states no architecture.
     pub fn architecture(self, directory: &Path) -> Result<String, Error> {
         let path = directory.join(self.name());
-        let text = std::fs::read(&path).map_err(|source| Error::Io {
+        let text = service::read_bytes(&path).map_err(|source| Error::Io {
             path: path.clone(),
             source,
         })?;
@@ -186,6 +186,8 @@ impl Locks {
 }
 
 #[cfg(test)]
+// Unit tests write temporary checkpoint fixtures under a tempdir.
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

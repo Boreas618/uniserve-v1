@@ -178,6 +178,16 @@ impl Connection {
         Self::new(socket)
     }
 
+    /// Creates a connected pair of non-blocking Unix domain connections (`socketpair(2)`).
+    ///
+    /// # Errors
+    ///
+    /// Fails when the socket pair cannot be created or configured.
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let (left, right) = UnixStream::pair()?;
+        Ok((Self::new(left)?, Self::new(right)?))
+    }
+
     /// One end of a connected socket: made non-blocking, and over TCP sent without delay and
     /// probed for a dead peer.
     ///

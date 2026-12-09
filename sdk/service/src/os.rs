@@ -8,17 +8,23 @@
 use std::ffi::CStr;
 use std::fs::{File, Metadata};
 use std::io::{self, Seek as _, Write as _};
+use std::net::IpAddr;
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
-use rustix::fs::{FlockOperation, MemfdFlags, SealFlags, fcntl_add_seals, flock, memfd_create};
+use rustix::fs::{
+    CWD, FileType, FlockOperation, MemfdFlags, Mode, SealFlags, fcntl_add_seals, flock,
+    memfd_create, mknodat,
+};
 use rustix::pipe::{PipeFlags, pipe_with};
-use rustix::process::{Pid, PidfdFlags};
+use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, getrlimit, setrlimit};
 
 /// Seals that freeze an anonymous memory file against further writes, resizing, or seal changes.
 const IMMUTABLE_SEALS: SealFlags = SealFlags::WRITE
@@ -276,6 +282,281 @@ pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
 /// Fails on I/O error.
 pub fn read_bytes(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     std::fs::read(path)
+}
+
+/// A connected Unix domain stream socket wrapped by `service` so higher-layer crates (such as the
+/// CLI) do not touch `std::os::unix::net::UnixStream` directly.
+#[derive(Debug)]
+pub struct UnixSocket(UnixStream);
+
+impl UnixSocket {
+    /// Connects to the Unix domain socket at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Fails with the OS error from `connect(2)`.
+    pub fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
+        UnixStream::connect(path).map(Self)
+    }
+
+    /// Creates an unnamed pair of connected Unix domain stream sockets (`socketpair(2)`).
+    ///
+    /// # Errors
+    ///
+    /// Fails with the OS error from `socketpair(2)`.
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let (left, right) = UnixStream::pair()?;
+        Ok((Self(left), Self(right)))
+    }
+}
+
+impl io::Read for UnixSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl io::Read for &UnixSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (&self.0).read(buf)
+    }
+}
+
+impl io::Write for UnixSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl io::Write for &UnixSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        (&self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        (&self.0).flush()
+    }
+}
+
+impl AsFd for UnixSocket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+impl std::os::fd::AsRawFd for UnixSocket {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+/// RAII guard for the linked list returned by `getifaddrs(3)`.
+struct IfAddrs(*mut libc::ifaddrs);
+
+impl IfAddrs {
+    fn list() -> io::Result<Self> {
+        let mut first: *mut libc::ifaddrs = std::ptr::null_mut();
+        // SAFETY: `first` is a valid out-pointer; on success `Drop` frees the list with
+        // `freeifaddrs`.
+        if unsafe { libc::getifaddrs(&raw mut first) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(first))
+    }
+
+    fn head(&self) -> *const libc::ifaddrs {
+        self.0
+    }
+}
+
+impl Drop for IfAddrs {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is the list `getifaddrs` returned, freed once on drop.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+}
+
+/// Extracts an IPv4 or IPv6 address from a `libc::sockaddr`; returns `None` for other families.
+///
+/// # Safety
+///
+/// `address` must point to a valid socket address whose `sa_family` matches its concrete struct.
+unsafe fn sockaddr_ip(address: *const libc::sockaddr) -> Option<IpAddr> {
+    // SAFETY: caller guarantees `address` points to a valid `sockaddr`.
+    match i32::from(unsafe { (*address).sa_family }) {
+        libc::AF_INET => {
+            // SAFETY: `AF_INET` addresses are `sockaddr_in`.
+            let addr = unsafe { &*address.cast::<libc::sockaddr_in>() };
+            Some(IpAddr::from(addr.sin_addr.s_addr.to_ne_bytes()))
+        }
+        libc::AF_INET6 => {
+            // SAFETY: `AF_INET6` addresses are `sockaddr_in6`.
+            let addr = unsafe { &*address.cast::<libc::sockaddr_in6>() };
+            Some(IpAddr::from(addr.sin6_addr.s6_addr))
+        }
+        _ => None,
+    }
+}
+
+/// Returns every IPv4 and IPv6 address configured on this host's network interfaces
+/// (`getifaddrs(3)`).
+///
+/// # Errors
+///
+/// Fails with the OS error from `getifaddrs(3)`.
+pub fn host_interface_addrs() -> io::Result<Vec<IpAddr>> {
+    let list = IfAddrs::list()?;
+    let mut addresses = Vec::new();
+    let mut entry = list.head();
+    while !entry.is_null() {
+        // SAFETY: `entry` is a live node of `list`, valid until `list` drops.
+        let interface = unsafe { &*entry };
+        if !interface.ifa_addr.is_null() {
+            // SAFETY: a non-null `ifa_addr` points to a kernel-populated socket address whose
+            // `sa_family` identifies its concrete layout.
+            addresses.extend(unsafe { sockaddr_ip(interface.ifa_addr) });
+        }
+        entry = interface.ifa_next;
+    }
+    Ok(addresses)
+}
+
+/// Builds a `libc::flock` descriptor for byte range `[start, start + len)` with lock type `kind`.
+fn ofd_range(start: u64, len: u64, kind: libc::c_int) -> io::Result<libc::flock> {
+    // SAFETY: `libc::flock` is a plain C struct of integer fields where all-zero bytes are valid.
+    let mut range: libc::flock = unsafe { std::mem::zeroed() };
+    range.l_type = kind as libc::c_short;
+    range.l_whence = libc::SEEK_SET as libc::c_short;
+    range.l_start = libc::off_t::try_from(start).map_err(io::Error::other)?;
+    range.l_len = libc::off_t::try_from(len).map_err(io::Error::other)?;
+    Ok(range)
+}
+
+/// Tests whether another open file description holds a conflicting write lock on byte range
+/// `[start, start + len)` of `fd` (`fcntl(F_OFD_GETLK)`), without taking the lock.
+///
+/// # Errors
+///
+/// Fails if `start` or `len` overflows `off_t`, or with the OS error from `fcntl(2)`.
+pub fn ofd_is_locked(fd: BorrowedFd<'_>, start: u64, len: u64) -> io::Result<bool> {
+    let mut range = ofd_range(start, len, libc::F_WRLCK)?;
+    // SAFETY: `F_OFD_GETLK` reads and rewrites `range` for the open descriptor `fd`.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_OFD_GETLK, &mut range) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(range.l_type != libc::F_UNLCK as libc::c_short)
+}
+
+/// Sets a Linux open file description lock (`F_OFD_SETLK`) on `[start, start + len)` of `fd` to
+/// `kind` (`F_WRLCK` or `F_UNLCK`) without blocking.
+fn ofd_set_lock(fd: BorrowedFd<'_>, start: u64, len: u64, kind: libc::c_int) -> io::Result<bool> {
+    let range = ofd_range(start, len, kind)?;
+    loop {
+        // SAFETY: `F_OFD_SETLK` reads `range` for the open descriptor `fd`.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_OFD_SETLK, &range) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EAGAIN | libc::EACCES) => return Ok(false),
+            Some(libc::EINTR) => {}
+            _ => return Err(error),
+        }
+    }
+}
+
+/// Attempts to acquire a non-blocking exclusive open file description lock (`F_OFD_SETLK`,
+/// `F_WRLCK`) on byte range `[start, start + len)` of `fd`.
+///
+/// Returns `Ok(true)` when acquired and `Ok(false)` when another open file description holds a
+/// conflicting lock.
+///
+/// # Errors
+///
+/// Fails if `start` or `len` overflows `off_t`, or with an OS error other than `EAGAIN`/`EACCES`.
+pub fn ofd_try_lock(fd: BorrowedFd<'_>, start: u64, len: u64) -> io::Result<bool> {
+    ofd_set_lock(fd, start, len, libc::F_WRLCK)
+}
+
+/// Releases an open file description lock (`F_OFD_SETLK`, `F_UNLCK`) on byte range
+/// `[start, start + len)` of `fd`.
+///
+/// # Errors
+///
+/// Fails if `start` or `len` overflows `off_t`, or with the OS error from `fcntl(2)`.
+pub fn ofd_unlock(fd: BorrowedFd<'_>, start: u64, len: u64) -> io::Result<()> {
+    ofd_set_lock(fd, start, len, libc::F_UNLCK).map(drop)
+}
+
+/// Creates a named pipe (FIFO) at `path` with POSIX permission bits `mode`.
+///
+/// # Errors
+///
+/// Fails with the OS error from `mknodat(2)`.
+pub fn mkfifo(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
+    mknodat(
+        CWD,
+        path.as_ref(),
+        FileType::Fifo,
+        Mode::from_raw_mode(mode),
+        0,
+    )
+    .map_err(io::Error::from)
+}
+
+/// Returns this process's `(soft, hard)` open-file-descriptor limit (`RLIMIT_NOFILE`).
+pub fn get_nofile_limit() -> (Option<u64>, Option<u64>) {
+    let limit = getrlimit(Resource::Nofile);
+    (limit.current, limit.maximum)
+}
+
+/// Sets this process's `(soft, hard)` open-file-descriptor limit (`RLIMIT_NOFILE`).
+///
+/// # Errors
+///
+/// Fails with the OS error from `setrlimit(2)`.
+pub fn set_nofile_limit(soft: Option<u64>, hard: Option<u64>) -> io::Result<()> {
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: soft,
+            maximum: hard,
+        },
+    )
+    .map_err(io::Error::from)
+}
+
+/// Waits up to `timeout` (`None` waits indefinitely) for `fd` to become readable (`POLLIN`),
+/// retrying across `EINTR`.
+///
+/// Returns `Ok(true)` if `fd` became ready before `timeout` elapsed, or `Ok(false)` on timeout.
+///
+/// # Errors
+///
+/// Fails with any `poll(2)` error other than `EINTR`.
+pub fn poll_readable(fd: BorrowedFd<'_>, timeout: Option<Duration>) -> io::Result<bool> {
+    let deadline = timeout.map(|limit| Instant::now() + limit);
+    let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+    loop {
+        let remaining = deadline.map(|end| {
+            let left = end.saturating_duration_since(Instant::now());
+            Timespec {
+                tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(left.subsec_nanos()),
+            }
+        });
+        match poll(&mut fds, remaining.as_ref()) {
+            Ok(ready) => return Ok(ready > 0),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(io::Error::from(error)),
+        }
+    }
 }
 
 /// Creates a close-on-exec anonymous memory file (`memfd_create(MFD_CLOEXEC)`).
@@ -678,5 +959,62 @@ mod tests {
 
         let mapped = opened.map().expect("map ReadFile");
         assert_eq!(&*mapped, b"0123456789abcdef");
+    }
+
+    #[test]
+    fn unix_socket_pair_transfers_bytes() {
+        let (mut left, mut right) = UnixSocket::pair().expect("socket pair");
+        left.write_all(b"hello").expect("write");
+        let mut buf = [0_u8; 5];
+        right.read_exact(&mut buf).expect("read");
+        assert_eq!(&buf, b"hello");
+    }
+
+    #[test]
+    fn host_interface_addrs_lists_loopback() {
+        let addrs = host_interface_addrs().expect("getifaddrs");
+        assert!(addrs.iter().any(IpAddr::is_loopback), "{addrs:?}");
+    }
+
+    #[test]
+    fn ofd_range_locks_isolate_ranges_and_unlock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ofd.lock");
+        let first = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open first");
+        let second = File::open(&path).expect("open second");
+
+        assert!(!ofd_is_locked(second.as_fd(), 0, 64).expect("unlocked initially"));
+        assert!(ofd_try_lock(first.as_fd(), 0, 64).expect("lock slot 0"));
+        assert!(ofd_is_locked(second.as_fd(), 0, 64).expect("slot 0 locked"));
+        assert!(!ofd_is_locked(second.as_fd(), 64, 64).expect("slot 1 unlocked"));
+
+        ofd_unlock(first.as_fd(), 0, 64).expect("unlock slot 0");
+        assert!(!ofd_is_locked(second.as_fd(), 0, 64).expect("slot 0 unlocked"));
+    }
+
+    #[test]
+    fn poll_readable_and_mkfifo_and_nofile_limit_work() {
+        let (reader, writer) = pipe_cloexec().expect("pipe");
+        assert!(!poll_readable(reader.as_fd(), Some(Duration::ZERO)).expect("poll empty"));
+        let mut writer = File::from(writer);
+        writer.write_all(b"x").expect("write byte");
+        assert!(
+            poll_readable(reader.as_fd(), Some(Duration::from_secs(1))).expect("poll readable")
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("pipe.fifo");
+        mkfifo(&fifo, 0o600).expect("mkfifo");
+        assert!(fifo.exists());
+
+        let (soft, hard) = get_nofile_limit();
+        assert!(soft.is_some());
+        set_nofile_limit(soft, hard).expect("restore identical nofile limit");
     }
 }
