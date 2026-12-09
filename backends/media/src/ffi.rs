@@ -1,13 +1,14 @@
 //! The safe Rust side of the FFmpeg shim (`ffi/shim.c`).
 //!
-//! Every function here copies what the shim produced into owned Rust values
-//! and frees the shim's allocation, so no libav* pointer survives a call. The
-//! shim reports failures with a negative code and a message in a thread-local
-//! buffer, which becomes [`Error::Codec`].
+//! Every function here validates extents and slice lengths before entering C,
+//! copies what the shim produced into owned Rust values, and frees the shim's
+//! allocation via RAII (`ShimBuffer`), so no `libav*` pointer survives a call
+//! or leaks on error. The shim reports failures with a negative code and a
+//! message in a thread-local buffer, which becomes [`Error::Codec`].
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::AsRawFd as _;
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::time::Duration;
 
 use crate::limits::CALL_DEADLINE;
@@ -26,6 +27,29 @@ const UNIT_DEMUXERS: &CStr = c"mov";
 fn demuxers(names: &[&str]) -> Result<CString> {
     CString::new(names.join(","))
         .map_err(|_| Error::Codec("a demuxer name holds a NUL byte".to_owned()))
+}
+
+/// Converts a non-negative `u32` parameter into `c_int`, rejecting overflow.
+fn checked_c_int(value: u32, what: &str) -> Result<c_int> {
+    c_int::try_from(value)
+        .map_err(|_| Error::Invalid(format!("media {what} of {value} exceeds c_int")))
+}
+
+/// Converts a strictly positive `u32` parameter into `c_int`, rejecting zero and overflow.
+fn checked_positive_c_int(value: u32, what: &str) -> Result<c_int> {
+    if value == 0 {
+        return Err(Error::Invalid(format!("media {what} must be positive")));
+    }
+    checked_c_int(value, what)
+}
+
+/// Computes `frames * width * height * 3` without overflow for RGB24 frame buffers.
+fn checked_rgb24_bytes(frames: u32, width: u32, height: u32) -> Result<usize> {
+    (frames as usize)
+        .checked_mul(width as usize)
+        .and_then(|pixels| pixels.checked_mul(height as usize))
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| Error::Invalid("RGB24 buffer byte extent overflows usize".to_owned()))
 }
 
 /// An encoder as the shim's `UsvEncoder` lays it out.
@@ -98,6 +122,35 @@ struct RawProbe {
     audio_channels: c_int,
     audio_bit_rate: i64,
     audio_duration: i64,
+}
+
+impl RawProbe {
+    /// Zero-initialized probe output struct constructed without `unsafe`.
+    const fn zeroed() -> Self {
+        Self {
+            format_name: [0; 128],
+            has_video: 0,
+            video_codec: [0; 32],
+            pixel_format: [0; 32],
+            width: 0,
+            height: 0,
+            sample_aspect_num: 0,
+            sample_aspect_den: 0,
+            average_rate_num: 0,
+            average_rate_den: 0,
+            base_rate_num: 0,
+            base_rate_den: 0,
+            has_rotation: 0,
+            rotation: 0.0,
+            frames: 0,
+            has_audio: 0,
+            audio_codec: [0; 32],
+            audio_rate: 0,
+            audio_channels: 0,
+            audio_bit_rate: 0,
+            audio_duration: 0,
+        }
+    }
 }
 
 unsafe extern "C" {
@@ -197,9 +250,14 @@ unsafe extern "C" {
 
 /// The shim's message for the failure it just reported on this thread.
 fn last_error() -> String {
-    // SAFETY: the shim returns a pointer to a thread-local buffer that is
-    // valid until the next shim call on this thread, and we copy it here.
-    let message = unsafe { CStr::from_ptr(usv_error()) };
+    // SAFETY: `usv_error` returns a pointer to a thread-local NUL-terminated buffer valid
+    // until the next shim call on this thread; we guard null and copy immediately.
+    let pointer = unsafe { usv_error() };
+    if pointer.is_null() {
+        return "the media shim failed without reporting an error message".to_owned();
+    }
+    // SAFETY: `pointer` is non-null and NUL-terminated for the duration of this copy.
+    let message = unsafe { CStr::from_ptr(pointer) };
     message.to_string_lossy().into_owned()
 }
 
@@ -222,58 +280,98 @@ fn check(code: c_int) -> Result<()> {
     }
 }
 
-/// RAII owner for heap buffers allocated by the C FFmpeg shim (`usv_free` on drop).
-struct ShimBuffer<T>(*mut T);
+/// Validated RAII owner for heap buffers allocated by the C FFmpeg shim (`usv_free` on drop).
+///
+/// Once constructed with a validated element count, borrowing or copying the elements is safe,
+/// and dropping the guard always releases the allocation even if later checks return an error.
+struct ShimBuffer<T> {
+    ptr: Option<NonNull<T>>,
+    len: usize,
+}
 
 impl<T> ShimBuffer<T> {
-    /// Takes ownership of `pointer` returned by the shim (null is allowed and drops as a no-op).
+    /// Takes ownership of `pointer` with an initial zero readable extent so `usv_free` runs on
+    /// every error path before the caller validates the element count via [`Self::with_len`].
     ///
     /// # Safety
     ///
     /// `pointer` must be null or a live allocation returned by the shim that has not been freed.
-    unsafe fn from_raw(pointer: *mut T) -> Self {
-        Self(pointer)
+    unsafe fn take_raw(pointer: *mut T) -> Self {
+        Self {
+            ptr: NonNull::new(pointer),
+            len: 0,
+        }
     }
 
-    fn is_null(&self) -> bool {
-        self.0.is_null()
-    }
-
-    /// Borrows `len` elements from the shim allocation.
+    /// Validates that `self` can safely expose `len` elements of `T` (non-null when `len > 0`,
+    /// properly aligned, and total byte size within `isize::MAX`).
     ///
     /// # Safety
     ///
-    /// When `self` is non-null, it must point to at least `len` initialized `T` elements.
-    unsafe fn as_slice(&self, len: usize) -> &[T] {
-        if self.0.is_null() {
-            &[]
-        } else {
-            // SAFETY: caller guarantees `len` initialized elements at `self.0`.
-            unsafe { std::slice::from_raw_parts(self.0, len) }
+    /// Whenever `len > 0`, the owned shim allocation must contain at least `len` initialized `T`
+    /// elements.
+    unsafe fn with_len(mut self, len: usize) -> Result<Self> {
+        if len == 0 {
+            self.len = 0;
+            return Ok(self);
+        }
+        let Some(ptr) = self.ptr else {
+            return Err(Error::Codec(
+                "the media shim returned a null buffer for a non-empty extent".to_owned(),
+            ));
+        };
+        if !ptr.as_ptr().is_aligned() {
+            return Err(Error::Codec(
+                "the media shim returned an unaligned buffer".to_owned(),
+            ));
+        }
+        let bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(|| {
+                Error::Codec("the media shim returned a buffer extent exceeding isize::MAX".into())
+            })?;
+        let _ = bytes;
+        self.len = len;
+        Ok(self)
+    }
+
+    /// Takes ownership of `pointer` and validates `len` elements in one step.
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must be null or a live shim allocation containing at least `len` initialized `T`
+    /// elements when `len > 0`.
+    unsafe fn from_raw_parts(pointer: *mut T, len: usize) -> Result<Self> {
+        // SAFETY: caller guarantees `pointer` is null or a live shim allocation.
+        let owned = unsafe { Self::take_raw(pointer) };
+        // SAFETY: caller guarantees `len` initialized `T` elements when `len > 0`.
+        unsafe { owned.with_len(len) }
+    }
+
+    /// Copies the validated shim buffer into an owned `Vec<T>` and frees the shim allocation.
+    fn into_vec(self) -> Vec<T>
+    where
+        T: Copy,
+    {
+        match self.ptr {
+            Some(ptr) if self.len > 0 => {
+                // SAFETY: `with_len` verified non-null, alignment, and byte-length bounds, and
+                // construction guaranteed `self.len` initialized elements live until `self` drops.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), self.len) }.to_vec()
+            }
+            _ => Vec::new(),
         }
     }
 }
 
 impl<T> Drop for ShimBuffer<T> {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: `self.0` was allocated by the shim and is owned exclusively by `self`.
-            unsafe { usv_free(self.0.cast::<c_void>()) };
+        if let Some(ptr) = self.ptr.take() {
+            // SAFETY: `ptr` was allocated by the shim and is owned exclusively by `self`.
+            unsafe { usv_free(ptr.as_ptr().cast::<c_void>()) };
         }
     }
-}
-
-/// Copies the shim's allocation at `data`/`size` into a vector and frees it.
-///
-/// # Safety
-///
-/// `data` must be null or an allocation of `size` bytes from the shim, which
-/// hands ownership of its buffers to the caller.
-unsafe fn take_bytes(data: *mut u8, size: usize) -> Vec<u8> {
-    // SAFETY: caller guarantees `data` is null or a shim-owned allocation of `size` bytes.
-    let buffer = unsafe { ShimBuffer::from_raw(data) };
-    // SAFETY: `buffer` holds `size` readable bytes whenever non-null.
-    unsafe { buffer.as_slice(size) }.to_vec()
 }
 
 /// Verifies that the FFmpeg runtime provides and opens both encoders.
@@ -292,31 +390,40 @@ pub(crate) fn encode_video_unit(
     width: u32,
     frame_rate: u32,
 ) -> Result<Vec<u8>> {
-    let frame_bytes = rgb24.len() / frames.max(1) as usize;
-    debug_assert_eq!(frame_bytes, height as usize * width as usize * 3);
+    let c_frames = checked_positive_c_int(frames, "frame count")?;
+    let c_width = checked_positive_c_int(width, "width")?;
+    let c_height = checked_positive_c_int(height, "height")?;
+    let c_frame_rate = checked_positive_c_int(frame_rate, "frame rate")?;
+    let expected_bytes = checked_rgb24_bytes(frames, width, height)?;
+    if rgb24.len() != expected_bytes {
+        return Err(Error::Invalid(format!(
+            "RGB24 buffer holds {} bytes, expected {expected_bytes} for {frames}x{width}x{height}",
+            rgb24.len()
+        )));
+    }
     let settings = RawEncoder::new(encoder);
     let mut data: *mut u8 = ptr::null_mut();
     let mut size: usize = 0;
-    // SAFETY: `rgb24` holds `frames` frames of `width * height * 3` bytes,
-    // checked by the caller, and the encoder's strings are static; the shim
-    // writes its own allocation into `data`/`size` on success and leaves
-    // `data == NULL` on failure.
+    // SAFETY: `rgb24` is verified above to contain exactly `frames * width * height * 3` readable
+    // bytes with positive `c_int` dimensions, and `settings` points to static C strings; the shim
+    // writes a freshly allocated buffer into `data`/`size` on success and leaves `data == NULL`
+    // on failure.
     let code = unsafe {
         usv_encode_video_unit(
             &settings,
             rgb24.as_ptr(),
-            frames as c_int,
-            width as c_int,
-            height as c_int,
-            frame_rate as c_int,
+            c_frames,
+            c_width,
+            c_height,
+            c_frame_rate,
             CALL_TIMEOUT_MS,
             &mut data,
             &mut size,
         )
     };
     check(code)?;
-    // SAFETY: on success the shim set `data` to an allocation of `size` bytes.
-    Ok(unsafe { take_bytes(data, size) })
+    // SAFETY: on success the shim handed ownership of `size` initialized bytes at `data`.
+    Ok(unsafe { ShimBuffer::from_raw_parts(data, size) }?.into_vec())
 }
 
 /// Encodes interleaved stereo int16 samples into a self-contained MP4 with
@@ -327,31 +434,45 @@ pub(crate) fn encode_audio_track(
     samples: u32,
     rate: u32,
 ) -> Result<Vec<u8>> {
+    let c_samples = checked_positive_c_int(samples, "audio sample count")?;
+    let c_rate = checked_positive_c_int(rate, "audio sample rate")?;
+    let expected_len = (samples as usize)
+        .checked_mul(2)
+        .ok_or_else(|| Error::Invalid("stereo PCM sample count overflows usize".to_owned()))?;
+    if pcm.len() != expected_len {
+        return Err(Error::Invalid(format!(
+            "stereo PCM buffer holds {} i16 elements, expected {expected_len} for {samples} samples",
+            pcm.len()
+        )));
+    }
     let settings = RawEncoder::new(encoder);
     let mut data: *mut u8 = ptr::null_mut();
     let mut size: usize = 0;
-    // SAFETY: `pcm` holds `samples` interleaved stereo pairs and the
-    // encoder's strings are static; the shim writes its own allocation into
-    // `data`/`size` on success and leaves `data == NULL` on failure.
+    // SAFETY: `pcm` is verified above to hold exactly `samples * 2` readable `i16` elements with
+    // positive `c_int` `samples`/`rate`, and `settings` points to static C strings; the shim
+    // writes a freshly allocated buffer into `data`/`size` on success and leaves `data == NULL`
+    // on failure.
     let code = unsafe {
         usv_encode_audio_track(
             &settings,
             pcm.as_ptr(),
-            samples as c_int,
-            rate as c_int,
+            c_samples,
+            c_rate,
             CALL_TIMEOUT_MS,
             &mut data,
             &mut size,
         )
     };
     check(code)?;
-    // SAFETY: on success the shim set `data` to an allocation of `size` bytes.
-    Ok(unsafe { take_bytes(data, size) })
+    // SAFETY: on success the shim handed ownership of `size` initialized bytes at `data`.
+    Ok(unsafe { ShimBuffer::from_raw_parts(data, size) }?.into_vec())
 }
 
 /// An MP4 under assembly, owned by the shim.
+///
+/// The handle is always non-null while live and closed exactly once in [`Drop`].
 pub(crate) struct OpenMuxer {
-    pointer: *mut Muxer,
+    pointer: NonNull<Muxer>,
 }
 
 // SAFETY: the handle owns an AVFormatContext and the streams inside it. FFmpeg
@@ -366,7 +487,7 @@ impl OpenMuxer {
     pub(crate) fn open(first_unit: &[u8], audio_template: &[u8]) -> Result<Self> {
         let mut pointer: *mut Muxer = ptr::null_mut();
         // SAFETY: both slices outlive the call; the shim copies the stream
-        // parameters it needs and writes its own handle into `pointer`.
+        // parameters it needs and writes its own non-null handle into `pointer` on success.
         let code = unsafe {
             usv_mux_open(
                 first_unit.as_ptr(),
@@ -379,6 +500,9 @@ impl OpenMuxer {
             )
         };
         check(code)?;
+        let pointer = NonNull::new(pointer).ok_or_else(|| {
+            Error::Codec("the muxer shim returned a null handle on success".to_owned())
+        })?;
         Ok(Self { pointer })
     }
 
@@ -386,11 +510,11 @@ impl OpenMuxer {
     /// decode time where the next unit starts.
     pub(crate) fn append(&mut self, unit: &[u8], offset: i64) -> Result<i64> {
         let mut next = offset;
-        // SAFETY: `self.pointer` is an open assembly and `unit` outlives the
+        // SAFETY: `self.pointer` is a live open assembly and `unit` outlives the
         // call; the shim writes the next decode time into `next`.
         let code = unsafe {
             usv_mux_append(
-                self.pointer,
+                self.pointer.as_ptr(),
                 unit.as_ptr(),
                 unit.len(),
                 offset,
@@ -403,15 +527,17 @@ impl OpenMuxer {
         Ok(next)
     }
 
-    /// Muxes the encoded audio track and finalizes the container.
-    pub(crate) fn finish(mut self, audio: &[u8]) -> Result<Vec<u8>> {
+    /// Muxes the encoded audio track and finalizes the container; `self` drops
+    /// and closes the shim assembly on both success and failure.
+    pub(crate) fn finish(self, audio: &[u8]) -> Result<Vec<u8>> {
         let mut data: *mut u8 = ptr::null_mut();
         let mut size: usize = 0;
-        // SAFETY: `self.pointer` is an open assembly and `audio` outlives the
-        // call; the shim writes its own allocation into `data`/`size`.
+        // SAFETY: `self.pointer` is a live open assembly and `audio` outlives the
+        // call; the shim writes its own allocation into `data`/`size` on success and leaves
+        // `self.pointer` valid for `usv_mux_close` in `Drop`.
         let code = unsafe {
             usv_mux_finish(
-                self.pointer,
+                self.pointer.as_ptr(),
                 audio.as_ptr(),
                 audio.len(),
                 UNIT_DEMUXERS.as_ptr(),
@@ -421,27 +547,15 @@ impl OpenMuxer {
             )
         };
         check(code)?;
-        // SAFETY: on success the shim set `data` to an allocation of `size`
-        // bytes and the assembly is emptied.
-        let bytes = unsafe { take_bytes(data, size) };
-        self.release();
-        Ok(bytes)
-    }
-
-    /// Releases the shim's assembly without writing a trailer.
-    fn release(&mut self) {
-        if !self.pointer.is_null() {
-            // SAFETY: `self.pointer` is a live assembly, closed exactly once
-            // because `release` clears it.
-            unsafe { usv_mux_close(self.pointer) };
-            self.pointer = ptr::null_mut();
-        }
+        // SAFETY: on success the shim handed ownership of `size` initialized bytes at `data`.
+        Ok(unsafe { ShimBuffer::from_raw_parts(data, size) }?.into_vec())
     }
 }
 
 impl Drop for OpenMuxer {
     fn drop(&mut self) {
-        self.release();
+        // SAFETY: `self.pointer` is exclusively owned by `self` and closed exactly once here.
+        unsafe { usv_mux_close(self.pointer.as_ptr()) };
     }
 }
 
@@ -459,8 +573,8 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
     let mut channels: c_int = 0;
     let mut samples: i64 = 0;
     let mut planar: *mut f32 = ptr::null_mut();
-    // SAFETY: `data` outlives the call; the shim writes its own allocation
-    // into `planar` with `channels * samples` floats.
+    // SAFETY: `data` and `formats` outlive the call; on success the shim writes a freshly
+    // allocated `channels * samples` float buffer (or NULL when empty) into `planar`.
     let code = unsafe {
         usv_decode_audio(
             data.as_ptr(),
@@ -475,9 +589,9 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
         )
     };
     check(code)?;
-    // SAFETY: on success the shim hands ownership of `planar` (null or `channels * samples`
-    // floats) to the caller; wrapping it immediately guarantees `usv_free` on every exit path.
-    let planar = unsafe { ShimBuffer::from_raw(planar) };
+    // SAFETY: on success the shim handed ownership of `planar` (null or allocated by `av_malloc`);
+    // wrapping it before extent checks guarantees `usv_free` runs on every error return.
+    let owned_planar = unsafe { ShimBuffer::take_raw(planar) };
     if rate <= 0 || channels <= 0 || samples < 0 {
         return Err(Error::Codec(
             "the audio decoder reported an invalid track extent".to_owned(),
@@ -488,17 +602,9 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
         .ok_or_else(|| {
             Error::Codec("the audio decoder reported an overflowing track extent".to_owned())
         })?;
-    if samples > 0 && planar.is_null() {
-        return Err(Error::Codec(
-            "the audio decoder returned a null buffer for non-empty samples".to_owned(),
-        ));
-    }
-    let values = if planar.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: the shim allocated `count` floats at `planar` and handed ownership to `planar`.
-        unsafe { planar.as_slice(count) }.to_vec()
-    };
+    // SAFETY: the shim allocated `count` initialized floats when `count > 0`; `with_len` verifies
+    // non-null, alignment, and byte-length bounds before reading.
+    let values = unsafe { owned_planar.with_len(count) }?.into_vec();
     Ok(DecodedAudio {
         rate: rate as u32,
         channels: channels as usize,
@@ -559,8 +665,7 @@ pub(crate) fn probe_media(
     timeout_ms: i64,
 ) -> Result<ContainerFormat> {
     let formats = demuxers(formats)?;
-    // SAFETY: all-zero is a valid value of the plain C struct.
-    let mut raw: RawProbe = unsafe { std::mem::zeroed() };
+    let mut raw = RawProbe::zeroed();
     // SAFETY: `data` and `formats` outlive the call; the shim writes `raw`
     // and keeps no pointer.
     let code = unsafe {
@@ -618,27 +723,32 @@ pub(crate) fn decode_video(
     resolution: (u32, u32),
     rgb24: &mut [u8],
 ) -> Result<u32> {
-    let int = |value: u32, what: &str| {
-        c_int::try_from(value).map_err(|_| {
-            Error::Invalid(format!(
-                "a reference video's {what} of {value} is out of range"
-            ))
-        })
-    };
+    let c_frame_rate = checked_positive_c_int(frame_rate, "frame rate")?;
+    let c_start_frame = checked_c_int(start_frame, "start frame")?;
+    let c_frames = checked_positive_c_int(frames, "frame count")?;
+    let c_width = checked_positive_c_int(resolution.0, "width")?;
+    let c_height = checked_positive_c_int(resolution.1, "height")?;
+    let expected_bytes = checked_rgb24_bytes(frames, resolution.0, resolution.1)?;
+    if rgb24.len() != expected_bytes {
+        return Err(Error::Invalid(format!(
+            "a reference video's RGB24 buffer holds {} bytes, expected {expected_bytes}",
+            rgb24.len()
+        )));
+    }
     let formats = demuxers(&readable::VIDEO_DEMUXERS)?;
     let mut decoded: c_int = 0;
-    // SAFETY: the descriptor stays open for the call; `rgb24` is writable for
-    // its length, which the shim checks against the clip before writing; the
-    // shim writes one count into `decoded`.
+    // SAFETY: the descriptor stays open for the call; `rgb24` is verified above to match
+    // `frames * width * height * 3` writable bytes (also checked by the shim), and `decoded` is a
+    // live writable `c_int`.
     let code = unsafe {
         usv_decode_video(
             source.as_raw_fd(),
             formats.as_ptr(),
-            int(frame_rate, "frame rate")?,
-            int(start_frame, "start frame")?,
-            int(frames, "frame count")?,
-            int(resolution.0, "width")?,
-            int(resolution.1, "height")?,
+            c_frame_rate,
+            c_start_frame,
+            c_frames,
+            c_width,
+            c_height,
             CALL_TIMEOUT_MS,
             rgb24.as_mut_ptr(),
             rgb24.len(),
@@ -646,5 +756,73 @@ pub(crate) fn decode_video(
         )
     };
     check(code)?;
-    Ok(u32::try_from(decoded).unwrap_or(0))
+    let decoded = u32::try_from(decoded)
+        .ok()
+        .filter(|&count| count <= frames)
+        .ok_or_else(|| {
+            Error::Codec(format!(
+                "the video decoder reported an out-of-range frame count {decoded} for {frames} requested frames"
+            ))
+        })?;
+    Ok(decoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DUMMY_ENCODER: EncoderSpec = (c"libx264", c"", 1, 1_000_000);
+
+    #[test]
+    fn encode_video_unit_rejects_short_buffer_and_overflow_before_c() {
+        let err = encode_video_unit(DUMMY_ENCODER, &[0u8; 5], 1, 2, 2, 24)
+            .expect_err("short RGB24 slice must be rejected before FFI");
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+
+        let err = encode_video_unit(DUMMY_ENCODER, &[], 0, 2, 2, 24)
+            .expect_err("zero frames must be rejected before FFI");
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+
+        let err = encode_video_unit(DUMMY_ENCODER, &[], u32::MAX, 2, 2, 24)
+            .expect_err("frames exceeding c_int::MAX must be rejected before FFI");
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn encode_audio_track_rejects_mismatched_pcm_and_invalid_extents_before_c() {
+        let err = encode_audio_track(DUMMY_ENCODER, &[0i16; 3], 2, 48_000)
+            .expect_err("short stereo PCM buffer must be rejected before FFI");
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+
+        let err = encode_audio_track(DUMMY_ENCODER, &[], 0, 48_000)
+            .expect_err("zero samples must be rejected before FFI");
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+
+        let err = encode_audio_track(DUMMY_ENCODER, &[0i16; 2], 1, u32::MAX)
+            .expect_err("rate exceeding c_int::MAX must be rejected before FFI");
+        assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn shim_buffer_validates_null_and_empty_extents() {
+        // SAFETY: null pointer with zero extent is explicitly valid and frees nothing.
+        let empty = unsafe { ShimBuffer::<u8>::from_raw_parts(ptr::null_mut(), 0) }
+            .expect("null with zero len succeeds");
+        assert!(empty.into_vec().is_empty());
+
+        // SAFETY: null pointer with non-zero extent must be refused without dereferencing.
+        let err = unsafe { ShimBuffer::<u8>::from_raw_parts(ptr::null_mut(), 4) }
+            .err()
+            .expect("null with non-zero len fails");
+        assert!(matches!(err, Error::Codec(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn raw_probe_zeroed_is_safe_and_empty() {
+        let raw = RawProbe::zeroed();
+        assert_eq!(raw.has_video, 0);
+        assert_eq!(raw.has_audio, 0);
+        assert_eq!(raw.frames, 0);
+        assert!(field(&raw.format_name).is_empty());
+    }
 }

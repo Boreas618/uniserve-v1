@@ -580,15 +580,27 @@ impl Client {
         }
         #[cfg(target_os = "linux")]
         {
-            let timeout_ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-            let mut fds = libc::pollfd {
-                fd: self.pidfd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `fds` points to a single initialized `pollfd` holding our open `pidfd`.
-            let rc = unsafe { libc::poll(&mut fds, 1, timeout_ms) };
-            rc > 0 && (fds.revents & libc::POLLIN) != 0
+            let deadline = Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+                let mut fds = libc::pollfd {
+                    fd: self.pidfd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `fds` points to a single initialized `pollfd` holding our open `pidfd`.
+                let rc = unsafe { libc::poll(&mut fds, 1, timeout_ms) };
+                if rc > 0 {
+                    return (fds.revents & libc::POLLIN) != 0;
+                }
+                if rc == 0 {
+                    return false;
+                }
+                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return false;
+                }
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {

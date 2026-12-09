@@ -21,7 +21,7 @@ use super::bundle::{Bundle, Spool};
 use super::load::{self, Deployment};
 use super::telemetry;
 use crate::pyrandom::Random;
-use crate::record::{Clock, Example, Record, rows_identity, wall};
+use crate::record::{Clock, Example, Record, Start, rows_identity, wall};
 use crate::spec::{DatasetKind, Direction, Metric, Point, TaskName};
 use crate::task::Task;
 use crate::transport::TaskRequest;
@@ -540,15 +540,17 @@ async fn execute_load(
                     }
                     Err(error) => {
                         let mut record = Record::start(
-                            &example,
-                            task.point.task.as_str(),
+                            Start {
+                                example: &example,
+                                task: task.point.task.as_str(),
+                                endpoint: &task.point.endpoint,
+                                base_url: &base_url,
+                                scheduled_time: scheduled,
+                                prompt_len: 0,
+                                requested_output_len: requested_output_len(&task.point, &example),
+                                video_shape: None,
+                            },
                             &clock,
-                            &task.point.endpoint,
-                            &base_url,
-                            scheduled,
-                            0,
-                            requested_output_len(&task.point, &example),
-                            None,
                         );
                         record.mark_transport_failure(&clock, &error);
                         record
@@ -822,12 +824,9 @@ async fn finalize_run(
     }
     let mut summary = match build_summary(
         point,
-        &prepared.origins,
+        prepared,
         &served,
         measurement.duration_s,
-        &prepared.task,
-        &prepared.selected,
-        prepared.tokenizer.as_deref(),
         server_version.as_ref(),
         &target.launch,
         &extra_checks,
@@ -1105,24 +1104,17 @@ pub fn metric_value(metrics: &Value, metric: &Metric) -> Option<f64> {
 /// # Errors
 ///
 /// When a task check's name repeats another's.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the summary's sources, each one's own"
-)]
-pub fn build_summary(
+fn build_summary(
     point: &Point,
-    base_urls: &[String],
+    prepared: &PreparedRun,
     records: &[&Record],
     duration_s: f64,
-    task: &Task,
-    selected: &Value,
-    tokenizer: Option<&tokenizers::Tokenizer>,
     server_version: Option<&Value>,
     launch: &Value,
     extra_checks: &[(&str, bool)],
 ) -> Result<Value> {
-    let mut metrics = crate::metrics::summarize(records, duration_s, tokenizer);
-    metrics.extend(task.summary_metrics(records));
+    let mut metrics = crate::metrics::summarize(records, duration_s, prepared.tokenizer.as_deref());
+    metrics.extend(prepared.task.summary_metrics(records));
     let metrics = Value::Object(metrics);
     let mut checks = crate::record::Validation::default();
     for metric in &point.metrics {
@@ -1134,7 +1126,7 @@ pub fn build_summary(
     for (name, ok) in extra_checks {
         checks.add_check(*name, *ok);
     }
-    let validation = task.validate(records)?.merged(checks)?;
+    let validation = prepared.task.validate(records)?.merged(checks)?;
     // Provenance warnings recorded alongside the run's summary.
     let mut warnings: Vec<String> = Vec::new();
     if server_version.is_none() {
@@ -1157,9 +1149,9 @@ pub fn build_summary(
         "model": point.model,
         "dataset": point.dataset,
         "endpoint": point.endpoint,
-        "base_urls": base_urls,
+        "base_urls": prepared.origins,
         "workload": point.workload(),
-        "selected_rows": selected,
+        "selected_rows": prepared.selected,
         "elapsed_s": duration_s,
         "request_count": records.len(),
         "ok_count": records.iter().filter(|record| record.is_success()).count(),

@@ -16,7 +16,7 @@ use anyhow::Result;
 use futures::StreamExt;
 use serde_json::{Map, Value};
 
-use crate::record::{Clock, Example, Record, VideoShape};
+use crate::record::{Clock, Example, Record, Start, VideoShape};
 use crate::spec::Video;
 
 /// A reference's media file, read before the request is measured.
@@ -127,15 +127,17 @@ pub async fn send(send: Send<'_>, request: &TaskRequest) -> Record {
         TaskRequest::Chat { .. } | TaskRequest::Images { .. } => (0, None),
     };
     let mut record = Record::start(
-        send.example,
-        send.task,
+        Start {
+            example: send.example,
+            task: send.task,
+            endpoint,
+            base_url: send.base_url,
+            scheduled_time: send.scheduled_time,
+            prompt_len: initial_prompt,
+            requested_output_len: send.output_len,
+            video_shape: initial_shape,
+        },
         send.clock,
-        endpoint,
-        send.base_url,
-        send.scheduled_time,
-        initial_prompt,
-        send.output_len,
-        initial_shape,
     );
     let result = tokio::time::timeout(send.timeout, async {
         match request {
