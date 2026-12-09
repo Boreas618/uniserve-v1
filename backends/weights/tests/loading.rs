@@ -7,6 +7,10 @@
 
 // The helpers below unwrap; clippy's test detection needs the crate to say it is a test crate.
 #![cfg(test)]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests create temporary checkpoint directories and fixtures"
+)]
 
 use std::collections::BTreeMap;
 use std::path::Path;
