@@ -191,16 +191,16 @@ impl ReplayBuffer {
 
     /// Returns a snapshot of recent real batches matching `filter`.
     ///
-    /// Prioritizes verbatim real batches with `rows.len() >= 4` (so `Sanitizer`'s matched-sample
-    /// `B/2 + B/2` self-calibration exercises multi-row GEMM/MoE tiling in BOTH halves) ahead of
-    /// `2..=3`-row batches, falling back to single-row batches only when no multi-row batch exists
-    /// (such as concurrency-1 or single-request warmup traffic). When a real batch's rows fit
-    /// individually but together exceed `filter.max_total_tokens`, takes the largest verbatim row
-    /// prefix within the budget. When all eligible real rows individually exceed
-    /// `filter.max_total_tokens` (such as 128K long-context serving under `replay_tokens = 8192`),
-    /// extracts contiguous position-0 real prefix windows (preserving `kind` and up to
-    /// [`MAX_FOLLOWUP_TOKENS`] real follow-up tokens) rather than dropping all traffic. Returns
-    /// empty when no eligible real batches exist (never synthesizes inputs).
+    /// Prioritizes verbatim real multi-row batches (`rows.len() >= 4`, then `2..=3`) so
+    /// `Sanitizer`'s matched-sample `B/2 + B/2` self-calibration exercises multi-row GEMM/MoE
+    /// tiling in BOTH halves. When a multi-row batch (`eligible.len() >= 2`) cannot fit at least 2
+    /// rows verbatim inside `filter.max_total_tokens` (such as mid-length 4K–8K concurrent requests
+    /// or 128K long-context traffic under `replay_tokens = 8192`), extracts a contiguous
+    /// position-0 real prefix window across up to [`WINDOWED_TARGET_ROWS`] rows (preserving `kind`
+    /// and up to [`MAX_FOLLOWUP_TOKENS`] real follow-up tokens) rather than collapsing concurrent
+    /// traffic to `B = 1`. Falls back to single-row verbatim/windowed batches only when no
+    /// multi-row batch exists (e.g. concurrency-1 or single-request warmup traffic). Returns empty
+    /// when no eligible real batches exist (never synthesizes inputs).
     pub fn snapshot(&self, filter: &ReplayFilter) -> Vec<ReplayBatch> {
         if filter.max_batches == 0 || filter.max_total_tokens == 0 {
             return Vec::new();
@@ -262,7 +262,7 @@ impl ReplayBuffer {
                 }
             }
 
-            if !verbatim_rows.is_empty() {
+            if verbatim_rows.len() >= 2 {
                 let filtered = ReplayBatch {
                     seq: batch.seq,
                     rows: verbatim_rows,
@@ -275,24 +275,54 @@ impl ReplayBuffer {
                             break;
                         }
                     }
-                } else if filtered.rows.len() >= 2 {
-                    if pair_or_triple.len() < filter.max_batches {
-                        pair_or_triple.push(filtered);
-                    }
-                } else if quad_plus.is_empty()
-                    && pair_or_triple.is_empty()
-                    && single_row.len() < filter.max_batches
-                {
-                    single_row.push(filtered);
+                } else if pair_or_triple.len() < filter.max_batches {
+                    pair_or_triple.push(filtered);
                 }
                 continue;
             }
 
-            // Every eligible row in this batch individually exceeds `filter.max_total_tokens`
-            // (e.g. 128K prompts under `replay_tokens = 8192`). Build a contiguous position-0 real
-            // prefix window over non-multimodal rows so real long-context traffic is verified
-            // without synthetic fallback.
-            if !quad_plus.is_empty() || !pair_or_triple.is_empty() || !single_row.is_empty() {
+            if !verbatim_rows.is_empty() {
+                if quad_plus.is_empty()
+                    && pair_or_triple.is_empty()
+                    && single_row.len() < filter.max_batches
+                {
+                    single_row.push(ReplayBatch {
+                        seq: batch.seq,
+                        rows: verbatim_rows,
+                    });
+                }
+                // True single-row traffic (`eligible.len() == 1`) already fits verbatim; only
+                // multi-row batches (`eligible.len() >= 2`) fall through to `window_batch` so
+                // concurrent mid-length requests (e.g. 4K-8K under `replay_tokens = 8192`) stay
+                // multi-row for `B/2 + B/2` calibration instead of collapsing to `B = 1`.
+                if eligible.len() < 2 {
+                    continue;
+                }
+            }
+
+            // Either every eligible row individually exceeds `filter.max_total_tokens` (e.g. 128K
+            // prompts under `replay_tokens = 8192`) or a multi-row batch (`eligible.len() >= 2`)
+            // could only fit 1 row verbatim. Build a contiguous position-0 real prefix window over
+            // non-multimodal rows whenever no verbatim multi-row batch is available.
+            if !quad_plus.is_empty() || !pair_or_triple.is_empty() {
+                continue;
+            }
+            let sliceable_count = eligible.iter().filter(|row| !row.has_multimodal).count();
+            let projected_rows = sliceable_count
+                .min(WINDOWED_TARGET_ROWS)
+                .min(filter.max_total_tokens);
+            let wants_window = if projected_rows >= 4 {
+                windowed_quad.len() < filter.max_batches
+            } else if projected_rows >= 2 {
+                windowed_pair.len() < filter.max_batches
+            } else {
+                projected_rows == 1
+                    && single_row.is_empty()
+                    && windowed_quad.is_empty()
+                    && windowed_pair.is_empty()
+                    && windowed_single.len() < filter.max_batches
+            };
+            if !wants_window {
                 continue;
             }
             if let Some(windowed) = window_batch(batch.seq, &eligible, filter.max_total_tokens) {
@@ -313,15 +343,16 @@ impl ReplayBuffer {
             }
         }
 
-        // Prefer verbatim batches (`rows >= 4`, then `2..=3`, then `1`), falling back to
-        // contiguous real prefix windows only when no verbatim batch fits within
-        // `filter.max_total_tokens`.
+        // Prefer verbatim multi-row batches (`rows >= 4`, then `2..=3`), then multi-row real
+        // prefix windows (`windowed_quad`, then `windowed_pair`) so concurrent traffic keeps
+        // `B/2 + B/2` multi-row calibration, falling back to single-row verbatim/windowed batches
+        // only when no multi-row batch exists.
         let candidates: Vec<ReplayBatch> = if !quad_plus.is_empty() || !pair_or_triple.is_empty() {
             quad_plus.into_iter().chain(pair_or_triple).collect()
-        } else if !single_row.is_empty() {
-            single_row
         } else if !windowed_quad.is_empty() || !windowed_pair.is_empty() {
             windowed_quad.into_iter().chain(windowed_pair).collect()
+        } else if !single_row.is_empty() {
+            single_row
         } else {
             windowed_single
         };
@@ -780,5 +811,92 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].rows[0].request_id, 2);
+    }
+
+    #[test]
+    fn snapshot_windows_mid_length_multi_row_batches_instead_of_collapsing_to_single_row() {
+        let filter = ReplayFilter {
+            max_total_tokens: 8192,
+            max_row_tokens: Some(131_072 + MAX_FOLLOWUP_TOKENS),
+            max_batches: 4,
+            exclude_multimodal: true,
+        };
+
+        // 16 concurrent mid-length decode rows (5,000 tokens each): each row fits individually
+        // inside `max_total_tokens = 8,192`, so only 1 row fits verbatim (`verbatim_rows.len() ==
+        // 1`), yet `eligible.len() == 16`. Snapshot must window into a 4-row real batch rather
+        // than collapsing concurrent traffic to `B = 1`.
+        let buf = ReplayBuffer::default();
+        let decode_rows: Vec<ReplayRow> = (0..16_u64)
+            .map(|id| {
+                let base = (id as u32) * 100 + 1;
+                let prefix: Vec<u32> = (0..4999_u32).map(|i| base + (i % 97)).collect();
+                row(id, &prefix, &[base + 98], ReplayKind::Decode)
+            })
+            .collect();
+        let multi_seq = buf.record_batch(decode_rows.clone()).unwrap();
+
+        let batches = buf.snapshot(&filter);
+        assert_eq!(batches.len(), 1);
+        let snap = &batches[0];
+        assert_eq!(snap.seq, multi_seq);
+        assert_eq!(
+            snap.rows.len(),
+            WINDOWED_TARGET_ROWS,
+            "mid-length concurrent batch must window to 4 rows for B/2 + B/2 calibration"
+        );
+        assert_eq!(
+            snap.total_tokens(),
+            WINDOWED_TARGET_ROWS * MAX_WINDOWED_ROW_TOKENS
+        );
+        for (idx, snap_row) in snap.rows.iter().enumerate() {
+            assert_eq!(snap_row.request_id, idx as u64);
+            assert_eq!(snap_row.kind, ReplayKind::Decode);
+            assert_eq!(snap_row.total_tokens(), MAX_WINDOWED_ROW_TOKENS);
+            assert_eq!(snap_row.followup_tokens.len(), MAX_FOLLOWUP_TOKENS);
+            let joined: Vec<u32> = snap_row
+                .prefix_tokens
+                .iter()
+                .chain(&snap_row.step_tokens)
+                .chain(&snap_row.followup_tokens)
+                .copied()
+                .collect();
+            assert_eq!(
+                joined,
+                decode_rows[idx].prefix_tokens[..MAX_WINDOWED_ROW_TOKENS]
+            );
+        }
+
+        // A newer isolated 1-row tail batch (e.g. end of a wave) must not crowd out the 4-row
+        // windowed batch ahead of it.
+        buf.record_batch(vec![row(99, &vec![7; 4999], &[8], ReplayKind::Decode)])
+            .unwrap();
+        let with_tail = buf.snapshot(&filter);
+        assert_eq!(with_tail.len(), 1);
+        assert_eq!(with_tail[0].seq, multi_seq);
+        assert_eq!(with_tail[0].rows.len(), WINDOWED_TARGET_ROWS);
+
+        // A 2-row mid-length batch (`[5000, 5000]`) windows into a 2-row pair instead of `B = 1`.
+        let pair_buf = ReplayBuffer::default();
+        pair_buf
+            .record_batch(vec![
+                row(10, &vec![1; 4999], &[2], ReplayKind::Decode),
+                row(11, &vec![3; 4999], &[4], ReplayKind::Decode),
+            ])
+            .unwrap();
+        let pair = pair_buf.snapshot(&filter);
+        assert_eq!(pair.len(), 1);
+        assert_eq!(pair[0].rows.len(), 2);
+        assert_eq!(pair[0].total_tokens(), MAX_WINDOWED_ROW_TOKENS * 2);
+
+        // Genuine single-request traffic (`eligible.len() == 1`) stays verbatim without slicing.
+        let single_buf = ReplayBuffer::default();
+        single_buf
+            .record_batch(vec![row(50, &vec![9; 4999], &[10], ReplayKind::Decode)])
+            .unwrap();
+        let single = single_buf.snapshot(&filter);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].rows.len(), 1);
+        assert_eq!(single[0].total_tokens(), 5000);
     }
 }
