@@ -9,10 +9,28 @@
 //! slots' spares, `slots · (R − 1)` pages of each layer field, slot `s`'s spare `i` at page
 //! `s · (R − 1) + i`.
 //!
-//! Every range starts at a multiple of [`MAX_ALIGN`], so a page at a multiple of its own bytes
-//! from it lies at a multiple of its alignment, as the tables and the kernels address it.
+//! ## Chunk-of-slots-major VMM layout
+//!
+//! Step pages are partitioned into [`STEP_CHUNK_SLOTS`]-slot chunks in virtual address order, with
+//! each chunk starting and ending on a [`MAX_ALIGN`] (2 MiB) VMM boundary. Within each chunk,
+//! layer fields are packed in descending alignment order (so 2 MiB recurrent state fields sit back
+//! to back with zero inter-field padding, followed by smaller conv state fields and a single
+//! 2 MiB tail pad per chunk).
+//!
+//! Because all fields for slots `[c · STEP_CHUNK_SLOTS, (c + 1) · STEP_CHUNK_SLOTS)` live inside
+//! chunk `c`, reserving the full virtual address span once keeps every `spares[field, slot, spare]`
+//! byte offset and CUDA Graph pointer permanently fixed while allowing physical VMM backing to be
+//! mapped incrementally as a contiguous prefix of chunks `0..mapped_chunks`.
 
 use super::layout::{CacheLayout, MAX_ALIGN};
+
+/// Number of request slots grouped into each 2 MiB-aligned VMM step-page chunk.
+///
+/// For `Qwen3.6-35B-A3B` BF16 + MTP-3 (`slots = 128`, `spares_per_slot = 3`, 30 recurrent +
+/// 30 conv fields), one 8-slot chunk is `1,474 MiB` (`1.44 GiB` / `1.55 GB`) and all 16 chunks
+/// total `23,584 MiB` (`23.03 GiB` / `24.73 GB`), saving `23.18 GB/GPU` when a coexisting epoch
+/// opens with only chunk 0 mapped while bounding each demand-page chunk to sub-millisecond zeroing.
+pub(crate) const STEP_CHUNK_SLOTS: u32 = 8;
 
 /// How many step pages the rank keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,64 +40,256 @@ pub struct StepCounts {
     pub pages: u32,
 }
 
+/// One [`MAX_ALIGN`]-aligned VMM chunk of step pages covering a contiguous group of request slots
+/// across all layer fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StepChunk {
+    /// First byte offset of this chunk in the arena's view (aligned to [`MAX_ALIGN`]).
+    pub(crate) offset: u64,
+    /// Byte length of this chunk (a positive multiple of [`MAX_ALIGN`]).
+    pub(crate) length: u64,
+    /// First 0-based request slot covered by this chunk (`0` when unchunked).
+    pub(crate) first_slot: u32,
+    /// Number of request slots covered by this chunk (`0` when unchunked).
+    pub(crate) slot_count: u32,
+    /// First spare-page index covered by this chunk (`0..counts.pages`).
+    pub(crate) first_page: u32,
+    /// Number of spare-page indices covered by this chunk.
+    pub(crate) page_count: u32,
+    /// Per layer field `f`, the arena byte offset of this chunk's first spare page for field `f`.
+    field_bases: Vec<u64>,
+}
+
+impl StepChunk {
+    /// Exclusive end byte offset of this chunk in the arena's view.
+    pub(crate) fn end(&self) -> u64 {
+        self.offset + self.length
+    }
+}
+
 /// Where the step pages lie in the arena's view: every offset is a byte offset of the arena.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StepPages {
     pub(crate) counts: StepCounts,
-    /// Per layer field, the offset of its first spare page.
-    bases: Vec<u64>,
-    /// The first byte of the step pages and the bytes past it they take.
+    /// Chunk-of-slots-major VMM chunks in ascending virtual address order.
+    chunks: Vec<StepChunk>,
+    /// Slots per chunk (`0` when constructed without slot partitioning, e.g. single-chunk spares).
+    chunk_slots: u32,
+    /// Spare pages per full chunk (`counts.pages` when unchunked, `0` when empty).
+    chunk_pages: u32,
+    /// The first byte of the step pages (`region`) and the total reserved bytes past it.
     pub(crate) range: (u64, u64),
 }
 
 impl StepPages {
-    /// The step pages `counts` states of `layout` after `region` bytes of the region's memory.
+    /// Single-chunk step pages `counts` states of `layout` after `region` bytes of the region's
+    /// memory (used for [`super::ShapePages`] spare segments and unslotted callers).
     pub(crate) fn new(layout: &CacheLayout, counts: StepCounts, region: u64) -> Self {
-        let start = region.next_multiple_of(MAX_ALIGN);
-        let mut end = start;
-        // Each field's pages from the next multiple of the largest alignment.
-        let bases: Vec<u64> = match counts.pages {
-            0 => Vec::new(),
-            count => layout
-                .fields
-                .iter()
-                .map(|page| {
-                    let at = end;
-                    end = (end + page.bytes * u64::from(count)).next_multiple_of(MAX_ALIGN);
-                    at
-                })
-                .collect(),
+        Self::chunked(layout, counts, 0, region)
+    }
+
+    /// Chunk-of-slots-major step pages `counts` states of `layout` for `slots` request slots
+    /// after `region` bytes of the region's memory.
+    ///
+    /// When `slots > 0` and `counts.pages` is a positive multiple of `slots`, partitions slots into
+    /// [`STEP_CHUNK_SLOTS`]-slot chunks so each chunk is independently mappable as a VMM segment.
+    /// Otherwise emits a single chunk covering all `counts.pages` spare pages.
+    pub(crate) fn chunked(
+        layout: &CacheLayout,
+        counts: StepCounts,
+        slots: u32,
+        region: u64,
+    ) -> Self {
+        if counts.pages == 0 || layout.fields.is_empty() {
+            return Self {
+                counts,
+                chunks: Vec::new(),
+                chunk_slots: 0,
+                chunk_pages: 0,
+                range: (region, 0),
+            };
+        }
+
+        // Place higher-alignment fields first within each chunk so large VMM-aligned recurrent
+        // state planes pack back to back without inter-field alignment holes.
+        let mut order: Vec<usize> = (0..layout.fields.len()).collect();
+        order.sort_by(|&a, &b| {
+            layout.fields[b]
+                .align
+                .cmp(&layout.fields[a].align)
+                .then_with(|| a.cmp(&b))
+        });
+
+        struct ChunkSpan {
+            first_slot: u32,
+            slot_count: u32,
+            first_page: u32,
+            page_count: u32,
+        }
+
+        let (chunk_slots, chunk_pages, spans) = if slots > 0 && counts.pages.is_multiple_of(slots) {
+            let spares_per_slot = counts.pages / slots;
+            let step_slots = STEP_CHUNK_SLOTS.min(slots);
+            let step_pages = step_slots * spares_per_slot;
+            let mut spans = Vec::with_capacity(slots.div_ceil(step_slots) as usize);
+            let mut first_slot = 0u32;
+            while first_slot < slots {
+                let slot_count = (slots - first_slot).min(step_slots);
+                spans.push(ChunkSpan {
+                    first_slot,
+                    slot_count,
+                    first_page: first_slot * spares_per_slot,
+                    page_count: slot_count * spares_per_slot,
+                });
+                first_slot += slot_count;
+            }
+            (step_slots, step_pages, spans)
+        } else {
+            (
+                0,
+                counts.pages,
+                vec![ChunkSpan {
+                    first_slot: 0,
+                    slot_count: 0,
+                    first_page: 0,
+                    page_count: counts.pages,
+                }],
+            )
         };
-        let bytes = if bases.is_empty() { 0 } else { end - region };
+
+        let mut end = region.next_multiple_of(MAX_ALIGN);
+        let mut chunks = Vec::with_capacity(spans.len());
+        for ChunkSpan {
+            first_slot,
+            slot_count,
+            first_page,
+            page_count,
+        } in spans
+        {
+            let offset = end;
+            let mut pos = offset;
+            let mut field_bases = vec![0u64; layout.fields.len()];
+            for &field_idx in &order {
+                let page = &layout.fields[field_idx];
+                pos = pos.next_multiple_of(page.align);
+                field_bases[field_idx] = pos;
+                pos += page.bytes * u64::from(page_count);
+            }
+            end = pos.next_multiple_of(MAX_ALIGN);
+            chunks.push(StepChunk {
+                offset,
+                length: end - offset,
+                first_slot,
+                slot_count,
+                first_page,
+                page_count,
+                field_bases,
+            });
+        }
 
         Self {
             counts,
-            bases,
-            range: (region, bytes),
+            chunks,
+            chunk_slots,
+            chunk_pages,
+            range: (region, end - region),
         }
     }
 
-    /// The bytes the step pages add to the arena's view, from the end of the region's memory.
+    /// The total reserved bytes the step pages add to the arena's view, from `region`.
     pub(crate) fn bytes(&self) -> u64 {
         self.range.1
+    }
+
+    /// The chunk-of-slots-major VMM chunks in virtual address order.
+    #[cfg(test)]
+    pub(crate) fn chunks(&self) -> &[StepChunk] {
+        &self.chunks
+    }
+
+    /// Per-chunk VMM segment byte lengths in virtual address order, summing to [`Self::bytes`].
+    ///
+    /// For any split arena `range.0` is already [`MAX_ALIGN`]-aligned so each entry equals
+    /// `chunk.length`; when `range.0` has a leading alignment pad, chunk 0 absorbs that pad so
+    /// the concatenated parts cover `[range.0, range.0 + bytes())` contiguously.
+    pub(crate) fn chunk_lengths(&self) -> Vec<u64> {
+        let mut lengths = Vec::with_capacity(self.chunks.len());
+        let mut cursor = self.range.0;
+        for chunk in &self.chunks {
+            let end = chunk.end();
+            lengths.push(end - cursor);
+            cursor = end;
+        }
+        lengths
+    }
+
+    /// Number of leading chunks required so 1-based request slot `slot` (`1..=slots`) has all of
+    /// its spare pages across every layer field mapped.
+    pub(crate) fn chunks_for_slot(&self, slot: u32) -> usize {
+        if self.chunks.is_empty() || slot == 0 {
+            return 0;
+        }
+        if self.chunk_slots == 0 {
+            return self.chunks.len();
+        }
+        let zero_based = slot - 1;
+        ((zero_based / self.chunk_slots) as usize + 1).min(self.chunks.len())
+    }
+
+    /// Number of leading 1-based request slots covered when `mapped_chunks` leading chunks are
+    /// mapped (`u32::MAX` when unchunked and mapped).
+    #[cfg(test)]
+    pub(crate) fn mapped_slots(&self, mapped_chunks: usize) -> u32 {
+        if self.chunks.is_empty() {
+            return u32::MAX;
+        }
+        if self.chunk_slots == 0 {
+            return if mapped_chunks >= self.chunks.len() {
+                u32::MAX
+            } else {
+                0
+            };
+        }
+        self.chunks
+            .iter()
+            .take(mapped_chunks)
+            .map(|chunk| chunk.slot_count)
+            .sum()
+    }
+
+    /// Exclusive arena byte offset covered when `mapped_chunks` leading chunks are mapped.
+    #[cfg(test)]
+    pub(crate) fn mapped_end(&self, mapped_chunks: usize) -> u64 {
+        if mapped_chunks == 0 || self.chunks.is_empty() {
+            return self.range.0;
+        }
+        self.chunks[mapped_chunks.min(self.chunks.len()) - 1].end()
     }
 
     /// The first `pages` spare pages of each layer field, `[fields, pages]` byte offsets, layer
     /// field `f`'s page `i` at `[f, i]`; `None` when the rank keeps fewer.
     pub(crate) fn spares(&self, layout: &CacheLayout, pages: u32) -> Option<Vec<i64>> {
-        if pages > self.counts.pages || self.bases.len() != layout.fields.len() {
+        if pages > self.counts.pages {
             return None;
         }
-        Some(
-            layout
-                .fields
-                .iter()
-                .zip(&self.bases)
-                .flat_map(|(page, base)| {
-                    (0..u64::from(pages)).map(move |index| (base + index * page.bytes) as i64)
-                })
-                .collect(),
-        )
+        if pages == 0 {
+            return Some(Vec::new());
+        }
+        if self.chunks.is_empty() || self.chunks[0].field_bases.len() != layout.fields.len() {
+            return None;
+        }
+        let chunk_pages = self.chunk_pages;
+        let mut out = Vec::with_capacity(layout.fields.len() * pages as usize);
+        for (field_idx, page) in layout.fields.iter().enumerate() {
+            for index in 0..pages {
+                let chunk_idx = (index / chunk_pages) as usize;
+                let local = index % chunk_pages;
+                let offset =
+                    self.chunks[chunk_idx].field_bases[field_idx] + u64::from(local) * page.bytes;
+                out.push(offset as i64);
+            }
+        }
+        Some(out)
     }
 }
 
@@ -112,20 +322,178 @@ mod tests {
         CacheLayout::new(&contexts, 16, DType::BF16).unwrap()
     }
 
-    /// Spare pages lie after the region's memory, each field's from a multiple of the largest
-    /// alignment, a spare at its index times the page's bytes.
+    fn qwen36_mtp3_layout() -> CacheLayout {
+        let conv = StateField {
+            name: "conv".to_owned(),
+            dtype: DType::BF16,
+            // 24,576 BF16 elements = 48 KiB (`align = 16 KiB`).
+            dims: vec![3, 8192],
+        };
+        let recurrent = StateField {
+            name: "recurrent".to_owned(),
+            dtype: DType::BF16,
+            // 1,048,576 BF16 elements = 2 MiB (`align = 2 MiB`).
+            dims: vec![32, 128, 256],
+        };
+        let layers = vec![vec![conv, recurrent]; 30];
+        let contexts = [
+            ContextLayout::appended_planes(
+                "kv",
+                (0, 0),
+                2,
+                vec![
+                    StateField {
+                        name: "keys".to_owned(),
+                        dtype: DType::BF16,
+                        dims: vec![1, 64],
+                    },
+                    StateField {
+                        name: "values".to_owned(),
+                        dtype: DType::BF16,
+                        dims: vec![1, 64],
+                    },
+                ],
+            ),
+            ContextLayout::overwritten("gdn", 0, layers),
+        ];
+        CacheLayout::new(&contexts, 16, DType::BF16).unwrap()
+    }
+
+    /// Single-chunk step pages pack higher-alignment fields first within the 2 MiB-aligned chunk,
+    /// preserve per-field alignment and stride, and refuse counts past `counts.pages`.
     #[test]
-    fn a_spare_page_follows_the_region_at_its_field_s_stride() {
+    fn single_chunk_step_pages_align_and_pack_fields() {
         let layout = layout();
         let counts = StepCounts { pages: 4 };
         let pages = StepPages::new(&layout, counts, 3 << 20);
 
         let columns = pages.spares(&layout, 2).unwrap();
         let start = 4u64 << 20;
-        assert_eq!(columns[..2], [start as i64, (start + 512) as i64]);
-        // The second field's pages from the next multiple of 2 MiB.
-        assert_eq!(columns[2], (start + (2 << 20)) as i64);
+        // `matrix` (1024 B, align 1024) precedes `window` (512 B, align 512) inside the chunk.
+        assert_eq!(columns[2], start as i64);
+        assert_eq!(columns[3], (start + 1024) as i64);
+        assert_eq!(columns[0], (start + 4 * 1024) as i64);
+        assert_eq!(columns[1], (start + 4 * 1024 + 512) as i64);
         assert!(pages.spares(&layout, 5).is_none());
-        assert_eq!(pages.bytes(), (4 << 20) + (1 << 20));
+        // Leading 1 MiB alignment pad (`3 MiB -> 4 MiB`) + one 2 MiB chunk = 3 MiB.
+        assert_eq!(pages.bytes(), 3 << 20);
+        assert_eq!(pages.chunk_lengths(), vec![3 << 20]);
+    }
+
+    /// Chunk-of-slots-major layout places every field of every slot inside its own 2 MiB-aligned
+    /// chunk so mapping any leading chunk prefix `[0..k)` yields a contiguous mapped VA prefix
+    /// covering all fields of slots `1..=mapped_slots` while every higher slot lies at or past
+    /// `mapped_end`.
+    #[test]
+    fn chunked_step_pages_keep_slots_contiguous_per_chunk_and_non_overlapping() {
+        let layout = layout();
+        let slots = 20u32;
+        let spares_per_slot = 3u32;
+        let total_pages = slots * spares_per_slot;
+        let region = 16u64 << 20;
+        let pages = StepPages::chunked(&layout, StepCounts { pages: total_pages }, slots, region);
+
+        // 20 slots at 8 slots/chunk => chunks of 8, 8, and 4 slots.
+        assert_eq!(pages.chunks().len(), 3);
+        assert_eq!(
+            pages
+                .chunks()
+                .iter()
+                .map(|c| (c.first_slot, c.slot_count, c.first_page, c.page_count))
+                .collect::<Vec<_>>(),
+            vec![(0, 8, 0, 24), (8, 8, 24, 24), (16, 4, 48, 12)]
+        );
+        for chunk in pages.chunks() {
+            assert_eq!(chunk.offset % MAX_ALIGN, 0);
+            assert_eq!(chunk.length % MAX_ALIGN, 0);
+        }
+        assert_eq!(
+            pages.chunk_lengths().iter().sum::<u64>(),
+            pages.bytes(),
+            "chunk lengths sum exactly to total reserved bytes"
+        );
+        assert_eq!(pages.chunks_for_slot(0), 0);
+        assert_eq!(pages.chunks_for_slot(1), 1);
+        assert_eq!(pages.chunks_for_slot(8), 1);
+        assert_eq!(pages.chunks_for_slot(9), 2);
+        assert_eq!(pages.chunks_for_slot(16), 2);
+        assert_eq!(pages.chunks_for_slot(17), 3);
+        assert_eq!(pages.chunks_for_slot(20), 3);
+
+        let spares = pages.spares(&layout, total_pages).unwrap();
+        assert_eq!(spares.len(), layout.fields.len() * total_pages as usize);
+
+        // Verify alignment, non-overlap, and strict chunk containment for every (field, slot, spare).
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(spares.len());
+        for (f, field) in layout.fields.iter().enumerate() {
+            for slot_1based in 1..=slots {
+                let s = slot_1based - 1;
+                let required_chunks = pages.chunks_for_slot(slot_1based);
+                let chunk = &pages.chunks()[required_chunks - 1];
+                for r in 0..spares_per_slot {
+                    let page_idx = s * spares_per_slot + r;
+                    let off = spares[f * total_pages as usize + page_idx as usize] as u64;
+                    assert_eq!(off % field.align, 0, "field {f} alignment violated");
+                    assert!(
+                        off >= chunk.offset && off + field.bytes <= chunk.end(),
+                        "slot {slot_1based} field {f} page {r} at {off} outside chunk {:?}",
+                        chunk
+                    );
+                    ranges.push((off, off + field.bytes));
+                }
+            }
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "overlapping spare pages: {pair:?}");
+        }
+
+        // Prefix mapping invariant: with `k` chunks mapped, every slot `<= mapped_slots(k)` lies
+        // strictly below `mapped_end(k)` and every slot `> mapped_slots(k)` lies at or above it.
+        for k in 1..=pages.chunks().len() {
+            let mapped_slots = pages.mapped_slots(k);
+            let mapped_end = pages.mapped_end(k);
+            for (f, field) in layout.fields.iter().enumerate() {
+                for slot_1based in 1..=slots {
+                    let s = slot_1based - 1;
+                    for r in 0..spares_per_slot {
+                        let page_idx = s * spares_per_slot + r;
+                        let off = spares[f * total_pages as usize + page_idx as usize] as u64;
+                        if slot_1based <= mapped_slots {
+                            assert!(off + field.bytes <= mapped_end);
+                        } else {
+                            assert!(off >= mapped_end);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Validates exact `Qwen3.6-35B-A3B` BF16 + MTP-3 geometry (`slots = 128`, `spares = 3`,
+    /// 30×(`48 KiB` conv + `2 MiB` recurrent)): 16 chunks of `1,474 MiB` (`1.44 GiB`), saving
+    /// `> 21 GiB` (`> 23 GB`) when opening a coexisting epoch with chunk 0 mapped while adding only
+    /// `4 MiB` total alignment overhead across all 16 chunks.
+    #[test]
+    fn qwen36_mtp3_chunked_step_pages_bounds_coexisting_footprint() {
+        let layout = qwen36_mtp3_layout();
+        let slots = 128u32;
+        let spares_per_slot = 3u32;
+        let region = 100u64 << 30;
+        let pages = StepPages::chunked(
+            &layout,
+            StepCounts {
+                pages: slots * spares_per_slot,
+            },
+            slots,
+            region,
+        );
+
+        assert_eq!(pages.chunks().len(), 16);
+        assert_eq!(pages.chunks()[0].length, 1474 << 20);
+        assert_eq!(pages.bytes(), (16 * 1474) << 20);
+        let saved_coexisting = pages.bytes() - pages.chunks()[0].length;
+        assert_eq!(saved_coexisting, (15 * 1474) << 20);
+        assert!(saved_coexisting > 21u64 << 30);
     }
 }

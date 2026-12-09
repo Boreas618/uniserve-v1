@@ -41,13 +41,14 @@ pub(crate) fn grow_round(
     // region"` overlap while another session drains or shrinks never freezes `BufferPool::mapped`
     // for the rest of the engine's lifetime.
     blocked_grants.clear();
+    let step_mapped = binding.grow_step_pages(false)? as usize;
     sync_dual_rw_demand(schedulers, head, binding)?;
     let created = create_fitting_with_blocked(head, binding, None, Some(round), blocked_grants)?;
     if created > 0 {
         map_parked_owned_after_grow(head, binding, blocked_grants)?;
     }
     let reached = grow_regions(schedulers, head, binding)?;
-    Ok((created, reached))
+    Ok((created + step_mapped, reached))
 }
 
 /// Grows the engine's regions into the memory its GPUs' quotas hold now (`Promote { grow }`,
@@ -538,6 +539,9 @@ pub(crate) fn settle_warm(
     import_shared_segments(head, binding)
         .context("importing deferred shared predecessor KV segments")?;
     sync_mapped_tables(head, binding)?;
+    binding
+        .grow_step_pages(true)
+        .context("expanding chunked VMM step pages for warm serving")?;
     create_fitting(head, binding, arena, None)?;
     if arena.is_none() {
         raise_stated_units_to_mapped(head, binding)?;
