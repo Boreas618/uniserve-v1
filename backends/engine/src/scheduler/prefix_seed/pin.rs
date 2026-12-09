@@ -557,10 +557,11 @@ impl Scheduler {
     /// (`adj_aligned[i]`) over a contiguous slice `[lo..=hi]`. In addition to every shared internal
     /// branch (preserving shared `overwritten` boundary snapshots for all lanes), each active
     /// request whose prompt extends deeper than its deepest shared ancestor also emits a leaf
-    /// candidate (`holders = 1`); predecessor-side delta deduplication (`covered_by_home`) then
-    /// pins/imports only the uncovered suffix blocks and leaf `overwritten` snapshot so repeat
-    /// requests on active lanes hit their full prompt prefix immediately after cross-layout
-    /// cutover without duplicating shared trunk work.
+    /// candidate (`holders = 1`) whenever it either extends a shared branch (`shared_depth > 0`)
+    /// or already hit the prefix cache on admission (`cached_aligned >= block_size`); predecessor-
+    /// side delta deduplication (`covered_by_home`) then pins/imports only the uncovered suffix
+    /// blocks and leaf `overwritten` snapshot without duplicating unshared zero-hit prompts across
+    /// every successor replica.
     fn extract_candidate_prefixes(&self) -> Vec<CandidatePrefix> {
         let block_size = self.arenas.block_size;
         let max_after = self
@@ -645,11 +646,17 @@ impl Scheduler {
                 });
             }
 
-            // Active request prompt leaves extending past their deepest shared internal branch
-            // (including isolated single-holder requests where `shared_depth == 0`). When a
-            // request writes to the prefix cache, its full block-aligned prompt may already be
-            // committed even if `entry.binding.cached` recorded a shallower admission hit;
-            // `resolve_resident_prefix_ops` verifies exact residency in `shared_set`/`tier_set`.
+            // Active request prompt leaves extending past their deepest shared internal branch,
+            // gated on demonstrated prefix reuse: emit a single-holder leaf only when it either
+            // extends a multi-request shared prefix (`shared_depth > 0`) or already hit the prefix
+            // cache on admission (`cached_aligned >= block_size`). Completely unshared, never-hit
+            // prompts (`shared_depth == 0 && cached_aligned < block_size`) are already migrated
+            // directly to their single target replica via pre-copy + handoff; broadcasting them to
+            // every successor DP replica wastes `kv_rw` quota and triggers `Shortage` on zero-hit
+            // workloads. When a qualifying request writes to the prefix cache, its full
+            // block-aligned prompt may already be committed even if `entry.binding.cached`
+            // recorded a shallower admission hit; `resolve_resident_prefix_ops` verifies exact
+            // residency in `shared_set`/`tier_set`.
             for (idx, entry) in entries.iter().enumerate() {
                 let left = idx.checked_sub(1).map_or(0, |prev| adj_aligned[prev]);
                 let right = adj_aligned.get(idx).copied().unwrap_or(0);
@@ -657,6 +664,9 @@ impl Scheduler {
                 let max_prompt =
                     entry.prompt.len().saturating_sub(max_after) / block_size * block_size;
                 let cached_aligned = (entry.binding.cached as usize) / block_size * block_size;
+                if shared_depth == 0 && cached_aligned < block_size {
+                    continue;
+                }
                 let depth = if entry.binding.writes {
                     max_prompt
                 } else {
