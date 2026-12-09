@@ -96,6 +96,15 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
     drop(spec_file);
     let spec: SanitizerSpec =
         service::msgpack::decode(&encoded).context("decoding the sanitizer specification")?;
+    if let Some(supported) = spec.multicast_probed {
+        let devices: Vec<platform::DeviceId> = spec
+            .launch
+            .devices
+            .iter()
+            .filter_map(|&d| i32::try_from(d).ok().map(platform::DeviceId))
+            .collect();
+        platform::Communicator::seed_local_multicast_probe(&devices, supported);
+    }
 
     let began = Instant::now();
     let progress = Arc::new(Progress::default());

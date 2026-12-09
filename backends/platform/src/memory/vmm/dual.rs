@@ -12,7 +12,8 @@ use super::handle::{
 use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, create_local_allocation, grant_devices};
 use super::release::{
-    ReleasedItem, ReleasedSegments, UNMAP_CHUNK_BYTES, coalesce_unmap_runs_indexed, defer_backing,
+    ReleasedItem, ReleasedSegments, SET_ACCESS_CHUNK_BYTES, UNMAP_CHUNK_BYTES,
+    coalesce_access_runs, coalesce_unmap_runs_indexed, defer_backing,
 };
 use crate::driver::{Driver, driver};
 use crate::regions::Region;
@@ -1217,7 +1218,13 @@ impl DualMapping {
         for &item in &selected {
             let (offset, bytes, _, _) = item;
             match runs.last_mut() {
-                Some(run) if run.offset + run.bytes == offset => {
+                Some(run)
+                    if run.offset + run.bytes == offset
+                        && run
+                            .bytes
+                            .checked_add(bytes)
+                            .is_some_and(|total| total <= SET_ACCESS_CHUNK_BYTES) =>
+                {
                     run.bytes += bytes;
                     run.members.push(item);
                 }
@@ -1641,23 +1648,20 @@ impl DualMapping {
             return Err((error, unwind(staged, Some((order, entry)), iter)));
         }
 
-        // Phase 3: coalesce contiguous runs per alias and issue `cuMemSetAccess`. Any failure
-        // unwinds every staged mapping so no `PROT_NONE` zombie stays mapped.
-        let mut kernel_runs: Vec<(usize, usize, Protection)> = Vec::new();
-        let mut rw_mapped: Vec<(usize, usize)> = Vec::new();
-        for item in &staged {
-            match kernel_runs.last_mut() {
-                Some((start, len, prot))
-                    if *start + *len == item.kernel_offset && *prot == item.protection =>
-                {
-                    *len += item.bytes;
-                }
-                _ => kernel_runs.push((item.kernel_offset, item.bytes, item.protection)),
-            }
-            if let Some((rw_off, _)) = item.rw_target {
-                rw_mapped.push((rw_off, item.bytes));
-            }
-        }
+        // Phase 3: coalesce contiguous runs per alias (capped at `SET_ACCESS_CHUNK_BYTES` without
+        // splitting any segment so multi-GiB shared-segment imports release `driver_gate` between
+        // chunks) and issue `cuMemSetAccess`. Any failure unwinds every staged mapping so no
+        // `PROT_NONE` zombie stays mapped.
+        let kernel_runs = coalesce_access_runs(
+            staged
+                .iter()
+                .map(|item| (item.kernel_offset, item.bytes, item.protection)),
+            SET_ACCESS_CHUNK_BYTES,
+        );
+        let mut rw_mapped: Vec<(usize, usize)> = staged
+            .iter()
+            .filter_map(|item| item.rw_target.map(|(rw_off, _)| (rw_off, item.bytes)))
+            .collect();
         for (offset, bytes, protection) in kernel_runs {
             if let Err(error) = grant_devices(
                 self.kernel_address + offset as u64,
@@ -1670,14 +1674,13 @@ impl DualMapping {
         }
         if let Some(rw_base) = self.rw_address {
             rw_mapped.sort_by_key(|&(offset, _)| offset);
-            let mut rw_runs: Vec<(usize, usize)> = Vec::new();
-            for (offset, bytes) in rw_mapped {
-                match rw_runs.last_mut() {
-                    Some((start, len)) if *start + *len == offset => *len += bytes,
-                    _ => rw_runs.push((offset, bytes)),
-                }
-            }
-            for (offset, bytes) in rw_runs {
+            let rw_runs = coalesce_access_runs(
+                rw_mapped
+                    .into_iter()
+                    .map(|(offset, bytes)| (offset, bytes, ())),
+                SET_ACCESS_CHUNK_BYTES,
+            );
+            for (offset, bytes, ()) in rw_runs {
                 if let Err(error) = grant_devices(
                     rw_base + offset as u64,
                     bytes,
