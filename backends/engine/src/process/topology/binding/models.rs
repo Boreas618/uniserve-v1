@@ -88,8 +88,7 @@ impl WeightBinding {
     /// The index of the rank whose worker is `worker`, among the binding's ranks.
     fn rank_of(&self, worker: &Arc<Worker>) -> Option<usize> {
         self.ranks.iter().position(|rank| {
-            lock(rank)
-                .worker
+            rank.worker
                 .upgrade()
                 .is_some_and(|held| Arc::ptr_eq(&held, worker))
         })
@@ -133,9 +132,11 @@ impl WeightBinding {
                     return Ok(None);
                 };
                 let (model, weights, serving) = {
-                    let rank = lock(&self.ranks[index]);
-                    let serving: HashSet<WeightKey> =
-                        rank.serving.iter().map(|(key, _)| key.clone()).collect();
+                    let rank = &self.ranks[index];
+                    let serving: HashSet<WeightKey> = lock(&rank.serving)
+                        .iter()
+                        .map(|(key, _)| key.clone())
+                        .collect();
                     (Arc::clone(&rank.model), Arc::clone(&rank.weights), serving)
                 };
 
@@ -290,9 +291,8 @@ impl WeightBinding {
         kernels: Arc<ops::Generation>,
     ) -> Result<(Model, LoadedCandidate)> {
         let (device, model, weights, serving) = {
-            let rank = lock(&self.ranks[index]);
-            let serving: HashSet<WeightKey> = rank
-                .serving
+            let rank = &self.ranks[index];
+            let serving: HashSet<WeightKey> = lock(&rank.serving)
                 .iter()
                 .filter(|(_, writable)| !*writable)
                 .map(|(key, _)| key.clone())
@@ -395,20 +395,20 @@ impl WeightBinding {
         let mut first = Ok(());
         for loaded in drafting.ranks {
             let (weights, released) = {
-                let mut rank = lock(&self.ranks[loaded.rank]);
+                let rank = &self.ranks[loaded.rank];
                 let kept: HashSet<&WeightKey> = loaded
                     .order
                     .iter()
                     .filter(|(_, writable)| !*writable)
                     .map(|(key, _)| key)
                     .collect();
-                let released: Vec<WeightKey> = rank
-                    .serving
+                let mut serving = lock(&rank.serving);
+                let released: Vec<WeightKey> = serving
                     .iter()
                     .filter(|(key, writable)| !*writable && !kept.contains(key))
                     .map(|(key, _)| key.clone())
                     .collect();
-                rank.serving = loaded.order;
+                *serving = loaded.order;
                 (Arc::clone(&rank.weights), released)
             };
             weights.commit_tables();
@@ -462,7 +462,7 @@ impl WeightBinding {
     fn forget_added(&self, drafting: &Drafting) -> Result<()> {
         let mut first = Ok(());
         for loaded in &drafting.ranks {
-            let weights = Arc::clone(&lock(&self.ranks[loaded.rank]).weights);
+            let weights = Arc::clone(&self.ranks[loaded.rank].weights);
             weights.release_tables();
             let result = weights.forget(&loaded.added);
             if first.is_ok() {

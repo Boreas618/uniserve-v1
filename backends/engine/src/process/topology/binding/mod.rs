@@ -93,7 +93,7 @@ pub(crate) use self::experts::WeightsUpdated;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use self::ledger::QuotaLedger;
 #[cfg(test)]
@@ -266,9 +266,51 @@ pub(crate) struct Rank {
     pub encodes: bool,
 }
 
-impl Rank {
+/// One bound rank inside [`WeightBinding`]: identity and resource handles (`rank`, `worker`,
+/// `device`, `client`, `weights`, `cache`, `graphs`, `stream`, `model`, `encodes`) are immutable
+/// for the binding's lifetime and read lock-free so concurrent RPCs, CUDA queries
+/// (`cuMemGetInfo_v2`), and cache operations never serialize behind a per-rank mutex. Only the two
+/// rarely mutated fields (`fraction_bits` via atomics and `serving` via its own mutex) support
+/// concurrent updates.
+pub(super) struct BoundRank {
+    pub(super) rank: u32,
+    pub(super) worker: Weak<Worker>,
+    pub(super) device: DeviceId,
+    gpu_uuid: OnceLock<[u8; 16]>,
+    fraction_bits: AtomicU64,
+    pub(super) client: Arc<StorageClient>,
+    pub(super) weights: Arc<WeightStore>,
+    pub(super) cache: Option<Arc<Mutex<KvStorage>>>,
+    pub(super) graphs: Arc<Mutex<GraphPool>>,
+    pub(super) stream: Stream,
+    pub(super) _private: Option<Arc<crate::storage::client::SlotAccountingGuard>>,
+    pub(super) model: Arc<dyn ModelLoad>,
+    pub(super) serving: Mutex<Vec<(WeightKey, bool)>>,
+    pub(super) encodes: bool,
+}
+
+impl BoundRank {
+    fn from_rank(rank: Rank) -> Self {
+        Self {
+            rank: rank.rank,
+            worker: rank.worker,
+            device: rank.device,
+            gpu_uuid: OnceLock::new(),
+            fraction_bits: AtomicU64::new(rank.fraction.to_bits()),
+            client: rank.client,
+            weights: rank.weights,
+            cache: rank.cache,
+            graphs: rank.graphs,
+            stream: rank.stream,
+            _private: rank._private,
+            model: rank.model,
+            serving: Mutex::new(rank.serving),
+            encodes: rank.encodes,
+        }
+    }
+
     /// The rank's worker, until the epoch closed it.
-    fn worker(&self) -> Result<Arc<Worker>> {
+    pub(super) fn worker(&self) -> Result<Arc<Worker>> {
         self.worker
             .upgrade()
             .ok_or(Error::State("the rank's worker has closed"))
@@ -276,10 +318,32 @@ impl Rank {
 
     /// Whether the rank is one of the worker groups `groups`, as its worker's block tables
     /// number its group in the session. A rank whose worker closed is of none.
-    fn of(&self, groups: &[GroupId]) -> bool {
+    pub(super) fn of(&self, groups: &[GroupId]) -> bool {
         self.worker
             .upgrade()
             .is_some_and(|worker| groups.contains(&worker.group()))
+    }
+
+    /// Cached 16-byte GPU UUID of `self.device`, populated lazily on first query so repeated room
+    /// and locality checks do not repeat `cuDeviceGetUuid` driver calls.
+    pub(super) fn device_uuid(&self) -> Result<[u8; 16]> {
+        if let Some(&uuid) = self.gpu_uuid.get() {
+            return Ok(uuid);
+        }
+        let uuid = self.device.uuid()?.0;
+        let _ = self.gpu_uuid.set(uuid);
+        Ok(uuid)
+    }
+
+    /// The rank's current GPU quota share (`WorkerGroupConfig::device_fraction`).
+    pub(super) fn fraction(&self) -> f64 {
+        f64::from_bits(self.fraction_bits.load(Ordering::Acquire))
+    }
+
+    /// Updates the rank's GPU quota share atomically.
+    pub(super) fn set_fraction(&self, fraction: f64) {
+        self.fraction_bits
+            .store(fraction.to_bits(), Ordering::Release);
     }
 }
 
@@ -403,7 +467,7 @@ impl GraphLifecycle {
 /// (`PeerMesh`, `ArenaState`, `ModelStore`, `GraphLifecycle`, `QuotaLedger`) so each lock domain
 /// stays isolated.
 pub(crate) struct WeightBinding {
-    ranks: Vec<Mutex<Rank>>,
+    ranks: Vec<BoundRank>,
     mesh: PeerMesh,
     arenas: ArenaState,
     models: ModelStore,
@@ -516,7 +580,7 @@ fn share(fractions: &BTreeMap<u32, f64>, rank: u32) -> Result<f64> {
 }
 
 /// The room `rank`'s device has ([`Room::of`]).
-fn room_of(rank: &Rank) -> Result<Room> {
+fn room_of(rank: &BoundRank) -> Result<Room> {
     let (quota, _) = rank.client.usage(rank.device)?;
     let slab_free = crate::process::control::host::current_runtime().map_or(0, |runtime| {
         runtime.slab_pool().stats(rank.device).free_bytes
@@ -527,7 +591,7 @@ fn room_of(rank: &Rank) -> Result<Room> {
 }
 
 /// The room `rank`'s KV cache may take on its device ([`room_of`]).
-fn cache_room(rank: &Rank) -> Result<Room> {
+fn cache_room(rank: &BoundRank) -> Result<Room> {
     room_of(rank)
 }
 
@@ -597,7 +661,7 @@ impl WeightBinding {
     ) -> Self {
         let ledger = QuotaLedger::new(&ranks);
         Self {
-            ranks: ranks.into_iter().map(Mutex::new).collect(),
+            ranks: ranks.into_iter().map(BoundRank::from_rank).collect(),
             mesh: PeerMesh::new(remotes),
             arenas: ArenaState::new(),
             models: ModelStore::new(target),
@@ -646,7 +710,7 @@ impl WeightBinding {
     fn each<T: Send + 'static>(
         &self,
         label: &str,
-        work: impl Fn(usize, &Rank) -> Work<T>,
+        work: impl Fn(usize, &BoundRank) -> Work<T>,
     ) -> Result<Vec<T>> {
         self.each_of(None, label, work)
     }
@@ -663,18 +727,17 @@ impl WeightBinding {
         &self,
         groups: Option<&[GroupId]>,
         label: &str,
-        work: impl Fn(usize, &Rank) -> Work<T>,
+        work: impl Fn(usize, &BoundRank) -> Work<T>,
     ) -> Result<Vec<T>> {
         // Every rank's operation is passed on before any is waited for.
         let mut submitted = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
-            let rank = lock(rank);
             if let Some(groups) = groups
                 && !rank.of(groups)
             {
                 continue;
             }
-            let work = work(index, &rank);
+            let work = work(index, rank);
             let (value, produced) = crossbeam_channel::bounded(1);
 
             let submission = rank.worker().and_then(|worker| {
@@ -776,13 +839,12 @@ impl WeightBinding {
     ) -> Result<BTreeMap<[u8; 16], u64>> {
         let mut lowered = BTreeMap::new();
         for rank in &self.ranks {
-            let rank = lock(rank);
             let fraction = share(fractions, rank.rank)?;
             let total = rank.device.memory_info()?.total;
             let fall =
-                quota_limit(total, rank.fraction).saturating_sub(quota_limit(total, fraction));
+                quota_limit(total, rank.fraction()).saturating_sub(quota_limit(total, fraction));
             if fall > 0 {
-                lowered.insert(rank.device.uuid()?.0, fall);
+                lowered.insert(rank.device_uuid()?, fall);
             }
         }
         Ok(lowered)
@@ -813,10 +875,10 @@ impl WeightBinding {
     /// As [`Self::set_fractions`].
     pub(super) fn set_fractions_here(&self, fractions: &BTreeMap<u32, f64>) -> Result<()> {
         for rank in &self.ranks {
-            let mut rank = lock(rank);
-            rank.fraction = share(fractions, rank.rank)?.min(1.0);
+            let fraction = share(fractions, rank.rank)?.min(1.0);
+            rank.set_fraction(fraction);
             let total = rank.device.memory_info()?.total;
-            let limit = quota_limit(total, rank.fraction);
+            let limit = quota_limit(total, fraction);
             lock(&rank.graphs).set_limit(limit);
             // Restate the quota limit without touching `Item::Process` on the main rank
             // connection (the dedicated window connection owns `Item::Process`).
@@ -874,7 +936,7 @@ impl WeightBinding {
         let workers: Vec<Arc<Worker>> = self
             .ranks
             .iter()
-            .filter_map(|rank| lock(rank).worker.upgrade())
+            .filter_map(|rank| rank.worker.upgrade())
             .collect();
         for worker in workers {
             if let Err(error) = worker.warm_up_cold() {
@@ -911,7 +973,7 @@ impl WeightBinding {
             }
         }
         for rank in &self.ranks {
-            if let Some(worker) = lock(rank).worker.upgrade() {
+            if let Some(worker) = rank.worker.upgrade() {
                 worker.set_serving_idle(idle);
             }
         }
@@ -1076,9 +1138,9 @@ impl WeightBinding {
         self.ranks
             .iter()
             .filter_map(|rank| {
-                let rank = lock(rank);
                 let group = rank.worker.upgrade()?.group();
-                Some(served(group, rank.encodes, &rank.serving))
+                let serving = lock(&rank.serving);
+                Some(served(group, rank.encodes, &serving))
             })
             .collect()
     }
@@ -1213,15 +1275,13 @@ impl WeightBinding {
         worker: &Arc<Worker>,
         address: u64,
     ) -> Option<crate::runner::RunnerId> {
-        let rank = self.ranks.iter().map(|rank| lock(rank)).find(|rank| {
+        let rank = self.ranks.iter().find(|rank| {
             rank.worker
                 .upgrade()
                 .is_some_and(|held| Arc::ptr_eq(&held, worker))
         })?;
-        let graphs = Arc::clone(&rank.graphs);
-        drop(rank);
 
-        lock(&graphs).runner_of(address)
+        lock(&rank.graphs).runner_of(address)
     }
 
     /// Maps on the device of `worker`'s rank a region of `bytes` for its runner `runner`'s shape
@@ -1240,17 +1300,14 @@ impl WeightBinding {
         let rank = self
             .ranks
             .iter()
-            .map(|rank| lock(rank))
             .find(|rank| {
                 rank.worker
                     .upgrade()
                     .is_some_and(|held| Arc::ptr_eq(&held, worker))
             })
             .ok_or(Error::State("the worker serves no rank of this process"))?;
-        let graphs = Arc::clone(&rank.graphs);
-        drop(rank);
 
-        lock(&graphs).open_region(runner, generation, bytes)
+        lock(&rank.graphs).open_region(runner, generation, bytes)
     }
 
     /// Kernel generation `generation` committed: on every rank of this process, each region it
@@ -1289,8 +1346,7 @@ impl WeightBinding {
     fn each_pool(&self, operation: impl Fn(&mut GraphPool) -> Result<()>) -> Result<()> {
         let mut first = Ok(());
         for rank in &self.ranks {
-            let graphs = Arc::clone(&lock(rank).graphs);
-            let result = operation(&mut lock(&graphs));
+            let result = operation(&mut lock(&rank.graphs));
             if first.is_ok() {
                 first = result;
             }

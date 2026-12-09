@@ -17,7 +17,7 @@ use crate::storage::graph_pool::{GraphPool, Usage};
 use crate::storage::weights::WeightStore;
 use crate::worker::Result;
 
-use super::{KV_POOL, Rank, Work};
+use super::{BoundRank, KV_POOL, Rank, Work};
 
 /// What one rank's process holds in its GPU's quota beside its pools, private allocations, and the
 /// Storage Server's storages, as `Item::Process`. The process's first rank on a device holds the
@@ -158,19 +158,18 @@ impl QuotaLedger {
         devices
     }
 
-    pub(super) fn warm_processes(&self, ranks: &[Mutex<Rank>]) -> Vec<(DeviceId, u64)> {
+    pub(super) fn warm_processes(&self, ranks: &[BoundRank]) -> Vec<(DeviceId, u64)> {
         let reserved = lock(&self.reserved);
         ranks
             .iter()
             .zip(reserved.iter())
-            .map(|(rank, reservation)| (lock(rank).device, reservation.warm))
+            .map(|(rank, reservation)| (rank.device, reservation.warm))
             .collect()
     }
 
-    fn device_pools(ranks: &[Mutex<Rank>]) -> BTreeMap<DeviceId, DevicePools> {
+    fn device_pools(ranks: &[BoundRank]) -> BTreeMap<DeviceId, DevicePools> {
         let mut devices: BTreeMap<DeviceId, DevicePools> = BTreeMap::new();
         for rank in ranks {
-            let rank = lock(rank);
             devices
                 .entry(rank.device)
                 .or_default()
@@ -179,10 +178,10 @@ impl QuotaLedger {
         devices
     }
 
-    fn first_ranks(ranks: &[Mutex<Rank>]) -> BTreeMap<DeviceId, usize> {
+    fn first_ranks(ranks: &[BoundRank]) -> BTreeMap<DeviceId, usize> {
         let mut first = BTreeMap::new();
         for (index, rank) in ranks.iter().enumerate() {
-            first.entry(lock(rank).device).or_insert(index);
+            first.entry(rank.device).or_insert(index);
         }
         first
     }
@@ -192,8 +191,8 @@ impl QuotaLedger {
     /// established (false if already reserved or rankless).
     pub(super) fn reserve_here(
         &self,
-        ranks: &[Mutex<Rank>],
-        each: impl FnOnce(&str, &dyn Fn(usize, &Rank) -> Work<u64>) -> Result<Vec<u64>>,
+        ranks: &[BoundRank],
+        each: impl FnOnce(&str, &dyn Fn(usize, &BoundRank) -> Work<u64>) -> Result<Vec<u64>>,
     ) -> Result<bool> {
         let mut reserved = lock(&self.reserved);
         if !reserved.is_empty() || ranks.is_empty() {
@@ -204,7 +203,7 @@ impl QuotaLedger {
         let devices = Self::device_pools(ranks);
         let measured = each(
             "measuring the process's device storage",
-            &|_, rank: &Rank| {
+            &|_, rank: &BoundRank| {
                 let nvml = Arc::clone(&nvml);
                 let device = rank.device;
                 let pools = devices.get(&device).cloned().unwrap_or_default();
@@ -221,7 +220,7 @@ impl QuotaLedger {
             .iter()
             .zip(measured)
             .map(|(rank, process)| {
-                let device = lock(rank).device;
+                let device = rank.device;
                 if !counted.insert(device) {
                     return Reservation {
                         warm: 0,
@@ -235,7 +234,6 @@ impl QuotaLedger {
             })
             .collect();
         for (rank, reservation) in ranks.iter().zip(&reservations) {
-            let rank = lock(rank);
             tracing::info!(
                 device = rank.device.0,
                 process = reservation.process,
@@ -243,7 +241,7 @@ impl QuotaLedger {
                 "the serving rank settles its process's exact device storage"
             );
             if reservation.process > 0 || !platform::private::is_registered(rank.device) {
-                Self::reserve_device_process(&rank, reservation.process)?;
+                Self::reserve_device_process(rank, reservation.process)?;
             }
         }
 
@@ -251,7 +249,7 @@ impl QuotaLedger {
         Ok(true)
     }
 
-    fn measure_reserved(&self, ranks: &[Mutex<Rank>]) -> Result<Vec<(DeviceId, Reservation, u64)>> {
+    fn measure_reserved(&self, ranks: &[BoundRank]) -> Result<Vec<(DeviceId, Reservation, u64)>> {
         let reserved: Vec<(DeviceId, Reservation)> = {
             let reservations = lock(&self.reserved);
             Self::first_ranks(ranks)
@@ -277,7 +275,7 @@ impl QuotaLedger {
 
     pub(super) fn exceeding_reservation(
         &self,
-        ranks: &[Mutex<Rank>],
+        ranks: &[BoundRank],
     ) -> Result<Vec<(DeviceId, u64, u64)>> {
         Ok(self
             .measure_reserved(ranks)?
@@ -287,7 +285,7 @@ impl QuotaLedger {
             .collect())
     }
 
-    pub(super) fn settle_process(&self, ranks: &[Mutex<Rank>]) -> Result<()> {
+    pub(super) fn settle_process(&self, ranks: &[BoundRank]) -> Result<()> {
         let mut reserved = lock(&self.reserved);
         if reserved.is_empty() {
             return Ok(());
@@ -322,7 +320,7 @@ impl QuotaLedger {
             } else {
                 let measured = measure(&nvml, device, &pools)?;
                 if measured < reservation.process {
-                    Self::reserve_device_process(&lock(&ranks[index]), measured)?;
+                    Self::reserve_device_process(&ranks[index], measured)?;
                     reservation.process = measured;
                     reservation.warm = reservation.warm.min(measured);
                 }
@@ -331,10 +329,9 @@ impl QuotaLedger {
         Ok(())
     }
 
-    pub(super) fn record_ledger(&self, ranks: &[Mutex<Rank>], ended: &str, warn_on_growth: bool) {
+    pub(super) fn record_ledger(&self, ranks: &[BoundRank], ended: &str, warn_on_growth: bool) {
         let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
         for rank in ranks {
-            let rank = lock(rank);
             devices
                 .entry(rank.device)
                 .or_insert_with(|| Arc::clone(&rank.client));
@@ -385,7 +382,7 @@ impl QuotaLedger {
         }
     }
 
-    fn reserve_device_process(rank: &Rank, process: u64) -> Result<()> {
+    fn reserve_device_process(rank: &BoundRank, process: u64) -> Result<()> {
         if platform::private::is_registered(rank.device) {
             let prior = platform::private::process_bytes(rank.device);
             let window = platform::private::MeasuredWindow::enter(
@@ -401,7 +398,7 @@ impl QuotaLedger {
         rank.client.reserve(
             rank.device,
             total,
-            quota_limit(total, rank.fraction),
+            quota_limit(total, rank.fraction()),
             vec![(StorageTag::Process, process)],
         )?;
         Ok(())
