@@ -1,0 +1,584 @@
+//! Per-rank sanitizer execution state, scoped thread spawning with [`ops::SourceScope`]
+//! inheritance, `PoisonPool` opening, reclaim, and orderly teardown.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::thread::{Scope, ScopedJoinHandle};
+
+use anyhow::{Context as _, Result, anyhow};
+use platform::{DeviceId, PinnedBuffer, Stream};
+
+use crate::package::PackageModel;
+use crate::process::topology::ranks::{Keys, Loaded, LoadedRank, ModelRunner, fewest_units};
+use crate::runner::buckets::Bucket;
+use crate::runner::graphs::Graphs;
+use crate::runner::step;
+use crate::runner::{Forward, Runner as _};
+use crate::storage::allocation::Storage;
+use crate::storage::client::StorageClient;
+use crate::storage::pool::{CacheRegions, KvStorage, PageTable};
+use crate::storage::weights::WeightStore;
+
+use super::super::poison::{PoisonLayout, PoisonTampering, build_poison_layout, poison_tables};
+use super::super::progress::Watch;
+use super::super::replay::SuiteOutputs;
+use super::ipc::Failure;
+use super::memory::{
+    SANITIZER_UNIT, SANITIZER_VMM_GRANULARITY, measure_nvml, reserve_outside,
+    sanitizer_cache_config,
+};
+
+/// Spawns a scoped child thread named `name` that captures and enters the parent thread's active
+/// [`ops::SourceScope`].
+///
+/// Every sanitizer worker thread that can reach `ops` or `crate::modules::kernels` (such as
+/// candidate remodeling, kernel replacement, rank opening, offline operator diagnostics, and replay
+/// execution) spawns through this helper or [`spawn_rank`] so it observes the epoch's real `Build`
+/// and kernel `Sources` instead of `ops::current_scope() == None`.
+pub(super) fn spawn_scoped_with_scope<'scope, T: Send + 'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    name: String,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
+    let source_scope = ops::current_scope();
+    std::thread::Builder::new()
+        .name(name)
+        .spawn_scoped(scope, move || {
+            let _scope_guard = source_scope.as_ref().map(ops::SourceScope::enter);
+            work()
+        })
+}
+
+/// Spawns a scoped rank worker thread (`sanitizer-rank-{index}`) that inherits and enters the
+/// parent thread's active [`ops::SourceScope`].
+pub(super) fn spawn_rank<'scope, T: Send + 'scope>(
+    scope: &'scope Scope<'scope, '_>,
+    index: usize,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<ScopedJoinHandle<'scope, T>> {
+    spawn_scoped_with_scope(scope, format!("sanitizer-rank-{index}"), work)
+}
+
+/// Reusable page-locked host readback buffer for one sanitizer rank so every replay step issues a
+/// single async DMA batch (`chosen`, `logits`, `future`, `lengths`) behind its forward without
+/// pageable-memory staging stalls or per-step heap page faults.
+pub(super) struct PinnedReadback {
+    device: DeviceId,
+    buffer: Option<Arc<PinnedBuffer>>,
+}
+
+impl PinnedReadback {
+    pub(super) fn new(device: DeviceId) -> Self {
+        Self {
+            device,
+            buffer: None,
+        }
+    }
+
+    /// Returns a page-locked buffer holding at least `bytes`, growing geometrically on demand.
+    pub(super) fn ensure(&mut self, bytes: usize) -> crate::error::Result<Arc<PinnedBuffer>> {
+        let needed = bytes.max(4096);
+        if let Some(buffer) = &self.buffer
+            && buffer.len() >= needed
+        {
+            return Ok(Arc::clone(buffer));
+        }
+        let alloc = needed.next_power_of_two();
+        let buffer = Arc::new(PinnedBuffer::new(self.device, alloc)?);
+        self.buffer = Some(Arc::clone(&buffer));
+        Ok(buffer)
+    }
+}
+
+/// One rank of pinned Gen 0 `GoldenRef` inside the sanitizer worker.
+///
+/// `GoldenRank` holds the epoch's initial trusted Gen 0 model, runner, kernels, keys, and
+/// `PoisonPool` arena. Intermediate generation commits NEVER overwrite `GoldenRank`.
+pub(super) struct GoldenRank {
+    pub(super) model_runner: ModelRunner,
+    pub(super) device: DeviceId,
+    pub(super) stream: Stream,
+    pub(super) client: Option<Arc<StorageClient>>,
+    pub(super) store: Arc<WeightStore>,
+    pub(super) cache: Arc<Mutex<KvStorage>>,
+    pub(super) tables: PageTable,
+    pub(super) poison_layout: PoisonLayout,
+    /// Exact-sized activation region for `GoldenRef`'s runner (zero headroom).
+    pub(super) region: Arc<Storage>,
+    pub(super) region_bytes: usize,
+    /// Pinned Gen 0 model, runner, kernels, launch keys, and weight load order.
+    pub(super) model: Arc<PackageModel>,
+    pub(super) runner: step::ModelRunner,
+    pub(super) kernels: Arc<ops::Generation>,
+    pub(super) keys: Keys,
+    pub(super) golden_weights: Vec<(weights::WeightKey, bool)>,
+    /// Whether the offline diagnostic difference kernels have been compiled for this rank.
+    pub(super) differences: bool,
+    pub(super) watch: Arc<Watch>,
+    /// Reusable page-locked host staging for batched async replay step readback.
+    pub(super) readback: PinnedReadback,
+    /// Cached `GoldenRef` full-batch outputs on the active `CalibratedPlan`; `None` on ranks that
+    /// compute no logits (non-final pipeline stages or dedicated expert ranks).
+    pub(super) golden_outputs: Option<SuiteOutputs>,
+    /// Bystander `PoisonPool` verification result from the winning `golden_full` pass, preserved
+    /// so cross-epoch succession can reuse `golden_outputs` without dropping poison checks.
+    pub(super) golden_poison: Option<PoisonTampering>,
+}
+
+/// Combines per-rank preparation results in rank order, escalating to `poisoned: true` if any rank
+/// failed with a poisoned context even when an earlier rank failed cleanly.
+pub(super) fn collect_rank_results<T>(
+    results: Vec<std::result::Result<T, Failure>>,
+) -> std::result::Result<Vec<T>, Failure> {
+    let mut values = Vec::with_capacity(results.len());
+    let mut first_failure: Option<Failure> = None;
+    for outcome in results {
+        match outcome {
+            Ok(value) => values.push(value),
+            Err(failure) => match &mut first_failure {
+                None => first_failure = Some(failure),
+                Some(existing) if !existing.poisoned && failure.poisoned => {
+                    *existing = failure;
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    match first_failure {
+        Some(failure) => Err(failure),
+        None => Ok(values),
+    }
+}
+
+/// What a rank of the colocated sanitizer computes in beside its runner
+/// ([`open_sanitizer_ranks`]): the activation memory its eager forwards allocate in, its arena
+/// byte size, and the stream they run on.
+///
+/// Offline per-operator diagnostic regions are NOT pre-allocated here; they are allocated on
+/// demand only after a `NumericGate` refusal (exact bytes, zero headroom or floor).
+pub(super) struct SanitizerRankMemory {
+    /// The device memory the runner's activation region lies in, kept for as long as the runner
+    /// addresses it.
+    pub(super) region: Arc<Storage>,
+    /// Exact bytes of `region`.
+    pub(super) region_bytes: usize,
+    /// The stream the runner computes on.
+    pub(super) stream: Stream,
+}
+
+/// Opens every rank loaded onto [`crate::process::topology::ranks::Backing::Sanitizer`], each on a
+/// scoped thread inheriting the caller's [`ops::SourceScope`]: a `PoisonPool` arena of exact
+/// `arena_placed_bytes` (active + bystander poison blocks, zero headroom), an activation region of
+/// exact profiled peak for `selected_buckets` rounded only to hardware VMM granularity, and its
+/// runner over that arena with its rank's communicators, expert union and content context.
+pub(super) fn open_sanitizer_ranks(
+    ranks: &mut [LoadedRank],
+    selected_slots: u32,
+    arena_placed_bytes: u64,
+    selected_buckets: &[Bucket],
+    baselines: &[u64],
+    memory_limit: u64,
+) -> Result<Vec<SanitizerRankMemory>> {
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(ranks.len());
+        for (index, rank) in ranks.iter_mut().enumerate() {
+            let baseline = baselines.get(index).copied().unwrap_or(0);
+            let handle =
+                spawn_scoped_with_scope(scope, format!("sanitizer-open-{index}"), move || {
+                    open_sanitizer_rank(
+                        rank,
+                        selected_slots,
+                        arena_placed_bytes,
+                        selected_buckets,
+                        baseline,
+                        memory_limit,
+                    )
+                })
+                .context("starting a sanitizer rank's opening")?;
+            handles.push(handle);
+        }
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a sanitizer rank's opening panicked"))?
+            })
+            .collect::<Result<Vec<_>>>()
+    })
+}
+
+/// One rank of [`open_sanitizer_ranks`].
+fn open_sanitizer_rank(
+    rank: &mut LoadedRank,
+    selected_slots: u32,
+    arena_placed_bytes: u64,
+    selected_buckets: &[Bucket],
+    baseline: u64,
+    memory_limit: u64,
+) -> Result<SanitizerRankMemory> {
+    let device = rank.device()?;
+    rank.model_runner = rank.model_runner.with_slots(selected_slots);
+    let LoadedRank {
+        model_runner,
+        client,
+        kernels,
+        loaded,
+        ..
+    } = rank;
+    let client = client.as_deref();
+    let Loaded::Text(text) = loaded;
+    let layout = Arc::clone(service::lock(&text.cache).layout());
+    let stream = Stream::with_least_priority(device).with_context(|| {
+        format!(
+            "creating the sanitizer rank's least-priority stream on device {}",
+            device.0
+        )
+    })?;
+
+    // Exact `PoisonPool` arena + fixed KV structures (`StepPages` + `TableRing` + `per_page` +
+    // sanitizer attention workspace), booked directly in Storage Server `DeviceStorage`
+    // (`Item::Sanitizer`, enforced against `OutsideBound` + `DeviceBound`; zero headroom).
+    let config = model_runner.step_config(text.model.as_ref())?;
+    let units = u32::try_from(arena_placed_bytes.div_ceil(SANITIZER_UNIT))
+        .context("a sanitizer rank's PoisonPool blocks exceed an arena's units")?
+        .max(fewest_units(&layout, SANITIZER_UNIT));
+    let arena_bytes = u64::from(units).saturating_mul(SANITIZER_UNIT);
+
+    let step = step::ModelRunner::step_counts(&config, !layout.fields.is_empty());
+    let cache_config = sanitizer_cache_config(
+        model_runner,
+        Arc::clone(&layout),
+        (units, SANITIZER_UNIT),
+        step,
+    );
+    let kv_fixed_bytes = cache_config.fixed_bytes();
+    let kv_total_bytes = arena_bytes.saturating_add(kv_fixed_bytes);
+    tracing::info!(
+        device = device.0,
+        slots = selected_slots,
+        units,
+        arena_bytes,
+        kv_fixed_bytes,
+        workspace_bytes = cache_config.workspace_bytes,
+        step_pages = step.pages,
+        queue_depth = cache_config.queue_depth,
+        "booking sanitizer PoisonPool arena and exact KV structures"
+    );
+    let mut booked = baseline.saturating_add(kv_total_bytes);
+    reserve_outside(client, device, booked, memory_limit)?;
+    let mut cache = KvStorage::open(
+        cache_config,
+        (device, &[], super::super::SANITIZER_ENGINE_ID),
+        &crate::storage::exclusive::LocalStorage,
+        &stream,
+    )
+    .context("opening the sanitizer rank's PoisonPool arena")?;
+    cache.set_regions(CacheRegions {
+        arena: 0,
+        arena_ro: None,
+        host: vec![None; layout.classes.len()],
+    })?;
+    let cache = Arc::new(Mutex::new(cache));
+    if let Some(nvml) = measure_nvml(device, "open_poison_pool_arena")? {
+        booked = booked.max(nvml);
+        reserve_outside(client, device, booked, memory_limit)?;
+    }
+    text.units = units;
+    text.unit = SANITIZER_UNIT;
+
+    // Exact profiled activation peak for `selected_buckets` only, rounded to hardware VMM
+    // granularity (zero headroom and no inflation from unselected ReplayBuffer batches).
+    let inputs = step::ModelRunner::input_bytes(&config, text.model.as_ref())?;
+    let graph_peak = text.profiles.region_bytes_for(inputs, selected_buckets);
+    let region_bytes = (graph_peak as usize)
+        .max(1)
+        .next_multiple_of(SANITIZER_VMM_GRANULARITY);
+    let slot_bytes = step::ModelRunner::slot_bytes(&config, text.model.as_ref())?;
+    booked = booked.saturating_add((region_bytes as u64).saturating_add(slot_bytes));
+    reserve_outside(client, device, booked, memory_limit)?;
+    let region = Storage::linear(device, region_bytes)
+        .context("allocating the sanitizer rank's activation region")?;
+    let graphs = Graphs::new(
+        stream.clone(),
+        Arc::clone(kernels),
+        region.lease(),
+        inputs,
+        text.profiles.input_peak_for(selected_buckets).max(1),
+        2,
+    )?;
+
+    let member = match &text.union {
+        Some((group, _, _, multiprocessors)) => model_runner.union_member(
+            (device, *multiprocessors),
+            text.model.as_ref(),
+            Arc::clone(group),
+            Arc::new(|_| Ok(())),
+        )?,
+        None => None,
+    };
+    let mut runner = model_runner.runner(
+        Arc::clone(&text.model),
+        config.clone(),
+        graphs,
+        Some(stream.clone()),
+        &cache,
+        text.group.clone(),
+        member,
+        kernels,
+    )?;
+    if text.has_content {
+        runner.set_content()?;
+    }
+    runner.set_partitionings(model_runner.partitionings(&text.block_axes));
+    Forward::graphs(&runner).adopt_profiles(&text.profiles);
+
+    // Refresh exact measured process GPU memory after runner/stream/allocator setup.
+    if let Some(nvml) = measure_nvml(device, "open_sanitizer_rank")? {
+        booked = booked.max(nvml);
+        reserve_outside(client, device, booked, memory_limit)?;
+    }
+    tracing::info!(
+        device = device.0,
+        arena_bytes,
+        region_bytes,
+        accounted_bytes = booked,
+        memory_limit,
+        "sanitizer rank opened with exact PoisonPool arena and activation region"
+    );
+
+    text.config = config;
+    text.cache = cache;
+    text.runner = Some(runner);
+    Ok(SanitizerRankMemory {
+        region,
+        region_bytes,
+        stream,
+    })
+}
+
+/// Initializes each opened rank's `PoisonPool` page tables in parallel and wraps it into a
+/// [`GoldenRank`].
+pub(super) fn init_golden_ranks(
+    loaded: &mut [LoadedRank],
+    memories: Vec<SanitizerRankMemory>,
+    watches: Vec<Arc<Watch>>,
+    pages: &[u32],
+    arena_budget: u64,
+) -> Result<Vec<GoldenRank>> {
+    std::thread::scope(|scope| -> Result<Vec<GoldenRank>> {
+        let handles: Vec<_> = loaded
+            .iter_mut()
+            .zip(memories)
+            .zip(watches)
+            .enumerate()
+            .map(|(index, ((rank, memory), watch))| {
+                spawn_rank(scope, index, move || -> Result<GoldenRank> {
+                    let device = rank
+                        .model_runner
+                        .device()
+                        .context("a sanitizer rank serves no device")?;
+                    let store = rank
+                        .store
+                        .as_ref()
+                        .map(Arc::clone)
+                        .context("a sanitizer rank holds no weight store")?;
+                    let Loaded::Text(text) = &mut rank.loaded;
+                    let runner = text
+                        .runner
+                        .take()
+                        .context("a sanitizer rank was not opened")?;
+                    let rank_layout = Arc::clone(service::lock(&text.cache).layout());
+                    let rank_poison = build_poison_layout(&rank_layout, pages, Some(arena_budget));
+                    let tables = poison_tables(&rank_layout, pages, &rank_poison)?;
+                    service::lock(&text.cache).sync_tables(&tables, Some(&memory.stream))?;
+                    memory.stream.synchronize()?;
+
+                    Ok(GoldenRank {
+                        model_runner: rank.model_runner.clone(),
+                        device,
+                        stream: memory.stream,
+                        client: rank.client.clone(),
+                        store,
+                        cache: Arc::clone(&text.cache),
+                        tables,
+                        poison_layout: rank_poison,
+                        region: memory.region,
+                        region_bytes: memory.region_bytes,
+                        model: Arc::clone(&text.model),
+                        runner,
+                        kernels: Arc::clone(&rank.kernels),
+                        keys: rank.keys.clone(),
+                        golden_weights: rank.weights.clone(),
+                        differences: false,
+                        watch,
+                        readback: PinnedReadback::new(device),
+                        golden_outputs: None,
+                        golden_poison: None,
+                    })
+                })
+                .with_context(|| format!("starting sanitizer rank {index}'s thread"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle.join().map_err(|_| {
+                    anyhow!("initializing a sanitizer rank's PoisonPool tables panicked")
+                })?
+            })
+            .collect()
+    })
+}
+
+/// Reclaims every byte of oversized `PoisonPool`, `StepPages`, `Slots`, and activation regions
+/// across all ranks in parallel while keeping CUDA contexts, NCCL communicators, modules, RO
+/// weights, and warmed cuBLASLt handles intact for a smaller retry attempt.
+pub(super) fn reclaim_oversized_ranks(
+    ranks: Vec<GoldenRank>,
+    loaded: &mut [LoadedRank],
+    meta_caches: &[Arc<Mutex<KvStorage>>],
+    base_model_runners: &[ModelRunner],
+) {
+    let pending = Mutex::new(
+        ranks
+            .into_iter()
+            .zip(loaded.iter_mut())
+            .zip(meta_caches.iter().zip(base_model_runners.iter()))
+            .enumerate()
+            .collect::<VecDeque<_>>(),
+    );
+    let reclaim_one =
+        |(mut rank, loaded_rank): (GoldenRank, &mut LoadedRank),
+         (meta_cache, base_mr): (&Arc<Mutex<KvStorage>>, &ModelRunner)| {
+            let _ = rank.stream.synchronize();
+            let member = rank.runner.leave_union();
+            drop(rank.runner);
+            drop(rank.cache);
+            drop(rank.region);
+            drop(rank.readback);
+            let Loaded::Text(text) = &mut loaded_rank.loaded;
+            text.cache = Arc::clone(meta_cache);
+            loaded_rank.model_runner = base_mr.clone();
+            if let Some(member) = member {
+                let _ = member.release();
+            }
+            drop(rank.stream);
+        };
+    std::thread::scope(|scope| {
+        let count = service::lock(&pending).len();
+        let mut handles = Vec::with_capacity(count);
+        for index in 0..count {
+            let pending = &pending;
+            let reclaim_one = &reclaim_one;
+            match spawn_rank(scope, index, move || {
+                if let Some((_, (pair, bases))) = service::lock(pending).pop_front() {
+                    reclaim_one(pair, bases);
+                }
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    tracing::warn!(
+                        rank = index,
+                        %error,
+                        "spawning sanitizer reclaim thread failed; reclaiming inline"
+                    );
+                }
+            }
+        }
+        while let Some((_, (pair, bases))) = service::lock(&pending).pop_front() {
+            reclaim_one(pair, bases);
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+}
+
+/// Tears down every rank's GPU resources in parallel because `UnionMember::release` and
+/// `ops::Group::destroy` (`ncclCommDestroy`) are collective across ranks.
+pub(super) fn teardown_ranks(ranks: Vec<GoldenRank>, memory_limit: u64, poisoned: bool) {
+    let pending = Mutex::new(ranks.into_iter().collect::<VecDeque<_>>());
+    let tear_one = |mut rank: GoldenRank| {
+        let device = rank.device;
+        if !poisoned {
+            let _ = rank.stream.synchronize();
+        }
+        let member = rank.runner.leave_union();
+        let groups = rank.runner.groups();
+
+        // Drop runner, model, cache, and activation region before destroying communicators so
+        // every tensor/graph lease is gone first.
+        drop(rank.runner);
+        drop(rank.model);
+        drop(rank.cache);
+        drop(rank.region);
+        drop(rank.readback);
+        drop(rank.store);
+
+        if !poisoned {
+            if let Some(member) = member
+                && let Err(error) = member.release()
+            {
+                tracing::warn!(
+                    device = device.0,
+                    %error,
+                    "sanitizer expert transport was not released cleanly"
+                );
+            }
+            for group in groups {
+                if let Some(group) = Arc::into_inner(group)
+                    && let Err(error) = group.destroy()
+                {
+                    tracing::warn!(
+                        device = device.0,
+                        %error,
+                        "sanitizer communicator destroy failed"
+                    );
+                }
+            }
+        } else {
+            drop(member);
+            drop(groups);
+        }
+        drop(rank.stream);
+        let _ = reserve_outside(rank.client.as_deref(), device, 0, memory_limit);
+        drop(rank.client);
+    };
+    std::thread::scope(|scope| {
+        let count = service::lock(&pending).len();
+        let mut handles = Vec::with_capacity(count);
+        for index in 0..count {
+            let pending = &pending;
+            let tear_one = &tear_one;
+            match spawn_rank(scope, index, move || {
+                if let Some(rank) = service::lock(pending).pop_front() {
+                    tear_one(rank);
+                }
+            }) {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    tracing::warn!(
+                        rank = index,
+                        %error,
+                        "spawning sanitizer teardown thread failed; tearing down inline"
+                    );
+                }
+            }
+        }
+        while let Some(rank) = service::lock(&pending).pop_front() {
+            tear_one(rank);
+        }
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+}
+
+pub(super) fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
+    platform::fill_u8(&region.lease(), 0, stream)
+        .context("clearing the sanitizer rank's activation region")?
+        .wait()
+        .context("waiting for the sanitizer rank's activation region clear")?;
+    Ok(())
+}
