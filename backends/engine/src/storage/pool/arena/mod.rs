@@ -69,8 +69,12 @@ use platform::{DeviceId, DeviceRange, Lease, ReadWrite, Stream};
 use proto::config::WriteProtection;
 use storage::runtime::Page;
 
+pub(crate) use dual::{DualMapFree, DualRetireWork};
 pub(crate) use extent::Extent;
-pub(crate) use split::{SplitRelease, SplitRestore, initial_dual_seed, warm_rw_segments};
+pub(crate) use split::{
+    SplitRelease, SplitRestore, StepChunkState, StepGrowHandle, StepLayout, initial_dual_seed,
+    warm_rw_segments,
+};
 pub(crate) use view::Spare;
 pub use view::View;
 
@@ -204,8 +208,11 @@ pub(crate) struct Arena {
     units: u32,
     /// Bytes of one rank's part of a unit.
     unit_bytes: u64,
-    /// Bytes of the step pages after the region's memory.
+    /// Total reserved bytes of the step pages after the region's memory.
     step_bytes: u64,
+    /// Optional lock-free chunked step-page grow/demand-paging handle (present for split device
+    /// arenas with step pages and for meta arenas explicitly seeded with partial step chunks).
+    step_grow: Option<StepGrowHandle>,
     /// Hardware write-protection mode (`"always"` or `"off"`).
     protection: ArenaProtection,
     /// GuardPage length in `"always"` mode (`0` in `"off"`).
@@ -219,10 +226,36 @@ pub(crate) struct Arena {
 impl Arena {
     /// An arena of `units` units of `unit_bytes` and `step_bytes` of step pages that holds no
     /// storage: every tensor is a meta tensor.
+    #[cfg(test)]
     pub(crate) fn meta(
         units: u32,
         unit_bytes: u64,
         step_bytes: u64,
+        protection: ArenaProtection,
+    ) -> Result<Self> {
+        Self::meta_with_step_layout(
+            units,
+            unit_bytes,
+            &StepLayout {
+                total_bytes: step_bytes,
+                chunk_lengths: if step_bytes > 0 {
+                    vec![step_bytes]
+                } else {
+                    Vec::new()
+                },
+                initial_chunks: None,
+            },
+            protection,
+        )
+    }
+
+    /// Meta arena with an explicit chunked [`StepLayout`], allowing pure-CPU tests to exercise
+    /// partial step-page mapping, `classify_range`, `Extent::step_end`, and demand-paging
+    /// transitions without CUDA hardware.
+    pub(crate) fn meta_with_step_layout(
+        units: u32,
+        unit_bytes: u64,
+        step_layout: &StepLayout,
         protection: ArenaProtection,
     ) -> Result<Self> {
         check(units, unit_bytes)?;
@@ -235,13 +268,39 @@ impl Arena {
             WriteProtection::Always => region_bytes + guard_bytes + region_bytes,
             WriteProtection::Off => region_bytes,
         };
+        let step_va_start = match protection.mode {
+            WriteProtection::Always => region_bytes + guard_bytes + region_bytes,
+            WriteProtection::Off => region_bytes,
+        };
         let extent = Extent::new(unified_extent, None);
         extent.set_ro(region_bytes);
+
+        let step_grow = if !step_layout.chunk_lengths.is_empty() {
+            let total_chunks = step_layout.chunk_lengths.len();
+            let initial_mapped = step_layout
+                .initial_chunks
+                .map_or(total_chunks, |n| n.min(total_chunks));
+            let state = Arc::new(StepChunkState::new(initial_mapped));
+            let chunk_lengths: Arc<[u64]> = step_layout.chunk_lengths.as_slice().into();
+            Some(StepGrowHandle::new(
+                None,
+                (0, step_va_start, chunk_lengths),
+                (state, extent.clone()),
+                (0, protection.mode == WriteProtection::Always),
+            ))
+        } else {
+            None
+        };
+        let accessible_step = step_grow
+            .as_ref()
+            .map_or(step_layout.total_bytes, StepGrowHandle::mapped_bytes);
+        extent.set_step_end(step_va_start + accessible_step);
 
         Ok(Self {
             units,
             unit_bytes,
-            step_bytes,
+            step_bytes: step_layout.total_bytes,
+            step_grow,
             protection,
             guard_bytes,
             device: None,
@@ -249,13 +308,13 @@ impl Arena {
         })
     }
 
-    /// Takes the arena of `units` units of `unit_bytes` and `step_bytes` of step pages on
+    /// Takes the arena of `units` units of `unit_bytes` and chunked `step_layout` of step pages on
     /// `device` from `owner`, addressed by `device` and each of `peers`, the region's memory in
     /// `parts` segments when the arena splits, honoring `protection` (`"always"` or `"off"`),
     /// and zeroes what was created for this rank on `stream`, which is synchronized before
     /// returning.
     pub(crate) fn open(
-        (units, unit_bytes, step_bytes, spares): (u32, u64, u64, bool),
+        (units, unit_bytes, step_layout, spares): (u32, u64, &StepLayout, bool),
         parts: Option<&[PlaneSegment]>,
         protection: ArenaProtection,
         (device, peers, epoch): (DeviceId, &[DeviceId], u64),
@@ -265,6 +324,7 @@ impl Arena {
         check(units, unit_bytes)?;
         let peers = peers.to_vec();
         let region_bytes = u64::from(units) * unit_bytes;
+        let step_bytes = step_layout.total_bytes;
         let granularity = match protection.mode {
             WriteProtection::Off => 0,
             WriteProtection::Always => platform::DualMapping::granularity(device)?,
@@ -293,7 +353,7 @@ impl Arena {
         };
         let effective_parts = parts.or(synthesized.as_deref());
 
-        let (storage, segments, runs, runs_rw, created) = match effective_parts {
+        let (storage, segments, runs, runs_rw, created, step_meta) = match effective_parts {
             None => {
                 let config = ExclusiveConfig {
                     name: ARENA,
@@ -324,7 +384,7 @@ impl Arena {
                     true => vec![(0, region_bytes + step_bytes, false)],
                     false => Vec::new(),
                 };
-                (storage, None, runs, Vec::new(), created)
+                (storage, None, runs, Vec::new(), created, None)
             }
             Some(parts) => {
                 if segments::units(parts) != units {
@@ -344,23 +404,24 @@ impl Arena {
                     }
                     false => 0,
                 };
-                split(
-                    (parts, unit_bytes, step_bytes, epoch),
+                let (storage, segments, runs, runs_rw, created, step_meta) = split(
+                    (parts, unit_bytes, step_layout, epoch),
                     protection,
                     guard_bytes,
                     (device, &peers, spare),
                     owner,
-                )?
+                )?;
+                (storage, segments, runs, runs_rw, created, Some(step_meta))
             }
         };
 
         // The memory trace states the reservation's layout, to place a device's fault in it.
+        let step_va_start = match protection.mode {
+            WriteProtection::Always => region_bytes + guard_bytes + region_bytes,
+            WriteProtection::Off => region_bytes,
+        };
         if platform::trace::enabled() {
             let base = storage.address();
-            let step_start = match protection.mode {
-                WriteProtection::Always => region_bytes + guard_bytes + region_bytes,
-                WriteProtection::Off => region_bytes,
-            };
             let spares: Vec<(u64, u64)> = segments.as_ref().map_or_else(Vec::new, |segments| {
                 let mut at: u64 = segments.parts.iter().map(|part| part.length as u64).sum();
                 segments
@@ -376,8 +437,8 @@ impl Arena {
             platform::trace::arena(
                 device.0,
                 (base, unit_bytes),
-                base + step_start,
-                base + step_start + step_bytes,
+                base + step_va_start,
+                base + step_va_start + step_bytes,
                 &spares,
             );
         }
@@ -397,10 +458,26 @@ impl Arena {
         zeroed.wait()?;
 
         let extent = Extent::new(0, Some(&storage));
+        let step_grow = match step_meta {
+            Some((step_part_start, mapped_step_chunks))
+                if !step_layout.chunk_lengths.is_empty() =>
+            {
+                let state = Arc::new(StepChunkState::new(mapped_step_chunks));
+                let chunk_lengths: Arc<[u64]> = step_layout.chunk_lengths.as_slice().into();
+                Some(StepGrowHandle::new(
+                    Some(Arc::clone(&storage)),
+                    (step_part_start, step_va_start, chunk_lengths),
+                    (state, extent.clone()),
+                    (epoch, protection.mode == WriteProtection::Always),
+                ))
+            }
+            _ => None,
+        };
         let arena = Self {
             units,
             unit_bytes,
             step_bytes,
+            step_grow,
             protection,
             guard_bytes,
             device: Some(DeviceArena {
@@ -417,10 +494,49 @@ impl Arena {
         Ok(arena)
     }
 
-    /// Synchronizes `self.extent` (`bytes` and `ro_bytes`) with the currently mapped segments.
+    /// Synchronizes `self.extent` (`bytes`, `ro_bytes`, and `step_end`) with currently mapped
+    /// segments and step-page chunks.
     fn sync_extents(&self) {
         self.extent.set(self.unified_extent_bytes());
         self.extent.set_ro(self.immutable_held_bytes());
+        self.extent
+            .set_step_end(self.step_va_start() + self.step_accessible_bytes());
+    }
+
+    /// Accessible step-page bytes from `step_va_start`: mapped leading chunks when backed by
+    /// chunked step pages, or full `step_bytes` for unsplit / unchunked arenas.
+    fn step_accessible_bytes(&self) -> u64 {
+        self.step_grow
+            .as_ref()
+            .map_or(self.step_bytes, StepGrowHandle::mapped_bytes)
+    }
+
+    /// Physical bytes currently mapped for `column = 1` step pages on the device (`0` on meta).
+    pub(crate) fn step_mapped_bytes(&self) -> u64 {
+        match &self.device {
+            None => 0,
+            Some(_) => self.step_accessible_bytes(),
+        }
+    }
+
+    /// Lock-free chunked step-page growth handle, if this arena maps step pages in chunks.
+    pub(crate) fn step_grow_handle(&self) -> Option<StepGrowHandle> {
+        self.step_grow.clone()
+    }
+
+    /// Ensures at least `target_chunks` leading step-page chunks are mapped and zeroed on `stream`
+    /// (without host stream synchronization on the worker path), returning any recorded zeroing
+    /// event for the caller to retain in `in_flight_work`.
+    pub(crate) fn ensure_step_chunks(
+        &self,
+        target_chunks: usize,
+        stream: Option<&Stream>,
+    ) -> Result<Option<platform::Event<platform::Recording>>> {
+        let Some(handle) = &self.step_grow else {
+            return Ok(None);
+        };
+        let (_, event) = handle.map_to(target_chunks, stream, false)?;
+        Ok(event)
     }
 
     /// Whether this arena is partitioned into `[ImmutableArena | GuardPage | MutableArena]`.
@@ -617,14 +733,15 @@ impl Arena {
         }
     }
 
-    /// The physical bytes the arena maps on the device; a sleeping rank's segments are not in it.
+    /// The physical bytes the arena maps on the device; a sleeping rank's segments and unmapped
+    /// trailing step-page chunks are not in it.
     pub(crate) fn mapped_bytes(&self) -> u64 {
         match &self.device {
             None => 0,
             Some(_) if self.is_dual() => {
-                self.immutable_held_bytes() + self.mutable_held_bytes() + self.step_bytes
+                self.immutable_held_bytes() + self.mutable_held_bytes() + self.step_mapped_bytes()
             }
-            Some(_) => self.held_bytes() + self.step_bytes,
+            Some(_) => self.held_bytes() + self.step_mapped_bytes(),
         }
     }
 
@@ -663,12 +780,13 @@ impl Arena {
 
     /// Pure bounds check used by [`Self::range`]: returns `Some(in_region)` when `[offset,
     /// offset + bytes)` lies wholly inside mapped arena memory (`in_region = true`) or wholly
-    /// inside step pages (`in_region = false`), and `None` when it overflows or touches a
-    /// `GuardPage` / unmapped gap / out-of-bounds region.
+    /// inside currently mapped step-page chunks (`in_region = false`), and `None` when it
+    /// overflows or touches a `GuardPage` / unmapped gap / unmapped step-page tail / out-of-bounds
+    /// region.
     fn classify_range(&self, offset: u64, bytes: u64) -> Option<bool> {
         let last = offset.checked_add(bytes)?;
         let step_start = self.step_va_start();
-        let step_end = step_start.checked_add(self.step_bytes)?;
+        let step_end = step_start.checked_add(self.step_accessible_bytes())?;
         if offset >= step_start && last <= step_end {
             return Some(false);
         }
@@ -690,7 +808,7 @@ impl Arena {
     pub(crate) fn range(&self, offset: u64, bytes: u64) -> Result<Lease> {
         let device = self.device()?;
         let step_start = self.step_va_start();
-        let step_end = step_start + self.step_bytes;
+        let step_end = step_start + self.step_accessible_bytes();
         let Some(in_region) = self.classify_range(offset, bytes) else {
             return Err(Error::Invalid(format!(
                 "{bytes} bytes from byte {offset} lie outside what the arena maps (step pages \

@@ -1437,6 +1437,9 @@ impl WeightBinding {
                 self.set_dual_rw_demand(&groups, region, demand_segments)?;
                 OperatedReply::Unit
             }
+            Op::GrowStepPages { coexisting_warm } => {
+                OperatedReply::Count(self.grow_step_pages_here(coexisting_warm)?)
+            }
             Op::LoweredLimits { fractions } => {
                 OperatedReply::LoweredLimits(self.lowered_here(&fractions)?)
             }

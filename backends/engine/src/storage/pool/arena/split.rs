@@ -5,13 +5,15 @@
 //! serving steps.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
 use hlse_core::machine::Machine;
-use platform::{DeviceId, SegmentKind, Stream};
+use platform::{DeviceId, Event, Recording, SegmentKind, Stream};
 use proto::config::WriteProtection;
+use service::lock;
 
 use super::dual::DualShell;
 use super::extent::Extent;
@@ -542,14 +544,214 @@ impl SplitRestore {
     }
 }
 
+/// Chunked VMM backing layout for arena step pages (`column = 1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StepLayout {
+    /// Total reserved byte span of step pages from `step_va_start`.
+    pub total_bytes: u64,
+    /// Per-chunk byte lengths in VA order, summing to `total_bytes`.
+    pub chunk_lengths: Vec<u64>,
+    /// Optional cap on leading chunks mapped immediately during `Arena::open` (`None` maps all).
+    pub initial_chunks: Option<usize>,
+}
+
+/// Shared atomic + mutex state for incremental `column = 1` step-page chunk mapping on one rank.
+///
+/// Lock hierarchy invariant: `Mutex<KvStorage>` may acquire `gate` on the worker demand-paging
+/// path, while off-worker background growth acquires ONLY `gate` and NEVER locks
+/// `Mutex<KvStorage>` while holding `gate` (eliminating any lock-order inversion).
+pub(crate) struct StepChunkState {
+    gate: Mutex<()>,
+    mapped: AtomicUsize,
+}
+
+impl StepChunkState {
+    pub(crate) fn new(mapped: usize) -> Self {
+        Self {
+            gate: Mutex::new(()),
+            mapped: AtomicUsize::new(mapped),
+        }
+    }
+
+    pub(crate) fn mapped(&self) -> usize {
+        self.mapped.load(Ordering::Acquire)
+    }
+}
+
+/// Lock-free handle for mapping unmapped trailing `column = 1` step-page chunks into an arena's
+/// reserved virtual address space, either on demand on the worker stream or off worker threads
+/// during `epoch::settle_warm` / `epoch::grow_round`.
+#[derive(Clone)]
+pub(crate) struct StepGrowHandle {
+    storage: Option<Arc<Storage>>,
+    part_start: usize,
+    step_va_start: u64,
+    chunk_lengths: Arc<[u64]>,
+    state: Arc<StepChunkState>,
+    extent: Extent,
+    own_epoch: u64,
+    dual_storage: bool,
+}
+
+impl StepGrowHandle {
+    pub(super) fn new(
+        storage: Option<Arc<Storage>>,
+        (part_start, step_va_start, chunk_lengths): (usize, u64, Arc<[u64]>),
+        (state, extent): (Arc<StepChunkState>, Extent),
+        (own_epoch, dual_storage): (u64, bool),
+    ) -> Self {
+        Self {
+            storage,
+            part_start,
+            step_va_start,
+            chunk_lengths,
+            state,
+            extent,
+            own_epoch,
+            dual_storage,
+        }
+    }
+
+    /// Total number of step-page chunks in this arena.
+    pub(crate) fn total_chunks(&self) -> usize {
+        self.chunk_lengths.len()
+    }
+
+    /// Number of leading step-page chunks currently mapped and zeroed.
+    pub(crate) fn mapped_chunks(&self) -> usize {
+        self.state.mapped()
+    }
+
+    /// Per-chunk byte lengths in VA order.
+    pub(crate) fn chunk_lengths(&self) -> &[u64] {
+        &self.chunk_lengths
+    }
+
+    /// Total physical bytes currently mapped across leading step-page chunks.
+    pub(crate) fn mapped_bytes(&self) -> u64 {
+        let mapped = self.mapped_chunks().min(self.chunk_lengths.len());
+        self.chunk_lengths[..mapped].iter().sum()
+    }
+
+    /// Maps and zeroes any unmapped leading step-page chunks up to `target_chunks`.
+    ///
+    /// - When `wait` is `true` (off-worker background growth on `rank.stream`), awaits each chunk's
+    ///   zeroing `Event` before publishing `state.mapped` and `extent.step_end` so subsequent
+    ///   kernels on the worker stream observe completely zeroed memory across streams.
+    /// - When `wait` is `false` (on-demand worker path on the serving stream), queues stream-ordered
+    ///   `fill_u8` without stalling the host and returns the recorded `Event<Recording>` for the
+    ///   caller to retain in `in_flight_work`.
+    pub(crate) fn map_to(
+        &self,
+        target_chunks: usize,
+        stream: Option<&Stream>,
+        wait: bool,
+    ) -> Result<(usize, Option<Event<Recording>>)> {
+        let target = target_chunks.min(self.chunk_lengths.len());
+        if self.state.mapped() >= target {
+            return Ok((0, None));
+        }
+        let _guard = lock(&self.state.gate);
+        let mut current = self.state.mapped();
+        if current >= target {
+            return Ok((0, None));
+        }
+
+        let mut offset =
+            self.step_va_start + self.chunk_lengths[..current].iter().copied().sum::<u64>();
+        let mut mapped_now = 0usize;
+        let mut pending_zero: Option<Event<Recording>> = None;
+
+        while current < target {
+            let length = self.chunk_lengths[current];
+            if let Some(storage) = &self.storage {
+                let part_idx = self.part_start + current;
+                let length_usize = usize::try_from(length)
+                    .map_err(|_| Error::Invalid("step-page chunk exceeds usize".into()))?;
+                let map_res = if self.dual_storage {
+                    storage.create_segment_local_pooled(part_idx, self.own_epoch, length_usize)
+                } else {
+                    storage.create_segment(part_idx).map(|_| ())
+                };
+                if let Err(error) = map_res {
+                    if let Some(event) = pending_zero {
+                        let _ = event.wait();
+                    }
+                    return Err(error);
+                }
+                if let Some(stream) = stream {
+                    let range = storage.lease().slice(offset, length)?;
+                    let fill = platform::fill_u8(&range, 0, stream)?;
+                    if wait {
+                        let mut event = Event::recording(stream);
+                        event.join(fill)?;
+                        event.wait()?;
+                    } else {
+                        match &mut pending_zero {
+                            Some(event) => event.join(fill)?,
+                            None => {
+                                let mut event = Event::recording(stream);
+                                event.join(fill)?;
+                                pending_zero = Some(event);
+                            }
+                        }
+                    }
+                }
+            }
+
+            current += 1;
+            offset += length;
+            mapped_now += 1;
+            self.state.mapped.store(current, Ordering::Release);
+            self.extent.set_step_end(offset);
+        }
+
+        if mapped_now > 0 {
+            tracing::info!(
+                mapped_now,
+                mapped_chunks = current,
+                total_chunks = self.chunk_lengths.len(),
+                mapped_bytes = self.mapped_bytes(),
+                background = wait,
+                "mapped chunked VMM step pages"
+            );
+        }
+        Ok((mapped_now, pending_zero))
+    }
+}
+
+/// Computes the exact newly created bytes `Arena::open` must pre-reclaim across `column == 0`
+/// (newly minted KV segments where `!existing`) and `column == 1` (initially mapped step-page
+/// chunks where `create == true`, even though `local == true`).
+pub(super) fn pre_reclaim_created_bytes(
+    parts: &[PlaneSegment],
+    segment_parts: &[SegmentPart],
+) -> u64 {
+    segment_parts
+        .iter()
+        .enumerate()
+        .filter(|&(idx, p)| {
+            p.create
+                && match p.column {
+                    1 => true,
+                    0 if !p.local => parts.get(idx).is_some_and(|part| !part.existing),
+                    _ => false,
+                }
+        })
+        .map(|(_, p)| p.length as u64)
+        .sum()
+}
+
 /// What [`split`] takes: the storage, its segments, the primary/immutable runs, the mutable runs
-/// (in `"always"` mode), and the byte ranges created for this rank (`(offset, bytes, is_dual_ro)`).
+/// (in `"always"` mode), the byte ranges created for this rank (`(offset, bytes, is_dual_ro)`),
+/// and `(step_part_start, initial_mapped_step_chunks)`.
 pub(super) type Split = (
     Arc<Storage>,
     Option<Segments>,
     Vec<CachePlaneRun>,
     Vec<CachePlaneRun>,
     Vec<(u64, u64, bool)>,
+    (usize, usize),
 );
 
 /// Warm initial `MutableArena` seed budget for a dual-arena pool of `total` physical segments.
@@ -592,11 +794,11 @@ pub(crate) fn initial_dual_seed(
     }
 }
 
-/// Takes the arena of `parts` segments of units of `unit_bytes` and `step_bytes` of step pages,
-/// keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`, honoring
-/// `protection` (`"always"` or `"off"`).
+/// Takes the arena of `parts` segments of units of `unit_bytes` and chunked `step_layout` of step
+/// pages, keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`,
+/// honoring `protection` (`"always"` or `"off"`).
 pub(super) fn split(
-    (parts, unit_bytes, step_bytes, epoch): (&[PlaneSegment], u64, u64, u64),
+    (parts, unit_bytes, step_layout, epoch): (&[PlaneSegment], u64, &StepLayout, u64),
     protection: ArenaProtection,
     guard_bytes: u64,
     (device, peers, spare): (DeviceId, &[DeviceId], usize),
@@ -692,19 +894,27 @@ pub(super) fn split(
         }
     }
 
-    // Step pages: one part keyed by the rank's own epoch, which no other epoch maps.
-    if step_bytes > 0 {
+    // Step pages: epoch-private `column = 1` chunk-of-slots-major VMM segments (`local: true`),
+    // never mapped by any other epoch or exported to TransferServer. Full VA is reserved up front
+    // so `spares[field, slot, spare]` offsets and CUDA Graph pointers never change, while only
+    // `initial_chunks` leading chunks are backed at `Arena::open`.
+    let step_part_start = segment_parts.len();
+    let step_chunk_count = step_layout.chunk_lengths.len();
+    let initial_step_chunks = step_layout
+        .initial_chunks
+        .map_or(step_chunk_count, |n| n.min(step_chunk_count));
+    for (chunk_idx, &chunk_len) in step_layout.chunk_lengths.iter().enumerate() {
         segment_parts.push(SegmentPart {
-            length: step_bytes as usize,
+            length: chunk_len as usize,
             column: 1,
             segment: CacheSegment {
                 epoch,
-                ordinal: 0,
+                ordinal: chunk_idx as u32,
                 units: 1,
             },
-            create: true,
+            create: chunk_idx < initial_step_chunks,
             kind: SegmentKind::ReadWrite,
-            local: false,
+            local: true,
         });
     }
 
@@ -744,26 +954,13 @@ pub(super) fn split(
         } else {
             0
         };
-        // Only count physical allocations this `Arena::open` will actually create: `column == 1`
-        // (`step_pages`, always newly created for this epoch) plus `column == 0` segments newly
-        // minted by this open (`!existing`). Segments already present in the Storage Server table
-        // (`existing == true`) are zero-copy imported even on same-epoch rollback where
+        // Only count physical allocations this `Arena::open` will actually create: initially
+        // mapped `column == 1` step-page chunks (`create == true`) plus `column == 0` segments
+        // newly minted by this open (`!existing`). Segments already present in the Storage Server
+        // table (`existing == true`) are zero-copy imported even on same-epoch rollback where
         // `part.segment.epoch == epoch`.
-        let own_retained_bytes: u64 = segment_parts
-            .iter()
-            .enumerate()
-            .filter(|&(idx, p)| {
-                !p.local
-                    && p.create
-                    && match p.column {
-                        1 => true,
-                        0 => parts.get(idx).is_some_and(|part| !part.existing),
-                        _ => false,
-                    }
-            })
-            .map(|(_, p)| p.length as u64)
-            .sum();
-        let needed_bytes = rw_bytes.saturating_add(own_retained_bytes);
+        let own_created_bytes = pre_reclaim_created_bytes(parts, &segment_parts);
+        let needed_bytes = rw_bytes.saturating_add(own_created_bytes);
         if needed_bytes > 0 {
             owner.pre_reclaim(device, needed_bytes)?;
         }
@@ -884,6 +1081,7 @@ pub(super) fn split(
             rw_table_segments: Vec::new(),
             rw_demand_segments: 0,
             last_detach: None,
+            vmm_in_flight: false,
         };
         for (i, &seg) in all_ro_segments.iter().enumerate().take(ro_held as usize) {
             let handle = shell.alloc_handle(Subregion::Immutable, seg, i, runs.get(i).cloned());
@@ -942,6 +1140,21 @@ pub(super) fn split(
         released_from
     };
 
+    let mut mapped_step_chunks = 0usize;
+    for chunk_idx in 0..step_chunk_count {
+        if !storage.segment_mapped(step_part_start + chunk_idx)? {
+            break;
+        }
+        mapped_step_chunks = chunk_idx + 1;
+    }
+    for chunk_idx in mapped_step_chunks..step_chunk_count {
+        if storage.segment_mapped(step_part_start + chunk_idx)? {
+            return Err(Error::Invalid(format!(
+                "step-page chunk {chunk_idx} is mapped past mapped prefix {mapped_step_chunks}"
+            )));
+        }
+    }
+
     let segments = Segments {
         segments: all_ro_segments,
         own_epoch: epoch,
@@ -951,5 +1164,12 @@ pub(super) fn split(
         dual_storage,
         dual,
     };
-    Ok((storage, Some(segments), runs, runs_rw, created))
+    Ok((
+        storage,
+        Some(segments),
+        runs,
+        runs_rw,
+        created,
+        (step_part_start, mapped_step_chunks),
+    ))
 }

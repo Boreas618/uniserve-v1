@@ -1309,21 +1309,51 @@ impl WeightBinding {
         groups: &[GroupId],
         region: u8,
     ) -> Result<Option<(u32, u32, u32, u32)>> {
+        use crate::storage::pool::ArenaSubregion;
+
         let selected = self.select_dual_ranks(groups)?;
         self.run_dual_pool_op(selected, |cache, client, gauge| {
-            let (changed, pool) = {
-                let mut guard = lock(cache);
+            let mut changed = false;
+            for target in [ArenaSubregion::Mutable, ArenaSubregion::Immutable] {
+                let mapped = run_two_phase_dual_vmm(
+                    cache,
+                    |guard| {
+                        if guard.arena_subregion(region).is_none() {
+                            return Ok(None);
+                        }
+                        let (want_rw, want_ro) = guard.plan_premap_initial_buffers();
+                        let want = match target {
+                            ArenaSubregion::Mutable => want_rw,
+                            ArenaSubregion::Immutable => want_ro,
+                            ArenaSubregion::Main => 0,
+                        };
+                        if want == 0 {
+                            return Ok(None);
+                        }
+                        guard.prepare_map_free(target, want)
+                    },
+                    |work| {
+                        platform::reclaim::relaxed(|| work.run())?;
+                        Ok(())
+                    },
+                    |guard, work| {
+                        let mapped = guard.commit_map_free(work)?;
+                        publish(gauge, guard);
+                        crate::profiling::storage_remapped();
+                        Ok(mapped)
+                    },
+                    |guard| guard.cancel_map_free(),
+                )?;
+                if mapped.is_some_and(|n| n > 0) {
+                    changed = true;
+                }
+            }
+            let pool = {
+                let guard = lock(cache);
                 if guard.arena_subregion(region).is_none() {
                     return Ok(None);
                 }
-                let before = guard.dual_pool_units();
-                if before.is_none_or(|(_, _, free, _)| free == 0) {
-                    return Ok(before);
-                }
-                platform::reclaim::relaxed(|| guard.premap_initial_buffers())?;
-                publish(gauge, &guard);
-                crate::profiling::storage_remapped();
-                (true, guard.dual_pool_units())
+                guard.dual_pool_units()
             };
             if changed {
                 place_units(client, cache)?;
@@ -1363,20 +1393,39 @@ impl WeightBinding {
     ) -> Result<Option<(u32, u32, u32, u32)>> {
         let selected = self.select_dual_ranks(groups)?;
         self.run_dual_pool_op(selected, |cache, client, gauge| {
+            let mapped = run_two_phase_dual_vmm(
+                cache,
+                |guard| {
+                    let Some(subregion) = guard.arena_subregion(region) else {
+                        return Ok(None);
+                    };
+                    if guard.dual_pool_units().is_none() {
+                        return Ok(None);
+                    }
+                    guard.prepare_map_free(subregion, count)
+                },
+                |work| {
+                    platform::reclaim::relaxed(|| work.run())?;
+                    Ok(())
+                },
+                |guard, work| {
+                    let n = guard.commit_map_free(work)?;
+                    publish(gauge, guard);
+                    crate::profiling::storage_remapped();
+                    Ok(n)
+                },
+                |guard| guard.cancel_map_free(),
+            )?;
             let pool = {
-                let mut guard = lock(cache);
-                let Some(subregion) = guard.arena_subregion(region) else {
-                    return Ok(None);
-                };
-                if guard.dual_pool_units().is_none() {
+                let guard = lock(cache);
+                if guard.arena_subregion(region).is_none() {
                     return Ok(None);
                 }
-                platform::reclaim::relaxed(|| guard.map_free(subregion, count))?;
-                publish(gauge, &guard);
-                crate::profiling::storage_remapped();
                 guard.dual_pool_units()
             };
-            place_units(client, cache)?;
+            if mapped.is_some() {
+                place_units(client, cache)?;
+            }
             Ok(pool)
         })
     }
@@ -1624,6 +1673,137 @@ impl WeightBinding {
         Ok(())
     }
 
+    /// Expands trailing unmapped chunked VMM step-page chunks (`column = 1`) across every local
+    /// and peer rank off worker threads, honoring GPU room and `coexisting_warm` headroom policy.
+    /// Returns the total number of chunks newly mapped across all ranks.
+    pub(crate) fn grow_step_pages(&self, coexisting_warm: bool) -> Result<u32> {
+        let responses =
+            self.ask_peers(None, || DataOperation::GrowStepPages { coexisting_warm })?;
+        let here = self.grow_step_pages_here(coexisting_warm);
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::Count(mapped) => Ok(mapped),
+            other => Err(other),
+        });
+        let (here, peers) = both(here, peers)?;
+        Ok(peers.into_iter().fold(here, |acc, n| acc.saturating_add(n)))
+    }
+
+    /// Local ranks' side of [`Self::grow_step_pages`]: snapshots each rank's lock-free
+    /// [`crate::storage::pool::StepGrowHandle`], queries device room outside all cache mutexes
+    /// (coalesced per `DeviceId`), and maps fitting chunks in parallel off worker threads.
+    pub(super) fn grow_step_pages_here(&self, coexisting_warm: bool) -> Result<u32> {
+        let mut candidates = Vec::new();
+        for (index, rank) in self.ranks.iter().enumerate() {
+            let Some(cache) = rank.cache.as_ref() else {
+                continue;
+            };
+            let handle = lock(cache).step_grow_handle();
+            let Some(handle) = handle else {
+                continue;
+            };
+            if handle.mapped_chunks() >= handle.total_chunks() {
+                continue;
+            }
+            // Refuse ranks whose worker already closed, matching `create_of`.
+            let _worker = rank.worker()?;
+            candidates.push((
+                rank,
+                Arc::clone(cache),
+                handle,
+                rank.stream.clone(),
+                self.kv_gauge(index),
+            ));
+        }
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut rooms_by_device: BTreeMap<DeviceId, Room> = BTreeMap::new();
+        let mut tasks = Vec::with_capacity(candidates.len());
+        for (rank, cache, handle, stream, gauge) in candidates {
+            let room = if let Some(&cached) = rooms_by_device.get(&rank.device) {
+                cached
+            } else {
+                let queried = cache_room(rank)?;
+                rooms_by_device.insert(rank.device, queried);
+                queried
+            };
+            let mapped = handle.mapped_chunks();
+            let target =
+                plan_step_chunks_to_map(mapped, handle.chunk_lengths(), room, coexisting_warm);
+            if target > mapped {
+                let planned_bytes: u64 = handle.chunk_lengths()[mapped..target].iter().sum();
+                if let Some(entry) = rooms_by_device.get_mut(&rank.device) {
+                    entry.quota = entry.quota.saturating_sub(planned_bytes);
+                    entry.free = entry.free.saturating_sub(planned_bytes);
+                }
+                tasks.push((rank.rank, cache, handle, stream, gauge, target));
+            }
+        }
+        if tasks.is_empty() {
+            return Ok(0);
+        }
+
+        let mut total_mapped = 0u32;
+        let mut failure = None;
+        let slot_ctx = crate::process::control::host::SlotContext::current();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = tasks
+                .into_iter()
+                .map(|(rank_id, cache, handle, stream, gauge, target)| {
+                    let slot_ctx = slot_ctx.clone();
+                    scope.spawn(move || -> Result<u32> {
+                        let _ctx = slot_ctx.enter();
+                        let before = handle.mapped_chunks();
+                        let res = platform::reclaim::relaxed(|| {
+                            handle.map_to(target, Some(&stream), true)
+                        });
+                        let mapped_now = match res {
+                            Ok((n, _)) => n as u32,
+                            Err(error) if is_step_quota_error(&error) => {
+                                let progressed = handle.mapped_chunks().saturating_sub(before);
+                                tracing::info!(
+                                    rank = rank_id,
+                                    target,
+                                    progressed,
+                                    error = %error,
+                                    "deferring remaining background step-page chunks until more \
+                                     GPU quota frees"
+                                );
+                                progressed as u32
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        if mapped_now > 0 {
+                            let guard = lock(&cache);
+                            publish(gauge.as_deref(), &guard);
+                        }
+                        Ok(mapped_now)
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                let ended = handle.join().unwrap_or_else(|_| {
+                    Err(Error::Invariant(
+                        "a step-page grow worker thread panicked".into(),
+                    ))
+                });
+                match ended {
+                    Ok(n) => total_mapped = total_mapped.saturating_add(n),
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        });
+
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(total_mapped),
+        }
+    }
+
     fn select_dual_ranks(&self, groups: &[GroupId]) -> Result<Vec<DualRankTarget>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
@@ -1699,6 +1879,67 @@ impl WeightBinding {
     }
 }
 
+/// Plans the target mapped step-page chunk count for one rank given currently `mapped` chunks,
+/// per-chunk byte lengths `chunk_lengths`, live device `room`, and whether this is pre-cutover
+/// warm settling (`coexisting_warm`).
+///
+/// - When `room.elsewhere == 0` (solo start/relaunch or predecessor retired), expands all
+///   remaining chunks that fit in `room`.
+/// - When `room.elsewhere > 0 && coexisting_warm` (`epoch::settle_warm` before cutover), expands
+///   only a bounded cutover prefix (`(total / 4).max(1)` chunks, e.g. 4 chunks = 32 slots on a
+///   128-slot arena) while consuming at most half of free device room so pre-cutover `precopy` KV
+///   growth keeps the majority of freed headroom.
+/// - When `room.elsewhere > 0 && !coexisting_warm` (`epoch::grow_round` during predecessor drain),
+///   maps at most 2 chunks per round so step-page expansion interleaves smoothly with KV growth.
+pub(super) fn plan_step_chunks_to_map(
+    mapped: usize,
+    chunk_lengths: &[u64],
+    room: Room,
+    coexisting_warm: bool,
+) -> usize {
+    let total = chunk_lengths.len();
+    if mapped >= total {
+        return total;
+    }
+    let (target_cap, byte_cap) = if room.elsewhere == 0 {
+        (total, u64::MAX)
+    } else if coexisting_warm {
+        let warm_cap = (total / 4).max(1).min(total);
+        (warm_cap, room.quota.min(room.free) / 2)
+    } else {
+        (mapped.saturating_add(2).min(total), u64::MAX)
+    };
+    let mut next = mapped;
+    let mut acc = 0u64;
+    while next < target_cap {
+        let candidate = acc.saturating_add(chunk_lengths[next]);
+        if candidate > byte_cap || !room.holds(candidate, 0) {
+            break;
+        }
+        acc = candidate;
+        next += 1;
+    }
+    next
+}
+
+/// Whether an arena step-page mapping error is a Storage Server quota refusal/deferral (either
+/// typed `ErrorKind::Quota` or converted through `ServingAccounting::charge`).
+fn is_step_quota_error(error: &crate::error::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(storage::Error::Server {
+            kind: storage::protocol::ErrorKind::Quota,
+            ..
+        }) = current.downcast_ref::<storage::Error>()
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    let text = error.to_string();
+    text.contains("quota") || text.contains("Quota") || text.contains("deferred while")
+}
+
 /// Collects `(gpu_uuid, room, table, unit_bytes)` for every split rank returned by
 /// `snapshot_table`, guaranteeing any cache lock acquired by `snapshot_table` has dropped BEFORE
 /// `query_room` runs (Storage Server `usage` RPC and CUDA `cuMemGetInfo_v2`), and coalescing
@@ -1743,10 +1984,40 @@ pub(super) fn verify_host_detach<T>(
     }
 }
 
+/// Executes a two-phase dual-arena VMM transition without holding `cache`'s mutex across blocking
+/// CUDA driver calls (`cuMemMap` / `cuMemUnmap` / `cuMemSetAccess`):
+/// 1. Locks `cache` briefly to build a detached work packet (`prepare`), then drops the lock;
+/// 2. Runs `run_vmm` completely outside `cache`'s mutex so foreground serving `page_work` never
+///    blocks on VMM driver latency;
+/// 3. Locks `cache` briefly to commit (`commit`) or roll back (`on_error`) on VMM failure.
+pub(super) fn run_two_phase_dual_vmm<S, W, R>(
+    cache: &Mutex<S>,
+    prepare: impl FnOnce(&mut S) -> Result<Option<W>>,
+    run_vmm: impl FnOnce(&W) -> Result<()>,
+    commit: impl FnOnce(&mut S, W) -> Result<R>,
+    on_error: impl FnOnce(&mut S),
+) -> Result<Option<R>> {
+    let work = {
+        let mut guard = lock(cache);
+        prepare(&mut guard)?
+    };
+    let Some(work) = work else {
+        return Ok(None);
+    };
+    if let Err(error) = run_vmm(&work) {
+        let mut guard = lock(cache);
+        on_error(&mut guard);
+        return Err(error);
+    }
+    let mut guard = lock(cache);
+    commit(&mut guard, work).map(Some)
+}
+
 /// Shared non-blocking drain + retire completion helper for dual-arena segment migration and
-/// parking. Polls `poll_dual_retire_drained` outside the cache lock with bounded
-/// backoff so inference steps proceed unblocked, then executes `complete_dual_retire`, publishes
-/// the KV gauge, and refreshes Storage Server `Place`.
+/// parking. Polls `poll_dual_retire_drained` outside the cache lock with bounded backoff so
+/// inference steps proceed unblocked, then prepares, runs `move_segments_range` / `park_range`
+/// completely outside `Mutex<KvStorage>`, commits under a brief lock, publishes the KV gauge, and
+/// refreshes Storage Server `Place`.
 fn finish_dual_retire(
     cache: &Mutex<KvStorage>,
     client: &StorageClient,
@@ -1783,16 +2054,31 @@ fn finish_dual_retire(
         poll = (poll * 2).min(MAX_POLL);
     }
 
-    let pool = {
-        let mut guard = lock(cache);
-        if let Err(error) = platform::reclaim::relaxed(|| guard.complete_dual_retire()) {
-            guard.cancel_dual_retire();
-            return Err(error);
-        }
-        publish(gauge, &guard);
-        crate::profiling::storage_remapped();
-        guard.dual_pool_units()
-    };
+    let pool = run_two_phase_dual_vmm(
+        cache,
+        |guard| match guard.prepare_complete_dual_retire() {
+            Ok(work) => Ok(Some(work)),
+            Err(error) => {
+                guard.cancel_dual_retire();
+                Err(error)
+            }
+        },
+        |work| {
+            platform::reclaim::relaxed(|| work.run())?;
+            Ok(())
+        },
+        |guard, _work| {
+            if let Err(error) = guard.commit_dual_retire() {
+                guard.cancel_dual_retire();
+                return Err(error);
+            }
+            publish(gauge, guard);
+            crate::profiling::storage_remapped();
+            Ok(guard.dual_pool_units())
+        },
+        |guard| guard.cancel_dual_retire(),
+    )?
+    .flatten();
     place_units(client, cache)?;
     Ok(pool)
 }

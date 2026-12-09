@@ -1209,3 +1209,145 @@ fn off_mode_disables_kv_and_table_dual_mapping_on_gpu() {
         pat_st
     );
 }
+
+/// `KvStorage::sync_entries` leaves deferred step-page chunks unmapped during appended KV precopy
+/// and overwritten clears (`pages: &[]`), and demand-maps chunks monotonically as overwritten
+/// request slots past the mapped prefix become active while `KvCacheConfig::fixed_bytes` preserves
+/// the full reserved step-page budget for capacity division.
+#[test]
+fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
+    use proto::config::WriteProtection;
+
+    let layout = hybrid_gpu_layout();
+    let unit = super::layout::MAX_ALIGN;
+    let slots = 20u32;
+    let spares_per_slot = 3u32;
+    let config = super::KvCacheConfig {
+        layout: std::sync::Arc::clone(&layout),
+        units: 4,
+        unit_bytes: unit,
+        slots,
+        width: 4,
+        segments: None,
+        workspace_bytes: 1 << 20,
+        step: StepCounts {
+            pages: slots * spares_per_slot,
+        },
+        queue_depth: 2,
+        write_protection: WriteProtection::Always,
+    };
+
+    let full_step_bytes = config.step_pages().bytes();
+    assert!(config.fixed_bytes() >= full_step_bytes);
+
+    let mut cache = KvStorage::meta_with_step_chunks(config, Some(1)).unwrap();
+    let handle = cache.step_grow_handle().unwrap();
+    let chunk_lengths = handle.chunk_lengths().to_vec();
+    assert_eq!(chunk_lengths.len(), 3, "20 slots -> 3 chunks (8, 8, 4)");
+    assert_eq!(handle.mapped_chunks(), 1);
+    let (step_start, step_end) = cache.steps();
+    assert_eq!(cache.extent().step_end(), step_start + chunk_lengths[0]);
+
+    let (app_class, app) = layout.appended().next().unwrap();
+    let (ovw_class, ovw) = layout.overwritten().next().unwrap();
+    let kv_page = [Page {
+        arena: 0,
+        offset: 0,
+        bytes: app.block_bytes(),
+    }];
+    let state_page = [Page {
+        arena: 0,
+        offset: 0,
+        bytes: ovw.bytes,
+    }];
+
+    // Pre-copy / appended KV writes for slot 18 MUST NOT demand-map step chunks.
+    cache
+        .sync_entries(
+            [PendingEntry {
+                imported: true,
+                slot: 18,
+                class: app_class,
+                position: 0,
+                pages: &kv_page,
+                reset: false,
+                writable: false,
+            }],
+            None,
+        )
+        .unwrap();
+    assert_eq!(handle.mapped_chunks(), 1);
+
+    // Clearing an overwritten slot (`pages: &[]`) MUST NOT demand-map step chunks.
+    cache
+        .sync_entries(
+            [PendingEntry {
+                imported: false,
+                slot: 18,
+                class: ovw_class,
+                position: 0,
+                pages: &[],
+                reset: false,
+                writable: true,
+            }],
+            None,
+        )
+        .unwrap();
+    assert_eq!(handle.mapped_chunks(), 1);
+
+    // Overwritten placement in slot 5 (within chunk 0: slots 1..=8) keeps 1 chunk mapped.
+    cache
+        .sync_entries(
+            [PendingEntry {
+                imported: false,
+                slot: 5,
+                class: ovw_class,
+                position: 0,
+                pages: &state_page,
+                reset: false,
+                writable: true,
+            }],
+            None,
+        )
+        .unwrap();
+    assert_eq!(handle.mapped_chunks(), 1);
+
+    // Overwritten placement in slot 10 (chunk 1: slots 9..=16) demand-maps chunk 1.
+    cache
+        .sync_entries(
+            [PendingEntry {
+                imported: false,
+                slot: 10,
+                class: ovw_class,
+                position: 0,
+                pages: &state_page,
+                reset: false,
+                writable: true,
+            }],
+            None,
+        )
+        .unwrap();
+    assert_eq!(handle.mapped_chunks(), 2);
+    assert_eq!(
+        cache.extent().step_end(),
+        step_start + chunk_lengths[0] + chunk_lengths[1]
+    );
+
+    // Overwritten placement in slot 19 (chunk 2: slots 17..=20) demand-maps through the full span.
+    cache
+        .sync_entries(
+            [PendingEntry {
+                imported: false,
+                slot: 19,
+                class: ovw_class,
+                position: 0,
+                pages: &state_page,
+                reset: false,
+                writable: true,
+            }],
+            None,
+        )
+        .unwrap();
+    assert_eq!(handle.mapped_chunks(), 3);
+    assert_eq!(cache.extent().step_end(), step_end);
+}

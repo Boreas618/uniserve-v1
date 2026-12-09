@@ -83,9 +83,10 @@ use platform::{DeviceId, Event, Lease, Pending, Recording, Stream};
 use proto::config::WriteProtection;
 use tensor::{DType, Tensor};
 
-use self::arena::{Arena, ArenaProtection};
+use self::arena::{Arena, ArenaProtection, StepLayout};
 pub(crate) use self::arena::{
-    ArenaSubregion, ArenaSubregion as Subregion, Extent, initial_dual_seed, warm_rw_segments,
+    ArenaSubregion, ArenaSubregion as Subregion, Extent, StepGrowHandle, initial_dual_seed,
+    warm_rw_segments,
 };
 pub use self::arena::{MigrationDirection, View};
 pub use self::blocks::Blocks;
@@ -136,14 +137,16 @@ pub struct KvCacheConfig {
 }
 
 impl KvCacheConfig {
-    /// The step pages of this config (at their meta/nominal VA offset).
+    /// The step pages of this config (at their meta/nominal VA offset), partitioned into
+    /// [`step::STEP_CHUNK_SLOTS`]-slot VMM chunks so `fixed_bytes()` matches the full reserved
+    /// chunked VMM footprint.
     fn step_pages(&self) -> StepPages {
         let region = u64::from(self.units) * self.unit_bytes;
         let step_start = match self.write_protection {
             WriteProtection::Always => region + layout::MAX_ALIGN + region,
             WriteProtection::Off => region,
         };
-        StepPages::new(&self.layout, self.step, step_start)
+        StepPages::chunked(&self.layout, self.step, self.slots, step_start)
     }
 
     /// The exact device bytes the arena holds beside the region's memory and its per-page state:
@@ -319,14 +322,33 @@ impl KvStorage {
     ///
     /// A config whose layout the arena's tensors cannot state.
     pub(crate) fn meta(config: KvCacheConfig) -> Result<Self> {
+        Self::meta_with_step_chunks(config, None)
+    }
+
+    /// Meta arena with an optional initial mapped step-page chunk cap (for pure-CPU demand-paging
+    /// unit tests).
+    pub(crate) fn meta_with_step_chunks(
+        config: KvCacheConfig,
+        initial_step_chunks: Option<usize>,
+    ) -> Result<Self> {
         config.check()?;
         let step = config.step_pages();
+        let step_layout = StepLayout {
+            total_bytes: step.bytes(),
+            chunk_lengths: step.chunk_lengths(),
+            initial_chunks: initial_step_chunks,
+        };
         let protection = ArenaProtection {
             mode: config.write_protection,
             initial_rw_segments: None,
             defer_shared_prefix: None,
         };
-        let arena = Arena::meta(config.units, config.unit_bytes, step.bytes(), protection)?;
+        let arena = Arena::meta_with_step_layout(
+            config.units,
+            config.unit_bytes,
+            &step_layout,
+            protection,
+        )?;
         let tables = DeviceTables::meta(&config.layout, config.slots, config.width)?;
         let per_page = per_page_states(&config.layout, arena.appended_bytes(), None)?;
 
@@ -358,21 +380,37 @@ impl KvStorage {
         owner: &dyn ExclusiveStorage,
         stream: &Stream,
     ) -> Result<Self> {
-        Self::open_with_rw(config, None, None, (device, peers, epoch), owner, stream)
+        Self::open_with_rw(
+            config,
+            None,
+            None,
+            None,
+            (device, peers, epoch),
+            owner,
+            stream,
+        )
     }
 
-    /// Opens the rank's arena with optional explicit initial `MutableArena` local segment count
-    /// and optional deferred shared predecessor segment prefix cap (supplied by `open_rank`).
+    /// Opens the rank's arena with optional explicit initial `MutableArena` local segment count,
+    /// optional deferred shared predecessor segment prefix cap, and optional initial mapped
+    /// step-page chunk cap (supplied by `open_rank` so coexisting epochs reserve full step-page VA
+    /// while backing only the minimal leading chunk prefix before cutover).
     pub(crate) fn open_with_rw(
         config: KvCacheConfig,
         initial_rw_segments: Option<u32>,
         defer_shared_prefix: Option<u32>,
+        initial_step_chunks: Option<usize>,
         (device, peers, epoch): (DeviceId, &[DeviceId], u64),
         owner: &dyn ExclusiveStorage,
         stream: &Stream,
     ) -> Result<Self> {
         config.check()?;
         let nominal_step = config.step_pages();
+        let step_layout = StepLayout {
+            total_bytes: nominal_step.bytes(),
+            chunk_lengths: nominal_step.chunk_lengths(),
+            initial_chunks: initial_step_chunks,
+        };
         let protection = ArenaProtection {
             mode: config.write_protection,
             initial_rw_segments,
@@ -413,19 +451,19 @@ impl KvStorage {
         // generation's shape may need more of than the arena lays out (`Arena::spare`).
         let spares = !config.layout.fields.is_empty();
         let arena = Arena::open(
-            (
-                config.units,
-                config.unit_bytes,
-                nominal_step.bytes(),
-                spares,
-            ),
+            (config.units, config.unit_bytes, &step_layout, spares),
             config.segments.as_deref(),
             protection,
             (device, peers, epoch),
             owner,
             stream,
         )?;
-        let step = StepPages::new(&config.layout, config.step, arena.step_va_start());
+        let step = StepPages::chunked(
+            &config.layout,
+            config.step,
+            config.slots,
+            arena.step_va_start(),
+        );
         // The per-page state is keyed as the region's memory is: by the epoch of its first
         // segment, so every epoch that maps the region maps the same flags and scales of the
         // pages it shares, spanning the region's page indices alone (`arena.step_va_start()`).
@@ -688,11 +726,29 @@ impl KvStorage {
         self.step.spares(&self.config.layout, pages)
     }
 
-    /// The first byte and the end of the arena's own step pages, after the region's memory: the
-    /// step pages part, which the arena maps for as long as it lives.
+    /// The first byte and the end of the arena's own reserved step-page VA range, after the
+    /// region's memory: every spare page lies within this fixed virtual span.
     pub(crate) fn steps(&self) -> (u64, u64) {
         let (first, bytes) = self.step.range;
         (first, first + bytes)
+    }
+
+    /// Lock-free handle for mapping trailing unmapped step-page VMM chunks off worker threads.
+    pub(crate) fn step_grow_handle(&self) -> Option<StepGrowHandle> {
+        self.arena.step_grow_handle()
+    }
+
+    /// Ensures physical VMM backing is mapped and zeroed on `stream` for every spare page of
+    /// 1-based request slot `slot` (fast path: one atomic load when already mapped).
+    pub(crate) fn ensure_step_slots(&mut self, slot: u32, stream: Option<&Stream>) -> Result<()> {
+        let needed = self.step.chunks_for_slot(slot);
+        if needed == 0 {
+            return Ok(());
+        }
+        if let Some(event) = self.arena.ensure_step_chunks(needed, stream)? {
+            self.retain_work(event)?;
+        }
+        Ok(())
     }
 
     /// Where the Storage Server retains every currently held unit of `subregion`, for copies
