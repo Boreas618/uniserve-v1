@@ -3,7 +3,7 @@
 
 Generates genuine TLC `-simulate` behaviours of `MC_DualPool`, compiles
 `driver.rs` directly against the shipped Verus-verified `hlse_core::dual_pool`
-and `hlse_core::buffer_pool::expand` modules (without `serde`), replays every
+and `hlse_core::dual_pool::expand` modules (without `serde`), replays every
 step into BOTH Rust machines, and asserts exact post-state, output, and
 negative refusal agreement at every step.
 
@@ -336,7 +336,7 @@ def main() -> int:
         tmp_path = Path(tmp)
         src_dir = tmp_path / "src"
         shared_hazards.copy_core_subset(
-            ("dual_pool", "buffer_pool"), src_dir, DRIVER_RS
+            ("dual_pool",), src_dir, DRIVER_RS
         )
         core_rlib = tmp_path / "libhlse_core.rlib"
         res_lib = shared_hazards.compile_core_rlib(

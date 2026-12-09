@@ -7,5 +7,5 @@ set -euo pipefail
 source "$(dirname "$0")/../../scripts/env.sh"
 verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/device}/verus-device.log" \
     --verify-module device --verify-module regions \
-    --verify-module dual_pool --verify-module buffer_pool::expand \
+    --verify-module dual_pool --verify-module dual_pool::expand \
     "$@"

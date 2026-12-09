@@ -4,7 +4,7 @@
 //! (zero `serde` dependency) and drives BOTH:
 //!   1. `hlse_core::dual_pool::DualPool` (exact physical slot sequences, `GuardPage` isolation,
 //!      two-phase non-blocking retire/migrate, owner-exact symmetrical detach/restore), AND
-//!   2. `hlse_core::buffer_pool::expand::DualExpandPolicy` (single-session cross-frontier gate,
+//!   2. `hlse_core::dual_pool::expand::DualExpandPolicy` (single-session cross-frontier gate,
 //!      drain suppression, resize/bound exclusion, event-driven `donor_pinned`, RO-reclaimable
 //!      protection).
 //!
@@ -14,7 +14,7 @@
 use std::fs;
 use std::process;
 
-use hlse_core::buffer_pool::expand::{DualExpandPolicy, ExpandInput, ExpandOutput, ExpandRule};
+use hlse_core::dual_pool::expand::{DualExpandPolicy, ExpandInput, ExpandOutput, ExpandRule};
 use hlse_core::dual_pool::{
     DualPool, DualPoolInput, DualPoolOutput, DualPoolRule, MigrateDir, RetireKind, SlotHandle,
     Subregion,
