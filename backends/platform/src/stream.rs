@@ -907,11 +907,12 @@ impl Stream {
     }
 
     /// Executes a native host-side planning callback with this stream's CUDA context current,
-    /// serialized against concurrent stream captures (unless this is a scratchless read-only query
-    /// already inside capture) and collective submissions via [`crate::driver_gate`].
+    /// serialized against concurrent stream captures via Tier-1 `enter_plan` (unless this is a
+    /// scratchless read-only query already inside capture) and yielding once to any in-flight
+    /// collective submission before entry without holding `driver_gate` across the callback.
     ///
     /// When `should_sync(&output)` returns `true`, synchronizes this stream after dropping the
-    /// driver-gate guards so no subsequent kernel library loads behind an in-flight calibration
+    /// capture/plan guard so no subsequent kernel library loads behind an in-flight calibration
     /// run and lock ordering is preserved. Returns `(output, elapsed)` spanning the entry call and
     /// any synchronization.
     pub fn run_plan<T>(
@@ -921,12 +922,7 @@ impl Stream {
         should_sync: impl FnOnce(&T) -> bool,
     ) -> Result<(T, std::time::Duration)> {
         let began = std::time::Instant::now();
-        let output = {
-            let _plan_gate = (has_scratch || !crate::driver_gate::in_capture())
-                .then(|| crate::driver_gate::enter_plan("ops_plan"));
-            let _gate = crate::driver_gate::enter_driver_op("ops_plan");
-            self.with_context(call)?
-        };
+        let output = crate::driver_gate::run_plan_gated(has_scratch, || self.with_context(call))?;
         if should_sync(&output) {
             self.synchronize()?;
         }

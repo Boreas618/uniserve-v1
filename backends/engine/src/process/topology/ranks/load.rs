@@ -2085,9 +2085,9 @@ fn plan_load(
     let mut planned = ops::plan::Planned::default();
     // Do NOT hold `driver_gate::enter_background` across `graphs.plan`: workspace growth inside
     // `VirtualPool` calls `StorageClient::reserve_tag` (a blocking Storage Server RPC that may
-    // trigger in-process `SwitchReclaim`). Each short native plan invocation inside `ops::plan`
-    // acquires `enter_plan` + `enter_driver_op` around the C++ call alone, yielding to live
-    // serving collectives without blocking reclaim.
+    // trigger in-process `SwitchReclaim`). Native plan invocations inside `ops::plan` acquire
+    // Tier-1 `enter_plan` (capture exclusion) and yield once to active serving collectives without
+    // holding Tier-2 `driver_gate` across multi-millisecond vendor planning.
     for bucket in &buckets {
         let first = graphs.first_uses(bucket, None, kernels, &used)?;
         let cost = graphs

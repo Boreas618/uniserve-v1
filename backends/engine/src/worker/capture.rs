@@ -1217,8 +1217,9 @@ fn capture_bucket(
         }
         // Do NOT hold `BACKGROUND_LANE` across `graphs.plan`: planning workspace growth can call
         // `StorageClient::reserve_tag` (blocking Storage Server RPC waiting on in-process
-        // reclaim). Short native plan calls inside `ops::plan` acquire `enter_plan` +
-        // `enter_driver_op` around the C++ invocation only.
+        // reclaim). Native plan calls inside `ops::plan` acquire Tier-1 `enter_plan` (capture
+        // exclusion) and yield once to active serving collectives without holding `driver_gate`
+        // across the C++ invocation.
         planning.graphs().plan(planning, bucket, &work.kernels)?;
         for kernel in &first {
             used.insert(Arc::as_ptr(kernel) as usize, Arc::downgrade(kernel));
