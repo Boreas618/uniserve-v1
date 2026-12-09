@@ -20,7 +20,6 @@ clap.workspace = true
 # (`builder::package`), and the seals of revisions (`builder::seal`).
 builder.workspace = true
 futures.workspace = true
-humantime.workspace = true
 libc.workspace = true
 prost.workspace = true
 proto.workspace = true
@@ -70,17 +69,5 @@ path = "tests/bin/daemon_host.rs"
 test = false
 doc = false
 
-# A backend crate (`unsafe` allowed): the workspace lints without the workspace's `unsafe_code`
-# ban, which every other crate inherits.
-[lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
-
-[lints.clippy]
-clone_on_ref_ptr = "warn"
-large_futures = "warn"
-mem_forget = "warn"
-unwrap_used = "deny"
-expect_used = "deny"
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true

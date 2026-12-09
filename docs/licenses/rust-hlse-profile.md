@@ -80,7 +80,7 @@ The `hlse-profile` profiling tool (Apache-2.0), built from the source release.
 | num_threads | 0.1.7 | MIT OR Apache-2.0 | crates.io | linked |  |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | crates.io | linked |  |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | crates.io | linked |  |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | crates.io | linked |  |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | crates.io | linked |  |
 | pkg-config | 0.3.33 | MIT OR Apache-2.0 | crates.io | build |  |
 | potential_utf | 0.1.5 | Unicode-3.0 | crates.io | linked |  |
 | powerfmt | 0.2.0 | MIT OR Apache-2.0 | crates.io | linked |  |

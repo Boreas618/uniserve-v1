@@ -4,7 +4,7 @@
 
 The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an installation builds it: without its default `live-source` feature.
 
-312 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 234 linked, 78 used only by the build.
+311 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 233 linked, 78 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -119,7 +119,6 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
 | hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
 | hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
-| humantime | 2.4.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | ident_case | 1.0.1 | MIT/Apache-2.0 | crates.io | build |  |
 | ignore | 0.4.35 | Unlicense OR MIT | crates.io | linked |  |
 | image | 0.25.10 | MIT OR Apache-2.0 | crates.io | linked |  |
@@ -182,7 +181,7 @@ The `hlse` executable of the `hlse` distribution (Apache-2.0), built as an insta
 | paste | 1.0.15 | MIT OR Apache-2.0 | crates.io | build |  |
 | pastey | 0.2.3 | MIT OR Apache-2.0 | crates.io | build |  |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | crates.io | build |  |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | crates.io | linked |  |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | crates.io | linked |  |
 | pkg-config | 0.3.33 | MIT OR Apache-2.0 | crates.io | build |  |
 | platform | 2.0.0 | Apache-2.0 | workspace: backends/platform | linked |  |
 | png | 0.18.1 | MIT OR Apache-2.0 | crates.io | linked |  |

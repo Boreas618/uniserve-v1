@@ -4,7 +4,7 @@
 
 The `hlse-media` executable of the `hlse-media` distribution, built with the `vendored` feature that links the FFmpeg and libx264 it builds; the component as a whole is GPL-3.0-or-later (`backends/media/package/NOTICE`). FFmpeg and libx264 are C libraries, not crates: `docs/licenses.md` lists them.
 
-166 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 110 linked, 56 used only by the build.
+165 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 109 linked, 56 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -61,7 +61,6 @@ The `hlse-media` executable of the `hlse-media` distribution, built with the `ve
 | hlse-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
 | hlse-identity | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/identity | build |  |
 | hlse-macros | 2.0.0 | Apache-2.0 | workspace: sdk/hlse/macros | build |  |
-| humantime | 2.4.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | image | 0.25.10 | MIT OR Apache-2.0 | crates.io | linked |  |
 | image-webp | 0.2.4 | MIT OR Apache-2.0 | crates.io | linked |  |
 | indexmap | 2.14.0 | Apache-2.0 OR MIT | crates.io | linked |  |
@@ -94,7 +93,7 @@ The `hlse-media` executable of the `hlse-media` distribution, built with the `ve
 | num_threads | 0.1.7 | MIT OR Apache-2.0 | crates.io | linked |  |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 | crates.io | linked |  |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | crates.io | build |  |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | crates.io | linked |  |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | crates.io | linked |  |
 | pkg-config | 0.3.33 | MIT OR Apache-2.0 | crates.io | build |  |
 | png | 0.18.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | postcard | 1.1.3 | MIT OR Apache-2.0 | crates.io | linked |  |

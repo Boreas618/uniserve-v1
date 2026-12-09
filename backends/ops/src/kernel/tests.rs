@@ -343,6 +343,10 @@ mod native_positional_tests {
     /// [`Image::load_native_with_metadata`], and verifies unified positional packing (matching
     /// cubin launches) for both successful execution and error-buffer propagation.
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test writes a temporary C source and invokes cc to compile a fixture shared library"
+    )]
     fn native_so_launches_via_unified_positional_arguments() {
         let dir = std::env::temp_dir().join(format!(
             "hlse_native_positional_test_{}",

@@ -151,6 +151,10 @@ fn shape(rank: u32, attention: u32) -> TransportShape {
 /// The module the base's transport for groups of `shape` launches, as a profile run reaches it
 /// (a meta dispatch), compiled once and loaded on every device: what the generation of each rank
 /// holds.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test reads builtin kernel source files from the checkout"
+)]
 fn generations((jobs, build): &(Jobs, Arc<Build>), shape: &TransportShape) -> Vec<Arc<Generation>> {
     let kernels = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/kernels/builtin-kernels/kernels");
@@ -583,6 +587,10 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
 }
 
 /// Runs `body` on one thread per rank, each with the group's channel.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test spawns one thread per simulated rank"
+)]
 fn on_every_rank(body: impl Fn(u32, Arc<Channel>) + Send + Sync + 'static) {
     let channel = Arc::new(Channel {
         meeting: Barrier::new(RANKS as usize),

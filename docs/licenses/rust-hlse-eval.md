@@ -4,7 +4,7 @@
 
 The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 
-318 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 248 linked, 70 used only by the build.
+317 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 247 linked, 70 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -105,7 +105,6 @@ The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 | http-body | 1.0.1 | MIT | crates.io | linked |  |
 | http-body-util | 0.1.3 | MIT | crates.io | linked |  |
 | httparse | 1.10.1 | MIT OR Apache-2.0 | crates.io | linked |  |
-| humantime | 2.4.0 | MIT OR Apache-2.0 | crates.io | linked |  |
 | hyper | 1.10.1 | MIT | crates.io | linked |  |
 | hyper-rustls | 0.27.9 | Apache-2.0 OR ISC OR MIT | crates.io | linked |  |
 | hyper-util | 0.1.20 | MIT | crates.io | linked |  |
@@ -177,7 +176,7 @@ The `hlse-eval` measurement tool (Apache-2.0), built from the source release.
 | paste | 1.0.15 | MIT OR Apache-2.0 | crates.io | build |  |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | crates.io | linked |  |
 | petgraph | 0.8.3 | MIT OR Apache-2.0 | crates.io | build |  |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | crates.io | linked |  |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | crates.io | linked |  |
 | pkg-config | 0.3.33 | MIT OR Apache-2.0 | crates.io | build |  |
 | png | 0.18.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | portable-atomic | 1.13.1 | Apache-2.0 OR MIT | crates.io | linked |  |

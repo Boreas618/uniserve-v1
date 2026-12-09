@@ -174,7 +174,6 @@ getrandom = "0.3.4"
 half = "2.5.0"
 hf-hub = { version = "0.5.0", default-features = false, features = ["tokio", "ureq", "rustls-tls"] }
 http-body-util = "0.1.3"
-humantime = "2.4.0"
 hyper = "1.10.1"
 hyper-util = "0.1.20"
 ignore = "0.4.23"
@@ -389,8 +388,8 @@ test = ["testkit", "nn-testing", "hlse-testing", "ownership-defects"]
 # rule leaves its list in the same change; a crate that breaks a rule it is not listed for fails
 # the check.
 [[workspace.metadata.rules.pending.unsafe]]
-crates = ["engine", "daemon"]
-reason = "performs outputs itself: the engine allocates, copies and launches on devices and maps host memory, the daemon supervises processes, passes descriptors and executes its next image; each is wiring once those parts are backends"
+crates = ["engine"]
+reason = "performs device and host-memory outputs itself (allocates, copies, launches on devices and maps host memory) until those parts are backends"
 
 [[workspace.metadata.rules.pending.unsafe]]
 crates = ["hlse"]
@@ -409,20 +408,12 @@ crates = ["ops"]
 reason = "allocates and launches on devices through the raw API of `platform`"
 
 [[workspace.metadata.rules.pending.disallowed]]
-crates = ["engine", "daemon"]
-reason = "performs outputs itself, until those parts are backends"
+crates = ["engine"]
+reason = "performs device and OS outputs itself until those parts are backends"
 
 [[workspace.metadata.rules.pending.disallowed]]
-crates = ["hlse-cli"]
-reason = "connects to the daemon's command socket (`serve.rs`, `stats.rs`)"
-
-[[workspace.metadata.rules.pending.disallowed]]
-crates = ["proto"]
-reason = "holds and writes memory files (`shared_memory.rs`, `media.rs`), and its tests read configuration files"
-
-[[workspace.metadata.rules.pending.disallowed]]
-crates = ["ops"]
-reason = "reads the clock in `StepBarrier::wait` (`base.rs`), and its tests use threads, files, and a compiler subprocess"
+crates = ["daemon"]
+reason = "supervises processes, sockets, files, and timers directly (unsafe already forbidden)"
 
 [profile.dev]
 panic = "abort"

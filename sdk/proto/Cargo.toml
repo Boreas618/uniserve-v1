@@ -13,7 +13,6 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 bitflags.workspace = true
-humantime.workspace = true
 prost.workspace = true
 # The derive of each option's declared effect (`reload::Reload`).
 proto-derive.workspace = true
