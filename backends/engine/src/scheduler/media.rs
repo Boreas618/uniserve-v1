@@ -43,7 +43,8 @@ use proto::request::{
 use storage::runtime::GroupId;
 
 use super::Scheduler;
-use super::entry::{Entry, MediaWork};
+use super::entry::Entry;
+use crate::batch::MediaRow;
 use crate::batch::{BatchExtent, BatchId, CallOutput, Columns, ScheduleOutput, Shape, StepMode};
 use crate::package::Waiting;
 use hlse_core::serving::{LaunchRow, RequestView};
@@ -99,20 +100,21 @@ impl Scheduler {
                 conditions.len()
             )),
         };
-        let refusal = if let Some(drain) = &self.draining {
+        let refusal = if let Some(drain) = &self.lifecycle.draining {
             Some(super::types::migratable(drain.cause))
         } else if let Err(message) = &planned {
             Some(refusal(message.clone()))
         } else if self
+            .policy
             .budget
             .queued
-            .is_some_and(|bound| self.waiting.len() >= bound)
+            .is_some_and(|bound| self.requests.waiting.len() >= bound)
         {
             Some(Event::Rejected {
                 kind: RejectionKind::Overloaded,
                 message: "scheduler waiting queue is full".to_owned(),
             })
-        } else if self.cache.contains_key(&id) {
+        } else if self.requests.contains_key(&id) {
             Some(refusal(format!("request {} is served already", id.0)))
         } else {
             None
@@ -128,14 +130,14 @@ impl Scheduler {
 
         let mut entry = Entry::new(
             generation_view(&request, &calls),
-            self.epoch,
+            self.policy.epoch,
             self.clock.now(),
             window.get(),
             warm_up,
         );
         entry.media = Some(Box::new(MediaWork::new(record, conditions, calls)));
-        self.cache.insert(id, entry);
-        self.waiting.push_back(id);
+        self.requests.insert(id, entry);
+        self.requests.waiting.push_back(id);
     }
 
     /// The record of `request` and the number of each of its calls' functions in the function
@@ -165,10 +167,10 @@ impl Scheduler {
                 Some(Err(fault)) => return Err(format!("the model plans no call: {fault:?}")),
                 None => return Err("the deployment serves no model of media requests".to_owned()),
             }
-            if calls.len() >= self.max_len.max(1) {
+            if calls.len() >= self.policy.max_len.max(1) {
                 return Err(format!(
                     "a media request of more calls than the deployment's longest record, {}",
-                    self.max_len
+                    self.policy.max_len
                 ));
             }
         }
@@ -197,9 +199,14 @@ impl Scheduler {
     /// serves every function of its calls; for a token request, a group that ingests prompts.
     pub(super) fn homes_request(&self, index: usize, id: RequestId) -> bool {
         let group = &self.groups[index];
-        match self.cache.get(&id).and_then(|entry| entry.media.as_deref()) {
+        match self
+            .requests
+            .get(&id)
+            .and_then(|entry| entry.media.as_deref())
+        {
             Some(work) => work.calls().iter().all(|function| {
-                self.functions
+                self.exec
+                    .functions
                     .get(*function as usize)
                     .is_some_and(|name| group.capacity.serves(name))
             }),
@@ -215,7 +222,7 @@ impl Scheduler {
         id: RequestId,
         view: RequestView,
     ) -> Option<Option<(u32, u32)>> {
-        let waiting = self.cache.get(&id)?.media.as_ref()?.waiting(view);
+        let waiting = self.requests.get(&id)?.media.as_ref()?.waiting(view);
         let forward = match self.schedule.next(waiting, &Default::default()) {
             Some(Ok(Some(forward))) => forward,
             Some(Ok(None)) | None => return Some(None),
@@ -226,7 +233,7 @@ impl Scheduler {
         };
         let function = self.function_number(forward.function());
         if let Some(work) = self
-            .cache
+            .requests
             .get_mut(&id)
             .and_then(|entry| entry.media.as_deref_mut())
         {
@@ -240,7 +247,7 @@ impl Scheduler {
     /// consumer's window lacks room for the next call's progress beside its terminal events.
     /// `None` for a token request.
     pub(super) fn media_holds(&self, id: RequestId, view: RequestView) -> Option<bool> {
-        let entry = self.cache.get(&id)?;
+        let entry = self.requests.get(&id)?;
         let work = entry.media.as_deref()?;
         let in_flight = u32::try_from(view.in_flight).unwrap_or(u32::MAX);
         Some(
@@ -259,7 +266,7 @@ impl Scheduler {
         rows: &[LaunchRow],
     ) -> Result<ScheduleOutput, usize> {
         let media = rows.iter().position(|row| {
-            self.cache
+            self.requests
                 .get(&RequestId(row.request))
                 .is_some_and(|entry| entry.media.is_some())
         });
@@ -285,7 +292,7 @@ impl Scheduler {
         let mut requests = Vec::with_capacity(rows.len());
         for (position, row) in rows.iter().enumerate() {
             let request = RequestId(row.request);
-            let stated = self.cache.get(&request).and_then(|entry| {
+            let stated = self.requests.get(&request).and_then(|entry| {
                 let work = entry.media.as_deref()?;
                 let (owner, _) = entry.owner?;
                 let slot = self.pair.slot_of(owner)?;
@@ -303,10 +310,10 @@ impl Scheduler {
             id,
             group,
             function: function.clone(),
-            kernels: self.generations.kernels(),
-            schedule: self.generations.schedule(),
-            revision: self.budget.revision,
-            copy_budget: self.budget.copy_budget,
+            kernels: self.policy.generations.kernels(),
+            schedule: self.policy.generations.schedule(),
+            revision: self.policy.budget.revision,
+            copy_budget: self.policy.budget.copy_budget,
             shape: Shape {
                 function,
                 mode: StepMode::HOST,
@@ -340,9 +347,9 @@ impl Scheduler {
         // A call of a request whose terminal was sent (a drain ended it while consecutive
         // denoising steps were in flight) tells its client nothing more.
         let Some(work) = self
-            .cache
+            .requests
             .get_mut(&id)
-            .filter(|entry| !entry.ended)
+            .filter(|entry| !entry.delivery.ended)
             .and_then(|entry| entry.media.as_deref_mut())
         else {
             return;
@@ -370,13 +377,202 @@ impl Scheduler {
                 media: Arc::<proto::MappedMedia>::clone(&output.media),
             }),
         );
-        if let Some(entry) = self.cache.get_mut(&id) {
-            entry.terminal = Some(Event::Finished {
+        if let Some(entry) = self.requests.get_mut(&id) {
+            entry.delivery.terminal = Some(Event::Finished {
                 reason: FinishReason::Completed,
                 stop_reason: None,
                 prompt_tokens: 0,
                 completion_tokens: 0,
             });
         }
+    }
+}
+
+/// The phases a media request's client hears (`Event::MediaProgress`): its calls before its
+/// schedule's denoising steps, the steps, and the calls after them.
+const PREPARING: &str = "preparing";
+const DENOISING: &str = "denoising";
+const DECODING: &str = "decoding";
+
+/// What the driver keeps of a media request beside its entry.
+pub(super) struct MediaWork {
+    /// The request's record, which every call and every `next` reads.
+    record: Arc<Media>,
+    /// The containers of its conditions, in condition order, which its ranks decode as each
+    /// condition states (`hlse::request::Condition::decode`) when its first call runs there.
+    conditions: Vec<Arc<proto::MappedMedia>>,
+    /// The number of each call's function in the function table, in order: the request's
+    /// prompt as the machine records it.
+    calls: Vec<u32>,
+    /// The function of the schedule's denoising steps: the function the plan calls
+    /// `record.steps` times in a row and nowhere else; `None` when no such run is found.
+    steps: Option<u32>,
+    /// The denoising steps that landed.
+    landed: u32,
+    /// Whether the call the model named last may run while its predecessor is in flight: the
+    /// model stated more than one consecutive call of its function.
+    overlaps: bool,
+}
+
+impl MediaWork {
+    /// Constructs a media request's execution state from its record, condition containers, and
+    /// planned function sequence.
+    pub(super) fn new(
+        record: Arc<Media>,
+        conditions: Vec<Arc<proto::MappedMedia>>,
+        calls: Vec<u32>,
+    ) -> Self {
+        let steps = steps_function(&calls, record.steps);
+        Self {
+            record,
+            conditions,
+            calls,
+            steps,
+            landed: 0,
+            overlaps: false,
+        }
+    }
+
+    /// The planned function numbers in call order.
+    pub(super) fn calls(&self) -> &[u32] {
+        &self.calls
+    }
+
+    /// Builds the package `Waiting` query for this media request over `view`.
+    pub(super) fn waiting(&self, view: RequestView) -> Waiting {
+        let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        let issued = view.computed.saturating_add(view.in_flight);
+        Waiting {
+            prompt: count(view.prompt),
+            generated: count(view.generated),
+            computed: count(view.computed),
+            in_flight: count(view.in_flight),
+            uncomputed: count(view.prompt.saturating_sub(issued)),
+            media: Some(Arc::clone(&self.record)),
+        }
+    }
+
+    /// Builds a `MediaRow` for call `base` of `request` on `slot`.
+    pub(super) fn row(&self, request: RequestId, slot: u32, base: usize) -> Option<MediaRow> {
+        Some(MediaRow {
+            request,
+            slot,
+            conditioning: Vec::new(),
+            // The containers ride the request's first call alone: each rank of the group
+            // decodes them there and holds what it decoded until the slot is cleared.
+            media: match base {
+                0 => self.conditions.clone(),
+                _ => Vec::new(),
+            },
+            step: 0,
+            steps: 0,
+            seed: self.record.seed,
+            width: self.record.width,
+            height: self.record.height,
+            frames: self.record.frames,
+            rounds: 0,
+            unit: 0,
+            rank: None,
+            results: Vec::new(),
+            reads: 0,
+            record: Some(Arc::clone(&self.record)),
+            call: u32::try_from(base).ok()?,
+            calls: u32::try_from(self.calls.len()).ok()?,
+        })
+    }
+
+    /// Whether the next call may overlap an in-flight predecessor.
+    pub(super) fn overlaps(&self) -> bool {
+        self.overlaps
+    }
+
+    /// Records whether the next call may overlap an in-flight predecessor.
+    pub(super) fn set_overlaps(&mut self, overlaps: bool) {
+        self.overlaps = overlaps;
+    }
+
+    /// Records that the call at `index` landed, returning `(phase, completed_steps)` for client
+    /// progress reporting.
+    pub(super) fn land_call(&mut self, index: usize) -> (&'static str, u32) {
+        if self.steps.is_some() && self.calls.get(index).copied() == self.steps {
+            self.landed = self.landed.saturating_add(1).min(self.record.steps);
+        }
+        (self.phase(index), self.landed)
+    }
+
+    /// The phase of a request whose call at `index` landed.
+    fn phase(&self, index: usize) -> &'static str {
+        let Some(steps) = self.steps else {
+            return PREPARING;
+        };
+        let first = self.calls.iter().position(|call| *call == steps);
+        match first {
+            Some(first) if index < first => PREPARING,
+            _ if self.calls.get(index) == Some(&steps) => DENOISING,
+            _ => DECODING,
+        }
+    }
+}
+
+/// The function of `calls` called `steps` times in a row and nowhere else: the schedule's
+/// denoising steps, one call of the network each (`hlse::request::Media::steps`).
+fn steps_function(calls: &[u32], steps: u32) -> Option<u32> {
+    if steps == 0 {
+        return None;
+    }
+    let mut start = 0;
+    while start < calls.len() {
+        let function = calls[start];
+        let run = calls[start..]
+            .iter()
+            .take_while(|call| **call == function)
+            .count();
+        let everywhere = calls.iter().filter(|call| **call == function).count();
+        if run == steps as usize && everywhere == run {
+            return Some(function);
+        }
+        start += run;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The schedule's denoising steps are the function called that many times in a row and
+    /// nowhere else; a run of another length, or one whose function the plan calls elsewhere
+    /// too, is not.
+    #[test]
+    fn the_denoising_steps_are_the_one_run_of_the_schedule_s_length() {
+        // encode, noise, start, condition, 4 × denoise, decode_audio, 2 × (gather, decode, splice).
+        let calls = [0, 1, 2, 3, 4, 4, 4, 4, 5, 6, 7, 8, 6, 7, 8];
+        assert_eq!(steps_function(&calls, 4), Some(4));
+        assert_eq!(steps_function(&calls, 3), None);
+        // A function called once in a row but again later is no schedule of one step.
+        assert_eq!(steps_function(&calls, 1), Some(0));
+        assert_eq!(steps_function(&[0, 1, 0], 1), Some(1));
+        assert_eq!(steps_function(&calls, 0), None);
+    }
+
+    /// A request's phase is `preparing` before its first denoising step, `denoising` at its
+    /// steps and `decoding` after them.
+    #[test]
+    fn a_request_s_phase_follows_its_denoising_steps() {
+        let work = MediaWork {
+            record: Arc::new(Media::default()),
+            conditions: Vec::new(),
+            calls: vec![0, 1, 4, 4, 5, 6],
+            steps: Some(4),
+            landed: 0,
+            overlaps: false,
+        };
+        let phases: Vec<&str> = (0..6).map(|index| work.phase(index)).collect();
+        assert_eq!(
+            phases,
+            [
+                PREPARING, PREPARING, DENOISING, DENOISING, DECODING, DECODING
+            ]
+        );
     }
 }

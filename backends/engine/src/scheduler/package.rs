@@ -1013,7 +1013,7 @@ impl Scheduler {
             options: hlse::abi::encode(&self.options()).unwrap_or_default(),
             ..Inputs::default()
         };
-        for (id, entry) in &self.cache {
+        for (id, entry) in &self.requests {
             let view = self.serving.view(id.0);
             let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
             let prompt = count(entry.prompt.len());
@@ -1023,7 +1023,7 @@ impl Scheduler {
                 .serving
                 .requests()
                 .get(id.0)
-                .filter(|_| self.preempted.contains(id));
+                .filter(|_| self.requests.preempted.contains(id));
             let (computed, in_flight, generated) = match (view, record) {
                 (Some(view), _) => (
                     count(view.computed),
@@ -1042,8 +1042,8 @@ impl Scheduler {
                 id.0,
                 Fields {
                     priority: entry.input.priority,
-                    arrived_at: registry::clock::at(entry.arrival),
-                    emitted_at: registry::clock::at(entry.emitted),
+                    arrived_at: registry::clock::at(entry.timing.arrival),
+                    emitted_at: registry::clock::at(entry.timing.emitted),
                     generated,
                     pending,
                     computed,
@@ -1053,7 +1053,7 @@ impl Scheduler {
             );
             extras(&mut inputs, entry);
             // The positions of a request its group holds: what it computed.
-            if let Some(&home) = self.homes.get(id) {
+            if let Some(&home) = self.requests.homes.get(id) {
                 inputs
                     .hits
                     .insert((u32::try_from(home).unwrap_or(u32::MAX), id.0), computed);
@@ -1114,7 +1114,7 @@ impl Scheduler {
             return;
         };
         let key = (shape.function.into_owned(), shape.tokens, shape.requests);
-        if !self.step_times.contains_key(&key) {
+        if !self.exec.step_times.contains_key(&key) {
             tracing::info!(
                 function = %key.0,
                 tokens = key.1,
@@ -1123,7 +1123,7 @@ impl Scheduler {
                 "a served shape's step time is measured"
             );
         }
-        let time = self.step_times.entry(key).or_insert(measured);
+        let time = self.exec.step_times.entry(key).or_insert(measured);
         *time = (*time * 3 + measured) / 4;
     }
 
@@ -1138,7 +1138,7 @@ impl Scheduler {
         &mut self,
         checkpoint: Arc<weights::Checkpoint>,
     ) -> Result<(), super::Error> {
-        let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
+        let drafts = u32::try_from(self.policy.config.draft_tokens).unwrap_or(u32::MAX);
         self.schedule
             .ask_model(checkpoint, drafts)
             .map_err(super::Error::Schedule)
@@ -1153,14 +1153,14 @@ impl Scheduler {
             .map(|shape| {
                 let key = (shape.function.to_string(), shape.tokens, shape.requests);
                 Bucket {
-                    micros: self.step_times.get(&key).copied().unwrap_or(0),
+                    micros: self.exec.step_times.get(&key).copied().unwrap_or(0),
                     ..shape.clone()
                 }
             })
             .collect();
         Budget {
-            tokens: self.budget.tokens,
-            requests: u32::try_from(self.budget.calls).unwrap_or(u32::MAX),
+            tokens: self.policy.budget.tokens,
+            requests: u32::try_from(self.policy.budget.calls).unwrap_or(u32::MAX),
             buckets,
         }
     }
@@ -1170,10 +1170,10 @@ impl Scheduler {
         let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
         Options {
             model: String::new(),
-            max_model_len: count(self.max_len),
-            max_num_batched_tokens: self.budget.tokens,
-            max_running_requests: count(self.config.max_running_requests),
-            chunked_prefill_size: self.budget.chunk,
+            max_model_len: count(self.policy.max_len),
+            max_num_batched_tokens: self.policy.budget.tokens,
+            max_running_requests: count(self.policy.config.max_running_requests),
+            chunked_prefill_size: self.policy.budget.chunk,
             tensor_parallel_size: 1,
             data_parallel_size: 1,
             extra: std::collections::BTreeMap::new(),
@@ -1185,9 +1185,9 @@ impl Scheduler {
     /// before it completed a `pick`, or one whose recovery faults, fails the scheduler. A value the
     /// interface refused is counted and, outside a trial, leaves the instance serving.
     pub(super) fn schedule_failed(&mut self, fault: Fault) {
-        tracing::warn!(scheduler = self.index, %fault, "the schedule faulted");
+        tracing::warn!(scheduler = self.policy.index, %fault, "the schedule faulted");
         if matches!(fault, Fault::Illegal(_)) {
-            self.stats.schedule_refusals = self.stats.schedule_refusals.saturating_add(1);
+            self.obs.stats.schedule_refusals = self.obs.stats.schedule_refusals.saturating_add(1);
             if !self.schedule.on_trial() {
                 return;
             }

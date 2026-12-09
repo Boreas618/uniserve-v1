@@ -1,0 +1,729 @@
+//! Predecessor-side shared-prefix extraction, resolution, and pinning.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crossbeam_channel::Sender;
+use hlse_core::contexts::{Chained, ContextDecl};
+use storage::Key;
+use storage::runtime::{self, Completion, OwnerId};
+
+use super::{
+    CandidatePrefix, MAX_SEED_PREFIXES, PIN_CHUNK_BLOCKS, PinnedSharedPrefix, PinningOwner,
+    PrefixPin, SEED_TIMEOUT, appended_block_range, common_prefix_len,
+};
+use crate::scheduler::Scheduler;
+
+/// Resolved device pin and host-tier load operations for one candidate shared prefix.
+struct ResidentPrefixOps {
+    blocks: usize,
+    pin_ops: Vec<(u8, u32, Vec<Key>)>,
+    load_ops: Vec<(u8, u32, Key)>,
+    tables: Vec<(u8, u32, u32)>,
+}
+
+impl Scheduler {
+    /// Extracts deduplicated shared prefixes from active running requests on this predecessor
+    /// scheduler, pins/loads their blocks onto temporary helper owners, and replies once ready.
+    pub(in crate::scheduler) fn start_pin_shared_prefixes(
+        &mut self,
+        reply: Sender<Vec<PinnedSharedPrefix>>,
+    ) {
+        // Abort any stale earlier pin request cleanly before starting a fresh one.
+        if let Some(earlier) = self.handoff.prefix_pin.take() {
+            self.abort_prefix_pin(earlier);
+        }
+
+        if self.arenas.block_size == 0 || self.arenas.contexts.is_empty() {
+            let _ = reply.send(Vec::new());
+            return;
+        }
+
+        let candidates = self.extract_candidate_prefixes();
+        if candidates.is_empty() {
+            tracing::info!(
+                scheduler = self.policy.index,
+                active_requests = self.requests.len(),
+                "predecessor cross-layout prefix pin found no candidate shared prefixes"
+            );
+            let _ = reply.send(Vec::new());
+            return;
+        }
+
+        let ver = self.serving.contexts().version();
+        let decls = self.serving.contexts().decls().to_vec();
+        let tier_set: HashSet<hlse_core::key::Key> =
+            if self.serving.contexts().tier_blocks().len() == 0 {
+                HashSet::new()
+            } else {
+                self.serving
+                    .contexts()
+                    .tier_blocks()
+                    .map(|(k, _)| k)
+                    .collect()
+            };
+        let mut shared_sets: HashMap<usize, HashSet<hlse_core::key::Key>> = HashMap::new();
+        let mut owners: HashMap<OwnerId, PinningOwner> = HashMap::new();
+
+        for candidate in candidates {
+            let home = candidate.home;
+            if self
+                .groups
+                .get(home)
+                .is_none_or(|g| g.held >= g.capacity.slots)
+            {
+                tracing::info!(
+                    scheduler = self.policy.index,
+                    home,
+                    candidate_blocks = candidate.blocks,
+                    "predecessor cross-layout prefix pin skipped candidate: group slots full"
+                );
+                continue;
+            }
+            let root = self.key_root(home);
+            let salt = crate::scheduler::serving::isolation_salt(
+                &root,
+                candidate.isolation_key,
+                candidate.adapter,
+            );
+            let Some(chained) = Chained::new(
+                salt,
+                candidate.prompt_prefix.clone(),
+                Vec::new(),
+                self.arenas.block_size,
+                ver,
+                &decls,
+            ) else {
+                continue;
+            };
+
+            let shared_set = shared_sets.entry(home).or_insert_with(|| {
+                self.serving
+                    .contexts()
+                    .shared_blocks(home)
+                    .map(|(k, _)| k)
+                    .collect()
+            });
+
+            // Select the deepest block depth `k <= candidate.blocks` where EVERY required block
+            // (appended ranges + overwritten boundary snapshot) exists in either device or host
+            // tier on this predecessor.
+            let Some(ResidentPrefixOps {
+                blocks,
+                pin_ops,
+                load_ops,
+                tables,
+            }) = self.resolve_resident_prefix_ops(
+                &chained,
+                &decls,
+                ver,
+                candidate.blocks,
+                shared_set,
+                &tier_set,
+            )
+            else {
+                tracing::info!(
+                    scheduler = self.policy.index,
+                    home,
+                    candidate_blocks = candidate.blocks,
+                    holders = candidate.holders,
+                    shared_blocks = shared_set.len(),
+                    tier_blocks = tier_set.len(),
+                    "predecessor cross-layout prefix pin skipped candidate: required blocks or \
+                     overwritten snapshot unavailable in device/host catalogue"
+                );
+                continue;
+            };
+
+            let max_after = decls.iter().map(|d| d.after).max().unwrap_or(0);
+            let trimmed_len = blocks
+                .saturating_mul(self.arenas.block_size)
+                .saturating_add(max_after)
+                .min(candidate.prompt_prefix.len());
+            let prompt_prefix = candidate.prompt_prefix[..trimmed_len].to_vec();
+
+            let owner = self.alloc_owner();
+            let group = self.groups[home].id();
+            self.groups[home].held += 1;
+            self.pair.submit(runtime::Request::Attach { owner, group });
+
+            let mut pending_ops = 0usize;
+            for (class, at, keys) in pin_ops {
+                for (chunk_idx, chunk) in keys.chunks(PIN_CHUNK_BLOCKS).enumerate() {
+                    let chunk_at = at.saturating_add((chunk_idx * PIN_CHUNK_BLOCKS) as u32);
+                    self.pair.submit(runtime::Request::Pin {
+                        owner,
+                        class,
+                        at: chunk_at,
+                        keys: chunk.to_vec(),
+                    });
+                    pending_ops += 1;
+                }
+            }
+            for (class, at, key) in load_ops {
+                self.pair.submit(runtime::Request::Load {
+                    owner,
+                    class,
+                    at,
+                    keys: vec![key],
+                });
+                pending_ops += 1;
+            }
+
+            let pred_lend_root = self.lend_root(home);
+            owners.insert(
+                owner,
+                PinningOwner {
+                    owner,
+                    home,
+                    pred_lend_root,
+                    prompt_prefix,
+                    isolation_key: candidate.isolation_key,
+                    adapter: candidate.adapter,
+                    blocks,
+                    tables,
+                    pending_ops,
+                    failed: false,
+                },
+            );
+        }
+
+        if owners.is_empty() {
+            let _ = reply.send(Vec::new());
+            return;
+        }
+
+        let pin = PrefixPin {
+            reply,
+            deadline: self.clock.now() + SEED_TIMEOUT,
+            owners,
+            load_copies: HashMap::new(),
+        };
+        if pin.is_done() {
+            self.finish_prefix_pin(pin);
+        } else {
+            self.handoff.prefix_pin = Some(pin);
+        }
+    }
+
+    /// Detaches temporary predecessor helper owners previously returned by
+    /// `Message::PinSharedPrefixes`.
+    pub(in crate::scheduler) fn unpin_shared_prefixes(&mut self, owners: Vec<OwnerId>) {
+        for owner in owners {
+            let home = self
+                .pair
+                .group_of(owner)
+                .and_then(|group| self.group_index(group));
+            if let Some(home) = home {
+                self.exec.detaching.insert(owner, home);
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+            }
+        }
+    }
+
+    /// Handles a completion targeting an active `PrefixPin` helper owner on the predecessor.
+    pub(super) fn handle_prefix_pin_completion(
+        &mut self,
+        number: runtime::RequestId,
+        request: Option<&runtime::Request>,
+        completion: &Completion,
+    ) -> bool {
+        let Some(pin) = self.handoff.prefix_pin.as_mut() else {
+            return false;
+        };
+
+        let mut follow_up_pin: Option<(OwnerId, u8, u32, Vec<Key>)> = None;
+        let mut carrier_group: Option<runtime::GroupId> = None;
+        let handled = match (request, completion) {
+            (
+                Some(runtime::Request::Pin {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                }),
+                Completion::Pinned { blocks, .. },
+            ) if pin.owners.contains_key(owner) => {
+                if let Some(state) = pin.owners.get_mut(owner) {
+                    if blocks.len() < keys.len() {
+                        tracing::info!(
+                            scheduler = self.policy.index,
+                            owner = owner.0,
+                            class,
+                            at,
+                            requested = keys.len(),
+                            pinned = blocks.len(),
+                            "predecessor cross-layout prefix pin returned short; dropping prefix"
+                        );
+                        state.failed = true;
+                    }
+                    state.pending_ops = state.pending_ops.saturating_sub(1);
+                }
+                true
+            }
+            (
+                Some(runtime::Request::Pin {
+                    owner, class, at, ..
+                }),
+                other,
+            ) if pin.owners.contains_key(owner) => {
+                tracing::info!(
+                    scheduler = self.policy.index,
+                    owner = owner.0,
+                    class,
+                    at,
+                    ?other,
+                    "predecessor cross-layout prefix pin failed; dropping prefix"
+                );
+                if let Some(state) = pin.owners.get_mut(owner) {
+                    state.failed = true;
+                    state.pending_ops = state.pending_ops.saturating_sub(1);
+                }
+                true
+            }
+            (Some(runtime::Request::Load { owner, .. }), Completion::Copy { group, .. })
+                if pin.owners.contains_key(owner) =>
+            {
+                pin.load_copies.insert(number.0, *owner);
+                carrier_group = Some(*group);
+                true
+            }
+            // `BufferPool::load` returns immediate `Completion::Loaded` without mounting the block
+            // when it is already resident on device (or gone from host); follow up with a 1-block
+            // `Pin` to verify and mount it on `owner`.
+            (
+                Some(runtime::Request::Load {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                }),
+                Completion::Loaded,
+            ) if pin.owners.contains_key(owner) => {
+                follow_up_pin = Some((*owner, *class, *at, keys.clone()));
+                true
+            }
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                other,
+            ) if pin.owners.contains_key(owner) => {
+                tracing::info!(
+                    scheduler = self.policy.index,
+                    owner = owner.0,
+                    class,
+                    at,
+                    ?other,
+                    "predecessor cross-layout prefix host load failed; dropping prefix"
+                );
+                if let Some(state) = pin.owners.get_mut(owner) {
+                    state.failed = true;
+                    state.pending_ops = state.pending_ops.saturating_sub(1);
+                }
+                true
+            }
+            (Some(runtime::Request::Finish { copy, .. }), completion)
+                if pin.load_copies.contains_key(&copy.0) =>
+            {
+                if let Some(owner) = pin.load_copies.remove(&copy.0)
+                    && let Some(state) = pin.owners.get_mut(&owner)
+                {
+                    if !matches!(completion, Completion::Loaded | Completion::Duplicate) {
+                        tracing::info!(
+                            scheduler = self.policy.index,
+                            owner = owner.0,
+                            copy = copy.0,
+                            ?completion,
+                            "predecessor cross-layout prefix host load finish failed; dropping \
+                             prefix"
+                        );
+                        state.failed = true;
+                    }
+                    state.pending_ops = state.pending_ops.saturating_sub(1);
+                }
+                true
+            }
+            _ => false,
+        };
+
+        if !handled {
+            return false;
+        }
+        if let Some(group) = carrier_group {
+            self.exec.pending_carriers.insert(group, true);
+        }
+        if let Some((owner, class, at, keys)) = follow_up_pin {
+            self.pair.submit(runtime::Request::Pin {
+                owner,
+                class,
+                at,
+                keys,
+            });
+        }
+        if self
+            .handoff
+            .prefix_pin
+            .as_ref()
+            .is_some_and(PrefixPin::is_done)
+            && let Some(pin) = self.handoff.prefix_pin.take()
+        {
+            self.finish_prefix_pin(pin);
+        }
+        true
+    }
+
+    /// Completes a predecessor `PrefixPin`, detaching any failed helper owners and replying with
+    /// all verified [`PinnedSharedPrefix`] descriptors.
+    fn finish_prefix_pin(&mut self, pin: PrefixPin) {
+        let decls = self.serving.contexts().decls().to_vec();
+        let mut ready = Vec::new();
+        let mut ready_owners = Vec::new();
+        for (_, state) in pin.owners {
+            if state.failed {
+                self.exec.detaching.insert(state.owner, state.home);
+                self.pair.submit(runtime::Request::Detach {
+                    owner: state.owner,
+                    after: Vec::new(),
+                });
+                continue;
+            }
+            ready_owners.push((state.owner, state.home));
+            ready.push(PinnedSharedPrefix {
+                pred_session: self.handoff.session,
+                pred_owner: state.owner,
+                pred_lend_root: state.pred_lend_root,
+                pred_numerics: self.policy.numerics,
+                block_size: self.arenas.block_size,
+                contexts: self.arenas.contexts.clone(),
+                overwritten: self.arenas.overwritten.clone(),
+                decls: decls.clone(),
+                prompt_prefix: state.prompt_prefix,
+                isolation_key: state.isolation_key,
+                adapter: state.adapter,
+                blocks: state.blocks,
+                tables: state.tables,
+            });
+        }
+        // If the orchestrator already timed out and dropped `reply`, detach every pinned helper
+        // owner immediately so no predecessor `groups[home].held` slot or buffer-pool pin leaks.
+        if pin.reply.send(ready).is_err() {
+            for (owner, home) in ready_owners {
+                self.exec.detaching.insert(owner, home);
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+            }
+        }
+    }
+
+    pub(super) fn abort_prefix_pin(&mut self, pin: PrefixPin) {
+        for (_, state) in pin.owners {
+            self.exec.detaching.insert(state.owner, state.home);
+            self.pair.submit(runtime::Request::Detach {
+                owner: state.owner,
+                after: Vec::new(),
+            });
+        }
+        let _ = pin.reply.send(Vec::new());
+    }
+
+    /// Extracts up to [`MAX_SEED_PREFIXES`] deduplicated hot shared prefixes from active running
+    /// requests on this predecessor scheduler, ranked by `(holders >= 2, holders * blocks, blocks)`.
+    ///
+    /// Within each `(home, isolation_key, adapter)` partition, prompts are sorted lexicographically
+    /// so every maximal multi-request prefix branch in the trie appears as an adjacent pair's LCP
+    /// (`adj_aligned[i]`) over a contiguous slice `[lo..=hi]`. This generalizes cleanly to
+    /// arbitrary multi-tenant, multi-document, and hierarchical prefix workloads while strictly
+    /// keeping multi-request shared prefixes at their true common boundary (never expanding into a
+    /// single request's cached private suffix, which would misplace hybrid `overwritten` boundary
+    /// snapshots for all other lanes sharing the prefix).
+    fn extract_candidate_prefixes(&self) -> Vec<CandidatePrefix> {
+        let block_size = self.arenas.block_size;
+        let max_after = self
+            .serving
+            .contexts()
+            .decls()
+            .iter()
+            .map(|d| d.after)
+            .max()
+            .unwrap_or(0);
+
+        type PrefixPartitionKey = (usize, Option<u64>, u32);
+        let mut partitions: BTreeMap<PrefixPartitionKey, Vec<&crate::scheduler::entry::Entry>> =
+            BTreeMap::new();
+        for (id, entry) in &self.requests {
+            if entry.delivery.warm_up
+                || entry.delivery.ended
+                || entry.media.is_some()
+                || !entry.images.is_empty()
+            {
+                continue;
+            }
+            if entry.prompt.len() < block_size.saturating_add(max_after) {
+                continue;
+            }
+            let Some(&home) = self.requests.homes.get(id) else {
+                continue;
+            };
+            partitions
+                .entry((home, entry.input.cache.isolation_key, entry.input.adapter))
+                .or_default()
+                .push(entry);
+        }
+
+        let mut candidates = Vec::new();
+        for ((home, isolation_key, adapter), mut entries) in partitions {
+            entries.sort_by(|a, b| a.prompt.as_slice().cmp(b.prompt.as_slice()));
+
+            if entries.len() >= 2 {
+                // Adjacent block-aligned LCPs (accounting for `max_after` lookahead tokens so every
+                // block in `0..blocks` — including `after > 0` contexts such as MTP — agrees across
+                // the entire contiguous holder range `[lo..=hi]`).
+                let adj_aligned: Vec<usize> = entries
+                    .windows(2)
+                    .map(|pair| {
+                        let lcp = common_prefix_len(&pair[0].prompt, &pair[1].prompt);
+                        lcp.saturating_sub(max_after) / block_size * block_size
+                    })
+                    .collect();
+
+                let mut seen_nodes: HashSet<(usize, usize, usize)> = HashSet::new();
+                for (i, &depth) in adj_aligned.iter().enumerate() {
+                    if depth < block_size {
+                        continue;
+                    }
+                    let mut lo = i;
+                    while lo > 0 && adj_aligned[lo - 1] >= depth {
+                        lo -= 1;
+                    }
+                    let mut hi = i + 1;
+                    while hi + 1 < entries.len() && adj_aligned[hi] >= depth {
+                        hi += 1;
+                    }
+                    if !seen_nodes.insert((lo, hi, depth)) {
+                        continue;
+                    }
+                    let blocks = depth / block_size;
+                    let slice_len = depth.saturating_add(max_after);
+                    let rep = entries[lo].prompt.as_slice();
+                    if rep.len() < slice_len {
+                        continue;
+                    }
+                    let holders = (hi - lo + 1) as u64;
+                    let score = holders.saturating_mul(blocks as u64);
+                    candidates.push(CandidatePrefix {
+                        home,
+                        prompt_prefix: rep[..slice_len].to_vec(),
+                        isolation_key,
+                        adapter,
+                        blocks,
+                        holders,
+                        score,
+                    });
+                }
+
+                // Isolated requests sharing `< block_size` tokens with both sorted neighbors may
+                // still contribute lower-priority single-holder warm candidates without ever
+                // displacing or expanding multi-request shared prefixes.
+                for (idx, entry) in entries.iter().enumerate() {
+                    let shares_left = idx > 0 && adj_aligned[idx - 1] >= block_size;
+                    let shares_right = idx < adj_aligned.len() && adj_aligned[idx] >= block_size;
+                    if shares_left || shares_right {
+                        continue;
+                    }
+                    let cached_tokens = entry.binding.cached as usize;
+                    let depth = if cached_tokens >= block_size {
+                        cached_tokens / block_size * block_size
+                    } else if entry.binding.writes {
+                        entry.prompt.len().saturating_sub(max_after) / block_size * block_size
+                    } else {
+                        0
+                    };
+                    let blocks = depth / block_size;
+                    let slice_len = depth.saturating_add(max_after);
+                    if blocks == 0 || entry.prompt.len() < slice_len {
+                        continue;
+                    }
+                    candidates.push(CandidatePrefix {
+                        home,
+                        prompt_prefix: entry.prompt[..slice_len].to_vec(),
+                        isolation_key,
+                        adapter,
+                        blocks,
+                        holders: 1,
+                        score: blocks as u64,
+                    });
+                }
+            } else if let Some(entry) = entries.first() {
+                let cached_tokens = entry.binding.cached as usize;
+                let depth = if cached_tokens >= block_size {
+                    cached_tokens / block_size * block_size
+                } else if entry.binding.writes {
+                    entry.prompt.len().saturating_sub(max_after) / block_size * block_size
+                } else {
+                    0
+                };
+                let blocks = depth / block_size;
+                let slice_len = depth.saturating_add(max_after);
+                if blocks > 0 && entry.prompt.len() >= slice_len {
+                    candidates.push(CandidatePrefix {
+                        home,
+                        prompt_prefix: entry.prompt[..slice_len].to_vec(),
+                        isolation_key,
+                        adapter,
+                        blocks,
+                        holders: 1,
+                        score: blocks as u64,
+                    });
+                }
+            }
+        }
+
+        candidates.sort_by(|a, b| {
+            (b.holders >= 2)
+                .cmp(&(a.holders >= 2))
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| b.blocks.cmp(&a.blocks))
+        });
+        candidates.truncate(MAX_SEED_PREFIXES);
+        candidates
+    }
+
+    /// Resolves the deepest usable block depth `k <= max_blocks` for `chained` whose required
+    /// appended blocks and overwritten boundary snapshot(s) are all present in `shared_set`
+    /// (device -> `Request::Pin`) or `tier_set` (host -> `Request::Load`).
+    fn resolve_resident_prefix_ops(
+        &self,
+        chained: &Chained,
+        decls: &[ContextDecl],
+        ver: usize,
+        max_blocks: usize,
+        shared_set: &HashSet<hlse_core::key::Key>,
+        tier_set: &HashSet<hlse_core::key::Key>,
+    ) -> Option<ResidentPrefixOps> {
+        let block_digests = chained.block_digests();
+        let has_overwritten = !self.arenas.overwritten.is_empty();
+
+        // Walk down from `max_blocks` to find the deepest boundary where every overwritten context
+        // has a resident (device or host) snapshot. For attention-only models (`!has_overwritten`),
+        // `k = max_blocks` directly.
+        let mut depth = max_blocks;
+        while depth > 0 {
+            let mut snapshots_ok = true;
+            if has_overwritten {
+                for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
+                    if !self.arenas.overwritten.contains(&class) {
+                        continue;
+                    }
+                    let Some(snap) = chained.snapshot_digest(ver, ctx, depth) else {
+                        snapshots_ok = false;
+                        break;
+                    };
+                    let in_device = shared_set.contains(&snap);
+                    let in_host = tier_set.contains(&snap)
+                        && (self.tier.hosted.contains(&class)
+                            || self.tier.switch_hosted.contains(&class));
+                    if !in_device && !in_host {
+                        snapshots_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !snapshots_ok {
+                depth -= 1;
+                continue;
+            }
+
+            // Check that every appended context's required blocks at `depth` are resident on
+            // device or loadable from host tier.
+            let mut pin_ops: Vec<(u8, u32, Vec<Key>)> = Vec::new();
+            let mut load_ops: Vec<(u8, u32, Key)> = Vec::new();
+            let mut tables: Vec<(u8, u32, u32)> = Vec::new();
+            let mut all_ok = true;
+
+            for (ctx, &class) in self.arenas.contexts.iter().enumerate() {
+                let Some(decl) = decls.get(ctx) else {
+                    all_ok = false;
+                    break;
+                };
+                if self.arenas.overwritten.contains(&class) {
+                    let Some(snap) = chained.snapshot_digest(ver, ctx, depth) else {
+                        all_ok = false;
+                        break;
+                    };
+                    let at = u32::try_from(depth).ok()?;
+                    let key = Key(snap.0);
+                    if shared_set.contains(&snap) {
+                        pin_ops.push((class, at, vec![key]));
+                    } else if tier_set.contains(&snap)
+                        && (self.tier.hosted.contains(&class)
+                            || self.tier.switch_hosted.contains(&class))
+                    {
+                        load_ops.push((class, at, key));
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                    tables.push((class, at, 1));
+                    continue;
+                }
+
+                let Some(digests) = block_digests.get(ctx) else {
+                    all_ok = false;
+                    break;
+                };
+                let (start, end) =
+                    appended_block_range(decl, digests.len(), depth, self.arenas.block_size);
+                if end <= start {
+                    all_ok = false;
+                    break;
+                }
+                let host_allowed =
+                    self.tier.hosted.contains(&class) || self.tier.switch_hosted.contains(&class);
+                let mut cur_pin_start: Option<u32> = None;
+                let mut cur_pin_keys: Vec<Key> = Vec::new();
+                for (pos, digest) in digests.iter().enumerate().take(end).skip(start) {
+                    let at = u32::try_from(pos).ok()?;
+                    if shared_set.contains(digest) {
+                        if cur_pin_start.is_none() {
+                            cur_pin_start = Some(at);
+                        }
+                        cur_pin_keys.push(Key(digest.0));
+                    } else if host_allowed && tier_set.contains(digest) {
+                        if let Some(pin_start) = cur_pin_start.take() {
+                            pin_ops.push((class, pin_start, std::mem::take(&mut cur_pin_keys)));
+                        }
+                        load_ops.push((class, at, Key(digest.0)));
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+                if let Some(pin_start) = cur_pin_start {
+                    pin_ops.push((class, pin_start, cur_pin_keys));
+                }
+                let start_u32 = u32::try_from(start).ok()?;
+                let count_u32 = u32::try_from(end - start).ok()?;
+                tables.push((class, start_u32, count_u32));
+            }
+
+            if all_ok && !tables.is_empty() {
+                return Some(ResidentPrefixOps {
+                    blocks: depth,
+                    pin_ops,
+                    load_ops,
+                    tables,
+                });
+            }
+            depth -= 1;
+        }
+        None
+    }
+}
