@@ -36,15 +36,128 @@ pub const fn positive(count: usize) -> NonZeroUsize {
     }
 }
 
-/// Parses a duration: whole seconds or a value with units.
+/// Parses a duration: whole seconds (`"30"`) or one or more `<uint><unit>` terms separated by
+/// optional whitespace (such as `"500ms"`, `"30s"`, `"1h 30m"`, `"2days 5s"`).
 pub fn parse_duration(text: &str) -> Result<Duration, String> {
     let text = text.trim();
+    if text.is_empty() {
+        return Err(
+            "empty duration; a duration is whole seconds or a value with units, such as 30s or 5m"
+                .into(),
+        );
+    }
     if let Ok(seconds) = text.parse::<u64>() {
         return Ok(Duration::from_secs(seconds));
     }
-    humantime::parse_duration(text).map_err(|error| {
-        format!("{error}; a duration is whole seconds or a value with units, such as 30s or 5m")
-    })
+
+    let mut remaining = text;
+    let mut total = Duration::ZERO;
+    let mut terms = 0usize;
+    while !remaining.is_empty() {
+        remaining = remaining.trim_start();
+        if remaining.is_empty() {
+            break;
+        }
+        let digits_end = remaining
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(remaining.len());
+        if digits_end == 0 {
+            return Err(format!(
+                "invalid duration {text:?}; a duration is whole seconds or a value with units, \
+                 such as 30s or 5m"
+            ));
+        }
+        let number: u64 = remaining[..digits_end].parse().map_err(|_| {
+            format!(
+                "duration value overflow in {text:?}; a duration is whole seconds or a value with \
+                 units, such as 30s or 5m"
+            )
+        })?;
+        remaining = remaining[digits_end..].trim_start();
+
+        let unit_end = remaining
+            .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
+            .unwrap_or(remaining.len());
+        let unit = &remaining[..unit_end];
+        remaining = &remaining[unit_end..];
+
+        let term = duration_term(number, unit).ok_or_else(|| {
+            format!(
+                "invalid duration {text:?} (unknown unit or overflow for {unit:?}); a duration is \
+                 whole seconds or a value with units, such as 30s or 5m"
+            )
+        })?;
+        total = total
+            .checked_add(term)
+            .ok_or_else(|| format!("duration overflow in {text:?}"))?;
+        terms += 1;
+    }
+
+    if terms == 0 {
+        return Err(format!(
+            "invalid duration {text:?}; a duration is whole seconds or a value with units, such as \
+             30s or 5m"
+        ));
+    }
+    Ok(total)
+}
+
+/// Converts `<number><unit>` into a [`Duration`], matching standard human duration units.
+fn duration_term(number: u64, unit: &str) -> Option<Duration> {
+    match unit {
+        "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => {
+            Some(Duration::from_nanos(number))
+        }
+        "us" | "µs" | "μs" | "usec" | "usecs" | "microsecond" | "microseconds" => {
+            Some(Duration::from_micros(number))
+        }
+        "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
+            Some(Duration::from_millis(number))
+        }
+        "s" | "sec" | "secs" | "second" | "seconds" => Some(Duration::from_secs(number)),
+        "m" | "min" | "mins" | "minute" | "minutes" => {
+            number.checked_mul(60).map(Duration::from_secs)
+        }
+        "h" | "hr" | "hrs" | "hour" | "hours" => number.checked_mul(3_600).map(Duration::from_secs),
+        "d" | "day" | "days" => number.checked_mul(86_400).map(Duration::from_secs),
+        "w" | "week" | "weeks" => number.checked_mul(7 * 86_400).map(Duration::from_secs),
+        "M" | "month" | "months" => number.checked_mul(2_630_016).map(Duration::from_secs),
+        "y" | "year" | "years" => number.checked_mul(31_557_600).map(Duration::from_secs),
+        _ => None,
+    }
+}
+
+/// Formats `value` as a concise human-readable duration string that round-trips through
+/// [`parse_duration`] (for example `"0s"`, `"30s"`, `"2m"`, `"1h 30m 5s"`, `"500ms"`).
+pub fn format_duration(value: Duration) -> String {
+    if value.is_zero() {
+        return "0s".to_owned();
+    }
+    let mut parts = Vec::new();
+    let mut secs = value.as_secs();
+    for (unit, scale) in [
+        ("y", 31_557_600_u64),
+        ("M", 2_630_016),
+        ("d", 86_400),
+        ("h", 3_600),
+        ("m", 60),
+        ("s", 1),
+    ] {
+        let count = secs / scale;
+        if count > 0 {
+            parts.push(format!("{count}{unit}"));
+            secs %= scale;
+        }
+    }
+    let mut nanos = value.subsec_nanos();
+    for (unit, scale) in [("ms", 1_000_000_u32), ("us", 1_000), ("ns", 1)] {
+        let count = nanos / scale;
+        if count > 0 {
+            parts.push(format!("{count}{unit}"));
+            nanos %= scale;
+        }
+    }
+    parts.join(" ")
 }
 
 /// Parses a positive byte size: whole bytes or an integer with a decimal
@@ -122,9 +235,7 @@ pub mod duration {
     use super::*;
 
     pub fn serialize<S: Serializer>(value: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
-        humantime::format_duration(*value)
-            .to_string()
-            .serialize(serializer)
+        format_duration(*value).serialize(serializer)
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
@@ -148,9 +259,7 @@ pub mod optional_duration {
         value: &Option<Duration>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        value
-            .map(|value| humantime::format_duration(value).to_string())
-            .serialize(serializer)
+        value.map(format_duration).serialize(serializer)
     }
 
     /// Reads `null`, the form an unset duration is written in, as `None`; a TOML file, which has
@@ -232,10 +341,36 @@ mod tests {
 
     #[test]
     fn durations_take_seconds_or_units() {
+        assert_eq!(parse_duration("0s"), Ok(Duration::ZERO));
         assert_eq!(parse_duration("30"), Ok(Duration::from_secs(30)));
         assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
+        assert_eq!(parse_duration("250us"), Ok(Duration::from_micros(250)));
+        assert_eq!(parse_duration("250µs"), Ok(Duration::from_micros(250)));
         assert_eq!(parse_duration("1h 30m"), Ok(Duration::from_secs(5400)));
-        assert!(parse_duration("soon").is_err());
+        assert_eq!(
+            parse_duration("1h30m5s20ms"),
+            Ok(Duration::from_secs(5405) + Duration::from_millis(20))
+        );
+        assert_eq!(format_duration(Duration::ZERO), "0s");
+        assert_eq!(format_duration(Duration::from_secs(90)), "1m 30s");
+        assert_eq!(
+            format_duration(Duration::from_secs(5405) + Duration::from_millis(20)),
+            "1h 30m 5s 20ms"
+        );
+        for d in [
+            Duration::ZERO,
+            Duration::from_nanos(7),
+            Duration::from_micros(42),
+            Duration::from_millis(500),
+            Duration::from_secs(120),
+            Duration::from_secs(90_061) + Duration::from_nanos(123_456_789),
+        ] {
+            let formatted = format_duration(d);
+            assert_eq!(parse_duration(&formatted), Ok(d), "{formatted}");
+        }
+        for invalid in ["", "   ", "soon", "-5s", "10 lightyears", "5s 10"] {
+            assert!(parse_duration(invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
