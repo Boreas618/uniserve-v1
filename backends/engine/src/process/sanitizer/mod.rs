@@ -299,6 +299,10 @@ struct SanitizerSpec {
     /// Pre-resolved `(Environment, Toolchain)` handed down from the parent engine's compiler so
     /// the sanitizer child skips spawning Python `hlse-compile toolchain --json` on every launch.
     pre_resolved_env: Option<(builder::Environment, builder::Toolchain)>,
+    /// Parent engine's cached local NVSwitch multicast probe result for `launch.devices`, if
+    /// already verified on this host, so the sanitizer child skips the ~40 ms throwaway
+    /// `cuMulticastCreate` + `cuMemRelease` probe.
+    multicast_probed: Option<bool>,
 }
 
 /// Process role in a single-host or multi-host sanitizer group.
@@ -804,6 +808,12 @@ impl Sanitizer {
     ) -> SanitizerSpec {
         let mut launch = self.launch.clone();
         merge_loaded_module_keys(&mut launch);
+        let devices: Vec<platform::DeviceId> = launch
+            .devices
+            .iter()
+            .filter_map(|&d| i32::try_from(d).ok().map(platform::DeviceId))
+            .collect();
+        let multicast_probed = platform::Communicator::local_multicast_probed(&devices);
         SanitizerSpec {
             launch,
             storage: self.storage.clone(),
@@ -814,6 +824,7 @@ impl Sanitizer {
             replay_tokens: pacing.replay_tokens,
             inter_step_pause_ms: pacing.inter_step_pause.as_millis() as u64,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
+            multicast_probed,
         }
     }
 

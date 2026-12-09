@@ -291,6 +291,17 @@ impl Communicator {
         self.init_timing
     }
 
+    /// Returns the cached process-local NVSwitch multicast probe result for `devices`, if known.
+    pub fn local_multicast_probed(devices: &[DeviceId]) -> Option<bool> {
+        multicast::local_multicast_probed(devices)
+    }
+
+    /// Seeds the process-local NVSwitch multicast probe cache for `devices` from an already
+    /// verified parent process so a colocated child skips repeating the throwaway probe.
+    pub fn seed_local_multicast_probe(devices: &[DeviceId], supported: bool) {
+        multicast::seed_local_multicast_probe(devices, supported);
+    }
+
     pub fn device(&self) -> DeviceId {
         self.context.device()
     }

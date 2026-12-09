@@ -10,7 +10,8 @@ use super::handle::{
 use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, grant_devices};
 use super::release::{
-    ReleasedItem, ReleasedSegments, UNMAP_CHUNK_BYTES, coalesce_unmap_runs_indexed,
+    ReleasedItem, ReleasedSegments, SET_ACCESS_CHUNK_BYTES, UNMAP_CHUNK_BYTES,
+    coalesce_access_runs, coalesce_unmap_runs_indexed,
 };
 use crate::driver::driver;
 use crate::{DeviceId, Error, PrimaryContext, Quiet, Result};
@@ -366,7 +367,6 @@ impl SegmentedMapping {
 
         let device = self.device;
         let base_addr = self.address;
-        let total_bytes = self.bytes;
         let access = &self.access;
         let segments = &mut self.segments;
         let reserved = &mut self.reserved;
@@ -439,9 +439,19 @@ impl SegmentedMapping {
                 }
                 mapped_prefix.push((offset, bytes, handle));
             }
-            if let Err(error) = grant_devices(base_addr, total_bytes, access, protection) {
-                unwind_new(&mapped_prefix);
-                return Err(error);
+            let access_runs = coalesce_access_runs(
+                mapped_prefix
+                    .iter()
+                    .map(|&(offset, bytes, _)| (offset, bytes, ())),
+                SET_ACCESS_CHUNK_BYTES,
+            );
+            for (offset, bytes, ()) in access_runs {
+                if let Err(error) =
+                    grant_devices(base_addr + offset as u64, bytes, access, protection)
+                {
+                    unwind_new(&mapped_prefix);
+                    return Err(error);
+                }
             }
 
             reserved.clear();
@@ -591,7 +601,13 @@ impl SegmentedMapping {
         for item in mapped_segs {
             let (offset, bytes, _, _) = item;
             match runs.last_mut() {
-                Some(run) if run.offset + run.bytes == offset => {
+                Some(run)
+                    if run.offset + run.bytes == offset
+                        && run
+                            .bytes
+                            .checked_add(bytes)
+                            .is_some_and(|total| total <= SET_ACCESS_CHUNK_BYTES) =>
+                {
                     run.bytes += bytes;
                     run.members.push(item);
                 }

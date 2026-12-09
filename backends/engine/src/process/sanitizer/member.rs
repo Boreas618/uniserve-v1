@@ -77,6 +77,12 @@ impl SanitizerMember {
 
         let mut launch = self.launch.clone();
         super::merge_loaded_module_keys(&mut launch);
+        let devices: Vec<platform::DeviceId> = launch
+            .devices
+            .iter()
+            .filter_map(|&d| i32::try_from(d).ok().map(platform::DeviceId))
+            .collect();
+        let multicast_probed = platform::Communicator::local_multicast_probed(&devices);
         let spec = SanitizerSpec {
             launch,
             storage: self.storage.clone(),
@@ -92,6 +98,7 @@ impl SanitizerMember {
             replay_tokens: start.replay_tokens,
             inter_step_pause_ms: start.inter_step_pause_ms,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
+            multicast_probed,
         };
         let spawned = spawn_process(&spec, &self.program, self.section.as_ref(), None, &[])?;
         let (mut child, pid) = (spawned.child, spawned.pid);
