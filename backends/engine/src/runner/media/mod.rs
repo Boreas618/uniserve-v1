@@ -1,0 +1,791 @@
+//! The media runner: what serves the calls of a media request (a diffusion pipeline's, such as
+//! MiniMax-H3's) on a rank of a model whose contexts are no attention layer's keys and values.
+//!
+//! Responsibilities are decomposed along real lifecycle and ownership boundaries:
+//! - [`slots`]: per-slot request workspace allocations, condition decoding, and buffer-flow progress;
+//! - [`topology`]: multi-rank partitioning, unit placement, dealt-round scheduling, and NCCL buffer moves;
+//! - [`captures`]: captured-state allocations, CUDA graph capture/replay state, and launch barriers;
+//! - [`encode`]: background H.264/AAC frame encoding and MP4 container muxing;
+//! - [`plan`]: startup/load-time meta profiling and planning walks.
+
+mod captures;
+mod encode;
+mod plan;
+mod slots;
+mod topology;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use hlse::request::Media;
+use platform::{Completed, Event, Pending, Point, Stream};
+use service::lock;
+use tensor::Tensor;
+
+pub(crate) use captures::{Captures, Measured, media_bucket};
+use captures::{MediaCaptures, live_pages};
+use encode::MediaEncoder;
+pub(crate) use plan::MediaPlan;
+use slots::{Held, RequestSlots, lent};
+use topology::RankTopology;
+
+use super::buckets::Bucket;
+use super::graphs::Graphs;
+use super::{Forward, HostForward, Runner, performed};
+use crate::batch::{BatchId, BatchOutput, MediaRow, ScheduleOutput};
+use crate::error::{Error, Result};
+use crate::package::PackageModel;
+use crate::package::processor::{Modules, Processors};
+use crate::process::topology::ranks::{Partitioning, Placement};
+use crate::storage::pool::{KvStorage, PageTable};
+
+/// A started call: its row, what its landing found and the rows of the request's buffers it
+/// finishes.
+type Started = (MediaRow, Arc<Landed>, Vec<(String, u32, u32)>);
+
+/// What a started call's landing found: `None` until the device completed the call, then the
+/// wait's outcome.
+type Landed = Mutex<Option<std::result::Result<Event<Completed>, String>>>;
+
+/// A started call to land: the event behind its last copy, the batch's block copies observed on
+/// this lander thread, where its outcome goes, and what wakes the worker once it is there.
+struct Landing {
+    point: Point,
+    copies: Option<Event<Pending>>,
+    landed: Arc<Landed>,
+    resume: crate::error::Waker,
+}
+
+impl Landing {
+    fn land(self) {
+        let mut pending = Event::pending((), Vec::new(), vec![self.point]);
+        if let Some(copies) = self.copies {
+            pending.join(copies);
+        }
+        let outcome = pending.wait().map_err(|error| error.to_string());
+        *lock(&self.landed) = Some(outcome);
+        (self.resume)();
+    }
+}
+
+/// Async landing thread and in-flight call tracking for captured media calls.
+#[derive(Default)]
+struct AsyncFlight {
+    lander: Option<super::Lander<Landing>>,
+    started: HashMap<BatchId, Started>,
+}
+
+impl AsyncFlight {
+    fn ensure_lander(&mut self) -> Result<()> {
+        if self.lander.is_none() {
+            self.lander = Some(super::Lander::spawn(
+                "media-lander",
+                "starting a media runner's lander",
+                Landing::land,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        batch: BatchId,
+        row: &MediaRow,
+        finished: Vec<(String, u32, u32)>,
+        point: Point,
+        copies: &mut Option<Event<Pending>>,
+        resume: crate::error::Waker,
+    ) -> Result<()> {
+        let landed = Arc::new(Landed::default());
+        let landing = Landing {
+            point,
+            copies: copies.take(),
+            landed: Arc::clone(&landed),
+            resume,
+        };
+        let submitted = match &self.lander {
+            Some(lander) => lander.submit(landing),
+            None => Err(Box::new(landing)),
+        };
+        if let Err(mut landing) = submitted {
+            *copies = landing.copies.take();
+            return Err(Error::State("the media runner's lander has stopped"));
+        }
+        self.started.insert(batch, (row.clone(), landed, finished));
+        Ok(())
+    }
+
+    fn take(&mut self, batch: BatchId) -> Option<Started> {
+        self.started.remove(&batch)
+    }
+}
+
+/// The rank's runner of media calls (module documentation).
+pub(crate) struct MediaRunner {
+    model: Arc<PackageModel>,
+    /// Every function the model's blocks compute: a batch of a call runs on every rank of the
+    /// request's group.
+    functions: Vec<String>,
+    graphs: Graphs,
+    stream: Option<Stream>,
+    /// The bytes of host values one call copies to the device ([`Measured::inputs`]), staged
+    /// through a page-locked buffer of the call's.
+    staging: usize,
+    cache: Arc<Mutex<KvStorage>>,
+    topology: RankTopology,
+    slots: RequestSlots,
+    encoder: MediaEncoder,
+    captures: MediaCaptures,
+    flight: AsyncFlight,
+}
+
+impl MediaRunner {
+    /// The runner of `model`'s calls of `functions`, decomposing storage, topology, capture, and
+    /// encoding state across dedicated domain owners.
+    ///
+    /// # Errors
+    ///
+    /// When the captured state cannot be allocated.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "signature is shared with process::topology::ranks::open across Phase D slices"
+    )]
+    pub(crate) fn new(
+        model: Arc<PackageModel>,
+        (functions, captures): (Vec<String>, Captures),
+        (graphs, buffers, staging): (Graphs, Option<ops::Context>, u64),
+        stream: Option<Stream>,
+        cache: Arc<Mutex<KvStorage>>,
+        partitionings: BTreeMap<String, Partitioning>,
+        (processors, modules): (Arc<Processors>, Modules),
+        (group, position, placements): (
+            Option<Arc<ops::Group>>,
+            usize,
+            BTreeMap<String, Placement>,
+        ),
+    ) -> Result<Self> {
+        let contexts = model.contexts();
+        // The captured state lies first in the region every slot's buffers are allocated in, and
+        // lives as long as the runner: a graph addresses it.
+        let captures = MediaCaptures::new(captures, buffers.as_ref(), stream.as_ref())?;
+        Ok(Self {
+            model,
+            functions,
+            graphs,
+            stream,
+            staging: usize::try_from(staging).unwrap_or(usize::MAX),
+            cache,
+            topology: RankTopology::new(partitionings, group, position, placements),
+            slots: RequestSlots::new(buffers, contexts),
+            encoder: MediaEncoder::new(processors, modules),
+            captures,
+            flight: AsyncFlight::default(),
+        })
+    }
+
+    /// Every function this rank replays as a captured model-parallel call (`Placement::Every`
+    /// including this rank's position, with a device stream and captured buckets).
+    pub(crate) fn captured_every_functions(&self) -> Vec<String> {
+        if self.stream.is_none() {
+            return Vec::new();
+        }
+        self.topology
+            .every_functions(|function| self.captures.captures(function))
+    }
+
+    /// Attaches a local collective launch barrier for `function`'s captured multi-rank replays
+    /// and registers it on the runner's [`Graphs`] so aborts and worker shutdown always reach it.
+    pub(crate) fn set_function_launch_barrier(
+        &mut self,
+        function: String,
+        barrier: Arc<super::graphs::LaunchBarrier>,
+    ) {
+        self.graphs.register_launch_barrier(Arc::clone(&barrier));
+        self.captures.set_launch_barrier(function, barrier);
+    }
+
+    /// Meta-device profiling pass measuring kernel keys, peak activations, and slot buffer bytes.
+    pub(crate) fn profile(
+        model: &PackageModel,
+        functions: &[String],
+        partitionings: &BTreeMap<String, Partitioning>,
+        records: &[(Arc<Media>, bool)],
+    ) -> Result<(
+        crate::modules::kernels::Keys,
+        Measured,
+        Vec<ops::collective::DeferredSymmetric>,
+    )> {
+        plan::profile(model, functions, partitionings, records)
+    }
+
+    /// Device load-planning pass walking eager calls and captured buckets before quota division.
+    pub(crate) fn plan_load(
+        model: &Arc<PackageModel>,
+        (functions, captures): (&[String], &Captures),
+        partitionings: &BTreeMap<String, Partitioning>,
+        records: &[(Arc<Media>, bool)],
+        (stream, kernels, values): (Stream, &Arc<ops::Generation>, u64),
+    ) -> Result<MediaPlan> {
+        plan::plan_load(
+            model,
+            (functions, captures),
+            partitionings,
+            records,
+            (stream, kernels, values),
+        )
+    }
+
+    /// Adopts native first-uses and refused buckets discovered during [`MediaRunner::plan_load`].
+    pub(crate) fn hold_planned(&mut self, plan: MediaPlan) {
+        self.captures.hold_planned(plan.used, plan.refused);
+    }
+
+    /// Marks which records should run every call in their plan during profiling/planning.
+    pub(crate) fn whole_plans(records: &[Arc<Media>]) -> Vec<(Arc<Media>, bool)> {
+        plan::whole_plans(records)
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        if let Some(stream) = &self.stream {
+            stream.synchronize()?;
+        }
+        Ok(())
+    }
+
+    fn behind(&self) -> Result<Event<Pending>> {
+        let points = match &self.stream {
+            Some(stream) => vec![Point::record(stream)?],
+            None => Vec::new(),
+        };
+        Ok(Event::pending((), Vec::new(), points))
+    }
+
+    /// Computes `row`'s call of `function` and returns its output.
+    fn call(
+        &mut self,
+        batch_id: Option<u64>,
+        function: &str,
+        row: &MediaRow,
+    ) -> Result<crate::batch::CallOutput> {
+        let Some((media, computing)) = self.turn(function, row)? else {
+            return Ok(passed());
+        };
+        self.compute_round(function, row, &media)?;
+        if self.slots.take_ahead(row.slot, row.call) {
+            return self.ended(row, &computing);
+        }
+        if !computing.contains(&self.topology.position()) {
+            return Ok(passed());
+        }
+
+        self.compute(batch_id, function, row, &media, &computing)?;
+        self.ended(row, &computing)
+    }
+
+    /// Computes `row`'s call of `function` on this rank from its graph or eagerly, then starts
+    /// background encoding of any finished frames.
+    fn compute(
+        &mut self,
+        batch_id: Option<u64>,
+        function: &str,
+        row: &MediaRow,
+        media: &Arc<Media>,
+        computing: &[usize],
+    ) -> Result<()> {
+        self.topology
+            .partition(&self.graphs, &self.model, function)?;
+        let pages = {
+            let cache = lock(&self.cache);
+            live_pages(&cache, self.slots.contexts(), row.slot)?
+        };
+        self.slots
+            .ensure_held(&self.model, row, media, self.stream.as_ref())?;
+        let held = self.slots.held(row.slot).ok_or(Error::Invariant(
+            "the slot's buffers were just allocated".into(),
+        ))?;
+        let captured = self.captures.captures(function);
+        let bucket = media_bucket(function, media);
+        let replayed = captured && self.replays(&bucket, (media, row.call))?;
+        let finished = if replayed {
+            let barrier = (computing.len() > 1)
+                .then(|| self.captures.launch_barrier(function))
+                .flatten();
+            if let (Some(step_id), Some(barrier)) = (batch_id, barrier) {
+                self.graphs.set_launch_barrier(barrier);
+                self.graphs.set_align_step(step_id);
+            } else {
+                self.graphs.clear_launch_barrier();
+            }
+            if let Err(error) = self.replay(&bucket, (&pages, held), media) {
+                if batch_id.is_some() {
+                    self.graphs.abort_pending_launch(batch_id);
+                }
+                return Err(error);
+            }
+            self.captures.take_finishing()
+        } else {
+            let call = lent(
+                self.slots.contexts(),
+                &pages,
+                held,
+                media,
+                (function, row.call),
+            );
+            self.graphs
+                .run_eager(self.model.packages(), self.staging, || {
+                    self.model.call_media(&call)
+                })?
+        };
+        self.synchronize()?;
+        self.encode_finished(row, computing, &finished)?;
+
+        if captured
+            && !replayed
+            && self.captures.is_stale(&bucket, self.graphs.generation())
+            && let Err(error) = self.capture(&bucket, (media, row.call), true)
+        {
+            tracing::warn!(%bucket, %error, "a media call's bucket was not captured again");
+            self.captures.mark_refused(bucket);
+        }
+        Ok(())
+    }
+
+    fn compute_round(&mut self, function: &str, row: &MediaRow, media: &Arc<Media>) -> Result<()> {
+        let Some(progress) = self.slots.progress(row.slot) else {
+            return Ok(());
+        };
+        let calls = self.topology.round_calls(function, row, progress);
+        for (call, named) in calls {
+            let ahead = MediaRow {
+                call,
+                ..row.clone()
+            };
+            let computing = [self.topology.position()];
+            self.compute(None, &named, &ahead, media, &computing)?;
+            self.slots.mark_ahead(row.slot, call);
+        }
+        Ok(())
+    }
+
+    fn turn(&mut self, function: &str, row: &MediaRow) -> Result<Option<(Arc<Media>, Vec<usize>)>> {
+        self.slots.keep_conditions(row);
+        let media = row.record.clone().ok_or_else(|| {
+            Error::Invalid(format!(
+                "a call of `{function}` of request {} states no media record",
+                row.request.0
+            ))
+        })?;
+        if !self.topology.has_placement(function) {
+            return Ok(None);
+        }
+        let deals = self.topology.deals();
+        let unit = {
+            let progress = self
+                .slots
+                .ensure_progress(&self.model, deals, row, &media)?;
+            progress.units.get(row.call as usize).copied().flatten()
+        };
+        let computing = self.topology.computing(function, unit);
+        if self.topology.has_group() {
+            let progress = self
+                .slots
+                .progress_mut(row.slot)
+                .ok_or(Error::Invariant("a call's turn tracks its request".into()))?;
+            let moves = self
+                .topology
+                .plan_moves(function, row, progress, &computing)?;
+            if !moves.is_empty() {
+                let held =
+                    self.slots
+                        .ensure_held(&self.model, row, &media, self.stream.as_ref())?;
+                self.topology
+                    .exchange_buffers(&moves, held, self.stream.as_ref())?;
+            }
+        }
+        self.slots.note_writes(function, row, &computing);
+        Ok(Some((media, computing)))
+    }
+
+    fn encode_finished(
+        &mut self,
+        row: &MediaRow,
+        computing: &[usize],
+        finished: &[(String, u32, u32)],
+    ) -> Result<()> {
+        if computing.first() != Some(&self.topology.position()) {
+            return Ok(());
+        }
+        let Some(held) = self.slots.held(row.slot) else {
+            return Ok(());
+        };
+        self.encoder
+            .encode_finished(self.stream.as_ref(), row, held, finished)
+    }
+
+    fn ended(&mut self, row: &MediaRow, computing: &[usize]) -> Result<crate::batch::CallOutput> {
+        let mut output = passed();
+        if row.call + 1 == row.calls
+            && computing.first() == Some(&self.topology.position())
+            && let Some(held) = self.slots.held(row.slot)
+        {
+            output.media_output = self.encoder.mux(self.stream.as_ref(), row, held)?;
+        }
+        Ok(output)
+    }
+
+    fn start_call(
+        &mut self,
+        (batch, function): (BatchId, &str),
+        row: &MediaRow,
+        copies: &mut Option<Event<Pending>>,
+        resume: crate::error::Waker,
+    ) -> Result<bool> {
+        if !self.topology.is_every_member(function)
+            || !self.captures.captures(function)
+            || self.stream.is_none()
+        {
+            return Ok(false);
+        }
+        let Some(media) = row.record.clone() else {
+            return Ok(false);
+        };
+        let barrier = self.captures.launch_barrier(function);
+        let outcome = self.start_captured((batch, function), row, &media, barrier, copies, resume);
+        if outcome.is_err() {
+            self.graphs.abort_pending_launch(Some(batch.0));
+        }
+        outcome
+    }
+
+    fn start_captured(
+        &mut self,
+        (batch, function): (BatchId, &str),
+        row: &MediaRow,
+        media: &Arc<Media>,
+        barrier: Option<Arc<super::graphs::LaunchBarrier>>,
+        copies: &mut Option<Event<Pending>>,
+        resume: crate::error::Waker,
+    ) -> Result<bool> {
+        let bucket = media_bucket(function, media);
+        self.topology
+            .partition(&self.graphs, &self.model, function)?;
+        if !self.replays(&bucket, (media, row.call))? {
+            return Ok(false);
+        }
+        self.flight.ensure_lander()?;
+
+        let (media, _) = self.turn(function, row)?.ok_or(Error::Invariant(
+            "a call the rank computes takes its turn on it".into(),
+        ))?;
+        let pages = {
+            let cache = lock(&self.cache);
+            live_pages(&cache, self.slots.contexts(), row.slot)?
+        };
+        self.slots
+            .ensure_held(&self.model, row, &media, self.stream.as_ref())?;
+        let held = self.slots.held(row.slot).ok_or(Error::Invariant(
+            "the slot's buffers were just allocated".into(),
+        ))?;
+        if let Some(barrier) = barrier {
+            self.graphs.set_launch_barrier(barrier);
+            self.graphs.set_align_step(batch.0);
+        } else {
+            self.graphs.clear_launch_barrier();
+        }
+        self.replay(&bucket, (&pages, held), &media)?;
+        let finished = self.captures.take_finishing();
+
+        let stream = self
+            .stream
+            .as_ref()
+            .ok_or(Error::State("a runner that holds no device starts no call"))?;
+        let point = match Point::record(stream) {
+            Ok(point) => point,
+            Err(error) => {
+                self.synchronize()?;
+                return Err(error.into());
+            }
+        };
+        if let Err(error) = self
+            .flight
+            .submit(batch, row, finished, point, copies, resume)
+        {
+            self.synchronize()?;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn warm_buckets(&mut self) -> Result<()> {
+        for (bucket, media, index) in self.captures.planned() {
+            if self.captures.is_refused(&bucket) {
+                continue;
+            }
+            if let Err(error) = self.capture(&bucket, (&media, index), false) {
+                tracing::warn!(%bucket, %error, "a media call's bucket was not captured");
+                self.captures.mark_refused(bucket);
+            }
+        }
+        Ok(())
+    }
+
+    fn capture(
+        &mut self,
+        bucket: &Bucket,
+        (media, index): (&Arc<Media>, u32),
+        warmed: bool,
+    ) -> Result<()> {
+        self.topology
+            .partition(&self.graphs, &self.model, &bucket.function)?;
+        self.captures.set_current(Some((Arc::clone(media), index)));
+        let captured = self.capture_current(bucket, warmed);
+        self.captures.set_current(None);
+        let number = captured?;
+        self.captures.mark_captured(bucket.clone(), number);
+        Ok(())
+    }
+
+    fn capture_current(&mut self, bucket: &Bucket, warmed: bool) -> Result<u64> {
+        let kernels = self.graphs.kernels();
+        self.graphs
+            .profile_buckets(&*self, std::slice::from_ref(bucket))?;
+        self.captures
+            .record_first_uses(&self.graphs, bucket, &kernels, warmed)?;
+
+        let graph = self.graphs.capture(&*self, bucket, &kernels)?;
+        let costs = graph.costs();
+        self.graphs
+            .install_at_first_replay(bucket, kernels.number(), graph)?;
+        tracing::info!(
+            %bucket,
+            generation = kernels.number(),
+            capture_ms = costs.capture.as_secs_f64() * 1e3,
+            kernel_nodes = costs.kernel_nodes,
+            segments = costs.segments,
+            "a media call's bucket was captured"
+        );
+        Ok(kernels.number())
+    }
+
+    fn replays(&self, bucket: &Bucket, (media, index): (&Arc<Media>, u32)) -> Result<bool> {
+        if !self.captures.is_ready(bucket, self.graphs.generation()) {
+            return Ok(false);
+        }
+        self.captures.set_current(Some((Arc::clone(media), index)));
+        let prepared = self.graphs.prepare_matching(self, bucket);
+        self.captures.set_current(None);
+        if !prepared? {
+            tracing::debug!(%bucket, "a media call launches otherwise than its bucket's graph");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn replay(
+        &self,
+        bucket: &Bucket,
+        (pages, held): (&[Option<Tensor>], &Held),
+        media: &Media,
+    ) -> Result<()> {
+        let inward = self.captures.state_copies(
+            self.slots.contexts(),
+            pages,
+            held,
+            media,
+            self.stream.is_some(),
+        )?;
+        let outward: Vec<super::DeviceCopy> = inward
+            .iter()
+            .map(|(slot, state)| (state.clone(), slot.clone()))
+            .collect();
+        let copied_in = super::issue(&inward, self.stream.as_ref())?;
+        self.graphs.replay(bucket)?;
+        let copied_out = super::issue(&outward, self.stream.as_ref())?;
+        drop((copied_in, copied_out));
+        Ok(())
+    }
+}
+
+/// The output of a call this rank passes or computed: performed, its one position committed.
+fn passed() -> crate::batch::CallOutput {
+    let mut output = performed();
+    output.committed = 1;
+    output
+}
+
+impl Forward for MediaRunner {
+    fn buckets(&self) -> Vec<Bucket> {
+        Vec::new()
+    }
+
+    fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+        let call = self
+            .captures
+            .computed_call(&self.model, self.slots.contexts(), bucket)?;
+        self.captures.set_finishing(self.model.call_media(&call)?);
+        Ok(Vec::new())
+    }
+
+    fn idle_inputs(&self, _bucket: &Bucket, _columns: &mut [u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn graphs(&self) -> &Graphs {
+        &self.graphs
+    }
+
+    fn packages(&self) -> std::sync::Arc<dyn ops::Packages> {
+        self.model.packages()
+    }
+}
+
+impl Runner for MediaRunner {
+    fn functions(&self) -> &[String] {
+        &self.functions
+    }
+
+    fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
+        Ok(Box::new(HostForward::new(graphs, self.model.packages())))
+    }
+
+    fn warm(&mut self) -> Result<()> {
+        self.warm_buckets()
+    }
+
+    fn prepare_inputs(&mut self, batch: &ScheduleOutput, _tables: &PageTable) -> Result<Bucket> {
+        Err(Error::Unsupported(format!(
+            "batch {} is a media call, which prepares inputs through MediaRunner::replays",
+            batch.id.0
+        )))
+    }
+
+    fn start(
+        &mut self,
+        batch: &Arc<ScheduleOutput>,
+        _tables: &PageTable,
+        copies: &mut Option<Event<Pending>>,
+        resume: crate::error::Waker,
+    ) -> Result<bool> {
+        let [row] = batch.media.as_slice() else {
+            return Ok(false);
+        };
+        if !batch.shape.is_media() {
+            return Ok(false);
+        }
+        self.start_call((batch.id, &batch.function), row, copies, resume)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    request = row.request.0,
+                    function = %batch.function,
+                    %error,
+                    "a media call failed to start on this rank"
+                );
+            })
+    }
+
+    fn execute(
+        &mut self,
+        batch: &ScheduleOutput,
+        _tables: &PageTable,
+    ) -> Result<Event<Completed, BatchOutput>> {
+        if let Some((row, landed, finished)) = self.flight.take(batch.id) {
+            let end = lock(&landed)
+                .take()
+                .unwrap_or_else(|| Err("the call was ended before its landing".to_owned()))
+                .map_err(|error| {
+                    Error::Invariant(format!("the device failed the call: {error}"))
+                })?;
+            let computing = self.topology.computing(batch.function.as_ref(), None);
+            let call = self
+                .encode_finished(&row, &computing, &finished)
+                .and_then(|()| self.ended(&row, &computing));
+            let call = call.or_else(|error| {
+                Ok::<_, Error>(super::refused(format!(
+                    "the call of `{}` of request {} failed: {error}",
+                    batch.function, row.request.0
+                )))
+            })?;
+            return Ok(end.map(|()| BatchOutput {
+                calls: vec![call],
+                ..BatchOutput::default()
+            }));
+        }
+        if !batch.shape.is_media() {
+            return Err(Error::Invalid(format!(
+                "batch {} is a token step, which a media runner serves none of",
+                batch.id.0
+            )));
+        }
+        let function = batch.function.clone();
+        let batch_id = (batch.media.len() == 1).then_some(batch.id.0);
+        let calls = batch
+            .media
+            .iter()
+            .map(|row| {
+                self.call(batch_id, &function, row).or_else(|error| {
+                    tracing::warn!(
+                        request = row.request.0,
+                        function = %function,
+                        %error,
+                        "a media call failed on this rank"
+                    );
+                    Ok::<_, Error>(super::refused(format!(
+                        "the call of `{function}` of request {} failed: {error}",
+                        row.request.0
+                    )))
+                })
+            })
+            .collect::<Result<_>>()?;
+        let end = self.behind()?.wait()?;
+        Ok(end.map(|()| BatchOutput {
+            calls,
+            ..BatchOutput::default()
+        }))
+    }
+
+    fn write_tables(&mut self, tables: &PageTable) -> Result<Event<Pending>> {
+        for entry in tables.pending() {
+            if entry.position == 0 && entry.pages.is_empty() {
+                self.slots.evict(entry.slot);
+                self.encoder.evict(entry.slot);
+            }
+        }
+        lock(&self.cache).sync_tables(tables, self.stream.as_ref())?;
+        self.behind()
+    }
+
+    fn move_pages(
+        &mut self,
+        moves: &[(storage::runtime::Page, storage::runtime::Page)],
+    ) -> Result<Option<Event<Pending>>> {
+        lock(&self.cache).move_pages(moves, self.stream.as_ref())
+    }
+
+    fn maps(&mut self, region: u8) -> bool {
+        lock(&self.cache).holds(region)
+    }
+
+    fn copy(&mut self, copies: &[crate::storage::pool::BlockCopy]) -> Event<Pending, Result<()>> {
+        let mut copied = Event::empty();
+        let issued = (|| -> Result<()> {
+            if let Some(copy) = copies.iter().find(|copy| copy.encodings.is_some()) {
+                return Err(Error::Unsupported(format!(
+                    "the copies of request {} read a block of another encoding, which the arena \
+                     does not convert",
+                    copy.request.0
+                )));
+            }
+            let pages: Vec<(storage::runtime::Page, storage::runtime::Page)> = copies
+                .iter()
+                .flat_map(|copy| copy.pages.iter().copied())
+                .collect();
+            for issued in lock(&self.cache).copy(&pages, self.stream.as_ref())? {
+                copied.join(issued);
+            }
+            Ok(())
+        })();
+        let mut pending = Event::pending(issued, Vec::new(), Vec::new());
+        pending.join(copied);
+        pending
+    }
+}
