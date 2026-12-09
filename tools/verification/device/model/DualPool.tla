@@ -1,8 +1,8 @@
 ------------------------------ MODULE DualPool ------------------------------
 (***************************************************************************)
 (* Formal model of HLSE's rank-local single-pool dual-arena manager        *)
-(* (`core/src/dual_pool.rs::DualPool`) and dual-arena expansion admission  *)
-(* policy (`core/src/buffer_pool/expand.rs::DualExpandPolicy`).            *)
+(* (`core/src/dual_pool/mod.rs::DualPool`) and dual-arena expansion        *)
+(* admission policy (`core/src/dual_pool/expand.rs::DualExpandPolicy`).    *)
 (*                                                                         *)
 (* Models:                                                                 *)
 (* 1. Physical slot layout `[ImmutableArena | GuardPage | MutableArena]`   *)
@@ -390,7 +390,7 @@ Rehome(target) ==
     /\ UNCHANGED witnessVars
 
 (* ========================================================================= *)
-(* Part 2: DualExpandPolicy Actions (`core/src/buffer_pool/expand.rs`)       *)
+(* Part 2: DualExpandPolicy Actions (`core/src/dual_pool/expand.rs`)         *)
 (* ========================================================================= *)
 
 SetSessions(n) ==

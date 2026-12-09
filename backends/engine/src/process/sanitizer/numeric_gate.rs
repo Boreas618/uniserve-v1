@@ -582,11 +582,11 @@ impl GateTally {
     /// `poison_tampered_bytes == 0`, `!js.is_empty()`), layout was not reordered, AND every scored
     /// row matched with exact zero divergence (`d_max == 0.0`, `d_mean == 0.0`, `flips == 0`).
     ///
-    /// Delegates to the Verus-verified predicate [`hlse_core::updater::sanitizer::may_skip_calibration`]
+    /// Delegates to the Verus-verified predicate [`hlse_core::sanitizer::may_skip_calibration`]
     /// so `LazySkipOnNonZeroDiff` is enforced by `hlse-core`.
     pub(crate) fn is_exact_zero_match(&self, reordered: bool) -> bool {
         let all_zero = self.js.iter().all(|&js| js == 0.0);
-        let summary = hlse_core::updater::sanitizer::ReplayTallySummary {
+        let summary = hlse_core::sanitizer::ReplayTallySummary {
             rows: self.js.len() as u64,
             d_max_zero: all_zero,
             d_mean_zero: all_zero,
@@ -596,7 +596,7 @@ impl GateTally {
             suite_mismatch: self.suite_mismatch,
             reordered,
         };
-        hlse_core::updater::sanitizer::may_skip_calibration(&summary)
+        hlse_core::sanitizer::may_skip_calibration(&summary)
     }
 
     /// Reduces a `GoldenRef` full-vs-half tally into a [`CalibrationBaseline`].

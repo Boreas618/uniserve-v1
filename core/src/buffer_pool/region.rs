@@ -1421,16 +1421,13 @@ impl Region {
 
     /// A region of `limit` units numbered from 0, of which `[reserved, reserved + units)` are
     /// in the region and free, and `[reserved + units, limit)` are outside.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: u8,
         name: &str,
         tier: Medium,
         space: u8,
         (unit_bytes, part_bytes): (u64, u64),
-        reserved: u32,
-        units: u32,
-        limit: u32,
+        (reserved, units, limit): (u32, u32, u32),
         memory: Option<u8>,
     ) -> (res: Self)
         requires
@@ -1531,44 +1528,42 @@ impl Region {
     /// well formed in its span (runs of region `id`, non-empty, inside the span, ascending,
     /// disjoint and non-adjacent), no free run shares a unit with an outside run, its units and
     /// the outside runs fill the span, and its free units are among its units.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_snapshot(
-        id: u8,
-        name: String,
-        tier: Medium,
-        space: u8,
-        unit_bytes: u64,
-        part_bytes: u64,
-        memory: Option<u8>,
-        closed: bool,
-        free: Vec<Run>,
-        outside: Vec<Run>,
-        units: u32,
-        span: (u32, u32),
-        returned: Vec<u32>,
-    ) -> (res: Option<Self>)
+    pub(crate) fn from_snapshot(raw: Region) -> (res: Option<Self>)
         ensures
             match res {
                 Some(region) => {
-                    &&& region.wf(id)
-                    &&& region.id == id
-                    &&& region.name == name
-                    &&& region.tier == tier
-                    &&& region.space == space
-                    &&& region.unit_bytes == unit_bytes
-                    &&& region.part_bytes == part_bytes
-                    &&& region.memory == memory
-                    &&& region.closed == closed
-                    &&& region.free@ == free@
-                    &&& region.outside@ == outside@
-                    &&& region.units == units
-                    &&& region.span == span
-                    &&& region.returned@ == returned@
+                    &&& region.wf(raw.id)
+                    &&& region.id == raw.id
+                    &&& region.name == raw.name
+                    &&& region.tier == raw.tier
+                    &&& region.space == raw.space
+                    &&& region.unit_bytes == raw.unit_bytes
+                    &&& region.part_bytes == raw.part_bytes
+                    &&& region.memory == raw.memory
+                    &&& region.closed == raw.closed
+                    &&& region.free@ == raw.free@
+                    &&& region.outside@ == raw.outside@
+                    &&& region.units == raw.units
+                    &&& region.span == raw.span
+                    &&& region.returned@ == raw.returned@
                     &&& region.immutable_partner == None::<u8>
                 },
                 None => true,
             },
     {
+        let id = raw.id;
+        let name = raw.name;
+        let tier = raw.tier;
+        let space = raw.space;
+        let unit_bytes = raw.unit_bytes;
+        let part_bytes = raw.part_bytes;
+        let memory = raw.memory;
+        let closed = raw.closed;
+        let free = raw.free;
+        let outside = raw.outside;
+        let units = raw.units;
+        let span = raw.span;
+        let returned = raw.returned;
         if span.0 > span.1 {
             return None;
         }
@@ -1715,6 +1710,7 @@ impl Region {
     }
 
     /// The free units, as counted.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub(crate) fn free_units(&self) -> (res: u32)
         ensures
             res == self.free_units,
@@ -1723,6 +1719,7 @@ impl Region {
     }
 
     /// The free units, by a scan of the free runs.
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub(crate) fn free_scanned(&self) -> (res: u32)
         requires
             self.wf(self.id),
@@ -2590,9 +2587,7 @@ mod tests {
             Medium::Device,
             0,
             (64, 64),
-            1,
-            units,
-            limit,
+            (1, units, limit),
             None,
         )
     }

@@ -6,6 +6,9 @@ use super::*;
 
 verus! {
 
+/// Decoded `(owner, [(class, count), ...])` record inside a wire item list.
+pub(super) type OwnerItems = (OwnerId, Vec<(u8, u32)>);
+
 pub(super) struct Reader<'a> {
     pub(super) buf: &'a [u8],
     pub(super) pos: usize,
@@ -784,7 +787,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
-    pub(super) fn items(&mut self) -> (res: Result<Vec<(OwnerId, Vec<(u8, u32)>)>, WireError>)
+    pub(super) fn items(&mut self) -> (res: Result<Vec<OwnerItems>, WireError>)
         requires
             old(self).wf(),
         ensures

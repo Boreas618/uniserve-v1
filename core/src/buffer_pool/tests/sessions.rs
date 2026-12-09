@@ -2095,8 +2095,11 @@ fn dual_arena_context_class_opens_both_regions_in_one_ledger_and_resizes_indepen
     assert_eq!(opened.len(), layout.regions.len());
     let rw_num = opened[0].0;
     let ro_num = opened[usize::from(ro_idx)].0;
-    assert_eq!(pool.region(SERVING, GroupId(0), 0), Ok(rw_num));
-    assert_eq!(pool.immutable_region(SERVING, GroupId(0), 0), Some(ro_num));
+    assert_eq!(pool.workload.region(SERVING, GroupId(0), 0), Ok(rw_num));
+    assert_eq!(
+        pool.workload.immutable_region(SERVING, GroupId(0), 0),
+        Some(ro_num)
+    );
 
     // Both arenas belong to the same ledger and accept independent Resize bounds (e.g. dynamic
     // 2 MiB physical segment migration between arena_ro and arena_rw).

@@ -259,20 +259,13 @@ impl Backend<'_> {
                                 "the arena holds nothing before its first question"
                             );
                         }
-                        let demands: Vec<Demand> = question
-                            .demands()
-                            .iter()
-                            .map(|d| demand(&d.stated()))
-                            .collect();
+                        let demands: Vec<Demand> = question.demands().iter().map(demand).collect();
                         let offsets = self.allocator.allocate(&demands);
                         inputs.push_back(question.answer(offsets));
                     }
                     Output::Migrate(question) => {
-                        let unplaced: Vec<Demand> = question
-                            .unplaced()
-                            .iter()
-                            .map(|d| demand(&d.stated()))
-                            .collect();
+                        let unplaced: Vec<Demand> =
+                            question.unplaced().iter().map(demand).collect();
                         let moves: Vec<_> = self
                             .allocator
                             .migrate(&unplaced)
@@ -399,7 +392,7 @@ impl Backend<'_> {
 }
 
 /// The allocator's demand for a demand the pool states.
-fn demand(stated: &storage::Demand) -> Demand {
+fn demand(stated: &hlse_core::buffer_pool::arena::Demand) -> Demand {
     Demand {
         request: View::new(ViewId(stated.owner.0), None),
         context: stated.context as usize,

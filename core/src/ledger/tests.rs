@@ -594,7 +594,8 @@ fn picks_not_built_from_the_candidates_are_refused() {
         (9, Access::Share),
     ];
 
-    let cases: [(Vec<(ObjectId, ObjectId)>, fn(Generation) -> Error); 4] = [
+    type RearrangeCase = (Vec<(ObjectId, ObjectId)>, fn(Generation) -> Error);
+    let cases: [RearrangeCase; 4] = [
         // A candidate the decision was not lent.
         (vec![(3, 9)], |g| Error::NotHeld(g, 3)),
         // A resource the decision may only read, assigned.

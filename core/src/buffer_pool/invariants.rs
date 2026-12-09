@@ -1,0 +1,2416 @@
+//! Structural, reference-count, and P1/P2 role-isolation invariants for [`super::BufferPool`].
+
+use vstd::prelude::*;
+
+use crate::collections::DenseMap;
+#[cfg(verus_keep_ghost)]
+use crate::collections::{
+    FifoQueue, lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_ext, lemma_seq_sum_insert,
+    lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_reverse, lemma_seq_sum_swap_remove,
+    lemma_seq_sum_update, lemma_seq_sum_zero, seq_sum,
+};
+#[cfg(verus_keep_ghost)]
+use crate::key::Key;
+use crate::storage::GroupId;
+#[cfg(verus_keep_ghost)]
+use crate::storage::{Completion, OwnerId, RequestId};
+
+#[cfg(verus_keep_ghost)]
+use super::BufferPool;
+#[cfg(verus_keep_ghost)]
+use super::maintenance;
+#[cfg(verus_keep_ghost)]
+use super::pages::Placing;
+#[cfg(verus_keep_ghost)]
+use super::proofs::memories_indices_wf;
+use super::region::Region;
+#[cfg(verus_keep_ghost)]
+use super::region::Run;
+use super::types::*;
+
+verus! {
+
+/// Every owner's per-class block table has strictly ascending positions (`table_sorted`).
+pub(crate) open spec fn owner_tables_wf(owners: Map<(ClientId, OwnerId), Owner>) -> bool {
+    forall|o: (ClientId, OwnerId), cls: int|
+        #![trigger owners[o].tables@[cls]]
+        owners.dom().contains(o) && 0 <= cls < owners[o].tables@.len()
+            ==> table_sorted(owners[o].tables@[cls]@)
+}
+
+/// P8 pair predicate: two fill copies never target overlapping memories of the same block.
+pub(crate) open spec fn copy_fill_disjoint_pair(c1: Copy, c2: Copy) -> bool {
+    !(c1.fill && c2.fill && c1.write == c2.write && c1.memory.meets_spec(c2.memory))
+}
+
+/// P8 intra-task fill disjointness: no two fill copies in one task overlap on `(write, memory)`.
+pub(crate) open spec fn copy_list_fill_disjoint(list: Seq<Copy>) -> bool {
+    forall|i: int, j: int|
+        #![trigger list[i], list[j]]
+        0 <= i < j < list.len() ==> copy_fill_disjoint_pair(list[i], list[j])
+}
+
+/// P8 cross-task and intra-task fill disjointness across all in-flight copies.
+pub(crate) open spec fn copies_fill_disjoint(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+) -> bool {
+    &&& forall|k: (QueueId, RequestId)|
+        #![trigger copies[k]]
+        copies.dom().contains(k) ==> copy_list_fill_disjoint(copies[k]@)
+    &&& forall|k1: (QueueId, RequestId), k2: (QueueId, RequestId), i1: int, i2: int|
+        #![trigger copies[k1]@[i1], copies[k2]@[i2]]
+        copies.dom().contains(k1)
+            && copies.dom().contains(k2)
+            && k1 != k2
+            && 0 <= i1 < copies[k1]@.len()
+            && 0 <= i2 < copies[k2]@.len()
+        ==> copy_fill_disjoint_pair(copies[k1]@[i1], copies[k2]@[i2])
+}
+
+/// Whether any in-flight copy in `copies` fills a memory overlapping `memory` of `block_id`.
+pub(crate) open spec fn copies_has_fill(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    block_id: BlockId,
+    memory: Memories,
+) -> bool {
+    exists|k: (QueueId, RequestId), j: int|
+        #![trigger copies[k]@[j]]
+        copies.dom().contains(k)
+            && 0 <= j < copies[k]@.len()
+            && copies[k]@[j].fill
+            && copies[k]@[j].write == block_id
+            && copies[k]@[j].memory.meets_spec(memory)
+}
+
+/// Concrete P5 trial-visibility check for `maker` seen by `client`.
+pub(crate) open spec fn spec_visible_client(
+    sessions: Map<ClientId, u64>,
+    maker: Option<u64>,
+    client: ClientId,
+) -> bool {
+    match maker {
+        None => true,
+        Some(m) => sessions.dom().contains(client) && sessions[client] == m,
+    }
+}
+
+/// Concrete P5 visibility stamp of a copy created by `client`.
+pub(crate) open spec fn spec_made_by_client(
+    sessions: Map<ClientId, u64>,
+    trial: Map<u64, bool>,
+    client: ClientId,
+) -> Option<u64> {
+    if !sessions.dom().contains(client) {
+        None
+    } else {
+        let epoch = sessions[client];
+        if trial.dom().contains(epoch) && !trial[epoch] {
+            None
+        } else {
+            Some(epoch)
+        }
+    }
+}
+
+/// Pairwise disjointness of runs across distinct live blocks in the arena (P3).
+pub(crate) open spec fn blocks_disjoint(blocks: Seq<Option<Block>>) -> bool {
+    forall|b1: int, b2: int, k1: int, k2: int|
+        #![trigger blocks[b1].unwrap().runs@[k1], blocks[b2].unwrap().runs@[k2]]
+        0 <= b1 < blocks.len()
+            && 0 <= b2 < blocks.len()
+            && b1 != b2
+            && blocks[b1].is_some()
+            && blocks[b2].is_some()
+            && 0 <= k1 < blocks[b1].unwrap().runs@.len()
+            && 0 <= k2 < blocks[b2].unwrap().runs@.len()
+            && blocks[b1].unwrap().runs@[k1].region == blocks[b2].unwrap().runs@[k2].region
+        ==> blocks[b1].unwrap().runs@[k1].unit_set().disjoint(
+            blocks[b2].unwrap().runs@[k2].unit_set(),
+        )
+}
+
+/// `pre` is a prefix of `post`: what `pre` holds stays, in order, with anything new after it.
+pub open spec fn seq_extends<T>(pre: Seq<T>, post: Seq<T>) -> bool {
+    &&& pre.len() <= post.len()
+    &&& forall|i: int| 0 <= i < pre.len() ==> #[trigger] post[i] == pre[i]
+}
+
+/// Pointwise equality of `ghost_held`, `ghost_priv`, and `ghost_commit` between `pre` and `post`.
+pub open(crate) spec fn keeps_held(pre: BufferPool, post: BufferPool) -> bool {
+    &&& held_eq(post._ghost_held@, pre._ghost_held@)
+    &&& held_eq(post._ghost_priv@, pre._ghost_priv@)
+    &&& held_eq(post._ghost_commit@, pre._ghost_commit@)
+    &&& post._ghost_closing@ == pre._ghost_closing@
+}
+
+/// Preserves block liveness, non-empty validity, backing storage, and private-owner placement
+/// for every block carrying an in-flight `ghost_commit` token in `post`.
+pub open(crate) spec fn keeps_pending_commits(pre: BufferPool, post: BufferPool) -> bool {
+    &&& forall|b: BlockId|
+        #[trigger] held_at(post._ghost_commit@, b) >= 1
+            && (b as int) < pre.store.blocks@.len()
+            && pre.store.blocks@[b as int].is_some()
+        ==> {
+            &&& (b as int) < post.store.blocks@.len()
+            &&& post.store.blocks@[b as int].is_some()
+            &&& (pre.store.blocks@[b as int].unwrap().valid.nonempty_spec()
+                ==> post.store.blocks@[b as int].unwrap().valid.nonempty_spec())
+            &&& (pre.store.blocks@[b as int].unwrap().has_storage_spec()
+                ==> post.store.blocks@[b as int].unwrap().has_storage_spec())
+        }
+    &&& forall|client: ClientId, owner: OwnerId, class: u8, at: u32, b: BlockId|
+        #![trigger owner_priv_at_ok(post.workload.owners.vals_spec(), post.workload.owners.map_view(), client, owner, class, at, b)]
+        held_at(post._ghost_commit@, b) >= 1
+            && owner_priv_at_ok(pre.workload.owners.vals_spec(), pre.workload.owners.map_view(), client, owner, class, at, b)
+        ==> owner_priv_at_ok(post.workload.owners.vals_spec(), post.workload.owners.map_view(), client, owner, class, at, b)
+}
+
+/// What every handler does to the pool's outputs: the completions, the tasks to start and to
+/// stop, and the span events already queued stay queued in the same order with any new ones
+/// after them, and no control response is queued (only [`crate::Machine::take`] queues those,
+/// one per control input).
+pub open(crate) spec fn keeps_outputs(pre: BufferPool, post: BufferPool) -> bool {
+    &&& super::outbox::Outbox::keeps(pre.outbox, post.outbox)
+    &&& post._ghost_closing@ == pre._ghost_closing@
+}
+
+/// The completions in `queue` of every session but `client`, in order.
+pub open spec fn completions_of_others(
+    queue: Seq<(QueueId, RequestId, Completion)>,
+    client: ClientId,
+) -> Seq<(QueueId, RequestId, Completion)>
+    decreases queue.len(),
+{
+    if queue.len() == 0 {
+        queue
+    } else {
+        let others = completions_of_others(queue.drop_last(), client);
+        if queue.last().0.0 != client {
+            others.push(queue.last())
+        } else {
+            others
+        }
+    }
+}
+
+/// Dropping a session's completions from two queues one after the other drops them from each.
+pub proof fn lemma_others_append(
+    a: Seq<(QueueId, RequestId, Completion)>,
+    b: Seq<(QueueId, RequestId, Completion)>,
+    client: ClientId,
+)
+    ensures
+        completions_of_others(a + b, client)
+            == completions_of_others(a, client) + completions_of_others(b, client),
+    decreases b.len(),
+{
+    if b.len() == 0 {
+        assert(a + b =~= a);
+        assert(completions_of_others(a, client) + completions_of_others(b, client)
+            =~= completions_of_others(a, client));
+    } else {
+        lemma_others_append(a, b.drop_last(), client);
+        assert((a + b).drop_last() =~= a + b.drop_last());
+        assert((a + b).last() == b.last());
+        let left = completions_of_others(a, client);
+        let right = completions_of_others(b.drop_last(), client);
+        if b.last().0.0 != client {
+            assert(left + right.push(b.last()) =~= (left + right).push(b.last()));
+        }
+    }
+}
+
+/// What closing session `client` does to the pool's outputs: the completions of every other
+/// session already queued stay queued in the same order (the closed session's undelivered
+/// completions go with its queue pairs), the tasks to start and to stop and the span events
+/// already queued stay queued in order, anything new comes after them, and no control response
+/// is queued.
+pub open(crate) spec fn keeps_outputs_of_others(
+    pre: BufferPool,
+    post: BufferPool,
+    client: ClientId,
+) -> bool {
+    super::outbox::Outbox::keeps_of_others(pre.outbox, post.outbox, client)
+}
+
+/// Dropping a session's completions from a queue keeps the order of the others: a queue that
+/// extends another drops to a queue that extends the other's drop.
+pub proof fn lemma_others_extend(
+    pre: Seq<(QueueId, RequestId, Completion)>,
+    post: Seq<(QueueId, RequestId, Completion)>,
+    client: ClientId,
+)
+    requires
+        seq_extends(pre, post),
+    ensures
+        seq_extends(completions_of_others(pre, client), completions_of_others(post, client)),
+{
+    let rest = post.subrange(pre.len() as int, post.len() as int);
+    assert(post =~= pre + rest);
+    lemma_others_append(pre, rest, client);
+}
+
+/// Termination weight of one deferred work item.
+pub(crate) open spec fn deferred_work_weight(work: Deferred) -> nat {
+    match work {
+        Deferred::Release { .. } => 1,
+        Deferred::Commit { rest, .. } => 1 + rest@.len(),
+        Deferred::Lend { rest, .. } => 1 + rest@.len(),
+        Deferred::Finish { rest, .. } => 1 + rest@.len(),
+        Deferred::Replicate { rest, .. } => 1 + rest@.len(),
+    }
+}
+
+/// Termination weight of one group's deferred queue.
+pub(crate) open spec fn deferred_list_weight(list: Seq<(u64, Deferred)>) -> nat
+    decreases list.len(),
+{
+    if list.len() == 0 {
+        0
+    } else {
+        deferred_list_weight(list.drop_last()) + deferred_work_weight(list.last().1)
+    }
+}
+
+/// Termination weight of a list of due `(client, work)` items.
+pub(crate) open spec fn due_list_weight(due: Seq<(ClientId, Deferred)>) -> nat
+    decreases due.len(),
+{
+    if due.len() == 0 {
+        0
+    } else {
+        due_list_weight(due.drop_last()) + deferred_work_weight(due.last().1)
+    }
+}
+
+/// Total deferred weight across all groups in `groups`.
+pub(crate) open spec fn groups_deferred_weight(groups: Seq<Group>) -> nat
+    decreases groups.len(),
+{
+    if groups.len() == 0 {
+        0
+    } else {
+        groups_deferred_weight(groups.drop_last()) + deferred_list_weight(groups.last().deferred@)
+    }
+}
+
+pub(crate) proof fn lemma_deferred_list_weight_insert(
+    s: Seq<(u64, Deferred)>,
+    at: int,
+    item: (u64, Deferred),
+)
+    requires
+        0 <= at <= s.len(),
+    ensures
+        deferred_list_weight(s.insert(at, item))
+            == deferred_list_weight(s) + deferred_work_weight(item.1),
+    decreases s.len(),
+{
+    let ins = s.insert(at, item);
+    if at == s.len() {
+        assert(ins.drop_last() =~= s);
+        assert(ins.last() == item);
+    } else {
+        assert(ins.last() == s.last());
+        assert(ins.drop_last() =~= s.drop_last().insert(at, item));
+        lemma_deferred_list_weight_insert(s.drop_last(), at, item);
+    }
+}
+
+pub(crate) proof fn lemma_deferred_list_weight_remove(s: Seq<(u64, Deferred)>, at: int)
+    requires
+        0 <= at < s.len(),
+    ensures
+        deferred_list_weight(s)
+            == deferred_list_weight(s.remove(at)) + deferred_work_weight(s[at].1),
+    decreases s.len(),
+{
+    let rem = s.remove(at);
+    if at == s.len() - 1 {
+        assert(rem =~= s.drop_last());
+    } else {
+        assert(rem.last() == s.last());
+        assert(rem.drop_last() =~= s.drop_last().remove(at));
+        lemma_deferred_list_weight_remove(s.drop_last(), at);
+    }
+}
+
+pub(crate) proof fn lemma_groups_weight_update(
+    groups: Seq<Group>,
+    idx: int,
+    new_group: Group,
+)
+    requires
+        0 <= idx < groups.len(),
+    ensures
+        groups_deferred_weight(groups.update(idx, new_group))
+            + deferred_list_weight(groups[idx].deferred@)
+            == groups_deferred_weight(groups) + deferred_list_weight(new_group.deferred@),
+    decreases groups.len(),
+{
+    let upd = groups.update(idx, new_group);
+    if idx == groups.len() - 1 {
+        assert(upd.drop_last() =~= groups.drop_last());
+        assert(upd.last() == new_group);
+    } else {
+        assert(upd.last() == groups.last());
+        assert(upd.drop_last() =~= groups.drop_last().update(idx, new_group));
+        lemma_groups_weight_update(groups.drop_last(), idx, new_group);
+    }
+}
+
+// ============================================================================
+// Exact 8-table principal reference counting (`principal_refs`) and `ghost_held`
+// ============================================================================
+
+/// Weight function counting occurrences of `bid` in a `Seq<BlockId>`.
+pub(crate) open spec fn f_bid_count(bid: BlockId) -> spec_fn(BlockId) -> nat {
+    |x: BlockId| if x == bid { 1nat } else { 0nat }
+}
+
+/// Number of occurrences of `bid` in `s`.
+pub(crate) open spec fn bid_seq_count(s: Seq<BlockId>, bid: BlockId) -> nat {
+    seq_sum(s, f_bid_count(bid))
+}
+
+/// Weight function counting occurrences of `bid` in device cache tuples.
+pub(crate) open spec fn f_device_refs(bid: BlockId) -> spec_fn((BlockId, Option<u64>)) -> nat {
+    |p: (BlockId, Option<u64>)| if p.0 == bid { 1nat } else { 0nat }
+}
+
+/// References to `bid` held by one cache `Entry` (device copies + optional host copy).
+pub(crate) open spec fn entry_refs(e: Entry, bid: BlockId) -> nat {
+    seq_sum(e.device@, f_device_refs(bid))
+        + match e.host {
+            Some((hid, _, _)) if hid == bid => 1nat,
+            _ => 0nat,
+        }
+}
+
+/// Weight function for cache table entries.
+pub(crate) open spec fn f_entry_refs(bid: BlockId) -> spec_fn(Entry) -> nat {
+    |e: Entry| entry_refs(e, bid)
+}
+
+/// Weight function counting references to `bid` in one sorted owner table.
+pub(crate) open spec fn f_held_refs(bid: BlockId) -> spec_fn((u32, Held)) -> nat {
+    |p: (u32, Held)| if p.1.block_id_spec() == bid { 1nat } else { 0nat }
+}
+
+/// References to `bid` held by one sorted owner table `Vec<(u32, Held)>`.
+pub(crate) open spec fn owner_table_refs(t: Seq<(u32, Held)>, bid: BlockId) -> nat {
+    seq_sum(t, f_held_refs(bid))
+}
+
+/// Weight function summing `owner_table_refs` across an owner's class tables.
+pub(crate) open spec fn f_owner_table_refs(bid: BlockId) -> spec_fn(Vec<(u32, Held)>) -> nat {
+    |t: Vec<(u32, Held)>| owner_table_refs(t@, bid)
+}
+
+/// References to `bid` held by one `Owner` (its slot + all its class tables).
+pub(crate) open spec fn owner_refs(o: Owner, bid: BlockId) -> nat {
+    (if o.slot == bid { 1nat } else { 0nat })
+        + seq_sum(o.tables@, f_owner_table_refs(bid))
+}
+
+/// Weight function for owners table entries.
+pub(crate) open spec fn f_owner_refs(bid: BlockId) -> spec_fn(Owner) -> nat {
+    |o: Owner| owner_refs(o, bid)
+}
+
+/// References to `bid` held by one `Deferred` work item.
+pub(crate) open spec fn deferred_refs(w: Deferred, bid: BlockId) -> nat {
+    match w {
+        Deferred::Release { blocks } => bid_seq_count(blocks@, bid),
+        Deferred::Commit { block, .. } => if block == bid { 1nat } else { 0nat },
+        Deferred::Replicate { block, .. } => if block == bid { 1nat } else { 0nat },
+        Deferred::Lend { .. } | Deferred::Finish { .. } => 0nat,
+    }
+}
+
+/// Weight function for `(stamp, Deferred)` pairs inside a group's deferred queue.
+pub(crate) open spec fn f_deferred_pair_refs(bid: BlockId) -> spec_fn((u64, Deferred)) -> nat {
+    |p: (u64, Deferred)| deferred_refs(p.1, bid)
+}
+
+/// Weight function for `(ClientId, Deferred)` pairs inside `settle_loop`'s `due` queue.
+pub(crate) open spec fn f_due_pair_refs(bid: BlockId) -> spec_fn((ClientId, Deferred)) -> nat {
+    |p: (ClientId, Deferred)| deferred_refs(p.1, bid)
+}
+
+/// Waiting commit weight function for `(ClientId, Deferred)` pairs inside `settle_loop`'s `due` queue.
+pub(crate) open spec fn f_due_pair_commit_refs(bid: BlockId) -> spec_fn((ClientId, Deferred)) -> nat {
+    |p: (ClientId, Deferred)| deferred_commit_refs(p.1, bid)
+}
+
+/// References to `bid` held by one `Group`'s deferred queue.
+pub(crate) open spec fn group_refs(g: Group, bid: BlockId) -> nat {
+    seq_sum(g.deferred@, f_deferred_pair_refs(bid))
+}
+
+/// Weight function for groups table entries.
+pub(crate) open spec fn f_group_refs(bid: BlockId) -> spec_fn(Group) -> nat {
+    |g: Group| group_refs(g, bid)
+}
+
+/// Weight function for `holds` / `borrows` block lists.
+pub(crate) open spec fn f_vec_bid_refs(bid: BlockId) -> spec_fn(Vec<BlockId>) -> nat {
+    |v: Vec<BlockId>| bid_seq_count(v@, bid)
+}
+
+/// Weight function for `(BlockId, u8, u32, u32)` entries inside a `Placing` record.
+pub(crate) open spec fn f_placing_block_refs(bid: BlockId) -> spec_fn((BlockId, u8, u32, u32)) -> nat {
+    |x: (BlockId, u8, u32, u32)| if x.0 == bid { 1nat } else { 0nat }
+}
+
+/// References to `bid` held by one `Placing` record.
+pub(crate) open spec fn placing_refs(p: Placing, bid: BlockId) -> nat {
+    seq_sum(p.blocks@, f_placing_block_refs(bid))
+}
+
+/// Weight function for placing table entries.
+pub(crate) open spec fn f_placing_refs(bid: BlockId) -> spec_fn(Placing) -> nat {
+    |p: Placing| placing_refs(p, bid)
+}
+
+/// References to `bid` held by one `Copy` (its `reads` + its `write`).
+pub(crate) open spec fn copy_refs(c: Copy, bid: BlockId) -> nat {
+    bid_seq_count(c.reads@, bid) + (if c.write == bid { 1nat } else { 0nat })
+}
+
+/// Weight function for `Copy` items inside a copy list.
+pub(crate) open spec fn f_copy_refs(bid: BlockId) -> spec_fn(Copy) -> nat {
+    |c: Copy| copy_refs(c, bid)
+}
+
+/// References to `bid` held by a task's copy list `Seq<Copy>`.
+pub(crate) open spec fn copy_list_refs(cs: Seq<Copy>, bid: BlockId) -> nat {
+    seq_sum(cs, f_copy_refs(bid))
+}
+
+/// Weight function for copies table entries.
+pub(crate) open spec fn f_copy_list_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
+    |cs: Vec<Copy>| copy_list_refs(cs@, bid)
+}
+
+/// Total references to `bid` across all 8 principal tables (matching `blocks_scan`).
+pub(crate) open spec fn principal_refs_fields(
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    borrows: Seq<Vec<BlockId>>,
+    placing: Seq<Placing>,
+    copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
+    bid: BlockId,
+) -> nat {
+    seq_sum(cache, f_entry_refs(bid))
+        + seq_sum(owners, f_owner_refs(bid))
+        + seq_sum(groups, f_group_refs(bid))
+        + seq_sum(holds, f_vec_bid_refs(bid))
+        + seq_sum(borrows, f_vec_bid_refs(bid))
+        + seq_sum(placing, f_placing_refs(bid))
+        + seq_sum(copies, f_copy_list_refs(bid))
+        + seq_sum(imported, f_bid_count(bid))
+}
+
+/// Empty temporary ghost reference map (0 for every `BlockId`).
+pub(crate) open spec fn held_empty() -> spec_fn(BlockId) -> nat {
+    |_bid: BlockId| 0nat
+}
+
+/// Temporary in-flight ghost reference count for `bid`.
+pub(crate) open spec fn held_at(m: spec_fn(BlockId) -> nat, bid: BlockId) -> nat {
+    m(bid)
+}
+
+/// Pointwise equality of two `ghost_held` maps.
+pub(crate) open spec fn held_eq(
+    a: spec_fn(BlockId) -> nat,
+    b: spec_fn(BlockId) -> nat,
+) -> bool {
+    forall|bid: BlockId| #[trigger] held_at(a, bid) == held_at(b, bid)
+}
+
+/// Whether `ghost_held` holds zero references for every `BlockId` (quiescent public state).
+pub(crate) open spec fn ghost_held_empty_map(m: spec_fn(BlockId) -> nat) -> bool {
+    forall|bid: BlockId| #[trigger] held_at(m, bid) == 0
+}
+
+/// Total ghost map adding `delta(bid)` to every `bid`.
+pub(crate) open spec fn held_map_add(
+    m: spec_fn(BlockId) -> nat,
+    delta: spec_fn(BlockId) -> nat,
+) -> spec_fn(BlockId) -> nat {
+    |bid: BlockId| held_at(m, bid) + delta(bid)
+}
+
+/// Total ghost map subtracting `delta(bid)` from every `bid` (clamped at 0).
+pub(crate) open spec fn held_map_sub(
+    m: spec_fn(BlockId) -> nat,
+    delta: spec_fn(BlockId) -> nat,
+) -> spec_fn(BlockId) -> nat {
+    |bid: BlockId|
+        if held_at(m, bid) >= delta(bid) {
+            (held_at(m, bid) - delta(bid)) as nat
+        } else {
+            0nat
+        }
+}
+
+/// Ghost map incrementing one `BlockId`'s temporary ref count by `n`.
+pub(crate) open spec fn held_inc(
+    m: spec_fn(BlockId) -> nat,
+    id: BlockId,
+    n: nat,
+) -> spec_fn(BlockId) -> nat {
+    |bid: BlockId| if bid == id { held_at(m, bid) + n } else { held_at(m, bid) }
+}
+
+/// Ghost map decrementing one `BlockId`'s temporary ref count by `n`.
+pub(crate) open spec fn held_dec(
+    m: spec_fn(BlockId) -> nat,
+    id: BlockId,
+    n: nat,
+) -> spec_fn(BlockId) -> nat {
+    |bid: BlockId|
+        if bid == id {
+            if held_at(m, bid) >= n {
+                (held_at(m, bid) - n) as nat
+            } else {
+                0nat
+            }
+        } else {
+            held_at(m, bid)
+        }
+}
+
+/// Exact refcount conservation for one `bid`: live blocks satisfy `refs > 0` and
+/// `refs < u32::MAX ==> principal_refs + ghost_held == refs` (sticky `u32::MAX` saturation),
+/// while freed and out-of-bounds blocks satisfy `principal_refs + ghost_held == 0`.
+pub(crate) open spec fn block_refs_ok_fields(
+    blocks: Seq<Option<Block>>,
+    ghost_held: spec_fn(BlockId) -> nat,
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    borrows: Seq<Vec<BlockId>>,
+    placing: Seq<Placing>,
+    copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
+    bid: BlockId,
+) -> bool {
+    let total = principal_refs_fields(
+        cache, owners, groups, holds, borrows, placing, copies, imported, bid,
+    ) + held_at(ghost_held, bid);
+    if (bid as int) < blocks.len() {
+        match blocks[bid as int] {
+            Some(b) => b.refs > 0 && (b.refs < u32::MAX ==> total == b.refs as nat),
+            None => total == 0,
+        }
+    } else {
+        total == 0
+    }
+}
+
+/// Whether `runs` contains unit `(region, u)`.
+pub(crate) open spec fn runs_hold_unit(runs: Seq<Run>, region: u8, u: int) -> bool {
+    exists|k: int|
+        0 <= k < runs.len()
+            && (#[trigger] runs[k]).region == region
+            && runs[k].unit_set().contains(u)
+}
+
+/// P3 full conservation (modulo an in-flight `pending` run slice during alloc/reclaim):
+/// every non-free member unit of every region belongs either to a live block or to `pending`.
+pub(crate) open spec fn regions_covered_except(
+    regions: Seq<Region>,
+    blocks: Seq<Option<Block>>,
+    pending: Seq<Run>,
+) -> bool {
+    forall|r: int, u: int|
+        0 <= r < regions.len()
+            && (#[trigger] regions[r].member_set().contains(u))
+            && !regions[r].free_set().contains(u)
+        ==> (
+            runs_hold_unit(pending, r as u8, u)
+            || exists|bid: int|
+                0 <= bid < blocks.len()
+                    && (#[trigger] blocks[bid]).is_some()
+                    && runs_hold_unit(blocks[bid].unwrap().runs@, r as u8, u)
+        )
+}
+
+/// P3 full conservation: every non-free member unit of every region is held by a live block
+/// (`free ∪ held == member`, which together with `free ∩ held == ∅` gives exact P7 `free + held == cap`).
+pub(crate) open spec fn regions_covered(
+    regions: Seq<Region>,
+    blocks: Seq<Option<Block>>,
+) -> bool {
+    regions_covered_except(regions, blocks, Seq::empty())
+}
+
+/// Updating non-run fields of live blocks preserves `regions_covered`.
+pub(crate) proof fn lemma_regions_covered_same_runs(
+    regions: Seq<Region>,
+    old_blocks: Seq<Option<Block>>,
+    new_blocks: Seq<Option<Block>>,
+)
+    requires
+        regions_covered(regions, old_blocks),
+        new_blocks.len() == old_blocks.len(),
+        forall|bid: int| 0 <= bid < old_blocks.len() && old_blocks[bid].is_some() ==> {
+            &&& new_blocks[bid].is_some()
+            &&& new_blocks[bid].unwrap().runs@ == old_blocks[bid].unwrap().runs@
+        },
+    ensures
+        regions_covered(regions, new_blocks),
+{
+    assert forall|r: int, u: int|
+        0 <= r < regions.len()
+            && (#[trigger] regions[r].member_set().contains(u))
+            && !regions[r].free_set().contains(u)
+        implies (
+            runs_hold_unit(Seq::empty(), r as u8, u)
+            || exists|bid: int|
+                0 <= bid < new_blocks.len()
+                    && (#[trigger] new_blocks[bid]).is_some()
+                    && runs_hold_unit(new_blocks[bid].unwrap().runs@, r as u8, u)
+        )
+    by {
+        assert(!runs_hold_unit(Seq::empty(), r as u8, u));
+        let bid = choose|bid: int|
+            0 <= bid < old_blocks.len()
+                && (#[trigger] old_blocks[bid]).is_some()
+                && runs_hold_unit(old_blocks[bid].unwrap().runs@, r as u8, u);
+        assert(new_blocks[bid].is_some());
+        assert(new_blocks[bid].unwrap().runs@ == old_blocks[bid].unwrap().runs@);
+    };
+}
+
+/// Mutating one region `r_idx` while preserving `span` and `free ∪ outside` preserves `regions_covered`.
+pub(crate) proof fn lemma_regions_covered_same_nonfree(
+    old_regions: Seq<Region>,
+    new_regions: Seq<Region>,
+    blocks: Seq<Option<Block>>,
+    r_idx: int,
+)
+    requires
+        regions_covered(old_regions, blocks),
+        new_regions.len() == old_regions.len(),
+        0 <= r_idx < old_regions.len(),
+        forall|i: int| 0 <= i < old_regions.len() && i != r_idx ==> new_regions[i] == old_regions[i],
+        new_regions[r_idx].span_spec() == old_regions[r_idx].span_spec(),
+        new_regions[r_idx].free_set().union(new_regions[r_idx].outside_set())
+            =~= old_regions[r_idx].free_set().union(old_regions[r_idx].outside_set()),
+    ensures
+        regions_covered(new_regions, blocks),
+{
+    assert forall|r: int, u: int|
+        0 <= r < new_regions.len()
+            && (#[trigger] new_regions[r].member_set().contains(u))
+            && !new_regions[r].free_set().contains(u)
+        implies (
+            runs_hold_unit(Seq::empty(), r as u8, u)
+            || exists|bid: int|
+                0 <= bid < blocks.len()
+                    && (#[trigger] blocks[bid]).is_some()
+                    && runs_hold_unit(blocks[bid].unwrap().runs@, r as u8, u)
+        )
+    by {
+        if r == r_idx {
+            assert(new_regions[r].span_set().contains(u));
+            assert(!new_regions[r].outside_set().contains(u));
+            assert(!new_regions[r].free_set().union(new_regions[r].outside_set()).contains(u));
+            assert(!old_regions[r].free_set().union(old_regions[r].outside_set()).contains(u));
+            assert(old_regions[r].member_set().contains(u));
+            assert(!old_regions[r].free_set().contains(u));
+        } else {
+            assert(old_regions[r] == new_regions[r]);
+            assert(old_regions[r].member_set().contains(u));
+            assert(!old_regions[r].free_set().contains(u));
+        }
+    };
+}
+
+/// Global 8-table refcount conservation across every `BlockId`.
+pub(crate) open spec fn refs_balanced_fields(
+    blocks: Seq<Option<Block>>,
+    ghost_held: spec_fn(BlockId) -> nat,
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    borrows: Seq<Vec<BlockId>>,
+    placing: Seq<Placing>,
+    copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
+) -> bool {
+    forall|bid: BlockId|
+        #[trigger] block_refs_ok_fields(
+            blocks, ghost_held, cache, owners, groups, holds, borrows, placing, copies, imported, bid,
+        )
+}
+
+// -----------------------------------------------------------------------------
+// P1 (Isolation) and P2 (Integrity) sub-counts and role exclusivity predicates
+// -----------------------------------------------------------------------------
+
+/// Device cache references to `bid` in one cache `Entry`.
+pub(crate) open spec fn entry_device_refs(e: Entry, bid: BlockId) -> nat {
+    seq_sum(e.device@, f_device_refs(bid))
+}
+
+/// Weight function for device cache references across `self.store.cache`.
+pub(crate) open spec fn f_entry_device_refs(bid: BlockId) -> spec_fn(Entry) -> nat {
+    |e: Entry| entry_device_refs(e, bid)
+}
+
+/// Host cache reference to `bid` in one cache `Entry`.
+pub(crate) open spec fn entry_host_refs(e: Entry, bid: BlockId) -> nat {
+    match e.host {
+        Some((hid, _, _)) => if hid == bid { 1nat } else { 0nat },
+        None => 0nat,
+    }
+}
+
+/// Weight function for host cache references across `self.store.cache`.
+pub(crate) open spec fn f_entry_host_refs(bid: BlockId) -> spec_fn(Entry) -> nat {
+    |e: Entry| entry_host_refs(e, bid)
+}
+
+/// Weight function for owner slot references across `self.workload.owners`.
+pub(crate) open spec fn f_owner_slot_refs(bid: BlockId) -> spec_fn(Owner) -> nat {
+    |o: Owner| if o.slot == bid { 1nat } else { 0nat }
+}
+
+/// Weight function for `Held::Private(bid)` entries in one owner table.
+pub(crate) open spec fn f_held_priv_refs(bid: BlockId) -> spec_fn((u32, Held)) -> nat {
+    |e: (u32, Held)| match e.1 {
+        Held::Private(b) => if b == bid { 1nat } else { 0nat },
+        Held::Shared(_) => 0nat,
+    }
+}
+
+/// Private references to `bid` in one owner table.
+pub(crate) open spec fn owner_table_priv_refs(t: Seq<(u32, Held)>, bid: BlockId) -> nat {
+    seq_sum(t, f_held_priv_refs(bid))
+}
+
+/// Weight function for per-class private references inside an `Owner`.
+pub(crate) open spec fn f_owner_table_priv_refs(bid: BlockId) -> spec_fn(Vec<(u32, Held)>) -> nat {
+    |t: Vec<(u32, Held)>| owner_table_priv_refs(t@, bid)
+}
+
+/// Private table references to `bid` in one `Owner`.
+pub(crate) open spec fn owner_priv_refs(o: Owner, bid: BlockId) -> nat {
+    seq_sum(o.tables@, f_owner_table_priv_refs(bid))
+}
+
+/// Weight function for private table references across `self.workload.owners`.
+pub(crate) open spec fn f_owner_priv_refs(bid: BlockId) -> spec_fn(Owner) -> nat {
+    |o: Owner| owner_priv_refs(o, bid)
+}
+
+/// Weight function for `Held::Shared(bid)` entries in one owner table.
+pub(crate) open spec fn f_held_shared_refs(bid: BlockId) -> spec_fn((u32, Held)) -> nat {
+    |e: (u32, Held)| match e.1 {
+        Held::Shared(b) => if b == bid { 1nat } else { 0nat },
+        Held::Private(_) => 0nat,
+    }
+}
+
+/// Shared (pinned) references to `bid` in one owner table.
+pub(crate) open spec fn owner_table_shared_refs(t: Seq<(u32, Held)>, bid: BlockId) -> nat {
+    seq_sum(t, f_held_shared_refs(bid))
+}
+
+/// Weight function for per-class shared references inside an `Owner`.
+pub(crate) open spec fn f_owner_table_shared_refs(bid: BlockId) -> spec_fn(Vec<(u32, Held)>) -> nat {
+    |t: Vec<(u32, Held)>| owner_table_shared_refs(t@, bid)
+}
+
+/// Shared (pinned) table references to `bid` in one `Owner`.
+pub(crate) open spec fn owner_shared_refs(o: Owner, bid: BlockId) -> nat {
+    seq_sum(o.tables@, f_owner_table_shared_refs(bid))
+}
+
+/// Weight function for shared table references across `self.workload.owners`.
+pub(crate) open spec fn f_owner_shared_refs(bid: BlockId) -> spec_fn(Owner) -> nat {
+    |o: Owner| owner_shared_refs(o, bid)
+}
+
+/// Deferred commit reference to `bid` in one `Deferred` work item.
+pub(crate) open spec fn deferred_commit_refs(d: Deferred, bid: BlockId) -> nat {
+    match d {
+        Deferred::Commit { block, .. } => if block == bid { 1nat } else { 0nat },
+        _ => 0nat,
+    }
+}
+
+/// Weight function for `(stamp, Deferred)` pairs counting waiting commits for `bid`.
+pub(crate) open spec fn f_deferred_pair_commit_refs(bid: BlockId) -> spec_fn((u64, Deferred)) -> nat {
+    |p: (u64, Deferred)| deferred_commit_refs(p.1, bid)
+}
+
+/// Waiting commit references to `bid` in one `Group`.
+pub(crate) open spec fn group_commit_refs(g: Group, bid: BlockId) -> nat {
+    seq_sum(g.deferred@, f_deferred_pair_commit_refs(bid))
+}
+
+/// Weight function for waiting commit references across `self.workload.groups`.
+pub(crate) open spec fn f_group_commit_refs(bid: BlockId) -> spec_fn(Group) -> nat {
+    |g: Group| group_commit_refs(g, bid)
+}
+
+/// Whether `c` writes a dedicated private destination block (neither fill, nor Put, nor Restore).
+pub(crate) open spec fn copy_is_priv_write(c: Copy) -> bool {
+    !c.fill && !(c.to is Slot) && match c.to {
+        Target::Entry { remote: true, .. } => false,
+        _ => true,
+    }
+}
+
+/// Private destination write reference to `bid` in one `Copy`.
+pub(crate) open spec fn copy_priv_write_refs(c: Copy, bid: BlockId) -> nat {
+    if copy_is_priv_write(c) && c.write == bid { 1nat } else { 0nat }
+}
+
+/// Weight function for private destination writes inside a copy list.
+pub(crate) open spec fn f_copy_priv_write_refs(bid: BlockId) -> spec_fn(Copy) -> nat {
+    |c: Copy| copy_priv_write_refs(c, bid)
+}
+
+/// Private destination write references to `bid` across a copy list.
+pub(crate) open spec fn copy_list_priv_write_refs(cs: Seq<Copy>, bid: BlockId) -> nat {
+    seq_sum(cs, f_copy_priv_write_refs(bid))
+}
+
+/// Weight function for private destination writes across `self.workload.copies`.
+pub(crate) open spec fn f_copy_list_priv_write_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
+    |cs: Vec<Copy>| copy_list_priv_write_refs(cs@, bid)
+}
+
+/// Whether `c` is a non-fill `Restore` writing an owner's slot block.
+pub(crate) open spec fn copy_is_slot_write(c: Copy) -> bool {
+    !c.fill && (c.to is Slot)
+}
+
+/// Slot destination write reference to `bid` in one `Copy`.
+pub(crate) open spec fn copy_slot_write_refs(c: Copy, bid: BlockId) -> nat {
+    if copy_is_slot_write(c) && c.write == bid { 1nat } else { 0nat }
+}
+
+/// Weight function for slot destination writes inside a copy list.
+pub(crate) open spec fn f_copy_slot_write_refs(bid: BlockId) -> spec_fn(Copy) -> nat {
+    |c: Copy| copy_slot_write_refs(c, bid)
+}
+
+/// Slot destination write references to `bid` across a copy list.
+pub(crate) open spec fn copy_list_slot_write_refs(cs: Seq<Copy>, bid: BlockId) -> nat {
+    seq_sum(cs, f_copy_slot_write_refs(bid))
+}
+
+/// Weight function for slot destination writes across `self.workload.copies`.
+pub(crate) open spec fn f_copy_list_slot_write_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
+    |cs: Vec<Copy>| copy_list_slot_write_refs(cs@, bid)
+}
+
+/// Whether `c` is a worker-driven copy (`Clone`, `Load`, `Store`, `Save`, or `Restore`),
+/// as opposed to a background task (`Import`, `Put`, `Prefetch`, `Replicate`).
+pub(crate) open spec fn is_worker_copy(c: Copy) -> bool {
+    c.deadline.is_none() && match c.to {
+        Target::Owner { .. } | Target::Entry { remote: false, .. } | Target::Slot { .. } => true,
+        _ => false,
+    }
+}
+
+/// Worker-copy source read references to `bid` in one `Copy`.
+pub(crate) open spec fn copy_worker_read_refs(c: Copy, bid: BlockId) -> nat {
+    if is_worker_copy(c) { bid_seq_count(c.reads@, bid) } else { 0nat }
+}
+
+/// Weight function for worker-copy read references inside a copy list.
+pub(crate) open spec fn f_copy_worker_read_refs(bid: BlockId) -> spec_fn(Copy) -> nat {
+    |c: Copy| copy_worker_read_refs(c, bid)
+}
+
+/// Worker-copy read references to `bid` across a copy list.
+pub(crate) open spec fn copy_list_worker_read_refs(cs: Seq<Copy>, bid: BlockId) -> nat {
+    seq_sum(cs, f_copy_worker_read_refs(bid))
+}
+
+/// Weight function for worker-copy read references across `self.workload.copies`.
+pub(crate) open spec fn f_copy_list_worker_read_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
+    |cs: Vec<Copy>| copy_list_worker_read_refs(cs@, bid)
+}
+
+/// Remote-store (`Put`) target write reference to `bid` in one `Copy`.
+pub(crate) open spec fn copy_put_write_refs(c: Copy, bid: BlockId) -> nat {
+    match c.to {
+        Target::Entry { remote: true, .. } if c.write == bid => 1nat,
+        _ => 0nat,
+    }
+}
+
+/// Weight function for `Put` target writes inside a copy list.
+pub(crate) open spec fn f_copy_put_write_refs(bid: BlockId) -> spec_fn(Copy) -> nat {
+    |c: Copy| copy_put_write_refs(c, bid)
+}
+
+/// `Put` target write references to `bid` across a copy list.
+pub(crate) open spec fn copy_list_put_write_refs(cs: Seq<Copy>, bid: BlockId) -> nat {
+    seq_sum(cs, f_copy_put_write_refs(bid))
+}
+
+/// Weight function for `Put` target writes across `self.workload.copies`.
+pub(crate) open spec fn f_copy_list_put_write_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
+    |cs: Vec<Copy>| copy_list_put_write_refs(cs@, bid)
+}
+
+/// Fill destination write reference to `bid` in one `Copy`.
+pub(crate) open spec fn copy_fill_write_refs(c: Copy, bid: BlockId) -> nat {
+    if c.fill && c.write == bid { 1nat } else { 0nat }
+}
+
+/// Weight function for fill destination writes inside a copy list.
+pub(crate) open spec fn f_copy_fill_write_refs(bid: BlockId) -> spec_fn(Copy) -> nat {
+    |c: Copy| copy_fill_write_refs(c, bid)
+}
+
+/// Fill destination write references to `bid` across a copy list.
+pub(crate) open spec fn copy_list_fill_write_refs(cs: Seq<Copy>, bid: BlockId) -> nat {
+    seq_sum(cs, f_copy_fill_write_refs(bid))
+}
+
+/// Weight function for fill destination writes across `self.workload.copies`.
+pub(crate) open spec fn f_copy_list_fill_write_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> nat {
+    |cs: Vec<Copy>| copy_list_fill_write_refs(cs@, bid)
+}
+
+/// Decomposes total `cache`, `owners`, `groups`, and `copies` principal refcounts into their P1/P2
+/// role sub-counts for `bid`.
+pub(crate) proof fn lemma_subcounts_from_principal_refs(
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    copies: Seq<Vec<Copy>>,
+    bid: BlockId,
+)
+    ensures
+        seq_sum(cache, f_entry_device_refs(bid)) + seq_sum(cache, f_entry_host_refs(bid))
+            == seq_sum(cache, f_entry_refs(bid)),
+        seq_sum(owners, f_owner_slot_refs(bid)) + seq_sum(owners, f_owner_priv_refs(bid))
+            + seq_sum(owners, f_owner_shared_refs(bid))
+            == seq_sum(owners, f_owner_refs(bid)),
+        seq_sum(groups, f_group_commit_refs(bid)) <= seq_sum(groups, f_group_refs(bid)),
+        seq_sum(copies, f_copy_list_priv_write_refs(bid))
+            + seq_sum(copies, f_copy_list_slot_write_refs(bid))
+            <= seq_sum(copies, f_copy_list_refs(bid)),
+        seq_sum(copies, f_copy_list_worker_read_refs(bid))
+            <= seq_sum(copies, f_copy_list_refs(bid)),
+        seq_sum(copies, f_copy_list_put_write_refs(bid))
+            <= seq_sum(copies, f_copy_list_refs(bid)),
+        seq_sum(copies, f_copy_list_fill_write_refs(bid))
+            <= seq_sum(copies, f_copy_list_refs(bid)),
+{
+    crate::collections::lemma_seq_sum_add(
+        cache,
+        f_entry_device_refs(bid),
+        f_entry_host_refs(bid),
+        f_entry_refs(bid),
+    );
+    assert forall|i: int| 0 <= i < owners.len() implies
+        f_owner_slot_refs(bid)(owners[i]) + f_owner_priv_refs(bid)(owners[i])
+            + f_owner_shared_refs(bid)(owners[i])
+            == f_owner_refs(bid)(owners[i])
+    by {
+        let o = owners[i];
+        assert forall|c: int| 0 <= c < o.tables@.len() implies
+            f_owner_table_priv_refs(bid)(o.tables@[c]) + f_owner_table_shared_refs(bid)(o.tables@[c])
+                == f_owner_table_refs(bid)(o.tables@[c])
+        by {
+            crate::collections::lemma_seq_sum_add(
+                o.tables@[c]@,
+                f_held_priv_refs(bid),
+                f_held_shared_refs(bid),
+                f_held_refs(bid),
+            );
+        };
+        crate::collections::lemma_seq_sum_add(
+            o.tables@,
+            f_owner_table_priv_refs(bid),
+            f_owner_table_shared_refs(bid),
+            f_owner_table_refs(bid),
+        );
+    };
+    assert forall|i: int| 0 <= i < copies.len() implies {
+        &&& f_copy_list_worker_read_refs(bid)(copies[i]) <= f_copy_list_refs(bid)(copies[i])
+        &&& f_copy_list_put_write_refs(bid)(copies[i]) <= f_copy_list_refs(bid)(copies[i])
+        &&& f_copy_list_fill_write_refs(bid)(copies[i]) <= f_copy_list_refs(bid)(copies[i])
+    } by {
+        crate::collections::lemma_seq_sum_le(copies[i]@, f_copy_worker_read_refs(bid), f_copy_refs(bid));
+        crate::collections::lemma_seq_sum_le(copies[i]@, f_copy_put_write_refs(bid), f_copy_refs(bid));
+        crate::collections::lemma_seq_sum_le(copies[i]@, f_copy_fill_write_refs(bid), f_copy_refs(bid));
+    };
+    crate::collections::lemma_seq_sum_le(copies, f_copy_list_worker_read_refs(bid), f_copy_list_refs(bid));
+    crate::collections::lemma_seq_sum_le(copies, f_copy_list_put_write_refs(bid), f_copy_list_refs(bid));
+    crate::collections::lemma_seq_sum_le(copies, f_copy_list_fill_write_refs(bid), f_copy_list_refs(bid));
+    let f_ps = |o: Owner| f_owner_priv_refs(bid)(o) + f_owner_shared_refs(bid)(o);
+    crate::collections::lemma_seq_sum_add(owners, f_owner_priv_refs(bid), f_owner_shared_refs(bid), f_ps);
+    crate::collections::lemma_seq_sum_add(owners, f_owner_slot_refs(bid), f_ps, f_owner_refs(bid));
+
+    assert forall|i: int| 0 <= i < groups.len() implies
+        f_group_commit_refs(bid)(groups[i]) <= f_group_refs(bid)(groups[i])
+    by {
+        crate::collections::lemma_seq_sum_le(
+            groups[i].deferred@,
+            f_deferred_pair_commit_refs(bid),
+            f_deferred_pair_refs(bid),
+        );
+    };
+    crate::collections::lemma_seq_sum_le(groups, f_group_commit_refs(bid), f_group_refs(bid));
+
+    let f_cw_sw = |c: Copy| f_copy_priv_write_refs(bid)(c) + f_copy_slot_write_refs(bid)(c);
+    let f_list_cw_sw = |cs: Vec<Copy>| f_copy_list_priv_write_refs(bid)(cs) + f_copy_list_slot_write_refs(bid)(cs);
+    assert forall|i: int| 0 <= i < copies.len() implies
+        f_list_cw_sw(copies[i]) <= f_copy_list_refs(bid)(copies[i])
+    by {
+        crate::collections::lemma_seq_sum_add(
+            copies[i]@,
+            f_copy_priv_write_refs(bid),
+            f_copy_slot_write_refs(bid),
+            f_cw_sw,
+        );
+        crate::collections::lemma_seq_sum_le(copies[i]@, f_cw_sw, f_copy_refs(bid));
+    };
+    crate::collections::lemma_seq_sum_add(
+        copies,
+        f_copy_list_priv_write_refs(bid),
+        f_copy_list_slot_write_refs(bid),
+        f_list_cw_sw,
+    );
+    crate::collections::lemma_seq_sum_le(copies, f_list_cw_sw, f_copy_list_refs(bid));
+}
+
+/// Reversing a `Seq<Copy>` preserves `copy_list_priv_write_refs` and `copy_list_slot_write_refs`.
+pub(crate) proof fn lemma_copy_list_write_refs_reverse(s: Seq<Copy>, r: Seq<Copy>)
+    requires
+        s.len() == r.len(),
+        forall|i: int| 0 <= i < s.len() ==> r[i] == s[s.len() - 1 - i],
+    ensures
+        forall|bid: BlockId| copy_list_priv_write_refs(r, bid) == copy_list_priv_write_refs(s, bid),
+        forall|bid: BlockId| copy_list_slot_write_refs(r, bid) == copy_list_slot_write_refs(s, bid),
+{
+    assert forall|bid: BlockId| copy_list_priv_write_refs(r, bid) == copy_list_priv_write_refs(s, bid) by {
+        lemma_seq_sum_reverse(s, r, f_copy_priv_write_refs(bid));
+    };
+    assert forall|bid: BlockId| copy_list_slot_write_refs(r, bid) == copy_list_slot_write_refs(s, bid) by {
+        lemma_seq_sum_reverse(s, r, f_copy_slot_write_refs(bid));
+    };
+}
+
+/// Reversing a `Seq<(u64, Deferred)>` preserves waiting commit counts.
+pub(crate) proof fn lemma_deferred_commit_refs_reverse(
+    s: Seq<(u64, Deferred)>,
+    r: Seq<(u64, Deferred)>,
+)
+    requires
+        s.len() == r.len(),
+        forall|i: int| 0 <= i < s.len() ==> r[i] == s[s.len() - 1 - i],
+    ensures
+        forall|bid: BlockId|
+            seq_sum(r, f_deferred_pair_commit_refs(bid)) == seq_sum(s, f_deferred_pair_commit_refs(bid)),
+{
+    assert forall|bid: BlockId|
+        seq_sum(r, f_deferred_pair_commit_refs(bid)) == seq_sum(s, f_deferred_pair_commit_refs(bid))
+    by {
+        lemma_seq_sum_reverse(s, r, f_deferred_pair_commit_refs(bid));
+    };
+}
+
+/// Per-`BlockId` P1 (Isolation) and P2 (Integrity) role exclusivity invariant.
+pub(crate) open spec fn block_roles_ok_fields(
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
+    ghost_held: spec_fn(BlockId) -> nat,
+    ghost_priv: spec_fn(BlockId) -> nat,
+    ghost_commit: spec_fn(BlockId) -> nat,
+    bid: BlockId,
+) -> bool {
+    let cd = seq_sum(cache, f_entry_device_refs(bid));
+    let ch = seq_sum(cache, f_entry_host_refs(bid));
+    let cr = cd + ch;
+    let imp = seq_sum(imported, f_bid_count(bid));
+    let sl = seq_sum(owners, f_owner_slot_refs(bid));
+    let pr = seq_sum(owners, f_owner_priv_refs(bid));
+    let sh = seq_sum(owners, f_owner_shared_refs(bid));
+    let gcm = held_at(ghost_commit, bid);
+    let dc = seq_sum(groups, f_group_commit_refs(bid)) + gcm;
+    let hld = seq_sum(holds, f_vec_bid_refs(bid));
+    let cw = seq_sum(copies, f_copy_list_priv_write_refs(bid));
+    let sw = seq_sum(copies, f_copy_list_slot_write_refs(bid));
+    let wrd = seq_sum(copies, f_copy_list_worker_read_refs(bid));
+    let put = seq_sum(copies, f_copy_list_put_write_refs(bid));
+    let cfl = seq_sum(copies, f_copy_list_fill_write_refs(bid));
+    let gh = held_at(ghost_held, bid);
+    let gp = held_at(ghost_priv, bid);
+    let priv_total = sl + pr + cw + gp;
+    &&& gp <= gh
+    &&& gcm <= gh
+    &&& priv_total <= 1
+    &&& (priv_total > 0 ==> cr == 0 && sh == 0 && imp == 0)
+    &&& sw <= 1
+    &&& (sw > 0 ==> cr == 0 && sh == 0 && imp == 0 && pr == 0 && cw == 0 && gp == 0 && dc == 0)
+    &&& cr <= 1
+    &&& imp <= 1
+    &&& (cr > 0 ==> imp == 0)
+    &&& (sh > 0 ==> cd == 1 || imp == 1)
+    &&& (hld > 0 ==> ch == 1)
+    &&& dc <= 1
+    &&& (dc > 0 ==> cr == 0 && sh == 0 && imp == 0 && sl == 0 && cw == 0 && gp == 0 && sw == 0)
+    &&& (pr > 0 || cw > 0 || gp > 0 || dc > 0) ==> wrd == 0
+    &&& (cw > 0 || gp > 0) ==> put == 0 && cfl == 0
+}
+
+/// Global P1/P2 role exclusivity across every `BlockId`.
+pub(crate) open spec fn roles_ok_fields(
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
+    ghost_held: spec_fn(BlockId) -> nat,
+    ghost_priv: spec_fn(BlockId) -> nat,
+    ghost_commit: spec_fn(BlockId) -> nat,
+) -> bool {
+    forall|bid: BlockId|
+        #[trigger] block_roles_ok_fields(
+            cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit, bid,
+        )
+}
+
+/// Decreasing `ghost_priv` at `id` by up to `1` preserves `roles_ok_fields`.
+pub(crate) proof fn lemma_roles_ok_drop_ghost_priv(
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
+    ghost_held: spec_fn(BlockId) -> nat,
+    ghost_priv: spec_fn(BlockId) -> nat,
+    ghost_commit: spec_fn(BlockId) -> nat,
+    id: BlockId,
+)
+    requires
+        roles_ok_fields(cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit),
+    ensures
+        roles_ok_fields(
+            cache,
+            owners,
+            groups,
+            holds,
+            copies,
+            imported,
+            ghost_held,
+            held_dec(ghost_priv, id, 1),
+            ghost_commit,
+        ),
+{
+    let new_gp = held_dec(ghost_priv, id, 1);
+    assert forall|bid: BlockId|
+        #[trigger] block_roles_ok_fields(
+            cache, owners, groups, holds, copies, imported, ghost_held, new_gp, ghost_commit, bid,
+        )
+    by {
+        assert(block_roles_ok_fields(
+            cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit, bid,
+        ));
+    };
+}
+
+/// Decreasing `ghost_commit` at `id` by up to `1` preserves `roles_ok_fields`.
+pub(crate) proof fn lemma_roles_ok_drop_ghost_commit(
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
+    ghost_held: spec_fn(BlockId) -> nat,
+    ghost_priv: spec_fn(BlockId) -> nat,
+    ghost_commit: spec_fn(BlockId) -> nat,
+    id: BlockId,
+)
+    requires
+        roles_ok_fields(cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit),
+    ensures
+        roles_ok_fields(
+            cache,
+            owners,
+            groups,
+            holds,
+            copies,
+            imported,
+            ghost_held,
+            ghost_priv,
+            held_dec(ghost_commit, id, 1),
+        ),
+{
+    let new_gc = held_dec(ghost_commit, id, 1);
+    assert forall|bid: BlockId|
+        #[trigger] block_roles_ok_fields(
+            cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, new_gc, bid,
+        )
+    by {
+        assert(block_roles_ok_fields(
+            cache, owners, groups, holds, copies, imported, ghost_held, ghost_priv, ghost_commit, bid,
+        ));
+    };
+}
+
+/// Changing only `ghost_held` preserves `roles_ok_fields` whenever `ghost_priv` and `ghost_commit`
+/// remain bounded by the new `ghost_held`.
+pub(crate) proof fn lemma_roles_ok_ghost_held_monotone(
+    cache: Seq<Entry>,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    copies: Seq<Vec<Copy>>,
+    imported: Seq<BlockId>,
+    old_gh: spec_fn(BlockId) -> nat,
+    new_gh: spec_fn(BlockId) -> nat,
+    ghost_priv: spec_fn(BlockId) -> nat,
+    ghost_commit: spec_fn(BlockId) -> nat,
+)
+    requires
+        roles_ok_fields(cache, owners, groups, holds, copies, imported, old_gh, ghost_priv, ghost_commit),
+        forall|bid: BlockId|
+            held_at(ghost_priv, bid) <= held_at(new_gh, bid)
+                && held_at(ghost_commit, bid) <= held_at(new_gh, bid),
+    ensures
+        roles_ok_fields(cache, owners, groups, holds, copies, imported, new_gh, ghost_priv, ghost_commit),
+{
+    assert forall|bid: BlockId|
+        #[trigger] block_roles_ok_fields(
+            cache, owners, groups, holds, copies, imported, new_gh, ghost_priv, ghost_commit, bid,
+        )
+    by {
+        assert(block_roles_ok_fields(
+            cache, owners, groups, holds, copies, imported, old_gh, ghost_priv, ghost_commit, bid,
+        ));
+    };
+}
+
+/// P2 cache entry well-formedness: every device-cached block is valid in at least one memory,
+/// has backing storage (`paged` or `runs.len() > 0`), and within each key's device list all
+/// blocks lie in distinct regions (`Block::region_spec`).
+pub(crate) open spec fn cache_entries_wf(
+    cache: Seq<Entry>,
+    blocks: Seq<Option<Block>>,
+) -> bool {
+    forall|ci: int| 0 <= ci < cache.len() ==> {
+        let dev = (#[trigger] cache[ci]).device@;
+        &&& forall|d: int| 0 <= d < dev.len() ==> {
+            let bid = (#[trigger] dev[d]).0;
+            (bid as int) < blocks.len()
+                && blocks[bid as int].is_some()
+                && blocks[bid as int].unwrap().valid.nonempty_spec()
+                && blocks[bid as int].unwrap().has_storage_spec()
+        }
+        &&& forall|d1: int, d2: int|
+            #![trigger dev[d1], dev[d2]]
+            0 <= d1 < d2 < dev.len() ==> {
+                let b1 = dev[d1].0;
+                let b2 = dev[d2].0;
+                blocks[b1 as int].unwrap().region_spec()
+                    != blocks[b2 as int].unwrap().region_spec()
+            }
+    }
+}
+
+/// Whether `block` is either not held privately in any owner table or sits specifically at
+/// `(client, owner, class, at)`.
+pub(crate) open spec fn owner_priv_at_ok(
+    owners_vals: Seq<Owner>,
+    owners_map: Map<(ClientId, OwnerId), Owner>,
+    client: ClientId,
+    owner: OwnerId,
+    class: u8,
+    at: u32,
+    block: BlockId,
+) -> bool {
+    seq_sum(owners_vals, f_owner_priv_refs(block)) > 0 ==> (
+        owners_map.dom().contains((client, owner))
+            && (class as int) < owners_map[(client, owner)].tables@.len()
+            && table_lookup_spec(owners_map[(client, owner)].tables@[class as int]@, at)
+                == Some(Held::Private(block))
+    )
+}
+
+/// P2 waiting-commit well-formedness for one `Deferred` item.
+pub(crate) open spec fn deferred_item_wf(
+    owners_vals: Seq<Owner>,
+    owners_map: Map<(ClientId, OwnerId), Owner>,
+    blocks: Seq<Option<Block>>,
+    d: Deferred,
+) -> bool {
+    match d {
+        Deferred::Commit { queue, owner, class, at, block, .. } => {
+            &&& (block as int) < blocks.len()
+            &&& blocks[block as int].is_some()
+            &&& blocks[block as int].unwrap().valid.nonempty_spec()
+            &&& blocks[block as int].unwrap().has_storage_spec()
+            &&& owner_priv_at_ok(owners_vals, owners_map, queue.0, owner, class, at, block)
+        }
+        _ => true,
+    }
+}
+
+/// P2 waiting-commit well-formedness across every deferred queue in `self.workload.groups`.
+pub(crate) open spec fn deferred_commits_wf(
+    groups: Seq<Group>,
+    owners_vals: Seq<Owner>,
+    owners_map: Map<(ClientId, OwnerId), Owner>,
+    blocks: Seq<Option<Block>>,
+) -> bool {
+    forall|gi: int, di: int|
+        0 <= gi < groups.len() && 0 <= di < (#[trigger] groups[gi]).deferred@.len() ==>
+            deferred_item_wf(owners_vals, owners_map, blocks, (#[trigger] groups[gi].deferred@[di]).1)
+}
+
+/// Whether a copy target writes on behalf of `owner` (an owner table, an owner's slot, or an
+/// import into an owner).
+pub(crate) open spec fn target_names_owner(to: Target, owner: OwnerId) -> bool {
+    match to {
+        Target::Owner { owner: o, .. } => o == owner,
+        Target::Slot { owner: o } => o == owner,
+        Target::Import { owner: o, .. } => o == owner,
+        _ => false,
+    }
+}
+
+/// P1 `Restore` slot-copy well-formedness: every `Target::Slot { owner }` copy is non-fill and
+/// writes only `(task.0.0, owner)`'s slot (never any other live owner's slot).
+pub(crate) open spec fn slot_copies_wf(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    owners: Map<(ClientId, OwnerId), Owner>,
+) -> bool {
+    forall|task: (QueueId, RequestId), ci: int|
+        copies.dom().contains(task) && 0 <= ci < (#[trigger] copies[task])@.len() ==> {
+            let cp = (#[trigger] copies[task]@[ci]);
+            match cp.to {
+                Target::Slot { owner } => {
+                    &&& !cp.fill
+                    &&& forall|c2: ClientId, o2: OwnerId|
+                        #![trigger owners[(c2, o2)]]
+                        owners.dom().contains((c2, o2)) && owners[(c2, o2)].slot == cp.write
+                            ==> c2 == task.0.0 && o2 == owner
+                }
+                _ => true,
+            }
+        }
+}
+
+/// P2/P8 fill-copy cache target invariant: every `Load` fill copy targets a device-cached block,
+/// every `Store` fill copy targets a host-cached block in a worker-run task (no deadline),
+/// `Replicate` copies may fill, and no other copy target may set `fill`.
+pub(crate) open spec fn fill_copies_cache_wf(
+    copies: Seq<Vec<Copy>>,
+    cache: Seq<Entry>,
+) -> bool {
+    forall|ti: int, ci: int|
+        0 <= ti < copies.len() && 0 <= ci < (#[trigger] copies[ti])@.len() ==> {
+            let cp = (#[trigger] copies[ti]@[ci]);
+            cp.fill ==> match cp.to {
+                Target::Owner { key: Some(_), .. } =>
+                    seq_sum(cache, f_entry_device_refs(cp.write)) == 1,
+                Target::Entry { remote: false, .. } =>
+                    seq_sum(cache, f_entry_host_refs(cp.write)) == 1
+                        && forall|k: int| 0 <= k < copies[ti]@.len()
+                            ==> (#[trigger] copies[ti]@[k]).deadline.is_none(),
+                Target::Memory { .. } => true,
+                _ => false,
+            }
+        }
+}
+
+/// Every `Held::Private(bid)` in every owner's block tables has non-empty validity.
+pub(crate) open spec fn owners_priv_valid_wf(
+    owners: Seq<Owner>,
+    blocks: Seq<Option<Block>>,
+) -> bool {
+    forall|oi: int, cls: int, j: int|
+        0 <= oi < owners.len()
+            && 0 <= cls < (#[trigger] owners[oi]).tables@.len()
+            && 0 <= j < (#[trigger] owners[oi].tables@[cls])@.len()
+        ==> match (#[trigger] owners[oi].tables@[cls]@[j]).1 {
+            Held::Private(bid) => (bid as int) < blocks.len()
+                && blocks[bid as int].is_some()
+                && blocks[bid as int].unwrap().valid.nonempty_spec(),
+            Held::Shared(_) => true,
+        }
+}
+
+/// [`owners_priv_valid_wf`] carries over when one owner's table at `class` is replaced by a sorted
+/// table that maps `pos` to `held` (a valid private block, or a shared one) and agrees with the
+/// previous table at every other position; all other owners and tables are unchanged.
+pub(crate) proof fn lemma_owners_priv_valid_wf_table(
+    pre: Seq<Owner>,
+    post: Seq<Owner>,
+    blocks: Seq<Option<Block>>,
+    oidx: int,
+    class: int,
+    pos: u32,
+    held: Held,
+)
+    requires
+        owners_priv_valid_wf(pre, blocks),
+        0 <= oidx < pre.len(),
+        0 <= class < pre[oidx].tables@.len(),
+        post =~= pre.update(oidx, post[oidx]),
+        post[oidx].tables@ =~= pre[oidx].tables@.update(class, post[oidx].tables@[class]),
+        table_sorted(post[oidx].tables@[class]@),
+        table_lookup_spec(post[oidx].tables@[class]@, pos) == Some(held),
+        forall|p: u32| p != pos ==> table_lookup_spec(post[oidx].tables@[class]@, p)
+            == table_lookup_spec(pre[oidx].tables@[class]@, p),
+        match held {
+            Held::Private(b) => (b as int) < blocks.len()
+                && blocks[b as int].is_some()
+                && blocks[b as int].unwrap().valid.nonempty_spec(),
+            Held::Shared(_) => true,
+        },
+    ensures
+        owners_priv_valid_wf(post, blocks),
+{
+    assert forall|oi: int, cls: int, j: int|
+        0 <= oi < post.len()
+            && 0 <= cls < (#[trigger] post[oi]).tables@.len()
+            && 0 <= j < (#[trigger] post[oi].tables@[cls])@.len()
+    implies match (#[trigger] post[oi].tables@[cls]@[j]).1 {
+        Held::Private(bid) => (bid as int) < blocks.len()
+            && blocks[bid as int].is_some()
+            && blocks[bid as int].unwrap().valid.nonempty_spec(),
+        Held::Shared(_) => true,
+    } by {
+        if oi == oidx && cls == class {
+            let tbl_s = post[oidx].tables@[class]@;
+            let pre_s = pre[oidx].tables@[class]@;
+            let pair = tbl_s[j];
+            // Sortedness makes `j` the unique index holding `pair.0`, so the lookup returns `pair.1`.
+            assert(table_lookup_spec(tbl_s, pair.0) == Some(pair.1)) by {
+                let idx_j = choose|m: int| 0 <= m < tbl_s.len() && tbl_s[m].0 == pair.0;
+                if idx_j < j {
+                    assert(tbl_s[idx_j].0 < tbl_s[j].0);
+                } else if j < idx_j {
+                    assert(tbl_s[j].0 < tbl_s[idx_j].0);
+                }
+            };
+            if pair.0 != pos {
+                assert(table_lookup_spec(pre_s, pair.0) == Some(pair.1));
+                let pj = choose|m: int| 0 <= m < pre_s.len() && pre_s[m].0 == pair.0;
+                assert(pre_s[pj].1 == pair.1);
+                assert(pre[oidx].tables@[class]@[pj] == pre_s[pj]);
+            }
+        } else if oi == oidx {
+            assert(post[oi].tables@[cls] == pre[oi].tables@[cls]);
+            assert(post[oi].tables@[cls]@[j] == pre[oi].tables@[cls]@[j]);
+        } else {
+            assert(post[oi] == pre[oi]);
+        }
+    };
+}
+
+/// [`owners_priv_valid_wf`] carries over when one owner's table at `class` is replaced by a sorted
+/// table that has no entry at `pos` and agrees with the previous table at every other position;
+/// all other owners and tables are unchanged.
+pub(crate) proof fn lemma_owners_priv_valid_wf_remove(
+    pre: Seq<Owner>,
+    post: Seq<Owner>,
+    blocks: Seq<Option<Block>>,
+    oidx: int,
+    class: int,
+    pos: u32,
+)
+    requires
+        owners_priv_valid_wf(pre, blocks),
+        0 <= oidx < pre.len(),
+        0 <= class < pre[oidx].tables@.len(),
+        post =~= pre.update(oidx, post[oidx]),
+        post[oidx].tables@ =~= pre[oidx].tables@.update(class, post[oidx].tables@[class]),
+        table_sorted(post[oidx].tables@[class]@),
+        table_lookup_spec(post[oidx].tables@[class]@, pos).is_none(),
+        forall|p: u32| p != pos ==> table_lookup_spec(post[oidx].tables@[class]@, p)
+            == table_lookup_spec(pre[oidx].tables@[class]@, p),
+    ensures
+        owners_priv_valid_wf(post, blocks),
+{
+    assert forall|oi: int, cls: int, j: int|
+        0 <= oi < post.len()
+            && 0 <= cls < (#[trigger] post[oi]).tables@.len()
+            && 0 <= j < (#[trigger] post[oi].tables@[cls])@.len()
+    implies match (#[trigger] post[oi].tables@[cls]@[j]).1 {
+        Held::Private(bid) => (bid as int) < blocks.len()
+            && blocks[bid as int].is_some()
+            && blocks[bid as int].unwrap().valid.nonempty_spec(),
+        Held::Shared(_) => true,
+    } by {
+        if oi == oidx && cls == class {
+            let tbl_s = post[oidx].tables@[class]@;
+            let pre_s = pre[oidx].tables@[class]@;
+            let pair = tbl_s[j];
+            // Sortedness makes `j` the unique index holding `pair.0`, so the lookup returns `pair.1`.
+            assert(table_lookup_spec(tbl_s, pair.0) == Some(pair.1)) by {
+                let idx_j = choose|m: int| 0 <= m < tbl_s.len() && tbl_s[m].0 == pair.0;
+                if idx_j < j {
+                    assert(tbl_s[idx_j].0 < tbl_s[j].0);
+                } else if j < idx_j {
+                    assert(tbl_s[j].0 < tbl_s[idx_j].0);
+                }
+            };
+            assert(pair.0 != pos);
+            assert(table_lookup_spec(pre_s, pair.0) == Some(pair.1));
+            let pj = choose|m: int| 0 <= m < pre_s.len() && pre_s[m].0 == pair.0;
+            assert(pre_s[pj].1 == pair.1);
+            assert(pre[oidx].tables@[class]@[pj] == pre_s[pj]);
+        } else if oi == oidx {
+            assert(post[oi].tables@[cls] == pre[oi].tables@[cls]);
+            assert(post[oi].tables@[cls]@[j] == pre[oi].tables@[cls]@[j]);
+        } else {
+            assert(post[oi] == pre[oi]);
+        }
+    };
+}
+
+/// Per-block owner sums after `owner_table_insert` puts `held` into owner `oidx`'s table `class`
+/// and displaces `prev`: each sum gains `held`'s contribution and loses `prev`'s, and slot
+/// references are unchanged.
+pub(crate) proof fn lemma_owner_table_insert_sums(
+    pre: Seq<Owner>,
+    post: Seq<Owner>,
+    oidx: int,
+    class: int,
+    held: Held,
+    prev: Option<Held>,
+)
+    requires
+        0 <= oidx < pre.len(),
+        0 <= class < pre[oidx].tables@.len(),
+        post =~= pre.update(oidx, post[oidx]),
+        post[oidx].tables@ =~= pre[oidx].tables@.update(class, post[oidx].tables@[class]),
+        post[oidx].slot == pre[oidx].slot,
+        forall|bid: BlockId|
+            owner_table_refs(post[oidx].tables@[class]@, bid)
+                + match prev { Some(h) if h.block_id_spec() == bid => 1nat, _ => 0nat }
+                == owner_table_refs(pre[oidx].tables@[class]@, bid)
+                    + (if held.block_id_spec() == bid { 1nat } else { 0nat }),
+        forall|bid: BlockId|
+            owner_table_priv_refs(post[oidx].tables@[class]@, bid)
+                + match prev { Some(Held::Private(b)) if b == bid => 1nat, _ => 0nat }
+                == owner_table_priv_refs(pre[oidx].tables@[class]@, bid)
+                    + match held { Held::Private(b) if b == bid => 1nat, _ => 0nat },
+        forall|bid: BlockId|
+            owner_table_shared_refs(post[oidx].tables@[class]@, bid)
+                + match prev { Some(Held::Shared(b)) if b == bid => 1nat, _ => 0nat }
+                == owner_table_shared_refs(pre[oidx].tables@[class]@, bid)
+                    + match held { Held::Shared(b) if b == bid => 1nat, _ => 0nat },
+    ensures
+        forall|b: BlockId|
+            #[trigger] seq_sum(post, f_owner_refs(b))
+                + match prev { Some(h) if h.block_id_spec() == b => 1nat, _ => 0nat }
+                == seq_sum(pre, f_owner_refs(b)) + (if held.block_id_spec() == b { 1nat } else { 0nat }),
+        forall|b: BlockId|
+            #[trigger] seq_sum(post, f_owner_slot_refs(b)) == seq_sum(pre, f_owner_slot_refs(b)),
+        forall|b: BlockId|
+            #[trigger] seq_sum(post, f_owner_priv_refs(b))
+                + match prev { Some(Held::Private(pb)) if pb == b => 1nat, _ => 0nat }
+                == seq_sum(pre, f_owner_priv_refs(b))
+                    + match held { Held::Private(hb) if hb == b => 1nat, _ => 0nat },
+        forall|b: BlockId|
+            #[trigger] seq_sum(post, f_owner_shared_refs(b))
+                + match prev { Some(Held::Shared(pb)) if pb == b => 1nat, _ => 0nat }
+                == seq_sum(pre, f_owner_shared_refs(b))
+                    + match held { Held::Shared(hb) if hb == b => 1nat, _ => 0nat },
+{
+    let pre_o = pre[oidx];
+    let post_o = post[oidx];
+    let tbl = post_o.tables@[class];
+    assert forall|b: BlockId|
+        #[trigger] seq_sum(post, f_owner_refs(b))
+            + match prev { Some(h) if h.block_id_spec() == b => 1nat, _ => 0nat }
+            == seq_sum(pre, f_owner_refs(b)) + (if held.block_id_spec() == b { 1nat } else { 0nat })
+    by {
+        lemma_seq_sum_update(pre_o.tables@, class, tbl, f_owner_table_refs(b));
+        lemma_seq_sum_update(pre, oidx, post_o, f_owner_refs(b));
+    };
+    assert forall|b: BlockId|
+        #[trigger] seq_sum(post, f_owner_slot_refs(b)) == seq_sum(pre, f_owner_slot_refs(b))
+    by {
+        lemma_seq_sum_update(pre, oidx, post_o, f_owner_slot_refs(b));
+    };
+    assert forall|b: BlockId|
+        #[trigger] seq_sum(post, f_owner_priv_refs(b))
+            + match prev { Some(Held::Private(pb)) if pb == b => 1nat, _ => 0nat }
+            == seq_sum(pre, f_owner_priv_refs(b))
+                + match held { Held::Private(hb) if hb == b => 1nat, _ => 0nat }
+    by {
+        lemma_seq_sum_update(pre_o.tables@, class, tbl, f_owner_table_priv_refs(b));
+        lemma_seq_sum_update(pre, oidx, post_o, f_owner_priv_refs(b));
+    };
+    assert forall|b: BlockId|
+        #[trigger] seq_sum(post, f_owner_shared_refs(b))
+            + match prev { Some(Held::Shared(pb)) if pb == b => 1nat, _ => 0nat }
+            == seq_sum(pre, f_owner_shared_refs(b))
+                + match held { Held::Shared(hb) if hb == b => 1nat, _ => 0nat }
+    by {
+        lemma_seq_sum_update(pre_o.tables@, class, tbl, f_owner_table_shared_refs(b));
+        lemma_seq_sum_update(pre, oidx, post_o, f_owner_shared_refs(b));
+    };
+}
+
+/// Replacing one owner table entry keeps every pending commit's private placement intact: after
+/// `owner_table_insert` puts `held` at `(owner oidx, class, pos)` and displaces `prev`, every
+/// deferred commit still names a private placement that exists ([`deferred_commits_wf`]), and
+/// every placement a pending commit relies on survives ([`keeps_pending_commits`]).
+///
+/// A commit-tracked block has no free private token, so `held` never names it; the only placement
+/// that changes is `pos`, and a commit-tracked block displaced from there has no private
+/// reference left, which makes [`owner_priv_at_ok`] hold vacuously.
+pub(crate) proof fn lemma_owner_table_insert_commits(
+    pre: BufferPool,
+    post: BufferPool,
+    oidx: int,
+    class: u8,
+    pos: u32,
+    held: Held,
+    prev: Option<Held>,
+)
+    requires
+        pre.inv(),
+        0 <= oidx < pre.workload.owners.keys_spec().len(),
+        (class as int) < pre.workload.owners.vals_spec()[oidx].tables@.len(),
+        match held {
+            Held::Private(b) => held_at(pre._ghost_priv@, b) >= 1,
+            Held::Shared(_) => true,
+        },
+        post.workload.owners.vals_spec() =~= pre.workload.owners.vals_spec().update(oidx, post.workload.owners.vals_spec()[oidx]),
+        post.workload.owners.map_view() =~= pre.workload.owners.map_view().insert(
+            pre.workload.owners.keys_spec()[oidx],
+            post.workload.owners.vals_spec()[oidx],
+        ),
+        pre.workload.owners.map_view()[pre.workload.owners.keys_spec()[oidx]] == pre.workload.owners.vals_spec()[oidx],
+        post.workload.owners.vals_spec()[oidx].tables@ =~= pre.workload.owners.vals_spec()[oidx].tables@.update(
+            class as int,
+            post.workload.owners.vals_spec()[oidx].tables@[class as int],
+        ),
+        prev == table_lookup_spec(pre.workload.owners.vals_spec()[oidx].tables@[class as int]@, pos),
+        forall|p: u32| p != pos ==> table_lookup_spec(post.workload.owners.vals_spec()[oidx].tables@[class as int]@, p)
+            == table_lookup_spec(pre.workload.owners.vals_spec()[oidx].tables@[class as int]@, p),
+        forall|b: BlockId|
+            #[trigger] seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b))
+                + match prev { Some(Held::Private(pb)) if pb == b => 1nat, _ => 0nat }
+                == seq_sum(pre.workload.owners.vals_spec(), f_owner_priv_refs(b))
+                    + match held { Held::Private(hb) if hb == b => 1nat, _ => 0nat },
+        post.workload.groups == pre.workload.groups,
+        post.store.cache == pre.store.cache,
+        post.store.holds == pre.store.holds,
+        post.workload.copies == pre.workload.copies,
+        post.store.blocks@ == pre.store.blocks@,
+        post._ghost_commit@ == pre._ghost_commit@,
+    ensures
+        deferred_commits_wf(post.workload.groups.vals_spec(), post.workload.owners.vals_spec(), post.workload.owners.map_view(), post.store.blocks@),
+        keeps_pending_commits(pre, post),
+{
+    let pre_owners = pre.workload.owners.vals_spec();
+    let pre_owners_map = pre.workload.owners.map_view();
+    let okey = pre.workload.owners.keys_spec()[oidx];
+    let pre_tbl = pre_owners[oidx].tables@[class as int]@;
+
+    // A placement of a commit-tracked block `b2` still exists in `post` whenever it existed in
+    // `pre` and `post` still holds a private reference to `b2`.
+    assert forall|c: ClientId, o: OwnerId, cls: u8, a: u32, b2: BlockId|
+        #![trigger owner_priv_at_ok(post.workload.owners.vals_spec(), post.workload.owners.map_view(), c, o, cls, a, b2)]
+        held_at(pre._ghost_commit@, b2) >= 1
+            && owner_priv_at_ok(pre_owners, pre_owners_map, c, o, cls, a, b2)
+    implies owner_priv_at_ok(post.workload.owners.vals_spec(), post.workload.owners.map_view(), c, o, cls, a, b2) by {
+        if seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+            // `b2` is commit-tracked, so it has no free private token: `held` cannot name it.
+            assert(block_roles_ok_fields(
+                pre.store.cache.vals_spec(),
+                pre_owners,
+                pre.workload.groups.vals_spec(),
+                pre.store.holds.vals_spec(),
+                pre.workload.copies.vals_spec(),
+                pre.handoffs.imported_sources.vals_spec(),
+                pre._ghost_held@,
+                pre._ghost_priv@,
+                pre._ghost_commit@,
+                b2,
+            ));
+            assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) > 0);
+            if (c, o) == okey && cls == class && a == pos {
+                assert(table_lookup_spec(pre_tbl, pos) == Some(Held::Private(b2)));
+                assert(prev == Some(Held::Private(b2)));
+                assert(seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
+            }
+        }
+    };
+
+    assert forall|gi: int, di: int|
+        0 <= gi < post.workload.groups.vals_spec().len()
+            && 0 <= di < (#[trigger] post.workload.groups.vals_spec()[gi]).deferred@.len()
+    implies deferred_item_wf(
+        post.workload.owners.vals_spec(),
+        post.workload.owners.map_view(),
+        post.store.blocks@,
+        (#[trigger] post.workload.groups.vals_spec()[gi].deferred@[di]).1,
+    ) by {
+        let d = post.workload.groups.vals_spec()[gi].deferred@[di].1;
+        assert(deferred_item_wf(pre_owners, pre_owners_map, pre.store.blocks@, d));
+        match d {
+            Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
+                if seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                    // A deferred commit of `b2` is itself a commit reference to `b2`.
+                    assert(block_roles_ok_fields(
+                        pre.store.cache.vals_spec(),
+                        pre_owners,
+                        pre.workload.groups.vals_spec(),
+                        pre.store.holds.vals_spec(),
+                        pre.workload.copies.vals_spec(),
+                        pre.handoffs.imported_sources.vals_spec(),
+                        pre._ghost_held@,
+                        pre._ghost_priv@,
+                        pre._ghost_commit@,
+                        b2,
+                    ));
+                    lemma_seq_sum_at(pre.workload.groups.vals_spec()[gi].deferred@, di, f_deferred_pair_commit_refs(b2));
+                    lemma_seq_sum_at(pre.workload.groups.vals_spec(), gi, f_group_commit_refs(b2));
+                    assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) > 0);
+                    if (queue.0, oid) == okey && c2 == class && at2 == pos {
+                        assert(table_lookup_spec(pre_tbl, pos) == Some(Held::Private(b2)));
+                        assert(prev == Some(Held::Private(b2)));
+                        assert(seq_sum(post.workload.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+}
+
+/// [`sessions_meta_wf`] carries over when the owner at `key` is replaced by one in the same group.
+pub(crate) proof fn lemma_sessions_meta_wf_same_group(
+    sessions: Map<ClientId, u64>,
+    trial: Map<u64, bool>,
+    groups: Map<(ClientId, GroupId), Group>,
+    pre: Map<(ClientId, OwnerId), Owner>,
+    post: Map<(ClientId, OwnerId), Owner>,
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    imports: Set<(QueueId, RequestId)>,
+    closing: Option<ClientId>,
+    key: (ClientId, OwnerId),
+    owner: Owner,
+)
+    requires
+        sessions_meta_wf(sessions, trial, groups, pre, copies, imports, closing),
+        pre.dom().contains(key),
+        post =~= pre.insert(key, owner),
+        owner.group == pre[key].group,
+    ensures
+        sessions_meta_wf(sessions, trial, groups, post, copies, imports, closing),
+{
+    assert forall|k: (ClientId, OwnerId)| #[trigger] post.dom().contains(k)
+    implies {
+        &&& sessions.dom().contains(k.0)
+        &&& (closing != Some(k.0) ==> groups.dom().contains((k.0, post[k].group)))
+    } by {
+        assert(pre.dom().contains(k));
+    };
+}
+
+/// [`slot_copies_wf`] carries over when the owner at `key` is replaced by one with the same slot.
+pub(crate) proof fn lemma_slot_copies_wf_same_slot(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    pre: Map<(ClientId, OwnerId), Owner>,
+    post: Map<(ClientId, OwnerId), Owner>,
+    key: (ClientId, OwnerId),
+    owner: Owner,
+)
+    requires
+        slot_copies_wf(copies, pre),
+        pre.dom().contains(key),
+        post =~= pre.insert(key, owner),
+        owner.slot == pre[key].slot,
+    ensures
+        slot_copies_wf(copies, post),
+{
+    assert forall|task: (QueueId, RequestId), ci: int|
+        copies.dom().contains(task) && 0 <= ci < (#[trigger] copies[task])@.len()
+    implies {
+        let cp = (#[trigger] copies[task]@[ci]);
+        match cp.to {
+            Target::Slot { owner: ow } => {
+                &&& !cp.fill
+                &&& forall|c2: ClientId, o2: OwnerId|
+                    #![trigger post[(c2, o2)]]
+                    post.dom().contains((c2, o2)) && post[(c2, o2)].slot == cp.write
+                        ==> c2 == task.0.0 && o2 == ow
+            }
+            _ => true,
+        }
+    } by {
+        let cp = copies[task]@[ci];
+        match cp.to {
+            Target::Slot { owner: ow } => {
+                assert forall|c2: ClientId, o2: OwnerId|
+                    #![trigger post[(c2, o2)]]
+                    post.dom().contains((c2, o2)) && post[(c2, o2)].slot == cp.write
+                implies c2 == task.0.0 && o2 == ow by {
+                    assert(pre[(c2, o2)].slot == cp.write);
+                };
+            }
+            _ => {}
+        }
+    };
+}
+
+/// [`owners_priv_valid_wf`] carries over to any owner sequence whose every owner is one of
+/// `pre`'s (a removal or a swap-removal of an owner).
+pub(crate) proof fn lemma_owners_priv_valid_wf_sub(
+    pre: Seq<Owner>,
+    post: Seq<Owner>,
+    blocks: Seq<Option<Block>>,
+)
+    requires
+        owners_priv_valid_wf(pre, blocks),
+        forall|i: int| 0 <= i < post.len() ==> exists|k: int| 0 <= k < pre.len() && #[trigger] post[i] == pre[k],
+    ensures
+        owners_priv_valid_wf(post, blocks),
+{
+    assert forall|oi: int, cls: int, j: int|
+        0 <= oi < post.len()
+            && 0 <= cls < (#[trigger] post[oi]).tables@.len()
+            && 0 <= j < (#[trigger] post[oi].tables@[cls])@.len()
+    implies match (#[trigger] post[oi].tables@[cls]@[j]).1 {
+        Held::Private(bid) => (bid as int) < blocks.len()
+            && blocks[bid as int].is_some()
+            && blocks[bid as int].unwrap().valid.nonempty_spec(),
+        Held::Shared(_) => true,
+    } by {
+        let k = choose|k: int| 0 <= k < pre.len() && post[oi] == pre[k];
+        assert(pre[k].tables@[cls]@[j] == post[oi].tables@[cls]@[j]);
+    };
+}
+
+/// Every `Clone`/`Load` copy carries a non-empty destination memory bitmask, every non-fill `Load`
+/// copy target has backing storage, and every `Import` copy target has non-empty validity.
+pub(crate) open spec fn copies_valid_mem_wf(
+    copies: Seq<Vec<Copy>>,
+    blocks: Seq<Option<Block>>,
+) -> bool {
+    forall|ti: int, ci: int|
+        0 <= ti < copies.len() && 0 <= ci < (#[trigger] copies[ti])@.len() ==> {
+            let cp = (#[trigger] copies[ti]@[ci]);
+            match cp.to {
+                Target::Owner { key, .. } => {
+                    &&& cp.memory.0 != 0
+                    &&& (key.is_some() && !cp.fill ==> (cp.write as int) < blocks.len()
+                        && blocks[cp.write as int].is_some()
+                        && blocks[cp.write as int].unwrap().has_storage_spec())
+                }
+                Target::Import { .. } => {
+                    &&& (cp.write as int) < blocks.len()
+                    &&& blocks[cp.write as int].is_some()
+                    &&& blocks[cp.write as int].unwrap().valid.nonempty_spec()
+                    &&& blocks[cp.write as int].unwrap().has_storage_spec()
+                }
+                _ => true,
+            }
+        }
+}
+
+/// Session, trial, group, owner, and worker-copy structural coherence invariant.
+pub(crate) open spec fn sessions_meta_wf(
+    sessions: Map<ClientId, u64>,
+    trial: Map<u64, bool>,
+    groups: Map<(ClientId, GroupId), Group>,
+    owners: Map<(ClientId, OwnerId), Owner>,
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    imports: Set<(QueueId, RequestId)>,
+    ghost_closing: Option<ClientId>,
+) -> bool {
+    &&& forall|c: ClientId| #[trigger] sessions.dom().contains(c)
+        ==> trial.dom().contains(sessions[c])
+    &&& forall|k: (ClientId, GroupId)| #[trigger] groups.dom().contains(k)
+        ==> sessions.dom().contains(k.0)
+    &&& forall|k: (ClientId, OwnerId)| #[trigger] owners.dom().contains(k)
+        ==> {
+            &&& sessions.dom().contains(k.0)
+            &&& (ghost_closing != Some(k.0) ==> groups.dom().contains((k.0, owners[k].group)))
+        }
+    &&& forall|task: (QueueId, RequestId), ci: int|
+        copies.dom().contains(task)
+            && 0 <= ci < (#[trigger] copies[task])@.len()
+            && is_worker_copy((#[trigger] copies[task]@[ci]))
+        ==> {
+            &&& sessions.dom().contains(task.0.0)
+            &&& !imports.contains(task)
+            &&& forall|k: int| 0 <= k < copies[task]@.len()
+                ==> (#[trigger] copies[task]@[k]).deadline.is_none()
+        }
+}
+
+/// Whether owner `o` pins block `bid`: one of its tables holds `bid` shared.
+pub(crate) open spec fn owner_pins(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    o: (ClientId, OwnerId),
+    bid: BlockId,
+) -> bool {
+    owners.dom().contains(o) && owner_shared_refs(owners[o], bid) > 0
+}
+
+/// Whether every owner that pins the block of device copy `copy` (its block and the epoch on
+/// trial that made it, if any) belongs to a session that sees the copy.
+pub(crate) open spec fn device_pins_visible(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+    copy: (BlockId, Option<u64>),
+) -> bool {
+    forall|o: (ClientId, OwnerId)|
+        #[trigger] owner_pins(owners, o, copy.0) ==> spec_visible_client(sessions, copy.1, o.0)
+}
+
+/// Whether `client`'s session sees every device copy of block `bid` in `cache`.
+pub(crate) open spec fn block_seen_spec(
+    cache: Seq<Entry>,
+    sessions: Map<ClientId, u64>,
+    bid: BlockId,
+    client: ClientId,
+) -> bool {
+    forall|ci: int, d: int|
+        0 <= ci < cache.len() && 0 <= d < cache[ci].device@.len()
+            && (#[trigger] cache[ci].device@[d]).0 == bid
+            ==> spec_visible_client(sessions, cache[ci].device@[d].1, client)
+}
+
+/// Per-entry predicate for [`imported_sources_wf`]: `bid` is live with non-empty validity and
+/// backing storage, `key.client` is an open session, and every owner pinning `bid` belongs to
+/// `key.client`.
+pub(crate) open spec fn imported_entry_wf(
+    key: ImportSourceKey,
+    bid: BlockId,
+    blocks: Seq<Option<Block>>,
+    owners: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+) -> bool {
+    &&& (bid as int) < blocks.len()
+    &&& blocks[bid as int].is_some()
+    &&& blocks[bid as int].unwrap().valid.nonempty_spec()
+    &&& blocks[bid as int].unwrap().has_storage_spec()
+    &&& sessions.dom().contains(key.client)
+    &&& forall|o: (ClientId, OwnerId)|
+        #[trigger] owner_pins(owners, o, bid) ==> o.0 == key.client
+}
+
+/// Session-scoped cross-layout import deduplication invariant (`SessionScopedImportDedup`):
+/// every entry `(key, bid)` in `imported_sources` points to a live block with non-empty validity
+/// and backing storage, belongs to an open destination session (`LeakedImportDedupOnClose`
+/// prevented), and is shared-mounted only by owners of `key.client` (`CrossSessionDedupLeak`
+/// prevented).
+#[verifier::opaque]
+pub(crate) open spec fn imported_sources_wf(
+    imported_keys: Seq<ImportSourceKey>,
+    imported_vals: Seq<BlockId>,
+    blocks: Seq<Option<Block>>,
+    owners: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+) -> bool {
+    &&& imported_keys.len() == imported_vals.len()
+    &&& forall|i: int| 0 <= i < imported_keys.len() ==>
+        imported_entry_wf(#[trigger] imported_keys[i], imported_vals[i], blocks, owners, sessions)
+}
+
+/// Bijection invariant linking [`BufferPool::imported_sources`] (`ImportSourceKey -> BlockId`)
+/// and its O(1) reverse index [`BufferPool::imported_by_block`] (`BlockId -> ImportSourceKey`).
+#[verifier::opaque]
+pub(crate) open spec fn imported_by_block_wf(
+    fwd: Map<ImportSourceKey, BlockId>,
+    rev: DenseMap<BlockId, ImportSourceKey>,
+) -> bool {
+    &&& rev.wf()
+    &&& forall|k: ImportSourceKey|
+        #[trigger] fwd.dom().contains(k) ==> (
+            rev.map_view().dom().contains(fwd[k]) && rev.map_view()[fwd[k]] == k
+        )
+    &&& forall|b: BlockId|
+        #[trigger] rev.map_view().dom().contains(b) ==> (
+            fwd.dom().contains(rev.map_view()[b]) && fwd[rev.map_view()[b]] == b
+        )
+}
+
+/// Opaque well-formedness predicate for the internal bounded-step maintenance queue so unrelated
+/// `BufferPool` proofs pay zero SMT overhead for [`FifoQueue::wf`].
+#[verifier::opaque]
+pub(crate) open spec fn pending_maintenance_wf(q: FifoQueue<maintenance::Maintenance>) -> bool {
+    q.wf()
+}
+
+/// Opaque well-formedness predicate for [`BufferPool::dirty_ledgers`] so unrelated `BufferPool`
+/// proofs pay zero SMT overhead for its map well-formedness (`S9-006`).
+#[verifier::opaque]
+pub(crate) open spec fn dirty_ledgers_wf(m: DenseMap<LedgerId, ()>) -> bool {
+    m.wf()
+}
+
+/// Whether some open group in `groups` pairs mutable region `rw` with immutable partner `ro`.
+pub(crate) open spec fn group_pairs_immutable(groups: Seq<Group>, rw: u8, ro: u8) -> bool {
+    exists|g: int, c: int|
+        0 <= g < groups.len()
+        && 0 <= c < (#[trigger] groups[g]).regions@.len()
+        && (#[trigger] groups[g].regions@[c])@.len() == 2
+        && groups[g].regions@[c]@[0] == rw
+        && groups[g].regions@[c]@[1] == ro
+        && ro != rw
+}
+
+/// Opaque invariant binding each region's O(1) cached `immutable_partner` to the open groups'
+/// `[rw, ro]` dual-arena declarations (`S9-005`).
+#[verifier::opaque]
+pub(crate) open spec fn immutable_partners_wf(regions: Seq<Region>, groups: Seq<Group>) -> bool {
+    forall|r: int| 0 <= r < regions.len() ==> match (#[trigger] regions[r]).immutable_partner {
+        Some(ro) => group_pairs_immutable(groups, r as u8, ro),
+        None => forall|ro: u8| !(#[trigger] group_pairs_immutable(groups, r as u8, ro)),
+    }
+}
+
+/// Frame lemma: [`immutable_partners_wf`] is preserved when every region keeps its
+/// `immutable_partner` and every group keeps its `regions` layout.
+pub(crate) proof fn lemma_immutable_partners_wf_frame(
+    pre_r: Seq<Region>,
+    post_r: Seq<Region>,
+    pre_g: Seq<Group>,
+    post_g: Seq<Group>,
+)
+    requires
+        immutable_partners_wf(pre_r, pre_g),
+        post_r.len() == pre_r.len(),
+        forall|i: int| 0 <= i < pre_r.len() ==> (#[trigger] post_r[i]).immutable_partner == pre_r[i].immutable_partner,
+        post_g.len() == pre_g.len(),
+        forall|i: int| 0 <= i < pre_g.len() ==> (#[trigger] post_g[i]).regions@ == pre_g[i].regions@,
+    ensures
+        immutable_partners_wf(post_r, post_g),
+{
+    reveal(immutable_partners_wf);
+    assert forall|r: int| 0 <= r < post_r.len() implies match (#[trigger] post_r[r]).immutable_partner {
+        Some(ro) => group_pairs_immutable(post_g, r as u8, ro),
+        None => forall|ro: u8| !(#[trigger] group_pairs_immutable(post_g, r as u8, ro)),
+    } by {
+        assert(post_r[r].immutable_partner == pre_r[r].immutable_partner);
+        match pre_r[r].immutable_partner {
+            Some(ro) => {
+                let (g, c) = choose|g: int, c: int|
+                    0 <= g < pre_g.len()
+                    && 0 <= c < pre_g[g].regions@.len()
+                    && pre_g[g].regions@[c]@.len() == 2
+                    && pre_g[g].regions@[c]@[0] == r as u8
+                    && pre_g[g].regions@[c]@[1] == ro
+                    && ro != r as u8;
+                assert(post_g[g].regions@ == pre_g[g].regions@);
+                assert(post_g[g].regions@[c]@ == pre_g[g].regions@[c]@);
+            }
+            None => {
+                assert forall|ro: u8| !(#[trigger] group_pairs_immutable(post_g, r as u8, ro)) by {
+                    if group_pairs_immutable(post_g, r as u8, ro) {
+                        let (g, c) = choose|g: int, c: int|
+                            0 <= g < post_g.len()
+                            && 0 <= c < post_g[g].regions@.len()
+                            && post_g[g].regions@[c]@.len() == 2
+                            && post_g[g].regions@[c]@[0] == r as u8
+                            && post_g[g].regions@[c]@[1] == ro
+                            && ro != r as u8;
+                        assert(pre_g[g].regions@ == post_g[g].regions@);
+                        assert(pre_g[g].regions@[c]@ == post_g[g].regions@[c]@);
+                        assert(group_pairs_immutable(pre_g, r as u8, ro));
+                    }
+                };
+            }
+        }
+    };
+}
+
+/// Updating only `Region::immutable_partner` preserves block well-formedness, region coverage,
+/// and memory index bounds.
+pub(crate) proof fn lemma_regions_partner_only_preserves(
+    pre: Seq<Region>,
+    post: Seq<Region>,
+    blocks: Seq<Option<Block>>,
+    groups: Seq<Group>,
+)
+    requires
+        post.len() == pre.len(),
+        forall|i: int| 0 <= i < pre.len() ==> {
+            let a = pre[i];
+            let b = #[trigger] post[i];
+            &&& b.free_set() == a.free_set()
+            &&& b.outside_set() == a.outside_set()
+            &&& b.span_spec() == a.span_spec()
+            &&& b.memory_spec() == a.memory_spec()
+        },
+    ensures
+        (forall|bid: int| 0 <= bid < blocks.len() ==> match #[trigger] blocks[bid] {
+            None => true,
+            Some(b) => b.wf(pre),
+        }) ==> (forall|bid: int| 0 <= bid < blocks.len() ==> match #[trigger] blocks[bid] {
+            None => true,
+            Some(b) => b.wf(post),
+        }),
+        regions_covered(pre, blocks) ==> regions_covered(post, blocks),
+        memories_indices_wf(groups, pre) ==> memories_indices_wf(groups, post),
+{
+    if forall|bid: int| 0 <= bid < blocks.len() ==> match #[trigger] blocks[bid] {
+        None => true,
+        Some(b) => b.wf(pre),
+    } {
+        assert forall|bid: int| 0 <= bid < blocks.len() implies match #[trigger] blocks[bid] {
+            None => true,
+            Some(b) => b.wf(post),
+        } by {
+            if let Some(b) = blocks[bid] {
+                assert forall|k: int| 0 <= k < b.runs@.len() implies {
+                    let run = #[trigger] b.runs@[k];
+                    &&& (run.region as int) < post.len()
+                    &&& run.wf(
+                        run.region,
+                        post[run.region as int].span_spec().0,
+                        post[run.region as int].span_spec().1,
+                    )
+                    &&& post[run.region as int].free_set().disjoint(run.unit_set())
+                    &&& post[run.region as int].outside_set().disjoint(run.unit_set())
+                } by {
+                    let run = b.runs@[k];
+                    assert(post[run.region as int].span_spec() == pre[run.region as int].span_spec());
+                    assert(post[run.region as int].free_set() == pre[run.region as int].free_set());
+                    assert(post[run.region as int].outside_set() == pre[run.region as int].outside_set());
+                };
+            }
+        };
+    }
+    if regions_covered(pre, blocks) {
+        assert forall|r: int, u: int|
+            0 <= r < post.len()
+                && (#[trigger] post[r].member_set().contains(u))
+                && !post[r].free_set().contains(u)
+            implies (
+                runs_hold_unit(Seq::empty(), r as u8, u)
+                || exists|bid: int|
+                    0 <= bid < blocks.len()
+                        && (#[trigger] blocks[bid]).is_some()
+                        && runs_hold_unit(blocks[bid].unwrap().runs@, r as u8, u)
+            )
+        by {
+            assert(post[r].span_set() =~= pre[r].span_set());
+            assert(post[r].member_set() =~= pre[r].member_set());
+            assert(pre[r].member_set().contains(u));
+            assert(!pre[r].free_set().contains(u));
+        };
+    }
+    if memories_indices_wf(groups, pre) {
+        assert forall|r: int| 0 <= r < post.len() implies match (#[trigger] post[r]).memory_spec() {
+            Some(m) => m < 64,
+            None => true,
+        } by {
+            assert(post[r].memory_spec() == pre[r].memory_spec());
+        };
+    }
+}
+
+/// Recomputes every region's cached O(1) `immutable_partner` from the open groups (`S9-005`).
+pub(crate) fn sync_immutable_partners(
+    regions: &mut Vec<Region>,
+    groups: &DenseMap<(ClientId, GroupId), Group>,
+)
+    requires
+        old(regions)@.len() <= 255,
+        forall|i: int| 0 <= i < old(regions)@.len() ==> (#[trigger] old(regions)@[i]).wf(i as u8),
+        groups.wf(),
+    ensures
+        final(regions)@.len() == old(regions)@.len(),
+        forall|i: int| 0 <= i < final(regions)@.len() ==> {
+            let pre = old(regions)@[i];
+            let post = #[trigger] final(regions)@[i];
+            &&& post.wf(i as u8)
+            &&& post.state() == pre.state()
+            &&& post.free_set() == pre.free_set()
+            &&& post.outside_set() == pre.outside_set()
+            &&& post.span_spec() == pre.span_spec()
+            &&& post.units_spec() == pre.units_spec()
+            &&& post.free_units_spec() == pre.free_units_spec()
+            &&& post.memory_spec() == pre.memory_spec()
+            &&& post.closed_spec() == pre.closed_spec()
+        },
+        immutable_partners_wf(final(regions)@, groups.vals_spec()),
+{
+    let mut r: usize = 0;
+    while r < regions.len()
+        invariant
+            regions@.len() == old(regions)@.len(),
+            regions@.len() <= 255,
+            0 <= r <= regions@.len(),
+            forall|i: int| 0 <= i < regions@.len() ==> {
+                let pre = old(regions)@[i];
+                let cur = #[trigger] regions@[i];
+                &&& cur.wf(i as u8)
+                &&& cur.state() == pre.state()
+                &&& cur.free_set() == pre.free_set()
+                &&& cur.outside_set() == pre.outside_set()
+                &&& cur.span_spec() == pre.span_spec()
+                &&& cur.units_spec() == pre.units_spec()
+                &&& cur.free_units_spec() == pre.free_units_spec()
+                &&& cur.memory_spec() == pre.memory_spec()
+                &&& cur.closed_spec() == pre.closed_spec()
+            },
+            forall|i: int| 0 <= i < r ==> (#[trigger] regions@[i]).immutable_partner is None,
+        decreases regions@.len() - r,
+    {
+        regions[r].set_immutable_partner(None);
+        r = r + 1;
+    }
+
+    let g_len = groups.len();
+    proof {
+        groups.lemma_wf_lens();
+    }
+    let mut g: usize = 0;
+    while g < g_len
+        invariant
+            regions@.len() == old(regions)@.len(),
+            regions@.len() <= 255,
+            groups.wf(),
+            g_len == groups.keys_spec().len(),
+            g_len == groups.vals_spec().len(),
+            0 <= g <= g_len,
+            forall|i: int| 0 <= i < regions@.len() ==> {
+                let pre = old(regions)@[i];
+                let cur = #[trigger] regions@[i];
+                &&& cur.wf(i as u8)
+                &&& cur.state() == pre.state()
+                &&& cur.free_set() == pre.free_set()
+                &&& cur.outside_set() == pre.outside_set()
+                &&& cur.span_spec() == pre.span_spec()
+                &&& cur.units_spec() == pre.units_spec()
+                &&& cur.free_units_spec() == pre.free_units_spec()
+                &&& cur.memory_spec() == pre.memory_spec()
+                &&& cur.closed_spec() == pre.closed_spec()
+            },
+            forall|ri: int| 0 <= ri < regions@.len() ==> match (#[trigger] regions@[ri]).immutable_partner {
+                Some(ro) => group_pairs_immutable(groups.vals_spec(), ri as u8, ro),
+                None => forall|gp: int, cp: int|
+                    0 <= gp < g
+                    && 0 <= cp < (#[trigger] groups.vals_spec()[gp]).regions@.len()
+                    ==> !(
+                        (#[trigger] groups.vals_spec()[gp].regions@[cp])@.len() == 2
+                        && groups.vals_spec()[gp].regions@[cp]@[0] == ri as u8
+                        && groups.vals_spec()[gp].regions@[cp]@[1] != ri as u8
+                    ),
+            },
+        decreases groups.vals_spec().len() - g,
+    {
+        let group = groups.val_at(g);
+        let mut c: usize = 0;
+        while c < group.regions.len()
+            invariant
+                regions@.len() == old(regions)@.len(),
+                regions@.len() <= 255,
+                groups.wf(),
+                0 <= g < groups.vals_spec().len(),
+                group == groups.vals_spec()[g as int],
+                0 <= c <= group.regions@.len(),
+                forall|i: int| 0 <= i < regions@.len() ==> {
+                    let pre = old(regions)@[i];
+                    let cur = #[trigger] regions@[i];
+                    &&& cur.wf(i as u8)
+                    &&& cur.state() == pre.state()
+                    &&& cur.free_set() == pre.free_set()
+                    &&& cur.outside_set() == pre.outside_set()
+                    &&& cur.span_spec() == pre.span_spec()
+                    &&& cur.units_spec() == pre.units_spec()
+                    &&& cur.free_units_spec() == pre.free_units_spec()
+                    &&& cur.memory_spec() == pre.memory_spec()
+                    &&& cur.closed_spec() == pre.closed_spec()
+                },
+                forall|ri: int| 0 <= ri < regions@.len() ==> match (#[trigger] regions@[ri]).immutable_partner {
+                    Some(ro) => group_pairs_immutable(groups.vals_spec(), ri as u8, ro),
+                    None => (
+                        forall|gp: int, cp: int|
+                            0 <= gp < g
+                            && 0 <= cp < (#[trigger] groups.vals_spec()[gp]).regions@.len()
+                            ==> !(
+                                (#[trigger] groups.vals_spec()[gp].regions@[cp])@.len() == 2
+                                && groups.vals_spec()[gp].regions@[cp]@[0] == ri as u8
+                                && groups.vals_spec()[gp].regions@[cp]@[1] != ri as u8
+                            )
+                    ) && (
+                        forall|cp: int|
+                            0 <= cp < c
+                            ==> !(
+                                (#[trigger] groups.vals_spec()[g as int].regions@[cp])@.len() == 2
+                                && groups.vals_spec()[g as int].regions@[cp]@[0] == ri as u8
+                                && groups.vals_spec()[g as int].regions@[cp]@[1] != ri as u8
+                            )
+                    ),
+                },
+            decreases group.regions@.len() - c,
+        {
+            let regs = &group.regions[c];
+            if regs.len() == 2 && regs[0] != regs[1] && (regs[0] as usize) < regions.len() {
+                let rw = regs[0] as usize;
+                let ro = regs[1];
+                if regions[rw].immutable_partner.is_none() {
+                    regions[rw].set_immutable_partner(Some(ro));
+                    proof {
+                        assert(groups.vals_spec()[g as int].regions@[c as int]@.len() == 2);
+                        assert(groups.vals_spec()[g as int].regions@[c as int]@[0] == rw as u8);
+                        assert(groups.vals_spec()[g as int].regions@[c as int]@[1] == ro);
+                        assert(group_pairs_immutable(groups.vals_spec(), rw as u8, ro));
+                    }
+                }
+            }
+            c = c + 1;
+        }
+        g = g + 1;
+    }
+    proof {
+        reveal(immutable_partners_wf);
+        assert forall|ri: int| 0 <= ri < regions@.len() implies match (#[trigger] regions@[ri]).immutable_partner {
+            Some(ro) => group_pairs_immutable(groups.vals_spec(), ri as u8, ro),
+            None => forall|ro: u8| !(#[trigger] group_pairs_immutable(groups.vals_spec(), ri as u8, ro)),
+        } by {
+            if regions@[ri].immutable_partner is None {
+                assert forall|ro: u8| !(#[trigger] group_pairs_immutable(groups.vals_spec(), ri as u8, ro)) by {
+                    if group_pairs_immutable(groups.vals_spec(), ri as u8, ro) {
+                        assert(g == g_len && g_len == groups.vals_spec().len());
+                        let (gp, cp) = choose|gp: int, cp: int|
+                            0 <= gp < groups.vals_spec().len()
+                            && 0 <= cp < groups.vals_spec()[gp].regions@.len()
+                            && groups.vals_spec()[gp].regions@[cp]@.len() == 2
+                            && groups.vals_spec()[gp].regions@[cp]@[0] == ri as u8
+                            && groups.vals_spec()[gp].regions@[cp]@[1] == ro
+                            && ro != ri as u8;
+                        assert(0 <= gp < g);
+                    }
+                };
+            }
+        };
+    }
+}
+
+
+} // verus!

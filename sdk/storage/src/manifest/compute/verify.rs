@@ -10,7 +10,9 @@ use super::super::{Endpoint, Error, Manifest, Request, Result, Side, Space, Stor
 /// and staging bounds, and pairwise byte-disjoint target writes across all copies, fills, and
 /// read-only mapped chunks.
 pub(in crate::manifest) fn verify(request: &Request, manifest: &Manifest) -> Result<()> {
-    use hlse_core::transfer_plan::{PlanCopy, PlanMapping, Strided, TargetWrite, check_plan};
+    use hlse_core::transfer_plan::{
+        PlanCopy, PlanMapping, Strided, TargetWrite, TransferPlan, check_plan,
+    };
 
     if manifest.gpus.len() != request.target.ranks.len() {
         return Err(Error::Manifest(format!(
@@ -223,16 +225,16 @@ pub(in crate::manifest) fn verify(request: &Request, manifest: &Manifest) -> Res
     let mut write_order: Vec<usize> = (0..write_keys.len()).collect();
     write_order.sort_unstable_by_key(|&i| write_keys[i]);
 
-    check_plan(
+    check_plan(&TransferPlan {
         num_gpus,
-        &target_gpus,
-        &source_spaces,
-        &target_spaces,
-        &plan_copies,
-        &plan_fills,
-        &plan_mappings,
-        &manifest.rounds.0,
-        &write_order,
-    )
+        target_gpus: &target_gpus,
+        source_spaces: &source_spaces,
+        target_spaces: &target_spaces,
+        copies: &plan_copies,
+        fills: &plan_fills,
+        mappings: &plan_mappings,
+        rounds: &manifest.rounds.0,
+        write_order: &write_order,
+    })
     .map_err(|err| Error::Manifest(format!("transfer plan verification failed: {err:?}")))
 }

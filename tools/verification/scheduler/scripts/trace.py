@@ -201,7 +201,7 @@ def build_module(run) -> tuple[str, str, int]:
             "    Hazards = {}",
             "INVARIANTS",
             "    TypeOK",
-            "    Depth Window Isolation Order FromCandidates InOrder Stated Watchdog Incremental",
+            "    Depth Window Isolation Order FromCandidates InOrder Stated Watchdog",
             "CHECK_DEADLOCK FALSE",
             "",
         ]
@@ -437,7 +437,7 @@ def main() -> int:
         name="scheduler-trace",
         model_dir="tools/verification/scheduler",
         configs=(),
-        roots=("scheduler",),
+        roots=("scheduler", "executor"),
         driver_rs=EXPORTER_RS,
     )
 

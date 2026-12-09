@@ -38,9 +38,7 @@ pub open spec fn spec_init(s: DeviceStorageSpec) -> bool {
     &&& s.limits == Map::<(DeploymentId, LocationId, EpochId), nat>::empty()
     &&& s.lost == Map::<Retainer, Map<(LocationId, ItemId), nat>>::empty()
     &&& s.weights_only == Set::<(DeploymentId, EpochId)>::empty()
-    &&& !s.ts.up && !s.ts.conn && !s.ts.alive
-    &&& s.ts.res == Map::<(LocationId, ItemId), nat>::empty()
-    &&& s.tasks == Map::<u64, SpecTask>::empty()
+    &&& s.ts_res == Map::<(LocationId, ItemId), nat>::empty()
     &&& s.sessions == Map::<SessionId, (HeadId, bool)>::empty()
     &&& s.device_room == Map::<LocationId, nat>::empty()
     &&& s.outside_limits == Map::<(DeploymentId, LocationId), nat>::empty()
@@ -134,8 +132,7 @@ pub open spec fn spec_head_connect(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -176,16 +173,7 @@ pub open spec fn spec_head_disconnect(
         &&& post.limits == pre.limits
         &&& post.lost == pre.lost
         &&& post.weights_only == pre.weights_only
-        &&& post.ts == pre.ts
-        &&& post.tasks == Map::new(
-            pre.tasks.dom(),
-            |t: u64| if pre.tasks[t].owner_head == Some(head)
-                && (pre.tasks[t].st == SpecTaskState::Run || pre.tasks[t].st == SpecTaskState::Lost)
-            {
-                SpecTask { cancel: true, ..pre.tasks[t] }
-            } else {
-                pre.tasks[t]
-            })
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -226,8 +214,7 @@ pub open spec fn spec_claim_wait(
         &&& post.limits == pre.limits
         &&& post.lost == pre.lost
         &&& post.weights_only == pre.weights_only
-        &&& post.ts == pre.ts
-        &&& post.tasks == pre.tasks
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -337,8 +324,7 @@ pub open spec fn spec_claim(
             |x: (DeploymentId, EpochId)| x.0 != d || (held && !retired.contains(x.1)))
         &&& post.heads == pre.heads
         &&& post.procs == pre.procs
-        &&& post.ts == pre.ts
-        &&& post.tasks == pre.tasks
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -379,8 +365,7 @@ pub open spec fn spec_unclaim(
         &&& post.limits == pre.limits
         &&& post.lost == pre.lost
         &&& post.weights_only == pre.weights_only
-        &&& post.ts == pre.ts
-        &&& post.tasks == pre.tasks
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -415,8 +400,7 @@ pub open spec fn spec_publish(
         &&& post.limits == pre.limits
         &&& post.lost == pre.lost
         &&& post.weights_only == pre.weights_only
-        &&& post.ts == pre.ts
-        &&& post.tasks == pre.tasks
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -449,8 +433,7 @@ pub open spec fn spec_keep_weights(
         &&& post.deployments == pre.deployments
         &&& post.procs == pre.procs
         &&& post.limits == pre.limits
-        &&& post.ts == pre.ts
-        &&& post.tasks == pre.tasks
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -493,8 +476,7 @@ pub open spec fn spec_launch_proc(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -521,8 +503,7 @@ pub open spec fn spec_connect_proc(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -608,22 +589,13 @@ pub open spec fn spec_close_proc(
             } else {
                 pre.lost
             })
-        &&& post.tasks == Map::new(
-            pre.tasks.dom(),
-            |t: u64| if pre.tasks[t].owner_proc == Some(proc_id)
-                && (pre.tasks[t].st == SpecTaskState::Run || pre.tasks[t].st == SpecTaskState::Lost)
-            {
-                SpecTask { cancel: true, ..pre.tasks[t] }
-            } else {
-                pre.tasks[t]
-            })
         &&& post.heads == pre.heads
         &&& post.deployments == pre.deployments
         &&& post.tensors == pre.tensors
         &&& post.storages == pre.storages
         &&& post.limits == pre.limits
         &&& post.weights_only == pre.weights_only
-        &&& post.ts == pre.ts
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -659,8 +631,7 @@ pub open spec fn spec_proc_died(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -695,8 +666,7 @@ pub open spec fn spec_shoot_done(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -822,8 +792,7 @@ pub open spec fn spec_put(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -871,8 +840,7 @@ pub open spec fn spec_get_wait(
         &&& post.limits == pre.limits
         &&& post.lost == pre.lost
         &&& post.weights_only == pre.weights_only
-        &&& post.ts == pre.ts
-        &&& post.tasks == pre.tasks
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -939,8 +907,7 @@ pub open spec fn spec_get(
         &&& post.limits == pre.limits
         &&& post.lost == pre.lost
         &&& post.weights_only == pre.weights_only
-        &&& post.ts == pre.ts
-        &&& post.tasks == pre.tasks
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -1001,8 +968,7 @@ pub open spec fn spec_promote_wait(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1040,8 +1006,7 @@ pub open spec fn spec_promote(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1078,8 +1043,7 @@ pub open spec fn spec_release_write(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1162,8 +1126,7 @@ pub open spec fn spec_reserve(
         &&& post.deployments == pre.deployments
         &&& post.tensors == pre.tensors
         &&& post.storages == pre.storages
-        &&& post.ts == pre.ts
-        &&& post.tasks == pre.tasks
+        &&& post.ts_res == pre.ts_res
         &&& post.gpu_locations == pre.gpu_locations
         &&& post.device_room == pre.device_room
         &&& post.outside_limits == pre.outside_limits
@@ -1181,11 +1144,8 @@ pub open spec fn spec_ts_reserve(
     gpu: LocationId,
     items: Map<ItemId, nat>,
 ) -> bool {
-    let res1 = apply_slot_updates(pre.ts.res, gpu, items);
-    &&& post.ts.res == res1
-    &&& (!res1.dom().is_empty() ==> post.ts.conn)
-    &&& (post.ts.alive ==> post.ts.up)
-    &&& (!post.ts.alive ==> forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==> !pre.tasks[t].inflight)
+    let res1 = apply_slot_updates(pre.ts_res, gpu, items);
+    &&& post.ts_res == res1
     &&& post.heads == pre.heads
     &&& post.deployments == pre.deployments
     &&& post.procs == pre.procs
@@ -1194,7 +1154,6 @@ pub open spec fn spec_ts_reserve(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.tasks == pre.tasks
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1210,24 +1169,7 @@ pub open spec fn spec_ts_reset(
     post: DeviceStorageSpec,
 ) -> bool {
     &&& same_carried(pre, post)
-    &&& post.ts == SpecTs {
-        up: false,
-        conn: false,
-        alive: false,
-        res: Map::empty(),
-    }
-    &&& post.tasks == Map::new(
-        pre.tasks.dom(),
-        |t: u64| SpecTask {
-            inflight: false,
-            st: if pre.tasks[t].st == SpecTaskState::Run || pre.tasks[t].st == SpecTaskState::Lost {
-                SpecTaskState::Done
-            } else {
-                pre.tasks[t].st
-            },
-            ..pre.tasks[t]
-        },
-    )
+    &&& post.ts_res == Map::<(LocationId, ItemId), nat>::empty()
 }
 
 /// Every part of the state but the storages is unchanged.
@@ -1239,8 +1181,7 @@ pub open spec fn spec_only_storages(pre: DeviceStorageSpec, post: DeviceStorageS
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1479,8 +1420,7 @@ pub open spec fn spec_retain(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1516,8 +1456,7 @@ pub open spec fn spec_unretain(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1552,8 +1491,7 @@ pub open spec fn spec_shoot_failed(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1682,8 +1620,7 @@ pub open spec fn spec_relocate(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1822,8 +1759,7 @@ pub open spec fn spec_only_sessions(pre: DeviceStorageSpec, post: DeviceStorageS
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
@@ -1883,7 +1819,6 @@ pub open spec fn spec_forgettable_proc(s: DeviceStorageSpec, p: ProcId) -> bool 
     &&& s.procs[p].lifecycle == ProcLifecycle::Closed
     &&& s.procs[p].shoot != ShootState::Killing
     &&& forall|id: (TensorKey, LocationId)| #[trigger] s.tensors.contains_key(id) ==> !s.refers(s.tensors[id], p)
-    &&& forall|t: u64| #[trigger] s.tasks.contains_key(t) ==> s.tasks[t].owner_proc != Some(p)
 }
 
 /// Whether head `h` may be forgotten: its connection closed, it heads no deployment and opened no
@@ -1893,7 +1828,6 @@ pub open spec fn spec_forgettable_head(s: DeviceStorageSpec, h: HeadId) -> bool 
     &&& !s.heads[h].1
     &&& forall|d: DeploymentId| #[trigger] s.deployments.contains_key(d) ==> s.deployments[d].head != Some(h)
     &&& forall|k: SessionId| #[trigger] s.sessions.contains_key(k) ==> s.sessions[k].0 != h
-    &&& forall|t: u64| #[trigger] s.tasks.contains_key(t) ==> s.tasks[t].owner_head != Some(h)
 }
 
 /// `Prune(P, H)` in `DeviceStorage.tla`: the server forgets processes and heads nothing refers
@@ -1914,123 +1848,14 @@ pub open spec fn spec_prune(
     &&& post.limits == pre.limits
     &&& post.lost == pre.lost
     &&& post.weights_only == pre.weights_only
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks
+    &&& post.ts_res == pre.ts_res
     &&& post.gpu_locations == pre.gpu_locations
     &&& post.device_room == pre.device_room
     &&& post.outside_limits == pre.outside_limits
     &&& post.sessions == pre.sessions
 }
 
-/// `Submit` task action (`DeviceStorage.tla` `Submit`) for S2/S4/S6 specification coverage.
-pub open spec fn spec_submit_task(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
-    task_id: u64,
-    owner_proc: Option<ProcId>,
-    owner_head: Option<HeadId>,
-    regions: Set<(TensorKey, LocationId)>,
-    prio: nat,
-    deadline: bool,
-    chunks: nat,
-) -> bool {
-    &&& pre.ts.conn
-    &&& (!pre.tasks.contains_key(task_id) || pre.tasks[task_id].st == SpecTaskState::Free)
-    &&& match (owner_proc, owner_head) {
-        (Some(p), None) => pre.is_connected(p) && pre.is_current(p),
-        (None, Some(h)) => pre.heads.contains_key(h) && pre.heads[h].1,
-        _ => false,
-    }
-    &&& same_carried(pre, post)
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks.insert(
-        task_id,
-        SpecTask {
-            st: SpecTaskState::Run,
-            owner_proc,
-            owner_head,
-            prio,
-            regions,
-            cancel: false,
-            deadline,
-            left: chunks,
-            inflight: false,
-            reaped: false,
-        },
-    )
-}
-
-/// `StartChunk(t)` (`DeviceStorage.tla`) enforcing S6 `PriorityOrder`.
-pub open spec fn spec_start_chunk(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
-    task_id: u64,
-) -> bool {
-    &&& pre.ts.alive
-    &&& pre.task_queued(task_id)
-    &&& !pre.tasks[task_id].inflight
-    &&& forall|u: u64| pre.task_queued(u) ==> pre.tasks[u].prio <= pre.tasks[task_id].prio
-    &&& same_carried(pre, post)
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks.insert(
-        task_id,
-        SpecTask { inflight: true, ..pre.tasks[task_id] },
-    )
-}
-
-/// `EndChunk(t)` (`DeviceStorage.tla`).
-pub open spec fn spec_end_chunk(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
-    task_id: u64,
-) -> bool {
-    &&& pre.ts.alive
-    &&& pre.tasks.contains_key(task_id)
-    &&& pre.tasks[task_id].inflight
-    &&& same_carried(pre, post)
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks.insert(
-        task_id,
-        SpecTask {
-            inflight: false,
-            left: (pre.tasks[task_id].left - 1) as nat,
-            ..pre.tasks[task_id]
-        },
-    )
-}
-
-/// `TsReport(t)` (`DeviceStorage.tla`) enforcing S4 `TaskEnd`.
-pub open spec fn spec_ts_report(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
-    task_id: u64,
-) -> bool {
-    &&& pre.ts.conn && pre.ts.alive
-    &&& pre.tasks.contains_key(task_id)
-    &&& pre.tasks[task_id].st == SpecTaskState::Run
-    &&& !pre.tasks[task_id].inflight
-    &&& same_carried(pre, post)
-    &&& post.ts == pre.ts
-    &&& post.tasks == pre.tasks.insert(
-        task_id,
-        SpecTask { st: SpecTaskState::Done, ..pre.tasks[task_id] },
-    )
-}
-
-/// `Handover` (`DeviceStorage.tla`) enforcing S3 `HandsOver` and `ReservedLive`.
-pub open spec fn spec_handover(
-    pre: DeviceStorageSpec,
-    post: DeviceStorageSpec,
-) -> bool {
-    &&& forall|p: ProcId| #[trigger] pre.procs.contains_key(p) ==> pre.procs[p].shoot != ShootState::Killing
-    &&& forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==>
-        (pre.tasks[t].st == SpecTaskState::Free || pre.tasks[t].st == SpecTaskState::Done)
-    &&& same_carried(pre, post)
-    &&& post.ts == SpecTs { up: false, conn: false, alive: false, res: Map::empty() }
-    &&& post.tasks == pre.tasks
-}
-
-/// Complete next-state relation `Next` matching `DeviceStorage.tla`.
+/// Complete next-state relation `Next` matching the ledger actions of `DeviceStorage.tla`.
 pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
     ||| exists|h: HeadId, d: DeploymentId| spec_head_connect(pre, post, h, d)
     ||| exists|h: HeadId| spec_head_disconnect(pre, post, h)
@@ -2060,12 +1885,6 @@ pub open spec fn spec_next(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> b
             spec_reserve(pre, post, p, g, lim, items)
     ||| exists|g: LocationId, items: Map<ItemId, nat>| spec_ts_reserve(pre, post, g, items)
     ||| spec_ts_reset(pre, post)
-    ||| exists|t: u64, op: Option<ProcId>, oh: Option<HeadId>, reg: Set<(TensorKey, LocationId)>, pr: nat, dl: bool, ch: nat|
-            spec_submit_task(pre, post, t, op, oh, reg, pr, dl, ch)
-    ||| exists|t: u64| spec_start_chunk(pre, post, t)
-    ||| exists|t: u64| spec_end_chunk(pre, post, t)
-    ||| exists|t: u64| spec_ts_report(pre, post, t)
-    ||| spec_handover(pre, post)
     ||| exists|p: ProcId, sto: StorageId, loc: LocationId, b: nat| spec_allocate(pre, post, p, sto, loc, b)
     ||| exists|sto: StorageId, b: nat| spec_allocated(pre, post, sto, b)
     ||| exists|sto: StorageId| spec_unallocate(pre, post, sto)

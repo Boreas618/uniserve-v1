@@ -344,8 +344,9 @@ Return(g) ==
     /\ gstate[g] = "dropped"
     /\ observed[g] \/ "EarlyDrop" \in Hazards
     /\ gstate' = [gstate EXCEPT ![g] = "gone"]
+    /\ names' = [names EXCEPT ![g] = {}]
     /\ leases' = [leases EXCEPT ![g] = {}]
-    /\ UNCHANGED <<mapped, epoch, owned, names, launched, observed, queue, replays, retargeted>>
+    /\ UNCHANGED <<mapped, epoch, owned, launched, observed, queue, replays, retargeted>>
     /\ UNCHANGED <<lcVars, capVars, gateVars>>
 
 GiveBack(r) ==
@@ -633,7 +634,7 @@ GateEnterCapture(t) ==
     /\ EnableGate
     /\ t \in Threads
     /\ tCapDepth[t] < MaxDepth
-    /\ LET badOrder == tPlanDepth[t] > 0 \/ tDrvDepth[t] > 0
+    /\ LET badOrder == tPlanDepth[t] > 0 \/ tDrvDepth[t] > 0 \/ tSubmitActive[t]
        IN /\ ~badOrder \/ "LockOrderInversion" \in Hazards
           /\ (tCapDepth[t] > 0 \/ CpCanEnterA)
           /\ cpActiveA' = IF tCapDepth[t] = 0 THEN cpActiveA + 1 ELSE cpActiveA
@@ -664,7 +665,7 @@ GateEnterPlan(t) ==
     /\ EnableGate
     /\ t \in Threads
     /\ tPlanDepth[t] < MaxDepth
-    /\ LET badOrder == tCapDepth[t] > 0 \/ tDrvDepth[t] > 0
+    /\ LET badOrder == tCapDepth[t] > 0 \/ tDrvDepth[t] > 0 \/ tSubmitActive[t]
        IN /\ ~badOrder \/ "LockOrderInversion" \in Hazards
           /\ (tPlanDepth[t] > 0 \/ CpCanEnterB)
           /\ cpActiveB' = IF tPlanDepth[t] = 0 THEN cpActiveB + 1 ELSE cpActiveB
@@ -720,12 +721,15 @@ GateEnterDriverOp(t) ==
     /\ EnableGate
     /\ t \in Threads
     /\ tDrvDepth[t] < MaxDepth
-    /\ (tDrvDepth[t] > 0 \/ DrCanEnterB)
-    /\ drActiveB' = IF tDrvDepth[t] = 0 THEN drActiveB + 1 ELSE drActiveB
-    /\ tDrvDepth' = [tDrvDepth EXCEPT ![t] = @ + 1]
+    /\ LET badOrder == tSubmitActive[t]
+       IN /\ ~badOrder \/ "LockOrderInversion" \in Hazards
+          /\ (tDrvDepth[t] > 0 \/ DrCanEnterB)
+          /\ drActiveB' = IF tDrvDepth[t] = 0 THEN drActiveB + 1 ELSE drActiveB
+          /\ tDrvDepth' = [tDrvDepth EXCEPT ![t] = @ + 1]
+          /\ lockOrderViolation' = (lockOrderViolation \/ badOrder)
     /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpPreferA,
                    drActiveA, drWaitA, drWaitB, drPreferA,
-                   tCapDepth, tPlanDepth, tSubmitActive, lockOrderViolation>>
+                   tCapDepth, tPlanDepth, tSubmitActive>>
     /\ UNCHANGED <<leaseVars, lcVars, capVars>>
 
 GateExitDriverOp(t) ==
@@ -792,7 +796,7 @@ Addressable(g) == \A n \in names[g] : mapped[n[1]] /\ epoch[n[1]] = n[2]
 
 NoUnmappedUse ==
     /\ \A g \in Graphs : gstate[g] = "live" => Addressable(g)
-    /\ \A i \in 1..Len(queue) : queue[i].kind = "replay" => Addressable(queue[i].g)
+    /\ \A i \in 1..Len(queue) : queue[i].kind = "replay" => (gstate[queue[i].g] # "gone" /\ Addressable(queue[i].g))
 
 RetargetLeaseInherited ==
     \A g \in Graphs : gstate[g] = "live" => {n[1] : n \in names[g]} \subseteq leases[g]
@@ -827,6 +831,7 @@ GateMutualExclusion ==
 LockOrderAcyclic ==
     /\ ~lockOrderViolation
     /\ \A t \in Threads : ~(tCapDepth[t] > 0 /\ tPlanDepth[t] > 0)
+    /\ \A t \in Threads : ~(tSubmitActive[t] /\ tDrvDepth[t] > 0)
 
 Safety ==
     /\ TypeOK

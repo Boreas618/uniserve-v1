@@ -339,39 +339,10 @@ impl SpecStorage {
     }
 }
 
-/// Transfer Server task lifecycle matching `task[t].st` in `DeviceStorage.tla`.
-pub enum SpecTaskState {
-    Free,
-    Run,
-    Lost,
-    Done,
-    Orphan,
-}
-
-/// Transfer Server task record matching `task[t]` in `DeviceStorage.tla`.
-pub ghost struct SpecTask {
-    pub st: SpecTaskState,
-    pub owner_proc: Option<ProcId>,
-    pub owner_head: Option<HeadId>,
-    pub prio: nat,
-    pub regions: Set<(TensorKey, LocationId)>,
-    pub cancel: bool,
-    pub deadline: bool,
-    pub left: nat,
-    pub inflight: bool,
-    pub reaped: bool,
-}
-
-/// Transfer Server process record matching `ts` in `DeviceStorage.tla`.
-pub ghost struct SpecTs {
-    pub up: bool,
-    pub conn: bool,
-    pub alive: bool,
-    pub res: Map<(LocationId, ItemId), nat>,
-}
-
-/// Complete abstract state matching `DeviceStorage.tla` (`dep`, `hconn`, `proc`, `shot`, `ten`,
-/// `sto`, `limits`, `res`, `lost`, `wonly`, `ts`, `task`).
+/// Complete abstract state matching the ledger portion of `DeviceStorage.tla` (`dep`, `hconn`,
+/// `proc`, `shot`, `ten`, `sto`, `limits`, `res`, `lost`, `wonly`, `ts.res`, `room`,
+/// `outsideLimits`, `sessions`). Transfer Server process liveness and task state live in
+/// [`super::transfer_spec::TransferSpec`].
 pub ghost struct DeviceStorageSpec {
     pub heads: Map<HeadId, (DeploymentId, bool)>,
     pub deployments: Map<DeploymentId, SpecDep>,
@@ -381,8 +352,8 @@ pub ghost struct DeviceStorageSpec {
     pub limits: Map<(DeploymentId, LocationId, EpochId), nat>,
     pub lost: Map<Retainer, Map<(LocationId, ItemId), nat>>,
     pub weights_only: Set<(DeploymentId, EpochId)>,
-    pub ts: SpecTs,
-    pub tasks: Map<u64, SpecTask>,
+    /// Positive Transfer Server reservation bytes by `(gpu, item)`.
+    pub ts_res: Map<(LocationId, ItemId), nat>,
     pub gpu_locations: Set<LocationId>,
     /// Each engine's buffer pool session, with the head that opened it and whether it closes.
     pub sessions: Map<SessionId, (HeadId, bool)>,
@@ -394,40 +365,11 @@ pub ghost struct DeviceStorageSpec {
     pub outside_limits: Map<(DeploymentId, LocationId), nat>,
 }
 
-/// The reservation slot id of [`QuotaClass::DeviceRoomOnly`] ([`StorageTag::Sanitizer`]):
-/// counted against the GPU's calibrated whole-device room and its deployment's outside-quota cap,
-/// never against its deployment's quota.
-pub const SANITIZER_ITEM: ItemId = 4;
-
 /// `OutsideItems` in `DeviceStorage.tla`: whether an item lies outside its deployment's quota on
 /// the device (`QuotaClass::DeviceRoomOnly`). A quota counts the items inside it; the device
 /// counts both.
 pub open spec fn item_outside(item: ItemId) -> bool {
     item == SANITIZER_ITEM
-}
-
-/// Projects a process reservation slot id onto its 3-class [`QuotaClass`].
-///
-/// Verus quota inequalities (`QuotaBound` and `DeviceBound`) inspect only whether a slot maps to
-/// [`QuotaClass::DeviceRoomOnly`] (`item_outside`), never diagnostic [`StorageTag`] labels.
-pub fn item_quota_class_exec(item: ItemId) -> (res: QuotaClass)
-    ensures
-        (res == QuotaClass::DeviceRoomOnly) == item_outside(item),
-        res != QuotaClass::ServerRetained,
-{
-    if item == SANITIZER_ITEM {
-        QuotaClass::DeviceRoomOnly
-    } else {
-        QuotaClass::ProcessQuota
-    }
-}
-
-/// [`item_outside`], computed.
-pub fn item_outside_exec(item: ItemId) -> (res: bool)
-    ensures
-        res == item_outside(item),
-{
-    !item_quota_class_exec(item).in_quota()
 }
 
 /// Whether tensor `t` names `p` as its writer, a standby or a process that wrote it.
@@ -750,8 +692,8 @@ impl DeviceStorageSpec {
 
     /// Active TS reservation slots with strictly positive bytes on `g`.
     pub open spec fn ts_key_slots(self, g: LocationId) -> Set<(LocationId, ItemId)> {
-        self.ts.res.dom()
-            .filter(|slot: (LocationId, ItemId)| slot.0 == g && self.ts.res[slot] > 0)
+        self.ts_res.dom()
+            .filter(|slot: (LocationId, ItemId)| slot.0 == g && self.ts_res[slot] > 0)
     }
 
     /// Active TS reservation items with strictly positive bytes on `g`.
@@ -761,7 +703,7 @@ impl DeviceStorageSpec {
 
     /// Total Transfer Server reservation bytes on `g`.
     pub open spec fn ts_bytes(self, g: LocationId) -> nat {
-        set_sum(self.ts_keys(g), |item: ItemId| self.ts.res[(g, item)])
+        set_sum(self.ts_keys(g), |item: ItemId| self.ts_res[(g, item)])
     }
 
     /// Total quota usage for `(d, g)` matching `Usage(d, g)` in `DeviceStorage.tla`.
@@ -809,20 +751,8 @@ impl DeviceStorageSpec {
                 ==> self.usage(d, g) <= self.limits[(d, g, e)]
     }
 
-    /// `Copying(t)` in `DeviceStorage.tla`.
-    pub open spec fn task_copying(self, t: u64) -> bool {
-        self.tasks.contains_key(t)
-        && (self.tasks[t].st == SpecTaskState::Run
-            || (self.tasks[t].st == SpecTaskState::Lost && !self.tasks[t].reaped))
-    }
-
-    /// `Queued(t)` in `DeviceStorage.tla`.
-    pub open spec fn task_queued(self, t: u64) -> bool {
-        self.task_copying(t) && !self.tasks[t].cancel && self.tasks[t].left > 0
-    }
-
     // -----------------------------------------------------------------------
-    // Safety properties S1–S6 (`StorageSafety.tla`) and `IndInv`
+    // Safety properties S1–S5 (`StorageSafety.tla`) and `IndInv`
     // -----------------------------------------------------------------------
 
     /// S1 Quota (`QuotaBound` in `StorageSafety.tla`).
@@ -885,22 +815,14 @@ impl DeviceStorageSpec {
                         ==> p1 == p2
     }
 
-    /// S3 Live reservations (`ReservedLive` in `StorageSafety.tla`).
+    /// S3 Live reservations (`ReservedLive` in `StorageSafety.tla`, worker side; Transfer Server
+    /// reservation liveness lives in [`super::transfer_spec::TransferSpec::ts_reserved_live`]).
     pub open spec fn reserved_live(self) -> bool {
-        &&& forall|slot: (LocationId, ItemId)|
-            #[trigger] self.ts.res.contains_key(slot) && self.ts.res[slot] > 0 ==> self.ts.conn
-        &&& forall|p: ProcId, slot: (LocationId, ItemId)|
+        forall|p: ProcId, slot: (LocationId, ItemId)|
             #[trigger] self.procs.contains_key(p)
             && #[trigger] self.procs[p].reservations.contains_key(slot)
             && self.procs[p].reservations[slot] > 0
                 ==> self.procs[p].lifecycle == ProcLifecycle::Connected
-    }
-
-    /// S4 Task end (`TaskEnd` in `StorageSafety.tla`).
-    pub open spec fn task_end(self) -> bool {
-        forall|t: u64|
-            #[trigger] self.tasks.contains_key(t) && self.tasks[t].st == SpecTaskState::Done
-                ==> !self.tasks[t].inflight
     }
 
     /// `ProcInv` in `StorageInductive.tla`.
@@ -944,19 +866,6 @@ impl DeviceStorageSpec {
                 #[trigger] self.tensors.contains_key(id) && self.tensors[id].storage == s
     }
 
-    /// `TaskInv` in `StorageInductive.tla`.
-    pub open spec fn task_inv(self) -> bool {
-        &&& (!self.ts.up ==> !self.ts.alive)
-        &&& (!self.ts.alive ==> forall|t: u64| #[trigger] self.tasks.contains_key(t) ==> !self.tasks[t].inflight)
-        &&& forall|t: u64| #[trigger] self.tasks.contains_key(t) ==> {
-            let tk = self.tasks[t];
-            &&& (tk.st == SpecTaskState::Run ==> !tk.reaped)
-            &&& ((tk.st == SpecTaskState::Free || tk.st == SpecTaskState::Done
-                || tk.st == SpecTaskState::Orphan || tk.reaped) ==> !tk.inflight)
-            &&& (tk.inflight ==> tk.left > 0)
-        }
-    }
-
     /// Deployment & quota invariant + D4 (`published <= epochs` and `epochs` disjoint from
     /// `discarded`, so no active or published epoch is ever marked discarded).
     pub open spec fn dep_and_quota_inv(self) -> bool {
@@ -970,8 +879,8 @@ impl DeviceStorageSpec {
             forall|slot: (LocationId, ItemId)|
                 #[trigger] self.lost[r].contains_key(slot) ==> self.lost[r][slot] > 0
         }
-        &&& forall|slot: (LocationId, ItemId)| #[trigger] self.ts.res.contains_key(slot) ==>
-            self.ts.res[slot] > 0
+        &&& forall|slot: (LocationId, ItemId)| #[trigger] self.ts_res.contains_key(slot) ==>
+            self.ts_res[slot] > 0
         &&& forall|g: LocationId| #[trigger] self.device_room.contains_key(g) ==> self.gpu_locations.contains(g)
         &&& Self::outside_limits_map_inv(self.outside_limits, self.gpu_locations)
     }
@@ -981,7 +890,6 @@ impl DeviceStorageSpec {
         &&& self.dep_and_quota_inv()
         &&& self.proc_inv()
         &&& self.tensor_inv()
-        &&& self.task_inv()
         &&& self.reserved_live()
         &&& self.quota_bound()
         &&& self.device_bound()
@@ -1033,18 +941,11 @@ pub open spec fn spec_scoped_step(pre: DeviceStorageSpec, post: DeviceStorageSpe
         pre.procs.contains_key(p) && post.procs.contains_key(p)
         && map_slot_bytes(post.procs[p].reservations, slot) > map_slot_bytes(pre.procs[p].reservations, slot)
             ==> pre.is_current(p)
-    &&& forall|t: u64| post.tasks.contains_key(t)
-        && (!pre.tasks.contains_key(t) || pre.tasks[t].st == SpecTaskState::Free)
-        && post.tasks[t].st == SpecTaskState::Run
-            ==> match post.tasks[t].owner_proc {
-                Some(p) => pre.is_current(p),
-                None => true,
-            }
 }
 
-/// S3 `HandsOver` in `StorageSafety.tla`: handover/TS-reset preserves all carried state.
+/// S3 `HandsOver` in `StorageSafety.tla`: Transfer Server reset preserves all carried state.
 pub open spec fn spec_hands_over_step(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
-    (spec_handover(pre, post) || spec_ts_reset(pre, post)) ==> same_carried(pre, post)
+    spec_ts_reset(pre, post) ==> same_carried(pre, post)
 }
 
 /// S5 `RetiredStep` in `StorageSafety.tla`: retiring an epoch drops all its tensor retainers.
@@ -1056,15 +957,6 @@ pub open spec fn spec_retired_step(pre: DeviceStorageSpec, post: DeviceStorageSp
             forall|id: (TensorKey, LocationId), r: Retainer|
                 post.tensors.contains_key(id) && #[trigger] post.tensors[id].retainers.contains(r)
                     ==> !(r.0 == d && r.2 == e)
-}
-
-/// S6 `PriorityStep` in `StorageSafety.tla`: only a highest-priority queued task starts a chunk.
-pub open spec fn spec_priority_order_step(pre: DeviceStorageSpec, post: DeviceStorageSpec) -> bool {
-    forall|t: u64|
-        post.tasks.contains_key(t)
-        && !(pre.tasks.contains_key(t) && pre.tasks[t].inflight)
-        && post.tasks[t].inflight ==>
-            forall|u: u64| pre.task_queued(u) ==> pre.tasks[u].prio <= pre.tasks[t].prio
 }
 
 /// `SessionScoped` in `StorageSafety.tla`: a session opens only for a head connected before the

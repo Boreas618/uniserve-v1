@@ -78,7 +78,7 @@
 //! let mut scheduler = Scheduler::new(1, budget, 2);
 //! scheduler.take(Input::Demand { request: 1, pending: 1 });
 //! Brand::new(|own| {
-//!     let (group, _) = own.lend(vec![0_u32]).split().remove(0);
+//!     let (group, _) = own.lease(vec![0_u32]).split().remove(0);
 //!     scheduler.dispatch(|_requests, _groups| vec![(group, Vec::new())]);
 //! });
 //! ```
@@ -169,18 +169,11 @@
 //! assert_eq!(scheduler.refusals(), 0);
 //! ```
 //!
-//! A base that forms a step call by call, and must refuse a call before it changes anything of its
-//! own, asks [`Scheduler::accepts`] of each call beside the calls it accepted so far, held in a
-//! [`Proposal`] with their totals and the requests they name. The answer is the step's decision of
-//! the step with the call added, relative to the calls before it (verified as
-//! `Scheduler::spec_accepted`), in time independent of the step's size and logarithmic in the
-//! requests the scheduler holds; the step itself still reaches the scheduler only through
-//! [`Scheduler::dispatch`].
-//!
-//! The executor (`scheduler/executor.rs`) runs the group job/stamp/completed-word protocol of
-//! `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool) as its parties: [`Sequencer`],
-//! one [`Rank`] per rank, [`merge`] and the [`Word`], each where it runs on the serving path, and
-//! their ghost composition [`Group`].
+//! The executor (`crate::executor`) runs the group job/stamp/completed-word protocol of
+//! `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool) as its parties:
+//! [`crate::executor::Sequencer`], one [`crate::executor::Rank`] per rank,
+//! [`crate::executor::merge`] and [`crate::executor::Word`], each where it runs on the serving
+//! path, and their ghost composition [`crate::executor::Group`].
 //!
 //! [`Scheduler`] and the executor are verified in place by Verus against 1-to-1 TLA+ action
 //! specifications (`Scheduler.tla` and `KvExecutor.tla` in `tools/verification/scheduler/model/`)
@@ -199,15 +192,11 @@ use crate::fault::{Fault, GroupId, RequestId};
 use crate::machine::Machine;
 
 mod check;
-mod executor;
 mod handlers;
 mod launch;
 mod observers;
-mod proposal;
 mod safety;
 
-pub use executor::*;
-pub use proposal::{Proposal, Refusal};
 // Globs: the specification items are erased outside Verus.
 pub use safety::*;
 #[cfg(verus_keep_ghost)]
@@ -216,7 +205,7 @@ use {check::*, handlers::*, launch::*};
 verus! {
 
 // ---------------------------------------------------------------------------
-// Fast, zero-allocation (for N <= 256) verified index bitset
+// Compact verified bitset (`Vec<u64>`, 1 bit per index)
 // ---------------------------------------------------------------------------
 
 /// Bit predicate for one `u64` word.
@@ -266,23 +255,19 @@ proof fn lemma_bit_set(word: u64, bit: u64)
     };
 }
 
-/// Compact O(1) index set over `0..len`: stack-only 256-bit mask for `len <= 256` (zero heap
-/// allocations on the hot scheduling path), overflowing cleanly to `Vec<bool>` beyond 256.
+/// Compact O(1) verified index bitset over `0..len`, stored as packed `u64` words (1 bit per
+/// index, zero allocation when `len == 0`).
 struct IndexSet {
-    w0: u64,
-    w1: u64,
-    w2: u64,
-    w3: u64,
-    extra: Vec<bool>,
+    words: Vec<u64>,
     _len: Ghost<usize>,
 }
 
 impl IndexSet {
     closed spec fn wf(&self) -> bool {
-        if self._len@ <= 256 {
-            self.extra@.len() == 0
+        self.words@.len() == if self._len@ == 0 {
+            0int
         } else {
-            self.extra@.len() == self._len@ - 256
+            ((self._len@ as int - 1) / 64) + 1
         }
     }
 
@@ -292,19 +277,9 @@ impl IndexSet {
 
     #[verifier::opaque]
     closed spec fn has(&self, idx: int) -> bool {
-        if 0 <= idx < 64 {
-            bit_is_set(self.w0, idx)
-        } else if 64 <= idx < 128 {
-            bit_is_set(self.w1, idx - 64)
-        } else if 128 <= idx < 192 {
-            bit_is_set(self.w2, idx - 128)
-        } else if 192 <= idx < 256 {
-            bit_is_set(self.w3, idx - 192)
-        } else if 256 <= idx < self._len@ as int {
-            self.extra@[idx - 256]
-        } else {
-            false
-        }
+        0 <= idx < self._len@ as int
+            && (idx / 64) < self.words@.len()
+            && bit_is_set(self.words@[idx / 64], idx % 64)
     }
 
     fn new(len: usize) -> (res: Self)
@@ -313,29 +288,21 @@ impl IndexSet {
             res.len_spec() == len as int,
             forall|i: int| 0 <= i < len as int ==> !(#[trigger] res.has(i)),
     {
-        let mut extra: Vec<bool> = Vec::new();
-        if len > 256 {
-            let need = len - 256;
-            extra.reserve(need);
-            let mut k: usize = 0;
-            while k < need
-                invariant
-                    k <= need,
-                    need == len - 256,
-                    extra@.len() == k,
-                    forall|j: int| 0 <= j < k ==> !extra@[j],
-                decreases need - k,
-            {
-                extra.push(false);
-                k += 1;
-            }
+        let word_count = if len == 0 { 0 } else { (len - 1) / 64 + 1 };
+        let mut words: Vec<u64> = Vec::with_capacity(word_count);
+        let mut k: usize = 0;
+        while k < word_count
+            invariant
+                k <= word_count,
+                words@.len() == k,
+                forall|w: int| 0 <= w < k ==> words@[w] == 0u64,
+            decreases word_count - k,
+        {
+            words.push(0u64);
+            k += 1;
         }
         let res = Self {
-            w0: 0,
-            w1: 0,
-            w2: 0,
-            w3: 0,
-            extra,
+            words,
             _len: Ghost(len),
         };
         proof {
@@ -355,25 +322,13 @@ impl IndexSet {
         proof {
             reveal(IndexSet::has);
         }
-        if idx < 64 {
-            let b = idx as u64;
-            proof { lemma_bit_test(self.w0, b); }
-            (self.w0 & (1u64 << b)) != 0u64
-        } else if idx < 128 {
-            let b = (idx - 64) as u64;
-            proof { lemma_bit_test(self.w1, b); }
-            (self.w1 & (1u64 << b)) != 0u64
-        } else if idx < 192 {
-            let b = (idx - 128) as u64;
-            proof { lemma_bit_test(self.w2, b); }
-            (self.w2 & (1u64 << b)) != 0u64
-        } else if idx < 256 {
-            let b = (idx - 192) as u64;
-            proof { lemma_bit_test(self.w3, b); }
-            (self.w3 & (1u64 << b)) != 0u64
-        } else {
-            self.extra[idx - 256]
+        let word = idx / 64;
+        let bit = (idx % 64) as u64;
+        let w = self.words[word];
+        proof {
+            lemma_bit_test(w, bit);
         }
+        (w & (1u64 << bit)) != 0u64
     }
 
     /// Inserts `idx` and returns `true` iff it was not already present.
@@ -392,54 +347,21 @@ impl IndexSet {
         proof {
             reveal(IndexSet::has);
         }
-        if idx < 64 {
-            let b = idx as u64;
-            let mask = 1u64 << b;
-            proof { lemma_bit_test(self.w0, b); }
-            if (self.w0 & mask) != 0u64 {
-                return false;
-            }
-            proof { lemma_bit_set(self.w0, b); }
-            self.w0 = self.w0 | mask;
-            true
-        } else if idx < 128 {
-            let b = (idx - 64) as u64;
-            let mask = 1u64 << b;
-            proof { lemma_bit_test(self.w1, b); }
-            if (self.w1 & mask) != 0u64 {
-                return false;
-            }
-            proof { lemma_bit_set(self.w1, b); }
-            self.w1 = self.w1 | mask;
-            true
-        } else if idx < 192 {
-            let b = (idx - 128) as u64;
-            let mask = 1u64 << b;
-            proof { lemma_bit_test(self.w2, b); }
-            if (self.w2 & mask) != 0u64 {
-                return false;
-            }
-            proof { lemma_bit_set(self.w2, b); }
-            self.w2 = self.w2 | mask;
-            true
-        } else if idx < 256 {
-            let b = (idx - 192) as u64;
-            let mask = 1u64 << b;
-            proof { lemma_bit_test(self.w3, b); }
-            if (self.w3 & mask) != 0u64 {
-                return false;
-            }
-            proof { lemma_bit_set(self.w3, b); }
-            self.w3 = self.w3 | mask;
-            true
-        } else {
-            let off = idx - 256;
-            if self.extra[off] {
-                return false;
-            }
-            self.extra.set(off, true);
-            true
+        let word = idx / 64;
+        let bit = (idx % 64) as u64;
+        let mask = 1u64 << bit;
+        let w = self.words[word];
+        proof {
+            lemma_bit_test(w, bit);
         }
+        if (w & mask) != 0u64 {
+            return false;
+        }
+        proof {
+            lemma_bit_set(w, bit);
+        }
+        self.words.set(word, w | mask);
+        true
     }
 }
 
@@ -1884,20 +1806,6 @@ impl Scheduler {
         self.apply(batches);
     }
 
-    /// Whether the scheduler accepts the answer `decide` gives to the step's decision, changing
-    /// nothing: what [`Scheduler::dispatch`] would refuse, it returns as the fault.
-    ///
-    /// # Errors
-    ///
-    /// The first fault of the answer, in the order it lists its work.
-    pub fn dry_run<F>(&self, decide: F) -> Result<(), Fault>
-    where
-        F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
-    {
-        let batches = self.answered(decide);
-        self.check(&batches)
-    }
-
     /// The candidates of the step's decision, each ascending: the ready requests (stated positions
     /// waiting, a step to spare in their window, room on the group their next step may run on)
     /// and the groups with room for a batch. Which of them compute, and how much, is the
@@ -1912,48 +1820,28 @@ impl Scheduler {
     }
 
     /// The batches `decide` answers the step's decision with, each pick read back as the request
-    /// or group it names.
+    /// or group it names without cloning the candidate vectors.
     pub(crate) fn answered<F>(&self, decide: F) -> Vec<Batch>
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
         let (requests, groups) = self.runnable();
-        // When every group has room, group pick index `i` is `i as GroupId` directly; otherwise
-        // map pick indices back through `self.running` without cloning `groups`.
-        let all_groups_free = groups.len() == self.running.len();
-
         Brand::new(|brand| {
-            let answer = decide(brand.lease(requests.clone()), brand.lease(groups));
+            let answer = decide(
+                brand.lease_from_slice(&requests),
+                brand.lease_from_slice(&groups),
+            );
             answer
                 .into_iter()
-                .map(|(group, work)| {
-                    let g_idx = brand.integer(group);
-                    let group = if all_groups_free {
-                        g_idx as GroupId
-                    } else {
-                        let mut free_seen = 0usize;
-                        let mut found = 0 as GroupId;
-                        for (g, &cnt) in self.running.iter().enumerate() {
-                            if cnt < self.budget.queue_depth {
-                                if free_seen == g_idx {
-                                    found = g as GroupId;
-                                    break;
-                                }
-                                free_seen += 1;
-                            }
-                        }
-                        found
-                    };
-                    Batch {
-                        group,
-                        work: work
-                            .into_iter()
-                            .map(|(request, tokens)| Work {
-                                request: requests[brand.integer(request)],
-                                tokens: tokens.get(),
-                            })
-                            .collect(),
-                    }
+                .map(|(group, work)| Batch {
+                    group: groups[brand.integer(group)],
+                    work: work
+                        .into_iter()
+                        .map(|(request, tokens)| Work {
+                            request: requests[brand.integer(request)],
+                            tokens: tokens.get(),
+                        })
+                        .collect(),
                 })
                 .collect()
         })

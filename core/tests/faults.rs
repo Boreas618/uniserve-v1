@@ -17,17 +17,16 @@ use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity,
     Put, Refusal, TensorAccess,
 };
+use hlse_core::executor::{Rank, Sequencer, Word, merge};
 use hlse_core::fault::{GroupId, RequestId};
 use hlse_core::handles::{Access, Extent, Handles};
 use hlse_core::ledger::Term;
 use hlse_core::registry::{Binding, Registry};
 use hlse_core::requests::{Input as ReqInput, Requests, Stop};
-use hlse_core::scheduler::{
-    Budget, Input as SchedInput, Output as SchedOutput, Rank, Scheduler, Sequencer, Word, merge,
-};
+use hlse_core::scheduler::{Budget, Input as SchedInput, Output as SchedOutput, Scheduler};
 use hlse_core::serving::{
     Arrival, End, Event, Input as ServInput, Launch as ServLaunch, Output as ServOutput,
-    RowOutcome, Serving,
+    RowOutcome, Serving, ServingConfig,
 };
 use hlse_core::{Fault, Key, Machine};
 
@@ -98,8 +97,9 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
 
     // What no type states is refused whole: more tokens than the model stated, more than the
     // budget.
+    type BatchPlan<'a> = &'a [(GroupId, &'a [(RequestId, u32)])];
     let mut tight = two_requests(4);
-    let refused: [(&mut Scheduler, &[(GroupId, &[(RequestId, u32)])], Fault); 2] = [
+    let refused: [(&mut Scheduler, BatchPlan<'_>, Fault); 2] = [
         (
             &mut sched,
             &[(0, &[(1, 4)])],
@@ -525,16 +525,16 @@ fn serving(stall: u32) -> Serving {
         queue_depth: 2,
         call_window: 2,
     };
-    Serving::try_new(
-        1,
+    Serving::try_new(ServingConfig {
+        groups: 1,
         budget,
         stall,
-        4,
-        64,
-        16,
-        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-        Vec::new(),
-    )
+        block_size: 4,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        snapshots: Vec::new(),
+    })
     .unwrap()
 }
 

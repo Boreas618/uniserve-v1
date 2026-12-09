@@ -47,8 +47,6 @@ pub enum GraphState {
     Live,
     /// Evicted/superseded; waiting for its stream observation point before returning leases.
     Dropped,
-    /// Observation point passed and all range leases returned.
-    Gone,
 }
 
 /// Mapping state of one directly addressed range.
@@ -306,7 +304,6 @@ impl GraphLifecycle {
                     GraphState::Live => self.graph_leases.dom_spec().contains((gid, r)),
                     GraphState::Dropped => !self.graphs.map_view()[gid].observed
                         ==> self.graph_leases.dom_spec().contains((gid, r)),
-                    GraphState::Gone => true,
                 }
             )
         // Every leased range is currently mapped and matches any named epoch of that graph.
@@ -1005,13 +1002,19 @@ impl GraphLifecycle {
     }
 
     /// Returns all range leases held by dropped graph `gid` once its observation point passed
-    /// (`Return` in `GraphLease.tla`).
+    /// (`Return` in `GraphLease.tla`), reclaiming its `graphs` and `graph_names` entries so
+    /// retired handles cannot accumulate unboundedly.
     pub fn return_leases(&mut self, gid: GraphId) -> (res: Result<(), LifecycleError>)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             final(self).outputs == old(self).outputs,
+            res.is_ok() ==> {
+                &&& !final(self).graphs.dom_spec().contains(gid)
+                &&& forall|r: RangeId| !final(self).graph_names.dom_spec().contains((gid, r))
+                &&& forall|r: RangeId| !final(self).graph_leases.dom_spec().contains((gid, r))
+            },
     {
         let Some(rec) = self.graphs.get(&gid) else {
             return Err(LifecycleError::GraphNotDropped);
@@ -1023,47 +1026,185 @@ impl GraphLifecycle {
         if !rec.observed {
             return Err(LifecycleError::GraphPointUnobserved);
         }
-        let _ = self.graphs.insert(
-            gid,
-            GraphRecord {
-                state: GraphState::Gone,
-                launched: rec.launched,
-                observed: true,
-            },
-        );
+
+        // Remove all `(gid, r)` entries from `graph_names` while `gid` is still in `graphs`.
+        let mut rem_names: Vec<(GraphId, RangeId)> = Vec::new();
+        let nn = self.graph_names.len();
+        let mut ni: usize = 0;
+        while ni < nn
+            invariant
+                self.inv(),
+                self.outputs == old(self).outputs,
+                self.graphs.dom_spec().contains(gid),
+                self.graphs.map_view()[gid].state == GraphState::Dropped,
+                self.graphs.map_view()[gid].observed,
+                nn == self.graph_names.keys_spec().len(),
+                0 <= ni <= nn,
+                forall|j: int| 0 <= j < rem_names@.len() ==> rem_names@[j].0 == gid,
+                forall|j: int|
+                    0 <= j < ni && (#[trigger] self.graph_names.keys_spec()[j]).0 == gid
+                        ==> rem_names@.contains(self.graph_names.keys_spec()[j]),
+            decreases nn - ni,
+        {
+            let k = *self.graph_names.key_at(ni);
+            if k.0 == gid {
+                let ghost prev = rem_names@;
+                rem_names.push(k);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < ni && (#[trigger] self.graph_names.keys_spec()[j]).0 == gid
+                        implies rem_names@.contains(self.graph_names.keys_spec()[j]) by {
+                        let x = self.graph_names.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev.len() && prev[m] == x;
+                        assert(rem_names@[m] == x);
+                    };
+                    assert(rem_names@[prev.len() as int] == k);
+                }
+            }
+            ni = ni + 1;
+        }
+        proof {
+            assert forall|r: RangeId|
+                self.graph_names.dom_spec().contains((gid, r))
+                implies rem_names@.contains((gid, r)) by {
+                let idx = choose|j: int|
+                    0 <= j < self.graph_names.keys_spec().len()
+                        && self.graph_names.keys_spec()[j] == (gid, r);
+                assert(self.graph_names.keys_spec()[idx].0 == gid);
+            };
+        }
+        let mut rni: usize = 0;
+        while rni < rem_names.len()
+            invariant
+                self.inv(),
+                self.outputs == old(self).outputs,
+                self.graphs.dom_spec().contains(gid),
+                self.graphs.map_view()[gid].state == GraphState::Dropped,
+                self.graphs.map_view()[gid].observed,
+                0 <= rni <= rem_names@.len(),
+                forall|j: int| 0 <= j < rem_names@.len() ==> rem_names@[j].0 == gid,
+                forall|r: RangeId|
+                    self.graph_names.dom_spec().contains((gid, r))
+                        ==> rem_names@.contains((gid, r)),
+                forall|j: int|
+                    0 <= j < rni ==> !self.graph_names.dom_spec().contains(#[trigger] rem_names@[j]),
+            decreases rem_names@.len() - rni,
+        {
+            let k = rem_names[rni];
+            let _ = self.graph_names.remove(&k);
+            rni = rni + 1;
+        }
+        proof {
+            assert forall|r: RangeId| !self.graph_names.dom_spec().contains((gid, r)) by {
+                if self.graph_names.dom_spec().contains((gid, r)) {
+                    assert(rem_names@.contains((gid, r)));
+                    let j = choose|j: int| 0 <= j < rem_names@.len() && rem_names@[j] == (gid, r);
+                    assert(!self.graph_names.dom_spec().contains(rem_names@[j]));
+                }
+            };
+        }
+
+        // Remove all `(gid, r)` range leases held by `gid`.
         let mut rem: Vec<(GraphId, RangeId)> = Vec::new();
         let n = self.graph_leases.len();
         let mut i: usize = 0;
         while i < n
             invariant
                 self.inv(),
+                self.outputs == old(self).outputs,
                 self.graphs.dom_spec().contains(gid),
-                self.graphs.map_view()[gid].state == GraphState::Gone,
+                self.graphs.map_view()[gid].state == GraphState::Dropped,
+                self.graphs.map_view()[gid].observed,
+                forall|r: RangeId| !self.graph_names.dom_spec().contains((gid, r)),
                 n == self.graph_leases.keys_spec().len(),
                 0 <= i <= n,
                 forall|j: int| 0 <= j < rem@.len() ==> rem@[j].0 == gid,
+                forall|j: int|
+                    0 <= j < i && (#[trigger] self.graph_leases.keys_spec()[j]).0 == gid
+                        ==> rem@.contains(self.graph_leases.keys_spec()[j]),
             decreases n - i,
         {
             let k = *self.graph_leases.key_at(i);
             if k.0 == gid {
+                let ghost prev = rem@;
                 rem.push(k);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < i && (#[trigger] self.graph_leases.keys_spec()[j]).0 == gid
+                        implies rem@.contains(self.graph_leases.keys_spec()[j]) by {
+                        let x = self.graph_leases.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev.len() && prev[m] == x;
+                        assert(rem@[m] == x);
+                    };
+                    assert(rem@[prev.len() as int] == k);
+                }
             }
             i = i + 1;
+        }
+        proof {
+            assert forall|r: RangeId|
+                self.graph_leases.dom_spec().contains((gid, r))
+                implies rem@.contains((gid, r)) by {
+                let idx = choose|j: int|
+                    0 <= j < self.graph_leases.keys_spec().len()
+                        && self.graph_leases.keys_spec()[j] == (gid, r);
+                assert(self.graph_leases.keys_spec()[idx].0 == gid);
+            };
         }
         let mut ri: usize = 0;
         while ri < rem.len()
             invariant
                 self.inv(),
+                self.outputs == old(self).outputs,
                 self.graphs.dom_spec().contains(gid),
-                self.graphs.map_view()[gid].state == GraphState::Gone,
+                self.graphs.map_view()[gid].state == GraphState::Dropped,
+                self.graphs.map_view()[gid].observed,
+                forall|r: RangeId| !self.graph_names.dom_spec().contains((gid, r)),
                 0 <= ri <= rem@.len(),
                 forall|j: int| 0 <= j < rem@.len() ==> rem@[j].0 == gid,
+                forall|r: RangeId|
+                    self.graph_leases.dom_spec().contains((gid, r)) ==> rem@.contains((gid, r)),
+                forall|j: int|
+                    0 <= j < ri ==> !self.graph_leases.dom_spec().contains(#[trigger] rem@[j]),
             decreases rem@.len() - ri,
         {
             let k = rem[ri];
             let _ = self.graph_leases.remove(&k);
             ri = ri + 1;
         }
+        proof {
+            assert forall|r: RangeId| !self.graph_leases.dom_spec().contains((gid, r)) by {
+                if self.graph_leases.dom_spec().contains((gid, r)) {
+                    assert(rem@.contains((gid, r)));
+                    let j = choose|j: int| 0 <= j < rem@.len() && rem@[j] == (gid, r);
+                    assert(!self.graph_leases.dom_spec().contains(rem@[j]));
+                }
+            };
+            // Because `gid` is `Dropped` and `observed`, neither `active` nor `stream_queue`
+            // can reference `gid`, so removing it from `graphs` preserves all invariants.
+            assert forall|b: BucketId, g: GenId|
+                self.active.dom_spec().contains((b, g))
+                implies self.active.map_view()[(b, g)] != gid by {
+                let ag = self.active.map_view()[(b, g)];
+                assert(self.graphs.map_view()[ag].state == GraphState::Live);
+            };
+            assert forall|q: int|
+                0 <= q < self.stream_queue@.len()
+                implies self.stream_queue@[q].graph != gid by {
+                let it = self.stream_queue@[q];
+                if it.graph == gid {
+                    if it.kind == StreamItemKind::Replay {
+                        assert(self.graphs.map_view()[gid].state == GraphState::Live
+                            || (self.graphs.map_view()[gid].state == GraphState::Dropped
+                                && !self.graphs.map_view()[gid].observed));
+                    } else {
+                        assert(self.graphs.map_view()[gid].state == GraphState::Dropped
+                            && !self.graphs.map_view()[gid].observed);
+                    }
+                }
+            };
+        }
+        let _ = self.graphs.remove(&gid);
         Ok(())
     }
 
@@ -2222,11 +2363,16 @@ impl GraphLifecycle {
             LifecycleInput::Launch { .. } | LifecycleInput::LaunchGraph { .. } => {
                 matches!(out, LifecycleOutput::Launched(_) | LifecycleOutput::Refused(_))
             }
-            LifecycleInput::DropGraph { .. }
-            | LifecycleInput::PassStream
-            | LifecycleInput::ReturnLeases { .. } => {
+            LifecycleInput::DropGraph { .. } | LifecycleInput::PassStream => {
                 matches!(out, LifecycleOutput::Ok | LifecycleOutput::Refused(_))
             }
+            LifecycleInput::ReturnLeases { graph } => match out {
+                LifecycleOutput::Ok => !post.graphs.dom_spec().contains(graph)
+                    && (forall|r: RangeId| !post.graph_names.dom_spec().contains((graph, r)))
+                    && (forall|r: RangeId| !post.graph_leases.dom_spec().contains((graph, r))),
+                LifecycleOutput::Refused(_) => true,
+                _ => false,
+            },
         }
     }
 

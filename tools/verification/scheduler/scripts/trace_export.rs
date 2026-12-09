@@ -1,4 +1,4 @@
-use hlse_core::scheduler::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
+use hlse_core::executor::{BatchSeq, Position, Rank, Sequencer, Unit, Word, merge};
 
 fn json_batches(batches: &[Batch]) -> String {
     let items: Vec<String> = batches

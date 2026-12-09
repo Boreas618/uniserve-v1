@@ -157,7 +157,12 @@ impl Scheduler {
                 } else {
                     let next_idle = r.idle.saturating_add(1);
                     self.set_record(i, Request { pending: r.pending, group: r.group, in_flight: r.in_flight, idle: next_idle });
-                    if next_idle > self.stall && stalled.is_none() {
+                    let pick_stalled = match stalled {
+                        None => true,
+                        Some(Fault::Stalled { request: cur, .. }) => id < cur,
+                        Some(_) => false,
+                    };
+                    if next_idle > self.stall && pick_stalled {
                         stalled = Some(Fault::Stalled {
                             request: id,
                             steps: next_idle,
@@ -213,8 +218,8 @@ impl Scheduler {
     /// Holds a step's answer to the facts no type states: a request with steps in flight
     /// computes on the group computing them (`Pinned`), no request computes more tokens than it
     /// has waiting (`BeyondPending`), and the step stays within its budget (`BeyondBudget`). The
-    /// answer's form is a decision's ([`Self::spec_batches_formed`]). On success, the set of
-    /// requests the answer gives tokens. Zero heap allocations when `requests <= 256`.
+    /// answer's form is a decision's ([`Self::spec_batches_formed`]). On success, returns the set
+    /// of requests the answer gives tokens in a packed `u64` bitset.
     pub(super) fn check_and_mark(&self, batches: &[Batch]) -> (res: Result<IndexSet, Fault>)
         requires
             self.inv(),

@@ -194,7 +194,9 @@ fn restore_reproduces_the_handed_over_machine() {
     let _ = drain(&mut machine);
 
     let handover = hand_over(&mut machine);
-    let (mut resumed, adopted) = Connections::restore(machine.snapshot(&handover));
+    let (mut resumed, adopted) =
+        Connections::restore(machine.snapshot(&handover).expect("active handover"))
+            .expect("valid snapshot");
     assert_eq!(adopted.exec_count(), handover.exec_count());
     assert!(resumed.execing());
     assert_eq!(resumed.listeners(), machine.listeners());
@@ -423,7 +425,9 @@ fn c5_small_reads_hand_each_byte_once() {
     let Some(Output::Handover(handover)) = drain(&mut machine).pop() else {
         panic!("an exec's start is answered with a handover");
     };
-    let (mut next, adopted) = Connections::restore(machine.snapshot(&handover));
+    let (mut next, adopted) =
+        Connections::restore(machine.snapshot(&handover).expect("active handover"))
+            .expect("valid snapshot");
     next.take(adopted.finished());
     let _ = drain(&mut next);
     assert_eq!(next.peek_off(4), 0);
@@ -531,8 +535,8 @@ fn c3_daemon_exec_preserves_listeners_connections_and_buffers() {
     assert_eq!(machine.rx_buf(42), b"POST /v1/chat/completions");
 
     // Snapshot and restore in the new daemon image.
-    let snapshot = machine.snapshot(&handover);
-    let (mut resumed, adopted) = Connections::restore(snapshot);
+    let snapshot = machine.snapshot(&handover).expect("active handover");
+    let (mut resumed, adopted) = Connections::restore(snapshot).expect("valid snapshot");
     assert!(resumed.execing());
     resumed.take(adopted.finished());
     assert_eq!(
@@ -673,9 +677,14 @@ fn c1_c2_c3_properties_and_deterministic_replay() {
             connection: 1,
             len: 6,
         },
+        recorded::need_more(1, 0),
         Input::StopIntake,
         Input::DaemonExecStart,
         recorded::exec_finish(1),
+        Input::AcceptStart {
+            connection: 1,
+            len: 6,
+        },
         recorded::commit(1, 0, 4),
         Input::Read {
             connection: 1,
@@ -894,7 +903,7 @@ fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
 
     // Snapshot during live traffic holds only connection 1 and its 16-byte unread tail.
     let handover = hand_over(&mut machine);
-    let snap_live = machine.snapshot(&handover);
+    let snap_live = machine.snapshot(&handover).expect("active handover");
     assert_eq!(snap_live.connections.len(), 1);
     assert_eq!(snap_live.connections[&1].rx_buf.len(), 16);
     assert_eq!(snap_live.connections[&1].tx_buf.len(), 0);
@@ -944,7 +953,7 @@ fn bounded_memory_drains_buffers_and_evicts_closed_connections() {
     assert_eq!(machine.live_count(), 0);
     assert!(machine.open_connections().is_empty());
     let handover = hand_over(&mut machine);
-    let snap_after = machine.snapshot(&handover);
+    let snap_after = machine.snapshot(&handover).expect("active handover");
     assert!(snap_after.connections.is_empty());
     assert_eq!(snap_after.closed, vec![(1, 1001)]);
     machine.take(handover.failed());
@@ -1036,7 +1045,6 @@ fn write_wrote_panics_when_count_exceeds_remaining() {
 }
 
 #[test]
-#[should_panic(expected = "corrupt handoff snapshot")]
 fn restore_rejects_malformed_closed_ranges_fail_closed() {
     let snap = HandoffSnapshot {
         listeners: vec![1],
@@ -1047,11 +1055,13 @@ fn restore_rejects_malformed_closed_ranges_fail_closed() {
         engine_gen: 0,
         loss_count: 0,
     };
-    let _ = Connections::restore(snap);
+    assert!(matches!(
+        Connections::restore(snap),
+        Err(ConnectionFault::CorruptSnapshot(_))
+    ));
 }
 
 #[test]
-#[should_panic(expected = "corrupt handoff snapshot")]
 fn restore_rejects_live_connection_overlapping_closed_range() {
     let snap = HandoffSnapshot {
         listeners: vec![1],
@@ -1071,13 +1081,38 @@ fn restore_rejects_live_connection_overlapping_closed_range() {
         engine_gen: 0,
         loss_count: 0,
     };
-    let _ = Connections::restore(snap);
+    assert!(matches!(
+        Connections::restore(snap),
+        Err(ConnectionFault::CorruptSnapshot(_))
+    ));
 }
 
 #[test]
-#[should_panic(expected = "corrupt handoff snapshot")]
-fn restore_rejects_offset_overflow() {
-    let snap = HandoffSnapshot {
+fn restore_rejects_non_open_record_and_offset_overflow() {
+    let non_open = HandoffSnapshot {
+        listeners: vec![1],
+        connections: BTreeMap::from([(
+            1,
+            ConnectionRecord {
+                state: ConnState::Closed,
+                rx_buf: Vec::new(),
+                rx_off: 0,
+                tx_buf: Vec::new(),
+                tx_off: 0,
+            },
+        )]),
+        closed: Vec::new(),
+        exec_count: 1,
+        engine_alive: true,
+        engine_gen: 0,
+        loss_count: 0,
+    };
+    assert!(matches!(
+        Connections::restore(non_open),
+        Err(ConnectionFault::CorruptSnapshot(_))
+    ));
+
+    let overflow = HandoffSnapshot {
         listeners: vec![1],
         connections: BTreeMap::from([(
             1,
@@ -1095,15 +1130,107 @@ fn restore_rejects_offset_overflow() {
         engine_gen: 0,
         loss_count: 0,
     };
-    let _ = Connections::restore(snap);
+    assert!(matches!(
+        Connections::restore(overflow),
+        Err(ConnectionFault::CorruptSnapshot(_))
+    ));
 }
 
 #[test]
-#[should_panic(expected = "active handover")]
-fn snapshot_rejects_stale_handover_after_cancel() {
+fn snapshot_fails_closed_when_not_execing_or_mismatched_exec_count() {
     let mut machine = Connections::new([1]);
+    // Not execing even at exec_count == 0 must fail closed.
+    assert_eq!(
+        machine.snapshot(&recorded::handover_permit(0)),
+        Err(ConnectionFault::NotExecing)
+    );
+
     let handover = hand_over(&mut machine);
+    // Mismatched exec_count while execing must fail closed.
+    assert_eq!(
+        machine.snapshot(&recorded::handover_permit(99)),
+        Err(ConnectionFault::NotExecing)
+    );
+    assert!(machine.snapshot(&handover).is_ok());
+
     machine.take(handover.failed());
     let _ = drain(&mut machine);
-    let _ = machine.snapshot(&recorded::handover_permit(1));
+    // Stale permit after cancel must fail closed.
+    assert_eq!(
+        machine.snapshot(&recorded::handover_permit(1)),
+        Err(ConnectionFault::NotExecing)
+    );
+}
+
+#[test]
+fn daemon_exec_rejects_in_flight_accept_and_blocks_accept_while_execing() {
+    let mut machine = Connections::new([1]);
+    open(&mut machine, 1, 7);
+    machine.take(Input::Read {
+        connection: 7,
+        bytes: b"hello".to_vec(),
+    });
+    machine.take(Input::AcceptStart {
+        connection: 7,
+        len: 3,
+    });
+    let Output::Call(call) = only(&mut machine) else {
+        panic!("expected Call");
+    };
+
+    machine.take(Input::StopIntake);
+    machine.take(Input::DaemonExecStart);
+    assert_eq!(
+        drain(&mut machine),
+        vec![Output::Fault(ConnectionFault::AcceptAlreadyInFlight(7))]
+    );
+    assert!(!machine.execing());
+
+    // Settling the accept with NeedMore lets DaemonExecStart proceed and clears peek_off.
+    machine.take(call.need_more());
+    assert!(drain(&mut machine).is_empty());
+    assert_eq!(machine.peek_off(7), 3);
+
+    machine.take(Input::DaemonExecStart);
+    let Output::Handover(handover) = only(&mut machine) else {
+        panic!("expected Handover");
+    };
+    assert!(machine.execing());
+    assert_eq!(machine.peek_off(7), 0);
+    assert!(machine.accept_flight(7).is_none());
+
+    // While execing, AcceptStart and AcceptNeedMore are both refused.
+    machine.take(Input::AcceptStart {
+        connection: 7,
+        len: 3,
+    });
+    assert_eq!(
+        drain(&mut machine),
+        vec![Output::Fault(ConnectionFault::ExecInProgress)]
+    );
+    machine.take(recorded::need_more(7, 0));
+    assert_eq!(
+        drain(&mut machine),
+        vec![Output::Fault(ConnectionFault::ExecInProgress)]
+    );
+
+    // Snapshot -> restore reproduces the exact post-DaemonExecStart state.
+    let snap = machine.snapshot(&handover).expect("active handover");
+    let (mut resumed, adopted) = Connections::restore(snap).expect("valid snapshot");
+    assert_eq!(resumed.peek_off(7), 0);
+    resumed.take(adopted.finished());
+    assert_eq!(
+        drain(&mut resumed),
+        vec![Output::ExecFinished { exec_count: 1 }]
+    );
+    resumed.take(Input::AcceptStart {
+        connection: 7,
+        len: 5,
+    });
+    let Output::Call(resumed_call) = only(&mut resumed) else {
+        panic!("expected Call after restore");
+    };
+    assert_eq!(resumed_call.peek_off(), 0);
+    assert_eq!(resumed_call.bytes(), b"hello");
+    assert!(resumed.invariants_hold());
 }

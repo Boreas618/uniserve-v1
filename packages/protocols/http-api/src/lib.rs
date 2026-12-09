@@ -124,7 +124,11 @@ mod tests {
         let Some(ConnOutput::Handover(handover)) = started.pop() else {
             panic!("an exec's start is answered with a handover");
         };
-        let (mut conns, adopted) = Connections::restore(conns.snapshot(&handover));
+        let snapshot = conns
+            .snapshot(&handover)
+            .expect("snapshot succeeds after handover");
+        let (mut conns, adopted) =
+            Connections::restore(snapshot).expect("restore succeeds from valid snapshot");
         conns.take(adopted.finished());
         let _ = drain(&mut conns);
 

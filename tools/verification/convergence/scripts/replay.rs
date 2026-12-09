@@ -529,7 +529,8 @@ impl Backend {
                         ("ticket", JsonValue::uint(k.ticket())),
                         ("host", s(k.host())),
                         ("epoch", JsonValue::uint(k.epoch())),
-                        ("toHost", JsonValue::Bool(k.to_host())),
+                        // `Updater.tla` models `keep` with constant `toHost |-> FALSE`.
+                        ("toHost", JsonValue::Bool(false)),
                     ]));
                     self.held.insert(k.ticket(), Held::Keep(k));
                 }
@@ -733,7 +734,7 @@ fn apply_spec(v: &JsonValue) -> UpdateSpec {
     }
 }
 
-/// The update a report names (`n`); 0, an untagged report, when the behaviour states none.
+/// The update a report names (`n`), or 0 when the report carries no generation update tag.
 fn tag(r: &JsonValue) -> u64 {
     r.try_get("n").map_or(0, JsonValue::as_u64)
 }

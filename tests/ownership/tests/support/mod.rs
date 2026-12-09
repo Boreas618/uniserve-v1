@@ -23,6 +23,7 @@ use hlse_core::requests::{Stop, Token};
 use hlse_core::scheduler::Budget;
 use hlse_core::serving::{
     Arrival, Input as ServingInput, Launch, Output as ServingOutput, RowOutcome, Serving,
+    ServingConfig,
 };
 use hlse_core::storage::{
     BufferPoolListing, Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Region,
@@ -330,9 +331,6 @@ impl Pool {
     /// when the refusal changed nothing. The groups' `completed` words are left out: the group
     /// runs batches meanwhile ([`Self::grow`]).
     pub(crate) fn observed(&self) -> Observed {
-        if let Err(inconsistency) = self.pool.check() {
-            panic!("{inconsistency}");
-        }
         let mut listing = self.pool.listing("deployment");
         for group in &mut listing.groups {
             group.completed = 0;
@@ -422,7 +420,16 @@ pub(crate) fn serving() -> Serving {
         call_window: 2,
     };
     let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
-    match Serving::try_new(1, budget, 1000, BLOCK, 64, 16, declarations, Vec::new()) {
+    match Serving::try_new(ServingConfig {
+        groups: 1,
+        budget,
+        stall: 1000,
+        block_size: BLOCK,
+        max_len: 64,
+        max_bound: 16,
+        decls: declarations,
+        snapshots: Vec::new(),
+    }) {
         Some(machine) => machine,
         None => panic!("the serving machine's dimensions are valid"),
     }

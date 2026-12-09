@@ -56,10 +56,13 @@ pub open spec fn spec_c3_survival(pre: Connections, post: Connections) -> bool {
 }
 
 /// C4 (`C4_HandoverHoldsTaken` in `ConnectionsSafety.tla`): while an exec hands the machine over,
-/// intake is stopped and every take and dial has settled.
+/// intake is stopped, every take and dial has settled, and no accept call or peek remains active.
 pub open spec fn spec_c4_handover_holds_taken(m: ConnectionsModel) -> bool {
     m.state.spec_execing()
-        ==> (!m.state.spec_intake_open() && m.state.spec_taking() == 0 && m.state.spec_dialing() == 0)
+        ==> (!m.state.spec_intake_open()
+            && m.state.spec_taking() == 0
+            && m.state.spec_dialing() == 0
+            && forall|c: ConnId| m.state.spec_flight(c).is_none() && m.state.spec_peek_off(c) == 0)
 }
 
 /// C5 (`C5_PeekedPrefix` in `ConnectionsSafety.tla`): for every connection `c`, the bytes its
@@ -182,7 +185,7 @@ pub closed spec fn spec_model_next(
                 &&& post.written == pre.written
                 &&& post.peeked == pre.peeked.insert(connection, Seq::empty())
             }
-            Input::LoseEngine => {
+            Input::DaemonExecStart | Input::LoseEngine => {
                 &&& post.delivered == pre.delivered
                 &&& post.written == pre.written
                 &&& post.peeked == Map::<ConnId, Seq<u8>>::empty()
@@ -337,39 +340,41 @@ pub proof fn lemma_conn_step_c3_survival(pre: Connections, post: Connections, in
     };
 }
 
-/// Inductive step theorem (`IndInv /\ Next => IndInv' /\ C3_Survival`, matching `ConnectionsStep.tla`).
-pub proof fn lemma_conn_next_preserves_inv(
-    pre: ConnectionsModel,
-    post: ConnectionsModel,
-    input: Input,
-)
+/// Every connection's committed receive/send offsets stay within its cumulative streams whenever
+/// `state.inv()` holds.
+proof fn lemma_inv_offsets_bounded(state: Connections)
+    requires
+        state.inv(),
+    ensures
+        forall|c: ConnId|
+            (state.spec_rx_off(c) as int) <= state.spec_rx_buf(c).len()
+            && (state.spec_tx_off(c) as int) <= state.spec_tx_buf(c).len(),
+{
+    assert forall|c: ConnId|
+        (state.spec_rx_off(c) as int) <= state.spec_rx_buf(c).len()
+        && (state.spec_tx_off(c) as int) <= state.spec_tx_buf(c).len()
+    by {
+        if entries_to_map(state.connections@).dom().contains(c) {
+            lemma_entries_dom_index(state.connections@, c);
+            let idx = choose|idx: int| 0 <= idx < state.connections@.len()
+                && state.connections@[idx].0 == c;
+            lemma_entries_map_at(state.connections@, idx);
+            state.lemma_inv_conn_at(idx);
+        } else if state.ghost_closed@.dom().contains(c) {
+            let g = state.ghost_closed@[c];
+            assert((g.rx_off as int) <= g.rx_buf.len() && (g.tx_off as int) <= g.tx_buf.len());
+        }
+    };
+}
+
+/// C1 preservation across one model step (`delivered[c] == rx_buf[c][..rx_off[c]]`).
+proof fn lemma_next_preserves_c1(pre: ConnectionsModel, post: ConnectionsModel, input: Input)
     requires
         spec_model_inv(pre),
         spec_model_next(pre, post, input),
     ensures
-        spec_model_inv(post),
-        spec_c3_survival(pre.state, post.state),
+        forall|c: ConnId| spec_stream(post.delivered, c) == post.state.spec_delivered(c),
 {
-    lemma_conn_step_c3_survival(pre.state, post.state, input);
-
-    // Every connection satisfies `rx_off <= rx_buf.len()` and `tx_off <= tx_buf.len()` by `post.state.inv()`.
-    assert forall|c: ConnId|
-        (post.state.spec_rx_off(c) as int) <= post.state.spec_rx_buf(c).len()
-        && (post.state.spec_tx_off(c) as int) <= post.state.spec_tx_buf(c).len()
-    by {
-        if entries_to_map(post.state.connections@).dom().contains(c) {
-            lemma_entries_dom_index(post.state.connections@, c);
-            let idx = choose|idx: int| 0 <= idx < post.state.connections@.len()
-                && post.state.connections@[idx].0 == c;
-            lemma_entries_map_at(post.state.connections@, idx);
-            post.state.lemma_inv_conn_at(idx);
-        } else if post.state.ghost_closed@.dom().contains(c) {
-            let g = post.state.ghost_closed@[c];
-            assert((g.rx_off as int) <= g.rx_buf.len() && (g.tx_off as int) <= g.tx_buf.len());
-        }
-    };
-
-    // C1 (`delivered[c] == rx_buf[c][..rx_off[c]]`) and C2 (`written[c] == tx_buf[c][..tx_off[c]]`).
     assert forall|c: ConnId| spec_stream(post.delivered, c) == post.state.spec_delivered(c) by {
         assert(spec_stream(pre.delivered, c) == pre.state.spec_delivered(c));
         if Connections::spec_stutter_fault(pre.state, post.state) {
@@ -409,7 +414,16 @@ pub proof fn lemma_conn_next_preserves_inv(
             }
         }
     };
+}
 
+/// C2 preservation across one model step (`written[c] == tx_buf[c][..tx_off[c]]`).
+proof fn lemma_next_preserves_c2(pre: ConnectionsModel, post: ConnectionsModel, input: Input)
+    requires
+        spec_model_inv(pre),
+        spec_model_next(pre, post, input),
+    ensures
+        forall|c: ConnId| spec_stream(post.written, c) == post.state.spec_written(c),
+{
     assert forall|c: ConnId| spec_stream(post.written, c) == post.state.spec_written(c) by {
         assert(spec_stream(pre.written, c) == pre.state.spec_written(c));
         if Connections::spec_stutter_fault(pre.state, post.state) {
@@ -448,6 +462,25 @@ pub proof fn lemma_conn_next_preserves_inv(
             }
         }
     };
+}
+
+/// Inductive step theorem (`IndInv /\ Next => IndInv' /\ C3_Survival`, matching `ConnectionsStep.tla`).
+pub proof fn lemma_conn_next_preserves_inv(
+    pre: ConnectionsModel,
+    post: ConnectionsModel,
+    input: Input,
+)
+    requires
+        spec_model_inv(pre),
+        spec_model_next(pre, post, input),
+    ensures
+        spec_model_inv(post),
+        spec_c3_survival(pre.state, post.state),
+{
+    lemma_conn_step_c3_survival(pre.state, post.state, input);
+    lemma_inv_offsets_bounded(post.state);
+    lemma_next_preserves_c1(pre, post, input);
+    lemma_next_preserves_c2(pre, post, input);
 
     // C5 (`C5_PeekedPrefix`) and the handler's frame of a call in flight (`PeekInv`).
     assert forall|c: ConnId| {
@@ -480,21 +513,21 @@ pub(super) open spec fn spec_peek_touched(input: Input) -> Option<ConnId> {
     }
 }
 
-pub(super) open spec fn spec_loses_engine(input: Input) -> bool {
+pub(super) open spec fn spec_clears_peek(input: Input) -> bool {
     match input {
-        Input::LoseEngine => true,
+        Input::DaemonExecStart | Input::LoseEngine => true,
         _ => false,
     }
 }
 
 /// Every connection but the one an accepted input touches keeps its call in flight and its
-/// peek offset, unless the input loses the engine.
+/// peek offset, unless the input starts an exec handover or loses the engine.
 pub(super) proof fn lemma_untouched_peek(pre: Connections, post: Connections, input: Input, c: ConnId)
     requires
         Connections::spec_next(pre, post, input),
         !Connections::spec_stutter_fault(pre, post),
         spec_peek_touched(input) != Some(c),
-        !spec_loses_engine(input),
+        !spec_clears_peek(input),
     ensures
         post.spec_flight(c) == pre.spec_flight(c),
         post.spec_peek_off(c) == pre.spec_peek_off(c),
@@ -623,7 +656,7 @@ pub(super) proof fn lemma_peek_step_at(pre: ConnectionsModel, post: ConnectionsM
                 assert(spec_stream(post.peeked, c) == held);
             }
         },
-        Input::LoseEngine => {
+        Input::DaemonExecStart | Input::LoseEngine => {
             assert(spec_stream(post.peeked, c) =~= Seq::<u8>::empty());
         },
         Input::Read { connection, bytes } => {
@@ -672,9 +705,42 @@ pub proof fn lemma_conn_exec_holds_every_taken_connection(pre: Connections, post
         pre.spec_taking() == 0,
         pre.spec_dialing() == 0,
         !pre.spec_intake_open(),
+        forall|c: ConnId| pre.spec_flight(c).is_none(),
         post.spec_taking() == 0,
         post.spec_dialing() == 0,
         !post.spec_intake_open(),
+        forall|c: ConnId| post.spec_flight(c).is_none() && post.spec_peek_off(c) == 0,
+{
+}
+
+/// C4/C5 theorem: no accept call starts while an exec holds the machine.
+pub proof fn lemma_conn_no_accept_start_while_execing(
+    pre: Connections,
+    post: Connections,
+    connection: ConnId,
+    len: usize,
+)
+    requires
+        pre.inv(),
+        pre.spec_execing(),
+        Connections::spec_next(pre, post, Input::AcceptStart { connection, len }),
+    ensures
+        Connections::spec_stutter_fault(pre, post),
+{
+}
+
+/// C4/C5 theorem: no `AcceptNeedMore` is accepted while an exec holds the machine.
+pub proof fn lemma_conn_no_accept_need_more_while_execing(
+    pre: Connections,
+    post: Connections,
+    answer: NeedMore,
+)
+    requires
+        pre.inv(),
+        pre.spec_execing(),
+        Connections::spec_next(pre, post, Input::AcceptNeedMore(answer)),
+    ensures
+        Connections::spec_stutter_fault(pre, post),
 {
 }
 

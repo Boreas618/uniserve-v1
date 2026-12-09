@@ -62,9 +62,9 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use hlse_core::buffer_pool::ExpandInput;
+use hlse_core::dual_pool::ExpandInput;
 use hlse_core::scheduler::Budget as CoreBudget;
-use hlse_core::serving::{Input, Serving};
+use hlse_core::serving::{Input, Serving, ServingConfig};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::request::{Event, FinishReason, GenerationLimits, MigrationCause, RequestId};
 use storage::runtime::{self, GroupId, OwnerId};
@@ -428,19 +428,19 @@ impl Scheduler {
         };
         let groups_count = u32::try_from(workers.len()).unwrap_or(u32::MAX);
         let stall = u32::MAX;
-        let serving = Serving::try_new(
-            groups_count,
-            core_budget,
+        let serving = Serving::try_new(ServingConfig {
+            groups: groups_count,
+            budget: core_budget,
             stall,
             block_size,
             max_len,
-            bounds.tokens.max(1) as usize,
+            max_bound: bounds.tokens.max(1) as usize,
             decls,
-            overwritten
+            snapshots: overwritten
                 .iter()
                 .filter_map(|class| contexts.iter().position(|c| c == class))
                 .collect(),
-        )
+        })
         .ok_or_else(|| {
             Error::InvalidRequest(
                 "the serving machine cannot run the model's contexts at these sizes".into(),

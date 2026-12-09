@@ -8,6 +8,7 @@
 
 use vstd::prelude::*;
 
+use super::Subregion;
 use crate::collections::FifoQueue;
 use crate::machine::Machine;
 
@@ -22,6 +23,15 @@ pub const DUAL_EXPAND_BATCH_MIN_UNITS: u32 = 16;
 /// Upper cap (in segments) on proactive lookahead watermark and coarse expansion batch.
 pub const DUAL_EXPAND_CAP_UNITS: u32 = 256;
 
+/// Target fraction divisor (`pool_units / 25`, i.e. 4%) for lookahead watermark and expand batch.
+pub const DUAL_EXPAND_FRACTION_DIVISOR: u32 = 25;
+
+/// Tiny-pool scale-down divisor (`pool_units / 6`) bounding proactive lookahead watermark.
+pub const DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR: u32 = 6;
+
+/// Tiny-pool scale-down divisor (`pool_units / 4`) bounding coarse expansion batch size.
+pub const DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR: u32 = 4;
+
 /// Minimum steady-state `kv_rw` headroom cushion (in segments) kept when `free_pool == 0`.
 pub const DUAL_STEADY_RW_HEADROOM_MIN_UNITS: u32 = 2;
 
@@ -29,20 +39,17 @@ pub const DUAL_STEADY_RW_HEADROOM_MIN_UNITS: u32 = 2;
 /// large pools (`2000+` segments) never trap a percentage of VRAM in `kv_rw`.
 pub const DUAL_STEADY_RW_HEADROOM_CAP_UNITS: u32 = 16;
 
-/// Which side of a dual-arena pair is the target or donor of an expansion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DualSide {
-    /// Writable arena (`kv_rw`).
-    Mutable,
-    /// Read-only cached arena (`kv_ro`).
-    Immutable,
-}
+/// Target fraction divisor (`pool_units / 64`) for steady-state `kv_rw` headroom cushion.
+pub const DUAL_STEADY_RW_HEADROOM_FRACTION_DIVISOR: u32 = 64;
+
+/// Tiny-pool scale-down divisor (`pool_units / 8`) bounding steady-state `kv_rw` headroom cushion.
+pub const DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR: u32 = 8;
 
 /// Active in-flight expansion emitted by [`DualExpandPolicy`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpandFlight {
-    pub target: DualSide,
-    pub donor: DualSide,
+    pub target: Subregion,
+    pub donor: Subregion,
     pub units: u32,
     /// `true` when expansion draws from unmapped `free_pool`, `false` for cross-frontier shift.
     pub from_free: bool,
@@ -140,16 +147,20 @@ pub open spec fn spec_low_watermark_units(pool_units: u32) -> u32 {
     if pool_units == 0 {
         0u32
     } else {
-        let four_pct = pool_units / 25;
-        let clamped = if four_pct < DUAL_LOW_WATERMARK_MIN_UNITS {
+        let frac = pool_units / DUAL_EXPAND_FRACTION_DIVISOR;
+        let clamped = if frac < DUAL_LOW_WATERMARK_MIN_UNITS {
             DUAL_LOW_WATERMARK_MIN_UNITS
-        } else if four_pct > DUAL_EXPAND_CAP_UNITS {
+        } else if frac > DUAL_EXPAND_CAP_UNITS {
             DUAL_EXPAND_CAP_UNITS
         } else {
-            four_pct
+            frac
         };
-        let sixth = if pool_units / 6 == 0 { 1u32 } else { pool_units / 6 };
-        if clamped < sixth { clamped } else { sixth }
+        let cap = if pool_units / DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR == 0 {
+            1u32
+        } else {
+            pool_units / DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR
+        };
+        if clamped < cap { clamped } else { cap }
     }
 }
 
@@ -161,19 +172,23 @@ pub fn low_watermark_units(pool_units: u32) -> (u: u32)
     if pool_units == 0 {
         return 0;
     }
-    let four_pct = pool_units / 25;
-    let floored = if four_pct < DUAL_LOW_WATERMARK_MIN_UNITS {
+    let frac = pool_units / DUAL_EXPAND_FRACTION_DIVISOR;
+    let floored = if frac < DUAL_LOW_WATERMARK_MIN_UNITS {
         DUAL_LOW_WATERMARK_MIN_UNITS
     } else {
-        four_pct
+        frac
     };
     let clamped = if floored > DUAL_EXPAND_CAP_UNITS {
         DUAL_EXPAND_CAP_UNITS
     } else {
         floored
     };
-    let sixth = if pool_units / 6 == 0 { 1 } else { pool_units / 6 };
-    if clamped < sixth { clamped } else { sixth }
+    let cap = if pool_units / DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR == 0 {
+        1
+    } else {
+        pool_units / DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR
+    };
+    if clamped < cap { clamped } else { cap }
 }
 
 /// Coarse expansion batch size (in segments) for a dual-arena pool of `pool_units` segments:
@@ -182,16 +197,20 @@ pub open spec fn spec_expand_batch_units(pool_units: u32) -> u32 {
     if pool_units == 0 {
         1u32
     } else {
-        let four_pct = pool_units / 25;
-        let clamped = if four_pct < DUAL_EXPAND_BATCH_MIN_UNITS {
+        let frac = pool_units / DUAL_EXPAND_FRACTION_DIVISOR;
+        let clamped = if frac < DUAL_EXPAND_BATCH_MIN_UNITS {
             DUAL_EXPAND_BATCH_MIN_UNITS
-        } else if four_pct > DUAL_EXPAND_CAP_UNITS {
+        } else if frac > DUAL_EXPAND_CAP_UNITS {
             DUAL_EXPAND_CAP_UNITS
         } else {
-            four_pct
+            frac
         };
-        let quarter = if pool_units / 4 == 0 { 1u32 } else { pool_units / 4 };
-        if clamped < quarter { clamped } else { quarter }
+        let cap = if pool_units / DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR == 0 {
+            1u32
+        } else {
+            pool_units / DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR
+        };
+        if clamped < cap { clamped } else { cap }
     }
 }
 
@@ -204,19 +223,23 @@ pub fn expand_batch_units(pool_units: u32) -> (u: u32)
     if pool_units == 0 {
         return 1;
     }
-    let four_pct = pool_units / 25;
-    let floored = if four_pct < DUAL_EXPAND_BATCH_MIN_UNITS {
+    let frac = pool_units / DUAL_EXPAND_FRACTION_DIVISOR;
+    let floored = if frac < DUAL_EXPAND_BATCH_MIN_UNITS {
         DUAL_EXPAND_BATCH_MIN_UNITS
     } else {
-        four_pct
+        frac
     };
     let clamped = if floored > DUAL_EXPAND_CAP_UNITS {
         DUAL_EXPAND_CAP_UNITS
     } else {
         floored
     };
-    let quarter = if pool_units / 4 == 0 { 1 } else { pool_units / 4 };
-    if clamped < quarter { clamped } else { quarter }
+    let cap = if pool_units / DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR == 0 {
+        1
+    } else {
+        pool_units / DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR
+    };
+    if clamped < cap { clamped } else { cap }
 }
 
 /// Steady-state `kv_rw` headroom cushion (in segments) when `free_pool == 0`:
@@ -230,7 +253,7 @@ pub open spec fn spec_steady_rw_headroom_units(pool_units: u32) -> u32 {
     if pool_units == 0 {
         0u32
     } else {
-        let frac = pool_units / 64;
+        let frac = pool_units / DUAL_STEADY_RW_HEADROOM_FRACTION_DIVISOR;
         let clamped = if frac < DUAL_STEADY_RW_HEADROOM_MIN_UNITS {
             DUAL_STEADY_RW_HEADROOM_MIN_UNITS
         } else if frac > DUAL_STEADY_RW_HEADROOM_CAP_UNITS {
@@ -238,8 +261,12 @@ pub open spec fn spec_steady_rw_headroom_units(pool_units: u32) -> u32 {
         } else {
             frac
         };
-        let eighth = if pool_units / 8 == 0 { 1u32 } else { pool_units / 8 };
-        if clamped < eighth { clamped } else { eighth }
+        let cap = if pool_units / DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR == 0 {
+            1u32
+        } else {
+            pool_units / DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR
+        };
+        if clamped < cap { clamped } else { cap }
     }
 }
 
@@ -251,7 +278,7 @@ pub fn steady_rw_headroom_units(pool_units: u32) -> (u: u32)
     if pool_units == 0 {
         return 0;
     }
-    let frac = pool_units / 64;
+    let frac = pool_units / DUAL_STEADY_RW_HEADROOM_FRACTION_DIVISOR;
     let floored = if frac < DUAL_STEADY_RW_HEADROOM_MIN_UNITS {
         DUAL_STEADY_RW_HEADROOM_MIN_UNITS
     } else {
@@ -262,8 +289,12 @@ pub fn steady_rw_headroom_units(pool_units: u32) -> (u: u32)
     } else {
         floored
     };
-    let eighth = if pool_units / 8 == 0 { 1 } else { pool_units / 8 };
-    if clamped < eighth { clamped } else { eighth }
+    let cap = if pool_units / DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR == 0 {
+        1
+    } else {
+        pool_units / DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR
+    };
+    if clamped < cap { clamped } else { cap }
 }
 
 /// Input accepted by [`DualExpandPolicy`].
@@ -327,6 +358,13 @@ pub open spec fn pairs_disjoint(a: DualPairState, b: DualPairState) -> bool {
         && a.rw_arena != b.ro_arena
         && a.ro_arena != b.rw_arena
         && a.ro_arena != b.ro_arena
+}
+
+/// Whether `pairs` contains a registered pair owning `arena`.
+pub open spec fn has_arena(pairs: Seq<DualPairState>, arena: u32) -> bool {
+    exists|i: int|
+        0 <= i < pairs.len()
+            && ((#[trigger] pairs[i]).rw_arena == arena || pairs[i].ro_arena == arena)
 }
 
 /// Deterministic verified machine governing dual-arena expansion admission and hysteresis.
@@ -424,8 +462,8 @@ impl DualExpandPolicy {
                 let p = self.pairs[i];
                 match p.in_flight {
                     Some(f) => match f.target {
-                        DualSide::Mutable => p.rw_arena == arena,
-                        DualSide::Immutable => p.ro_arena == arena,
+                        Subregion::Mutable => p.rw_arena == arena,
+                        Subregion::Immutable => p.ro_arena == arena,
                     },
                     None => false,
                 }
@@ -508,11 +546,23 @@ impl DualExpandPolicy {
         ensures
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
-            final(self).spec_pairs().len() == old(self).spec_pairs().len()
-                || final(self).spec_pairs().len() == old(self).spec_pairs().len() + 1,
-            old(self).spec_outputs().len() <= final(self).spec_outputs().len(),
-            final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
-                == old(self).spec_outputs(),
+            if rw_arena == ro_arena
+                || (rw_mapped as int) + (ro_mapped as int) > (pool_units as int)
+                || has_arena(old(self).spec_pairs(), rw_arena)
+                || has_arena(old(self).spec_pairs(), ro_arena)
+            {
+                &&& final(self).spec_pairs() == old(self).spec_pairs()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(ExpandOutput::Refused {
+                        rule: ExpandRule::InvalidPair,
+                    })
+            } else {
+                &&& final(self).spec_pairs().len() == old(self).spec_pairs().len() + 1
+                &&& final(self).spec_pairs().last().rw_arena == rw_arena
+                &&& final(self).spec_pairs().last().ro_arena == ro_arena
+                &&& final(self).spec_pairs().last().pool_units == pool_units
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+            },
     {
         if rw_arena == ro_arena {
             return self.refuse(ExpandRule::InvalidPair);
@@ -548,9 +598,17 @@ impl DualExpandPolicy {
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
             final(self).spec_pairs().len() == old(self).spec_pairs().len(),
-            old(self).spec_outputs().len() <= final(self).spec_outputs().len(),
-            final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
-                == old(self).spec_outputs(),
+            if !has_arena(old(self).spec_pairs(), rw_arena) {
+                &&& final(self).spec_pairs() == old(self).spec_pairs()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(ExpandOutput::Refused {
+                        rule: ExpandRule::UnknownPair,
+                    })
+            } else {
+                &&& old(self).spec_outputs().len() <= final(self).spec_outputs().len()
+                &&& final(self).spec_outputs().subrange(0, old(self).spec_outputs().len() as int)
+                    == old(self).spec_outputs()
+            },
     {
         let idx = match self.find_pair(rw_arena) {
             Some(i) => i,
@@ -581,11 +639,31 @@ impl DualExpandPolicy {
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
             final(self).spec_pairs().len() == old(self).spec_pairs().len(),
-            final(self).spec_outputs() == old(self).spec_outputs(),
+            if !has_arena(old(self).spec_pairs(), arena) {
+                &&& final(self).spec_pairs() == old(self).spec_pairs()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(ExpandOutput::Refused {
+                        rule: ExpandRule::UnknownPair,
+                    })
+            } else {
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+                &&& forall|k: int|
+                    0 <= k < final(self).spec_pairs().len() ==> {
+                        let pre_p = #[trigger] old(self).spec_pairs()[k];
+                        let post_p = final(self).spec_pairs()[k];
+                        if pre_p.rw_arena == arena {
+                            post_p.rw_sessions == sessions && post_p.ro_sessions == pre_p.ro_sessions
+                        } else if pre_p.ro_arena == arena {
+                            post_p.ro_sessions == sessions && post_p.rw_sessions == pre_p.rw_sessions
+                        } else {
+                            post_p == pre_p
+                        }
+                    }
+            },
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
-            None => return,
+            None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
         if p.rw_arena == arena {
@@ -611,11 +689,31 @@ impl DualExpandPolicy {
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
             final(self).spec_pairs().len() == old(self).spec_pairs().len(),
-            final(self).spec_outputs() == old(self).spec_outputs(),
+            if !has_arena(old(self).spec_pairs(), arena) {
+                &&& final(self).spec_pairs() == old(self).spec_pairs()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(ExpandOutput::Refused {
+                        rule: ExpandRule::UnknownPair,
+                    })
+            } else {
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+                &&& forall|k: int|
+                    0 <= k < final(self).spec_pairs().len() ==> {
+                        let pre_p = #[trigger] old(self).spec_pairs()[k];
+                        let post_p = final(self).spec_pairs()[k];
+                        if pre_p.rw_arena == arena {
+                            post_p.rw_resizing == resizing && post_p.ro_resizing == pre_p.ro_resizing
+                        } else if pre_p.ro_arena == arena {
+                            post_p.ro_resizing == resizing && post_p.rw_resizing == pre_p.rw_resizing
+                        } else {
+                            post_p == pre_p
+                        }
+                    }
+            },
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
-            None => return,
+            None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
         if p.rw_arena == arena {
@@ -633,11 +731,31 @@ impl DualExpandPolicy {
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
             final(self).spec_pairs().len() == old(self).spec_pairs().len(),
-            final(self).spec_outputs() == old(self).spec_outputs(),
+            if !has_arena(old(self).spec_pairs(), arena) {
+                &&& final(self).spec_pairs() == old(self).spec_pairs()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(ExpandOutput::Refused {
+                        rule: ExpandRule::UnknownPair,
+                    })
+            } else {
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+                &&& forall|k: int|
+                    0 <= k < final(self).spec_pairs().len() ==> {
+                        let pre_p = #[trigger] old(self).spec_pairs()[k];
+                        let post_p = final(self).spec_pairs()[k];
+                        if pre_p.rw_arena == arena {
+                            post_p.rw_bounded == bounded && post_p.ro_bounded == pre_p.ro_bounded
+                        } else if pre_p.ro_arena == arena {
+                            post_p.ro_bounded == bounded && post_p.rw_bounded == pre_p.rw_bounded
+                        } else {
+                            post_p == pre_p
+                        }
+                    }
+            },
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
-            None => return,
+            None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
         if p.rw_arena == arena {
@@ -655,11 +773,31 @@ impl DualExpandPolicy {
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
             final(self).spec_pairs().len() == old(self).spec_pairs().len(),
-            final(self).spec_outputs() == old(self).spec_outputs(),
+            if !has_arena(old(self).spec_pairs(), arena) {
+                &&& final(self).spec_pairs() == old(self).spec_pairs()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(ExpandOutput::Refused {
+                        rule: ExpandRule::UnknownPair,
+                    })
+            } else {
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+                &&& forall|k: int|
+                    0 <= k < final(self).spec_pairs().len() ==> {
+                        let pre_p = #[trigger] old(self).spec_pairs()[k];
+                        let post_p = final(self).spec_pairs()[k];
+                        if pre_p.rw_arena == arena {
+                            post_p.rw_mapped == units
+                        } else if pre_p.ro_arena == arena {
+                            post_p.ro_mapped == units
+                        } else {
+                            post_p == pre_p
+                        }
+                    }
+            },
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
-            None => return,
+            None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
         let is_rw = p.rw_arena == arena;
@@ -685,8 +823,8 @@ impl DualExpandPolicy {
         }
         if let Some(f) = p.in_flight {
             let matches_target = match f.target {
-                DualSide::Mutable => is_rw,
-                DualSide::Immutable => !is_rw,
+                Subregion::Mutable => is_rw,
+                Subregion::Immutable => !is_rw,
             };
             if matches_target {
                 p.in_flight = None;
@@ -695,13 +833,13 @@ impl DualExpandPolicy {
                         // Donor tail remained pinned: mark donor pinned so shortage relief falls
                         // back to preemption deterministically without spinning.
                         match f.donor {
-                            DualSide::Mutable => p.rw_donor_pinned = true,
-                            DualSide::Immutable => p.ro_donor_pinned = true,
+                            Subregion::Mutable => p.rw_donor_pinned = true,
+                            Subregion::Immutable => p.ro_donor_pinned = true,
                         }
                     } else {
                         match f.donor {
-                            DualSide::Mutable => p.rw_donor_pinned = false,
-                            DualSide::Immutable => p.ro_donor_pinned = false,
+                            Subregion::Mutable => p.rw_donor_pinned = false,
+                            Subregion::Immutable => p.ro_donor_pinned = false,
                         }
                     }
                 }
@@ -725,11 +863,31 @@ impl DualExpandPolicy {
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
             final(self).spec_pairs().len() == old(self).spec_pairs().len(),
-            final(self).spec_outputs() == old(self).spec_outputs(),
+            if !has_arena(old(self).spec_pairs(), arena) {
+                &&& final(self).spec_pairs() == old(self).spec_pairs()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(ExpandOutput::Refused {
+                        rule: ExpandRule::UnknownPair,
+                    })
+            } else {
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+                &&& forall|k: int|
+                    0 <= k < final(self).spec_pairs().len() ==> {
+                        let pre_p = #[trigger] old(self).spec_pairs()[k];
+                        let post_p = final(self).spec_pairs()[k];
+                        if pre_p.rw_arena == arena {
+                            !post_p.rw_donor_pinned && post_p.ro_donor_pinned == pre_p.ro_donor_pinned
+                        } else if pre_p.ro_arena == arena {
+                            !post_p.ro_donor_pinned && post_p.rw_donor_pinned == pre_p.rw_donor_pinned
+                        } else {
+                            post_p == pre_p
+                        }
+                    }
+            },
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
-            None => return,
+            None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
         if p.rw_arena == arena {
@@ -747,11 +905,29 @@ impl DualExpandPolicy {
             final(self).inv(),
             final(self).spec_draining() == old(self).spec_draining(),
             final(self).spec_pairs().len() == old(self).spec_pairs().len(),
-            final(self).spec_outputs() == old(self).spec_outputs(),
+            if !has_arena(old(self).spec_pairs(), arena) {
+                &&& final(self).spec_pairs() == old(self).spec_pairs()
+                &&& final(self).spec_outputs()
+                    == old(self).spec_outputs().push(ExpandOutput::Refused {
+                        rule: ExpandRule::UnknownPair,
+                    })
+            } else {
+                &&& final(self).spec_outputs() == old(self).spec_outputs()
+                &&& forall|k: int|
+                    0 <= k < final(self).spec_pairs().len() ==> {
+                        let pre_p = #[trigger] old(self).spec_pairs()[k];
+                        let post_p = final(self).spec_pairs()[k];
+                        if pre_p.rw_arena == arena || pre_p.ro_arena == arena {
+                            post_p.in_flight is None
+                        } else {
+                            post_p == pre_p
+                        }
+                    }
+            },
     {
         let idx = match self.find_pair(arena) {
             Some(i) => i,
-            None => return,
+            None => return self.refuse(ExpandRule::UnknownPair),
         };
         let mut p = self.pairs[idx];
         p.in_flight = None;
@@ -820,9 +996,9 @@ impl DualExpandPolicy {
         }
         let is_rw = p.rw_arena == target_arena;
         let (target_side, donor_side, donor_arena, donor_units, donor_pinned) = if is_rw {
-            (DualSide::Mutable, DualSide::Immutable, p.ro_arena, p.ro_mapped, p.ro_donor_pinned)
+            (Subregion::Mutable, Subregion::Immutable, p.ro_arena, p.ro_mapped, p.ro_donor_pinned)
         } else {
-            (DualSide::Immutable, DualSide::Mutable, p.rw_arena, p.rw_mapped, p.rw_donor_pinned)
+            (Subregion::Immutable, Subregion::Mutable, p.rw_arena, p.rw_mapped, p.rw_donor_pinned)
         };
         let free = p.free_units();
         if free == 0 && donor_units == 0 {
@@ -943,30 +1119,194 @@ impl Machine for DualExpandPolicy {
                 &&& post.spec_pairs() == pre.spec_pairs()
                 &&& post.spec_outputs() == pre.spec_outputs()
             }
-            ExpandInput::RegisterPair { .. } => {
+            ExpandInput::RegisterPair {
+                rw_arena,
+                ro_arena,
+                rw_mapped,
+                ro_mapped,
+                pool_units,
+            } => {
                 &&& post.spec_draining() == pre.spec_draining()
-                &&& (post.spec_pairs().len() == pre.spec_pairs().len()
-                    || post.spec_pairs().len() == pre.spec_pairs().len() + 1)
-                &&& pre.spec_outputs().len() <= post.spec_outputs().len()
-                &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
-                    == pre.spec_outputs()
+                &&& if rw_arena == ro_arena
+                    || (rw_mapped as int) + (ro_mapped as int) > (pool_units as int)
+                    || has_arena(pre.spec_pairs(), rw_arena)
+                    || has_arena(pre.spec_pairs(), ro_arena)
+                {
+                    &&& post.spec_pairs() == pre.spec_pairs()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(ExpandOutput::Refused {
+                            rule: ExpandRule::InvalidPair,
+                        })
+                } else {
+                    &&& post.spec_pairs().len() == pre.spec_pairs().len() + 1
+                    &&& post.spec_pairs().last().rw_arena == rw_arena
+                    &&& post.spec_pairs().last().ro_arena == ro_arena
+                    &&& post.spec_pairs().last().pool_units == pool_units
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                }
             }
-            ExpandInput::SetPoolCapacity { .. } => {
+            ExpandInput::SetPoolCapacity { rw_arena, .. } => {
                 &&& post.spec_draining() == pre.spec_draining()
                 &&& post.spec_pairs().len() == pre.spec_pairs().len()
-                &&& pre.spec_outputs().len() <= post.spec_outputs().len()
-                &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
-                    == pre.spec_outputs()
+                &&& if !has_arena(pre.spec_pairs(), rw_arena) {
+                    &&& post.spec_pairs() == pre.spec_pairs()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(ExpandOutput::Refused {
+                            rule: ExpandRule::UnknownPair,
+                        })
+                } else {
+                    &&& pre.spec_outputs().len() <= post.spec_outputs().len()
+                    &&& post.spec_outputs().subrange(0, pre.spec_outputs().len() as int)
+                        == pre.spec_outputs()
+                }
             }
-            ExpandInput::SetSessions { .. }
-            | ExpandInput::SetResizing { .. }
-            | ExpandInput::SetBounded { .. }
-            | ExpandInput::Resized { .. }
-            | ExpandInput::DonorFreed { .. }
-            | ExpandInput::CancelInFlight { .. } => {
+            ExpandInput::SetSessions { arena, sessions } => {
                 &&& post.spec_draining() == pre.spec_draining()
                 &&& post.spec_pairs().len() == pre.spec_pairs().len()
-                &&& post.spec_outputs() == pre.spec_outputs()
+                &&& if !has_arena(pre.spec_pairs(), arena) {
+                    &&& post.spec_pairs() == pre.spec_pairs()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(ExpandOutput::Refused {
+                            rule: ExpandRule::UnknownPair,
+                        })
+                } else {
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                    &&& forall|k: int|
+                        0 <= k < post.spec_pairs().len() ==> {
+                            let pre_p = #[trigger] pre.spec_pairs()[k];
+                            let post_p = post.spec_pairs()[k];
+                            if pre_p.rw_arena == arena {
+                                post_p.rw_sessions == sessions && post_p.ro_sessions == pre_p.ro_sessions
+                            } else if pre_p.ro_arena == arena {
+                                post_p.ro_sessions == sessions && post_p.rw_sessions == pre_p.rw_sessions
+                            } else {
+                                post_p == pre_p
+                            }
+                        }
+                }
+            }
+            ExpandInput::SetResizing { arena, resizing } => {
+                &&& post.spec_draining() == pre.spec_draining()
+                &&& post.spec_pairs().len() == pre.spec_pairs().len()
+                &&& if !has_arena(pre.spec_pairs(), arena) {
+                    &&& post.spec_pairs() == pre.spec_pairs()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(ExpandOutput::Refused {
+                            rule: ExpandRule::UnknownPair,
+                        })
+                } else {
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                    &&& forall|k: int|
+                        0 <= k < post.spec_pairs().len() ==> {
+                            let pre_p = #[trigger] pre.spec_pairs()[k];
+                            let post_p = post.spec_pairs()[k];
+                            if pre_p.rw_arena == arena {
+                                post_p.rw_resizing == resizing && post_p.ro_resizing == pre_p.ro_resizing
+                            } else if pre_p.ro_arena == arena {
+                                post_p.ro_resizing == resizing && post_p.rw_resizing == pre_p.rw_resizing
+                            } else {
+                                post_p == pre_p
+                            }
+                        }
+                }
+            }
+            ExpandInput::SetBounded { arena, bounded } => {
+                &&& post.spec_draining() == pre.spec_draining()
+                &&& post.spec_pairs().len() == pre.spec_pairs().len()
+                &&& if !has_arena(pre.spec_pairs(), arena) {
+                    &&& post.spec_pairs() == pre.spec_pairs()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(ExpandOutput::Refused {
+                            rule: ExpandRule::UnknownPair,
+                        })
+                } else {
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                    &&& forall|k: int|
+                        0 <= k < post.spec_pairs().len() ==> {
+                            let pre_p = #[trigger] pre.spec_pairs()[k];
+                            let post_p = post.spec_pairs()[k];
+                            if pre_p.rw_arena == arena {
+                                post_p.rw_bounded == bounded && post_p.ro_bounded == pre_p.ro_bounded
+                            } else if pre_p.ro_arena == arena {
+                                post_p.ro_bounded == bounded && post_p.rw_bounded == pre_p.rw_bounded
+                            } else {
+                                post_p == pre_p
+                            }
+                        }
+                }
+            }
+            ExpandInput::Resized { arena, units, .. } => {
+                &&& post.spec_draining() == pre.spec_draining()
+                &&& post.spec_pairs().len() == pre.spec_pairs().len()
+                &&& if !has_arena(pre.spec_pairs(), arena) {
+                    &&& post.spec_pairs() == pre.spec_pairs()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(ExpandOutput::Refused {
+                            rule: ExpandRule::UnknownPair,
+                        })
+                } else {
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                    &&& forall|k: int|
+                        0 <= k < post.spec_pairs().len() ==> {
+                            let pre_p = #[trigger] pre.spec_pairs()[k];
+                            let post_p = post.spec_pairs()[k];
+                            if pre_p.rw_arena == arena {
+                                post_p.rw_mapped == units
+                            } else if pre_p.ro_arena == arena {
+                                post_p.ro_mapped == units
+                            } else {
+                                post_p == pre_p
+                            }
+                        }
+                }
+            }
+            ExpandInput::DonorFreed { arena } => {
+                &&& post.spec_draining() == pre.spec_draining()
+                &&& post.spec_pairs().len() == pre.spec_pairs().len()
+                &&& if !has_arena(pre.spec_pairs(), arena) {
+                    &&& post.spec_pairs() == pre.spec_pairs()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(ExpandOutput::Refused {
+                            rule: ExpandRule::UnknownPair,
+                        })
+                } else {
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                    &&& forall|k: int|
+                        0 <= k < post.spec_pairs().len() ==> {
+                            let pre_p = #[trigger] pre.spec_pairs()[k];
+                            let post_p = post.spec_pairs()[k];
+                            if pre_p.rw_arena == arena {
+                                !post_p.rw_donor_pinned && post_p.ro_donor_pinned == pre_p.ro_donor_pinned
+                            } else if pre_p.ro_arena == arena {
+                                !post_p.ro_donor_pinned && post_p.rw_donor_pinned == pre_p.rw_donor_pinned
+                            } else {
+                                post_p == pre_p
+                            }
+                        }
+                }
+            }
+            ExpandInput::CancelInFlight { arena } => {
+                &&& post.spec_draining() == pre.spec_draining()
+                &&& post.spec_pairs().len() == pre.spec_pairs().len()
+                &&& if !has_arena(pre.spec_pairs(), arena) {
+                    &&& post.spec_pairs() == pre.spec_pairs()
+                    &&& post.spec_outputs()
+                        == pre.spec_outputs().push(ExpandOutput::Refused {
+                            rule: ExpandRule::UnknownPair,
+                        })
+                } else {
+                    &&& post.spec_outputs() == pre.spec_outputs()
+                    &&& forall|k: int|
+                        0 <= k < post.spec_pairs().len() ==> {
+                            let pre_p = #[trigger] pre.spec_pairs()[k];
+                            let post_p = post.spec_pairs()[k];
+                            if pre_p.rw_arena == arena || pre_p.ro_arena == arena {
+                                post_p.in_flight is None
+                            } else {
+                                post_p == pre_p
+                            }
+                        }
+                }
             }
         }
     }
@@ -1020,14 +1360,7 @@ impl Machine for DualExpandPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn drain(m: &mut DualExpandPolicy) -> Vec<ExpandOutput> {
-        let mut out = Vec::new();
-        while let Some(o) = m.next() {
-            out.push(o);
-        }
-        out
-    }
+    use crate::machine::drain;
 
     #[test]
     fn expand_policy_enforces_single_session_drain_reclaimable_and_event_driven_pin() {
@@ -1151,6 +1484,54 @@ mod tests {
                 from_free: false,
             }]
         );
+    }
+
+    #[test]
+    fn unknown_arena_handlers_uniformly_refuse_with_unknown_pair() {
+        let mut pol = DualExpandPolicy::new();
+        let unknown = 99u32;
+        let inputs = [
+            ExpandInput::SetPoolCapacity {
+                rw_arena: unknown,
+                pool_units: 64,
+            },
+            ExpandInput::SetSessions {
+                arena: unknown,
+                sessions: 2,
+            },
+            ExpandInput::SetResizing {
+                arena: unknown,
+                resizing: true,
+            },
+            ExpandInput::SetBounded {
+                arena: unknown,
+                bounded: true,
+            },
+            ExpandInput::Resized {
+                arena: unknown,
+                units: 32,
+                given_units: 16,
+            },
+            ExpandInput::DonorFreed { arena: unknown },
+            ExpandInput::CancelInFlight { arena: unknown },
+            ExpandInput::RequestExpand {
+                target_arena: unknown,
+                missing_units: 4,
+                ro_has_reclaimable: false,
+                rw_held_units: 0,
+                rw_reserve_units: 0,
+            },
+        ];
+        for input in inputs {
+            pol.take(input);
+            assert_eq!(
+                drain(&mut pol),
+                vec![ExpandOutput::Refused {
+                    rule: ExpandRule::UnknownPair
+                }],
+                "input {input:?} must uniformly refuse unknown arena"
+            );
+        }
     }
 
     #[test]

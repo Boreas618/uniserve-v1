@@ -43,7 +43,7 @@ pub(crate) enum Maintenance {
         imported: bool,
         index: usize,
     },
-    /// Bounded `Request::List` scan across `self.cache`.
+    /// Bounded `Request::List` scan across `self.store.cache`.
     List {
         queue: QueueId,
         id: RequestId,
@@ -62,6 +62,7 @@ pub(crate) enum Maintenance {
     },
     /// Bounded cache/imported eviction for `region` (`whole_region` evicts both device and host
     /// copies in `region`; otherwise evicts paged blocks reaching past `(region, bytes)`).
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     EvictRegion {
         region: u8,
         bytes: u64,
@@ -69,7 +70,7 @@ pub(crate) enum Maintenance {
         imported: bool,
         index: usize,
     },
-    /// Bounded sweep of unheld copies whose rolled-back trial epoch left `self.trial`.
+    /// Bounded sweep of unheld copies whose rolled-back trial epoch left `self.topology.trial`.
     RollBackSweep { index: usize },
     /// Bounded promotion of trial epoch `epoch` cache entries plus dual-arena publish.
     CommitUpdate { epoch: u64, index: usize },
@@ -83,9 +84,9 @@ impl Maintenance {
             Maintenance::ShrinkResize { queue, .. } => queue.0 == client,
             Maintenance::List { queue, .. } => queue.0 == client,
             Maintenance::Evict { queue, .. } => queue.0 == client,
-            Maintenance::EvictRegion { .. }
-            | Maintenance::RollBackSweep { .. }
-            | Maintenance::CommitUpdate { .. } => false,
+            #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
+            Maintenance::EvictRegion { .. } => false,
+            Maintenance::RollBackSweep { .. } | Maintenance::CommitUpdate { .. } => false,
         }
     }
 }
@@ -99,7 +100,7 @@ impl BufferPool {
         proof {
             reveal(super::pending_maintenance_wf);
         }
-        self.active_maintenance.is_some() || !self.pending_maintenance.is_empty()
+        self.workload.active_maintenance.is_some() || !self.workload.pending_maintenance.is_empty()
     }
 
     /// Drops queued or active maintenance items belonging to closing session `client`.
@@ -108,52 +109,52 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).imports == old(self).imports,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if let Some(active) = self.active_maintenance.take() {
+        if let Some(active) = self.workload.active_maintenance.take() {
             if !active.belongs_to_client(client) {
-                self.active_maintenance = Some(active);
+                self.workload.active_maintenance = Some(active);
             }
         }
         proof {
             reveal(super::pending_maintenance_wf);
         }
         let mut kept: FifoQueue<Maintenance> = FifoQueue::new();
-        while !self.pending_maintenance.is_empty()
+        while !self.workload.pending_maintenance.is_empty()
             invariant
                 self.inv(),
-                self.pending_maintenance.wf(),
+                self.workload.pending_maintenance.wf(),
                 kept.wf(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imported_sources == old(self).imported_sources,
-                self.imports == old(self).imports,
-                self.blocks@ == old(self).blocks@,
-            decreases self.pending_maintenance.view().len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.store.blocks@ == old(self).store.blocks@,
+            decreases self.workload.pending_maintenance.view().len(),
         {
-            if let Some(item) = self.pending_maintenance.pop_front() {
+            if let Some(item) = self.workload.pending_maintenance.pop_front() {
                 if !item.belongs_to_client(client) {
                     kept.push_back(item);
                 }
@@ -162,7 +163,7 @@ impl BufferPool {
                 reveal(super::pending_maintenance_wf);
             }
         }
-        self.pending_maintenance = kept;
+        self.workload.pending_maintenance = kept;
     }
 
     /// Collects `(group_id, group_bit)` for every group belonging to `client`.
@@ -172,14 +173,14 @@ impl BufferPool {
     {
         let mut groups: Vec<(GroupId, Groups)> = Vec::new();
         let mut gi: usize = 0;
-        while gi < self.groups.len()
+        while gi < self.workload.groups.len()
             invariant
                 self.inv(),
-                0 <= gi <= self.groups.keys_spec().len(),
-            decreases self.groups.keys_spec().len() - gi,
+                0 <= gi <= self.workload.groups.keys_spec().len(),
+            decreases self.workload.groups.keys_spec().len() - gi,
         {
-            if self.groups.key_at(gi).0 == client {
-                let g = self.groups.key_at(gi).1;
+            if self.workload.groups.key_at(gi).0 == client {
+                let g = self.workload.groups.key_at(gi).1;
                 groups.push((g, group_bit(g)));
             }
             gi = gi + 1;
@@ -194,16 +195,16 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
     {
         let mut regions: Vec<u8> = Vec::new();
-        if let Some(entry) = self.cache_get(key) {
+        if let Some(entry) = self.store.cache_get(key) {
             let mut di: usize = 0;
             while di < entry.device.len()
                 invariant
@@ -213,7 +214,7 @@ impl BufferPool {
             {
                 let bid = entry.device[di].0;
                 if self.evicts_block(queue, bid) {
-                    regions.push(self.block_region(bid));
+                    regions.push(self.store.region(bid));
                 }
                 di = di + 1;
             }
@@ -223,13 +224,13 @@ impl BufferPool {
         while ri < regions.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
                 0 <= ri <= regions@.len(),
             decreases regions@.len() - ri,
         {
@@ -241,7 +242,7 @@ impl BufferPool {
         any
     }
 
-    /// Advances a `List` scan over `self.cache` by at most `budget` entries. Returns
+    /// Advances a `List` scan over `self.store.cache` by at most `budget` entries. Returns
     /// `(done, next_index, consumed)`.
     pub(crate) fn list_slice(
         &self,
@@ -258,14 +259,14 @@ impl BufferPool {
     {
         let mut ci: usize = start_index;
         let mut consumed: usize = 0;
-        while ci < self.cache.len() && consumed < budget
+        while ci < self.store.cache.len() && consumed < budget
             invariant
                 self.inv(),
                 consumed <= budget,
             decreases budget - consumed,
         {
-            let key = *self.cache.key_at(ci);
-            let entry = self.cache.val_at(ci);
+            let key = *self.store.cache.key_at(ci);
+            let entry = self.store.cache.val_at(ci);
             let mut held: Groups = 0;
             let mut j: usize = 0;
             while j < groups.len()
@@ -280,7 +281,7 @@ impl BufferPool {
                 j = j + 1;
             }
             let host_opt = match entry.host {
-                Some((hid, maker, _)) if self.visible(maker, client) => Some(hid),
+                Some((hid, maker, _)) if self.topology.visible(maker, client) => Some(hid),
                 _ => None,
             };
             let mut hosts: Groups = 0;
@@ -308,15 +309,15 @@ impl BufferPool {
             ci = ci + 1;
             consumed = consumed + 1;
         }
-        (ci >= self.cache.len(), ci, consumed)
+        (ci >= self.store.cache.len(), ci, consumed)
     }
 
-    /// Bounded eviction slice over `self.cache` (then `self.imported_sources`) for `region`.
+    /// Bounded eviction slice over `self.store.cache` (then `self.handoffs.imported_sources`) for `region`.
     ///
     /// - When `whole_region == true`: matches `close_region`'s exact host + device predicate on
-    ///   `self.cache`, then evicts unheld `imported_sources` reaching past `(region, 0)`.
-    /// - When `whole_region == false`: matches `evict_past(region, bytes)` on `self.cache` and
-    ///   `self.imported_sources`.
+    ///   `self.store.cache`, then evicts unheld `imported_sources` reaching past `(region, 0)`.
+    /// - When `whole_region == false`: matches `evict_past(region, bytes)` on `self.store.cache` and
+    ///   `self.handoffs.imported_sources`.
     /// - Swap-remove safe: when evicting an entry shrinks the map, `index` stays put so the
     ///   swapped-in tail element is inspected on the very next step.
     /// - When `flush_due` is set and at least one entry was evicted, flushes `return_due()` while
@@ -326,11 +327,8 @@ impl BufferPool {
     #[verifier::spinoff_prover]
     pub(crate) fn evict_region_slice(
         &mut self,
-        region: u8,
-        bytes: u64,
-        whole_region: bool,
-        start_imported: bool,
-        start_index: usize,
+        (region, bytes, whole_region): (u8, u64, bool),
+        (start_imported, start_index): (bool, usize),
         budget: usize,
         flush_due: bool,
     ) -> (res: (bool, bool, usize, usize))
@@ -338,14 +336,14 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            !flush_due ==> final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            !flush_due ==> final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            regions_units_le(old(self).regions@, final(self).regions@),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
             res.3 <= budget,
     {
         let mut imported = start_imported;
@@ -357,29 +355,29 @@ impl BufferPool {
             while consumed < budget
                 invariant
                     self.inv(),
-                    held_eq(self.ghost_held@, old(self).ghost_held@),
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
+                    held_eq(self._ghost_held@, old(self)._ghost_held@),
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
                     keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    regions_units_le(old(self).regions@, self.regions@),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    regions_units_le(old(self).topology.regions@, self.topology.regions@),
                     consumed <= budget,
                 decreases budget - consumed,
             {
-                let len_before = self.cache.len();
+                let len_before = self.store.cache.len();
                 if index >= len_before {
                     imported = true;
                     index = 0;
                     break;
                 }
-                let key = *self.cache.key_at(index);
+                let key = *self.store.cache.key_at(index);
                 let mut target_regions: Vec<u8> = Vec::new();
                 {
-                    let entry = self.cache.val_at(index);
+                    let entry = self.store.cache.val_at(index);
                     if whole_region {
                         if let Some((hid, _, _)) = entry.host {
-                            if self.block_region(hid) == region {
+                            if self.store.region(hid) == region {
                                 target_regions.push(region);
                             }
                         }
@@ -388,15 +386,15 @@ impl BufferPool {
                     while d < entry.device.len()
                         invariant
                             self.inv(),
-                            index < self.cache.keys_spec().len(),
-                            entry == self.cache.vals_spec()[index as int],
+                            index < self.store.cache.keys_spec().len(),
+                            entry == self.store.cache.vals_spec()[index as int],
                             0 <= d <= entry.device@.len(),
                         decreases entry.device@.len() - d,
                     {
                         let id = entry.device[d].0;
-                        let blk_region = self.block_region(id);
+                        let blk_region = self.store.region(id);
                         let matched = if whole_region {
-                            if self.block_paged(id) {
+                            if self.store.paged(id) {
                                 self.block_has_page_in(id, region as u32)
                                     || (blk_region == region
                                         && !self.block_published_elsewhere(id, region as u32))
@@ -416,13 +414,13 @@ impl BufferPool {
                 while r < target_regions.len()
                     invariant
                         self.inv(),
-                        held_eq(self.ghost_held@, old(self).ghost_held@),
-                        self.ghost_priv@ == old(self).ghost_priv@,
-                        self.ghost_commit@ == old(self).ghost_commit@,
+                        held_eq(self._ghost_held@, old(self)._ghost_held@),
+                        self._ghost_priv@ == old(self)._ghost_priv@,
+                        self._ghost_commit@ == old(self)._ghost_commit@,
                         keeps_outputs(*old(self), *self),
-                        self.now == old(self).now,
-                        self.regions@.len() == old(self).regions@.len(),
-                        regions_units_le(old(self).regions@, self.regions@),
+                        self.workload.now == old(self).workload.now,
+                        self.topology.regions@.len() == old(self).topology.regions@.len(),
+                        regions_units_le(old(self).topology.regions@, self.topology.regions@),
                         0 <= r <= target_regions@.len(),
                     decreases target_regions@.len() - r,
                 {
@@ -431,12 +429,12 @@ impl BufferPool {
                     }
                     r = r + 1;
                 }
-                if self.cache.len() >= len_before {
+                if self.store.cache.len() >= len_before {
                     index = index + 1;
                 }
                 consumed = consumed + 1;
             }
-            if !imported && index >= self.cache.len() {
+            if !imported && index >= self.store.cache.len() {
                 imported = true;
                 index = 0;
             }
@@ -446,60 +444,60 @@ impl BufferPool {
             while consumed < budget
                 invariant
                     self.inv(),
-                    held_eq(self.ghost_held@, old(self).ghost_held@),
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
+                    held_eq(self._ghost_held@, old(self)._ghost_held@),
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
                     keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    regions_units_le(old(self).regions@, self.regions@),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    regions_units_le(old(self).topology.regions@, self.topology.regions@),
                     consumed <= budget,
                 decreases budget - consumed,
             {
-                let len_before = self.imported_sources.len();
+                let len_before = self.handoffs.imported_sources.len();
                 if index >= len_before {
                     break;
                 }
-                let key = *self.imported_sources.key_at(index);
-                let bid = *self.imported_sources.val_at(index);
+                let key = *self.handoffs.imported_sources.key_at(index);
+                let bid = *self.handoffs.imported_sources.val_at(index);
                 let imp_bytes = if whole_region { 0u64 } else { bytes };
-                if self.block_refs(bid) == 1 && self.reaches_past(bid, region as u32, imp_bytes) {
+                if self.store.refs(bid) == 1 && self.reaches_past(bid, region as u32, imp_bytes) {
                     proof {
-                        self.imported_sources.lemma_wf_lens();
-                        self.imported_sources.lemma_map_view_at(index as int);
+                        self.handoffs.imported_sources.lemma_wf_lens();
+                        self.handoffs.imported_sources.lemma_map_view_at(index as int);
                         lemma_seq_sum_at(
-                            self.imported_sources.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             index as int,
                             f_bid_count(bid),
                         );
                         assert(block_refs_ok_fields(
-                            self.blocks@,
-                            self.ghost_held@,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.store.blocks@,
+                            self._ghost_held@,
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
+                            self.paging.placing.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             bid,
                         ));
                         lemma_subcounts_from_principal_refs(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.copies.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.workload.copies.vals_spec(),
                             bid,
                         );
-                        assert(seq_sum(self.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
+                        assert(seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(bid)) == 0);
                     }
                     if let Some(rm) = self.imported_sources_remove(&key) {
                         self.reclaim(rm);
                         any_evicted = true;
                     }
                 }
-                if self.imported_sources.len() >= len_before {
+                if self.handoffs.imported_sources.len() >= len_before {
                     index = index + 1;
                 }
                 consumed = consumed + 1;
@@ -512,11 +510,11 @@ impl BufferPool {
             self.restore_unpublished(saved);
         }
 
-        let done = imported && index >= self.imported_sources.len();
+        let done = imported && index >= self.handoffs.imported_sources.len();
         (done, imported, index, consumed)
     }
 
-    /// Bounded sweep of unheld copies whose trial epoch was removed from `self.trial`.
+    /// Bounded sweep of unheld copies whose trial epoch was removed from `self.topology.trial`.
     /// Returns `(done, next_index, consumed, any_evicted)`.
     pub(crate) fn sweep_slice(
         &mut self,
@@ -527,12 +525,12 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             res.2 <= budget,
     {
         let mut index = start_index;
@@ -541,43 +539,43 @@ impl BufferPool {
         while consumed < budget
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 consumed <= budget,
             decreases budget - consumed,
         {
-            let len_before = self.cache.len();
+            let len_before = self.store.cache.len();
             if index >= len_before {
                 break;
             }
-            let key = *self.cache.key_at(index);
+            let key = *self.store.cache.key_at(index);
             let mut regions: Vec<u8> = Vec::new();
             {
-                let entry = self.cache.val_at(index);
+                let entry = self.store.cache.val_at(index);
                 let mut di: usize = 0;
                 while di < entry.device.len()
                     invariant
                         self.inv(),
-                        index < self.cache.keys_spec().len(),
-                        entry == self.cache.vals_spec()[index as int],
+                        index < self.store.cache.keys_spec().len(),
+                        entry == self.store.cache.vals_spec()[index as int],
                         0 <= di <= entry.device@.len(),
                     decreases entry.device@.len() - di,
                 {
                     let (bid, maker) = entry.device[di];
                     if let Some(ep) = maker {
-                        if self.trial_find(ep).is_none() {
-                            regions.push(self.block_region(bid));
+                        if self.topology.trial_find(ep).is_none() {
+                            regions.push(self.store.region(bid));
                         }
                     }
                     di = di + 1;
                 }
                 if let Some((hid, Some(ep), _)) = entry.host {
-                    if self.trial_find(ep).is_none() {
-                        regions.push(self.block_region(hid));
+                    if self.topology.trial_find(ep).is_none() {
+                        regions.push(self.store.region(hid));
                     }
                 }
             }
@@ -585,12 +583,12 @@ impl BufferPool {
             while r < regions.len()
                 invariant
                     self.inv(),
-                    held_eq(self.ghost_held@, old(self).ghost_held@),
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
+                    held_eq(self._ghost_held@, old(self)._ghost_held@),
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
                     keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
                     0 <= r <= regions@.len(),
                 decreases regions@.len() - r,
             {
@@ -599,12 +597,12 @@ impl BufferPool {
                 }
                 r = r + 1;
             }
-            if self.cache.len() >= len_before {
+            if self.store.cache.len() >= len_before {
                 index = index + 1;
             }
             consumed = consumed + 1;
         }
-        (index >= self.cache.len(), index, consumed, any_evicted)
+        (index >= self.store.cache.len(), index, consumed, any_evicted)
     }
 
     /// Bounded promotion of trial epoch `epoch` cache entries plus dual-arena publish.
@@ -619,26 +617,26 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             res.2 <= budget,
     {
         let mut index = start_index;
         let mut consumed: usize = 0;
         let mut promoted: Vec<(BlockId, u8)> = Vec::new();
-        while index < self.cache.len() && consumed < budget
+        while index < self.store.cache.len() && consumed < budget
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 consumed <= budget,
             decreases budget - consumed,
         {
@@ -650,12 +648,12 @@ impl BufferPool {
         while pi < promoted.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= pi <= promoted@.len(),
             decreases promoted@.len() - pi,
         {
@@ -663,7 +661,7 @@ impl BufferPool {
             self.publish_block_if_dual(OwnerId(0), class, 0, bid);
             pi = pi + 1;
         }
-        (index >= self.cache.len(), index, consumed)
+        (index >= self.store.cache.len(), index, consumed)
     }
 
     /// O(1) check whether `Request::Resize { arena, bytes }` is a ledger-owned shrink owned by
@@ -672,16 +670,16 @@ impl BufferPool {
         requires
             self.inv(),
     {
-        if arena > 255 || (arena as usize) >= self.regions.len() {
+        if arena > 255 || (arena as usize) >= self.topology.regions.len() {
             return None;
         }
         let region = arena as u8;
-        let part = self.regions[region as usize].part_bytes;
+        let part = self.topology.regions[region as usize].part_bytes;
         if part == 0 || bytes % part != 0 || bytes / part > u32::MAX as u64 {
             return None;
         }
         let wanted = (bytes / part) as u32;
-        let now = self.regions[region as usize].units();
+        let now = self.topology.regions[region as usize].units();
         if wanted >= now {
             return None;
         }
@@ -689,7 +687,7 @@ impl BufferPool {
             Some(i) => i,
             None => return None,
         };
-        let lessee = self.ledgers.val_at(lidx).lessee();
+        let lessee = self.paging.ledgers.val_at(lidx).lessee();
         if lessee.0 != queue.0 || lessee.1 != queue.1 {
             return None;
         }
@@ -709,8 +707,8 @@ impl BufferPool {
             final(self).inv(),
             keeps_held(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             res.1 <= budget,
     {
         match item {
@@ -723,11 +721,11 @@ impl BufferPool {
                 imported,
                 index,
             } => {
-                if self.sessions_find(queue.0).is_none() {
+                if self.topology.sessions_find(queue.0).is_none() {
                     return (None, 0);
                 }
                 let (done, next_imported, next_index, consumed) =
-                    self.evict_region_slice(region, bytes, false, imported, index, budget, true);
+                    self.evict_region_slice((region, bytes, false), (imported, index), budget, true);
                 if done {
                     let result = self.resize_inner(queue, id, arena, bytes, false);
                     match result {
@@ -760,7 +758,7 @@ impl BufferPool {
                 next_index,
                 mut listed,
             } => {
-                if self.sessions_find(queue.0).is_none() {
+                if self.topology.sessions_find(queue.0).is_none() {
                     return (None, 0);
                 }
                 let (done, next_i, consumed) =
@@ -790,7 +788,7 @@ impl BufferPool {
                 mut next_index,
                 mut evicted,
             } => {
-                if self.sessions_find(queue.0).is_none() {
+                if self.topology.sessions_find(queue.0).is_none() {
                     return (None, 0);
                 }
                 let mut consumed: usize = 0;
@@ -798,12 +796,12 @@ impl BufferPool {
                 while next_index < keys.len() && consumed < budget
                     invariant
                         self.inv(),
-                        held_eq(self.ghost_held@, old(self).ghost_held@),
-                        self.ghost_priv@ == old(self).ghost_priv@,
-                        self.ghost_commit@ == old(self).ghost_commit@,
+                        held_eq(self._ghost_held@, old(self)._ghost_held@),
+                        self._ghost_priv@ == old(self)._ghost_priv@,
+                        self._ghost_commit@ == old(self)._ghost_commit@,
                         keeps_outputs(*old(self), *self),
-                        self.now == old(self).now,
-                        self.regions@.len() == old(self).regions@.len(),
+                        self.workload.now == old(self).workload.now,
+                        self.topology.regions@.len() == old(self).topology.regions@.len(),
                         consumed <= budget,
                     decreases budget - consumed,
                 {
@@ -835,6 +833,7 @@ impl BufferPool {
                     )
                 }
             }
+            #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
             Maintenance::EvictRegion {
                 region,
                 bytes,
@@ -843,11 +842,8 @@ impl BufferPool {
                 index,
             } => {
                 let (done, next_imported, next_index, consumed) = self.evict_region_slice(
-                    region,
-                    bytes,
-                    whole_region,
-                    imported,
-                    index,
+                    (region, bytes, whole_region),
+                    (imported, index),
                     budget,
                     true,
                 );
@@ -895,7 +891,7 @@ impl BufferPool {
     }
 
     /// Runs `item` inline up to `budget` entries (when `budget > 0`) and queues any remainder in
-    /// `self.pending_maintenance`.
+    /// `self.workload.pending_maintenance`.
     fn run_or_enqueue_maintenance(&mut self, item: Maintenance, budget: usize)
         requires
             old(self).inv(),
@@ -903,19 +899,19 @@ impl BufferPool {
             final(self).inv(),
             keeps_held(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         proof {
             reveal(super::pending_maintenance_wf);
         }
         if budget == 0 {
-            self.pending_maintenance.push_back(item);
+            self.workload.pending_maintenance.push_back(item);
             return;
         }
         let (rem, _consumed) = self.step_one_maintenance(item, budget);
         if let Some(pending) = rem {
-            self.pending_maintenance.push_back(pending);
+            self.workload.pending_maintenance.push_back(pending);
         }
     }
 
@@ -940,9 +936,9 @@ impl BufferPool {
         proof {
             reveal(super::pending_maintenance_wf);
         }
-        let mut active = self.active_maintenance.take();
+        let mut active = self.workload.active_maintenance.take();
         let mut pending: FifoQueue<Maintenance> = FifoQueue::new();
-        core::mem::swap(&mut self.pending_maintenance, &mut pending);
+        core::mem::swap(&mut self.workload.pending_maintenance, &mut pending);
 
         let mut remaining: usize = if budget == 0 { 1 } else { budget };
         while remaining > 0
@@ -951,8 +947,8 @@ impl BufferPool {
                 pending.wf(),
                 keeps_held(*old(self), *self),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
             decreases
                 remaining,
                 (if active.is_some() { 1nat } else { 0nat }) + pending.view().len(),
@@ -981,33 +977,33 @@ impl BufferPool {
         proof {
             reveal(super::pending_maintenance_wf);
         }
-        while !self.pending_maintenance.is_empty()
+        while !self.workload.pending_maintenance.is_empty()
             invariant
                 self.inv(),
-                self.pending_maintenance.wf(),
+                self.workload.pending_maintenance.wf(),
                 pending.wf(),
                 keeps_held(*old(self), *self),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-            decreases self.pending_maintenance.view().len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+            decreases self.workload.pending_maintenance.view().len(),
         {
-            if let Some(extra) = self.pending_maintenance.pop_front() {
+            if let Some(extra) = self.workload.pending_maintenance.pop_front() {
                 pending.push_back(extra);
             }
             proof {
                 reveal(super::pending_maintenance_wf);
             }
         }
-        if let Some(new_active) = self.active_maintenance.take() {
+        if let Some(new_active) = self.workload.active_maintenance.take() {
             if active.is_none() {
                 active = Some(new_active);
             } else {
                 pending.push_back(new_active);
             }
         }
-        self.active_maintenance = active;
-        self.pending_maintenance = pending;
+        self.workload.active_maintenance = active;
+        self.workload.pending_maintenance = pending;
         self.has_pending_maintenance()
     }
 
@@ -1041,7 +1037,7 @@ impl BufferPool {
         }
         match request {
             Request::List => {
-                if self.cache.len() == 0 {
+                if self.store.cache.len() == 0 {
                     self.complete(queue, id, Completion::Listing { keys: Vec::new() });
                     self.settle();
                     return;
@@ -1118,10 +1114,10 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        if let Some(tidx) = self.trial.find(&epoch) {
-            self.trial.set_val(tidx, false);
+        if let Some(tidx) = self.topology.trial.find(&epoch) {
+            self.topology.trial.set_val(tidx, false);
         }
-        if self.cache.len() == 0 {
+        if self.store.cache.len() == 0 {
             return;
         }
         let item = Maintenance::CommitUpdate { epoch, index: 0 };
@@ -1141,32 +1137,32 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        let on_trial = match self.trial_find(epoch) {
-            Some(idx) => *self.trial.val_at(idx),
+        let on_trial = match self.topology.trial_find(epoch) {
+            Some(idx) => *self.topology.trial.val_at(idx),
             None => false,
         };
         if on_trial && self.session(epoch).is_none() {
-            if let Some(idx) = self.trial_find(epoch) {
+            if let Some(idx) = self.topology.trial_find(epoch) {
                 proof {
-                    self.trial.lemma_map_view_at(idx as int);
+                    self.topology.trial.lemma_map_view_at(idx as int);
                 }
                 let ghost pre = *self;
-                let _ = self.trial.remove_at(idx);
+                let _ = self.topology.trial.remove_at(idx);
                 proof {
-                    assert forall|c: ClientId| #[trigger] self.sessions.map_view().dom().contains(c)
-                        implies self.trial.map_view().dom().contains(self.sessions.map_view()[c])
+                    assert forall|c: ClientId| #[trigger] self.topology.sessions.map_view().dom().contains(c)
+                        implies self.topology.trial.map_view().dom().contains(self.topology.sessions.map_view()[c])
                     by {
-                        assert(pre.sessions.dom_spec().contains(c));
-                        assert(pre.sessions.map_view()[c] != epoch);
+                        assert(pre.topology.sessions.dom_spec().contains(c));
+                        assert(pre.topology.sessions.map_view()[c] != epoch);
                     };
                     assert(super::sessions_meta_wf(
-                        self.sessions.map_view(),
-                        self.trial.map_view(),
-                        self.groups.map_view(),
-                        self.owners.map_view(),
-                        self.copies.map_view(),
-                        self.imports.dom_spec(),
-                        self.ghost_closing@,
+                        self.topology.sessions.map_view(),
+                        self.topology.trial.map_view(),
+                        self.workload.groups.map_view(),
+                        self.workload.owners.map_view(),
+                        self.workload.copies.map_view(),
+                        self.handoffs.imports.dom_spec(),
+                        self._ghost_closing@,
                     ));
                 }
             }
@@ -1179,6 +1175,7 @@ impl BufferPool {
     /// both device and host copies in `region` for pre-drain before `retire_region`/`end`),
     /// advancing at most `budget` entries inline (`0` = enqueue only; remainder finishes via
     /// [`Self::step_maintenance`]).
+    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
     pub fn evict_region_budgeted(&mut self, region: u8, bytes: u64, budget: usize)
         requires
             old(self).inv(),
@@ -1189,7 +1186,7 @@ impl BufferPool {
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
     {
-        if (region as usize) >= self.regions.len() {
+        if (region as usize) >= self.topology.regions.len() {
             return;
         }
         let whole_region = bytes == 0;

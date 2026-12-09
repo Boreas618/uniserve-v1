@@ -619,7 +619,7 @@ impl MainProcess {
                         storage,
                         self.generations.options.clone(),
                         members,
-                        hlse_core::updater::sanitizer::StartKind::EpochTarget {
+                        hlse_core::sanitizer::StartKind::EpochTarget {
                             early_eligible: false,
                             comparison_required: self.launch.engine_config.sanitizer.enabled,
                         },

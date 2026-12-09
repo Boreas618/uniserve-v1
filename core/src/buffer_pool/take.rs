@@ -131,37 +131,37 @@ impl BufferPool {
             self.inv(),
         ensures
             !res ==> forall|gi: int, di: int|
-                0 <= gi < self.groups.vals_spec().len()
-                    && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
-                ==> match (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1 {
+                0 <= gi < self.workload.groups.vals_spec().len()
+                    && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
                     Deferred::Commit { block, .. } => block != bid,
                     _ => true,
                 },
     {
         proof {
-            self.groups.lemma_wf_lens();
+            self.workload.groups.lemma_wf_lens();
         }
         let mut gi: usize = 0;
-        while gi < self.groups.len()
+        while gi < self.workload.groups.len()
             invariant
                 self.inv(),
-                0 <= gi <= self.groups.keys_spec().len(),
+                0 <= gi <= self.workload.groups.keys_spec().len(),
                 forall|g2: int, d2: int|
                     0 <= g2 < gi
-                        && 0 <= d2 < (#[trigger] self.groups.vals_spec()[g2]).deferred@.len()
-                    ==> match (#[trigger] self.groups.vals_spec()[g2].deferred@[d2]).1 {
+                        && 0 <= d2 < (#[trigger] self.workload.groups.vals_spec()[g2]).deferred@.len()
+                    ==> match (#[trigger] self.workload.groups.vals_spec()[g2].deferred@[d2]).1 {
                         Deferred::Commit { block, .. } => block != bid,
                         _ => true,
                     },
-            decreases self.groups.keys_spec().len() - gi,
+            decreases self.workload.groups.keys_spec().len() - gi,
         {
-            let deferred = &self.groups.val_at(gi).deferred;
+            let deferred = &self.workload.groups.val_at(gi).deferred;
             let mut di: usize = 0;
             while di < deferred.len()
                 invariant
                     self.inv(),
-                    gi < self.groups.keys_spec().len(),
-                    *deferred == self.groups.vals_spec()[gi as int].deferred,
+                    gi < self.workload.groups.keys_spec().len(),
+                    *deferred == self.workload.groups.vals_spec()[gi as int].deferred,
                     0 <= di <= deferred@.len(),
                     forall|d2: int|
                         0 <= d2 < di ==> match (#[trigger] deferred@[d2]).1 {
@@ -197,80 +197,80 @@ impl BufferPool {
     )
         requires
             old(self).inv(),
-            lidx < old(self).owners.keys_spec().len(),
-            oidx < old(self).owners.keys_spec().len(),
+            lidx < old(self).workload.owners.keys_spec().len(),
+            oidx < old(self).workload.owners.keys_spec().len(),
             lidx != oidx,
-            (class as usize) < old(self).owners.vals_spec()[lidx as int].tables@.len(),
-            (class as usize) < old(self).owners.vals_spec()[oidx as int].tables@.len(),
-            table_lookup_spec(old(self).owners.vals_spec()[lidx as int].tables@[class as int]@, pos)
+            (class as usize) < old(self).workload.owners.vals_spec()[lidx as int].tables@.len(),
+            (class as usize) < old(self).workload.owners.vals_spec()[oidx as int].tables@.len(),
+            table_lookup_spec(old(self).workload.owners.vals_spec()[lidx as int].tables@[class as int]@, pos)
                 == Some(held),
-            !table_has_pos(old(self).owners.vals_spec()[oidx as int].tables@[class as int]@, pos),
+            !table_has_pos(old(self).workload.owners.vals_spec()[oidx as int].tables@[class as int]@, pos),
             match held {
                 Held::Private(bid) => forall|gi: int, di: int|
-                    0 <= gi < old(self).groups.vals_spec().len()
-                        && 0 <= di < (#[trigger] old(self).groups.vals_spec()[gi]).deferred@.len()
-                    ==> match (#[trigger] old(self).groups.vals_spec()[gi].deferred@[di]).1 {
+                    0 <= gi < old(self).workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] old(self).workload.groups.vals_spec()[gi]).deferred@.len()
+                    ==> match (#[trigger] old(self).workload.groups.vals_spec()[gi].deferred@[di]).1 {
                         Deferred::Commit { block, .. } => block != bid,
                         _ => true,
                     },
                 Held::Shared(bid) => (
                     block_seen_map(
-                        old(self).cache.map_view(),
-                        old(self).sessions.map_view(),
+                        old(self).store.cache.map_view(),
+                        old(self).topology.sessions.map_view(),
                         bid,
-                        old(self).owners.keys_spec()[oidx as int].0,
+                        old(self).workload.owners.keys_spec()[oidx as int].0,
                     )
                     && forall|i: int|
-                        0 <= i < old(self).imported_sources.keys_spec().len()
-                            && old(self).imported_sources.vals_spec()[i] == bid
-                        ==> (#[trigger] old(self).imported_sources.keys_spec()[i]).client
-                            == old(self).owners.keys_spec()[oidx as int].0
+                        0 <= i < old(self).handoffs.imported_sources.keys_spec().len()
+                            && old(self).handoffs.imported_sources.vals_spec()[i] == bid
+                        ==> (#[trigger] old(self).handoffs.imported_sources.keys_spec()[i]).client
+                            == old(self).workload.owners.keys_spec()[oidx as int].0
                 ),
             },
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).sessions == old(self).sessions,
-            final(self).blocks@ == old(self).blocks@,
-            final(self).owners.keys_spec() == old(self).owners.keys_spec(),
-            final(self).owners.vals_spec().len() == old(self).owners.vals_spec().len(),
-            (class as usize) < final(self).owners.vals_spec()[lidx as int].tables@.len(),
-            (class as usize) < final(self).owners.vals_spec()[oidx as int].tables@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).workload.owners.keys_spec() == old(self).workload.owners.keys_spec(),
+            final(self).workload.owners.vals_spec().len() == old(self).workload.owners.vals_spec().len(),
+            (class as usize) < final(self).workload.owners.vals_spec()[lidx as int].tables@.len(),
+            (class as usize) < final(self).workload.owners.vals_spec()[oidx as int].tables@.len(),
             forall|p: u32| p != pos ==>
                 table_lookup_spec(
-                    final(self).owners.vals_spec()[lidx as int].tables@[class as int]@,
+                    final(self).workload.owners.vals_spec()[lidx as int].tables@[class as int]@,
                     p,
                 ) == table_lookup_spec(
-                    old(self).owners.vals_spec()[lidx as int].tables@[class as int]@,
+                    old(self).workload.owners.vals_spec()[lidx as int].tables@[class as int]@,
                     p,
                 ),
             forall|p: u32| p != pos ==>
                 table_has_pos(
-                    final(self).owners.vals_spec()[oidx as int].tables@[class as int]@,
+                    final(self).workload.owners.vals_spec()[oidx as int].tables@[class as int]@,
                     p,
                 ) == table_has_pos(
-                    old(self).owners.vals_spec()[oidx as int].tables@[class as int]@,
+                    old(self).workload.owners.vals_spec()[oidx as int].tables@[class as int]@,
                     p,
                 ),
     {
-        let ghost pre_owners = self.owners.vals_spec();
-        let ghost pre_owners_map = self.owners.map_view();
+        let ghost pre_owners = self.workload.owners.vals_spec();
+        let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_lender = pre_owners[lidx as int];
         let ghost pre_target = pre_owners[oidx as int];
-        let ghost lkey = self.owners.keys_spec()[lidx as int];
-        let ghost okey = self.owners.keys_spec()[oidx as int];
+        let ghost lkey = self.workload.owners.keys_spec()[lidx as int];
+        let ghost okey = self.workload.owners.keys_spec()[oidx as int];
         proof {
-            self.owners.lemma_map_view_at(lidx as int);
-            self.owners.lemma_map_view_at(oidx as int);
+            self.workload.owners.lemma_map_view_at(lidx as int);
+            self.workload.owners.lemma_map_view_at(oidx as int);
         }
 
         let mut lender = Owner {
@@ -279,15 +279,15 @@ impl BufferPool {
             tables: Vec::new(),
             moving: false,
         };
-        self.owners.swap_val(lidx, &mut lender);
+        self.workload.owners.swap_val(lidx, &mut lender);
         let mut ltbl: Vec<(u32, Held)> = Vec::new();
         lender.tables.set_and_swap(class as usize, &mut ltbl);
         let removed = table_remove(&mut ltbl, pos);
         lender.tables.set_and_swap(class as usize, &mut ltbl);
         let ghost new_lender = lender;
-        self.owners.swap_val(lidx, &mut lender);
-        let ghost mid_owners = self.owners.vals_spec();
-        let ghost mid_owners_map = self.owners.map_view();
+        self.workload.owners.swap_val(lidx, &mut lender);
+        let ghost mid_owners = self.workload.owners.vals_spec();
+        let ghost mid_owners_map = self.workload.owners.map_view();
 
         let moved = match removed {
             Some(m) => m,
@@ -304,13 +304,13 @@ impl BufferPool {
             tables: Vec::new(),
             moving: false,
         };
-        self.owners.swap_val(oidx, &mut target);
+        self.workload.owners.swap_val(oidx, &mut target);
         let mut ttbl: Vec<(u32, Held)> = Vec::new();
         target.tables.set_and_swap(class as usize, &mut ttbl);
         let _prev = table_insert(&mut ttbl, pos, moved);
         target.tables.set_and_swap(class as usize, &mut ttbl);
         let ghost new_target = target;
-        self.owners.swap_val(oidx, &mut target);
+        self.workload.owners.swap_val(oidx, &mut target);
 
         proof {
             assert(moved == held);
@@ -321,15 +321,15 @@ impl BufferPool {
             assert(new_lender.tables@ =~= pre_lender.tables@.update(class as int, new_lender.tables@[class as int]));
             assert(new_target.tables@ =~= pre_target.tables@.update(class as int, new_target.tables@[class as int]));
             assert(mid_owners =~= pre_owners.update(lidx as int, new_lender));
-            assert(self.owners.vals_spec() =~= mid_owners.update(oidx as int, new_target));
+            assert(self.workload.owners.vals_spec() =~= mid_owners.update(oidx as int, new_target));
             assert(mid_owners_map =~= pre_owners_map.insert(lkey, new_lender));
-            assert(self.owners.map_view() =~= mid_owners_map.insert(okey, new_target));
+            assert(self.workload.owners.map_view() =~= mid_owners_map.insert(okey, new_target));
 
-            assert(owner_tables_wf(self.owners.map_view())) by {
+            assert(owner_tables_wf(self.workload.owners.map_view())) by {
                 assert forall|ok: (ClientId, OwnerId), c: int|
-                    self.owners.map_view().dom().contains(ok)
-                        && 0 <= c < (#[trigger] self.owners.map_view()[ok].tables@).len()
-                implies table_sorted((#[trigger] self.owners.map_view()[ok].tables@[c])@) by {
+                    self.workload.owners.map_view().dom().contains(ok)
+                        && 0 <= c < (#[trigger] self.workload.owners.map_view()[ok].tables@).len()
+                implies table_sorted((#[trigger] self.workload.owners.map_view()[ok].tables@[c])@) by {
                     if ok == lkey {
                         if c != class as int {
                             assert(new_lender.tables@[c] == pre_lender.tables@[c]);
@@ -339,7 +339,7 @@ impl BufferPool {
                             assert(new_target.tables@[c] == pre_target.tables@[c]);
                         }
                     } else {
-                        assert(self.owners.map_view()[ok] == pre_owners_map[ok]);
+                        assert(self.workload.owners.map_view()[ok] == pre_owners_map[ok]);
                     }
                 };
             };
@@ -347,97 +347,97 @@ impl BufferPool {
             lemma_owner_table_transfer_sums(
                 pre_owners,
                 mid_owners,
-                self.owners.vals_spec(),
+                self.workload.owners.vals_spec(),
                 lidx as int,
                 oidx as int,
                 class as int,
                 held,
             );
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
             };
             assert(roles_ok_fields(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             )) by {
                 assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ) by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
+                        self.store.cache.vals_spec(),
                         pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self._ghost_held@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
             };
 
             assert(deferred_commits_wf(
-                self.groups.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.blocks@,
+                self.workload.groups.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.store.blocks@,
             )) by {
                 assert forall|gi: int, di: int|
-                    0 <= gi < self.groups.vals_spec().len()
-                        && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                 implies deferred_item_wf(
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.blocks@,
-                    (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.blocks@,
+                    (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
                 ) by {
-                    let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.blocks@, d));
+                    let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                     match d {
                         Deferred::Commit { queue, owner: co, class: cc, at: ca, block: cb, .. } => {
-                            if seq_sum(self.owners.vals_spec(), f_owner_priv_refs(cb)) > 0 {
+                            if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(cb)) > 0 {
                                 assert(seq_sum(pre_owners, f_owner_priv_refs(cb)) > 0);
                                 let dk = (queue.0, co);
                                 if dk == lkey {
@@ -460,7 +460,7 @@ impl BufferPool {
                                         assert(new_target.tables@[cc as int] == pre_target.tables@[cc as int]);
                                     }
                                 } else {
-                                    assert(self.owners.map_view()[dk] == pre_owners_map[dk]);
+                                    assert(self.workload.owners.map_view()[dk] == pre_owners_map[dk]);
                                 }
                             }
                         }
@@ -470,16 +470,16 @@ impl BufferPool {
             };
 
             lemma_slot_copies_wf_same_slot(
-                self.copies.map_view(),
+                self.workload.copies.map_view(),
                 pre_owners_map,
                 mid_owners_map,
                 lkey,
                 new_lender,
             );
             lemma_slot_copies_wf_same_slot(
-                self.copies.map_view(),
+                self.workload.copies.map_view(),
                 mid_owners_map,
-                self.owners.map_view(),
+                self.workload.owners.map_view(),
                 okey,
                 new_target,
             );
@@ -487,7 +487,7 @@ impl BufferPool {
             lemma_owners_priv_valid_wf_remove(
                 pre_owners,
                 mid_owners,
-                self.blocks@,
+                self.store.blocks@,
                 lidx as int,
                 class as int,
                 pos,
@@ -501,8 +501,8 @@ impl BufferPool {
             }
             lemma_owners_priv_valid_wf_table(
                 mid_owners,
-                self.owners.vals_spec(),
-                self.blocks@,
+                self.workload.owners.vals_spec(),
+                self.store.blocks@,
                 oidx as int,
                 class as int,
                 pos,
@@ -521,22 +521,22 @@ impl BufferPool {
             };
             lemma_pins_visible_owner_same(
                 pre_owners_map,
-                self.cache.map_view(),
-                self.sessions.map_view(),
+                self.store.cache.map_view(),
+                self.topology.sessions.map_view(),
                 lkey,
                 new_lender,
             );
             lemma_imported_sources_owner_same(
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.store.blocks@,
                 pre_owners_map,
-                self.sessions.map_view(),
+                self.topology.sessions.map_view(),
                 lkey,
                 new_lender,
             );
             let added = |b: BlockId| held == Held::Shared(b);
-            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
+            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.workload.owners.map_view(), o, b)
                 implies owner_pins(mid_owners_map, o, b) || (o.0 == okey.0 && added(b))
             by {
                 if o == okey {
@@ -547,24 +547,24 @@ impl BufferPool {
                         f_owner_table_shared_refs(b),
                     );
                 } else {
-                    assert(self.owners.map_view()[o] == mid_owners_map[o]);
+                    assert(self.workload.owners.map_view()[o] == mid_owners_map[o]);
                 }
             };
             lemma_pins_visible_owners(
                 mid_owners_map,
-                self.owners.map_view(),
-                self.cache.map_view(),
-                self.sessions.map_view(),
+                self.workload.owners.map_view(),
+                self.store.cache.map_view(),
+                self.topology.sessions.map_view(),
                 okey.0,
                 added,
             );
             lemma_imported_sources_owners(
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.store.blocks@,
                 mid_owners_map,
-                self.owners.map_view(),
-                self.sessions.map_view(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
                 okey.0,
                 added,
             );
@@ -593,113 +593,113 @@ impl BufferPool {
             self.inv(),
         ensures
             res ==> (
-                (bid as int) < self.blocks@.len()
-                && self.blocks@[bid as int].is_some()
-                && block_seen_map(self.cache.map_view(), self.sessions.map_view(), bid, client)
+                (bid as int) < self.store.blocks@.len()
+                && self.store.blocks@[bid as int].is_some()
+                && block_seen_map(self.store.cache.map_view(), self.topology.sessions.map_view(), bid, client)
                 && forall|i: int|
-                    0 <= i < self.imported_sources.keys_spec().len()
-                        && self.imported_sources.vals_spec()[i] == bid
-                    ==> (#[trigger] self.imported_sources.keys_spec()[i]).client == client
+                    0 <= i < self.handoffs.imported_sources.keys_spec().len()
+                        && self.handoffs.imported_sources.vals_spec()[i] == bid
+                    ==> (#[trigger] self.handoffs.imported_sources.keys_spec()[i]).client == client
             ),
     {
-        let region = match self.region(client, group, class) {
+        let region = match self.workload.region(client, group, class) {
             Ok(r) => r,
             Err(_) => return false,
         };
         let memory = self.lies_in(region, self.memory(client, group));
         let paged = self.paged_class(client, class);
-        let wanted = self.representation(client, class);
-        let key = match self.block_key(bid) {
+        let wanted = self.topology.representation(client, class);
+        let key = match self.store.key(bid) {
             Some(k) => k,
             None => {
                 // Not in `cache`: check same-session `imported_sources` in O(1) (`key.client == client`).
-                let ik = match self.imported_source_key(bid) {
+                let ik = match self.handoffs.imported_source_key(bid) {
                     Some(k) => k,
                     None => return false,
                 };
                 let placed = if paged {
-                    self.block_paged(bid)
+                    self.store.paged(bid)
                 } else {
-                    self.block_region(bid) == region
+                    self.store.region(bid) == region
                 };
-                let held = self.block_encoding(bid);
+                let held = self.store.encoding(bid);
                 if ik.client == client
                     && ik.class == class
                     && placed
                     && bytes32_eq(&held.0, &wanted.0)
                     && bytes32_eq(&held.1, &wanted.1)
-                    && self.block_valid(bid).meets(memory)
+                    && self.store.valid(bid).meets(memory)
                     && !self.block_in_foreign_dual_mutable(client, bid)
                 {
                     proof {
-                        self.imported_sources.lemma_wf_lens();
+                        self.handoffs.imported_sources.lemma_wf_lens();
                         let ii = choose|i: int|
-                            0 <= i < self.imported_sources.keys_spec().len()
-                                && self.imported_sources.keys_spec()[i] == ik;
-                        self.imported_sources.lemma_map_view_at(ii);
-                        assert(self.imported_sources.vals_spec()[ii] == bid);
+                            0 <= i < self.handoffs.imported_sources.keys_spec().len()
+                                && self.handoffs.imported_sources.keys_spec()[i] == ik;
+                        self.handoffs.imported_sources.lemma_map_view_at(ii);
+                        assert(self.handoffs.imported_sources.vals_spec()[ii] == bid);
                         lemma_seq_sum_at(
-                            self.imported_sources.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             ii,
                             super::f_bid_count(bid),
                         );
                         assert(block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
-                            self.ghost_held@,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
+                            self._ghost_held@,
+                            self._ghost_priv@,
+                            self._ghost_commit@,
                             bid,
                         ));
                         self.lemma_held_is_live(bid);
                         // `imp >= 1 ==> cr == 0`: absent from `cache`, so `block_seen_map` is vacuous.
                         assert forall|k: Key, d: int|
-                            self.cache.map_view().dom().contains(k)
-                                && 0 <= d < self.cache.map_view()[k].device@.len()
-                                && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
+                            self.store.cache.map_view().dom().contains(k)
+                                && 0 <= d < self.store.cache.map_view()[k].device@.len()
+                                && (#[trigger] self.store.cache.map_view()[k].device@[d]).0 == bid
                             implies spec_visible_client(
-                                self.sessions.map_view(),
-                                self.cache.map_view()[k].device@[d].1,
+                                self.topology.sessions.map_view(),
+                                self.store.cache.map_view()[k].device@[d].1,
                                 client,
                             )
                         by {
-                            self.cache.lemma_wf_lens();
+                            self.store.cache.lemma_wf_lens();
                             let c2 = choose|c: int|
-                                0 <= c < self.cache.keys_spec().len()
-                                    && self.cache.keys_spec()[c] == k;
-                            self.cache.lemma_map_view_at(c2);
+                                0 <= c < self.store.cache.keys_spec().len()
+                                    && self.store.cache.keys_spec()[c] == k;
+                            self.store.cache.lemma_map_view_at(c2);
                             lemma_seq_sum_at(
-                                self.cache.vals_spec()[c2].device@,
+                                self.store.cache.vals_spec()[c2].device@,
                                 d,
                                 f_device_refs(bid),
                             );
                             lemma_seq_sum_at(
-                                self.cache.vals_spec(),
+                                self.store.cache.vals_spec(),
                                 c2,
                                 f_entry_device_refs(bid),
                             );
                         };
                         // `imp <= 1`: `ii` is the unique entry in `imported_sources` for `bid`.
                         assert forall|j: int|
-                            0 <= j < self.imported_sources.keys_spec().len()
-                                && self.imported_sources.vals_spec()[j] == bid
-                            implies (#[trigger] self.imported_sources.keys_spec()[j]).client == client
+                            0 <= j < self.handoffs.imported_sources.keys_spec().len()
+                                && self.handoffs.imported_sources.vals_spec()[j] == bid
+                            implies (#[trigger] self.handoffs.imported_sources.keys_spec()[j]).client == client
                         by {
                             if j != ii {
                                 if j < ii {
                                     crate::collections::lemma_seq_sum_two_at(
-                                        self.imported_sources.vals_spec(),
+                                        self.handoffs.imported_sources.vals_spec(),
                                         j,
                                         ii,
                                         super::f_bid_count(bid),
                                     );
                                 } else {
                                     crate::collections::lemma_seq_sum_two_at(
-                                        self.imported_sources.vals_spec(),
+                                        self.handoffs.imported_sources.vals_spec(),
                                         ii,
                                         j,
                                         super::f_bid_count(bid),
@@ -713,11 +713,11 @@ impl BufferPool {
                 return false;
             }
         };
-        let cidx = match self.cache_find(&key) {
+        let cidx = match self.store.cache_find(&key) {
             Some(i) => i,
             None => return false,
         };
-        let entry = self.cache.val_at(cidx);
+        let entry = self.store.cache.val_at(cidx);
         if entry.class != class {
             return false;
         }
@@ -725,59 +725,59 @@ impl BufferPool {
         while i < entry.device.len()
             invariant
                 self.inv(),
-                cidx < self.cache.keys_spec().len(),
-                *entry == self.cache.vals_spec()[cidx as int],
+                cidx < self.store.cache.keys_spec().len(),
+                *entry == self.store.cache.vals_spec()[cidx as int],
                 0 <= i <= entry.device@.len(),
             decreases entry.device@.len() - i,
         {
             let (found, maker) = entry.device[i];
             if found == bid {
                 let placed = if paged {
-                    self.block_paged(bid)
+                    self.store.paged(bid)
                 } else {
-                    self.block_region(bid) == region
+                    self.store.region(bid) == region
                 };
-                let held = self.block_encoding(bid);
+                let held = self.store.encoding(bid);
                 if placed
                     && bytes32_eq(&held.0, &wanted.0)
                     && bytes32_eq(&held.1, &wanted.1)
-                    && self.block_valid(bid).meets(memory)
-                    && self.visible(maker, client)
+                    && self.store.valid(bid).meets(memory)
+                    && self.topology.visible(maker, client)
                     && !self.block_in_foreign_dual_mutable(client, bid)
                 {
                     proof {
-                        self.cache.lemma_wf_lens();
+                        self.store.cache.lemma_wf_lens();
                         lemma_seq_sum_at(entry.device@, i as int, f_device_refs(bid));
-                        lemma_seq_sum_at(self.cache.vals_spec(), cidx as int, f_entry_refs(bid));
-                        lemma_seq_sum_at(self.cache.vals_spec(), cidx as int, f_entry_device_refs(bid));
+                        lemma_seq_sum_at(self.store.cache.vals_spec(), cidx as int, f_entry_refs(bid));
+                        lemma_seq_sum_at(self.store.cache.vals_spec(), cidx as int, f_entry_device_refs(bid));
                         assert(block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
-                            self.ghost_held@,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
+                            self._ghost_held@,
+                            self._ghost_priv@,
+                            self._ghost_commit@,
                             bid,
                         ));
                         self.lemma_held_is_live(bid);
                         assert forall|k: Key, d: int|
-                            self.cache.map_view().dom().contains(k)
-                                && 0 <= d < self.cache.map_view()[k].device@.len()
-                                && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
+                            self.store.cache.map_view().dom().contains(k)
+                                && 0 <= d < self.store.cache.map_view()[k].device@.len()
+                                && (#[trigger] self.store.cache.map_view()[k].device@[d]).0 == bid
                             implies spec_visible_client(
-                                self.sessions.map_view(),
-                                self.cache.map_view()[k].device@[d].1,
+                                self.topology.sessions.map_view(),
+                                self.store.cache.map_view()[k].device@[d].1,
                                 client,
                             )
                         by {
                             let c2 = choose|c: int|
-                                0 <= c < self.cache.keys_spec().len() && self.cache.keys_spec()[c] == k;
-                            self.cache.lemma_map_view_at(c2);
+                                0 <= c < self.store.cache.keys_spec().len() && self.store.cache.keys_spec()[c] == k;
+                            self.store.cache.lemma_map_view_at(c2);
                             lemma_device_copy_unique(
-                                self.cache.vals_spec(),
+                                self.store.cache.vals_spec(),
                                 bid,
                                 cidx as int,
                                 i as int,
@@ -787,13 +787,13 @@ impl BufferPool {
                         };
                         // `cd == 1 ==> imp == 0`: absent from `imported_sources`.
                         assert forall|j: int|
-                            0 <= j < self.imported_sources.keys_spec().len()
-                                && self.imported_sources.vals_spec()[j] == bid
-                            implies (#[trigger] self.imported_sources.keys_spec()[j]).client == client
+                            0 <= j < self.handoffs.imported_sources.keys_spec().len()
+                                && self.handoffs.imported_sources.vals_spec()[j] == bid
+                            implies (#[trigger] self.handoffs.imported_sources.keys_spec()[j]).client == client
                         by {
-                            self.imported_sources.lemma_wf_lens();
+                            self.handoffs.imported_sources.lemma_wf_lens();
                             lemma_seq_sum_at(
-                                self.imported_sources.vals_spec(),
+                                self.handoffs.imported_sources.vals_spec(),
                                 j,
                                 super::f_bid_count(bid),
                             );
@@ -820,23 +820,23 @@ impl BufferPool {
         requires
             self.inv(),
     {
-        let region = match self.region(client, group, class) {
+        let region = match self.workload.region(client, group, class) {
             Ok(r) => r,
             Err(_) => return false,
         };
         let memory = self.lies_in(region, self.memory(client, group));
         let paged = self.paged_class(client, class);
-        let wanted = self.representation(client, class);
+        let wanted = self.topology.representation(client, class);
         let placed = if paged {
-            self.block_paged(bid)
+            self.store.paged(bid)
         } else {
-            self.block_region(bid) == region
+            self.store.region(bid) == region
         };
-        let held = self.block_encoding(bid);
+        let held = self.store.encoding(bid);
         placed
             && bytes32_eq(&held.0, &wanted.0)
             && bytes32_eq(&held.1, &wanted.1)
-            && self.block_valid(bid).meets(memory)
+            && self.store.valid(bid).meets(memory)
             && !self.block_in_foreign_dual_mutable(client, bid)
     }
 
@@ -849,47 +849,44 @@ impl BufferPool {
         &mut self,
         queue: QueueId,
         owner: OwnerId,
-        session: ClientId,
-        lent: OwnerId,
-        class: u8,
-        at: u32,
-        count: u32,
+        (session, lent): (ClientId, OwnerId),
+        (class, at, count): (u8, u32, u32),
     ) -> (res: Taken)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         let client = queue.0;
-        let oidx = match self.settled(client, owner) {
+        let oidx = match self.workload.settled(client, owner) {
             Ok(idx) => idx,
             Err(c) => return Err(c),
         };
-        let group = self.owners.val_at(oidx).group;
-        if let Err(c) = self.class(client, class) {
+        let group = self.workload.owners.val_at(oidx).group;
+        if let Err(c) = self.topology.class(client, class) {
             return Err(c);
         }
-        if self.lends_find(session, lent).is_none() {
+        if self.handoffs.lends_find(session, lent).is_none() {
             return Ok(Some(Completion::Taken { blocks: Vec::new() }));
         }
-        let lidx = match self.owners_find(session, lent) {
+        let lidx = match self.workload.owners_find(session, lent) {
             Some(idx) => idx,
             None => return Ok(Some(Completion::Taken { blocks: Vec::new() })),
         };
         if lidx == oidx {
             return Ok(Some(Completion::Taken { blocks: Vec::new() }));
         }
-        let lent_group = self.owners.val_at(lidx).group;
+        let lent_group = self.workload.owners.val_at(lidx).group;
         if !self.group_reads_in_place(client, group, session, lent_group) {
             return Ok(Some(Completion::Taken { blocks: Vec::new() }));
         }
-        if (class as usize) >= self.owners.val_at(lidx).tables.len() {
+        if (class as usize) >= self.workload.owners.val_at(lidx).tables.len() {
             return Ok(Some(Completion::Taken { blocks: Vec::new() }));
         }
 
@@ -900,39 +897,39 @@ impl BufferPool {
             invariant
                 self.inv(),
                 *self == *old(self),
-                oidx < self.owners.keys_spec().len(),
-                self.owners.keys_spec()[oidx as int] == (client, owner),
-                lidx < self.owners.keys_spec().len(),
+                oidx < self.workload.owners.keys_spec().len(),
+                self.workload.owners.keys_spec()[oidx as int] == (client, owner),
+                lidx < self.workload.owners.keys_spec().len(),
                 lidx != oidx,
-                (class as usize) < self.owners.vals_spec()[lidx as int].tables@.len(),
+                (class as usize) < self.workload.owners.vals_spec()[lidx as int].tables@.len(),
                 0 <= off <= count,
                 taken@.len() == off,
                 forall|j: int| 0 <= j < taken@.len() ==> {
                     let p = (at + j) as u32;
                     &&& j <= u32::MAX as int - at as int
                     &&& table_lookup_spec(
-                        self.owners.vals_spec()[lidx as int].tables@[class as int]@,
+                        self.workload.owners.vals_spec()[lidx as int].tables@[class as int]@,
                         p,
                     ) == Some(#[trigger] taken@[j])
                     &&& match taken@[j] {
                         Held::Private(bid) => forall|gi: int, di: int|
-                            0 <= gi < self.groups.vals_spec().len()
-                                && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
-                            ==> match (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1 {
+                            0 <= gi < self.workload.groups.vals_spec().len()
+                                && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                            ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
                                 Deferred::Commit { block, .. } => block != bid,
                                 _ => true,
                             },
                         Held::Shared(bid) => (
                             block_seen_map(
-                                self.cache.map_view(),
-                                self.sessions.map_view(),
+                                self.store.cache.map_view(),
+                                self.topology.sessions.map_view(),
                                 bid,
                                 client,
                             )
                             && forall|i: int|
-                                0 <= i < self.imported_sources.keys_spec().len()
-                                    && self.imported_sources.vals_spec()[i] == bid
-                                ==> (#[trigger] self.imported_sources.keys_spec()[i]).client == client
+                                0 <= i < self.handoffs.imported_sources.keys_spec().len()
+                                    && self.handoffs.imported_sources.vals_spec()[i] == bid
+                                ==> (#[trigger] self.handoffs.imported_sources.keys_spec()[i]).client == client
                         ),
                     }
                 },
@@ -943,10 +940,10 @@ impl BufferPool {
             }
             let pos = at + off;
             proof {
-                self.owners.lemma_map_view_at(lidx as int);
+                self.workload.owners.lemma_map_view_at(lidx as int);
             }
             let entry = match table_get(
-                self.owners.val_at(lidx).tables[class as usize].as_slice(),
+                self.workload.owners.val_at(lidx).tables[class as usize].as_slice(),
                 pos,
             ) {
                 Some(h) => h,
@@ -957,7 +954,7 @@ impl BufferPool {
                     self.usable_block(client, group, class, bid) && !self.moved_elsewhere(queue, bid)
                 }
                 Held::Private(bid) => {
-                    self.block_committed(bid)
+                    self.store.committed(bid)
                         && self.private_usable(client, group, class, bid)
                         && !self.has_deferred_commit(bid)
                         && !self.moved_elsewhere(queue, bid)
@@ -981,19 +978,19 @@ impl BufferPool {
 
         // Move each taken position directly from the lent owner's table to the asking owner's.
         proof {
-            self.owners.lemma_map_view_at(oidx as int);
+            self.workload.owners.lemma_map_view_at(oidx as int);
             assert forall|j: int| 0 <= j < taken@.len() implies {
                 let _h = #[trigger] taken@[j];
                 !table_has_pos(
-                    self.owners.vals_spec()[oidx as int].tables@[class as int]@,
+                    self.workload.owners.vals_spec()[oidx as int].tables@[class as int]@,
                     (at + j) as u32,
                 )
             } by {
                 let p = (at + j) as u32;
-                let tbl = self.owners.vals_spec()[oidx as int].tables@[class as int]@;
+                let tbl = self.workload.owners.vals_spec()[oidx as int].tables@[class as int]@;
                 if table_has_pos(tbl, p) {
                     let i = choose|i: int| 0 <= i < tbl.len() && (#[trigger] tbl[i]).0 == p;
-                    assert(self.owners.map_view()[(client, owner)].tables@[class as int]@[i].0 == p);
+                    assert(self.workload.owners.map_view()[(client, owner)].tables@[class as int]@[i].0 == p);
                 }
             };
         }
@@ -1002,54 +999,54 @@ impl BufferPool {
         while k < taken.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.cache == old(self).cache,
-                self.imported_sources == old(self).imported_sources,
-                self.sessions == old(self).sessions,
-                self.owners.keys_spec() == old(self).owners.keys_spec(),
-                oidx < self.owners.keys_spec().len(),
-                self.owners.keys_spec()[oidx as int] == (client, owner),
-                lidx < self.owners.keys_spec().len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.store.cache == old(self).store.cache,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.topology.sessions == old(self).topology.sessions,
+                self.workload.owners.keys_spec() == old(self).workload.owners.keys_spec(),
+                oidx < self.workload.owners.keys_spec().len(),
+                self.workload.owners.keys_spec()[oidx as int] == (client, owner),
+                lidx < self.workload.owners.keys_spec().len(),
                 lidx != oidx,
-                (class as usize) < self.owners.vals_spec()[lidx as int].tables@.len(),
-                (class as usize) < self.owners.vals_spec()[oidx as int].tables@.len(),
+                (class as usize) < self.workload.owners.vals_spec()[lidx as int].tables@.len(),
+                (class as usize) < self.workload.owners.vals_spec()[oidx as int].tables@.len(),
                 0 <= k <= taken@.len(),
                 taken@.len() <= u32::MAX as int - at as int,
                 forall|j: int| k <= j < taken@.len() ==> {
                     let p = (at + j) as u32;
                     &&& table_lookup_spec(
-                        self.owners.vals_spec()[lidx as int].tables@[class as int]@,
+                        self.workload.owners.vals_spec()[lidx as int].tables@[class as int]@,
                         p,
                     ) == Some(#[trigger] taken@[j])
                     &&& !table_has_pos(
-                        self.owners.vals_spec()[oidx as int].tables@[class as int]@,
+                        self.workload.owners.vals_spec()[oidx as int].tables@[class as int]@,
                         p,
                     )
                     &&& match taken@[j] {
                         Held::Private(bid) => forall|gi: int, di: int|
-                            0 <= gi < self.groups.vals_spec().len()
-                                && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
-                            ==> match (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1 {
+                            0 <= gi < self.workload.groups.vals_spec().len()
+                                && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
+                            ==> match (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1 {
                                 Deferred::Commit { block, .. } => block != bid,
                                 _ => true,
                             },
                         Held::Shared(bid) => (
                             block_seen_map(
-                                self.cache.map_view(),
-                                self.sessions.map_view(),
+                                self.store.cache.map_view(),
+                                self.topology.sessions.map_view(),
                                 bid,
                                 client,
                             )
                             && forall|i: int|
-                                0 <= i < self.imported_sources.keys_spec().len()
-                                    && self.imported_sources.vals_spec()[i] == bid
-                                ==> (#[trigger] self.imported_sources.keys_spec()[i]).client == client
+                                0 <= i < self.handoffs.imported_sources.keys_spec().len()
+                                    && self.handoffs.imported_sources.vals_spec()[i] == bid
+                                ==> (#[trigger] self.handoffs.imported_sources.keys_spec()[i]).client == client
                         ),
                     }
                 },
@@ -1068,12 +1065,12 @@ impl BufferPool {
         while pi < taken.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= pi <= taken@.len(),
             decreases taken@.len() - pi,
         {

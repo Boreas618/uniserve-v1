@@ -142,7 +142,6 @@ pub(crate) proof fn lemma_derivation_taken(pre: DeviceStorageSpec, mid: DeviceSt
     assert(mid.dep_and_quota_inv());
     assert(mid.proc_inv());
     assert(mid.tensor_inv());
-    assert(mid.task_inv());
     assert(mid.reserved_live());
     assert forall|d: DeploymentId, g: LocationId| mid.gpu_locations.contains(g) implies mid.fits(d, g) by {
         assert(pre.fits(d, g));
@@ -351,9 +350,7 @@ impl DeviceStorage {
     pub(crate) fn do_derive(
         &mut self,
         proc_id: ProcId,
-        key: TensorKey,
-        location: LocationId,
-        bytes: u64,
+        target: (TensorKey, LocationId, u64),
         sources: Vec<TensorId>,
         meta: Vec<u8>,
         tag: u64,
@@ -362,8 +359,21 @@ impl DeviceStorage {
             old(self).wf_struct(),
             old(self).spec_view().spec_inv(),
         ensures
-            stepped(*old(self), *final(self), Input::Derive { proc_id, key, location, bytes, sources, meta, tag }),
+            stepped(
+                *old(self),
+                *final(self),
+                Input::Derive {
+                    proc_id,
+                    key: target.0,
+                    location: target.1,
+                    bytes: target.2,
+                    sources,
+                    meta,
+                    tag,
+                },
+            ),
     {
+        let (key, location, bytes) = target;
         let ghost given_sources = sources;
         let ghost given_meta = meta;
         if !self.is_connected(proc_id) {
@@ -425,7 +435,7 @@ impl DeviceStorage {
         self.ensure_location(location);
         let ghost srcs = sources@.to_set();
         let derivation = Derivation { key, sources, meta, tag };
-        self.add_storage(s, location, bytes, d, StorageState::Allocating(StorageHolder::Derive(proc_id)), None, Some(derivation));
+        self.add_storage(s, (location, bytes, d), StorageState::Allocating(StorageHolder::Derive(proc_id)), None, Some(derivation));
         self.outputs.push_back(Output::Derive(Derive { storage: s, location, bytes, tag }));
         proof {
             let post = self.spec_view();
@@ -449,9 +459,7 @@ impl DeviceStorage {
     pub(crate) fn derived_refusal(
         &self,
         holder: ProcId,
-        owner: DeploymentId,
-        location: LocationId,
-        size: u64,
+        storage_spec: (DeploymentId, LocationId, u64),
         key: TensorKey,
         sources: &Vec<TensorId>,
         bytes: Option<u64>,
@@ -459,28 +467,31 @@ impl DeviceStorage {
         requires
             self.wf_struct(),
             self.spec_view().spec_inv(),
-            size as nat <= self.spec_view().storage_bytes(owner, location),
-            size as nat <= self.spec_view().device_usage(location),
+            storage_spec.2 as nat <= self.spec_view().storage_bytes(storage_spec.0, storage_spec.1),
+            storage_spec.2 as nat <= self.spec_view().device_usage(storage_spec.1),
         ensures
             res is None ==> match bytes {
                 Some(observed) => {
-                    &&& size <= observed
+                    &&& storage_spec.2 <= observed
                     &&& self.spec_view().is_connected(holder)
                     &&& self.spec_view().is_held(holder)
-                    &&& self.spec_view().procs[holder].identity.deployment == owner
-                    &&& !self.spec_view().tensors.contains_key((key, location))
+                    &&& self.spec_view().procs[holder].identity.deployment == storage_spec.0
+                    &&& !self.spec_view().tensors.contains_key((key, storage_spec.1))
                     &&& sources_held(self.spec_view(), sources@.to_set(), self.spec_view().retainer_of(holder), false)
-                    &&& self.spec_view().storage_bytes(owner, location) - size + observed <= u64::MAX
-                    &&& self.spec_view().gpu_locations.contains(location) ==> forall|e: EpochId|
-                        #[trigger] self.spec_view().limits.contains_key((owner, location, e))
-                        && self.spec_view().limits[(owner, location, e)] > 0
-                            ==> self.spec_view().usage(owner, location) - size + observed <= self.spec_view().limits[(owner, location, e)]
-                    &&& self.spec_view().device_room.contains_key(location) ==>
-                        self.spec_view().device_usage(location) - size + observed <= self.spec_view().device_room[location]
+                    &&& self.spec_view().storage_bytes(storage_spec.0, storage_spec.1) - storage_spec.2 + observed <= u64::MAX
+                    &&& self.spec_view().gpu_locations.contains(storage_spec.1) ==> forall|e: EpochId|
+                        #[trigger] self.spec_view().limits.contains_key((storage_spec.0, storage_spec.1, e))
+                        && self.spec_view().limits[(storage_spec.0, storage_spec.1, e)] > 0
+                            ==> self.spec_view().usage(storage_spec.0, storage_spec.1) - storage_spec.2 + observed
+                                <= self.spec_view().limits[(storage_spec.0, storage_spec.1, e)]
+                    &&& self.spec_view().device_room.contains_key(storage_spec.1) ==>
+                        self.spec_view().device_usage(storage_spec.1) - storage_spec.2 + observed
+                            <= self.spec_view().device_room[storage_spec.1]
                 }
                 None => false,
             },
     {
+        let (owner, location, size) = storage_spec;
         let observed = match bytes {
             None => return Some(Refusal::CopyFailed),
             Some(b) => b,
@@ -574,9 +585,7 @@ impl DeviceStorage {
         &mut self,
         s: StorageId,
         holder: ProcId,
-        owner: DeploymentId,
-        location: LocationId,
-        size: u64,
+        storage_spec: (DeploymentId, LocationId, u64),
         observed: u64,
         derivation: Derivation,
     )
@@ -584,28 +593,28 @@ impl DeviceStorage {
             old(self).wf_struct(),
             old(self).spec_view().spec_inv(),
             old(self).spec_view().storages.contains_key(s),
-            old(self).spec_view().storages[s].location == location,
-            old(self).spec_view().storages[s].owner == owner,
-            old(self).spec_view().storages[s].size == size as nat,
+            old(self).spec_view().storages[s].location == storage_spec.1,
+            old(self).spec_view().storages[s].owner == storage_spec.0,
+            old(self).spec_view().storages[s].size == storage_spec.2 as nat,
             old(self).spec_view().storages[s].pending(),
-            size <= observed,
+            storage_spec.2 <= observed,
             old(self).spec_view().is_connected(holder),
-            old(self).spec_view().procs[holder].identity.deployment == owner,
-            !old(self).spec_view().tensors.contains_key((derivation.key, location)),
-            old(self).spec_view().storage_bytes(owner, location) - size + observed <= u64::MAX,
-            old(self).spec_view().gpu_locations.contains(location) ==> forall|e: EpochId|
-                #[trigger] old(self).spec_view().limits.contains_key((owner, location, e))
-                && old(self).spec_view().limits[(owner, location, e)] > 0
-                    ==> old(self).spec_view().usage(owner, location) - size + observed
-                        <= old(self).spec_view().limits[(owner, location, e)],
-            old(self).spec_view().device_room.contains_key(location) ==>
-                old(self).spec_view().device_usage(location) - size + observed
-                    <= old(self).spec_view().device_room[location],
+            old(self).spec_view().procs[holder].identity.deployment == storage_spec.0,
+            !old(self).spec_view().tensors.contains_key((derivation.key, storage_spec.1)),
+            old(self).spec_view().storage_bytes(storage_spec.0, storage_spec.1) - storage_spec.2 + observed <= u64::MAX,
+            old(self).spec_view().gpu_locations.contains(storage_spec.1) ==> forall|e: EpochId|
+                #[trigger] old(self).spec_view().limits.contains_key((storage_spec.0, storage_spec.1, e))
+                && old(self).spec_view().limits[(storage_spec.0, storage_spec.1, e)] > 0
+                    ==> old(self).spec_view().usage(storage_spec.0, storage_spec.1) - storage_spec.2 + observed
+                        <= old(self).spec_view().limits[(storage_spec.0, storage_spec.1, e)],
+            old(self).spec_view().device_room.contains_key(storage_spec.1) ==>
+                old(self).spec_view().device_usage(storage_spec.1) - storage_spec.2 + observed
+                    <= old(self).spec_view().device_room[storage_spec.1],
         ensures
             final(self).wf_struct(),
             final(self).spec_view() == (DeviceStorageSpec {
                 tensors: old(self).spec_view().tensors.insert(
-                    (derivation.key, location),
+                    (derivation.key, storage_spec.1),
                     spec_derived_tensor(old(self).spec_view(), s, holder),
                 ),
                 storages: old(self).spec_view().storages.insert(
@@ -614,11 +623,12 @@ impl DeviceStorage {
                 ),
                 ..old(self).spec_view()
             }),
-            spec_fits_at(final(self).spec_view(), owner, location),
-            final(self).spec_view().device_fits(location),
+            spec_fits_at(final(self).spec_view(), storage_spec.0, storage_spec.1),
+            final(self).spec_view().device_fits(storage_spec.1),
             grew(old(self).queued(), final(self).queued()),
             appended(old(self).queued(), final(self).queued()) == seq![Output::Done(Done::Derived { tag: derivation.tag })],
     {
+        let (owner, location, size) = storage_spec;
         let ghost mid = old(self).spec_view();
         let p_idx = match self.find_proc(holder) {
             Some(i) => i,
@@ -724,7 +734,7 @@ impl DeviceStorage {
             lemma_derivation_taken(pre, mid, s);
             lemma_storage_device_member(mid, s);
         }
-        let refusal = self.derived_refusal(holder, owner, location, size, derivation.key, &derivation.sources, dv.bytes);
+        let refusal = self.derived_refusal(holder, (owner, location, size), derivation.key, &derivation.sources, dv.bytes);
         match refusal {
             Some(reason) => {
                 // The derivation publishes nothing: its storage goes, and its descriptor closes.
@@ -756,7 +766,7 @@ impl DeviceStorage {
                 };
                 let ghost tag = derivation.tag;
                 let ghost key = derivation.key;
-                self.publish_derived(s, holder, owner, location, size, observed, derivation);
+                self.publish_derived(s, holder, (owner, location, size), observed, derivation);
                 proof {
                     let post = self.spec_view();
                     assert(spec_derived_tensor(mid, s, holder) == spec_derived_tensor(pre, s, holder));

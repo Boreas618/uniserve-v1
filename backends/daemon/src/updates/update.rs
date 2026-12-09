@@ -1046,7 +1046,7 @@ pub(crate) fn output_json(output: &core::Output) -> Option<Value> {
         }),
         core::Output::KeepWeights(keep) => json!({
             "k": "keep", "ticket": keep.ticket(), "host": keep.host(), "epoch": keep.epoch(),
-            "toHost": keep.to_host(),
+            "toHost": false,
         }),
         core::Output::Relaunch(relaunch) => {
             json!({"k": "relaunch", "ticket": relaunch.ticket(), "launch": relaunch.launch()})

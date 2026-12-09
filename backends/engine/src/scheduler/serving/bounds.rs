@@ -830,10 +830,10 @@ impl Scheduler {
     }
 
     /// Synchronizes whether `arena` currently holds any active `Bound` into
-    /// [`hlse_core::buffer_pool::DualExpandPolicy`].
+    /// [`hlse_core::dual_pool::DualExpandPolicy`].
     fn sync_expand_bound(&mut self, arena: u32) {
         let bounded = self.arenas.bounds.iter().any(|bound| bound.arena == arena);
-        self.expand_take(hlse_core::buffer_pool::ExpandInput::SetBounded { arena, bounded });
+        self.expand_take(hlse_core::dual_pool::ExpandInput::SetBounded { arena, bounded });
     }
 
     /// The owner of every running request the scheduler holds, with its request. A preempted

@@ -7,8 +7,8 @@ use hlse::allocator::Vacancy;
 use hlse::request::{Request as View, RequestId as ViewId};
 use hlse::schedule::{Block, BlockId, Shortage};
 use hlse_core::serving::{
-    ArenaRole, Input, ReliefCandidate, cache_role_reclaimable, plan_shortage_relief,
-    reclaim_unheld_after_preempt_allowed,
+    ArenaRole, Input, ReliefCandidate, ShortageContext, cache_role_reclaimable,
+    plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
 };
 use proto::request::{FinishReason, RequestId};
 use storage::runtime::{self, OwnerId};
@@ -596,17 +596,17 @@ impl Scheduler {
             });
             candidate_places.insert(request, placed.clone());
         }
-        let plan = plan_shortage_relief(
-            id.0,
-            is_continuation(id),
+        let plan = plan_shortage_relief(&ShortageContext {
+            short_req: id.0,
+            short_is_continuation: is_continuation(id),
             shortage_role,
-            group_cache_role,
-            &candidates,
+            cache_role: group_cache_role,
+            candidates: &candidates,
             growing,
             import_deadlock,
             alone,
-            self.returning(),
-        );
+            returning: self.returning(),
+        });
         let mut lent: Vec<(RequestId, Places)> = plan
             .victims
             .into_iter()

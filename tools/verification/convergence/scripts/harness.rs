@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use hlse_core::graph_lease::{CaptureCoordinator, GraphLifecycle};
 use hlse_core::machine::Machine;
 use hlse_core::replay::violate as fail;
-use hlse_core::updater::sanitizer::{
+use hlse_core::sanitizer::{
     EarlyStatus, ReplayTallySummary, RunKind, RuntimeState, SanitizerInput, SanitizerMachine,
     SanitizerOutput, StartKind, StartupPhase, may_skip_calibration,
 };

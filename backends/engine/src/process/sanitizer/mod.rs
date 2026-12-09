@@ -51,9 +51,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use hlse_core::Machine as _;
-use hlse_core::updater::sanitizer::{
-    RunKind, SanitizerInput, SanitizerMachine, SanitizerOutput, StartKind,
-};
+use hlse_core::sanitizer::{RunKind, SanitizerInput, SanitizerMachine, SanitizerOutput, StartKind};
 use proto::config::{EngineArgs, GraphOptions};
 use serde::{Deserialize, Serialize};
 use service::shm::ChildSection;

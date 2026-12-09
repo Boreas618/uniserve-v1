@@ -150,7 +150,8 @@ mod frames;
 mod links;
 mod ops;
 pub use ops::{
-    Answer, cache_role_reclaimable, plan_shortage_relief, reclaim_unheld_after_preempt_allowed,
+    Answer, ShortageContext, cache_role_reclaimable, plan_shortage_relief,
+    reclaim_unheld_after_preempt_allowed,
 };
 #[cfg(test)]
 mod tests;
@@ -1891,17 +1892,31 @@ impl Serving {
 pub(crate) fn reversed<T>(items: Vec<T>) -> (res: Vec<T>)
     ensures
         res@.len() == items@.len(),
+        forall|i: int| 0 <= i < items@.len() ==> #[trigger] res@[i] == items@[items@.len() - 1 - i],
 {
     let mut items = items;
     let mut out: Vec<T> = Vec::with_capacity(items.len());
+    let ghost orig = items@;
     let ghost n = items@.len();
     while items.len() > 0
         invariant
+            n == orig.len(),
             out@.len() + items@.len() == n,
+            items@ =~= orig.subrange(0, items@.len() as int),
+            forall|i: int| 0 <= i < out@.len() ==> #[trigger] out@[i] == orig[n - 1 - i],
         decreases items@.len(),
     {
+        let ghost pre_items = items@;
+        let ghost pre_out = out@;
         match items.pop() {
-            Some(item) => out.push(item),
+            Some(item) => {
+                out.push(item);
+                proof {
+                    assert(items@ =~= orig.subrange(0, items@.len() as int));
+                    assert(item == pre_items.last());
+                    assert(item == orig[n - 1 - pre_out.len()]);
+                }
+            },
             None => {},
         }
     }
@@ -1948,29 +1963,42 @@ fn encodes_of(inputs: &Vec<Placeholder>, base: usize, top: usize) -> Vec<Placeho
     out
 }
 
+/// Dimensions and context declarations configuring a [`Serving`] machine.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ServingConfig {
+    pub groups: u32,
+    pub budget: Budget,
+    pub stall: u32,
+    pub block_size: usize,
+    pub max_len: usize,
+    pub max_bound: usize,
+    pub decls: Vec<ContextDecl>,
+    pub snapshots: Vec<usize>,
+}
+
 impl Serving {
-    /// A serving machine over `groups` groups within `budget`, holding contexts of `decls` in
-    /// blocks of `block_size` positions for requests of at most `max_len` positions, `stall` the
-    /// steps a ready request may be passed over. A request has at most `budget.call_window`
-    /// steps in flight, each of at most `max_bound` positions; `snapshots` names the overwritten
-    /// contexts a commit snapshots at a block boundary. `None` when a dimension is `0` or a
-    /// declaration is one the context layer cannot run.
-    pub fn try_new(
-        groups: u32,
-        budget: Budget,
-        stall: u32,
-        block_size: usize,
-        max_len: usize,
-        max_bound: usize,
-        decls: Vec<ContextDecl>,
-        snapshots: Vec<usize>,
-    ) -> (res: Option<Serving>)
+    /// A serving machine over `config.groups` groups within `config.budget`, holding contexts of
+    /// `config.decls` in blocks of `config.block_size` positions for requests of at most
+    /// `config.max_len` positions, `config.stall` the steps a ready request may be passed over. A
+    /// request has at most `config.budget.call_window` steps in flight, each of at most
+    /// `config.max_bound` positions; `config.snapshots` names the overwritten contexts a commit
+    /// snapshots at a block boundary. `None` when a dimension is `0` or a declaration is one the
+    /// context layer cannot run.
+    pub fn try_new(config: ServingConfig) -> (res: Option<Serving>)
         ensures
             match res {
                 Some(s) => s.wf(),
                 None => true,
             },
     {
+        let groups = config.groups;
+        let budget = config.budget;
+        let stall = config.stall;
+        let block_size = config.block_size;
+        let max_len = config.max_len;
+        let max_bound = config.max_bound;
+        let decls = config.decls;
+        let snapshots = config.snapshots;
         if groups == 0 || budget.call_window == 0 {
             return None;
         }

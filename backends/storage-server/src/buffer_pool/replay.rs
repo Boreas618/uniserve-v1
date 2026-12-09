@@ -399,7 +399,11 @@ impl Grants {
     /// The pool a trace goes on from: every space's memory and table as
     /// the image states them.
     fn restart(&mut self, pool: &BufferPool) {
-        let (memory, segments, regions) = pool.snapshot_grants();
+        let hlse_core::buffer_pool::model::GrantsSnapshot {
+            memory,
+            segments,
+            regions,
+        } = pool.snapshot_grants();
         self.memory = memory;
         self.segments = segments;
         self.regions = regions;

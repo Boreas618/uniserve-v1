@@ -1473,9 +1473,7 @@ impl DeviceStorage {
             }
             self.add_storage(
                 s,
-                location,
-                b,
-                d,
+                (location, b, d),
                 StorageState::Allocating(StorageHolder::Proc(proc_id)),
                 None,
                 None,
@@ -1548,7 +1546,7 @@ impl DeviceStorage {
         };
         let d = self.procs[p_idx].1.identity.deployment;
         if sizes.len() == 0 {
-            return Err(Refusal::NotAllocated);
+            return Err(Refusal::InvalidBatch);
         }
         let total = match Self::sum_u64_checked(sizes) {
             Some(t) => t,
@@ -1784,7 +1782,7 @@ impl DeviceStorage {
             Some(v) => v,
         };
         if obs.len() != storages.len() {
-            return Some(Refusal::NotAllocated);
+            return Some(Refusal::InvalidBatch);
         }
         if !self.is_connected(holder) {
             return Some(Refusal::UnknownProcess);
@@ -1823,7 +1821,7 @@ impl DeviceStorage {
                 return Some(Refusal::NotAllocated);
             }
             if obs_total > u64::MAX - b {
-                return Some(Refusal::QuotaExceeded);
+                return Some(Refusal::Overflow);
             }
             obs_total = obs_total + b;
             proof {
@@ -2101,9 +2099,7 @@ impl DeviceStorage {
         obs: Vec<u64>,
         _ab_ghost: Ghost<AllocatedBatch>,
         holder: ProcId,
-        owner: DeploymentId,
-        location: LocationId,
-        asked_total: u64,
+        batch_meta: (DeploymentId, LocationId, u64),
     )
         requires
             old(self).wf_struct(),
@@ -2113,30 +2109,31 @@ impl DeviceStorage {
             obs@.len() == storages@.len(),
             seq_unique(storages@),
             old(self).spec_view().is_connected(holder),
-            asked_total as nat == batch_asked_sum(old(self).spec_view(), storages@, storages@.len() as int),
+            batch_meta.2 as nat == batch_asked_sum(old(self).spec_view(), storages@, storages@.len() as int),
             forall|k: int| 0 <= k < storages@.len() ==> {
                 let s = #[trigger] storages@[k];
                 &&& old(self).spec_view().storages.contains_key(s)
                 &&& old(self).spec_view().storages[s].state == StorageState::Allocating(StorageHolder::Proc(holder))
-                &&& old(self).spec_view().storages[s].owner == owner
-                &&& old(self).spec_view().storages[s].location == location
+                &&& old(self).spec_view().storages[s].owner == batch_meta.0
+                &&& old(self).spec_view().storages[s].location == batch_meta.1
                 &&& old(self).spec_view().storages[s].size <= obs@[k] as nat
             },
-            old(self).spec_view().storage_bytes(owner, location) - asked_total
+            old(self).spec_view().storage_bytes(batch_meta.0, batch_meta.1) - batch_meta.2
                 + seq_u64_sum(obs@, obs@.len() as int) <= u64::MAX,
-            old(self).spec_view().gpu_locations.contains(location) ==> forall|e: EpochId|
-                #[trigger] old(self).spec_view().limits.contains_key((owner, location, e))
-                && old(self).spec_view().limits[(owner, location, e)] > 0
-                    ==> old(self).spec_view().usage(owner, location) - asked_total
+            old(self).spec_view().gpu_locations.contains(batch_meta.1) ==> forall|e: EpochId|
+                #[trigger] old(self).spec_view().limits.contains_key((batch_meta.0, batch_meta.1, e))
+                && old(self).spec_view().limits[(batch_meta.0, batch_meta.1, e)] > 0
+                    ==> old(self).spec_view().usage(batch_meta.0, batch_meta.1) - batch_meta.2
                         + seq_u64_sum(obs@, obs@.len() as int)
-                        <= old(self).spec_view().limits[(owner, location, e)],
-            old(self).spec_view().device_room.contains_key(location) ==>
-                old(self).spec_view().device_usage(location) - asked_total
+                        <= old(self).spec_view().limits[(batch_meta.0, batch_meta.1, e)],
+            old(self).spec_view().device_room.contains_key(batch_meta.1) ==>
+                old(self).spec_view().device_usage(batch_meta.1) - batch_meta.2
                     + seq_u64_sum(obs@, obs@.len() as int)
-                    <= old(self).spec_view().device_room[location],
+                    <= old(self).spec_view().device_room[batch_meta.1],
         ensures
             stepped(*old(self), *final(self), Input::AllocatedBatch(_ab_ghost@)),
     {
+        let (owner, location, asked_total) = batch_meta;
         let ghost pre = old(self).spec_view();
         let ghost q0 = self.queued();
         proof {
@@ -2230,9 +2227,7 @@ impl DeviceStorage {
                     obs,
                     Ghost(ab_ghost),
                     holder,
-                    owner,
-                    location,
-                    asked_total,
+                    (owner, location, asked_total),
                 );
             }
         }

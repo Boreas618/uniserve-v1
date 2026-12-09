@@ -210,13 +210,12 @@ pub(crate) proof fn lemma_conclude(pre: Serving, post: Serving, slot: int, id: R
         post.spec_link(slot, spec_lag(l, slot)),
     ensures
         post.spec_linked(l),
-        // The reservations agreement carries when the slot's reservation and copy between hosts
+        // The reservations agreement carries when the slot's own-reservation status
         // and the rows waiting to launch are unchanged.
         ({
             &&& post.pending == pre.pending
             &&& post.aside@ == pre.aside@
-            &&& post.entries@[slot].unwrap().reserved == pre.entries@[slot].unwrap().reserved
-            &&& post.entries@[slot].unwrap().handoff == pre.entries@[slot].unwrap().handoff
+            &&& spec_own_reservation(post.entries@[slot]) == spec_own_reservation(pre.entries@[slot])
             &&& spec_answered(pre, Seq::empty())
         }) ==> spec_answered(post, Seq::empty()),
 {
@@ -224,8 +223,7 @@ pub(crate) proof fn lemma_conclude(pre: Serving, post: Serving, slot: int, id: R
     lemma_frame_tables(pre, post, slot, id);
     lemma_relinked(post, l, slot);
     if post.pending == pre.pending && post.aside@ == pre.aside@
-        && post.entries@[slot].unwrap().reserved == pre.entries@[slot].unwrap().reserved
-        && post.entries@[slot].unwrap().handoff == pre.entries@[slot].unwrap().handoff
+        && spec_own_reservation(post.entries@[slot]) == spec_own_reservation(pre.entries@[slot])
         && spec_answered(pre, Seq::empty())
     {
         assert forall|x: RequestId| post.ids.map_view().dom().contains(x) == pre.ids.map_view().dom().contains(x) by {

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use hlse_core::buffer_pool::ExpandInput;
+use hlse_core::dual_pool::ExpandInput;
 use hlse_core::serving::Input;
 use proto::request::{Event, FinishReason, MigrationCause, RequestId};
 use storage::runtime::OwnerId;

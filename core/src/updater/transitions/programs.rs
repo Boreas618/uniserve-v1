@@ -6,6 +6,8 @@ use super::*;
 
 verus! {
 
+type PendingPrograms = Vec<(Ticket, usize, bool)>;
+
 impl Updater {
     /// The replicas of `nodes`: each engine holding its world's first rank, by host and launch,
     /// in the nodes' order.
@@ -75,7 +77,7 @@ impl Updater {
     /// The program effects in flight but `ticket`'s, and the replica `ticket`'s was sent to with
     /// whether it restores; `None` when `ticket` is none of them.
     pub(super) fn take_pending(pending: &[(Ticket, usize, bool)], ticket: Ticket)
-        -> (Option<(usize, bool)>, Vec<(Ticket, usize, bool)>)
+        -> (Option<(usize, bool)>, PendingPrograms)
     {
         let mut found: Option<(usize, bool)> = None;
         let mut rest: Vec<(Ticket, usize, bool)> = Vec::new();
@@ -473,7 +475,7 @@ impl Updater {
         } else if !restore && stage_eq(stage, Stage::Switching) && !back {
             self.program_installed(index, rest, ok, launch, reason, now_ns);
         } else {
-            self.program_restore_done(index, restore, rest, ok, launch, reason, now_ns);
+            self.program_restore_done((index, restore), rest, ok, launch, reason, now_ns);
         }
     }
 
@@ -740,9 +742,8 @@ impl Updater {
     /// when it was abandoned.
     pub(super) fn program_restore_done(
         &mut self,
-        index: usize,
-        restore: bool,
-        rest: Vec<(Ticket, usize, bool)>,
+        entry: (usize, bool),
+        rest: PendingPrograms,
         ok: bool,
         launch: u64,
         reason: String,
@@ -757,6 +758,7 @@ impl Updater {
             Self::step_wf(*old(self), *final(self)),
             spec_updater_same_or_settled(old(self).spec_view(), final(self).spec_view()),
     {
+        let (index, restore) = entry;
         let ghost pre = self.spec_view();
         let (stage, back) = match &self.active {
             Some(u) => (u.stage, u.back),

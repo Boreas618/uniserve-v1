@@ -4,7 +4,7 @@
 //! shipped `core/src/device.rs` (every check must pass, exiting 0) and single-guard mutations
 //! (the targeted guard's violation prints `VIOLATED:<PropertyName>` and exits non-zero).
 
-use hlse_core::buffer_pool::expand::{DualExpandPolicy, ExpandInput, ExpandOutput, ExpandRule};
+use hlse_core::dual_pool::expand::{DualExpandPolicy, ExpandInput, ExpandOutput, ExpandRule};
 use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Rule};
 use hlse_core::dual_pool::{
     DualPool, DualPoolInput, DualPoolOutput, DualPoolRule, MigrateDir, RetireKind, SlotHandle,

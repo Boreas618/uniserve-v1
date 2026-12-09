@@ -54,10 +54,12 @@ C2_OutboundOrder ==
 \* C3 (state): listeners are never dropped.
 C3_ListenersKept == listeners = Listeners
 
-\* C4 (state): while an exec hands the machine over, no take from a listener's backlog and no
-\* dial is granted or outstanding: every connection the backend took or dialed is a connection
-\* of the handover, and no dial's outcome is left for an image that did not ask for it.
-C4_HandoverHoldsTaken == execing => (~intakeOpen /\ taking = 0 /\ dialing = 0)
+\* C4 (state): while an exec hands the machine over, no take from a listener's backlog, no dial,
+\* and no handler accept call or peeked frame is active: every connection the backend took or
+\* dialed is a connection of the handover, and snapshot/restore matches in-place handover verbatim.
+C4_HandoverHoldsTaken ==
+    execing => (~intakeOpen /\ taking = 0 /\ dialing = 0
+                /\ \A c \in Conns : ~acceptFlight[c].active /\ peekOff[c] = 0)
 
 \* C5 (state): the frame a handler holds is exactly the unread bytes from the committed offset,
 \* so the segment a call hands continues it, and the machine counts as peeked no byte the

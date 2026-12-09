@@ -18,7 +18,7 @@ use ::storage::protocol::{
 };
 use hlse_core::device_storage::{
     DeploymentId, Done, ItemId, LocationId, OverrunEntry, ReclaimInput, ReclaimOutput,
-    ReclaimQueue, ReclaimRefusal, Refusal, WindowOwner, item_quota_class_exec,
+    ReclaimQueue, ReclaimRefusal, Refusal, WindowOwner, item_quota_class,
 };
 use hlse_core::machine::Machine as _;
 
@@ -1420,7 +1420,7 @@ impl Server {
                         .saturating_add(rounding),
                 )
             });
-        if item_quota_class_exec(item).in_quota() {
+        if item_quota_class(item).in_quota() {
             match owner {
                 WindowOwner::Proc(proc_id) => {
                     if let Some((_, proc_state)) = self

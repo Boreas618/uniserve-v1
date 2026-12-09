@@ -28,6 +28,7 @@ pub type PendingId = u64;
 
 /// Who holds or waits on a GPU's serial device measurement window, or owns a pending request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub enum WindowOwner {
     Proc(ProcId),
     TransferServer,
@@ -50,6 +51,7 @@ pub enum ReclaimRefusal {
 
 /// One pending request waiting in FIFO order on `gpu`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct PendingEntry {
     pub id: PendingId,
     pub requester: WindowOwner,
@@ -63,6 +65,7 @@ pub struct PendingEntry {
 
 /// Standing reclaim demand on `gpu` against `(deployment, epoch)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct ReclaimDemand {
     pub gpu: LocationId,
     pub deployment: DeploymentId,
@@ -78,6 +81,7 @@ pub struct ReclaimDemand {
 /// [`ReclaimQueue::demands`] table (with automatic re-notification on predecessor restart and
 /// cleanup on owner disconnect) instead of maintaining a parallel backend shadow state machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
 pub struct OverrunEntry {
     pub owner: WindowOwner,
     pub gpu: LocationId,
@@ -243,6 +247,22 @@ pub enum ReclaimOutput {
     },
 }
 
+/// Everything a [`ReclaimQueue`] holds, as plain data: what crosses an `exec` handover of the
+/// Storage Server's process ([`ReclaimQueue::image`], [`ReclaimQueue::restore`]) so active
+/// windows, pending requests, physical driver overruns, and standing reclaim demands survive
+/// restart without loss. Outputs not yet taken are excluded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize, serde::Deserialize))]
+pub struct ReclaimImage {
+    pub live_procs: Vec<(ProcId, DeploymentId, EpochId)>,
+    pub windows: Vec<(LocationId, WindowOwner, u64)>,
+    pub window_waiters: Vec<(LocationId, Vec<(WindowOwner, u64)>)>,
+    pub pending: Vec<PendingEntry>,
+    pub overruns: Vec<OverrunEntry>,
+    pub reclaimable_epochs: Vec<(DeploymentId, EpochId)>,
+    pub demands: Vec<ReclaimDemand>,
+}
+
 /// Pure, Verus-verified machine governing per-GPU serial device windows, FIFO pending requests,
 /// physical driver overruns, reclaimable engine epochs, and standing reclaim demands.
 pub struct ReclaimQueue {
@@ -260,26 +280,26 @@ pub struct ReclaimQueue {
 // Specification helpers
 // ---------------------------------------------------------------------------
 
-pub open spec fn live_contains(live: Seq<(ProcId, DeploymentId, EpochId)>, p: ProcId) -> bool {
+spec fn live_contains(live: Seq<(ProcId, DeploymentId, EpochId)>, p: ProcId) -> bool {
     exists|i: int| 0 <= i < live.len() && live[i].0 == p
 }
 
-pub open spec fn owner_live(live: Seq<(ProcId, DeploymentId, EpochId)>, owner: WindowOwner) -> bool {
+spec fn owner_live(live: Seq<(ProcId, DeploymentId, EpochId)>, owner: WindowOwner) -> bool {
     match owner {
         WindowOwner::Proc(p) => live_contains(live, p),
         WindowOwner::TransferServer => true,
     }
 }
 
-pub open spec fn windows_has(windows: Seq<(LocationId, WindowOwner, u64)>, gpu: LocationId) -> bool {
+spec fn windows_has(windows: Seq<(LocationId, WindowOwner, u64)>, gpu: LocationId) -> bool {
     exists|i: int| 0 <= i < windows.len() && windows[i].0 == gpu
 }
 
-pub open spec fn targets_has(targets: Seq<(DeploymentId, EpochId)>, d: DeploymentId, e: EpochId) -> bool {
+spec fn targets_has(targets: Seq<(DeploymentId, EpochId)>, d: DeploymentId, e: EpochId) -> bool {
     exists|i: int| 0 <= i < targets.len() && targets[i] == (d, e)
 }
 
-pub open spec fn targets_unique(targets: Seq<(DeploymentId, EpochId)>) -> bool {
+spec fn targets_unique(targets: Seq<(DeploymentId, EpochId)>) -> bool {
     forall|i: int, j: int| 0 <= i < j < targets.len() ==> targets[i] != targets[j]
 }
 
@@ -290,7 +310,7 @@ pub open spec fn targets_unique(targets: Seq<(DeploymentId, EpochId)>) -> bool {
 /// - Physical driver overruns (`allow_self == true`) may target self or older epochs of the same
 ///   deployment (`e > 0 && tgt.0 == d ==> tgt.1 <= e`), never a starting successor.
 /// - Targets in other deployments (`tgt.0 != d`) are unrestricted.
-pub open spec fn target_monotone(
+spec fn target_monotone(
     self_dep: Option<DeploymentId>,
     self_ep: Option<EpochId>,
     allow_self: bool,
@@ -316,7 +336,7 @@ pub open spec fn target_monotone(
     }
 }
 
-pub open spec fn targets_monotone(
+spec fn targets_monotone(
     targets: Seq<(DeploymentId, EpochId)>,
     self_dep: Option<DeploymentId>,
     self_ep: Option<EpochId>,
@@ -327,7 +347,7 @@ pub open spec fn targets_monotone(
 }
 
 /// Same-deployment epoch monotonicity for an overrun owned by `owner` against `live_procs`.
-pub open spec fn overrun_targets_monotone(
+spec fn overrun_targets_monotone(
     live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
     owner: WindowOwner,
     targets: Seq<(DeploymentId, EpochId)>,
@@ -337,7 +357,7 @@ pub open spec fn overrun_targets_monotone(
             targets_monotone(targets, Some(live_procs[pi].1), Some(live_procs[pi].2), true)
 }
 
-pub open spec fn demands_has(
+spec fn demands_has(
     demands: Seq<ReclaimDemand>,
     gpu: LocationId,
     d: DeploymentId,
@@ -350,7 +370,7 @@ pub open spec fn demands_has(
         && demands[i].epoch == e
 }
 
-pub open spec fn demand_covers(
+spec fn demand_covers(
     demands: Seq<ReclaimDemand>,
     gpu: LocationId,
     d: DeploymentId,
@@ -689,7 +709,7 @@ proof fn lemma_demand_covers_monotone(
     assert(next[di].gpu == gpu);
 }
 
-pub open spec fn spec_wf_windows(
+spec fn spec_wf_windows(
     live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
     windows: Seq<(LocationId, WindowOwner, u64)>,
     window_waiters: Seq<(LocationId, Vec<(WindowOwner, u64)>)>,
@@ -720,7 +740,7 @@ pub open spec fn spec_wf_windows(
     })
 }
 
-pub open spec fn spec_wf_core(
+spec fn spec_wf_core(
     live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
     windows: Seq<(LocationId, WindowOwner, u64)>,
     window_waiters: Seq<(LocationId, Vec<(WindowOwner, u64)>)>,
@@ -740,7 +760,7 @@ pub open spec fn spec_wf_core(
     })
 }
 
-pub open spec fn spec_wf_overruns(
+spec fn spec_wf_overruns(
     live_procs: Seq<(ProcId, DeploymentId, EpochId)>,
     overruns: Seq<OverrunEntry>,
 ) -> bool {
@@ -757,11 +777,11 @@ pub open spec fn spec_wf_overruns(
     })
 }
 
-pub open spec fn spec_wf_reclaimable(reclaimable: Seq<(DeploymentId, EpochId)>) -> bool {
+spec fn spec_wf_reclaimable(reclaimable: Seq<(DeploymentId, EpochId)>) -> bool {
     forall|i: int, j: int| 0 <= i < j < reclaimable.len() ==> reclaimable[i] != reclaimable[j]
 }
 
-pub open spec fn demand_backed(
+spec fn demand_backed(
     pending: Seq<PendingEntry>,
     overruns: Seq<OverrunEntry>,
     gpu: LocationId,
@@ -778,7 +798,7 @@ pub open spec fn demand_backed(
         && targets_has(overruns[oi].targets@, d, e))
 }
 
-pub open spec fn spec_wf_demands(
+spec fn spec_wf_demands(
     pending: Seq<PendingEntry>,
     overruns: Seq<OverrunEntry>,
     demands: Seq<ReclaimDemand>,
@@ -810,7 +830,7 @@ pub open spec fn spec_wf_demands(
 
 /// Anti-circular-wait invariant: no pending entry of `(deployment, epoch)` on `gpu` waits while
 /// a standing reclaim demand on `gpu` targets that same `(deployment, epoch)`.
-pub open spec fn spec_wf_no_self_demand(
+spec fn spec_wf_no_self_demand(
     pending: Seq<PendingEntry>,
     demands: Seq<ReclaimDemand>,
 ) -> bool {
@@ -831,6 +851,760 @@ fn owner_eq(a: WindowOwner, b: WindowOwner) -> (res: bool)
         (WindowOwner::TransferServer, WindowOwner::TransferServer) => true,
         _ => false,
     }
+}
+
+impl ReclaimImage {
+    /// Structural well-formedness of a [`ReclaimImage`], matching [`ReclaimQueue::wf`].
+    pub closed spec fn spec_wf(self) -> bool {
+        &&& spec_wf_core(
+            self.live_procs@,
+            self.windows@,
+            self.window_waiters@,
+            self.pending@,
+        )
+        &&& spec_wf_overruns(self.live_procs@, self.overruns@)
+        &&& spec_wf_reclaimable(self.reclaimable_epochs@)
+        &&& spec_wf_demands(self.pending@, self.overruns@, self.demands@)
+        &&& spec_wf_no_self_demand(self.pending@, self.demands@)
+    }
+}
+
+fn check_owner_live(
+    live_procs: &Vec<(ProcId, DeploymentId, EpochId)>,
+    owner: WindowOwner,
+) -> (res: bool)
+    ensures
+        res == owner_live(live_procs@, owner),
+{
+    match owner {
+        WindowOwner::TransferServer => true,
+        WindowOwner::Proc(p) => {
+            let mut i: usize = 0;
+            while i < live_procs.len()
+                invariant
+                    owner == WindowOwner::Proc(p),
+                    0 <= i <= live_procs@.len(),
+                    forall|k: int| 0 <= k < i ==> live_procs@[k].0 != p,
+                decreases live_procs@.len() - i,
+            {
+                if live_procs[i].0 == p {
+                    proof {
+                        assert(live_procs@[i as int].0 == p);
+                    }
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+    }
+}
+
+fn check_targets_has(
+    targets: &Vec<(DeploymentId, EpochId)>,
+    d: DeploymentId,
+    e: EpochId,
+) -> (res: bool)
+    ensures
+        res == targets_has(targets@, d, e),
+{
+    let mut i: usize = 0;
+    while i < targets.len()
+        invariant
+            0 <= i <= targets@.len(),
+            forall|k: int| 0 <= k < i ==> targets@[k] != (d, e),
+        decreases targets@.len() - i,
+    {
+        if targets[i].0 == d && targets[i].1 == e {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn check_targets_unique(targets: &Vec<(DeploymentId, EpochId)>) -> (res: bool)
+    ensures
+        res == targets_unique(targets@),
+{
+    let mut i: usize = 0;
+    while i < targets.len()
+        invariant
+            0 <= i <= targets@.len(),
+            forall|a: int, b: int| 0 <= a < i && a < b < targets@.len() ==> targets@[a] != targets@[b],
+        decreases targets@.len() - i,
+    {
+        let mut j: usize = i + 1;
+        while j < targets.len()
+            invariant
+                0 <= i < targets@.len(),
+                i < j <= targets@.len(),
+                forall|a: int, b: int| 0 <= a < i && a < b < targets@.len() ==> targets@[a] != targets@[b],
+                forall|b: int| i < b < j ==> targets@[i as int] != targets@[b],
+            decreases targets@.len() - j,
+        {
+            if targets[i].0 == targets[j].0 && targets[i].1 == targets[j].1 {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_target_monotone(
+    self_dep: Option<DeploymentId>,
+    self_ep: Option<EpochId>,
+    allow_self: bool,
+    tgt: (DeploymentId, EpochId),
+) -> (res: bool)
+    ensures
+        res == target_monotone(self_dep, self_ep, allow_self, tgt),
+{
+    match (self_dep, self_ep) {
+        (Some(d), Some(e)) => {
+            if tgt.0 == d {
+                if e > 0 {
+                    if allow_self {
+                        tgt.1 <= e
+                    } else {
+                        tgt.1 < e
+                    }
+                } else {
+                    allow_self || tgt.1 > 0
+                }
+            } else {
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+fn check_targets_monotone(
+    targets: &Vec<(DeploymentId, EpochId)>,
+    self_dep: Option<DeploymentId>,
+    self_ep: Option<EpochId>,
+    allow_self: bool,
+) -> (res: bool)
+    ensures
+        res == targets_monotone(targets@, self_dep, self_ep, allow_self),
+{
+    let mut i: usize = 0;
+    while i < targets.len()
+        invariant
+            0 <= i <= targets@.len(),
+            forall|k: int|
+                0 <= k < i ==> target_monotone(self_dep, self_ep, allow_self, #[trigger] targets@[k]),
+        decreases targets@.len() - i,
+    {
+        if !check_target_monotone(self_dep, self_ep, allow_self, targets[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_wf_windows(
+    live_procs: &Vec<(ProcId, DeploymentId, EpochId)>,
+    windows: &Vec<(LocationId, WindowOwner, u64)>,
+    window_waiters: &Vec<(LocationId, Vec<(WindowOwner, u64)>)>,
+) -> (res: bool)
+    ensures
+        res == spec_wf_windows(live_procs@, windows@, window_waiters@),
+{
+    // 1. Unique live ProcIds.
+    let mut i: usize = 0;
+    while i < live_procs.len()
+        invariant
+            0 <= i <= live_procs@.len(),
+            forall|a: int, b: int| 0 <= a < i && a < b < live_procs@.len() ==> live_procs@[a].0 != live_procs@[b].0,
+        decreases live_procs@.len() - i,
+    {
+        let mut j: usize = i + 1;
+        while j < live_procs.len()
+            invariant
+                0 <= i < live_procs@.len(),
+                i < j <= live_procs@.len(),
+                forall|a: int, b: int| 0 <= a < i && a < b < live_procs@.len() ==> live_procs@[a].0 != live_procs@[b].0,
+                forall|b: int| i < b < j ==> live_procs@[i as int].0 != live_procs@[b].0,
+            decreases live_procs@.len() - j,
+        {
+            if live_procs[i].0 == live_procs[j].0 {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    // 2. Unique GPU window holders, each live.
+    let mut i: usize = 0;
+    while i < windows.len()
+        invariant
+            0 <= i <= windows@.len(),
+            forall|a: int, b: int| 0 <= a < i && a < b < windows@.len() ==> windows@[a].0 != windows@[b].0,
+            forall|a: int| 0 <= a < i ==> owner_live(live_procs@, windows@[a].1),
+        decreases windows@.len() - i,
+    {
+        if !check_owner_live(live_procs, windows[i].1) {
+            return false;
+        }
+        let mut j: usize = i + 1;
+        while j < windows.len()
+            invariant
+                0 <= i < windows@.len(),
+                i < j <= windows@.len(),
+                forall|a: int, b: int| 0 <= a < i && a < b < windows@.len() ==> windows@[a].0 != windows@[b].0,
+                forall|a: int| 0 <= a < i ==> owner_live(live_procs@, windows@[a].1),
+                owner_live(live_procs@, windows@[i as int].1),
+                forall|b: int| i < b < j ==> windows@[i as int].0 != windows@[b].0,
+            decreases windows@.len() - j,
+        {
+            if windows[i].0 == windows[j].0 {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    // 3. Per-GPU window waiters: unique GPUs, non-empty, backed by active window, distinct live
+    //    waiters never duplicating the active holder.
+    let mut i: usize = 0;
+    while i < window_waiters.len()
+        invariant
+            0 <= i <= window_waiters@.len(),
+            forall|a: int, b: int| 0 <= a < live_procs@.len() && a < b < live_procs@.len() ==> live_procs@[a].0 != live_procs@[b].0,
+            forall|a: int, b: int| 0 <= a < windows@.len() && a < b < windows@.len() ==> windows@[a].0 != windows@[b].0,
+            forall|a: int| 0 <= a < windows@.len() ==> owner_live(live_procs@, windows@[a].1),
+            forall|a: int, b: int|
+                0 <= a < i && a < b < window_waiters@.len() ==> window_waiters@[a].0 != window_waiters@[b].0,
+            forall|k: int| 0 <= k < i ==> {
+                let entry = #[trigger] window_waiters@[k];
+                let gpu = entry.0;
+                let q = entry.1@;
+                &&& q.len() > 0
+                &&& windows_has(windows@, gpu)
+                &&& (forall|a: int, b: int| 0 <= a < b < q.len() ==> q[a].0 != q[b].0)
+                &&& (forall|a: int| 0 <= a < q.len() ==> owner_live(live_procs@, q[a].0))
+                &&& (forall|w: int, a: int|
+                    0 <= w < windows@.len() && windows@[w].0 == gpu && 0 <= a < q.len()
+                        ==> windows@[w].1 != q[a].0)
+            },
+        decreases window_waiters@.len() - i,
+    {
+        let gpu = window_waiters[i].0;
+        let q = &window_waiters[i].1;
+        if q.len() == 0 {
+            return false;
+        }
+        let mut j: usize = i + 1;
+        while j < window_waiters.len()
+            invariant
+                0 <= i < window_waiters@.len(),
+                i < j <= window_waiters@.len(),
+                gpu == window_waiters@[i as int].0,
+                forall|b: int| i < b < j ==> window_waiters@[i as int].0 != window_waiters@[b].0,
+            decreases window_waiters@.len() - j,
+        {
+            if window_waiters[j].0 == gpu {
+                return false;
+            }
+            j += 1;
+        }
+        // Locate active window holder on `gpu`.
+        let mut w_found: Option<usize> = None;
+        let mut w: usize = 0;
+        while w < windows.len() && w_found.is_none()
+            invariant
+                0 <= w <= windows@.len(),
+                match w_found {
+                    Some(wi) => 0 <= wi < windows@.len() && windows@[wi as int].0 == gpu,
+                    None => forall|k: int| 0 <= k < w ==> windows@[k].0 != gpu,
+                },
+            decreases windows@.len() - w,
+        {
+            if windows[w].0 == gpu {
+                w_found = Some(w);
+            }
+            w += 1;
+        }
+        let w_idx = match w_found {
+            Some(wi) => wi,
+            None => {
+                proof {
+                    let _ = window_waiters@[i as int];
+                    assert(!windows_has(windows@, gpu));
+                }
+                return false;
+            }
+        };
+        let holder = windows[w_idx].1;
+        let mut a: usize = 0;
+        while a < q.len()
+            invariant
+                0 <= i < window_waiters@.len(),
+                gpu == window_waiters@[i as int].0,
+                q@ == window_waiters@[i as int].1@,
+                0 <= w_idx < windows@.len(),
+                windows@[w_idx as int].0 == gpu,
+                holder == windows@[w_idx as int].1,
+                0 <= a <= q@.len(),
+                forall|x: int, y: int| 0 <= x < a && x < y < q@.len() ==> q@[x].0 != q@[y].0,
+                forall|x: int| 0 <= x < a ==> owner_live(live_procs@, q@[x].0),
+                forall|x: int| 0 <= x < a ==> holder != q@[x].0,
+            decreases q@.len() - a,
+        {
+            if !check_owner_live(live_procs, q[a].0) || owner_eq(holder, q[a].0) {
+                proof {
+                    let _ = window_waiters@[i as int];
+                    assert(window_waiters@[i as int].1@[a as int] == q@[a as int]);
+                }
+                return false;
+            }
+            let mut b: usize = a + 1;
+            while b < q.len()
+                invariant
+                    0 <= i < window_waiters@.len(),
+                    q@ == window_waiters@[i as int].1@,
+                    0 <= a < q@.len(),
+                    a < b <= q@.len(),
+                    forall|x: int, y: int| 0 <= x < a && x < y < q@.len() ==> q@[x].0 != q@[y].0,
+                    forall|y: int| a < y < b ==> q@[a as int].0 != q@[y].0,
+                decreases q@.len() - b,
+            {
+                if owner_eq(q[a].0, q[b].0) {
+                    proof {
+                        let _ = window_waiters@[i as int];
+                        assert(window_waiters@[i as int].1@[a as int].0 == window_waiters@[i as int].1@[b as int].0);
+                    }
+                    return false;
+                }
+                b += 1;
+            }
+            a += 1;
+        }
+        proof {
+            assert(windows_has(windows@, gpu));
+            assert forall|ww: int, qa: int|
+                0 <= ww < windows@.len() && windows@[ww].0 == gpu && 0 <= qa < q@.len() implies
+                    windows@[ww].1 != q@[qa].0 by {
+                if ww < w_idx as int {
+                    assert(windows@[ww].0 != windows@[w_idx as int].0);
+                } else if ww > w_idx as int {
+                    assert(windows@[w_idx as int].0 != windows@[ww].0);
+                }
+                assert(ww == w_idx as int);
+            };
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_wf_pending(
+    live_procs: &Vec<(ProcId, DeploymentId, EpochId)>,
+    pending: &Vec<PendingEntry>,
+) -> (res: bool)
+    ensures
+        res == (
+            (forall|i: int, j: int| 0 <= i < j < pending@.len() ==> pending@[i].id != pending@[j].id)
+            && (forall|i: int| 0 <= i < pending@.len() ==> {
+                let entry = #[trigger] pending@[i];
+                &&& (entry.targets@.len() > 0 ==> entry.bytes > 0)
+                &&& owner_live(live_procs@, entry.requester)
+                &&& targets_unique(entry.targets@)
+                &&& targets_monotone(entry.targets@, entry.deployment, entry.epoch, false)
+            })
+        ),
+{
+    let mut i: usize = 0;
+    while i < pending.len()
+        invariant
+            0 <= i <= pending@.len(),
+            forall|a: int, b: int| 0 <= a < i && a < b < pending@.len() ==> pending@[a].id != pending@[b].id,
+            forall|k: int| 0 <= k < i ==> {
+                let entry = #[trigger] pending@[k];
+                &&& (entry.targets@.len() > 0 ==> entry.bytes > 0)
+                &&& owner_live(live_procs@, entry.requester)
+                &&& targets_unique(entry.targets@)
+                &&& targets_monotone(entry.targets@, entry.deployment, entry.epoch, false)
+            },
+        decreases pending@.len() - i,
+    {
+        let entry = &pending[i];
+        if entry.targets.len() > 0 && entry.bytes == 0 {
+            return false;
+        }
+        if !check_owner_live(live_procs, entry.requester)
+            || !check_targets_unique(&entry.targets)
+            || !check_targets_monotone(&entry.targets, entry.deployment, entry.epoch, false)
+        {
+            return false;
+        }
+        let mut j: usize = i + 1;
+        while j < pending.len()
+            invariant
+                0 <= i < pending@.len(),
+                i < j <= pending@.len(),
+                forall|b: int| i < b < j ==> pending@[i as int].id != pending@[b].id,
+            decreases pending@.len() - j,
+        {
+            if pending[i].id == pending[j].id {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_wf_overruns(
+    live_procs: &Vec<(ProcId, DeploymentId, EpochId)>,
+    overruns: &Vec<OverrunEntry>,
+) -> (res: bool)
+    ensures
+        res == spec_wf_overruns(live_procs@, overruns@),
+{
+    let mut i: usize = 0;
+    while i < overruns.len()
+        invariant
+            0 <= i <= overruns@.len(),
+            forall|a: int, b: int|
+                0 <= a < i && a < b < overruns@.len() ==>
+                    (overruns@[a].owner, overruns@[a].gpu, overruns@[a].item)
+                        != (overruns@[b].owner, overruns@[b].gpu, overruns@[b].item),
+            forall|k: int| 0 <= k < i ==> {
+                let ov = #[trigger] overruns@[k];
+                &&& ov.bytes > 0
+                &&& owner_live(live_procs@, ov.owner)
+                &&& targets_unique(ov.targets@)
+                &&& overrun_targets_monotone(live_procs@, ov.owner, ov.targets@)
+            },
+        decreases overruns@.len() - i,
+    {
+        let ov = &overruns[i];
+        if ov.bytes == 0
+            || !check_owner_live(live_procs, ov.owner)
+            || !check_targets_unique(&ov.targets)
+        {
+            return false;
+        }
+        let mut pi: usize = 0;
+        while pi < live_procs.len()
+            invariant
+                0 <= i < overruns@.len(),
+                ov == overruns@[i as int],
+                0 <= pi <= live_procs@.len(),
+                forall|k: int|
+                    0 <= k < pi && ov.owner == WindowOwner::Proc(live_procs@[k].0) ==>
+                        targets_monotone(ov.targets@, Some(live_procs@[k].1), Some(live_procs@[k].2), true),
+            decreases live_procs@.len() - pi,
+        {
+            if owner_eq(ov.owner, WindowOwner::Proc(live_procs[pi].0)) {
+                if !check_targets_monotone(
+                    &ov.targets,
+                    Some(live_procs[pi].1),
+                    Some(live_procs[pi].2),
+                    true,
+                ) {
+                    proof {
+                        let _ = overruns@[i as int];
+                        assert(overruns@[i as int].owner == WindowOwner::Proc(live_procs@[pi as int].0));
+                        assert(!overrun_targets_monotone(live_procs@, overruns@[i as int].owner, overruns@[i as int].targets@));
+                    }
+                    return false;
+                }
+            }
+            pi += 1;
+        }
+        let mut j: usize = i + 1;
+        while j < overruns.len()
+            invariant
+                0 <= i < overruns@.len(),
+                i < j <= overruns@.len(),
+                forall|b: int|
+                    i < b < j ==>
+                        (overruns@[i as int].owner, overruns@[i as int].gpu, overruns@[i as int].item)
+                            != (overruns@[b].owner, overruns@[b].gpu, overruns@[b].item),
+            decreases overruns@.len() - j,
+        {
+            if owner_eq(overruns[i].owner, overruns[j].owner)
+                && overruns[i].gpu == overruns[j].gpu
+                && overruns[i].item == overruns[j].item
+            {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn check_wf_reclaimable(reclaimable: &Vec<(DeploymentId, EpochId)>) -> (res: bool)
+    ensures
+        res == spec_wf_reclaimable(reclaimable@),
+{
+    check_targets_unique(reclaimable)
+}
+
+fn check_demand_backed(
+    pending: &Vec<PendingEntry>,
+    overruns: &Vec<OverrunEntry>,
+    gpu: LocationId,
+    d: DeploymentId,
+    e: EpochId,
+) -> (res: bool)
+    ensures
+        res == demand_backed(pending@, overruns@, gpu, d, e),
+{
+    let mut pi: usize = 0;
+    while pi < pending.len()
+        invariant
+            0 <= pi <= pending@.len(),
+            forall|k: int|
+                0 <= k < pi ==> !(pending@[k].gpu == gpu && targets_has(pending@[k].targets@, d, e)),
+        decreases pending@.len() - pi,
+    {
+        if pending[pi].gpu == gpu && check_targets_has(&pending[pi].targets, d, e) {
+            return true;
+        }
+        pi += 1;
+    }
+    let mut oi: usize = 0;
+    while oi < overruns.len()
+        invariant
+            0 <= oi <= overruns@.len(),
+            forall|k: int|
+                0 <= k < pending@.len() ==> !(pending@[k].gpu == gpu && targets_has(pending@[k].targets@, d, e)),
+            forall|k: int|
+                0 <= k < oi ==> !(overruns@[k].gpu == gpu && targets_has(overruns@[k].targets@, d, e)),
+        decreases overruns@.len() - oi,
+    {
+        if overruns[oi].gpu == gpu && check_targets_has(&overruns[oi].targets, d, e) {
+            return true;
+        }
+        oi += 1;
+    }
+    false
+}
+
+fn check_demand_covers(
+    demands: &Vec<ReclaimDemand>,
+    gpu: LocationId,
+    d: DeploymentId,
+    e: EpochId,
+    bytes: u64,
+) -> (res: bool)
+    ensures
+        res == demand_covers(demands@, gpu, d, e, bytes),
+{
+    let mut di: usize = 0;
+    while di < demands.len()
+        invariant
+            0 <= di <= demands@.len(),
+            forall|k: int|
+                0 <= k < di ==> !(demands@[k].gpu == gpu
+                    && demands@[k].deployment == d
+                    && demands@[k].epoch == e
+                    && demands@[k].bytes >= bytes),
+        decreases demands@.len() - di,
+    {
+        let dem = demands[di];
+        if dem.gpu == gpu && dem.deployment == d && dem.epoch == e && dem.bytes >= bytes {
+            return true;
+        }
+        di += 1;
+    }
+    false
+}
+
+fn check_wf_demands(
+    pending: &Vec<PendingEntry>,
+    overruns: &Vec<OverrunEntry>,
+    demands: &Vec<ReclaimDemand>,
+) -> (res: bool)
+    ensures
+        res == spec_wf_demands(pending@, overruns@, demands@),
+{
+    let mut i: usize = 0;
+    while i < demands.len()
+        invariant
+            0 <= i <= demands@.len(),
+            forall|a: int, b: int|
+                0 <= a < i && a < b < demands@.len() ==>
+                    (demands@[a].gpu, demands@[a].deployment, demands@[a].epoch)
+                        != (demands@[b].gpu, demands@[b].deployment, demands@[b].epoch),
+            forall|k: int| 0 <= k < i ==> {
+                let dem = #[trigger] demands@[k];
+                &&& dem.bytes > 0
+                &&& demand_backed(pending@, overruns@, dem.gpu, dem.deployment, dem.epoch)
+            },
+        decreases demands@.len() - i,
+    {
+        let dem = demands[i];
+        if dem.bytes == 0 || !check_demand_backed(pending, overruns, dem.gpu, dem.deployment, dem.epoch) {
+            return false;
+        }
+        let mut j: usize = i + 1;
+        while j < demands.len()
+            invariant
+                0 <= i < demands@.len(),
+                i < j <= demands@.len(),
+                forall|b: int|
+                    i < b < j ==>
+                        (demands@[i as int].gpu, demands@[i as int].deployment, demands@[i as int].epoch)
+                            != (demands@[b].gpu, demands@[b].deployment, demands@[b].epoch),
+            decreases demands@.len() - j,
+        {
+            if demands[i].gpu == demands[j].gpu
+                && demands[i].deployment == demands[j].deployment
+                && demands[i].epoch == demands[j].epoch
+            {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    let mut pi: usize = 0;
+    while pi < pending.len()
+        invariant
+            0 <= pi <= pending@.len(),
+            forall|a: int, b: int|
+                0 <= a < b < demands@.len() ==>
+                    (demands@[a].gpu, demands@[a].deployment, demands@[a].epoch)
+                        != (demands@[b].gpu, demands@[b].deployment, demands@[b].epoch),
+            forall|k: int| 0 <= k < demands@.len() ==> {
+                let dem = #[trigger] demands@[k];
+                &&& dem.bytes > 0
+                &&& demand_backed(pending@, overruns@, dem.gpu, dem.deployment, dem.epoch)
+            },
+            forall|p: int, ti: int|
+                0 <= p < pi && 0 <= ti < pending@[p].targets@.len() ==> {
+                    let tgt = #[trigger] pending@[p].targets@[ti];
+                    demand_covers(demands@, pending@[p].gpu, tgt.0, tgt.1, pending@[p].bytes)
+                },
+        decreases pending@.len() - pi,
+    {
+        let mut ti: usize = 0;
+        while ti < pending[pi].targets.len()
+            invariant
+                0 <= pi < pending@.len(),
+                0 <= ti <= pending@[pi as int].targets@.len(),
+                forall|k: int|
+                    0 <= k < ti ==> {
+                        let tgt = #[trigger] pending@[pi as int].targets@[k];
+                        demand_covers(demands@, pending@[pi as int].gpu, tgt.0, tgt.1, pending@[pi as int].bytes)
+                    },
+            decreases pending@[pi as int].targets@.len() - ti,
+        {
+            let tgt = pending[pi].targets[ti];
+            if !check_demand_covers(demands, pending[pi].gpu, tgt.0, tgt.1, pending[pi].bytes) {
+                return false;
+            }
+            ti += 1;
+        }
+        pi += 1;
+    }
+
+    let mut oi: usize = 0;
+    while oi < overruns.len()
+        invariant
+            0 <= oi <= overruns@.len(),
+            forall|a: int, b: int|
+                0 <= a < b < demands@.len() ==>
+                    (demands@[a].gpu, demands@[a].deployment, demands@[a].epoch)
+                        != (demands@[b].gpu, demands@[b].deployment, demands@[b].epoch),
+            forall|k: int| 0 <= k < demands@.len() ==> {
+                let dem = #[trigger] demands@[k];
+                &&& dem.bytes > 0
+                &&& demand_backed(pending@, overruns@, dem.gpu, dem.deployment, dem.epoch)
+            },
+            forall|p: int, ti: int|
+                0 <= p < pending@.len() && 0 <= ti < pending@[p].targets@.len() ==> {
+                    let tgt = #[trigger] pending@[p].targets@[ti];
+                    demand_covers(demands@, pending@[p].gpu, tgt.0, tgt.1, pending@[p].bytes)
+                },
+            forall|o: int, ti: int|
+                0 <= o < oi && 0 <= ti < overruns@[o].targets@.len() ==> {
+                    let tgt = #[trigger] overruns@[o].targets@[ti];
+                    demand_covers(demands@, overruns@[o].gpu, tgt.0, tgt.1, overruns@[o].bytes)
+                },
+        decreases overruns@.len() - oi,
+    {
+        let mut ti: usize = 0;
+        while ti < overruns[oi].targets.len()
+            invariant
+                0 <= oi < overruns@.len(),
+                0 <= ti <= overruns@[oi as int].targets@.len(),
+                forall|k: int|
+                    0 <= k < ti ==> {
+                        let tgt = #[trigger] overruns@[oi as int].targets@[k];
+                        demand_covers(demands@, overruns@[oi as int].gpu, tgt.0, tgt.1, overruns@[oi as int].bytes)
+                    },
+            decreases overruns@[oi as int].targets@.len() - ti,
+        {
+            let tgt = overruns[oi].targets[ti];
+            if !check_demand_covers(demands, overruns[oi].gpu, tgt.0, tgt.1, overruns[oi].bytes) {
+                return false;
+            }
+            ti += 1;
+        }
+        oi += 1;
+    }
+    true
+}
+
+fn check_wf_no_self_demand(
+    pending: &Vec<PendingEntry>,
+    demands: &Vec<ReclaimDemand>,
+) -> (res: bool)
+    ensures
+        res == spec_wf_no_self_demand(pending@, demands@),
+{
+    let mut pi: usize = 0;
+    while pi < pending.len()
+        invariant
+            0 <= pi <= pending@.len(),
+            forall|p: int, di: int|
+                0 <= p < pi && 0 <= di < demands@.len() ==>
+                    !(pending@[p].gpu == demands@[di].gpu
+                        && pending@[p].deployment == Some(demands@[di].deployment)
+                        && pending@[p].epoch == Some(demands@[di].epoch)),
+        decreases pending@.len() - pi,
+    {
+        if let (Some(d), Some(e)) = (pending[pi].deployment, pending[pi].epoch) {
+            let gpu = pending[pi].gpu;
+            let mut di: usize = 0;
+            while di < demands.len()
+                invariant
+                    0 <= pi < pending@.len(),
+                    pending@[pi as int].gpu == gpu,
+                    pending@[pi as int].deployment == Some(d),
+                    pending@[pi as int].epoch == Some(e),
+                    0 <= di <= demands@.len(),
+                    forall|k: int|
+                        0 <= k < di ==> !(pending@[pi as int].gpu == demands@[k].gpu
+                            && pending@[pi as int].deployment == Some(demands@[k].deployment)
+                            && pending@[pi as int].epoch == Some(demands@[k].epoch)),
+                decreases demands@.len() - di,
+            {
+                if demands[di].gpu == gpu && demands[di].deployment == d && demands[di].epoch == e {
+                    return false;
+                }
+                di += 1;
+            }
+        }
+        pi += 1;
+    }
+    true
 }
 
 proof fn lemma_mark_exhausted_preserves_demands(
@@ -1020,6 +1794,288 @@ impl ReclaimQueue {
             demands: Vec::new(),
             outputs: FifoQueue::new(),
         }
+    }
+
+    /// Whether no GPU window is held or waited on, and no pending request, overrun residual, or
+    /// standing reclaim demand remains active.
+    pub closed spec fn spec_quiescent(&self) -> bool {
+        self.windows@.len() == 0
+            && self.window_waiters@.len() == 0
+            && self.pending@.len() == 0
+            && self.overruns@.len() == 0
+            && self.demands@.len() == 0
+    }
+
+    /// Whether no GPU window is held or waited on, and no pending request, overrun residual, or
+    /// standing reclaim demand remains active (`Handover.tla` quiescence check).
+    pub fn is_quiescent(&self) -> (res: bool)
+        requires
+            self.wf(),
+        ensures
+            res == self.spec_quiescent(),
+    {
+        self.windows.is_empty()
+            && self.window_waiters.is_empty()
+            && self.pending.is_empty()
+            && self.overruns.is_empty()
+            && self.demands.is_empty()
+    }
+
+    /// Whether `self` has the same live state tables as `image`.
+    pub closed spec fn spec_matches_image(&self, image: ReclaimImage) -> bool {
+        &&& image.live_procs@ == self.live_procs@
+        &&& image.windows@ == self.windows@
+        &&& image.window_waiters@.len() == self.window_waiters@.len()
+        &&& (forall|i: int| 0 <= i < image.window_waiters@.len() ==>
+            (#[trigger] image.window_waiters@[i]).0 == self.window_waiters@[i].0
+            && image.window_waiters@[i].1@ == self.window_waiters@[i].1@)
+        &&& image.pending@.len() == self.pending@.len()
+        &&& (forall|i: int| 0 <= i < image.pending@.len() ==> {
+            let a = #[trigger] image.pending@[i];
+            let b = self.pending@[i];
+            a.id == b.id
+                && a.requester == b.requester
+                && a.gpu == b.gpu
+                && a.deployment == b.deployment
+                && a.epoch == b.epoch
+                && a.bytes == b.bytes
+                && a.targets@ == b.targets@
+        })
+        &&& image.overruns@.len() == self.overruns@.len()
+        &&& (forall|i: int| 0 <= i < image.overruns@.len() ==> {
+            let a = #[trigger] image.overruns@[i];
+            let b = self.overruns@[i];
+            a.owner == b.owner
+                && a.gpu == b.gpu
+                && a.item == b.item
+                && a.bytes == b.bytes
+                && a.targets@ == b.targets@
+        })
+        &&& image.reclaimable_epochs@ == self.reclaimable_epochs@
+        &&& image.demands@ == self.demands@
+    }
+
+    /// Snapshots all live state of `self` into a plain [`ReclaimImage`] for lossless `exec`
+    /// handover (excluding queued outputs).
+    pub fn image(&self) -> (res: ReclaimImage)
+        requires
+            self.wf(),
+        ensures
+            self.spec_matches_image(res),
+            res.spec_wf(),
+    {
+        let live_procs = copy_vec(&self.live_procs);
+        let windows = copy_vec(&self.windows);
+        let mut window_waiters: Vec<(LocationId, Vec<(WindowOwner, u64)>)> = Vec::new();
+        let mut wi: usize = 0;
+        while wi < self.window_waiters.len()
+            invariant
+                0 <= wi <= self.window_waiters@.len(),
+                window_waiters@.len() == wi,
+                forall|k: int| 0 <= k < wi ==>
+                    (#[trigger] window_waiters@[k]).0 == self.window_waiters@[k].0
+                    && window_waiters@[k].1@ == self.window_waiters@[k].1@,
+            decreases self.window_waiters@.len() - wi,
+        {
+            window_waiters.push((self.window_waiters[wi].0, copy_vec(&self.window_waiters[wi].1)));
+            wi += 1;
+        }
+        let mut pending: Vec<PendingEntry> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < self.pending.len()
+            invariant
+                0 <= pi <= self.pending@.len(),
+                pending@.len() == pi,
+                forall|k: int| 0 <= k < pi ==> {
+                    let a = #[trigger] pending@[k];
+                    let b = self.pending@[k];
+                    a.id == b.id
+                        && a.requester == b.requester
+                        && a.gpu == b.gpu
+                        && a.deployment == b.deployment
+                        && a.epoch == b.epoch
+                        && a.bytes == b.bytes
+                        && a.targets@ == b.targets@
+                },
+            decreases self.pending@.len() - pi,
+        {
+            let e = &self.pending[pi];
+            pending.push(PendingEntry {
+                id: e.id,
+                requester: e.requester,
+                gpu: e.gpu,
+                deployment: e.deployment,
+                epoch: e.epoch,
+                bytes: e.bytes,
+                targets: copy_vec(&e.targets),
+            });
+            pi += 1;
+        }
+        let mut overruns: Vec<OverrunEntry> = Vec::new();
+        let mut oi: usize = 0;
+        while oi < self.overruns.len()
+            invariant
+                0 <= oi <= self.overruns@.len(),
+                overruns@.len() == oi,
+                forall|k: int| 0 <= k < oi ==> {
+                    let a = #[trigger] overruns@[k];
+                    let b = self.overruns@[k];
+                    a.owner == b.owner
+                        && a.gpu == b.gpu
+                        && a.item == b.item
+                        && a.bytes == b.bytes
+                        && a.targets@ == b.targets@
+                },
+            decreases self.overruns@.len() - oi,
+        {
+            let o = &self.overruns[oi];
+            overruns.push(OverrunEntry {
+                owner: o.owner,
+                gpu: o.gpu,
+                item: o.item,
+                bytes: o.bytes,
+                targets: copy_vec(&o.targets),
+            });
+            oi += 1;
+        }
+        let reclaimable_epochs = copy_vec(&self.reclaimable_epochs);
+        let demands = copy_vec(&self.demands);
+        let res = ReclaimImage {
+            live_procs,
+            windows,
+            window_waiters,
+            pending,
+            overruns,
+            reclaimable_epochs,
+            demands,
+        };
+        proof {
+            assert(spec_wf_windows(res.live_procs@, res.windows@, res.window_waiters@)) by {
+                assert forall|i: int| 0 <= i < res.window_waiters@.len() implies {
+                    let entry = #[trigger] res.window_waiters@[i];
+                    let gpu = entry.0;
+                    let q = entry.1@;
+                    &&& q.len() > 0
+                    &&& windows_has(res.windows@, gpu)
+                    &&& (forall|a: int, b: int| 0 <= a < b < q.len() ==> q[a].0 != q[b].0)
+                    &&& (forall|a: int| 0 <= a < q.len() ==> owner_live(res.live_procs@, q[a].0))
+                    &&& (forall|w: int, a: int|
+                        0 <= w < res.windows@.len() && res.windows@[w].0 == gpu && 0 <= a < q.len()
+                            ==> res.windows@[w].1 != q[a].0)
+                } by {
+                    let orig = self.window_waiters@[i];
+                    assert(res.window_waiters@[i].0 == orig.0);
+                    assert(res.window_waiters@[i].1@ == orig.1@);
+                };
+            };
+            assert(spec_wf_core(res.live_procs@, res.windows@, res.window_waiters@, res.pending@)) by {
+                assert forall|i: int| 0 <= i < res.pending@.len() implies {
+                    let entry = #[trigger] res.pending@[i];
+                    &&& (entry.targets@.len() > 0 ==> entry.bytes > 0)
+                    &&& owner_live(res.live_procs@, entry.requester)
+                    &&& targets_unique(entry.targets@)
+                    &&& targets_monotone(entry.targets@, entry.deployment, entry.epoch, false)
+                } by {
+                    let orig = self.pending@[i];
+                    assert(res.pending@[i].targets@ == orig.targets@);
+                };
+            };
+            assert(spec_wf_overruns(res.live_procs@, res.overruns@)) by {
+                assert forall|i: int| 0 <= i < res.overruns@.len() implies {
+                    let ov = #[trigger] res.overruns@[i];
+                    &&& ov.bytes > 0
+                    &&& owner_live(res.live_procs@, ov.owner)
+                    &&& targets_unique(ov.targets@)
+                    &&& overrun_targets_monotone(res.live_procs@, ov.owner, ov.targets@)
+                } by {
+                    let orig = self.overruns@[i];
+                    assert(res.overruns@[i].targets@ == orig.targets@);
+                };
+            };
+            assert(spec_wf_demands(res.pending@, res.overruns@, res.demands@)) by {
+                assert forall|i: int| 0 <= i < res.demands@.len() implies {
+                    let dem = #[trigger] res.demands@[i];
+                    &&& dem.bytes > 0
+                    &&& demand_backed(res.pending@, res.overruns@, dem.gpu, dem.deployment, dem.epoch)
+                } by {
+                    let orig = self.demands@[i];
+                    assert(demand_backed(self.pending@, self.overruns@, orig.gpu, orig.deployment, orig.epoch));
+                    if exists|pi: int| 0 <= pi < self.pending@.len()
+                        && self.pending@[pi].gpu == orig.gpu
+                        && targets_has(self.pending@[pi].targets@, orig.deployment, orig.epoch)
+                    {
+                        let pi = choose|pi: int| 0 <= pi < self.pending@.len()
+                            && self.pending@[pi].gpu == orig.gpu
+                            && targets_has(self.pending@[pi].targets@, orig.deployment, orig.epoch);
+                        assert(res.pending@[pi].targets@ == self.pending@[pi].targets@);
+                    } else {
+                        let oi = choose|oi: int| 0 <= oi < self.overruns@.len()
+                            && self.overruns@[oi].gpu == orig.gpu
+                            && targets_has(self.overruns@[oi].targets@, orig.deployment, orig.epoch);
+                        assert(res.overruns@[oi].targets@ == self.overruns@[oi].targets@);
+                    }
+                };
+                assert forall|pi: int, ti: int|
+                    0 <= pi < res.pending@.len() && 0 <= ti < res.pending@[pi].targets@.len() implies {
+                        let tgt = #[trigger] res.pending@[pi].targets@[ti];
+                        demand_covers(res.demands@, res.pending@[pi].gpu, tgt.0, tgt.1, res.pending@[pi].bytes)
+                    } by {
+                    assert(res.pending@[pi].targets@ == self.pending@[pi].targets@);
+                    let tgt = self.pending@[pi].targets@[ti];
+                    assert(demand_covers(self.demands@, self.pending@[pi].gpu, tgt.0, tgt.1, self.pending@[pi].bytes));
+                };
+                assert forall|oi: int, ti: int|
+                    0 <= oi < res.overruns@.len() && 0 <= ti < res.overruns@[oi].targets@.len() implies {
+                        let tgt = #[trigger] res.overruns@[oi].targets@[ti];
+                        demand_covers(res.demands@, res.overruns@[oi].gpu, tgt.0, tgt.1, res.overruns@[oi].bytes)
+                    } by {
+                    assert(res.overruns@[oi].targets@ == self.overruns@[oi].targets@);
+                    let tgt = self.overruns@[oi].targets@[ti];
+                    assert(demand_covers(self.demands@, self.overruns@[oi].gpu, tgt.0, tgt.1, self.overruns@[oi].bytes));
+                };
+            };
+        }
+        res
+    }
+
+    /// Restores a [`ReclaimQueue`] from a plain [`ReclaimImage`] after verifying every invariant
+    /// of [`Self::wf`], failing closed (`None`) on any corrupted or inconsistent image.
+    pub fn restore(image: ReclaimImage) -> (res: Option<Self>)
+        ensures
+            res.is_some() <==> image.spec_wf(),
+            match res {
+                Some(q) => q.wf() && q.spec_matches_image(image),
+                None => true,
+            },
+    {
+        if !check_wf_windows(&image.live_procs, &image.windows, &image.window_waiters) {
+            return None;
+        }
+        if !check_wf_pending(&image.live_procs, &image.pending) {
+            return None;
+        }
+        if !check_wf_overruns(&image.live_procs, &image.overruns) {
+            return None;
+        }
+        if !check_wf_reclaimable(&image.reclaimable_epochs) {
+            return None;
+        }
+        if !check_wf_demands(&image.pending, &image.overruns, &image.demands) {
+            return None;
+        }
+        if !check_wf_no_self_demand(&image.pending, &image.demands) {
+            return None;
+        }
+        Some(Self {
+            live_procs: image.live_procs,
+            windows: image.windows,
+            window_waiters: image.window_waiters,
+            pending: image.pending,
+            overruns: image.overruns,
+            reclaimable_epochs: image.reclaimable_epochs,
+            demands: image.demands,
+            outputs: FifoQueue::new(),
+        })
     }
 
     /// Current exclusive window holder on `gpu`, if any.
@@ -2917,7 +3973,7 @@ impl ReclaimQueue {
     }
 
     /// Whether `w` appears in some GPU's window wait queue in `queues`.
-    pub open spec fn waiter_in_queues(
+    spec fn waiter_in_queues(
         queues: Seq<(LocationId, Vec<(WindowOwner, u64)>)>,
         w: (WindowOwner, u64),
     ) -> bool {
@@ -4448,8 +5504,7 @@ impl ReclaimQueue {
         id: PendingId,
         requester: WindowOwner,
         gpu: LocationId,
-        deployment: Option<DeploymentId>,
-        epoch: Option<EpochId>,
+        scope: (Option<DeploymentId>, Option<EpochId>),
         bytes: u64,
         raw_targets: Vec<(DeploymentId, EpochId)>,
     )
@@ -4486,6 +5541,7 @@ impl ReclaimQueue {
                 )
             }),
     {
+        let (deployment, epoch) = scope;
         let ghost pre_out = self.outputs.view();
         if !self.is_owner_live(requester) || self.find_pending(id).is_some() {
             let out = ReclaimOutput::PendingRefused {
@@ -7000,7 +8056,7 @@ impl Machine for ReclaimQueue {
                 bytes,
                 targets,
             } => {
-                self.do_enqueue(id, requester, gpu, deployment, epoch, bytes, targets);
+                self.do_enqueue(id, requester, gpu, (deployment, epoch), bytes, targets);
             }
             ReclaimInput::Promote { id, bytes, targets } => {
                 self.do_promote(id, bytes, targets);
@@ -8014,5 +9070,170 @@ mod tests {
             machine::drain(&mut q),
             vec![ReclaimOutput::RetryPending { gpu: 0 }]
         );
+    }
+
+    #[test]
+    fn is_quiescent_checks_windows_pending_overruns_and_demands() {
+        let mut q = ReclaimQueue::new();
+        assert!(q.is_quiescent());
+
+        // Live processes and reclaimable epochs alone remain quiescent.
+        connect(&mut q, 10, 1, 1);
+        connect(&mut q, 20, 2, 1);
+        let _ = machine::drain(&mut q);
+        assert!(q.is_quiescent());
+
+        // Active window -> non-quiescent until exited.
+        q.take(ReclaimInput::EnterWindow {
+            owner: WindowOwner::Proc(10),
+            gpu: 0,
+            tag: 1,
+        });
+        let _ = machine::drain(&mut q);
+        assert!(!q.is_quiescent());
+
+        q.take(ReclaimInput::ExitWindow {
+            owner: WindowOwner::Proc(10),
+            gpu: 0,
+        });
+        let _ = machine::drain(&mut q);
+        assert!(q.is_quiescent());
+
+        // Active driver overrun + standing demand -> non-quiescent until cleared.
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::TransferServer,
+            gpu: 0,
+            item: 1,
+            bytes: 256,
+            targets: vec![(1, 1)],
+        });
+        let _ = machine::drain(&mut q);
+        assert!(!q.is_quiescent());
+
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::TransferServer,
+            gpu: 0,
+            item: 1,
+            bytes: 0,
+            targets: vec![],
+        });
+        let _ = machine::drain(&mut q);
+        assert!(q.is_quiescent());
+
+        // Pending request -> non-quiescent until resolved.
+        q.take(ReclaimInput::Enqueue {
+            id: 99,
+            requester: WindowOwner::Proc(20),
+            gpu: 0,
+            deployment: Some(2),
+            epoch: Some(1),
+            bytes: 128,
+            targets: vec![(1, 1)],
+        });
+        let _ = machine::drain(&mut q);
+        assert!(!q.is_quiescent());
+
+        q.take(ReclaimInput::Resolve {
+            id: 99,
+            granted: true,
+        });
+        let _ = machine::drain(&mut q);
+        assert!(q.is_quiescent());
+    }
+
+    #[test]
+    fn image_restore_round_trips_all_state_and_rejects_corrupted_images() {
+        let mut q = ReclaimQueue::new();
+        connect(&mut q, 10, 1, 1);
+        connect(&mut q, 20, 1, 2);
+        connect(&mut q, 30, 2, 1);
+        q.take(ReclaimInput::EnterWindow {
+            owner: WindowOwner::Proc(10),
+            gpu: 0,
+            tag: 11,
+        });
+        q.take(ReclaimInput::EnterWindow {
+            owner: WindowOwner::Proc(20),
+            gpu: 0,
+            tag: 12,
+        });
+        q.take(ReclaimInput::SetOverrun {
+            owner: WindowOwner::TransferServer,
+            gpu: 0,
+            item: 1,
+            bytes: 300,
+            targets: vec![(1, 1)],
+        });
+        q.take(ReclaimInput::Enqueue {
+            id: 501,
+            requester: WindowOwner::Proc(30),
+            gpu: 0,
+            deployment: Some(2),
+            epoch: Some(1),
+            bytes: 150,
+            targets: vec![(1, 1)],
+        });
+        let _ = machine::drain(&mut q);
+
+        // Lossless snapshot & restore preserves windows, waiters, overruns, pending, demands.
+        let img = q.image();
+        let mut restored = ReclaimQueue::restore(img.clone()).expect("valid image restores");
+        assert_eq!(restored.image(), img);
+        assert!(!restored.is_quiescent());
+        assert_eq!(restored.window_holder(0), Some(WindowOwner::Proc(10)));
+        assert_eq!(restored.overrun_on(0), 300);
+        assert_eq!(restored.pending_on(0), vec![501]);
+        assert!(restored.has_demand_targeting(0, 1, 1));
+
+        // Restored machine continues operating seamlessly (new proc of `(1, 1)` receives standing demand).
+        connect(&mut restored, 11, 1, 1);
+        assert_eq!(
+            machine::drain(&mut restored),
+            vec![ReclaimOutput::SendReclaim {
+                proc_id: 11,
+                gpu: 0,
+                deployment: 1,
+                epoch: 1,
+                bytes: 300,
+            }]
+        );
+
+        // Fail-closed rejection on each violated invariant.
+        let mut dup_proc = img.clone();
+        dup_proc.live_procs.push((10, 1, 1));
+        assert!(ReclaimQueue::restore(dup_proc).is_none());
+
+        let mut dead_holder = img.clone();
+        dead_holder.windows[0].1 = WindowOwner::Proc(999);
+        assert!(ReclaimQueue::restore(dead_holder).is_none());
+
+        let mut orphan_waiter = img.clone();
+        orphan_waiter
+            .window_waiters
+            .push((7, vec![(WindowOwner::TransferServer, 1)]));
+        assert!(ReclaimQueue::restore(orphan_waiter).is_none());
+
+        let mut zero_overrun = img.clone();
+        zero_overrun.overruns[0].bytes = 0;
+        assert!(ReclaimQueue::restore(zero_overrun).is_none());
+
+        let mut unbacked_demand = img.clone();
+        unbacked_demand.demands.push(ReclaimDemand {
+            gpu: 9,
+            deployment: 9,
+            epoch: 9,
+            bytes: 10,
+            exhausted: false,
+        });
+        assert!(ReclaimQueue::restore(unbacked_demand).is_none());
+
+        let mut undercovered_demand = img.clone();
+        undercovered_demand.demands[0].bytes = 299;
+        assert!(ReclaimQueue::restore(undercovered_demand).is_none());
+
+        let mut self_demand = img.clone();
+        self_demand.pending[0].deployment = Some(1);
+        self_demand.pending[0].epoch = Some(1);
+        assert!(ReclaimQueue::restore(self_demand).is_none());
     }
 }

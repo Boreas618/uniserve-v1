@@ -170,10 +170,10 @@ GRAPH_LEASE_MODEL = rh.ModelSpec(
             mutations=(
                 _cap(
                     DRAIN_WORK_HDR
-                    + "            if self.retired.contains_key(&g)"
+                    + "            if self.is_retired(g)"
                     + " && !self.gen_lease_held(g) {",
                     DRAIN_WORK_HDR
-                    + "            if self.retired.contains_key(&g)"
+                    + "            if self.is_retired(g)"
                     + " && (true || !self.gen_lease_held(g)) {",
                 ),
             ),

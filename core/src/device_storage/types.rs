@@ -25,6 +25,13 @@ pub type LocationId = u32;
 pub type StorageId = u64;
 /// Reservation item identifier (graph pool, staging, workspace, ...).
 pub type ItemId = u8;
+/// Map of `(location, item)` reservation slots to positive byte counts.
+pub type SlotMap = Vec<((LocationId, ItemId), u64)>;
+/// Per-epoch named scopes grouped by claimant (`dep[d].named`).
+pub type NamedScopes = Vec<(EpochId, Vec<(ClaimantId, Vec<ScopeId>)>)>;
+/// Two-level tensor retention index grouped by `(deployment, epoch)` then `(scope, access_bit)`.
+pub(crate) type RetainedIndex =
+    DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>;
 
 /// The three physical accounting domains of [`DeviceStorage`].
 ///
@@ -125,7 +132,7 @@ pub struct ProcState {
     pub claim: u64,
     pub alive: bool,
     pub shoot: ShootState,
-    pub reservations: Vec<((LocationId, ItemId), u64)>,
+    pub reservations: SlotMap,
 }
 
 /// Retainer tuple `(deployment, scope, epoch)`.
@@ -143,7 +150,7 @@ pub struct DeploymentState {
     pub epochs: Vec<EpochId>,
     pub published: Vec<EpochId>,
     pub discarded: Vec<EpochId>,
-    pub named: Vec<(EpochId, Vec<(ClaimantId, Vec<ScopeId>)>)>,
+    pub named: NamedScopes,
 }
 
 /// Who a pending allocation is for: the worker that asked for it, which puts tensors in it, a
@@ -240,9 +247,9 @@ pub struct Image {
     pub tensors: Vec<((TensorKey, LocationId), TensorRecord)>,
     pub storages: Vec<(StorageId, StorageImage)>,
     pub limits: Vec<((DeploymentId, LocationId, EpochId), u64)>,
-    pub lost: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+    pub lost: Vec<(Retainer, SlotMap)>,
     pub weights_only: Vec<(DeploymentId, EpochId)>,
-    pub ts_reservations: Vec<((LocationId, ItemId), u64)>,
+    pub ts_reservations: SlotMap,
     pub gpu_locations: Vec<LocationId>,
     /// The room of each calibrated GPU.
     pub device_room: Vec<(LocationId, u64)>,
@@ -944,8 +951,14 @@ pub enum Refusal {
     NotStandby,
     UnknownProcess,
     /// A put names a storage that is not an allocation the caller holds, at the wrong location,
-    /// or a range past its end, or puts an exclusive tensor beside another.
+    /// or a range past its end, or puts an exclusive tensor beside another; or an allocation's
+    /// allocator failed or returned fewer bytes than asked.
     NotAllocated,
+    /// A calibration or outside-quota cap named a location that is not a GPU.
+    NotGpu,
+    /// A batch allocation asked for zero storages, or its observed sizes did not match the batch
+    /// length.
+    InvalidBatch,
     /// A fence the request waits for failed: the process kept its GPU.
     ShootDownFailed,
     /// A response to an output that is not outstanding.
@@ -959,8 +972,77 @@ pub enum Refusal {
     /// A derivation names no source, or a source that is not a read-only tensor the caller's
     /// scope and epoch retains (at its request, or when its copies landed).
     NotDerivable,
-    /// A derivation's copy did not complete, or made a storage smaller than asked.
+    /// A move or derivation copy did not complete, or made a storage smaller than asked.
     CopyFailed,
+}
+
+/// Derived secondary indexes maintained in lockstep with [`DeviceStorage::tensors`] and
+/// [`DeviceStorage::storages`] (`ledger`).
+pub(crate) struct LedgerIndexes {
+    /// The tensors each `(deployment, epoch)` retains, grouped by `(scope, access)` (`0` read-only,
+    /// `1` exclusive), so epoch/scope retention updates and move planning avoid scanning other epochs.
+    pub(crate) retained: RetainedIndex,
+    /// The tensors each process is the writer, a standby or a past writer of.
+    pub(crate) refs: DenseMap<ProcId, DenseMap<TensorId, ()>>,
+    /// The bytes of the storages each deployment owns at each location.
+    pub(crate) bytes: DenseMap<(DeploymentId, LocationId), u64>,
+    /// The allocations no tensor lies in yet (allocating or allocated).
+    pub(crate) pending: DenseMap<StorageId, ()>,
+}
+
+/// Physical GPU locations, known storage locations, calibrated whole-device rooms, and
+/// per-deployment outside-quota caps (`gpu_locations ⊆ locations`, `device_room ⊆ gpu_locations`,
+/// `outside_limits ⊆ gpu_locations`).
+pub(crate) struct DeviceTopology {
+    pub(crate) gpu_locations: Vec<LocationId>,
+    /// Every location a storage was asked for at (and every GPU): the copies of a key lie at
+    /// these.
+    pub(crate) locations: Vec<LocationId>,
+    /// The bytes each calibrated GPU holds for what the ledger counts on it
+    /// ([`Input::Calibrate`]): the room the Storage Server found free there at its start.
+    pub(crate) device_room: Vec<(LocationId, u64)>,
+    /// Per-deployment, per-GPU caps on outside-quota reservations (`StorageTag::Sanitizer`), set by
+    /// [`Input::SetOutsideLimit`]. Absent means uncapped (still subject to calibrated GPU room).
+    pub(crate) outside_limits: DenseMap<(DeploymentId, LocationId), u64>,
+}
+
+/// Deduplicated sideband log of storages touched since the backend last called
+/// [`DeviceStorage::take_changed`]; kept outside `DeviceStorageSpec`.
+pub(crate) struct ChangeLog {
+    /// Whether the ledger notes the storages its changes touch in `changed`: a backend that keeps
+    /// figures derived from the storages and their tensors turns it on
+    /// ([`DeviceStorage::track_changes`]); off, `changed` stays empty.
+    pub(crate) tracking: bool,
+    /// Distinct storages whose record, or the record of a tensor in them, changed since the
+    /// backend last took them ([`DeviceStorage::take_changed`]).
+    pub(crate) changed: DenseMap<StorageId, ()>,
+}
+
+impl ChangeLog {
+    pub(crate) open spec fn wf(&self) -> bool {
+        self.changed.wf()
+    }
+
+    pub(crate) fn new() -> (res: Self)
+        ensures
+            res.wf(),
+    {
+        ChangeLog {
+            tracking: false,
+            changed: DenseMap::new(),
+        }
+    }
+
+    pub(crate) fn record(&mut self, s: StorageId)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+    {
+        if self.tracking {
+            let _ = self.changed.insert(s, ());
+        }
+    }
 }
 
 /// Pure Storage Server claim/retention/quota/fencing machine: the only ledger of the GPU storage
@@ -971,41 +1053,45 @@ pub struct DeviceStorage {
     pub(crate) procs: Vec<(ProcId, ProcState)>,
     pub(crate) tensors: DenseMap<(TensorKey, LocationId), TensorRecord>,
     pub(crate) storages: DenseMap<StorageId, StorageRecord>,
-    /// The tensors each `(deployment, epoch)` retains, grouped by `(scope, access)` (`0` read-only,
-    /// `1` exclusive), so epoch/scope retention updates and move planning avoid scanning other epochs.
-    pub(crate) retained: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<(TensorKey, LocationId), ()>>>,
-    /// The tensors each process is the writer, a standby or a past writer of.
-    pub(crate) refs: DenseMap<ProcId, DenseMap<(TensorKey, LocationId), ()>>,
-    /// The bytes of the storages each deployment owns at each location.
-    pub(crate) bytes: DenseMap<(DeploymentId, LocationId), u64>,
-    /// The allocations no tensor lies in yet (allocating or allocated).
-    pub(crate) pending: DenseMap<StorageId, ()>,
+    pub(crate) indexes: LedgerIndexes,
     pub(crate) limits: Vec<((DeploymentId, LocationId, EpochId), u64)>,
-    pub(crate) lost: Vec<(Retainer, Vec<((LocationId, ItemId), u64)>)>,
+    pub(crate) lost: Vec<(Retainer, SlotMap)>,
     pub(crate) weights_only: Vec<(DeploymentId, EpochId)>,
-    pub(crate) ts_reservations: Vec<((LocationId, ItemId), u64)>,
-    pub(crate) gpu_locations: Vec<LocationId>,
-    /// The bytes each calibrated GPU holds for what the ledger counts on it
-    /// ([`Input::Calibrate`]): the room the Storage Server found free there at its start.
-    pub(crate) device_room: Vec<(LocationId, u64)>,
-    /// Per-deployment, per-GPU caps on outside-quota reservations (`StorageTag::Sanitizer`), set by
-    /// [`Input::SetOutsideLimit`]. Absent means uncapped (still subject to calibrated GPU room).
-    pub(crate) outside_limits: DenseMap<(DeploymentId, LocationId), u64>,
-    /// Every location a storage was asked for at (and every GPU): the copies of a key lie at
-    /// these.
-    pub(crate) locations: Vec<LocationId>,
+    pub(crate) ts_reservations: SlotMap,
+    pub(crate) devices: DeviceTopology,
     pub(crate) sessions: Vec<(SessionId, (HeadId, bool))>,
     pub(crate) next_storage: u64,
     pub(crate) outputs: FifoQueue<Output>,
-    /// Whether the ledger notes the storages its changes touch in `changed`: a backend that keeps
-    /// figures derived from the storages and their tensors turns it on
-    /// ([`DeviceStorage::track_changes`]); off, `changed` stays empty.
-    pub(crate) tracking: bool,
-    /// The storages whose record, or the record of a tensor in them, changed since the backend
-    /// last took them ([`DeviceStorage::take_changed`]), a storage once per change. Every change
-    /// of a tensor or a storage goes through the ledger's helpers (`ledger`), which note it here;
-    /// nothing the machine decides reads it.
-    pub(crate) changed: Vec<StorageId>,
+    pub(crate) changes: ChangeLog,
+}
+
+/// The reservation slot id of [`QuotaClass::DeviceRoomOnly`] ([`StorageTag::Sanitizer`]):
+/// counted against the GPU's calibrated whole-device room and its deployment's outside-quota cap,
+/// never against its deployment's quota.
+pub const SANITIZER_ITEM: ItemId = 4;
+
+/// Projects a process reservation slot id onto its 3-class [`QuotaClass`].
+///
+/// Verus quota inequalities (`QuotaBound` and `DeviceBound`) inspect only whether a slot maps to
+/// [`QuotaClass::DeviceRoomOnly`], never diagnostic [`StorageTag`] labels.
+pub fn item_quota_class(item: ItemId) -> (res: QuotaClass)
+    ensures
+        (res == QuotaClass::DeviceRoomOnly) == (item == SANITIZER_ITEM),
+        res != QuotaClass::ServerRetained,
+{
+    if item == SANITIZER_ITEM {
+        QuotaClass::DeviceRoomOnly
+    } else {
+        QuotaClass::ProcessQuota
+    }
+}
+
+/// Whether `item` is accounted outside its deployment's quota (`QuotaClass::DeviceRoomOnly`).
+pub(crate) fn item_outside_exec(item: ItemId) -> (res: bool)
+    ensures
+        res == (item == SANITIZER_ITEM),
+{
+    !item_quota_class(item).in_quota()
 }
 
 } // verus!
@@ -1064,7 +1150,7 @@ impl StorageTag {
             Self::Process => Some(1),
             Self::Staging => Some(2),
             Self::TransferContext => Some(3),
-            Self::Sanitizer => Some(super::spec::SANITIZER_ITEM),
+            Self::Sanitizer => Some(SANITIZER_ITEM),
             Self::Private => Some(5),
             Self::Weights | Self::CacheSegment | Self::Exclusive => None,
         }

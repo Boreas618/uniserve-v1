@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use hlse_core::scheduler::Rank;
+use hlse_core::executor::Rank;
 use ops::Generation;
 use platform::cupti::blocking::{Calls, Watched};
 use platform::{Completed, DeviceId, Event, Pending};

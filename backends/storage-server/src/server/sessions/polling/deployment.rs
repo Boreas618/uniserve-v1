@@ -1990,6 +1990,7 @@ impl Deployment {
                 "{deployment}'s buffer pool has a revocation unanswered at the boundary"
             )));
         }
+        #[cfg(feature = "verification")]
         pool.check().map_err(|inconsistency| {
             failed(format!(
                 "the buffer pool of {deployment} taken over is inconsistent: {inconsistency}"

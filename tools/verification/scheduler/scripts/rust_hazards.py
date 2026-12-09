@@ -8,12 +8,11 @@ unmutated source it must report none.
 
 - The core scheduler (`model/Scheduler.tla`, `properties/SchedulerCore.tla`): the harness runs the
   shared workloads (`core_rs.workloads`) and checks C1 `Depth`, C2 `Window`, C3 `Isolation`,
-  C4 `Order`, R1 `FromCandidates`, R2 `InOrder`, R3 `Stated`, S2 `Watchdog` and R4 `Incremental`
+  C4 `Order`, R1 `FromCandidates`, R2 `InOrder`, R3 `Stated` and S2 `Watchdog`
   of every input, and that no launch computes more tokens than were stated for it (the core's
   half of `KvScheduler`'s S1 `Reads`). Hazards: `NoDepth` and `NoWindow` (the decision lends a
   full group, a request at its window's depth), `AnyFinish`, `KeepPending`, `NoWatchdog`,
-  `NoCheck` (no `Pinned` judgment), `PastEnd` (no `BeyondPending` judgment) and `Twice`
-  (`accepts` admits work of a request the step names).
+  `NoCheck` (no `Pinned` judgment) and `PastEnd` (no `BeyondPending` judgment).
 - The executor (`model/KvExecutor.tla`), whose parties (`Sequencer`, `Rank`,
   `merge`, `Word` of `core/src/scheduler/executor.rs` and its `rank.rs` and
   `word.rs`) the harness runs as the engine does, with batches that end out
@@ -60,11 +59,10 @@ OBSERVERS_RS = "core/src/scheduler/observers.rs"
 CHECK_RS = "core/src/scheduler/check.rs"
 LAUNCH_RS = "core/src/scheduler/launch.rs"
 HANDLERS_RS = "core/src/scheduler/handlers.rs"
-PROPOSAL_RS = "core/src/scheduler/proposal.rs"
 SAFETY_RS = "core/src/scheduler/safety.rs"
-EXECUTOR_RS = "core/src/scheduler/executor.rs"
-RANK_RS = "core/src/scheduler/executor/rank.rs"
-WORD_RS = "core/src/scheduler/executor/word.rs"
+EXECUTOR_RS = "core/src/executor.rs"
+RANK_RS = "core/src/executor/rank.rs"
+WORD_RS = "core/src/executor/word.rs"
 SERVING_PREEMPT_RS = "core/src/serving/ops/preemption.rs"
 SERVING_DECISION_RS = "core/src/serving/ops/decision.rs"
 SERVING_MOD_RS = "core/src/serving/ops.rs"
@@ -92,7 +90,7 @@ def guard(
 
 MODEL = shared_hazards.ModelSpec(
     name="scheduler",
-    roots=("scheduler",),
+    roots=("scheduler", "executor"),
     harness_rs=HARNESS_RS,
     hazards=(
         # The core scheduler (`Scheduler.tla`'s hazards, and the core's half of `PastEnd`).
@@ -127,8 +125,8 @@ MODEL = shared_hazards.ModelSpec(
         guard(
             "NoWatchdog",
             "Watchdog",
-            "if next_idle > self.stall && stalled.is_none() {",
-            "if false && next_idle > self.stall && stalled.is_none() {",
+            "if next_idle > self.stall && pick_stalled {",
+            "if false && next_idle > self.stall && pick_stalled {",
             CHECK_RS,
         ),
         guard(
@@ -144,13 +142,6 @@ MODEL = shared_hazards.ModelSpec(
             "if work.tokens > req_pending {",
             "if false && work.tokens > req_pending {",
             CHECK_RS,
-        ),
-        guard(
-            "Twice",
-            "Incremental",
-            "if !ready || named {",
-            "if !ready {",
-            PROPOSAL_RS,
         ),
         # The executor's parties (`KvExecutor.tla`'s hazards, and
         # `KvScheduler`'s `Unstamped` at the merge of a release's stamps).

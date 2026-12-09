@@ -25,6 +25,7 @@ pub mod decision;
 pub mod device;
 pub mod device_storage;
 pub mod dual_pool;
+pub mod executor;
 pub mod fault;
 pub mod handles;
 #[cfg(any(test, feature = "verification"))]
@@ -37,6 +38,7 @@ pub mod registry;
 #[cfg(any(test, feature = "verification"))]
 pub mod replay;
 pub mod requests;
+pub mod sanitizer;
 pub mod scheduler;
 pub mod serving;
 pub mod sha256;

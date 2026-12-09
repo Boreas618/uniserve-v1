@@ -346,7 +346,7 @@ pub(crate) proof fn lemma_storage_bytes_bounded(m: DeviceStorage, d: DeploymentI
     ensures
         m.spec_view().storage_bytes(d, g) <= u64::MAX,
 {
-    assert(count_of(m.bytes.map_view(), (d, g)) == owned_bytes(storages_view(m.storages), d, g));
+    assert(count_of(m.indexes.bytes.map_view(), (d, g)) == owned_bytes(storages_view(m.storages), d, g));
     assert(m.spec_view().storages_of(d, g) =~= owned(storages_view(m.storages), d, g));
 }
 
@@ -374,36 +374,36 @@ impl DeviceStorage {
         ensures
             final(self).wf_struct(),
             final(self).spec_view() == old(self).spec_view(),
-            final(self).locations@.contains(l),
+            final(self).devices.locations@.contains(l),
             final(self).queued() == old(self).queued(),
-            forall|m: LocationId| #[trigger] old(self).locations@.contains(m) ==> final(self).locations@.contains(m),
+            forall|m: LocationId| #[trigger] old(self).devices.locations@.contains(m) ==> final(self).devices.locations@.contains(m),
             final(self).tensors == old(self).tensors,
             final(self).storages == old(self).storages,
-            final(self).retained == old(self).retained,
-            final(self).refs == old(self).refs,
-            final(self).bytes == old(self).bytes,
-            final(self).pending == old(self).pending,
+            final(self).indexes.retained == old(self).indexes.retained,
+            final(self).indexes.refs == old(self).indexes.refs,
+            final(self).indexes.bytes == old(self).indexes.bytes,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             final(self).procs@ == old(self).procs@,
             final(self).deployments@ == old(self).deployments@,
     {
-        if !vec_set_contains(&self.locations, l) {
-            vec_set_insert(&mut self.locations, l);
+        if !vec_set_contains(&self.devices.locations, l) {
+            vec_set_insert(&mut self.devices.locations, l);
             proof {
-                assert forall|m: LocationId| #[trigger] old(self).locations@.contains(m) implies self.locations@.contains(m) by {
-                    assert(old(self).locations@.to_set().contains(m));
-                    assert(self.locations@.to_set().contains(m));
+                assert forall|m: LocationId| #[trigger] old(self).devices.locations@.contains(m) implies self.devices.locations@.contains(m) by {
+                    assert(old(self).devices.locations@.to_set().contains(m));
+                    assert(self.devices.locations@.to_set().contains(m));
                 };
                 assert(self.ledger_view_ok()) by {
                     assert forall|x: TensorId| #[trigger] tensors_view(self.tensors).contains_key(x) implies
-                        self.locations@.contains(x.1) by {
-                        assert(old(self).locations@.contains(x.1));
+                        self.devices.locations@.contains(x.1) by {
+                        assert(old(self).devices.locations@.contains(x.1));
                     };
                 };
-                assert forall|g: LocationId| #[trigger] self.gpu_locations@.contains(g) implies self.locations@.contains(g) by {
-                    assert(old(self).locations@.contains(g));
+                assert forall|g: LocationId| #[trigger] self.devices.gpu_locations@.contains(g) implies self.devices.locations@.contains(g) by {
+                    assert(old(self).devices.locations@.contains(g));
                 };
-                assert(self.locations@.to_set().contains(l));
+                assert(self.devices.locations@.to_set().contains(l));
             }
         }
     }
@@ -722,8 +722,6 @@ impl DeviceStorage {
         t: &Put,
         p: ProcId,
         ret: Retainer,
-        d: DeploymentId,
-        ep: EpochId,
         Ghost(pre): Ghost<DeviceStorageSpec>,
     ) -> (vacated: Option<StorageId>)
         requires
@@ -733,8 +731,6 @@ impl DeviceStorage {
             old(self).spec_view().storages == pre.storages,
             pre.procs.contains_key(p),
             ret == pre.retainer_of(p),
-            d == pre.procs[p].identity.deployment,
-            ep == pre.procs[p].epoch,
             pre.storages.contains_key(t.storage),
             x.1 == pre.storages[t.storage].location,
             old(self).spec_view().tensors.contains_key(x) <==> pre.tensors.contains_key(x),
@@ -752,6 +748,7 @@ impl DeviceStorage {
                 None
             }),
     {
+        let (d, _, ep) = ret;
         let ghost cur = self.spec_view();
         proof {
             assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
@@ -830,7 +827,7 @@ impl DeviceStorage {
             proof {
                 assert(rec.spec_view() =~~= put_tensor_value(pre, p, x, put_spec(*t)));
                 assert(self.ledger_view_ok());
-                assert(self.locations@.contains(x.1));
+                assert(self.devices.locations@.contains(x.1));
             }
             self.insert_tensor(x, rec);
             proof {
@@ -991,7 +988,7 @@ impl DeviceStorage {
                     assert(self.spec_view().tensors[x] == pre.tensors[x]);
                 }
             }
-            let left = self.put_tensor(x, &tensors[k], proc_id, ret, d, ep, Ghost(pre));
+            let left = self.put_tensor(x, &tensors[k], proc_id, ret, Ghost(pre));
             proof {
                 done = done.insert(x);
                 assert(done =~= ids@.subrange(0, k + 1).to_set());

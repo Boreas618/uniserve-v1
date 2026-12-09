@@ -33,16 +33,16 @@ fn serving_on(groups: u32, window: u32) -> Serving {
         queue_depth: 2,
         call_window: window,
     };
-    Serving::try_new(
+    Serving::try_new(ServingConfig {
         groups,
         budget,
-        1000,
-        B,
-        64,
-        16,
-        vec![ContextDecl::new("kv", Kind::Append, 0, false)],
-        Vec::new(),
-    )
+        stall: 1000,
+        block_size: B,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![ContextDecl::new("kv", Kind::Append, 0, false)],
+        snapshots: Vec::new(),
+    })
     .expect("valid parameters")
 }
 
@@ -1495,19 +1495,19 @@ fn a_lost_row_preempts_its_request_when_a_context_is_overwritten_in_place() {
         queue_depth: 2,
         call_window: 2,
     };
-    let mut s = Serving::try_new(
-        1,
+    let mut s = Serving::try_new(ServingConfig {
+        groups: 1,
         budget,
-        1000,
-        B,
-        64,
-        16,
-        vec![
+        stall: 1000,
+        block_size: B,
+        max_len: 64,
+        max_bound: 16,
+        decls: vec![
             ContextDecl::new("kv", Kind::Append, 0, false),
             ContextDecl::new("state", Kind::Overwrite, 0, false),
         ],
-        vec![1],
-    )
+        snapshots: vec![1],
+    })
     .expect("valid parameters");
     let question = computed_on(&mut s, 7, 0, &[1, 2, 3, 4, 5], 10);
     let _ = answer_next(&mut s, question, 1);
@@ -1647,8 +1647,17 @@ fn a_request_that_writes_nothing_publishes_nothing() {
             ContextDecl::new("kv", Kind::Append, 0, false),
             ContextDecl::new("state", Kind::Overwrite, 0, false),
         ];
-        let mut s =
-            Serving::try_new(1, budget, 1000, B, 64, 16, decls, vec![1]).expect("valid parameters");
+        let mut s = Serving::try_new(ServingConfig {
+            groups: 1,
+            budget,
+            stall: 1000,
+            block_size: B,
+            max_len: 64,
+            max_bound: 16,
+            decls,
+            snapshots: vec![1],
+        })
+        .expect("valid parameters");
         s.take(Input::Arrived(Arrival {
             request: 7,
             prompt: vec![1, 2, 3, 4, 5],
@@ -1699,8 +1708,17 @@ fn a_recurrent_request_decodes_to_its_length_with_snapshots() {
         ContextDecl::new("kv", Kind::Append, 0, false),
         ContextDecl::new("state", Kind::Overwrite, 0, false),
     ];
-    let mut s =
-        Serving::try_new(1, budget, 1000, B, 64, 16, decls, vec![1]).expect("valid parameters");
+    let mut s = Serving::try_new(ServingConfig {
+        groups: 1,
+        budget,
+        stall: 1000,
+        block_size: B,
+        max_len: 64,
+        max_bound: 16,
+        decls,
+        snapshots: vec![1],
+    })
+    .expect("valid parameters");
     let out = arrive(&mut s, 7, &[1, 2, 3, 4, 5], 4);
     let _ = answer_next(&mut s, out, 5);
     let out = decide(&mut s, &[(7, 5)]);
@@ -1945,34 +1963,34 @@ fn dual_arena_relief_isolation_and_no_zero_page_preemption() {
             oversized: false,
         },
     ];
-    let plan = plan_shortage_relief(
-        1,
-        false,
-        ArenaRole::Mutable,
-        ArenaRole::Immutable,
-        &candidates,
-        true,
-        false,
-        false,
-        false,
-    );
+    let plan = plan_shortage_relief(&ShortageContext {
+        short_req: 1,
+        short_is_continuation: false,
+        shortage_role: ArenaRole::Mutable,
+        cache_role: ArenaRole::Immutable,
+        candidates: &candidates,
+        growing: true,
+        import_deadlock: false,
+        alone: false,
+        returning: false,
+    });
     assert!(!plan.evict_cache);
     assert!(!plan.reclaim_unheld_after_preempt);
     assert_eq!(plan.victims, vec![2]);
 
     // Under `growing && import_deadlock`, non-continuation holders yield while zero-page
     // candidates and continuations are excluded.
-    let plan_import = plan_shortage_relief(
-        3,
-        true,
-        ArenaRole::Mutable,
-        ArenaRole::Immutable,
-        &candidates,
-        true,
-        true,
-        false,
-        false,
-    );
+    let plan_import = plan_shortage_relief(&ShortageContext {
+        short_req: 3,
+        short_is_continuation: true,
+        shortage_role: ArenaRole::Mutable,
+        cache_role: ArenaRole::Immutable,
+        candidates: &candidates,
+        growing: true,
+        import_deadlock: true,
+        alone: false,
+        returning: false,
+    });
     assert_eq!(plan_import.victims, vec![2]);
 }
 

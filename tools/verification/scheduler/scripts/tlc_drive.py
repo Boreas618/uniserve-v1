@@ -6,8 +6,7 @@
   the action's parameters follow from the states before and after it, since TLC names only the
   action), fed to the shipped scheduler, and the state it reaches is compared with the model's
   (`known`, `pending`, `group`, `inflight`, `idle`, `queue`, `step`, `refused`, and `Ready`),
-  item for item with its outputs; in every state reached, `Scheduler::accepts` is compared with
-  the decision's judgment of the whole step (R4, `core_rs.incremental`).
+  item for item with its outputs.
 - `model/KvExecutor.tla` (`MC_Executor`) against the executor's parties
   (`hlse_core::scheduler::{Sequencer, Rank, merge, Word}`), run as the engine
   runs them; the job log, each rank's device table, each running batch's
@@ -463,7 +462,13 @@ def run_replay(
     name: str, deps_tuple: tuple[Path, Path, Path, Path], seed: int
 ) -> int:
     driver_rs, configs, payload = REPLAYS[name]
-    roots = ("serving",) if name == "drain_wave" else ("scheduler",)
+    roots = (
+        ("serving",)
+        if name == "drain_wave"
+        else ("executor",)
+        if name == "executor"
+        else ("scheduler",)
+    )
     spec = shared_tlc_drive.ReplaySpec(
         name=name,
         model_dir="tools/verification/scheduler",

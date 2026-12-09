@@ -115,18 +115,27 @@ fn c3_daemon_exec_and_engine_loss_preserve_state_and_reject_stale_generation() {
     });
     let _ = drain(&mut machine);
 
-    // Daemon exec preserves listeners, open connections, and unread/unwritten rx/tx buffers.
+    // Daemon exec refuses while an accept call is in flight; once settled with NeedMore, it
+    // preserves listeners, open connections, and unread/unwritten rx/tx buffers.
     machine.take(Input::StopIntake);
+    machine.take(Input::DaemonExecStart);
+    assert_eq!(
+        drain(&mut machine),
+        vec![Output::Fault(ConnectionFault::AcceptAlreadyInFlight(9))]
+    );
+    machine.take(recorded::need_more(9, 0));
+    assert!(drain(&mut machine).is_empty());
+
     machine.take(Input::DaemonExecStart);
     let mut started = drain(&mut machine);
     let Some(Output::Handover(handover)) = started.pop() else {
         panic!("an exec's start is answered with a handover");
     };
     assert!(started.is_empty());
-    let snapshot = machine.snapshot(&handover);
+    let snapshot = machine.snapshot(&handover).expect("active handover");
     assert_eq!(snapshot.connections[&9].rx_off, 3);
     assert_eq!(snapshot.connections[&9].rx_buf, b"def");
-    let (mut resumed, adopted) = Connections::restore(snapshot);
+    let (mut resumed, adopted) = Connections::restore(snapshot).expect("valid snapshot");
     resumed.take(adopted.finished());
     assert_eq!(
         drain(&mut resumed),
@@ -349,11 +358,19 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
     // Only the 10 live connections remain in runtime memory and in `HandoffSnapshot`.
     assert_eq!(machine.live_count(), 10);
     assert_eq!(machine.open_connections().len(), 10);
-    let snap = machine.snapshot(&recorded::handover_permit(machine.exec_count()));
+    machine.take(Input::StopIntake);
+    machine.take(Input::DaemonExecStart);
+    let Some(Output::Handover(handover)) = drain(&mut machine).pop() else {
+        panic!("expected handover");
+    };
+    let snap = machine.snapshot(&handover).expect("active handover");
     assert_eq!(snap.connections.len(), 10);
     for live_id in 1u64..=10 {
         assert_eq!(snap.connections[&live_id].rx_buf, b"keepalive");
     }
+    machine.take(handover.failed());
+    machine.take(Input::ResumeIntake);
+    let _ = drain(&mut machine);
 
     // Close the remaining 10 live connections; runtime table and snapshot become completely empty.
     for live_id in 1u64..=10 {
@@ -364,12 +381,21 @@ fn opening_transferring_and_closing_1000_connections_stays_bounded() {
     }
     assert_eq!(machine.live_count(), 0);
     assert!(machine.open_connections().is_empty());
+    machine.take(Input::StopIntake);
+    machine.take(Input::DaemonExecStart);
+    let Some(Output::Handover(handover)) = drain(&mut machine).pop() else {
+        panic!("expected handover");
+    };
     assert!(
         machine
-            .snapshot(&recorded::handover_permit(machine.exec_count()))
+            .snapshot(&handover)
+            .expect("active handover")
             .connections
             .is_empty()
     );
+    machine.take(handover.failed());
+    machine.take(Input::ResumeIntake);
+    let _ = drain(&mut machine);
     assert!(machine.invariants_hold());
 }
 
@@ -401,10 +427,11 @@ fn an_exec_holds_every_connection_taken_before_its_intake_stopped() {
         panic!("an exec's start is answered with a handover");
     };
     assert!(started.is_empty());
-    assert!(machine.snapshot(&handover).connections.contains_key(&7));
+    let snapshot = machine.snapshot(&handover).expect("active handover");
+    assert!(snapshot.connections.contains_key(&7));
 
     // The image that goes on with the deployment opens the intake again.
-    let (mut resumed, adopted) = Connections::restore(machine.snapshot(&handover));
+    let (mut resumed, adopted) = Connections::restore(snapshot).expect("valid snapshot");
     resumed.take(adopted.finished());
     let _ = drain(&mut resumed);
     assert!(resumed.intake_open());

@@ -40,7 +40,7 @@ pub enum HarnessError {
     MutationSurvived { rule: String },
 }
 
-/// Breadth-first state-space exploration of a [`Machine`] up to `max_depth` steps.
+/// Callbacks driving breadth-first exploration in [`enumerate`].
 ///
 /// Works for any machine, including non-`Clone` machines: `capture` records a canonical state
 /// snapshot `S` (used for deduplication and transition reporting) and `rebuild` materializes a
@@ -49,20 +49,25 @@ pub enum HarnessError {
 ///
 /// `check` validates invariants on the machine after every step; returning `Err(detail)` halts
 /// exploration immediately with [`HarnessError::Invariant`].
+pub struct Exploration<C, R, K, A, F, V> {
+    pub capture: C,
+    pub rebuild: R,
+    pub state_key: K,
+    pub alphabet: A,
+    pub check: F,
+    pub visit: V,
+}
+
+/// Breadth-first state-space exploration of a [`Machine`] up to `max_depth` steps.
 ///
 /// # Errors
 ///
-/// Returns [`HarnessError::Invariant`] if `check` rejects the initial state or any successor.
-#[allow(clippy::too_many_arguments)]
+/// Returns [`HarnessError::Invariant`] if `exploration.check` rejects the initial state or any
+/// successor.
 pub fn enumerate<M, S, K, C, A, R, F, V>(
     initial: M,
     max_depth: usize,
-    mut capture: C,
-    mut rebuild: R,
-    mut state_key: K,
-    mut alphabet: A,
-    mut check: F,
-    mut visit: V,
+    exploration: Exploration<C, R, K, A, F, V>,
 ) -> Result<EnumerationReport, HarnessError>
 where
     M: Machine,
@@ -75,6 +80,14 @@ where
     V: FnMut(Transition<S, M::Input, M::Output>),
     M::Input: Clone,
 {
+    let Exploration {
+        mut capture,
+        mut rebuild,
+        mut state_key,
+        mut alphabet,
+        mut check,
+        mut visit,
+    } = exploration;
     check(&initial).map_err(|detail| HarnessError::Invariant { step: 0, detail })?;
     let initial_snapshot = capture(&initial);
     let mut seen = BTreeSet::new();
@@ -298,23 +311,25 @@ mod tests {
         let report = enumerate(
             start.clone(),
             4,
-            |m| m.value,
-            |&v, _| Counter {
-                value: v,
-                limit: 2,
-                broken_guard: false,
-                outputs: Vec::new(),
+            Exploration {
+                capture: |m: &Counter| m.value,
+                rebuild: |&v: &i32, _: &[i32]| Counter {
+                    value: v,
+                    limit: 2,
+                    broken_guard: false,
+                    outputs: Vec::new(),
+                },
+                state_key: |v: &i32| v.to_string(),
+                alphabet: |_: &Counter| vec![-1, 1],
+                check: |m: &Counter| {
+                    if (0..=m.limit).contains(&m.value) {
+                        Ok(())
+                    } else {
+                        Err(format!("out of bounds: {}", m.value))
+                    }
+                },
+                visit: |_: Transition<i32, i32, i32>| visited += 1,
             },
-            |v| v.to_string(),
-            |_| vec![-1, 1],
-            |m| {
-                if (0..=m.limit).contains(&m.value) {
-                    Ok(())
-                } else {
-                    Err(format!("out of bounds: {}", m.value))
-                }
-            },
-            |_| visited += 1,
         );
         assert_eq!(
             report,

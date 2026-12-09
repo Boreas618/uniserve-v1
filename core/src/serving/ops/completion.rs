@@ -263,6 +263,8 @@ pub(super) proof fn lemma_counted_out(
         post.contexts.reqs@ == pre.contexts.reqs@,
         post.entries@ == pre.entries@,
         post.ids.map_view() == pre.ids.map_view(),
+        post.pending == pre.pending,
+        post.aside@ == pre.aside@,
         forall|j: int| 0 <= j < members.len() ==> spec_member(pre, group, #[trigger] members[j]),
         forall|j: int| 0 <= j < members.len()
             ==> crate::scheduler::spec_vec_contains(done, (#[trigger] members[j]).0),
@@ -273,7 +275,9 @@ pub(super) proof fn lemma_counted_out(
             ==> exists|j: int| 0 <= j < members.len() && (#[trigger] members[j]).0 == r,
     ensures
         post.spec_linked(lagged),
+        spec_answered(post, Seq::empty()),
 {
+    lemma_same_answers(pre, post, Seq::empty());
     let m0 = pre.scheduler.spec_requests_map();
     let m1 = post.scheduler.spec_requests_map();
     assert(m1.dom() == m0.dom());
@@ -323,6 +327,7 @@ impl Serving {
         requires
             old(self).wf(),
             spec_linked_except(pre, l, slot as int),
+            spec_answered(*old(self), Seq::empty()),
             spec_frame(pre, *old(self), slot as int, id),
             slot < pre.entries@.len(),
             pre.entries@[slot as int] is Some,
@@ -340,6 +345,7 @@ impl Serving {
         ensures
             final(self).wf(),
             final(self).spec_linked(l.remove(slot as int)),
+            spec_answered(*final(self), Seq::empty()),
             final(self).entries@.len() == old(self).entries@.len(),
             forall|s: int| 0 <= s < old(self).entries@.len() && s != slot
                 ==> #[trigger] final(self).entries@[s] == old(self).entries@[s],
@@ -518,6 +524,7 @@ impl Serving {
             invariant
                 self.wf(),
                 self.spec_linked(l),
+                spec_answered(*self, Seq::empty()),
             decreases outcomes@.len(),
         {
             let _ = outcomes.pop();
@@ -529,6 +536,7 @@ impl Serving {
             invariant
                 self.wf(),
                 self.spec_linked(l),
+                spec_answered(*self, Seq::empty()),
                 by_req.wf(),
                 i <= rows@.len(),
                 outcomes@.len() <= i,
@@ -556,6 +564,7 @@ impl Serving {
             invariant
                 self.wf(),
                 self.spec_linked(l),
+                spec_answered(*self, Seq::empty()),
                 by_req.wf(),
                 k <= members@.len(),
                 spec_member_slots(l, members@, k as int),
@@ -651,6 +660,7 @@ impl Serving {
         requires
             old(self).wf(),
             old(self).spec_linked(l),
+            spec_answered(*old(self), Seq::empty()),
             l.contains(slot as int),
             slot < old(self).entries@.len(),
             old(self).entries@[slot as int] is Some,
@@ -658,6 +668,7 @@ impl Serving {
         ensures
             final(self).wf(),
             final(self).spec_linked(l.remove(slot as int)),
+            spec_answered(*final(self), Seq::empty()),
             final(self).entries@.len() == old(self).entries@.len(),
             forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==> {
                 &&& (#[trigger] final(self).entries@[s]).is_some() == old(self).entries@[s].is_some()
@@ -696,6 +707,7 @@ impl Serving {
         self.set_marks(slot, reserved, rows - 1);
         proof {
             lemma_same_frame(pre, *self, slot as int, request);
+            lemma_same_answers(pre, *self, Seq::empty());
         }
         let (tokens, named) = match outcome {
             RowOutcome::Failed => {
@@ -707,7 +719,10 @@ impl Serving {
 
         // `Contexts`: the oldest step ran on the device and lands.
         let mut held: Vec<(usize, usize)> = Vec::new();
-        let landed = self.land_row(slot, request, group, rows - 1, &tokens, &mut held, Ghost(pre), Ghost(c0));
+        let landed = self.land_row((slot, request, group), rows - 1, &tokens, &mut held, Ghost(pre));
+        proof {
+            lemma_same_answers(pre, *self, Seq::empty());
+        }
         let (n, m, length) = match landed {
             Some(landed) => landed,
             None => {
@@ -718,7 +733,10 @@ impl Serving {
 
         // `Requests`: the same positions commit, and the tokens are recorded.
         let ghost toks = tokens@;
-        let recorded = self.record_row(Ghost(slot as int), request, n, m, tokens, named, Ghost(pre), Ghost(r0));
+        let recorded = self.record_row(Ghost(slot as int), request, (n, m), tokens, named, Ghost(pre));
+        proof {
+            lemma_same_answers(pre, *self, Seq::empty());
+        }
         match recorded {
             None => {
                 self.end_framed(slot, End::Failed, Ghost(pre), Ghost(l), Ghost(request));
@@ -772,36 +790,35 @@ impl Serving {
     /// the pool's answer to it.
     pub(super) fn land_row(
         &mut self,
-        slot: usize,
-        request: RequestId,
-        group: GroupId,
+        target: (usize, RequestId, GroupId),
         rows: usize,
         tokens: &Vec<Token>,
         dropped: &mut Vec<(usize, usize)>,
         Ghost(pre): Ghost<Serving>,
-        Ghost(c0): Ghost<CtxRequest>,
     ) -> (res: Option<(usize, usize, bool)>)
         requires
             old(self).wf(),
-            spec_frame(pre, *old(self), slot as int, request),
-            (slot as int) < old(self).contexts.reqs@.len(),
-            old(self).contexts.reqs@[slot as int] == c0,
-            c0.state == RequestState::Running,
-            spec_ran_count(c0.steps@) == 0,
-            c0.steps@.len() > 0,
-            !c0.steps@[0].forwarded,
+            spec_frame(pre, *old(self), target.0 as int, target.1),
+            (target.0 as int) < old(self).contexts.reqs@.len(),
+            old(self).contexts.reqs@[target.0 as int].state == RequestState::Running,
+            spec_ran_count(old(self).contexts.reqs@[target.0 as int].steps@) == 0,
+            old(self).contexts.reqs@[target.0 as int].steps@.len() > 0,
+            !old(self).contexts.reqs@[target.0 as int].steps@[0].forwarded,
         ensures
             final(self).wf(),
-            spec_frame(pre, *final(self), slot as int, request),
+            spec_frame(pre, *final(self), target.0 as int, target.1),
             final(self).requests == old(self).requests,
             final(self).scheduler == old(self).scheduler,
             final(self).entries@ == old(self).entries@,
             final(self).ids == old(self).ids,
+            final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).contexts.reqs@.len() == old(self).contexts.reqs@.len(),
-            final(self).contexts.reqs@[slot as int].state != RequestState::Free,
+            final(self).contexts.reqs@[target.0 as int].state != RequestState::Free,
             match res {
                 Some((n, m, length)) => {
-                    let c = final(self).contexts.reqs@[slot as int];
+                    let c0 = old(self).contexts.reqs@[target.0 as int];
+                    let c = final(self).contexts.reqs@[target.0 as int];
                     &&& n == c0.n
                     &&& n < m
                     &&& m - n <= c0.steps@[0].bound
@@ -817,7 +834,9 @@ impl Serving {
                 None => true,
             },
     {
+        let (slot, request, group) = target;
         let ghost start = *self;
+        let ghost c0 = start.contexts.reqs@[slot as int];
         let n = self.contexts.reqs[slot].n;
         let ran_tokens = copy_vec(tokens);
         let mut none: Vec<(usize, usize)> = Vec::new();
@@ -888,26 +907,26 @@ impl Serving {
         &mut self,
         Ghost(slot): Ghost<int>,
         request: RequestId,
-        n: usize,
-        m: usize,
+        range: (usize, usize),
         tokens: Vec<Token>,
         named: BTreeMap<String, Vec<u8>>,
         Ghost(pre): Ghost<Serving>,
-        Ghost(r0): Ghost<RequestRecord>,
     ) -> (res: Option<bool>)
         requires
             old(self).wf(),
             spec_frame(pre, *old(self), slot, request),
             old(self).requests.records_spec().dom().contains(request),
-            old(self).requests.records_spec()[request] == r0,
             old(self).requests.ranks_spec() =~= Set::<u32>::empty().insert(0),
-            r0.state == RecordState::Running,
-            r0.mounted,
-            r0.steps@.len() >= 1,
-            !r0.steps@[0].context_committed,
-            r0.steps@[0].ranks_done.set_view() =~= Set::<u32>::empty(),
-            r0.rec_pos == n,
-            n < m,
+            ({
+                let r0 = old(self).requests.records_spec()[request];
+                &&& r0.state == RecordState::Running
+                &&& r0.mounted
+                &&& r0.steps@.len() >= 1
+                &&& !r0.steps@[0].context_committed
+                &&& r0.steps@[0].ranks_done.set_view() =~= Set::<u32>::empty()
+                &&& r0.rec_pos == range.0
+            }),
+            range.0 < range.1,
         ensures
             final(self).wf(),
             spec_frame(pre, *final(self), slot, request),
@@ -915,19 +934,24 @@ impl Serving {
             final(self).scheduler == old(self).scheduler,
             final(self).entries@ == old(self).entries@,
             final(self).ids == old(self).ids,
+            final(self).pending == old(self).pending,
+            final(self).aside@ == old(self).aside@,
             final(self).requests.records_spec().dom().contains(request),
             res == Some(false) ==> {
+                let r0 = old(self).requests.records_spec()[request];
                 let r = final(self).requests.records_spec()[request];
                 &&& r.state == RecordState::Running
                 &&& r.mounted
-                &&& r.rec_pos == m
+                &&& r.rec_pos == range.1
                 &&& r.prompt@ == r0.prompt@
                 &&& r.generated@ == r0.generated@ + tokens@
                 &&& r.steps@.len() == r0.steps@.len() - 1
                 &&& forall|i: int| 0 <= i < r.steps@.len() ==> #[trigger] r.steps@[i] == r0.steps@[i + 1]
             },
     {
+        let (n, m) = range;
         let ghost start = *self;
+        let ghost r0 = start.requests.records_spec()[request];
         self.requests.take(ReqInput::RankFinish { request, rank: 0 });
         let ghost ranked_r = self.requests;
         self.drain_requests(End::Failed);

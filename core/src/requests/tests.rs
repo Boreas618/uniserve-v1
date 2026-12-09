@@ -416,38 +416,40 @@ fn shared_harness_enumerates_requests_preserving_their_invariants() {
     let report = harness::enumerate(
         start,
         6,
-        Clone::clone,
-        |s, _| s.clone(),
-        |s| {
-            let Some(r) = s.get(1) else {
-                return "forgotten".to_owned();
-            };
-            let steps_sig: Vec<(usize, usize, bool, usize)> = r
-                .steps
-                .iter()
-                .map(|st| {
-                    (
-                        st.bound,
-                        st.ranks_done.len(),
-                        st.context_committed,
-                        st.committed,
-                    )
-                })
-                .collect();
-            format!(
-                "{:?}|{:?}|{}|{}|{}|{}|{:?}",
-                r.state,
-                r.generated,
-                r.rec_pos,
-                r.durable_pos,
-                r.mounted,
-                r.ctx_committed,
-                steps_sig,
-            )
+        harness::Exploration {
+            capture: Clone::clone,
+            rebuild: |s: &Requests, _: &[Input]| s.clone(),
+            state_key: |s: &Requests| {
+                let Some(r) = s.get(1) else {
+                    return "forgotten".to_owned();
+                };
+                let steps_sig: Vec<(usize, usize, bool, usize)> = r
+                    .steps
+                    .iter()
+                    .map(|st| {
+                        (
+                            st.bound,
+                            st.ranks_done.len(),
+                            st.context_committed,
+                            st.committed,
+                        )
+                    })
+                    .collect();
+                format!(
+                    "{:?}|{:?}|{}|{}|{}|{}|{:?}",
+                    r.state,
+                    r.generated,
+                    r.rec_pos,
+                    r.durable_pos,
+                    r.mounted,
+                    r.ctx_committed,
+                    steps_sig,
+                )
+            },
+            alphabet: |_: &Requests| alphabet.clone(),
+            check: Requests::check,
+            visit: |_: harness::Transition<Requests, Input, Output>| {},
         },
-        |_| alphabet.clone(),
-        Requests::check,
-        |_| {},
     );
     assert!(report.is_ok());
     if let Ok(report) = report {

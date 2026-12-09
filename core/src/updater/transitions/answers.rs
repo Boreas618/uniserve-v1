@@ -434,7 +434,14 @@ impl Updater {
                 }),
                 Effect::Claim { .. },
             ) if awaited == ticket => {
-                self.reply_claimed(steps, cursor, first_error, finish, stopped, ok, reason, now_ns);
+                self.reply_claimed(
+                    steps,
+                    (cursor, first_error),
+                    finish,
+                    stopped,
+                    (ok, reason),
+                    now_ns,
+                );
             }
             (other, _) => {
                 self.continuation = other;

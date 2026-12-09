@@ -287,7 +287,7 @@ pub(crate) fn index_snapshot<K: TableKey>(ix: &DenseMap<K, DenseMap<TensorId, ()
 
 /// The tensors of two-level `retained` index key `k = ((d, sc, ep), bit)`, as a list.
 pub(crate) fn retained_snapshot(
-    m: &DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    m: &RetainedIndex,
     k: (Retainer, u8),
 ) -> (res: Vec<TensorId>)
     requires
@@ -328,7 +328,7 @@ pub(crate) fn retained_snapshot(
 }
 
 impl DeviceStorage {
-    /// Collects every `(retainer, access_bit)` key in `self.retained` selected by `sel`,
+    /// Collects every `(retainer, access_bit)` key in `self.indexes.retained` selected by `sel`,
     /// probing only the `(deployment, epoch)` buckets named by `sel`.
     fn collect_selected_keys(&self, sel: &Selector) -> (keys: Vec<(Retainer, u8)>)
         requires
@@ -338,17 +338,17 @@ impl DeviceStorage {
             seq_unique(keys@),
             forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) ==> sel.visits(k.0, k.1),
             forall|k: (Retainer, u8), x: TensorId|
-                #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                #[trigger] index_has(retained_view(self.indexes.retained), k, x) && sel.visits(k.0, k.1)
                     ==> keys@.contains(k),
     {
         let mut keys: Vec<(Retainer, u8)> = Vec::new();
         proof {
-            assert(self.retained.map_view().dom() =~= self.retained.dom_spec());
+            assert(self.indexes.retained.map_view().dom() =~= self.indexes.retained.dom_spec());
         }
         match sel {
             Selector::Retain { ret, .. } => {
                 let de = (ret.0, ret.2);
-                if let Some(ep_map) = self.retained.get(&de) {
+                if let Some(ep_map) = self.indexes.retained.get(&de) {
                     proof {
                         assert(ep_map.map_view().dom() =~= ep_map.dom_spec());
                     }
@@ -361,21 +361,21 @@ impl DeviceStorage {
                 }
                 proof {
                     assert forall|k: (Retainer, u8), x: TensorId|
-                        #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                        #[trigger] index_has(retained_view(self.indexes.retained), k, x) && sel.visits(k.0, k.1)
                         implies keys@.contains(k)
                     by {
-                        lemma_retained_dom_iff(self.retained, k);
+                        lemma_retained_dom_iff(self.indexes.retained, k);
                         assert(k.0 == *ret);
                         assert(k.1 == 0u8 || k.1 == 1u8);
-                        assert(self.retained.dom_spec().contains(de));
-                        let ep_map = self.retained.map_view()[de];
+                        assert(self.indexes.retained.dom_spec().contains(de));
+                        let ep_map = self.indexes.retained.map_view()[de];
                         assert(ep_map.dom_spec().contains((ret.1, k.1)));
                     };
                 }
             }
             Selector::Unclaim { d, epoch, scopes } => {
                 let de = (*d, *epoch);
-                if let Some(ep_map) = self.retained.get(&de) {
+                if let Some(ep_map) = self.indexes.retained.get(&de) {
                     proof {
                         assert(ep_map.map_view().dom() =~= ep_map.dom_spec());
                     }
@@ -385,8 +385,8 @@ impl DeviceStorage {
                             self.wf_ledger(),
                             0 <= si <= scopes@.len(),
                             seq_unique(scopes@),
-                            self.retained.dom_spec().contains(de),
-                            *ep_map == self.retained.map_view()[de],
+                            self.indexes.retained.dom_spec().contains(de),
+                            *ep_map == self.indexes.retained.map_view()[de],
                             ep_map.wf(),
                             seq_unique(keys@),
                             forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
@@ -442,15 +442,15 @@ impl DeviceStorage {
                 }
                 proof {
                     assert forall|k: (Retainer, u8), x: TensorId|
-                        #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                        #[trigger] index_has(retained_view(self.indexes.retained), k, x) && sel.visits(k.0, k.1)
                         implies keys@.contains(k)
                     by {
-                        lemma_retained_dom_iff(self.retained, k);
+                        lemma_retained_dom_iff(self.indexes.retained, k);
                         assert(k.0.0 == *d && k.0.2 == *epoch);
                         assert(k.1 == 0u8 || k.1 == 1u8);
                         assert(scopes@.contains(k.0.1));
                         let j = choose|j: int| 0 <= j < scopes@.len() && scopes@[j] == k.0.1;
-                        assert(self.retained.dom_spec().contains(de));
+                        assert(self.indexes.retained.dom_spec().contains(de));
                     };
                 }
             }
@@ -465,12 +465,12 @@ impl DeviceStorage {
                         forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                             k.0.0 == *d && k.1 == 1u8
                             && (exists|j: int| 0 <= j < ei && epochs@[j] == k.0.2)
-                            && retained_view(self.retained).contains_key(k)),
+                            && retained_view(self.indexes.retained).contains_key(k)),
                     decreases epochs@.len() - ei,
                 {
                     let ep = epochs[ei];
                     let de = (*d, ep);
-                    if let Some(ep_map) = self.retained.get(&de) {
+                    if let Some(ep_map) = self.indexes.retained.get(&de) {
                         proof {
                             ep_map.lemma_wf_facts();
                         }
@@ -482,15 +482,15 @@ impl DeviceStorage {
                                 ep == epochs@[ei as int],
                                 de == (*d, ep),
                                 seq_unique(epochs@),
-                                self.retained.dom_spec().contains(de),
-                                *ep_map == self.retained.map_view()[de],
+                                self.indexes.retained.dom_spec().contains(de),
+                                *ep_map == self.indexes.retained.map_view()[de],
                                 ep_map.wf(),
                                 0 <= j <= ep_map.keys_spec().len(),
                                 seq_unique(keys@),
                                 forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                                     k.0.0 == *d && k.1 == 1u8
                                     && ((exists|m: int| 0 <= m < ei && epochs@[m] == k.0.2
-                                            && retained_view(self.retained).contains_key(k))
+                                            && retained_view(self.indexes.retained).contains_key(k))
                                         || (k.0.2 == ep && exists|n: int| 0 <= n < j && ep_map.keys_spec()[n] == (k.0.1, 1u8)))),
                             decreases ep_map.keys_spec().len() - j,
                         {
@@ -502,7 +502,7 @@ impl DeviceStorage {
                                     assert(!keys@.contains(k)) by {
                                         if keys@.contains(k) {
                                             if exists|m: int| 0 <= m < ei && epochs@[m] == ep
-                                                && retained_view(self.retained).contains_key(k) {
+                                                && retained_view(self.indexes.retained).contains_key(k) {
                                                 let m = choose|m: int| 0 <= m < ei && epochs@[m] == ep;
                                                 assert(epochs@[m] == epochs@[ei as int]);
                                             } else {
@@ -524,10 +524,10 @@ impl DeviceStorage {
                             assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                                 k.0.0 == *d && k.1 == 1u8
                                 && (exists|m: int| 0 <= m < ei + 1 && epochs@[m] == k.0.2)
-                                && retained_view(self.retained).contains_key(k))
+                                && retained_view(self.indexes.retained).contains_key(k))
                             by {
-                                lemma_retained_dom_iff(self.retained, k);
-                                if k.0.0 == *d && k.1 == 1u8 && k.0.2 == ep && retained_view(self.retained).contains_key(k) {
+                                lemma_retained_dom_iff(self.indexes.retained, k);
+                                if k.0.0 == *d && k.1 == 1u8 && k.0.2 == ep && retained_view(self.indexes.retained).contains_key(k) {
                                     assert(ep_map.dom_spec().contains((k.0.1, 1u8)));
                                     assert(ep_map.keys_spec().contains((k.0.1, 1u8)));
                                     let n = choose|n: int| 0 <= n < ep_map.keys_spec().len() && ep_map.keys_spec()[n] == (k.0.1, 1u8);
@@ -544,11 +544,11 @@ impl DeviceStorage {
                             assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                                 k.0.0 == *d && k.1 == 1u8
                                 && (exists|m: int| 0 <= m < ei + 1 && epochs@[m] == k.0.2)
-                                && retained_view(self.retained).contains_key(k))
+                                && retained_view(self.indexes.retained).contains_key(k))
                             by {
-                                lemma_retained_dom_iff(self.retained, k);
-                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.retained).contains_key(k) {
-                                    assert(self.retained.dom_spec().contains(de));
+                                lemma_retained_dom_iff(self.indexes.retained, k);
+                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.indexes.retained).contains_key(k) {
+                                    assert(self.indexes.retained.dom_spec().contains(de));
                                 }
                             };
                         }
@@ -557,7 +557,7 @@ impl DeviceStorage {
                 }
                 proof {
                     assert forall|k: (Retainer, u8), x: TensorId|
-                        #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                        #[trigger] index_has(retained_view(self.indexes.retained), k, x) && sel.visits(k.0, k.1)
                         implies keys@.contains(k)
                     by {
                         assert(epochs@.contains(k.0.2));
@@ -576,12 +576,12 @@ impl DeviceStorage {
                         forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                             k.0.0 == *d
                             && (exists|m: int| 0 <= m < ri && retired@[m] == k.0.2)
-                            && retained_view(self.retained).contains_key(k)),
+                            && retained_view(self.indexes.retained).contains_key(k)),
                     decreases retired@.len() - ri,
                 {
                     let ep = retired[ri];
                     let de = (*d, ep);
-                    if let Some(ep_map) = self.retained.get(&de) {
+                    if let Some(ep_map) = self.indexes.retained.get(&de) {
                         proof {
                             ep_map.lemma_wf_facts();
                         }
@@ -593,15 +593,15 @@ impl DeviceStorage {
                                 ep == retired@[ri as int],
                                 de == (*d, ep),
                                 seq_unique(retired@),
-                                self.retained.dom_spec().contains(de),
-                                *ep_map == self.retained.map_view()[de],
+                                self.indexes.retained.dom_spec().contains(de),
+                                *ep_map == self.indexes.retained.map_view()[de],
                                 ep_map.wf(),
                                 0 <= j <= ep_map.keys_spec().len(),
                                 seq_unique(keys@),
                                 forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                                     k.0.0 == *d
                                     && ((exists|m: int| 0 <= m < ri && retired@[m] == k.0.2
-                                            && retained_view(self.retained).contains_key(k))
+                                            && retained_view(self.indexes.retained).contains_key(k))
                                         || (k.0.2 == ep && exists|n: int| 0 <= n < j && ep_map.keys_spec()[n] == (k.0.1, k.1)))),
                             decreases ep_map.keys_spec().len() - j,
                         {
@@ -612,7 +612,7 @@ impl DeviceStorage {
                                 assert(!keys@.contains(k)) by {
                                     if keys@.contains(k) {
                                         if exists|m: int| 0 <= m < ri && retired@[m] == ep
-                                            && retained_view(self.retained).contains_key(k) {
+                                            && retained_view(self.indexes.retained).contains_key(k) {
                                             let m = choose|m: int| 0 <= m < ri && retired@[m] == ep;
                                             assert(retired@[m] == retired@[ri as int]);
                                         } else {
@@ -633,10 +633,10 @@ impl DeviceStorage {
                             assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                                 k.0.0 == *d
                                 && (exists|m: int| 0 <= m < ri + 1 && retired@[m] == k.0.2)
-                                && retained_view(self.retained).contains_key(k))
+                                && retained_view(self.indexes.retained).contains_key(k))
                             by {
-                                lemma_retained_dom_iff(self.retained, k);
-                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.retained).contains_key(k) {
+                                lemma_retained_dom_iff(self.indexes.retained, k);
+                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.indexes.retained).contains_key(k) {
                                     assert(ep_map.dom_spec().contains((k.0.1, k.1)));
                                     assert(ep_map.keys_spec().contains((k.0.1, k.1)));
                                     let n = choose|n: int| 0 <= n < ep_map.keys_spec().len() && ep_map.keys_spec()[n] == (k.0.1, k.1);
@@ -653,11 +653,11 @@ impl DeviceStorage {
                             assert forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                                 k.0.0 == *d
                                 && (exists|m: int| 0 <= m < ri + 1 && retired@[m] == k.0.2)
-                                && retained_view(self.retained).contains_key(k))
+                                && retained_view(self.indexes.retained).contains_key(k))
                             by {
-                                lemma_retained_dom_iff(self.retained, k);
-                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.retained).contains_key(k) {
-                                    assert(self.retained.dom_spec().contains(de));
+                                lemma_retained_dom_iff(self.indexes.retained, k);
+                                if k.0.0 == *d && k.0.2 == ep && retained_view(self.indexes.retained).contains_key(k) {
+                                    assert(self.indexes.retained.dom_spec().contains(de));
                                 }
                             };
                         }
@@ -666,7 +666,7 @@ impl DeviceStorage {
                 }
                 if !vec_set_contains(retired, *epoch) {
                     let de = (*d, *epoch);
-                    if let Some(ep_map) = self.retained.get(&de) {
+                    if let Some(ep_map) = self.indexes.retained.get(&de) {
                         proof {
                             ep_map.lemma_wf_facts();
                         }
@@ -678,14 +678,14 @@ impl DeviceStorage {
                                 seq_unique(named@),
                                 !retired@.to_set().contains(*epoch),
                                 de == (*d, *epoch),
-                                self.retained.dom_spec().contains(de),
-                                *ep_map == self.retained.map_view()[de],
+                                self.indexes.retained.dom_spec().contains(de),
+                                *ep_map == self.indexes.retained.map_view()[de],
                                 ep_map.wf(),
                                 0 <= j <= ep_map.keys_spec().len(),
                                 seq_unique(keys@),
                                 forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) <==> (
                                     k.0.0 == *d
-                                    && ((retired@.contains(k.0.2) && retained_view(self.retained).contains_key(k))
+                                    && ((retired@.contains(k.0.2) && retained_view(self.indexes.retained).contains_key(k))
                                         || (k.0.2 == *epoch && !named@.contains(k.0.1)
                                             && exists|n: int| 0 <= n < j && ep_map.keys_spec()[n] == (k.0.1, k.1)))),
                             decreases ep_map.keys_spec().len() - j,
@@ -722,18 +722,18 @@ impl DeviceStorage {
                         }
                     };
                     assert forall|k: (Retainer, u8), x: TensorId|
-                        #[trigger] index_has(retained_view(self.retained), k, x) && sel.visits(k.0, k.1)
+                        #[trigger] index_has(retained_view(self.indexes.retained), k, x) && sel.visits(k.0, k.1)
                         implies keys@.contains(k)
                     by {
                         if retired@.contains(k.0.2) {
                             let m = choose|m: int| 0 <= m < retired@.len() && retired@[m] == k.0.2;
                         } else {
-                            lemma_retained_dom_iff(self.retained, k);
+                            lemma_retained_dom_iff(self.indexes.retained, k);
                             assert(k.0.2 == *epoch && !named@.contains(k.0.1));
                             assert(!retired@.to_set().contains(*epoch));
                             let de = (*d, *epoch);
-                            assert(self.retained.dom_spec().contains(de));
-                            let ep_map = self.retained.map_view()[de];
+                            assert(self.indexes.retained.dom_spec().contains(de));
+                            let ep_map = self.indexes.retained.map_view()[de];
                             ep_map.lemma_wf_facts();
                             assert(ep_map.dom_spec().contains((k.0.1, k.1)));
                             assert(ep_map.keys_spec().contains((k.0.1, k.1)));
@@ -945,7 +945,7 @@ impl DeviceStorage {
                 seq_unique(keys@),
                 forall|k: (Retainer, u8)| #[trigger] keys@.contains(k) ==> sel.visits(k.0, k.1),
                 forall|k: (Retainer, u8), x: TensorId|
-                    #[trigger] index_has(retained_view(old(self).retained), k, x) && sel.visits(k.0, k.1)
+                    #[trigger] index_has(retained_view(old(self).indexes.retained), k, x) && sel.visits(k.0, k.1)
                         ==> keys@.contains(k),
                 pre == old(self).spec_view(),
                 pre.tensor_inv(),
@@ -970,7 +970,7 @@ impl DeviceStorage {
         {
             let k = keys[ki];
             let r = k.0;
-            let ids = retained_snapshot(&self.retained, k);
+            let ids = retained_snapshot(&self.indexes.retained, k);
             proof {
                 assert(keys@.contains(keys@[ki as int]));
                 assert(sel.visits(k.0, k.1));
@@ -979,7 +979,7 @@ impl DeviceStorage {
                     && access_bit(pre.tensors[x].access) == k.1) by {
                     let cur = self.spec_view();
                     if ids@.contains(x) {
-                        assert(index_has(retained_view(self.retained), k, x));
+                        assert(index_has(retained_view(self.indexes.retained), k, x));
                         assert(cur.tensors.contains_key(x) && cur.tensors[x].retainers.contains(r));
                         assert(pre.tensors.contains_key(x));
                     }
@@ -1147,7 +1147,7 @@ impl DeviceStorage {
                 && (sel.gone())(x, pre.tensors[x], r) implies gone.contains((r, x)) by {
                 sel.lemma_gone(x, pre.tensors[x], r);
                 let k = (r, access_bit(pre.tensors[x].access));
-                assert(index_has(retained_view(old(self).retained), k, x));
+                assert(index_has(retained_view(old(self).indexes.retained), k, x));
                 assert(keys@.contains(k));
                 let m = choose|m: int| 0 <= m < keys@.len() && keys@[m] == k;
                 assert(gone_pair(pre.tensors, *sel, r, x));

@@ -70,7 +70,7 @@ pub(crate) open spec fn index_has<K>(ix: Map<K, Set<TensorId>>, k: K, x: TensorI
 
 /// Every bucket of the two-level `retained` index is a well-formed scope/access index.
 pub(crate) open spec fn retained_wf(
-    m: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    m: RetainedIndex,
 ) -> bool {
     &&& m.wf()
     &&& forall|de: (DeploymentId, EpochId)| #[trigger] m.dom_spec().contains(de) ==>
@@ -80,7 +80,7 @@ pub(crate) open spec fn retained_wf(
 /// The finite set of flattened `(retainer, access_bit)` keys present in two-level `retained`.
 #[verifier::opaque]
 pub(crate) open spec fn retained_dom(
-    m: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    m: RetainedIndex,
 ) -> Set<(Retainer, u8)> {
     m.dom_spec().map(|de: (DeploymentId, EpochId)|
         m.map_view()[de].dom_spec().map(|sa: (ScopeId, u8)| ((de.0, sa.0, de.1), sa.1))
@@ -89,7 +89,7 @@ pub(crate) open spec fn retained_dom(
 
 /// The flattened retainer/access view of the two-level `retained` index.
 pub(crate) open spec fn retained_view(
-    m: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    m: RetainedIndex,
 ) -> Map<(Retainer, u8), Set<TensorId>> {
     Map::new(
         retained_dom(m),
@@ -99,7 +99,7 @@ pub(crate) open spec fn retained_view(
 
 /// Membership in `retained_dom(m)` is equivalent to two-level membership in `m`.
 pub(crate) proof fn lemma_retained_dom_iff(
-    m: DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    m: RetainedIndex,
     k: (Retainer, u8),
 )
     ensures
@@ -187,6 +187,15 @@ pub(crate) open spec fn ledger_ok(
     &&& forall|s: StorageId| #[trigger] stos.contains_key(s) ==> s < next
 }
 
+impl LedgerIndexes {
+    pub(crate) open spec fn wf(&self) -> bool {
+        &&& retained_wf(self.retained)
+        &&& index_wf(self.refs)
+        &&& self.bytes.wf()
+        &&& self.pending.wf()
+    }
+}
+
 impl DeviceStorage {
     /// The ledger's maps and indexes are well formed and agree (`ledger_ok`).
     pub(crate) open spec fn wf_ledger(&self) -> bool {
@@ -194,19 +203,17 @@ impl DeviceStorage {
         &&& forall|id: TensorId| #[trigger] self.tensors.dom_spec().contains(id) ==> self.tensors.map_view()[id].wf()
         &&& self.storages.wf()
         &&& forall|s: StorageId| #[trigger] self.storages.dom_spec().contains(s) ==> self.storages.map_view()[s].members.wf()
-        &&& retained_wf(self.retained)
-        &&& index_wf(self.refs)
-        &&& self.bytes.wf()
-        &&& self.pending.wf()
+        &&& self.indexes.wf()
+        &&& self.changes.wf()
         &&& ledger_ok(
             tensors_view(self.tensors),
             storages_view(self.storages),
             members_view(self.storages),
-            retained_view(self.retained),
-            index_view(self.refs),
-            self.bytes.map_view(),
-            self.pending.dom_spec(),
-            self.locations@,
+            retained_view(self.indexes.retained),
+            index_view(self.indexes.refs),
+            self.indexes.bytes.map_view(),
+            self.indexes.pending.dom_spec(),
+            self.devices.locations@,
             self.next_storage,
         )
     }
@@ -220,10 +227,7 @@ impl DeviceStorage {
         &&& self.lost@ == other.lost@
         &&& self.weights_only@ == other.weights_only@
         &&& self.ts_reservations@ == other.ts_reservations@
-        &&& self.gpu_locations@ == other.gpu_locations@
-        &&& self.device_room@ == other.device_room@
-        &&& self.outside_limits == other.outside_limits
-        &&& self.locations@ == other.locations@
+        &&& self.devices.same(&other.devices)
         &&& self.sessions@ == other.sessions@
     }
 
@@ -231,14 +235,10 @@ impl DeviceStorage {
     pub(crate) open spec fn same_small_but_lists(&self, other: &DeviceStorage) -> bool {
         &&& self.tensors == other.tensors
         &&& self.storages == other.storages
-        &&& self.retained == other.retained
-        &&& self.refs == other.refs
-        &&& self.bytes == other.bytes
-        &&& self.pending == other.pending
+        &&& self.indexes == other.indexes
+        &&& self.changes == other.changes
         &&& self.next_storage == other.next_storage
-        &&& self.locations@ == other.locations@
-        &&& self.device_room@ == other.device_room@
-        &&& self.outside_limits == other.outside_limits
+        &&& self.devices.same(&other.devices)
         &&& self.sessions@ == other.sessions@
     }
 
@@ -250,10 +250,7 @@ impl DeviceStorage {
         &&& self.lost@ == other.lost@
         &&& self.weights_only@ == other.weights_only@
         &&& self.ts_reservations@ == other.ts_reservations@
-        &&& self.gpu_locations@ == other.gpu_locations@
-        &&& self.device_room@ == other.device_room@
-        &&& self.outside_limits == other.outside_limits
-        &&& self.locations@ == other.locations@
+        &&& self.devices.same(&other.devices)
         &&& self.sessions@ == other.sessions@
         &&& self.outputs.view() == other.outputs.view()
         &&& self.outputs.wf() == other.outputs.wf()
@@ -268,10 +265,7 @@ impl DeviceStorage {
         &&& self.lost@ == other.lost@
         &&& self.weights_only@ == other.weights_only@
         &&& self.ts_reservations@ == other.ts_reservations@
-        &&& self.gpu_locations@ == other.gpu_locations@
-        &&& self.device_room@ == other.device_room@
-        &&& self.outside_limits == other.outside_limits
-        &&& self.locations@ == other.locations@
+        &&& self.devices.same(&other.devices)
         &&& self.sessions@ == other.sessions@
         &&& self.outputs.view() == other.outputs.view()
         &&& self.outputs.wf() == other.outputs.wf()
@@ -430,7 +424,7 @@ pub(crate) fn index_del<K: TableKey + Copy>(ix: &mut DenseMap<K, DenseMap<Tensor
 
 /// Adds `x` to the two-level `retained` index under `k = ((d, sc, ep), bit)` in place.
 pub(crate) fn retained_add(
-    m: &mut DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    m: &mut RetainedIndex,
     k: (Retainer, u8),
     x: TensorId,
 )
@@ -530,7 +524,7 @@ pub(crate) fn retained_add(
 /// Removes `x` from the two-level `retained` index under `k = ((d, sc, ep), bit)` in place;
 /// removes an empty `(scope, access)` or `(deployment, epoch)` bucket when its last tensor goes.
 pub(crate) fn retained_del(
-    m: &mut DenseMap<(DeploymentId, EpochId), DenseMap<(ScopeId, u8), DenseMap<TensorId, ()>>>,
+    m: &mut RetainedIndex,
     k: (Retainer, u8),
     x: TensorId,
 )
@@ -764,11 +758,11 @@ impl DeviceStorage {
             tensors_view(self.tensors),
             storages_view(self.storages),
             members_view(self.storages),
-            retained_view(self.retained),
-            index_view(self.refs),
-            self.bytes.map_view(),
-            self.pending.dom_spec(),
-            self.locations@,
+            retained_view(self.indexes.retained),
+            index_view(self.indexes.refs),
+            self.indexes.bytes.map_view(),
+            self.indexes.pending.dom_spec(),
+            self.devices.locations@,
             self.next_storage,
         )
     }
@@ -787,10 +781,10 @@ impl DeviceStorage {
             res as nat == self.spec_view().storage_bytes(d, g),
     {
         proof {
-            assert(count_of(self.bytes.map_view(), (d, g)) == owned_bytes(storages_view(self.storages), d, g));
+            assert(count_of(self.indexes.bytes.map_view(), (d, g)) == owned_bytes(storages_view(self.storages), d, g));
             assert(self.spec_view().storages_of(d, g) =~= owned(storages_view(self.storages), d, g));
         }
-        match self.bytes.get(&(d, g)) {
+        match self.indexes.bytes.get(&(d, g)) {
             Some(b) => *b,
             None => 0,
         }
@@ -799,22 +793,23 @@ impl DeviceStorage {
     /// Indexes tensor `x`, of record `t`, under its retainers and the processes it names.
     pub(crate) fn index_tensor(&mut self, x: TensorId, t: &TensorRecord)
         requires
-            retained_wf(old(self).retained),
-            index_wf(old(self).refs),
+            retained_wf(old(self).indexes.retained),
+            index_wf(old(self).indexes.refs),
             t.wf(),
         ensures
-            retained_wf(final(self).retained),
-            index_wf(final(self).refs),
-            forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(final(self).retained), k, y) <==> (
-                index_has(retained_view(old(self).retained), k, y)
+            retained_wf(final(self).indexes.retained),
+            index_wf(final(self).indexes.refs),
+            forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(final(self).indexes.retained), k, y) <==> (
+                index_has(retained_view(old(self).indexes.retained), k, y)
                 || (y == x && k.1 == access_bit(t.access) && t.spec_view().retainers.contains(k.0))),
-            forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(final(self).refs), p, y) <==> (
-                index_has(index_view(old(self).refs), p, y) || (y == x && tensor_refers(t.spec_view(), p))),
+            forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(final(self).indexes.refs), p, y) <==> (
+                index_has(index_view(old(self).indexes.refs), p, y) || (y == x && tensor_refers(t.spec_view(), p))),
             final(self).tensors == old(self).tensors,
             final(self).storages == old(self).storages,
-            final(self).bytes == old(self).bytes,
-            final(self).pending == old(self).pending,
+            final(self).indexes.bytes == old(self).indexes.bytes,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
+            final(self).changes == old(self).changes,
             final(self).same_small(old(self)),
     {
         let bit = access_bit_of(t.access);
@@ -822,27 +817,28 @@ impl DeviceStorage {
         while i < t.retainers.len()
             invariant
                 0 <= i <= t.retainers@.len(),
-                retained_wf(self.retained),
-                index_wf(self.refs),
-                index_view(self.refs) == index_view(old(self).refs),
-                self.refs == old(self).refs,
-                forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
-                    index_has(retained_view(old(self).retained), k, y)
+                retained_wf(self.indexes.retained),
+                index_wf(self.indexes.refs),
+                index_view(self.indexes.refs) == index_view(old(self).indexes.refs),
+                self.indexes.refs == old(self).indexes.refs,
+                forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) <==> (
+                    index_has(retained_view(old(self).indexes.retained), k, y)
                     || (y == x && k.1 == bit && exists|j: int| 0 <= j < i && t.retainers@[j] == k.0)),
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
-                self.bytes == old(self).bytes,
-                self.pending == old(self).pending,
+                self.indexes.bytes == old(self).indexes.bytes,
+                self.indexes.pending == old(self).indexes.pending,
                 self.next_storage == old(self).next_storage,
+                self.changes == old(self).changes,
                 self.same_small(old(self)),
             decreases t.retainers@.len() - i,
         {
             let r = t.retainers[i];
-            let ghost before = retained_view(self.retained);
-            retained_add(&mut self.retained, (r, bit), x);
+            let ghost before = retained_view(self.indexes.retained);
+            retained_add(&mut self.indexes.retained, (r, bit), x);
             proof {
-                assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
-                    index_has(retained_view(old(self).retained), k, y)
+                assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) <==> (
+                    index_has(retained_view(old(self).indexes.retained), k, y)
                     || (y == x && k.1 == bit && exists|j: int| 0 <= j < i + 1 && t.retainers@[j] == k.0)) by {
                     if y == x && k.1 == bit && k.0 == r {
                         assert(t.retainers@[i as int] == k.0);
@@ -855,29 +851,29 @@ impl DeviceStorage {
                         }
                     }
                     assert(index_has(before, k, y) <==> (
-                        index_has(retained_view(old(self).retained), k, y)
+                        index_has(retained_view(old(self).indexes.retained), k, y)
                         || (y == x && k.1 == bit && exists|j: int| 0 <= j < i && t.retainers@[j] == k.0)));
                 };
             }
             i += 1;
         }
         proof {
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
-                index_has(retained_view(old(self).retained), k, y)
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) <==> (
+                index_has(retained_view(old(self).indexes.retained), k, y)
                 || (y == x && k.1 == access_bit(t.access) && t.spec_view().retainers.contains(k.0))) by {
                 if t.spec_view().retainers.contains(k.0) {
                     let j = choose|j: int| 0 <= j < t.retainers@.len() && t.retainers@[j] == k.0;
                 }
             };
         }
-        let ghost after_retained = self.retained;
+        let ghost after_retained = self.indexes.retained;
         // The processes the tensor names: its writer, its standbys and its past writers.
-        let ghost refs0 = index_view(self.refs);
+        let ghost refs0 = index_view(self.indexes.refs);
         match t.writer {
-            Some(w) => index_add(&mut self.refs, w, x),
+            Some(w) => index_add(&mut self.indexes.refs, w, x),
             None => {}
         }
-        let ghost refs1 = index_view(self.refs);
+        let ghost refs1 = index_view(self.indexes.refs);
         proof {
             assert forall|p: ProcId, y: TensorId| #[trigger] index_has(refs1, p, y) <==> (
                 index_has(refs0, p, y) || (y == x && t.writer == Some(p))) by {};
@@ -886,23 +882,24 @@ impl DeviceStorage {
         while j < t.standby.len()
             invariant
                 0 <= j <= t.standby@.len(),
-                index_wf(self.refs),
-                self.retained == after_retained,
-                forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
+                index_wf(self.indexes.refs),
+                self.indexes.retained == after_retained,
+                forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
                     index_has(refs1, p, y) || (y == x && exists|m: int| 0 <= m < j && t.standby@[m] == p)),
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
-                self.bytes == old(self).bytes,
-                self.pending == old(self).pending,
+                self.indexes.bytes == old(self).indexes.bytes,
+                self.indexes.pending == old(self).indexes.pending,
                 self.next_storage == old(self).next_storage,
+                self.changes == old(self).changes,
                 self.same_small(old(self)),
             decreases t.standby@.len() - j,
         {
             let q = t.standby[j];
-            let ghost before = index_view(self.refs);
-            index_add(&mut self.refs, q, x);
+            let ghost before = index_view(self.indexes.refs);
+            index_add(&mut self.indexes.refs, q, x);
             proof {
-                assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
+                assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
                     index_has(refs1, p, y) || (y == x && exists|m: int| 0 <= m < j + 1 && t.standby@[m] == p)) by {
                     if y == x && p == q {
                         assert(t.standby@[j as int] == p);
@@ -919,28 +916,29 @@ impl DeviceStorage {
             }
             j += 1;
         }
-        let ghost refs2 = index_view(self.refs);
+        let ghost refs2 = index_view(self.indexes.refs);
         let mut m: usize = 0;
         while m < t.wrote.len()
             invariant
                 0 <= m <= t.wrote@.len(),
-                index_wf(self.refs),
-                self.retained == after_retained,
-                forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
+                index_wf(self.indexes.refs),
+                self.indexes.retained == after_retained,
+                forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
                     index_has(refs2, p, y) || (y == x && exists|n: int| 0 <= n < m && t.wrote@[n] == p)),
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
-                self.bytes == old(self).bytes,
-                self.pending == old(self).pending,
+                self.indexes.bytes == old(self).indexes.bytes,
+                self.indexes.pending == old(self).indexes.pending,
                 self.next_storage == old(self).next_storage,
+                self.changes == old(self).changes,
                 self.same_small(old(self)),
             decreases t.wrote@.len() - m,
         {
             let q = t.wrote[m];
-            let ghost before = index_view(self.refs);
-            index_add(&mut self.refs, q, x);
+            let ghost before = index_view(self.indexes.refs);
+            index_add(&mut self.indexes.refs, q, x);
             proof {
-                assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
+                assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
                     index_has(refs2, p, y) || (y == x && exists|n: int| 0 <= n < m + 1 && t.wrote@[n] == p)) by {
                     if y == x && p == q {
                         assert(t.wrote@[m as int] == p);
@@ -958,8 +956,8 @@ impl DeviceStorage {
             m += 1;
         }
         proof {
-            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
-                index_has(index_view(old(self).refs), p, y) || (y == x && tensor_refers(t.spec_view(), p))) by {
+            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
+                index_has(index_view(old(self).indexes.refs), p, y) || (y == x && tensor_refers(t.spec_view(), p))) by {
                 if t.spec_view().standby.contains(p) {
                     let n = choose|n: int| 0 <= n < t.standby@.len() && t.standby@[n] == p;
                 }
@@ -973,22 +971,23 @@ impl DeviceStorage {
     /// Takes tensor `x`, of record `t`, out of the indexes of its retainers and processes.
     pub(crate) fn unindex_tensor(&mut self, x: TensorId, t: &TensorRecord)
         requires
-            retained_wf(old(self).retained),
-            index_wf(old(self).refs),
+            retained_wf(old(self).indexes.retained),
+            index_wf(old(self).indexes.refs),
             t.wf(),
         ensures
-            retained_wf(final(self).retained),
-            index_wf(final(self).refs),
-            forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(final(self).retained), k, y) <==> (
-                index_has(retained_view(old(self).retained), k, y)
+            retained_wf(final(self).indexes.retained),
+            index_wf(final(self).indexes.refs),
+            forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(final(self).indexes.retained), k, y) <==> (
+                index_has(retained_view(old(self).indexes.retained), k, y)
                 && !(y == x && k.1 == access_bit(t.access) && t.spec_view().retainers.contains(k.0))),
-            forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(final(self).refs), p, y) <==> (
-                index_has(index_view(old(self).refs), p, y) && !(y == x && tensor_refers(t.spec_view(), p))),
+            forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(final(self).indexes.refs), p, y) <==> (
+                index_has(index_view(old(self).indexes.refs), p, y) && !(y == x && tensor_refers(t.spec_view(), p))),
             final(self).tensors == old(self).tensors,
             final(self).storages == old(self).storages,
-            final(self).bytes == old(self).bytes,
-            final(self).pending == old(self).pending,
+            final(self).indexes.bytes == old(self).indexes.bytes,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
+            final(self).changes == old(self).changes,
             final(self).same_small(old(self)),
     {
         let bit = access_bit_of(t.access);
@@ -996,26 +995,27 @@ impl DeviceStorage {
         while i < t.retainers.len()
             invariant
                 0 <= i <= t.retainers@.len(),
-                retained_wf(self.retained),
-                index_wf(self.refs),
-                self.refs == old(self).refs,
-                forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
-                    index_has(retained_view(old(self).retained), k, y)
+                retained_wf(self.indexes.retained),
+                index_wf(self.indexes.refs),
+                self.indexes.refs == old(self).indexes.refs,
+                forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) <==> (
+                    index_has(retained_view(old(self).indexes.retained), k, y)
                     && !(y == x && k.1 == bit && exists|j: int| 0 <= j < i && t.retainers@[j] == k.0)),
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
-                self.bytes == old(self).bytes,
-                self.pending == old(self).pending,
+                self.indexes.bytes == old(self).indexes.bytes,
+                self.indexes.pending == old(self).indexes.pending,
                 self.next_storage == old(self).next_storage,
+                self.changes == old(self).changes,
                 self.same_small(old(self)),
             decreases t.retainers@.len() - i,
         {
             let r = t.retainers[i];
-            let ghost before = retained_view(self.retained);
-            retained_del(&mut self.retained, (r, bit), x);
+            let ghost before = retained_view(self.indexes.retained);
+            retained_del(&mut self.indexes.retained, (r, bit), x);
             proof {
-                assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
-                    index_has(retained_view(old(self).retained), k, y)
+                assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) <==> (
+                    index_has(retained_view(old(self).indexes.retained), k, y)
                     && !(y == x && k.1 == bit && exists|j: int| 0 <= j < i + 1 && t.retainers@[j] == k.0)) by {
                     if y == x && k.1 == bit && k.0 == r {
                         assert(t.retainers@[i as int] == k.0);
@@ -1027,28 +1027,28 @@ impl DeviceStorage {
                         }
                     }
                     assert(index_has(before, k, y) <==> (
-                        index_has(retained_view(old(self).retained), k, y)
+                        index_has(retained_view(old(self).indexes.retained), k, y)
                         && !(y == x && k.1 == bit && exists|j: int| 0 <= j < i && t.retainers@[j] == k.0)));
                 };
             }
             i += 1;
         }
         proof {
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) <==> (
-                index_has(retained_view(old(self).retained), k, y)
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) <==> (
+                index_has(retained_view(old(self).indexes.retained), k, y)
                 && !(y == x && k.1 == access_bit(t.access) && t.spec_view().retainers.contains(k.0))) by {
                 if t.spec_view().retainers.contains(k.0) {
                     let j = choose|j: int| 0 <= j < t.retainers@.len() && t.retainers@[j] == k.0;
                 }
             };
         }
-        let ghost after_retained = self.retained;
-        let ghost refs0 = index_view(self.refs);
+        let ghost after_retained = self.indexes.retained;
+        let ghost refs0 = index_view(self.indexes.refs);
         match t.writer {
-            Some(w) => index_del(&mut self.refs, w, x),
+            Some(w) => index_del(&mut self.indexes.refs, w, x),
             None => {}
         }
-        let ghost refs1 = index_view(self.refs);
+        let ghost refs1 = index_view(self.indexes.refs);
         proof {
             assert forall|p: ProcId, y: TensorId| #[trigger] index_has(refs1, p, y) <==> (
                 index_has(refs0, p, y) && !(y == x && t.writer == Some(p))) by {};
@@ -1057,23 +1057,24 @@ impl DeviceStorage {
         while j < t.standby.len()
             invariant
                 0 <= j <= t.standby@.len(),
-                index_wf(self.refs),
-                self.retained == after_retained,
-                forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
+                index_wf(self.indexes.refs),
+                self.indexes.retained == after_retained,
+                forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
                     index_has(refs1, p, y) && !(y == x && exists|m: int| 0 <= m < j && t.standby@[m] == p)),
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
-                self.bytes == old(self).bytes,
-                self.pending == old(self).pending,
+                self.indexes.bytes == old(self).indexes.bytes,
+                self.indexes.pending == old(self).indexes.pending,
                 self.next_storage == old(self).next_storage,
+                self.changes == old(self).changes,
                 self.same_small(old(self)),
             decreases t.standby@.len() - j,
         {
             let q = t.standby[j];
-            let ghost before = index_view(self.refs);
-            index_del(&mut self.refs, q, x);
+            let ghost before = index_view(self.indexes.refs);
+            index_del(&mut self.indexes.refs, q, x);
             proof {
-                assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
+                assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
                     index_has(refs1, p, y) && !(y == x && exists|m: int| 0 <= m < j + 1 && t.standby@[m] == p)) by {
                     if y == x && p == q {
                         assert(t.standby@[j as int] == p);
@@ -1090,28 +1091,29 @@ impl DeviceStorage {
             }
             j += 1;
         }
-        let ghost refs2 = index_view(self.refs);
+        let ghost refs2 = index_view(self.indexes.refs);
         let mut m: usize = 0;
         while m < t.wrote.len()
             invariant
                 0 <= m <= t.wrote@.len(),
-                index_wf(self.refs),
-                self.retained == after_retained,
-                forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
+                index_wf(self.indexes.refs),
+                self.indexes.retained == after_retained,
+                forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
                     index_has(refs2, p, y) && !(y == x && exists|n: int| 0 <= n < m && t.wrote@[n] == p)),
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
-                self.bytes == old(self).bytes,
-                self.pending == old(self).pending,
+                self.indexes.bytes == old(self).indexes.bytes,
+                self.indexes.pending == old(self).indexes.pending,
                 self.next_storage == old(self).next_storage,
+                self.changes == old(self).changes,
                 self.same_small(old(self)),
             decreases t.wrote@.len() - m,
         {
             let q = t.wrote[m];
-            let ghost before = index_view(self.refs);
-            index_del(&mut self.refs, q, x);
+            let ghost before = index_view(self.indexes.refs);
+            index_del(&mut self.indexes.refs, q, x);
             proof {
-                assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
+                assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
                     index_has(refs2, p, y) && !(y == x && exists|n: int| 0 <= n < m + 1 && t.wrote@[n] == p)) by {
                     if y == x && p == q {
                         assert(t.wrote@[m as int] == p);
@@ -1129,8 +1131,8 @@ impl DeviceStorage {
             m += 1;
         }
         proof {
-            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) <==> (
-                index_has(index_view(old(self).refs), p, y) && !(y == x && tensor_refers(t.spec_view(), p))) by {
+            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) <==> (
+                index_has(index_view(old(self).indexes.refs), p, y) && !(y == x && tensor_refers(t.spec_view(), p))) by {
                 if t.spec_view().standby.contains(p) {
                     let n = choose|n: int| 0 <= n < t.standby@.len() && t.standby@[n] == p;
                 }
@@ -1157,11 +1159,12 @@ impl DeviceStorage {
                 if add { members_view(old(self).storages)[s].insert(x) } else { members_view(old(self).storages)[s].remove(x) },
             ),
             final(self).tensors == old(self).tensors,
-            final(self).retained == old(self).retained,
-            final(self).refs == old(self).refs,
-            final(self).bytes == old(self).bytes,
-            final(self).pending == old(self).pending,
+            final(self).indexes.retained == old(self).indexes.retained,
+            final(self).indexes.refs == old(self).indexes.refs,
+            final(self).indexes.bytes == old(self).indexes.bytes,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
+            final(self).changes == old(self).changes,
             final(self).same_small(old(self)),
     {
         let ghost pre = self.storages;
@@ -1212,12 +1215,12 @@ impl DeviceStorage {
             !tensors_view(old(self).tensors).contains_key(x),
             storages_view(old(self).storages).contains_key(t.storage),
             t.wf(),
-            old(self).locations@.contains(x.1),
+            old(self).devices.locations@.contains(x.1),
         ensures
             final(self).wf_ledger(),
             tensors_view(final(self).tensors) =~= tensors_view(old(self).tensors).insert(x, t.spec_view()),
             storages_view(final(self).storages) =~= storages_view(old(self).storages),
-            final(self).pending == old(self).pending,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             final(self).same_small(old(self)),
     {
@@ -1249,7 +1252,7 @@ impl DeviceStorage {
             assert forall|y: TensorId| #[trigger] tens1.contains_key(y) implies {
                 &&& stos.contains_key(tens1[y].storage)
                 &&& mem1[tens1[y].storage].contains(y)
-                &&& self.locations@.contains(y.1)
+                &&& self.devices.locations@.contains(y.1)
             } by {
                 if y != x {
                     assert(tens0.contains_key(y));
@@ -1262,34 +1265,32 @@ impl DeviceStorage {
                 }
             };
             assert forall|y: TensorId, r: Retainer| tens1.contains_key(y) && #[trigger] tens1[y].retainers.contains(r) implies
-                index_has(retained_view(self.retained), (r, access_bit(tens1[y].access)), y) by {
+                index_has(retained_view(self.indexes.retained), (r, access_bit(tens1[y].access)), y) by {
                 if y != x {
                     assert(tens0[y].retainers.contains(r));
                 }
             };
             assert forall|y: TensorId, p: ProcId| tens1.contains_key(y) && #[trigger] tensor_refers(tens1[y], p) implies
-                index_has(index_view(self.refs), p, y) by {
+                index_has(index_view(self.indexes.refs), p, y) by {
                 if y != x {
                     assert(tensor_refers(tens0[y], p));
                 }
             };
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) implies
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) implies
                 tens1.contains_key(y) && tens1[y].retainers.contains(k.0) && access_bit(tens1[y].access) == k.1 by {
                 if !(y == x) {
-                    assert(index_has(retained_view(pre.retained), k, y));
+                    assert(index_has(retained_view(pre.indexes.retained), k, y));
                 }
             };
-            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) implies
+            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) implies
                 tens1.contains_key(y) && tensor_refers(tens1[y], p) by {
                 if !(y == x) {
-                    assert(index_has(index_view(pre.refs), p, y));
+                    assert(index_has(index_view(pre.indexes.refs), p, y));
                 }
             };
         }
         // A backend that tracks changes recounts what it derives from this storage.
-        if self.tracking {
-            self.changed.push(s);
-        }
+        self.changes.record(s);
     }
 
     /// Takes tensor `x` out of the ledger and returns its record; its storage stays.
@@ -1305,7 +1306,7 @@ impl DeviceStorage {
             storages_view(final(self).storages) =~= storages_view(old(self).storages),
             members_view(final(self).storages) =~= members_view(old(self).storages).insert(
                 res.storage, members_view(old(self).storages)[res.storage].remove(x)),
-            final(self).pending == old(self).pending,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             final(self).same_small(old(self)),
     {
@@ -1355,7 +1356,7 @@ impl DeviceStorage {
             assert forall|y: TensorId| #[trigger] tens1.contains_key(y) implies {
                 &&& stos.contains_key(tens1[y].storage)
                 &&& mem1[tens1[y].storage].contains(y)
-                &&& self.locations@.contains(y.1)
+                &&& self.devices.locations@.contains(y.1)
             } by {
                 assert(tens0.contains_key(y));
             };
@@ -1364,26 +1365,24 @@ impl DeviceStorage {
                 assert(mem0[s2].contains(y));
             };
             assert forall|y: TensorId, r: Retainer| tens1.contains_key(y) && #[trigger] tens1[y].retainers.contains(r) implies
-                index_has(retained_view(self.retained), (r, access_bit(tens1[y].access)), y) by {
+                index_has(retained_view(self.indexes.retained), (r, access_bit(tens1[y].access)), y) by {
                 assert(tens0[y].retainers.contains(r));
             };
             assert forall|y: TensorId, p: ProcId| tens1.contains_key(y) && #[trigger] tensor_refers(tens1[y], p) implies
-                index_has(index_view(self.refs), p, y) by {
+                index_has(index_view(self.indexes.refs), p, y) by {
                 assert(tensor_refers(tens0[y], p));
             };
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) implies
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) implies
                 tens1.contains_key(y) && tens1[y].retainers.contains(k.0) && access_bit(tens1[y].access) == k.1 by {
-                assert(index_has(retained_view(pre.retained), k, y));
+                assert(index_has(retained_view(pre.indexes.retained), k, y));
             };
-            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) implies
+            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) implies
                 tens1.contains_key(y) && tensor_refers(tens1[y], p) by {
-                assert(index_has(index_view(pre.refs), p, y));
+                assert(index_has(index_view(pre.indexes.refs), p, y));
             };
         }
         // A backend that tracks changes recounts what it derives from this storage.
-        if self.tracking {
-            self.changed.push(t.storage);
-        }
+        self.changes.record(t.storage);
         t
     }
 
@@ -1406,7 +1405,7 @@ impl DeviceStorage {
             ),
             storages_view(final(self).storages) =~= storages_view(old(self).storages),
             members_view(final(self).storages) =~= members_view(old(self).storages),
-            final(self).pending == old(self).pending,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             final(self).same_small(old(self)),
     {
@@ -1429,7 +1428,7 @@ impl DeviceStorage {
         vec_set_remove(&mut t.retainers, r);
         let ghost t1 = t;
         self.tensors.swap_val(idx, &mut t);
-        retained_del(&mut self.retained, (r, bit), x);
+        retained_del(&mut self.indexes.retained, (r, bit), x);
         proof {
             let tens0 = tensors_view(pre.tensors);
             let tens1 = tensors_view(self.tensors);
@@ -1448,7 +1447,7 @@ impl DeviceStorage {
             assert forall|y: TensorId| #[trigger] tens1.contains_key(y) implies {
                 &&& stos.contains_key(tens1[y].storage)
                 &&& mem[tens1[y].storage].contains(y)
-                &&& self.locations@.contains(y.1)
+                &&& self.devices.locations@.contains(y.1)
             } by {
                 assert(tens0.contains_key(y));
             };
@@ -1457,28 +1456,26 @@ impl DeviceStorage {
                 assert(tens0.contains_key(y));
             };
             assert forall|y: TensorId, rr: Retainer| tens1.contains_key(y) && #[trigger] tens1[y].retainers.contains(rr) implies
-                index_has(retained_view(self.retained), (rr, access_bit(tens1[y].access)), y) by {
+                index_has(retained_view(self.indexes.retained), (rr, access_bit(tens1[y].access)), y) by {
                 assert(tens0.contains_key(y));
                 assert(tens0[y].retainers.contains(rr));
                 assert(!(y == x && rr == r));
             };
-            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.retained), k, y) implies
+            assert forall|k: (Retainer, u8), y: TensorId| #[trigger] index_has(retained_view(self.indexes.retained), k, y) implies
                 tens1.contains_key(y) && tens1[y].retainers.contains(k.0) && access_bit(tens1[y].access) == k.1 by {
-                assert(index_has(retained_view(pre.retained), k, y));
+                assert(index_has(retained_view(pre.indexes.retained), k, y));
                 assert(!(k == (r, bit) && y == x));
             };
             assert forall|y: TensorId, p: ProcId| tens1.contains_key(y) && #[trigger] tensor_refers(tens1[y], p) implies
-                index_has(index_view(self.refs), p, y) by {
+                index_has(index_view(self.indexes.refs), p, y) by {
                 assert(tensor_refers(tens0[y], p));
             };
-            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.refs), p, y) implies
+            assert forall|p: ProcId, y: TensorId| #[trigger] index_has(index_view(self.indexes.refs), p, y) implies
                 tens1.contains_key(y) && tensor_refers(tens1[y], p) by {
                 assert(tensor_refers(tens0[y], p));
             };
         }
-        if self.tracking {
-            self.changed.push(s);
-        }
+        self.changes.record(s);
     }
 
     /// A fresh storage number, never given before; `None` once the numbers ran out.
@@ -1496,10 +1493,10 @@ impl DeviceStorage {
                 && final(self).next_storage == old(self).next_storage + 1,
             final(self).tensors == old(self).tensors,
             final(self).storages == old(self).storages,
-            final(self).retained == old(self).retained,
-            final(self).refs == old(self).refs,
-            final(self).bytes == old(self).bytes,
-            final(self).pending == old(self).pending,
+            final(self).indexes.retained == old(self).indexes.retained,
+            final(self).indexes.refs == old(self).indexes.refs,
+            final(self).indexes.bytes == old(self).indexes.bytes,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).same_small(old(self)),
     {
         if self.next_storage == u64::MAX {
@@ -1514,9 +1511,7 @@ impl DeviceStorage {
     pub(crate) fn add_storage(
         &mut self,
         s: StorageId,
-        location: LocationId,
-        size: u64,
-        owner: DeploymentId,
+        spec: (LocationId, u64, DeploymentId),
         state: StorageState,
         origin: Option<LocationId>,
         derivation: Option<Derivation>,
@@ -1525,15 +1520,25 @@ impl DeviceStorage {
             old(self).wf_ledger(),
             !storages_view(old(self).storages).contains_key(s),
             s < old(self).next_storage,
-            old(self).spec_view().storage_bytes(owner, location) + size <= u64::MAX,
+            old(self).spec_view().storage_bytes(spec.2, spec.0) + spec.1 <= u64::MAX,
         ensures
             final(self).wf_ledger(),
             storages_view(final(self).storages) =~= storages_view(old(self).storages).insert(
-                s, SpecStorage { location, size: size as nat, owner, state, origin, derive: derivation_view(derivation) }),
+                s,
+                SpecStorage {
+                    location: spec.0,
+                    size: spec.1 as nat,
+                    owner: spec.2,
+                    state,
+                    origin,
+                    derive: derivation_view(derivation),
+                },
+            ),
             tensors_view(final(self).tensors) =~= tensors_view(old(self).tensors),
             final(self).next_storage == old(self).next_storage,
             final(self).same_small(old(self)),
     {
+        let (location, size, owner) = spec;
         let ghost pre = *old(self);
         let cur = self.storage_bytes_of(owner, location);
         let ghost dv = derivation_view(derivation);
@@ -1542,10 +1547,10 @@ impl DeviceStorage {
         self.storages.insert(s, rec);
         let next_b = cur + size;
         if next_b > 0 {
-            self.bytes.insert((owner, location), next_b);
+            self.indexes.bytes.insert((owner, location), next_b);
         }
         if !matches!(state, StorageState::Retained) {
-            self.pending.insert(s, ());
+            self.indexes.pending.insert(s, ());
         }
         proof {
             let stos0 = storages_view(pre.storages);
@@ -1566,7 +1571,7 @@ impl DeviceStorage {
             assert forall|y: TensorId| #[trigger] tens.contains_key(y) implies {
                 &&& stos1.contains_key(tens[y].storage)
                 &&& mem1[tens[y].storage].contains(y)
-                &&& self.locations@.contains(y.1)
+                &&& self.devices.locations@.contains(y.1)
             } by {
                 assert(tens[y].storage != s);
             };
@@ -1576,33 +1581,31 @@ impl DeviceStorage {
                 assert(mem0[s2].contains(y));
             };
             assert forall|d: DeploymentId, g: LocationId|
-                #![trigger count_of(self.bytes.map_view(), (d, g))]
+                #![trigger count_of(self.indexes.bytes.map_view(), (d, g))]
                 #![trigger owned_bytes(stos1, d, g)]
-                count_of(self.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
+                count_of(self.indexes.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
                 lemma_owned_bytes_insert(stos0, s, st, d, g);
-                assert(count_of(pre.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
+                assert(count_of(pre.indexes.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
                 assert(pre.spec_view().storages_of(owner, location) =~= owned(stos0, owner, location));
             };
-            let pend = self.pending.dom_spec();
+            let pend = self.indexes.pending.dom_spec();
             assert forall|t: StorageId| #[trigger] pend.contains(t) implies stos1.contains_key(t) && stos1[t].pending() by {
-                assert(self.pending.map_view().dom() =~= pend);
-                assert(pre.pending.map_view().dom() =~= pre.pending.dom_spec());
+                assert(self.indexes.pending.map_view().dom() =~= pend);
+                assert(pre.indexes.pending.map_view().dom() =~= pre.indexes.pending.dom_spec());
                 if t != s {
-                    assert(pre.pending.dom_spec().contains(t));
+                    assert(pre.indexes.pending.dom_spec().contains(t));
                 }
             };
             assert forall|t: StorageId| #[trigger] stos1.contains_key(t) && stos1[t].pending() implies pend.contains(t) by {
-                assert(self.pending.map_view().dom() =~= pend);
-                assert(pre.pending.map_view().dom() =~= pre.pending.dom_spec());
+                assert(self.indexes.pending.map_view().dom() =~= pend);
+                assert(pre.indexes.pending.map_view().dom() =~= pre.indexes.pending.dom_spec());
                 if t != s {
-                    assert(pre.pending.dom_spec().contains(t));
+                    assert(pre.indexes.pending.dom_spec().contains(t));
                 }
             };
         }
         // A backend that tracks changes recounts what it derives from this storage.
-        if self.tracking {
-            self.changed.push(s);
-        }
+        self.changes.record(s);
     }
 
     /// Takes storage `s`, which no tensor lies in, out of the ledger.
@@ -1637,11 +1640,11 @@ impl DeviceStorage {
         self.storages.remove(&s);
         let next_b = cur - size;
         if next_b > 0 {
-            self.bytes.insert((owner, location), next_b);
+            self.indexes.bytes.insert((owner, location), next_b);
         } else {
-            self.bytes.remove(&(owner, location));
+            self.indexes.bytes.remove(&(owner, location));
         }
-        self.pending.remove(&s);
+        self.indexes.pending.remove(&s);
         proof {
             let stos0 = storages_view(pre.storages);
             let stos1 = storages_view(self.storages);
@@ -1656,7 +1659,7 @@ impl DeviceStorage {
             assert forall|y: TensorId| #[trigger] tens.contains_key(y) implies {
                 &&& stos1.contains_key(tens[y].storage)
                 &&& mem1[tens[y].storage].contains(y)
-                &&& self.locations@.contains(y.1)
+                &&& self.devices.locations@.contains(y.1)
             } by {
                 if tens[y].storage == s {
                     assert(mem0[s].contains(y));
@@ -1667,21 +1670,19 @@ impl DeviceStorage {
                 assert(mem0[s2].contains(y));
             };
             assert forall|d: DeploymentId, g: LocationId|
-                #![trigger count_of(self.bytes.map_view(), (d, g))]
+                #![trigger count_of(self.indexes.bytes.map_view(), (d, g))]
                 #![trigger owned_bytes(stos1, d, g)]
-                count_of(self.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
+                count_of(self.indexes.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
                 lemma_owned_bytes_remove(stos0, s, d, g);
-                assert(count_of(pre.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
+                assert(count_of(pre.indexes.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
             };
-            let pend = self.pending.dom_spec();
-            assert(self.pending.map_view().dom() =~= pend);
-            assert(pre.pending.map_view().dom() =~= pre.pending.dom_spec());
-            assert(pend =~= pre.pending.dom_spec().remove(s));
+            let pend = self.indexes.pending.dom_spec();
+            assert(self.indexes.pending.map_view().dom() =~= pend);
+            assert(pre.indexes.pending.map_view().dom() =~= pre.indexes.pending.dom_spec());
+            assert(pend =~= pre.indexes.pending.dom_spec().remove(s));
         }
         // A backend that tracks changes recounts what it derives from this storage.
-        if self.tracking {
-            self.changed.push(s);
-        }
+        self.changes.record(s);
     }
 
     /// Takes storage `s`'s derivation out of its record, its other facts kept.
@@ -1696,7 +1697,7 @@ impl DeviceStorage {
                 s, SpecStorage { derive: None, ..storages_view(old(self).storages)[s] }),
             members_view(final(self).storages) =~= members_view(old(self).storages),
             tensors_view(final(self).tensors) =~= tensors_view(old(self).tensors),
-            final(self).pending == old(self).pending,
+            final(self).indexes.pending == old(self).indexes.pending,
             final(self).next_storage == old(self).next_storage,
             final(self).same_small(old(self)),
     {
@@ -1741,19 +1742,19 @@ impl DeviceStorage {
             assert forall|y: TensorId| #[trigger] tens.contains_key(y) implies {
                 &&& stos1.contains_key(tens[y].storage)
                 &&& mem1[tens[y].storage].contains(y)
-                &&& self.locations@.contains(y.1)
+                &&& self.devices.locations@.contains(y.1)
             } by {};
             assert forall|d: DeploymentId, g: LocationId|
-                #![trigger count_of(self.bytes.map_view(), (d, g))]
+                #![trigger count_of(self.indexes.bytes.map_view(), (d, g))]
                 #![trigger owned_bytes(stos1, d, g)]
-                count_of(self.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
+                count_of(self.indexes.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
                 let mid = stos0.remove(s);
                 lemma_owned_bytes_remove(stos0, s, d, g);
                 assert(stos1 =~= mid.insert(s, st));
                 lemma_owned_bytes_insert(mid, s, st, d, g);
-                assert(count_of(pre.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
+                assert(count_of(pre.indexes.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
             };
-            let pend = self.pending.dom_spec();
+            let pend = self.indexes.pending.dom_spec();
             assert forall|t: StorageId| #[trigger] pend.contains(t) implies stos1.contains_key(t) && stos1[t].pending() by {
                 if t != s {
                     assert(stos1[t] == stos0[t]);
@@ -1810,10 +1811,10 @@ impl DeviceStorage {
         let old_size = rec.size;
         proof {
             lemma_owned_bytes_remove(stos0, s, owner, location);
-            assert(count_of(pre.bytes.map_view(), (owner, location)) == owned_bytes(stos0, owner, location));
+            assert(count_of(pre.indexes.bytes.map_view(), (owner, location)) == owned_bytes(stos0, owner, location));
             assert(pre.spec_view().storages_of(owner, location) =~= owned(stos0, owner, location));
         }
-        let cur = match self.bytes.get(&(owner, location)) {
+        let cur = match self.indexes.bytes.get(&(owner, location)) {
             Some(b) => *b,
             None => 0,
         };
@@ -1828,14 +1829,14 @@ impl DeviceStorage {
         }
         let next_b = cur - old_size + size;
         if next_b > 0 {
-            self.bytes.insert((owner, location), next_b);
+            self.indexes.bytes.insert((owner, location), next_b);
         } else {
-            self.bytes.remove(&(owner, location));
+            self.indexes.bytes.remove(&(owner, location));
         }
         if matches!(state, StorageState::Retained) {
-            self.pending.remove(&s);
+            self.indexes.pending.remove(&s);
         } else {
-            self.pending.insert(s, ());
+            self.indexes.pending.insert(s, ());
         }
         proof {
             let stos1 = storages_view(self.storages);
@@ -1851,38 +1852,36 @@ impl DeviceStorage {
             assert forall|y: TensorId| #[trigger] tens.contains_key(y) implies {
                 &&& stos1.contains_key(tens[y].storage)
                 &&& mem1[tens[y].storage].contains(y)
-                &&& self.locations@.contains(y.1)
+                &&& self.devices.locations@.contains(y.1)
             } by {};
             assert forall|d: DeploymentId, g: LocationId|
-                #![trigger count_of(self.bytes.map_view(), (d, g))]
+                #![trigger count_of(self.indexes.bytes.map_view(), (d, g))]
                 #![trigger owned_bytes(stos1, d, g)]
-                count_of(self.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
+                count_of(self.indexes.bytes.map_view(), (d, g)) == owned_bytes(stos1, d, g) by {
                 let mid = stos0.remove(s);
                 lemma_owned_bytes_remove(stos0, s, d, g);
                 assert(stos1 =~= mid.insert(s, st));
                 lemma_owned_bytes_insert(mid, s, st, d, g);
-                assert(count_of(pre.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
+                assert(count_of(pre.indexes.bytes.map_view(), (d, g)) == owned_bytes(stos0, d, g));
             };
-            let pend = self.pending.dom_spec();
+            let pend = self.indexes.pending.dom_spec();
             assert forall|t: StorageId| #[trigger] pend.contains(t) implies stos1.contains_key(t) && stos1[t].pending() by {
-                assert(self.pending.map_view().dom() =~= pend);
-                assert(pre.pending.map_view().dom() =~= pre.pending.dom_spec());
+                assert(self.indexes.pending.map_view().dom() =~= pend);
+                assert(pre.indexes.pending.map_view().dom() =~= pre.indexes.pending.dom_spec());
                 if t != s {
-                    assert(pre.pending.dom_spec().contains(t));
+                    assert(pre.indexes.pending.dom_spec().contains(t));
                 }
             };
             assert forall|t: StorageId| #[trigger] stos1.contains_key(t) && stos1[t].pending() implies pend.contains(t) by {
-                assert(self.pending.map_view().dom() =~= pend);
-                assert(pre.pending.map_view().dom() =~= pre.pending.dom_spec());
+                assert(self.indexes.pending.map_view().dom() =~= pend);
+                assert(pre.indexes.pending.map_view().dom() =~= pre.indexes.pending.dom_spec());
                 if t != s {
-                    assert(pre.pending.dom_spec().contains(t));
+                    assert(pre.indexes.pending.dom_spec().contains(t));
                 }
             };
         }
         // A backend that tracks changes recounts what it derives from this storage.
-        if self.tracking {
-            self.changed.push(s);
-        }
+        self.changes.record(s);
     }
 }
 

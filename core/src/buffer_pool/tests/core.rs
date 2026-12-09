@@ -642,9 +642,7 @@ fn a_store_reads_no_block_of_another_layout_s_region() {
         Medium::Device,
         0,
         (64, 64),
-        1,
-        4,
-        5,
+        (1, 4, 5),
     );
     let regions = vec![vec![other], Vec::new(), vec![5, 6], vec![5]];
     fixture.pool.open(
@@ -689,9 +687,7 @@ fn a_listing_states_a_group_holding_a_block_of_another_epoch_s_arena_on_its_memo
         Medium::Device,
         8,
         (PAGE, PAGE),
-        0,
-        5,
-        5,
+        (0, 5, 5),
     );
     let regions = vec![vec![other], Vec::new(), vec![5, 6], vec![5]];
     fixture.pool.open(
@@ -953,9 +949,7 @@ fn a_load_names_the_encoding_of_the_host_copies_it_reads() {
         Medium::Device,
         8,
         (PAGE, PAGE),
-        0,
-        5,
-        5,
+        (0, 5, 5),
     );
     let regions = vec![vec![arena], Vec::new(), vec![5, 6], vec![5]];
     fixture.pool.open(
@@ -1077,9 +1071,7 @@ fn a_grow_item_grows_each_context_class_to_its_own_reach() {
         Medium::Device,
         8,
         (PAGE, PAGE),
-        0,
-        9,
-        9,
+        (0, 9, 9),
     );
     let (mut classes, trajectory) = classes();
     classes[PRODUCT as usize].context = Some(Context::Appended { positions: 2 });
@@ -1160,9 +1152,7 @@ fn a_grow_item_places_the_checkpoint_an_overwritten_context_s_reach_names() {
         Medium::Device,
         8,
         (PAGE, PAGE),
-        0,
-        9,
-        9,
+        (0, 9, 9),
     );
     let (mut classes, trajectory) = classes();
     classes[PRODUCT as usize].context = Some(Context::Overwritten);

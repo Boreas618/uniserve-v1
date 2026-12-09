@@ -31,6 +31,8 @@ pub enum GateError {
     TierOrderInversion,
     /// Attempted to enter collective submission while holding a `driver_op` guard on the same thread.
     SubmitWhileDriverOp,
+    /// Attempted to enter `driver_op` while holding a collective submission guard on the same thread.
+    DriverOpWhileSubmit,
     /// Attempted to exit a guard with zero active depth on the current thread.
     Underflow,
     /// Active counter or re-entrancy depth would overflow `usize`.
@@ -278,7 +280,8 @@ impl BipartiteGate {
 }
 
 /// Per-thread re-entrancy depths enforcing acyclic lock order:
-/// `capture_plan (Tier 1) < driver (Tier 2)` and `Capture != Plan`.
+/// `capture_plan (Tier 1) < driver (Tier 2)`, `Capture != Plan`, and
+/// `CollectiveSubmit != DriverOp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThreadLockState {
     /// Active stream-capture re-entrancy depth on this thread.
@@ -287,12 +290,16 @@ pub struct ThreadLockState {
     pub plan_depth: usize,
     /// Active driver-op re-entrancy depth on this thread.
     pub driver_op_depth: usize,
+    /// Active collective-submission re-entrancy depth on this thread.
+    pub collective_submit_depth: usize,
 }
 
 impl ThreadLockState {
-    /// Inductive invariant: a thread never holds both Capture and Plan simultaneously.
+    /// Inductive invariant: a thread never holds both sides of Tier 1 (`Capture` / `Plan`)
+    /// or both sides of Tier 2 (`CollectiveSubmit` / `DriverOp`) simultaneously.
     pub closed spec fn inv(&self) -> bool {
-        !(self.capture_depth > 0 && self.plan_depth > 0)
+        &&& !(self.capture_depth > 0 && self.plan_depth > 0)
+        &&& !(self.collective_submit_depth > 0 && self.driver_op_depth > 0)
     }
 
     /// Creates a zero-depth thread lock state.
@@ -302,11 +309,13 @@ impl ThreadLockState {
             res.capture_depth == 0,
             res.plan_depth == 0,
             res.driver_op_depth == 0,
+            res.collective_submit_depth == 0,
     {
         Self {
             capture_depth: 0,
             plan_depth: 0,
             driver_op_depth: 0,
+            collective_submit_depth: 0,
         }
     }
 
@@ -330,10 +339,12 @@ impl ThreadLockState {
                 Ok(outer) => {
                     &&& old(self).plan_depth == 0
                     &&& old(self).driver_op_depth == 0
+                    &&& old(self).collective_submit_depth == 0
                     &&& outer <==> old(self).capture_depth == 0
                     &&& final(self).capture_depth == old(self).capture_depth + 1
                     &&& final(self).plan_depth == 0
                     &&& final(self).driver_op_depth == 0
+                    &&& final(self).collective_submit_depth == 0
                 }
                 Err(_) => *final(self) == *old(self),
             },
@@ -342,6 +353,9 @@ impl ThreadLockState {
             return Err(GateError::CaptureWhilePlan);
         }
         if self.driver_op_depth > 0 {
+            return Err(GateError::TierOrderInversion);
+        }
+        if self.collective_submit_depth > 0 {
             return Err(GateError::TierOrderInversion);
         }
         if self.capture_depth == usize::MAX {
@@ -366,6 +380,7 @@ impl ThreadLockState {
                     &&& release <==> final(self).capture_depth == 0
                     &&& final(self).plan_depth == old(self).plan_depth
                     &&& final(self).driver_op_depth == old(self).driver_op_depth
+                    &&& final(self).collective_submit_depth == old(self).collective_submit_depth
                 }
                 Err(err) => err == GateError::Underflow
                     && old(self).capture_depth == 0
@@ -390,10 +405,12 @@ impl ThreadLockState {
                 Ok(outer) => {
                     &&& old(self).capture_depth == 0
                     &&& old(self).driver_op_depth == 0
+                    &&& old(self).collective_submit_depth == 0
                     &&& outer <==> old(self).plan_depth == 0
                     &&& final(self).plan_depth == old(self).plan_depth + 1
                     &&& final(self).capture_depth == 0
                     &&& final(self).driver_op_depth == 0
+                    &&& final(self).collective_submit_depth == 0
                 }
                 Err(_) => *final(self) == *old(self),
             },
@@ -402,6 +419,9 @@ impl ThreadLockState {
             return Err(GateError::PlanWhileCapture);
         }
         if self.driver_op_depth > 0 {
+            return Err(GateError::TierOrderInversion);
+        }
+        if self.collective_submit_depth > 0 {
             return Err(GateError::TierOrderInversion);
         }
         if self.plan_depth == usize::MAX {
@@ -425,6 +445,7 @@ impl ThreadLockState {
                     &&& release <==> final(self).plan_depth == 0
                     &&& final(self).capture_depth == old(self).capture_depth
                     &&& final(self).driver_op_depth == old(self).driver_op_depth
+                    &&& final(self).collective_submit_depth == old(self).collective_submit_depth
                 }
                 Err(err) => err == GateError::Underflow
                     && old(self).plan_depth == 0
@@ -439,7 +460,8 @@ impl ThreadLockState {
     }
 
     /// Records entering a driver-op guard (Tier 2 side B). Allowed inside Tier 1 (`Plan` or
-    /// `Capture`), because `Tier 1 < Tier 2`.
+    /// `Capture`), because `Tier 1 < Tier 2`, but refused when this thread already holds a
+    /// `CollectiveSubmit` guard (Tier 2 side A), preventing same-thread condvar self-deadlock.
     pub fn try_enter_driver_op(&mut self) -> (res: Result<bool, GateError>)
         requires
             old(self).inv(),
@@ -447,14 +469,23 @@ impl ThreadLockState {
             final(self).inv(),
             match res {
                 Ok(outer) => {
+                    &&& old(self).collective_submit_depth == 0
                     &&& outer <==> old(self).driver_op_depth == 0
                     &&& final(self).driver_op_depth == old(self).driver_op_depth + 1
                     &&& final(self).capture_depth == old(self).capture_depth
                     &&& final(self).plan_depth == old(self).plan_depth
+                    &&& final(self).collective_submit_depth == 0
                 }
-                Err(_) => *final(self) == *old(self),
+                Err(err) => {
+                    &&& *final(self) == *old(self)
+                    &&& (old(self).collective_submit_depth > 0
+                        ==> err == GateError::DriverOpWhileSubmit)
+                }
             },
     {
+        if self.collective_submit_depth > 0 {
+            return Err(GateError::DriverOpWhileSubmit);
+        }
         if self.driver_op_depth == usize::MAX {
             return Err(GateError::Overflow);
         }
@@ -476,6 +507,7 @@ impl ThreadLockState {
                     &&& release <==> final(self).driver_op_depth == 0
                     &&& final(self).capture_depth == old(self).capture_depth
                     &&& final(self).plan_depth == old(self).plan_depth
+                    &&& final(self).collective_submit_depth == old(self).collective_submit_depth
                 }
                 Err(err) => err == GateError::Underflow
                     && old(self).driver_op_depth == 0
@@ -487,6 +519,71 @@ impl ThreadLockState {
         }
         self.driver_op_depth = self.driver_op_depth - 1;
         Ok(self.driver_op_depth == 0)
+    }
+
+    /// Validates and records entering collective submission (Tier 2 side A) on this thread.
+    /// Returns `Ok(true)` when this is the outermost collective-submit guard that must acquire
+    /// Tier 2 side A, or `Ok(false)` for a re-entrant entry. Refused when this thread already
+    /// holds a `driver_op` guard (Tier 2 side B).
+    pub fn try_enter_collective_submit(&mut self) -> (res: Result<bool, GateError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            match res {
+                Ok(outer) => {
+                    &&& old(self).driver_op_depth == 0
+                    &&& outer <==> old(self).collective_submit_depth == 0
+                    &&& final(self).collective_submit_depth
+                        == old(self).collective_submit_depth + 1
+                    &&& final(self).capture_depth == old(self).capture_depth
+                    &&& final(self).plan_depth == old(self).plan_depth
+                    &&& final(self).driver_op_depth == 0
+                }
+                Err(err) => {
+                    &&& *final(self) == *old(self)
+                    &&& (old(self).driver_op_depth > 0 ==> err == GateError::SubmitWhileDriverOp)
+                }
+            },
+    {
+        if self.driver_op_depth > 0 {
+            return Err(GateError::SubmitWhileDriverOp);
+        }
+        if self.collective_submit_depth == usize::MAX {
+            return Err(GateError::Overflow);
+        }
+        let outer = self.collective_submit_depth == 0;
+        self.collective_submit_depth = self.collective_submit_depth + 1;
+        Ok(outer)
+    }
+
+    /// Exits one collective-submission guard on this thread. Returns `Ok(true)` when the
+    /// outermost guard exits and must release Tier 2 side A.
+    pub fn exit_collective_submit(&mut self) -> (res: Result<bool, GateError>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            match res {
+                Ok(release) => {
+                    &&& old(self).collective_submit_depth > 0
+                    &&& final(self).collective_submit_depth + 1
+                        == old(self).collective_submit_depth
+                    &&& release <==> final(self).collective_submit_depth == 0
+                    &&& final(self).capture_depth == old(self).capture_depth
+                    &&& final(self).plan_depth == old(self).plan_depth
+                    &&& final(self).driver_op_depth == old(self).driver_op_depth
+                }
+                Err(err) => err == GateError::Underflow
+                    && old(self).collective_submit_depth == 0
+                    && *final(self) == *old(self),
+            },
+    {
+        if self.collective_submit_depth == 0 {
+            return Err(GateError::Underflow);
+        }
+        self.collective_submit_depth = self.collective_submit_depth - 1;
+        Ok(self.collective_submit_depth == 0)
     }
 
     /// Checks that collective submission (Tier 2 side A) is not entered while holding a
@@ -513,7 +610,7 @@ pub enum GateInput {
     ExitPlan { thread: usize },
     EnterCollectiveSubmit { thread: usize, waited: bool },
     WaitCollectiveSubmit,
-    ExitCollectiveSubmit,
+    ExitCollectiveSubmit { thread: usize },
     EnterDriverOp { thread: usize, waited: bool },
     WaitDriverOp,
     ExitDriverOp { thread: usize },
@@ -569,6 +666,7 @@ impl TwoTierGate {
                 capture_depth: 0,
                 plan_depth: 0,
                 driver_op_depth: 0,
+                collective_submit_depth: 0,
             }
         }
     }
@@ -606,11 +704,18 @@ impl TwoTierGate {
             final(self).outputs == old(self).outputs,
             final(self).spec_thread(thread) == state,
             forall|t: usize| t != thread ==> final(self).spec_thread(t) == old(self).spec_thread(t),
-            (state.capture_depth == 0 && state.plan_depth == 0 && state.driver_op_depth == 0)
+            (state.capture_depth == 0
+                && state.plan_depth == 0
+                && state.driver_op_depth == 0
+                && state.collective_submit_depth == 0)
                 ==> !final(self).threads.dom_spec().contains(thread),
     {
         // Prune zero-depth thread entries so transient threads cannot leak `self.threads`.
-        if state.capture_depth == 0 && state.plan_depth == 0 && state.driver_op_depth == 0 {
+        if state.capture_depth == 0
+            && state.plan_depth == 0
+            && state.driver_op_depth == 0
+            && state.collective_submit_depth == 0
+        {
             let _ = self.threads.remove(&thread);
         } else {
             let _ = self.threads.insert(thread, state);
@@ -624,6 +729,7 @@ impl TwoTierGate {
                 GateOutput::Entered { reentrant } => {
                     &&& pre.spec_thread(thread).plan_depth == 0
                     &&& pre.spec_thread(thread).driver_op_depth == 0
+                    &&& pre.spec_thread(thread).collective_submit_depth == 0
                     &&& reentrant <==> pre.spec_thread(thread).capture_depth > 0
                     &&& post.spec_thread(thread).capture_depth == pre.spec_thread(thread).capture_depth + 1
                     &&& !reentrant ==> (post.capture_plan.active_b == 0
@@ -658,6 +764,7 @@ impl TwoTierGate {
                 GateOutput::Entered { reentrant } => {
                     &&& pre.spec_thread(thread).capture_depth == 0
                     &&& pre.spec_thread(thread).driver_op_depth == 0
+                    &&& pre.spec_thread(thread).collective_submit_depth == 0
                     &&& reentrant <==> pre.spec_thread(thread).plan_depth > 0
                     &&& post.spec_thread(thread).plan_depth == pre.spec_thread(thread).plan_depth + 1
                     &&& !reentrant ==> (post.capture_plan.active_a == 0
@@ -689,14 +796,23 @@ impl TwoTierGate {
                 _ => false,
             },
             GateInput::EnterCollectiveSubmit { thread, .. } => match out {
-                GateOutput::Entered { reentrant: false } => {
+                GateOutput::Entered { reentrant } => {
                     &&& pre.spec_thread(thread).driver_op_depth == 0
-                    &&& post.driver.active_a == pre.driver.active_a + 1
-                    &&& post.driver.active_b == 0
+                    &&& reentrant <==> pre.spec_thread(thread).collective_submit_depth > 0
+                    &&& post.spec_thread(thread).collective_submit_depth
+                        == pre.spec_thread(thread).collective_submit_depth + 1
+                    &&& !reentrant ==> (post.driver.active_b == 0
+                        && post.driver.active_a == pre.driver.active_a + 1)
+                    &&& reentrant ==> post.driver == pre.driver
                     &&& post.capture_plan == pre.capture_plan
                 }
-                GateOutput::Refused(_) => post.driver == pre.driver
-                    && post.capture_plan == pre.capture_plan,
+                GateOutput::Refused(err) => {
+                    &&& post.driver == pre.driver
+                    &&& post.capture_plan == pre.capture_plan
+                    &&& post.spec_thread(thread) == pre.spec_thread(thread)
+                    &&& (pre.spec_thread(thread).driver_op_depth > 0
+                        ==> err == GateError::SubmitWhileDriverOp)
+                }
                 _ => false,
             },
             GateInput::WaitCollectiveSubmit => match out {
@@ -706,17 +822,23 @@ impl TwoTierGate {
                     && post.capture_plan == pre.capture_plan,
                 _ => false,
             },
-            GateInput::ExitCollectiveSubmit => match out {
-                GateOutput::Exited { .. } => pre.driver.active_a > 0
-                    && post.driver.active_a + 1 == pre.driver.active_a
-                    && post.capture_plan == pre.capture_plan,
-                GateOutput::Refused(GateError::Underflow) => pre.driver.active_a == 0
-                    && post.driver == pre.driver
-                    && post.capture_plan == pre.capture_plan,
+            GateInput::ExitCollectiveSubmit { thread } => match out {
+                GateOutput::Exited { .. } => {
+                    &&& pre.spec_thread(thread).collective_submit_depth > 0
+                    &&& post.spec_thread(thread).collective_submit_depth + 1
+                        == pre.spec_thread(thread).collective_submit_depth
+                    &&& post.capture_plan == pre.capture_plan
+                }
+                GateOutput::Refused(GateError::Underflow) => {
+                    &&& pre.spec_thread(thread).collective_submit_depth == 0
+                    &&& post.driver == pre.driver
+                    &&& post.capture_plan == pre.capture_plan
+                }
                 _ => false,
             },
             GateInput::EnterDriverOp { thread, .. } => match out {
                 GateOutput::Entered { reentrant } => {
+                    &&& pre.spec_thread(thread).collective_submit_depth == 0
                     &&& reentrant <==> pre.spec_thread(thread).driver_op_depth > 0
                     &&& post.spec_thread(thread).driver_op_depth == pre.spec_thread(thread).driver_op_depth + 1
                     &&& !reentrant ==> (post.driver.active_a == 0
@@ -724,9 +846,13 @@ impl TwoTierGate {
                     &&& reentrant ==> post.driver == pre.driver
                     &&& post.capture_plan == pre.capture_plan
                 }
-                GateOutput::Refused(_) => post.driver == pre.driver
-                    && post.capture_plan == pre.capture_plan
-                    && post.spec_thread(thread) == pre.spec_thread(thread),
+                GateOutput::Refused(err) => {
+                    &&& post.driver == pre.driver
+                    &&& post.capture_plan == pre.capture_plan
+                    &&& post.spec_thread(thread) == pre.spec_thread(thread)
+                    &&& (pre.spec_thread(thread).collective_submit_depth > 0
+                        ==> err == GateError::DriverOpWhileSubmit)
+                }
                 _ => false,
             },
             GateInput::WaitDriverOp => match out {
@@ -835,14 +961,19 @@ impl TwoTierGate {
                 }
             }
             GateInput::EnterCollectiveSubmit { thread, waited } => {
-                let ts = self.thread_state(thread);
-                if let Err(err) = ts.check_enter_collective_submit() {
-                    return GateOutput::Refused(err);
+                let mut ts = self.thread_state(thread);
+                match ts.try_enter_collective_submit() {
+                    Err(err) => GateOutput::Refused(err),
+                    Ok(outer) => {
+                        if outer {
+                            if !self.driver.finish_enter_a(waited) {
+                                return GateOutput::Refused(GateError::Blocked);
+                            }
+                        }
+                        self.save_thread(thread, ts);
+                        GateOutput::Entered { reentrant: !outer }
+                    }
                 }
-                if !self.driver.finish_enter_a(waited) {
-                    return GateOutput::Refused(GateError::Blocked);
-                }
-                GateOutput::Entered { reentrant: false }
             }
             GateInput::WaitCollectiveSubmit => {
                 if self.driver.begin_wait_a() {
@@ -851,12 +982,20 @@ impl TwoTierGate {
                     GateOutput::Refused(GateError::Overflow)
                 }
             }
-            GateInput::ExitCollectiveSubmit => {
-                if self.driver.active_a == 0 {
-                    return GateOutput::Refused(GateError::Underflow);
+            GateInput::ExitCollectiveSubmit { thread } => {
+                let mut ts = self.thread_state(thread);
+                match ts.exit_collective_submit() {
+                    Err(err) => GateOutput::Refused(err),
+                    Ok(release) => {
+                        let notify = if release {
+                            self.driver.exit_a()
+                        } else {
+                            false
+                        };
+                        self.save_thread(thread, ts);
+                        GateOutput::Exited { notify }
+                    }
                 }
-                let notify = self.driver.exit_a();
-                GateOutput::Exited { notify }
             }
             GateInput::EnterDriverOp { thread, waited } => {
                 let mut ts = self.thread_state(thread);

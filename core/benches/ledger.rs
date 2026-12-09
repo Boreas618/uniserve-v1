@@ -11,10 +11,11 @@
 
 // The benchmark times the machine's inputs with the host's clock, which the machine itself never
 // reads, and a setup step that fails is its failure report.
-#![allow(
+#![expect(
     clippy::disallowed_types,
     clippy::disallowed_methods,
-    clippy::expect_used
+    clippy::expect_used,
+    reason = "benchmark times inputs with the host clock and panics on setup failure"
 )]
 
 use std::time::{Duration, Instant};

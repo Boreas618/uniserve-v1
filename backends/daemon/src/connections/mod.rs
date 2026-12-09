@@ -554,7 +554,8 @@ impl ConnectionManager {
             sockets.push((record, socket_fd));
         }
 
-        let (machine, adopted) = Connections::restore(snap.machine);
+        let (machine, adopted) = Connections::restore(snap.machine)
+            .map_err(|fault| anyhow::anyhow!("the connections machine refused restore: {fault}"))?;
         let intake = intake_of(&machine);
         let engine = machine.engine_alive().then(|| machine.engine_gen());
         let default_limit =
@@ -1001,7 +1002,9 @@ impl ConnectionManager {
         // The machine states every unwritten byte now, and its checkpoint rollback or the next
         // image's adoption hands them to writers again: the stopped writers' writes go.
         held.unwritten.clear();
-        let mut snapshot = state.machine.snapshot(&handover);
+        let mut snapshot = state.machine.snapshot(&handover).map_err(|fault| {
+            io::Error::other(format!("the connections machine refused snapshot: {fault}"))
+        })?;
         held.handover = Some(handover);
         let next_id = state.next_id;
         let mut records = Vec::with_capacity(state.live.len());
