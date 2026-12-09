@@ -290,10 +290,8 @@ async fn connections_snapshot_msgpack_does_not_duplicate_buffered_socket_bytes()
 /// `hosts[0]` entry so subsequent updates find the serving engine's ranks.
 #[test]
 fn a_single_node_launch_renames_its_host_when_growing_to_several_nodes() {
-    let config = Config {
-        engine_host: Some("rank-0".to_owned()),
-        ..Config::default()
-    };
+    let mut config = Config::default();
+    config.placement.engine_host = Some("rank-0".to_owned());
     let engine_config = crate::config::engine_config(&config).unwrap();
     let mut served = proto::config::EngineArgs::new(engine_config.clone());
     served.host = "rank-0".to_owned();
@@ -318,10 +316,8 @@ fn a_single_node_launch_renames_its_host_when_growing_to_several_nodes() {
     assert_eq!(placed[0].host, "10.0.0.1");
 
     // A launch already placed on a joined member host must not be rewritten to the leader.
-    let member_cfg = Config {
-        engine_host: Some("10.0.0.2".to_owned()),
-        ..Config::default()
-    };
+    let mut member_cfg = Config::default();
+    member_cfg.placement.engine_host = Some("10.0.0.2".to_owned());
     let mut on_member =
         proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
     rename_single_node_launch(&mut on_member, &hosts, "10.0.0.1");
@@ -333,11 +329,9 @@ fn a_single_node_launch_renames_its_host_when_growing_to_several_nodes() {
 
 #[test]
 fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
-    let member_cfg = Config {
-        hosts: vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()],
-        engine_host: Some("10.0.0.2".to_owned()),
-        ..Config::default()
-    };
+    let mut member_cfg = Config::default();
+    member_cfg.placement.hosts = vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()];
+    member_cfg.placement.engine_host = Some("10.0.0.2".to_owned());
     let served = proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
 
     // Serialized member host is preserved.
@@ -361,11 +355,9 @@ fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
 /// accepting pre-fix payloads that omitted the field (defaulting to `0`).
 #[test]
 fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
-    let config = Config {
-        model: Some("org/model".to_owned()),
-        hosts: vec!["10.0.0.2".to_owned()],
-        ..Config::default()
-    };
+    let mut config = Config::default();
+    config.checkpoint.model = Some("org/model".to_owned());
+    config.placement.hosts = vec!["10.0.0.2".to_owned()];
     let payload = SwitchoverPayload {
         format: FORMATS.newest(),
         deployment: "model".to_owned(),
@@ -483,8 +475,8 @@ fn a_checkpoint_with_configuration_this_image_lacks_reads_as_what_it_captured() 
 
     let printed = "model = \"m\"\nremoved = 1\n[admin_config]\nport = 7\nremoved = 2\n";
     let config = read_config(printed).unwrap();
-    assert_eq!(config.model.as_deref(), Some("m"));
-    assert_eq!(config.admin_config.port, 7);
+    assert_eq!(config.checkpoint.model.as_deref(), Some("m"));
+    assert_eq!(config.service.admin.port, 7);
     assert!(crate::config::parse(printed).is_err());
 }
 
@@ -543,10 +535,8 @@ async fn a_launch_after_an_exec_with_no_engine_takes_no_checkpointed_number() {
 async fn a_replica_whose_engine_was_lost_after_a_rollback_starts_in_the_image_that_serves() {
     let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
     let directory = tempfile::tempdir().unwrap();
-    let config = Config {
-        model: Some("m".to_owned()),
-        ..Config::default()
-    };
+    let mut config = Config::default();
+    config.checkpoint.model = Some("m".to_owned());
     let control = Arc::new(
         EngineControl::new(
             &directory.path().join("requests.sock"),

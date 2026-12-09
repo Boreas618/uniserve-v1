@@ -274,7 +274,7 @@ pub(crate) fn controller_options(
     let mut extra = BTreeMap::new();
     // The step options of an update, which a controller's answer during an epoch update's trial
     // steers it by (`crate::updates::steer`), and which otherwise change as any option does.
-    let update = &config.update_config;
+    let update = &config.service.update;
     let named = |value: serde_json::Value| value.as_str().map(str::to_owned);
     if let Some(in_flight) = serde_json::to_value(update.in_flight).ok().and_then(named) {
         extra.insert("update_config.in_flight".to_owned(), in_flight);
@@ -284,16 +284,23 @@ pub(crate) fn controller_options(
         extra.insert("trial.side".to_owned(), side.to_owned());
     }
     hlse::options::Options {
-        model: config.model.clone().unwrap_or_default(),
-        max_model_len: config.max_model_len.map_or(0, std::num::NonZeroU32::get),
-        max_num_batched_tokens: config.max_num_batched_tokens.map_or(0, |t| count(t.get())),
-        max_running_requests: count(config.max_running_requests.get()),
+        model: config.checkpoint.model.clone().unwrap_or_default(),
+        max_model_len: config
+            .checkpoint
+            .max_model_len
+            .map_or(0, std::num::NonZeroU32::get),
+        max_num_batched_tokens: config
+            .engine
+            .max_num_batched_tokens
+            .map_or(0, |t| count(t.get())),
+        max_running_requests: count(config.engine.max_running_requests.get()),
         chunked_prefill_size: config
-            .scheduler_config
+            .engine
+            .scheduler
             .chunked_prefill_size
             .map_or(u32::MAX, |s| count(s.get())),
-        tensor_parallel_size: count(config.tensor_parallel_size.get()),
-        data_parallel_size: count(config.data_parallel_size.get()),
+        tensor_parallel_size: count(config.placement.tensor_parallel_size.get()),
+        data_parallel_size: count(config.placement.data_parallel_size.get()),
         extra,
     }
 }
@@ -327,28 +334,32 @@ pub(crate) fn tuned_config(
     let mut next = config.clone();
 
     if proposed.model != read.model {
-        next.model = (!proposed.model.is_empty()).then(|| proposed.model.clone());
+        next.checkpoint.model = (!proposed.model.is_empty()).then(|| proposed.model.clone());
     }
     if proposed.max_model_len != read.max_model_len {
-        next.max_model_len = NonZeroU32::new(proposed.max_model_len);
+        next.checkpoint.max_model_len = NonZeroU32::new(proposed.max_model_len);
     }
     if proposed.max_num_batched_tokens != read.max_num_batched_tokens {
-        next.max_num_batched_tokens = NonZeroUsize::new(proposed.max_num_batched_tokens as usize);
+        next.engine.max_num_batched_tokens =
+            NonZeroUsize::new(proposed.max_num_batched_tokens as usize);
     }
     if proposed.max_running_requests != read.max_running_requests {
-        next.max_running_requests = stated("max_running_requests", proposed.max_running_requests)?;
+        next.engine.max_running_requests =
+            stated("max_running_requests", proposed.max_running_requests)?;
     }
     if proposed.chunked_prefill_size != read.chunked_prefill_size {
-        next.scheduler_config.chunked_prefill_size = match proposed.chunked_prefill_size {
+        next.engine.scheduler.chunked_prefill_size = match proposed.chunked_prefill_size {
             u32::MAX => None,
             size => Some(stated("chunked_prefill_size", size)?),
         };
     }
     if proposed.tensor_parallel_size != read.tensor_parallel_size {
-        next.tensor_parallel_size = stated("tensor_parallel_size", proposed.tensor_parallel_size)?;
+        next.placement.tensor_parallel_size =
+            stated("tensor_parallel_size", proposed.tensor_parallel_size)?;
     }
     if proposed.data_parallel_size != read.data_parallel_size {
-        next.data_parallel_size = stated("data_parallel_size", proposed.data_parallel_size)?;
+        next.placement.data_parallel_size =
+            stated("data_parallel_size", proposed.data_parallel_size)?;
     }
 
     fn named<T: serde::de::DeserializeOwned>(key: &str, value: &str) -> Result<T, String> {
@@ -372,10 +383,10 @@ pub(crate) fn tuned_config(
         }
         match (key.as_str(), value) {
             ("update_config.share", Some(value)) => {
-                next.update_config.share = number(key, value)?;
+                next.service.update.share = number(key, value)?;
             }
             ("update_config.in_flight", Some(value)) => {
-                next.update_config.in_flight = named(key, value)?;
+                next.service.update.in_flight = named(key, value)?;
             }
             _ => return Err(format!("`{key}` is not an option a controller sets")),
         }
@@ -706,7 +717,7 @@ mod tests {
 
         // A revision applied since the controller read the options changed the running bound.
         let mut serving = read_config.clone();
-        serving.max_running_requests = std::num::NonZeroUsize::new(64).unwrap();
+        serving.engine.max_running_requests = std::num::NonZeroUsize::new(64).unwrap();
 
         let mut proposed = read.clone();
         proposed.chunked_prefill_size = 512;
@@ -717,17 +728,20 @@ mod tests {
         let next = tuned_config(&serving, &read, &proposed).unwrap();
 
         assert_eq!(
-            next.scheduler_config.chunked_prefill_size,
+            next.engine.scheduler.chunked_prefill_size,
             std::num::NonZeroUsize::new(512)
         );
         assert_eq!(
-            next.max_num_batched_tokens,
+            next.engine.max_num_batched_tokens,
             std::num::NonZeroUsize::new(4096)
         );
-        assert!((next.update_config.share - 0.5).abs() < f64::EPSILON);
-        assert_eq!(next.max_running_requests.get(), 64);
-        assert_eq!(next.tensor_parallel_size, serving.tensor_parallel_size);
-        assert_eq!(next.model, serving.model);
+        assert!((next.service.update.share - 0.5).abs() < f64::EPSILON);
+        assert_eq!(next.engine.max_running_requests.get(), 64);
+        assert_eq!(
+            next.placement.tensor_parallel_size,
+            serving.placement.tensor_parallel_size
+        );
+        assert_eq!(next.checkpoint.model, serving.checkpoint.model);
 
         // The answer that changes nothing submits the serving configuration as it is.
         assert_eq!(tuned_config(&serving, &read, &read).unwrap(), serving);

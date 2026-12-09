@@ -10,7 +10,12 @@
 //!   `path(previous: Option<&T>, next: &T) -> Effect` decides it (`previous` is `None` when the
 //!   deployment starts from nothing);
 //! - `#[reload(fields)]`: the field is a structure that derives `Reload` itself, and each of its
-//!   fields declares its own effect, under the path `<field>.<inner field>`.
+//!   fields declares its own effect, under the path `<field>.<inner field>`;
+//! - `#[reload(flatten)]`: the field is a structure that derives `Reload` itself whose fields sit
+//!   at the parent's path (`<inner field>` without prefixing `<field>`).
+//! - Any non-flattened attribute may also state `rename = "<wire_name>"` (for example
+//!   `#[reload(step, rename = "server_config")]`) when the configuration path differs from the
+//!   Rust field name.
 //!
 //! The generated comparison names every field, so it never misses one, and its paths are the
 //! configuration's option paths (`scheduler_config.chunked_prefill_size`).
@@ -48,26 +53,48 @@ enum Declared {
     Fixed(Ident),
     /// A function of the previous and the next value.
     By(syn::Path),
-    /// The field's own fields declare theirs.
+    /// The field's own fields declare theirs, prefixed by this field's key.
     Fields,
+    /// The field's own fields declare theirs at the parent's path (no prefix).
+    Flatten,
+}
+
+/// Parsed `#[reload(...)]` attribute on a field: its reload mode and optional wire key override.
+struct FieldReload {
+    declared: Declared,
+    rename: Option<String>,
 }
 
 /// Reads the one `#[reload(...)]` attribute of `field`.
-fn declared(field: &syn::Field) -> syn::Result<Declared> {
+fn declared(field: &syn::Field) -> syn::Result<FieldReload> {
     let name = field.ident.as_ref();
     let mut found: Option<Declared> = None;
+    let mut rename: Option<String> = None;
+    let mut seen_attr = false;
     for attribute in field
         .attrs
         .iter()
         .filter(|one| one.path().is_ident("reload"))
     {
-        if found.is_some() {
+        if seen_attr {
             return Err(Error::new_spanned(
                 attribute,
                 "a field declares one effect: one `#[reload(...)]` attribute",
             ));
         }
+        seen_attr = true;
         attribute.parse_nested_meta(|meta| {
+            if meta.path.is_ident("rename") {
+                if rename.is_some() {
+                    return Err(meta.error("duplicate `rename` in `#[reload(...)]`"));
+                }
+                let literal: syn::LitStr = meta.value()?.parse()?;
+                rename = Some(literal.value());
+                return Ok(());
+            }
+            if found.is_some() {
+                return Err(meta.error("a field declares only one reload effect"));
+            }
             if meta.path.is_ident("by") {
                 found = Some(Declared::By(meta.value()?.parse()?));
                 return Ok(());
@@ -76,25 +103,36 @@ fn declared(field: &syn::Field) -> syn::Result<Declared> {
                 found = Some(Declared::Fields);
                 return Ok(());
             }
+            if meta.path.is_ident("flatten") {
+                found = Some(Declared::Flatten);
+                return Ok(());
+            }
             let effect = EFFECTS
                 .iter()
                 .find(|(word, _)| meta.path.is_ident(word))
                 .ok_or_else(|| {
                     meta.error(
                         "unknown effect: one of step, order, generation, program, epoch, daemon, \
-                         `by = function` or `fields`",
+                         `by = function`, `fields`, `flatten`, or `rename = \"...\"`",
                     )
                 })?;
             found = Some(Declared::Fixed(Ident::new(effect.1, meta.path.span())));
             Ok(())
         })?;
     }
-    found.ok_or_else(|| {
+    let declared = found.ok_or_else(|| {
         Error::new_spanned(
             name,
             "every field states how a change of it takes effect: add `#[reload(...)]`",
         )
-    })
+    })?;
+    if matches!(declared, Declared::Flatten) && rename.is_some() {
+        return Err(Error::new_spanned(
+            name,
+            "`#[reload(flatten)]` cannot be combined with `rename`",
+        ));
+    }
+    Ok(FieldReload { declared, rename })
 }
 
 fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
@@ -121,11 +159,12 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                 "a configuration field has a name",
             ));
         };
-        let key = ident.to_string();
+        let FieldReload { declared, rename } = declared(field)?;
+        let key = rename.unwrap_or_else(|| ident.to_string());
         let changed = quote! {
             previous.is_none_or(|previous| previous.#ident != next.#ident)
         };
-        match declared(field)? {
+        match declared {
             Declared::Fixed(effect) => {
                 compared.push(quote! {
                     if #changed {
@@ -165,6 +204,19 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
                         previous.map(|previous| &previous.#ident),
                         &next.#ident,
                         &::proto::reload::join(path, #key),
+                        changes,
+                    );
+                });
+                taken.push(quote! {
+                    ::proto::reload::Reload::take(&mut self.#ident, &next.#ident, effect);
+                });
+            }
+            Declared::Flatten => {
+                compared.push(quote! {
+                    ::proto::reload::Reload::reload(
+                        previous.map(|previous| &previous.#ident),
+                        &next.#ident,
+                        path,
                         changes,
                     );
                 });

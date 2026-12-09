@@ -110,7 +110,7 @@ impl Package {
             .context("finding the user's cache directory")?
             .join("hlse/sources");
         let (package, source_files) = Self::read_in_with_source(&cache, address)?;
-        if let Some(module) = &package.config.package {
+        if let Some(module) = &package.config.engine.package {
             service::logging::timed("keep", || {
                 copy::keep_source(&module.digest, &package.source.directory, source_files)
             })
@@ -195,7 +195,7 @@ impl Package {
         let mut package = Self::from_files(files, source)?;
         // A package read from its directory is served with the built-in packages of this
         // executable's sysroot as they are now; a revision restores the ones it recorded.
-        package.config.builtins = Some(builtins?);
+        package.config.engine.builtins = Some(builtins?);
         Ok((package, source_files))
     }
 
@@ -254,7 +254,7 @@ impl Package {
             .get("dependencies")
             .and_then(toml::Value::as_table)
             .is_some_and(|dependencies| dependencies.contains_key(INTERFACE));
-        config.package = (source.module || direct).then(|| proto::config::Package {
+        config.engine.package = (source.module || direct).then(|| proto::config::Package {
             directory: source.directory.to_string_lossy().into_owned(),
             digest: source.digest.clone(),
             kernels: source.kernels.clone(),
@@ -286,8 +286,8 @@ impl Package {
             module: false,
         };
         let mut package = Self::from_files(files, source)?;
-        package.config.package = config.package;
-        package.config.builtins = match config.builtins {
+        package.config.engine.package = config.engine.package;
+        package.config.engine.builtins = match config.engine.builtins {
             Some(builtins) => Some(builtins),
             None => Some(builder::package::builtins(
                 builder::sysroot::locate()?.path(),
@@ -334,10 +334,18 @@ pub fn with_config(package: &Package, config: Config) -> anyhow::Result<Package>
             .into_bytes(),
     );
     let mut updated = Package::from_files(files, package.source.clone())?;
-    updated.config.package.clone_from(&package.config.package);
+    updated
+        .config
+        .engine
+        .package
+        .clone_from(&package.config.engine.package);
     // The built-in packages are no option of the manifest: the revision's own are kept, or the
     // change would replace them with none.
-    updated.config.builtins.clone_from(&package.config.builtins);
+    updated
+        .config
+        .engine
+        .builtins
+        .clone_from(&package.config.engine.builtins);
     Ok(updated)
 }
 
@@ -371,8 +379,8 @@ pub fn same(left: &Package, right: &Package) -> bool {
 /// Fails when the configuration has no TOML form.
 pub fn text(package: &Package) -> anyhow::Result<String> {
     let mut config = package.config.clone();
-    config.package = None;
-    config.builtins = None;
+    config.engine.package = None;
+    config.engine.builtins = None;
     crate::config::printed(&config)
 }
 
@@ -412,8 +420,8 @@ fn manifest(name: &str, config: &Config) -> anyhow::Result<String> {
 /// `config`'s non-default options as a TOML table, without the modules the base sets.
 fn options_table(config: &Config) -> anyhow::Result<toml::Table> {
     let mut config = config.clone();
-    config.package = None;
-    config.builtins = None;
+    config.engine.package = None;
+    config.engine.builtins = None;
     crate::config::printed(&config)?
         .parse::<toml::Table>()
         .context("reading the printed options")
@@ -639,10 +647,13 @@ mod tests {
 
         let package = Package::read(&directory.path().to_string_lossy()).unwrap();
         assert_eq!(package.name, "qwen3");
-        assert_eq!(package.config.model.as_deref(), Some("Qwen/Qwen3-8B"));
+        assert_eq!(
+            package.config.checkpoint.model.as_deref(),
+            Some("Qwen/Qwen3-8B")
+        );
         assert!(package.stated.contains("model"));
         assert!(!package.stated.contains("max_running_requests"));
-        assert_eq!(package.config.package, None);
+        assert_eq!(package.config.engine.package, None);
         assert_eq!(package.source.digest.len(), 64);
         assert!(package.files.contains_key(Path::new("src/main.rs")));
     }
@@ -945,7 +956,10 @@ mod tests {
         let address = directory.path().to_string_lossy().into_owned();
         write(512, "");
         let served = Package::read(&address).unwrap();
-        assert!(served.config.package.is_some(), "the package has a module");
+        assert!(
+            served.config.engine.package.is_some(),
+            "the package has a module"
+        );
 
         write(1024, "");
         let switched = Package::read(&address).unwrap();
@@ -994,7 +1008,7 @@ mod tests {
         let address = directory.path().to_string_lossy().into_owned();
         write_package(directory.path(), "d", "model = \"m\"", &[]);
         let bare = Package::read(&address).unwrap();
-        assert_eq!(bare.config.package, None);
+        assert_eq!(bare.config.engine.package, None);
 
         write_package(
             directory.path(),
@@ -1008,6 +1022,7 @@ mod tests {
         let probed = Package::read(&address).unwrap();
         let module = probed
             .config
+            .engine
             .package
             .as_ref()
             .expect("a package registering a package of the interface crate has a module");
@@ -1049,9 +1064,9 @@ mod tests {
         };
         let direct =
             Package::from_files(manifest("hlse = { path = \"/e\" }\n"), source.clone()).unwrap();
-        assert_eq!(direct.config.package.unwrap().digest, "00");
+        assert_eq!(direct.config.engine.package.unwrap().digest, "00");
         let other = Package::from_files(manifest("probe = { path = \"/p\" }\n"), source).unwrap();
-        assert_eq!(other.config.package, None);
+        assert_eq!(other.config.engine.package, None);
     }
 
     /// `peek_local_name` reads `[package].name` for local directories while deferring git
@@ -1076,12 +1091,15 @@ mod tests {
         let package = Package::read(&directory.path().to_string_lossy()).unwrap();
 
         let mut config = package.config.clone();
-        config.max_running_requests = std::num::NonZeroUsize::new(7).unwrap();
+        config.engine.max_running_requests = std::num::NonZeroUsize::new(7).unwrap();
         let changed = with_config(&package, config).unwrap();
-        assert_eq!(changed.config.max_running_requests.get(), 7);
+        assert_eq!(changed.config.engine.max_running_requests.get(), 7);
         assert_eq!(changed.source, package.source);
-        assert!(package.config.builtins.is_some());
-        assert_eq!(changed.config.builtins, package.config.builtins);
+        assert!(package.config.engine.builtins.is_some());
+        assert_eq!(
+            changed.config.engine.builtins,
+            package.config.engine.builtins
+        );
         assert_eq!(
             changed.files.get(Path::new("src/main.rs")),
             package.files.get(Path::new("src/main.rs"))
@@ -1090,8 +1108,9 @@ mod tests {
             Package::from_files(changed.files.clone(), changed.source.clone()).unwrap();
         read_back
             .config
+            .engine
             .builtins
-            .clone_from(&changed.config.builtins);
+            .clone_from(&changed.config.engine.builtins);
         assert_eq!(read_back, changed);
     }
 

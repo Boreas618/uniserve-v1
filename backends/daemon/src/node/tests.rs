@@ -96,7 +96,7 @@ async fn a_node_refuses_invalid_or_mismatched_package_submissions() {
     }
 
     let mut invalid = config.clone();
-    invalid.mem_fraction_static = 2.0;
+    invalid.engine.mem_fraction_static = 2.0;
     let crates = tempfile::tempdir().unwrap();
     for (name, options) in [("sim", &invalid), ("other", &config)] {
         let directory = crates.path().join(name);
@@ -372,11 +372,9 @@ async fn a_response_delivered_elsewhere_goes_to_a_dialed_connection() {
             completion_tokens: 1,
         }]
     });
-    let mut config = Config {
-        model: Some(SERVED_MODEL.to_owned()),
-        ..Config::default()
-    };
-    config.server_config.egress = vec![home_address.clone()];
+    let mut config = Config::default();
+    config.checkpoint.model = Some(SERVED_MODEL.to_owned());
+    config.service.server.egress = vec![home_address.clone()];
     let leader = Arc::new(crate::test_support::leader_serving(
         config,
         crate::config::ModelKind::Chat,
@@ -444,11 +442,9 @@ async fn a_stream_waiting_for_its_next_event_is_kept_alive() {
             logprob: None,
         }]
     });
-    let mut config = Config {
-        model: Some(SERVED_MODEL.to_owned()),
-        ..Config::default()
-    };
-    config.server_config.stream_keep_alive = Duration::from_millis(50);
+    let mut config = Config::default();
+    config.checkpoint.model = Some(SERVED_MODEL.to_owned());
+    config.service.server.stream_keep_alive = Duration::from_millis(50);
     let leader = Arc::new(crate::test_support::leader_serving(
         config,
         crate::config::ModelKind::Chat,
@@ -486,10 +482,8 @@ async fn a_request_s_spans_and_event_name_its_trace_id() {
             completion_tokens: 1,
         }]
     });
-    let config = Config {
-        model: Some(SERVED_MODEL.to_owned()),
-        ..Config::default()
-    };
+    let mut config = Config::default();
+    config.checkpoint.model = Some(SERVED_MODEL.to_owned());
     let leader = Arc::new(crate::test_support::leader_serving(
         config,
         crate::config::ModelKind::Chat,
@@ -605,11 +599,9 @@ async fn a_peer_that_speaks_on_a_delivered_response_cancels_its_request() {
             logprob: None,
         }]
     });
-    let mut config = Config {
-        model: Some(SERVED_MODEL.to_owned()),
-        ..Config::default()
-    };
-    config.server_config.egress = vec![home_address.clone()];
+    let mut config = Config::default();
+    config.checkpoint.model = Some(SERVED_MODEL.to_owned());
+    config.service.server.egress = vec![home_address.clone()];
     let leader = Arc::new(crate::test_support::leader_serving(
         config,
         crate::config::ModelKind::Chat,
@@ -682,10 +674,8 @@ async fn a_client_that_closes_its_connection_cancels_its_silent_request() {
     for request in [crate::test_support::COMPUTE, crate::test_support::STREAM] {
         // The request computes and sends nothing.
         let (client, engine) = scripted_client(1, |_| Vec::new());
-        let config = Config {
-            model: Some(SERVED_MODEL.to_owned()),
-            ..Config::default()
-        };
+        let mut config = Config::default();
+        config.checkpoint.model = Some(SERVED_MODEL.to_owned());
         let leader = Arc::new(crate::test_support::leader_serving(
             config,
             crate::config::ModelKind::Chat,
@@ -976,21 +966,10 @@ async fn video_jobs_are_created_retrieved_downloaded_and_cancelled_over_http() {
         ]
     });
     // A video deployment whose records hold one job at once.
-    let options = Config {
-        model: Some(SERVED_MODEL.to_owned()),
-        video_config: proto::config::VideoConfig {
-            max_seconds: Some(5.0),
-            ..proto::config::VideoConfig::default()
-        },
-        server_config: proto::config::ServerConfig {
-            video_jobs: proto::config::VideoJobs {
-                max_jobs: 1,
-                ..proto::config::VideoJobs::default()
-            },
-            ..proto::config::ServerConfig::default()
-        },
-        ..Config::default()
-    };
+    let mut options = Config::default();
+    options.checkpoint.model = Some(SERVED_MODEL.to_owned());
+    options.checkpoint.video.max_seconds = Some(5.0);
+    options.service.server.video_jobs.max_jobs = 1;
     let leader = Arc::new(leader_serving(
         options,
         crate::config::ModelKind::Video,
@@ -1129,15 +1108,13 @@ async fn serving_the_committed_package_again_starts_a_replica_that_serves_no_eng
         r#"{"architectures": ["Qwen3ForCausalLM"]}"#,
     )
     .unwrap();
-    let mut config = Config {
-        model: Some(checkpoint.path().to_string_lossy().into_owned()),
-        ..Config::default()
-    };
+    let mut config = Config::default();
+    config.checkpoint.model = Some(checkpoint.path().to_string_lossy().into_owned());
     // The stated device places the recovery's rank where the options say, so the test's process
     // socket is asked for no description.
-    config.device_config.devices = vec![0];
+    config.placement.device.devices = vec![0];
     // The submission's connection is a request in flight that the node's drain waits for.
-    config.server_config.shutdown_timeout = Duration::from_secs(1);
+    config.service.server.shutdown_timeout = Duration::from_secs(1);
 
     // The replica the leader adopts launched engines 1 to 5 and serves none now.
     let directory = tempfile::tempdir().unwrap();

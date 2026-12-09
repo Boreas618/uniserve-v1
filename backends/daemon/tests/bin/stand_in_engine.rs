@@ -24,9 +24,11 @@
 //!   testing same-build EpochSlot multiplexing, per-slot stop, last-slot exit race, and sticky
 //!   fault crash recovery.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashSet;
 use std::io::{Read as _, Seek as _, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use anyhow::Context as _;
@@ -51,9 +53,8 @@ fn descriptor(arguments: &[String], name: &str) -> anyhow::Result<RawFd> {
 
 /// Takes the inherited descriptor `descriptor`.
 fn inherited(descriptor: RawFd) -> OwnedFd {
-    // SAFETY: the node that started this process passed the descriptor for this option, and
-    // nothing else in the process owns it.
-    unsafe { OwnedFd::from_raw_fd(descriptor) }
+    service::take_inherited_fd(descriptor)
+        .unwrap_or_else(|error| panic!("taking inherited descriptor {descriptor}: {error}"))
 }
 
 fn main() -> anyhow::Result<()> {

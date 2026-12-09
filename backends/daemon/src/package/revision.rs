@@ -395,7 +395,7 @@ impl Revisions {
             .with_context(|| format!("revision {number} records no built-in package snapshot"))?;
         let mut package = Package::from_files(files, source)
             .with_context(|| format!("reading revision {number}'s package"))?;
-        package.config.builtins = Some(builtins);
+        package.config.engine.builtins = Some(builtins);
         Ok((package, record))
     }
 
@@ -420,7 +420,7 @@ impl Revisions {
             self.serve_with(number, &builtins)?;
             record.builtins = Some(builtins.clone());
         }
-        package.config.builtins = Some(builtins);
+        package.config.engine.builtins = Some(builtins);
         Ok((package, record))
     }
 
@@ -455,11 +455,11 @@ impl Revisions {
             .context("reading the revision's configuration")?;
         let record = Record {
             revision: number,
-            time: humantime::format_rfc3339_millis(SystemTime::now()).to_string(),
+            time: format_rfc3339_millis(SystemTime::now()),
             submitter: submitter.to_owned(),
             source: package.source.clone(),
             checkpoints: checkpoints.clone(),
-            builtins: package.config.builtins.clone(),
+            builtins: package.config.engine.builtins.clone(),
             hlse: super::hlse_version(),
             effect: if image {
                 Some(Effect::Daemon)
@@ -1029,6 +1029,35 @@ fn copied_files(directory: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> 
     Ok(files)
 }
 
+/// Formats a [`SystemTime`] as an RFC 3339 UTC timestamp with millisecond precision
+/// (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+fn format_rfc3339_millis(timestamp: SystemTime) -> String {
+    let since_epoch = timestamp
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = since_epoch.as_secs();
+    let millis = since_epoch.subsec_millis();
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days conversion from Unix epoch (1970-01-01 = day 0).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,7 +1136,7 @@ mod tests {
             digest: "1111111111111111".to_owned(),
             kernels: proto::config::Kernels::new(),
         };
-        first.config.builtins = Some(recorded.clone());
+        first.config.engine.builtins = Some(recorded.clone());
         let one = revisions
             .begin(
                 &first,
@@ -1121,7 +1150,7 @@ mod tests {
         revisions.converged(one, 0.1, false).unwrap();
 
         let (loaded, record) = revisions.load(one).unwrap();
-        assert_eq!(loaded.config.builtins.as_ref(), Some(&recorded));
+        assert_eq!(loaded.config.engine.builtins.as_ref(), Some(&recorded));
         assert_eq!(record.builtins.as_ref(), Some(&recorded));
     }
 
@@ -1169,7 +1198,7 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let revisions = Revisions::open(state.path().join("qwen3")).unwrap();
         let mut first = package("model = \"m\"\n");
-        first.config.package = Some(proto::config::Package {
+        first.config.engine.package = Some(proto::config::Package {
             directory: "/srv/qwen3".to_owned(),
             digest: "1111111111111111".to_owned(),
             kernels: proto::config::Kernels::new(),
@@ -1187,12 +1216,12 @@ mod tests {
         revisions.converged(one, 0.1, false).unwrap();
 
         let mut second = first.clone();
-        second.config.package = Some(proto::config::Package {
+        second.config.engine.package = Some(proto::config::Package {
             directory: "/srv/qwen3".to_owned(),
             digest: "2222222222222222".to_owned(),
             kernels: proto::config::Kernels::new(),
         });
-        second.config.builtins = Some(proto::config::Package {
+        second.config.engine.builtins = Some(proto::config::Package {
             directory: "/srv/hlse/packages/builtins".to_owned(),
             digest: "3333333333333333".to_owned(),
             kernels: proto::config::Kernels::new(),
@@ -1441,10 +1470,25 @@ mod tests {
             })
         );
         let (loaded, _) = new.load(r2).unwrap();
-        assert_eq!(loaded.config.hosts, vec!["b".to_owned()]);
+        assert_eq!(loaded.config.placement.hosts, vec!["b".to_owned()]);
 
         // Old leader removes its state directory completely (`OldEmpty`).
         old.remove_all().unwrap();
         assert!(!old.root().exists());
+    }
+
+    #[test]
+    fn format_rfc3339_millis_matches_utc_calendar_dates() {
+        use std::time::Duration;
+
+        assert_eq!(
+            format_rfc3339_millis(SystemTime::UNIX_EPOCH),
+            "1970-01-01T00:00:00.000Z"
+        );
+        // 2024-02-29T23:59:59.456Z (leap day): 19782 days since 1970-01-01.
+        let leap = SystemTime::UNIX_EPOCH
+            + Duration::from_secs(19_782 * 86_400 + 86_399)
+            + Duration::from_millis(456);
+        assert_eq!(format_rfc3339_millis(leap), "2024-02-29T23:59:59.456Z");
     }
 }

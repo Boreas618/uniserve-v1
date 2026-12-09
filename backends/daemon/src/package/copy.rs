@@ -53,7 +53,7 @@ pub(super) fn keep_source(
 ///
 /// The package's directory changed since it was read, or the copy cannot be written.
 pub fn keep(package: &Package) -> anyhow::Result<()> {
-    let Some(module) = &package.config.package else {
+    let Some(module) = &package.config.engine.package else {
         return Ok(());
     };
     if held(&module.digest, &package.source.directory)? {

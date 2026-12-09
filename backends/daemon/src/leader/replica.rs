@@ -309,14 +309,14 @@ impl Replica {
             ordinal,
             migrator: Migrator::new(
                 Arc::clone(&hold),
-                options.migration_config.max_migrations,
+                options.service.migration.max_migrations,
                 Some(routes),
             )
             .with_wal_and_replay(
                 Arc::clone(&wal),
                 replay_buffer,
-                options.kv_cache_config.block_tokens(),
-                options.kv_cache_config.checkpoint_interval.get(),
+                options.engine.kv_cache.block_tokens(),
+                options.engine.kv_cache.checkpoint_interval.get(),
             ),
             hold: Arc::clone(&hold),
             control: std::sync::OnceLock::new(),
@@ -458,12 +458,12 @@ impl Replica {
 
     /// Lightweight snapshot of this replica's [`crate::config::ServerConfig`].
     pub(crate) fn server_config(&self) -> crate::config::ServerConfig {
-        service::lock(&self.serving).1.server_config.clone()
+        service::lock(&self.serving).1.service.server.clone()
     }
 
     /// The replica's condition media policy (`media_config`).
     pub(crate) fn media_config(&self) -> crate::config::MediaConfig {
-        service::lock(&self.serving).1.media_config.clone()
+        service::lock(&self.serving).1.checkpoint.media.clone()
     }
 
     /// Replaces the replica's configuration snapshot.
@@ -544,7 +544,11 @@ impl Replica {
 
     /// Span window configured on this replica.
     pub(super) fn span_window(&self) -> Duration {
-        service::lock(&self.serving).1.profiling_config.span_window
+        service::lock(&self.serving)
+            .1
+            .diagnostics
+            .profiling
+            .span_window
     }
 
     /// Closes the replica's request socket to prevent orphaned dials.
@@ -983,8 +987,8 @@ impl Replica {
         let (wanted, storage) = {
             let serving = service::lock(&self.serving);
             (
-                serving.1.worker_config.standby,
-                serving.1.worker_config.standby_storage,
+                serving.1.engine.worker.standby,
+                serving.1.engine.worker.standby_storage,
             )
         };
         if !wanted {

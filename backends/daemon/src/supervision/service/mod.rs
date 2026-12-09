@@ -1514,10 +1514,12 @@ pub(crate) fn serve_member(
                     };
                     match super::join_endpoint(
                         &endpoint,
-                        local.claims.deployment(),
-                        redirect.node_rank,
-                        local.supervisor.host(),
-                        address,
+                        super::JoinPeer {
+                            deployment: local.claims.deployment(),
+                            node_rank: redirect.node_rank,
+                            host: local.supervisor.host(),
+                            reached_at: address,
+                        },
                         super::JOIN_TIMEOUT,
                         local.supervisor.window(),
                         stop,

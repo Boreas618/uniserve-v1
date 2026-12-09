@@ -904,34 +904,26 @@ fn scripted_units(
 
 /// Builds a [`Leader`] over `clients` serving `model_name`.
 pub(crate) fn leader_over(model_name: String, clients: Vec<Arc<EngineClient>>) -> Leader {
-    leader_serving(
-        Config {
-            model: Some(model_name),
-            ..Config::default()
-        },
-        crate::config::ModelKind::Chat,
-        clients,
-    )
+    let mut config = Config::default();
+    config.checkpoint.model = Some(model_name);
+    leader_serving(config, crate::config::ModelKind::Chat, clients)
 }
 
 /// Builds a [`Leader`] over `clients` serving the deployment `options` states, of a model of
 /// `kind` (the kind its checkpoint's format serves), under [`SERVED_MODEL`] and logging nothing.
 pub(crate) fn leader_serving(
-    options: Config,
+    mut options: Config,
     kind: crate::config::ModelKind,
     clients: Vec<Arc<EngineClient>>,
 ) -> Leader {
-    let options = Config {
-        served_model_name: Some(SERVED_MODEL.to_owned()),
-        logging_config: LoggingConfig {
-            log_requests: false,
-            log_stats: false,
-            ..LoggingConfig::default()
-        },
-        ..options
+    options.checkpoint.served_model_name = Some(SERVED_MODEL.to_owned());
+    options.service.logging = LoggingConfig {
+        log_requests: false,
+        log_stats: false,
+        ..LoggingConfig::default()
     };
     let observer = std::sync::Arc::new(crate::updates::observe::Observer::new(
-        crate::updates::observe::span(&options.update_config),
+        crate::updates::observe::span(&options.service.update),
     ));
     let (updater, epochs) = test_updater_with_epochs();
     Leader::new_optional(

@@ -371,10 +371,25 @@ struct MemberCheckpoint {
 }
 
 /// What a leader daemon checkpoints for its successor at its boundary, beside the descriptors
-/// indexed in the boundary's [`FdTable`]. The configuration it serves with is the proposal's
-/// ([`LeaderProposal`]), which the successor read before.
+/// indexed in the boundary's [`FdTable`], grouped into five ownership sections. The configuration
+/// it serves with is the proposal's ([`LeaderProposal`]), which the successor read before.
 #[derive(Debug, Serialize, Deserialize)]
 struct LeaderCheckpoint {
+    /// Deployment identity, runtime paths, stated options, and negotiated protocol versions.
+    identity: DeploymentIdentity,
+    /// Serving engine replicas, adapters, epoch high-water mark, launch history, and pause state.
+    serving: ServingState,
+    /// Supervised process table, descriptor slots, and previous-image rollback state.
+    supervision: SupervisionState,
+    /// Client/admin/command listeners, OS connections, active streams, and retained job records.
+    ingress: IngressState,
+    /// Pending revision convergence or deferred submission carried across the exec boundary.
+    pending: PendingUpdate,
+}
+
+/// Deployment identity, runtime paths, and agreed interface versions at the checkpoint boundary.
+#[derive(Debug, Serialize, Deserialize)]
+struct DeploymentIdentity {
     stated: Vec<String>,
     api_key: Option<String>,
     processes: String,
@@ -386,27 +401,30 @@ struct LeaderCheckpoint {
     spoken: Vec<u32>,
     /// The version of the storage protocol the node's claim agreed on at the boundary.
     storage: Option<u32>,
+}
+
+/// Engine control links, replicas, adapters, and epoch tracking state carried across succession.
+#[derive(Debug, Serialize, Deserialize)]
+struct ServingState {
     requests: service::ListenerSnapshot,
     replicas: Vec<ReplicaSnapshot>,
     adapters: std::collections::BTreeMap<String, Adapter>,
+    admissions_paused: bool,
+    /// Monotonic high-water mark of every epoch number issued or observed by this deployment,
+    /// so rolled-back/discarded epoch numbers are never reused.
+    highest_epoch: u64,
+    /// Every launch the leader's updater knows ([`Updater::launch_records`]), so the successor's
+    /// retention of a closed epoch still proves the engines this daemon saw end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    launches: Vec<LaunchRecord>,
+}
+
+/// Node supervision snapshot and predecessor-image rollback metadata carried across succession.
+#[derive(Debug, Serialize, Deserialize)]
+struct SupervisionState {
     service: ServiceSnapshot,
     /// Outer [`FdTable`] slot indices belonging to `service`'s inner [`FdTable`].
     service_fds: Vec<usize>,
-    listener: ListenerSnapshot,
-    admin: ListenerSnapshot,
-    command: ListenerSnapshot,
-    commanded: Option<usize>,
-    connections: ConnectionsSnapshot,
-    streams: Vec<StreamSnapshot>,
-    /// The leader's job records, in creation order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    jobs: Vec<JobSnapshot>,
-    then: Option<Change>,
-    /// The submission the successor reads and applies ([`Next::Apply`]); a checkpoint that states
-    /// none carries a revision this daemon began, in `then`, or nothing to converge.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    submitted: Option<Submitted>,
-    admissions_paused: bool,
     previous: Option<usize>,
     /// What the environment of this daemon's image states of the sysroot, which a successor of
     /// that image again restores.
@@ -416,13 +434,42 @@ struct LeaderCheckpoint {
     /// the resumed leader supervisor matches adopted old-epoch relaunches to that image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_build: Option<String>,
-    /// Monotonic high-water mark of every epoch number issued or observed by this deployment,
-    /// so rolled-back/discarded epoch numbers are never reused.
-    highest_epoch: u64,
-    /// Every launch the leader's updater knows ([`Updater::launch_records`]), so the successor's
-    /// retention of a closed epoch still proves the engines this daemon saw end.
+}
+
+/// Client/admin/command listeners, live OS connections, active streams, and retained job records.
+#[derive(Debug, Serialize, Deserialize)]
+struct IngressState {
+    listener: ListenerSnapshot,
+    admin: ListenerSnapshot,
+    command: ListenerSnapshot,
+    commanded: Option<usize>,
+    connections: ConnectionsSnapshot,
+    streams: Vec<StreamSnapshot>,
+    /// The leader's job records, in creation order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    launches: Vec<LaunchRecord>,
+    jobs: Vec<JobSnapshot>,
+}
+
+/// Revision convergence or deferred package submission carried into the successor image.
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingUpdate {
+    then: Option<Change>,
+    /// The submission the successor reads and applies ([`Next::Apply`]); a checkpoint that states
+    /// none carries a revision this daemon began, in `then`, or nothing to converge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    submitted: Option<Submitted>,
+}
+
+impl PendingUpdate {
+    /// Resolves what the successor does once resumed: apply a deferred package submission,
+    /// converge an in-flight revision, or serve as handed over.
+    fn into_next(self) -> Next {
+        match (self.then, self.submitted) {
+            (_, Some(submitted)) => Next::Apply(submitted),
+            (Some(change), None) => Next::Converge(change),
+            (None, None) => Next::Serve,
+        }
+    }
 }
 
 /// One job record as a boundary checkpoints it ([`crate::leader::jobs::SavedJob`]): the record,
@@ -739,34 +786,41 @@ pub(crate) async fn exec(
         None => (None, None, None),
     };
     let checkpoint = LeaderCheckpoint {
-        stated: stated.paths(),
-        api_key: options.server_config.api_key.clone(),
-        processes,
-        instance,
-        deployment,
-        versions: proto::ENGINE_INTERFACE,
-        spoken: spoken_versions(&daemon, &engines),
-        storage: storage_version(&daemon),
-        requests,
-        replicas,
-        adapters: leader.adapters_snapshot(),
-        service,
-        service_fds,
-        listener: client_listener,
-        admin: admin_listener,
-        command: command_listener,
-        commanded,
-        connections: connections_snapshot,
-        streams,
-        jobs,
-        then,
-        submitted,
-        admissions_paused: leader.paused(),
-        previous,
-        sysroot: Some(previous_sysroot.unwrap_or(own_sysroot)),
-        previous_build,
-        highest_epoch: leader.epochs().highest_epoch(),
-        launches: leader.updater().launch_records(),
+        identity: DeploymentIdentity {
+            stated: stated.paths(),
+            api_key: options.service.server.api_key.clone(),
+            processes,
+            instance,
+            deployment,
+            versions: proto::ENGINE_INTERFACE,
+            spoken: spoken_versions(&daemon, &engines),
+            storage: storage_version(&daemon),
+        },
+        serving: ServingState {
+            requests,
+            replicas,
+            adapters: leader.adapters_snapshot(),
+            admissions_paused: leader.paused(),
+            highest_epoch: leader.epochs().highest_epoch(),
+            launches: leader.updater().launch_records(),
+        },
+        supervision: SupervisionState {
+            service,
+            service_fds,
+            previous,
+            sysroot: Some(previous_sysroot.unwrap_or(own_sysroot)),
+            previous_build,
+        },
+        ingress: IngressState {
+            listener: client_listener,
+            admin: admin_listener,
+            command: command_listener,
+            commanded,
+            connections: connections_snapshot,
+            streams,
+            jobs,
+        },
+        pending: PendingUpdate { then, submitted },
     };
     // The engines dial the request socket again once the successor goes on; the dial waits in
     // its backlog until the successor accepts it.
@@ -891,9 +945,13 @@ fn take_back(
     storage: Option<storage_server::Storage>,
 ) {
     let LeaderCheckpoint {
-        service,
-        service_fds,
-        replicas,
+        supervision:
+            SupervisionState {
+                service,
+                service_fds,
+                ..
+            },
+        serving: ServingState { replicas, .. },
         ..
     } = checkpoint;
     give_back_controls(fds, &replicas, controlled);
@@ -1590,9 +1648,9 @@ fn accepts_boundary(
     checkpoint: &LeaderCheckpoint,
     proposal: &LeaderProposal,
 ) -> anyhow::Result<()> {
-    speaks_spoken(&checkpoint.spoken)?;
-    speaks_storage(checkpoint.storage)?;
-    for (index, replica) in checkpoint.replicas.iter().enumerate() {
+    speaks_spoken(&checkpoint.identity.spoken)?;
+    speaks_storage(checkpoint.identity.storage)?;
+    for (index, replica) in checkpoint.serving.replicas.iter().enumerate() {
         if !proposal.replicas.contains(&replica.config) {
             resolves(index, &replica.config, &read_config(&proposal.config)?)?;
         }
@@ -1600,14 +1658,132 @@ fn accepts_boundary(
     Ok(())
 }
 
+/// Restored ingress listeners, active command descriptor, connections, streams, and job records
+/// produced from [`IngressState`].
+struct RestoredIngress {
+    listener: Listener,
+    admin: Listener,
+    command: crate::connections::command::Listener,
+    commanded: Option<OwnedFd>,
+    connections: ConnectionsSnapshot,
+    streams: Vec<StreamSnapshot>,
+    jobs: Vec<crate::leader::jobs::SavedJob>,
+}
+
+/// Supervision service snapshot, descriptor slots, and optional rollback images restored from
+/// [`SupervisionState`].
+struct RestoredSupervision {
+    service: ServiceSnapshot,
+    service_fds: Vec<usize>,
+    previous: Option<Previous>,
+    supervisor_previous: Option<supervision::PreviousImage>,
+}
+
+/// Restores the previous daemon image held for rollback (and its duplicate for supervision) when
+/// the resumed leader is converging or applying a change, returning the supervision service
+/// snapshot and descriptor slot indices alongside it.
+fn restore_previous_image(
+    supervision: SupervisionState,
+    replicas: &[ReplicaSnapshot],
+    versions: service::Versions,
+    next: &Next,
+    window: &supervision::VersionWindow,
+    fds: &mut FdTable,
+) -> anyhow::Result<RestoredSupervision> {
+    let SupervisionState {
+        service,
+        service_fds,
+        previous: previous_slot,
+        sysroot,
+        previous_build,
+    } = supervision;
+    // An older daemon image that predates `previous_build` still records each replica's engine
+    // build in `served.engine_config.executable`; infer the previous build from adopted replicas
+    // when omitted so the supervisor strictly matches old-epoch restarts to the previous image.
+    let current_build = builder::sysroot::engine_build();
+    let previous_build =
+        previous_build.or_else(|| inferred_previous_build(replicas, &current_build));
+    // The image whose daemon passed the deployment on is held while a change it was passed on
+    // for may still roll back to it; one passed on to serve is not.
+    let previous = previous_slot
+        .map(|slot| fds.take(slot))
+        .transpose()?
+        .and_then(|image| {
+            (*next != Next::Serve)
+                .then(|| Previous::new(image, sysroot, previous_build, versions, window))
+        });
+    let supervisor_previous = previous
+        .as_ref()
+        .map(Previous::clone_backup)
+        .transpose()
+        .context("duplicating the previous leader executable for supervision")?;
+    Ok(RestoredSupervision {
+        service,
+        service_fds,
+        previous,
+        supervisor_previous,
+    })
+}
+
+/// Restores the client, admin, and command listeners, active command descriptor, and retained jobs
+/// from [`IngressState`].
+fn restore_ingress_handles(
+    ingress: IngressState,
+    deployment: &str,
+    moved: Option<Listener>,
+    fds: &mut FdTable,
+) -> anyhow::Result<RestoredIngress> {
+    let IngressState {
+        listener,
+        admin,
+        command,
+        commanded,
+        connections,
+        streams,
+        jobs,
+    } = ingress;
+    let jobs = restore_jobs(jobs, fds)?;
+    let listener = restore_client_listener(listener, moved, fds)?;
+    let admin = Listener::restore(admin, fds, &()).context("restoring the admin socket")?;
+    let command = crate::connections::command::Listener::restore(command, fds, deployment)
+        .context("restoring the command's socket")?;
+    let commanded = commanded.map(|slot| fds.take(slot)).transpose()?;
+    Ok(RestoredIngress {
+        listener,
+        admin,
+        command,
+        commanded,
+        connections,
+        streams,
+        jobs,
+    })
+}
+
+/// Extracts the highest known epoch across the checkpointed watermark and the storage server
+/// ledger for `deployment`.
+fn resolve_storage_and_epoch(
+    storage: Option<(storage_server::Storage, Vec<(String, u64)>)>,
+    deployment: &str,
+    highest_epoch: u64,
+) -> (Option<storage_server::Storage>, u64) {
+    match storage {
+        Some((storage, highest)) => {
+            let storage_highest = highest
+                .into_iter()
+                .filter(|(named, _)| named == deployment)
+                .map(|(_, epoch)| epoch)
+                .max()
+                .unwrap_or(0);
+            (Some(storage), highest_epoch.max(storage_highest))
+        }
+        None => (None, highest_epoch),
+    }
+}
+
 /// Restores what `checkpoint` captured, with its descriptor table `fds`, the configuration its
 /// proposal stated, the client listener this image bound at a new address (`moved`), and
 /// `storage`, the storage server switched over before, with the highest epoch its ledger names of
 /// each deployment. Every failure refuses the succession ([`Predecessor::refuse`]).
-#[expect(
-    clippy::too_many_lines,
-    reason = "one restore of every part a boundary checkpoints, in the order each needs the last"
-)]
 async fn restore(
     checkpoint: LeaderCheckpoint,
     mut config: Config,
@@ -1620,90 +1796,57 @@ async fn restore(
     let began = std::time::Instant::now();
     let elapsed_ms = || began.elapsed().as_millis() as u64;
     let LeaderCheckpoint {
-        stated,
-        api_key,
-        processes,
-        instance,
-        deployment,
-        requests,
-        replicas,
-        adapters,
-        service,
-        service_fds,
-        listener,
-        admin,
-        command,
-        commanded,
-        connections,
-        streams,
-        jobs,
-        then,
-        submitted,
-        admissions_paused,
-        previous,
-        versions,
-        sysroot,
-        previous_build,
-        highest_epoch,
-        launches,
-        ..
+        identity:
+            DeploymentIdentity {
+                stated,
+                api_key,
+                processes,
+                instance,
+                deployment,
+                versions,
+                ..
+            },
+        serving:
+            ServingState {
+                requests,
+                replicas,
+                adapters,
+                admissions_paused,
+                highest_epoch,
+                launches,
+            },
+        supervision,
+        ingress,
+        pending,
     } = checkpoint;
+
     // The sockets of a leader that begins to lead several nodes are bound before anything is
     // taken over.
-    let network = bind_network(&service, &config).or_refuse(predecessor);
-    let jobs = restore_jobs(jobs, &mut fds).or_refuse(predecessor);
-    let next = match (then, submitted) {
-        (_, Some(submitted)) => Next::Apply(submitted),
-        (Some(change), None) => Next::Converge(change),
-        (None, None) => Next::Serve,
-    };
-    config.server_config.api_key = api_key;
+    let network = bind_network(&supervision.service, &config).or_refuse(predecessor);
+    let next = pending.into_next();
+    config.service.server.api_key = api_key;
     let stated = Stated::from_paths(stated);
-    // An older daemon image that predates `previous_build` still records each replica's engine
-    // build in `served.engine_config.executable`; infer the previous build from adopted replicas
-    // when omitted so the supervisor strictly matches old-epoch restarts to the previous image.
-    let current_build = builder::sysroot::engine_build();
-    let previous_build =
-        previous_build.or_else(|| inferred_previous_build(&replicas, &current_build));
-    // The image whose daemon passed the deployment on is held while a change it was passed on
-    // for may still roll back to it; one passed on to serve is not.
     let window = supervision::VersionWindow::new();
-    let previous = previous
-        .map(|slot| fds.take(slot))
-        .transpose()
-        .or_refuse(predecessor)
-        .and_then(|image| {
-            (next != Next::Serve)
-                .then(|| Previous::new(image, sysroot, previous_build, versions, &window))
-        });
-    let supervisor_previous = previous
-        .as_ref()
-        .map(Previous::clone_backup)
-        .transpose()
-        .context("duplicating the previous leader executable for supervision")
+    let RestoredSupervision {
+        service,
+        service_fds,
+        previous,
+        supervisor_previous,
+    } = restore_previous_image(supervision, &replicas, versions, &next, &window, &mut fds)
         .or_refuse(predecessor);
+    let restored_ingress =
+        restore_ingress_handles(ingress, &deployment, moved, &mut fds).or_refuse(predecessor);
 
-    let listener_resumed =
-        restore_client_listener(listener, moved, &mut fds).or_refuse(predecessor);
-    let admin = Listener::restore(admin, &mut fds, &())
-        .context("restoring the admin socket")
-        .or_refuse(predecessor);
-    let command = crate::connections::command::Listener::restore(command, &mut fds, &deployment)
-        .context("restoring the command's socket")
-        .or_refuse(predecessor);
-    let commanded = commanded
-        .map(|slot| fds.take(slot))
-        .transpose()
-        .or_refuse(predecessor);
     // A leader that leads several nodes from now on serves its process socket on its address,
     // where every node's engines reach it; members join it at its join listener, which its
     // readiness record states as one that accepted nodes before does.
+    let leader_host = crate::config::leader_host(&config);
     let (network, join) = match network {
         Some((network, join)) => (Some(network), Some(join)),
         None => (
             None,
             service.join_port().map(|port| service::Endpoint::Tcp {
-                host: crate::config::leader_host(&config),
+                host: leader_host.clone(),
                 port,
             }),
         ),
@@ -1715,22 +1858,16 @@ async fn restore(
         requests,
         &mut fds,
         processes.clone(),
-        crate::config::leader_host(&config),
+        leader_host.clone(),
         deployment.clone(),
     )
     .or_refuse(predecessor)
     .with_window(window.clone());
 
     let mut replicas = restore_controls(replicas, &mut fds).or_refuse(predecessor);
-    let leader_host = crate::config::leader_host(&config);
-    if network.is_some() || !config.hosts.is_empty() {
-        // When a single-node deployment grows to several nodes (or retries after an earlier
-        // grow's rollback), the resumed leader adopts `hosts[0]` as its host identity. Rewrite
-        // adopted single-node launches whose recorded host is not in `config.hosts` so
-        // `serving_nodes_of` and GPU-claim reconstruction match the resumed host name without
-        // touching replicas already placed on a member host.
+    if network.is_some() || !config.placement.hosts.is_empty() {
         for (replica, _) in &mut replicas {
-            rename_single_node_launch(&mut replica.served, &config.hosts, &leader_host);
+            rename_single_node_launch(&mut replica.served, &config.placement.hosts, &leader_host);
         }
     }
     let service_fds = service_fds
@@ -1755,24 +1892,7 @@ async fn restore(
         .filter(|(replica, _)| replica.engine != 0)
         .map(|(replica, _)| replica.served.clone())
         .collect();
-    // The deployment's highest known epoch, including discarded trial epochs, so the next epoch
-    // allocation never reuses a discarded number: the predecessor's, or the highest the storage
-    // server's ledger names, when that is higher.
-    let (storage, storage_highest) = match storage {
-        Some((storage, highest)) => (
-            Some(storage),
-            highest
-                .into_iter()
-                .filter(|(named, _)| *named == deployment)
-                .map(|(_, epoch)| epoch)
-                .max()
-                .unwrap_or(0),
-        ),
-        None => (None, 0),
-    };
-    let highest_epoch = highest_epoch.max(storage_highest);
-    // What the deployment's revisions and observations are read from, before the daemon's
-    // service goes on with the processes.
+    let (storage, highest_epoch) = resolve_storage_and_epoch(storage, &deployment, highest_epoch);
     let revisions = crate::package::revision::directory(&deployment)
         .and_then(Revisions::open)
         .map(Arc::new)
@@ -1786,7 +1906,7 @@ async fn restore(
     .or_refuse(predecessor);
     let daemon = Daemon::restore(
         leader_host,
-        Some(processes.clone()),
+        Some(processes),
         supervision::AdoptedService {
             snapshot: service,
             fds: service_fds,
@@ -1794,7 +1914,7 @@ async fn restore(
             previous: supervisor_previous,
             window,
         },
-        config.admin_config.node_lease,
+        config.service.admin.node_lease,
         network,
         adopted_launches,
     )
@@ -1829,7 +1949,7 @@ async fn restore(
         updates,
         &epoch_records,
         &recorder,
-        jobs,
+        restored_ingress.jobs,
         adapters,
         admissions_paused,
         next == Next::Serve,
@@ -1838,21 +1958,22 @@ async fn restore(
 
     let Ok(instance) = service::Instance::restore(instance, &mut fds, &());
     let mut ready = Ready::new(None, instance.path());
-    let endpoint = listener_resumed.endpoint().or_refuse(predecessor);
+    let endpoint = restored_ingress.listener.endpoint().or_refuse(predecessor);
     ready.set_endpoints(
         Some(endpoint),
         Some(service::Endpoint::unix(instance.path().join("admin.sock"))),
         join,
     );
 
-    let conn_count = connections.connections.len();
+    let conn_count = restored_ingress.connections.connections.len();
     let connections =
-        ConnectionManager::restore(connections, &mut fds, shutdown.clone()).or_refuse(predecessor);
+        ConnectionManager::restore(restored_ingress.connections, &mut fds, shutdown.clone())
+            .or_refuse(predecessor);
     info!(
         pid = std::process::id(),
         build = proto::BUILD,
         connections = conn_count,
-        streams = streams.len(),
+        streams = restored_ingress.streams.len(),
         elapsed_ms = elapsed_ms(),
         "this process goes on with the deployment the boundary checkpointed"
     );
@@ -1867,13 +1988,13 @@ async fn restore(
         ready,
         leader,
         connections,
-        streams,
+        streams: restored_ingress.streams,
         daemon,
-        listener: listener_resumed,
-        admin,
-        command,
+        listener: restored_ingress.listener,
+        admin: restored_ingress.admin,
+        command: restored_ingress.command,
         next,
-        commanded,
+        commanded: restored_ingress.commanded,
         previous,
     }
 }
@@ -1904,7 +2025,7 @@ async fn bind_moved_client_listener(
     bound_at: &AdminConfig,
     config: &Config,
 ) -> anyhow::Result<Option<Listener>> {
-    let stated = &config.admin_config;
+    let stated = &config.service.admin;
     let address = |admin: &AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
     if address(bound_at) == address(stated) {
         return Ok(None);

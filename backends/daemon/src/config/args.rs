@@ -175,20 +175,24 @@ mod tests {
         .unwrap();
         assert_eq!(
             config
-                .video_config
+                .checkpoint
+                .video
                 .text_capacities
                 .map(|sizes| sizes.iter().map(|size| size.get()).collect::<Vec<_>>()),
             Some(vec![1024, 10240])
         );
-        assert_eq!(config.video_config.sizes, Some(vec!["1344x768".to_owned()]));
-        assert!(config.moe_config.expert_parallel);
         assert_eq!(
-            config.server_config.request_timeout,
+            config.checkpoint.video.sizes,
+            Some(vec!["1344x768".to_owned()])
+        );
+        assert!(config.engine.moe.expert_parallel);
+        assert_eq!(
+            config.service.server.request_timeout,
             Some(Duration::from_secs(120))
         );
-        assert_eq!(config.admin_config.host, "0.0.0.0");
-        assert_eq!(config.admin_config.port, 0);
-        assert_eq!(config.max_running_requests.get(), 128);
+        assert_eq!(config.service.admin.host, "0.0.0.0");
+        assert_eq!(config.service.admin.port, 0);
+        assert_eq!(config.engine.max_running_requests.get(), 128);
     }
 
     /// The builder's options reach every engine as the package states them, each unstated
@@ -222,7 +226,7 @@ mod tests {
         );
 
         let mut next = config.clone();
-        next.builder_config.writable_root = Some("/srv/hlse/modules".into());
+        next.engine.builder.writable_root = Some("/srv/hlse/modules".into());
         let changes = proto::reload::changes(Some(&config), &next);
         assert_eq!(
             changes,
@@ -246,11 +250,11 @@ mod tests {
     #[test]
     fn the_device_check_reaches_the_engines_and_takes_an_epoch() {
         let (off, engine) = lowered(&package("")).unwrap();
-        assert!(!off.worker_config.device_check);
+        assert!(!off.engine.worker.device_check);
         assert!(!engine.worker.device_check);
 
         let (on, engine) = lowered(&package("[worker_config]\ndevice_check = true\n")).unwrap();
-        assert!(on.worker_config.device_check);
+        assert!(on.engine.worker.device_check);
         assert!(engine.worker.device_check);
         let changes = proto::reload::changes(Some(&off), &on);
         assert_eq!(
@@ -268,11 +272,11 @@ mod tests {
     #[test]
     fn profiling_counters_reach_the_engines_and_take_an_epoch() {
         let (on, engine) = lowered(&package("")).unwrap();
-        assert!(on.profiling_config.counters);
+        assert!(on.diagnostics.profiling.counters);
         assert!(engine.profiling.counters);
 
         let (off, engine) = lowered(&package("[profiling_config]\ncounters = false\n")).unwrap();
-        assert!(!off.profiling_config.counters);
+        assert!(!off.diagnostics.profiling.counters);
         assert!(!engine.profiling.counters);
         let changes = proto::reload::changes(Some(&on), &off);
         assert_eq!(
@@ -358,7 +362,7 @@ mod tests {
         assert_eq!(engine.sanitizer.tolerance, 2.5);
 
         let mut next = config.clone();
-        next.sanitizer_config.tolerance = 3.0;
+        next.diagnostics.sanitizer.tolerance = 3.0;
         let changes = proto::reload::changes(Some(&config), &next);
         assert_eq!(
             changes,
@@ -439,7 +443,7 @@ mod tests {
         .unwrap();
         validate(&config, &stated)
             .expect("runner packages may serve shapes beyond static cuda_graph_config hints");
-        assert_eq!(config.cuda_graph_config.tiers().tokens, Some(512));
+        assert_eq!(config.engine.cuda_graph.tiers().tokens, Some(512));
 
         let decodes = "[cuda_graph_config]\ndecode_batch_sizes = [1, 2, 4, 8]\n";
         let (config, stated) = parse(&package(&format!(
@@ -448,7 +452,7 @@ mod tests {
         .unwrap();
         validate(&config, &stated)
             .expect("runner packages determine served decode row counts at warm_up");
-        assert_eq!(config.cuda_graph_config.tiers().rows, Some(8));
+        assert_eq!(config.engine.cuda_graph.tiers().rows, Some(8));
 
         let non_increasing = "[cuda_graph_config]\ndecode_batch_sizes = [4, 2]\n";
         let (config, stated) = parse(&package(non_increasing)).unwrap();
@@ -738,14 +742,15 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            config.server_config.egress,
+            config.service.server.egress,
             ["127.0.0.1:5557", "collector:4318", "unix:/run/otel.sock"]
         );
         assert!(
             lowered(&package(""))
                 .unwrap()
                 .0
-                .server_config
+                .service
+                .server
                 .egress
                 .is_empty()
         );
@@ -870,10 +875,11 @@ mod tests {
         let hosts = |hosts: &[&str]| -> Vec<String> {
             hosts.iter().map(|host| (*host).to_owned()).collect()
         };
-        let deployment = |listed: &[&str]| Config {
-            model: Some("m".to_owned()),
-            hosts: hosts(listed),
-            ..Config::default()
+        let deployment = |listed: &[&str]| {
+            let mut config = Config::default();
+            config.checkpoint.model = Some("m".to_owned());
+            config.placement.hosts = hosts(listed);
+            config
         };
         let effect = |from: &[&str], to: &[&str]| {
             Effects::of(&changes(Some(&deployment(from)), &deployment(to))).heaviest()
@@ -891,11 +897,11 @@ mod tests {
         // The daemon's next image serves with the new hosts, and the engines' change, a layout
         // that places ranks on the new node, is left to the epoch it converges.
         let mut grown = deployment(&["a", "b"]);
-        grown.engine_host = Some("b".to_owned());
+        grown.placement.engine_host = Some("b".to_owned());
         let mut next = deployment(&[]);
         next.take(&grown, Effect::Daemon);
-        assert_eq!(next.hosts, hosts(&["a", "b"]));
-        assert_eq!(next.engine_host, None);
+        assert_eq!(next.placement.hosts, hosts(&["a", "b"]));
+        assert_eq!(next.placement.engine_host, None);
         assert_eq!(
             Effects::of(&changes(Some(&next), &grown)).heaviest(),
             Some(Effect::Epoch)
@@ -937,5 +943,22 @@ mod tests {
         let alone = Identity::of(&[], "anywhere", 7000).unwrap();
         assert!(alone.leads());
         assert_eq!((alone.nodes, alone.join), (1, None));
+    }
+
+    /// Printed configurations from another daemon build may carry removed top-level or nested
+    /// fields: `parse_printed` skips them leniently while `parse` refuses them strictly.
+    #[test]
+    fn parse_printed_skips_removed_top_level_and_nested_options() {
+        let with_removed = "\
+            model = \"org/model\"\n\
+            removed_top_level = 42\n\
+            [admin_config]\n\
+            port = 8123\n\
+            removed_nested = true\n";
+        assert!(parse(with_removed).is_err());
+
+        let parsed = parse_printed(with_removed).unwrap();
+        assert_eq!(parsed.checkpoint.model.as_deref(), Some("org/model"));
+        assert_eq!(parsed.service.admin.port, 8123);
     }
 }

@@ -157,7 +157,7 @@ pub(crate) fn decode_and_validate_switchover(
         );
     }
     let mut config = read_config(&payload.config)?;
-    config.server_config.api_key = payload.api_key.clone();
+    config.service.server.api_key = payload.api_key.clone();
     anyhow::ensure!(
         crate::config::leader_host(&config) == expected_host,
         "switchover package names leader {}, not this node ({expected_host})",
@@ -165,7 +165,7 @@ pub(crate) fn decode_and_validate_switchover(
     );
     let stated = Stated::from_paths(payload.stated.clone());
     crate::config::validate(&config, &stated).context("invalid target serving configuration")?;
-    crate::media::Connector::new(&config.media_config)
+    crate::media::Connector::new(&config.checkpoint.media)
         .context("invalid target media configuration")?;
     for (index, replica) in payload.replicas.iter().enumerate() {
         let options = replica_options(&replica.config, &config)
@@ -213,7 +213,7 @@ pub(crate) async fn adopt_switchover_replicas(
                         let options = replica_options(&replica.config, daemon_options)?;
                         let served = replica.served.clone();
                         let observer =
-                            Arc::new(Observer::new(observe_span(&options.update_config)));
+                            Arc::new(Observer::new(observe_span(&options.service.update)));
                         let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
                         let client = if replica.engine == 0 {
                             None
@@ -329,7 +329,7 @@ pub(crate) fn build_adopted_leader(
     );
     leader.jobs().restore(
         jobs,
-        &config.server_config.video_jobs,
+        &config.service.server.video_jobs,
         crate::leader::jobs::unix_now(),
     );
     if let Some((interface, build)) = first_meta {
@@ -439,11 +439,12 @@ pub(super) fn replica_options(printed: &str, daemon: &Config) -> anyhow::Result<
 pub(super) fn read_config(printed: &str) -> anyhow::Result<Config> {
     let mut options = crate::config::parse_printed(printed)?;
     let directory = options
+        .checkpoint
         .model_dir
         .as_deref()
         .and_then(std::path::Path::to_str);
-    if directory.is_some() && options.model.as_deref() == directory {
-        options.model = None;
+    if directory.is_some() && options.checkpoint.model.as_deref() == directory {
+        options.checkpoint.model = None;
     }
     Ok(options)
 }
@@ -522,7 +523,7 @@ pub(super) async fn adopt_replicas(
                         let options = replica_options(&replica.config, daemon_options)?;
                         let mut served = replica.served.clone();
                         let observer =
-                            Arc::new(Observer::new(observe_span(&options.update_config)));
+                            Arc::new(Observer::new(observe_span(&options.service.update)));
                         let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
                         let client = if replica.engine == 0 {
                             None
