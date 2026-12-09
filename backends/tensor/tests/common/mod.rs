@@ -6,16 +6,13 @@
 //! repository does, so a test that passes on it has gone through `Device::Backend` and
 //! `Storage::Backend` for every tensor operation it performs.
 
-// Each test binary uses its own part of this module.
-#![allow(dead_code)]
-
 use std::any::Any;
 use std::sync::Arc;
-use tensor::backend::{BackendDevice, BackendStorage};
+use tensor::backend::{BackendDevice, BackendStorage, Copy2d};
 use tensor::conv::{ParamsConv1D, ParamsConv2D, ParamsConvTranspose1D};
 use tensor::op::{BinaryOp, CmpOp, ReduceOp, UnaryOp};
 use tensor::scalar::Scalar;
-use tensor::{CpuStorage, DType, Device, DeviceLocation, Layout, Result, Shape, Tensor, bail};
+use tensor::{CpuStorage, DType, Device, DeviceLocation, Layout, Result, Shape, bail};
 
 /// Runs the test function `$test`, which takes a `&Device` and returns a `Result`, once on the
 /// CPU device and once on the host backend device, as the tests `$test::cpu` and
@@ -40,29 +37,6 @@ macro_rules! test_device {
 /// ordinals are equal.
 pub(crate) fn host_device(ordinal: usize) -> Device {
     Device::Backend(Arc::new(HostDevice { ordinal }))
-}
-
-/// A tensor of F32 values in `[-1, 1)` that depend on `seed` only, for tests whose expected
-/// values are computed from their inputs.
-pub(crate) fn sample<S: Into<Shape>>(seed: u64, shape: S, device: &Device) -> Result<Tensor> {
-    let shape = shape.into();
-
-    // SplitMix64: consecutive states are well mixed whatever the seed.
-    let mut state = seed;
-    let values = (0..shape.elem_count())
-        .map(|_| {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-
-            // The top 24 bits are exact in an f32.
-            (z >> 40) as f32 / (1u64 << 23) as f32 - 1.0
-        })
-        .collect::<Vec<_>>();
-
-    Tensor::from_vec(values, shape, device)
 }
 
 #[derive(Debug)]
@@ -327,26 +301,9 @@ impl BackendStorage for HostStorage {
         self.storage.copy_strided_src(dst, dst_offset, src_layout)
     }
 
-    fn copy2d(
-        &self,
-        dst: &mut dyn BackendStorage,
-        d1: usize,
-        d2: usize,
-        src_stride1: usize,
-        dst_stride1: usize,
-        src_offset: usize,
-        dst_offset: usize,
-    ) -> Result<()> {
+    fn copy2d(&self, dst: &mut dyn BackendStorage, copy: Copy2d) -> Result<()> {
         let dst = HostStorage::from_dyn_mut(dst)?.cpu_mut();
-        self.storage.copy2d(
-            dst,
-            d1,
-            d2,
-            src_stride1,
-            dst_stride1,
-            src_offset,
-            dst_offset,
-        )
+        self.storage.copy2d(dst, copy)
     }
 
     fn const_set(&mut self, value: Scalar, layout: &Layout) -> Result<()> {
@@ -421,55 +378,4 @@ impl BackendStorage for HostStorage {
         let storage = self.storage.upsample_nearest2d(layout, height, width)?;
         Ok(self.on_same_device(storage))
     }
-}
-
-/// Asserts that `t1` and `t2` have one shape and equal elements.
-pub(crate) fn assert_tensor_eq(t1: &Tensor, t2: &Tensor) -> Result<()> {
-    assert_eq!(t1.shape(), t2.shape());
-    // Default U8 may not be large enough to hold the sum (`t.sum_all` defaults to the dtype of `t`)
-    let eq_tensor = t1.eq(t2)?.to_dtype(DType::U32)?;
-    let all_equal = eq_tensor.sum_all()?;
-    assert_eq!(all_equal.to_scalar::<u32>()?, eq_tensor.elem_count() as u32);
-    Ok(())
-}
-
-/// The F32 scalar `t` rounded to `digits` decimal digits.
-pub(crate) fn to_vec0_round(t: &Tensor, digits: i32) -> Result<f32> {
-    let b = 10f32.powi(digits);
-    let t = t.to_scalar::<f32>()?;
-    Ok(f32::round(t * b) / b)
-}
-
-/// The F32 vector `t` with each element rounded to `digits` decimal digits.
-pub(crate) fn to_vec1_round(t: &Tensor, digits: i32) -> Result<Vec<f32>> {
-    let b = 10f32.powi(digits);
-    let t = t.to_vec1::<f32>()?;
-    let t = t.iter().map(|t| f32::round(t * b) / b).collect();
-    Ok(t)
-}
-
-/// The F32 matrix `t` with each element rounded to `digits` decimal digits.
-pub(crate) fn to_vec2_round(t: &Tensor, digits: i32) -> Result<Vec<Vec<f32>>> {
-    let b = 10f32.powi(digits);
-    let t = t.to_vec2::<f32>()?;
-    let t = t
-        .iter()
-        .map(|t| t.iter().map(|t| f32::round(t * b) / b).collect())
-        .collect();
-    Ok(t)
-}
-
-/// The F32 rank-3 tensor `t` with each element rounded to `digits` decimal digits.
-pub(crate) fn to_vec3_round(t: &Tensor, digits: i32) -> Result<Vec<Vec<Vec<f32>>>> {
-    let b = 10f32.powi(digits);
-    let t = t.to_vec3::<f32>()?;
-    let t = t
-        .iter()
-        .map(|t| {
-            t.iter()
-                .map(|t| t.iter().map(|t| f32::round(t * b) / b).collect())
-                .collect()
-        })
-        .collect();
-    Ok(t)
 }
