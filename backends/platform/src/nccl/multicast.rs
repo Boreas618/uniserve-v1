@@ -26,7 +26,7 @@ use crate::driver::{
 };
 use crate::memory::copy::{memset_d8, memset_d16, memset_d32};
 use crate::memory::private::{self, NvmlPresence, PrivateAllocation, PrivateReservation};
-use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress};
+use crate::memory::vmm::{OwnedAllocationHandle, ReservedAddress, VirtualRange};
 use crate::sys::cuda as sys;
 use crate::{
     DeviceAttribute, DeviceId, DevicePtr, DeviceRange, Error, Lease, Lender, Point, PrimaryContext,
@@ -265,10 +265,17 @@ impl SharedMulticast {
             if *mc_base == 0 || reclaim::discarding() {
                 continue;
             }
+            // Defer multicast VMM teardown outside `VMM_DRIVER_LOCK` and `driver_gate` while a
+            // heavy GPU step is running on this device so implicit driver syncs do not stall
+            // foreground serving launches.
+            crate::driver_gate::wait_heavy_step_idle(context.device());
+            if reclaim::discarding() {
+                break;
+            }
             let step = in_context(context.raw(), |driver| {
                 let mut local = Ok(());
                 {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                    let _gate = VirtualRange::enter_vmm_op("cuMemUnmap");
                     // SAFETY: `[mc_base, mc_base + total_bytes)` matches the single whole-object
                     // `cuMemMap(mc_base, total_bytes, 0, mc_handle, 0)` in `create_batched`.
                     local = local.and(driver.check(
@@ -277,7 +284,7 @@ impl SharedMulticast {
                     ));
                 }
                 if !reclaim::discarding() {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    let _gate = VirtualRange::enter_vmm_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `total_bytes` and unmapped above.
                     local = local.and(driver.check(
                         unsafe { driver.mem_address_free(*mc_base, total_bytes) },
@@ -290,11 +297,16 @@ impl SharedMulticast {
             std::thread::yield_now();
         }
         if !reclaim::discarding() {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
-            // SAFETY: every referencing `MulticastBuffer` unbound its range before dropping its
-            // `Arc<Self>` and every multicast VA view was unmapped above.
-            result =
-                result.and(driver.check(unsafe { driver.mem_release(mc_handle) }, "cuMemRelease"));
+            if let Some((context, _)) = self.mc_views.first() {
+                crate::driver_gate::wait_heavy_step_idle(context.device());
+            }
+            if !reclaim::discarding() {
+                let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
+                // SAFETY: every referencing `MulticastBuffer` unbound its range before dropping its
+                // `Arc<Self>` and every multicast VA view was unmapped above.
+                result = result
+                    .and(driver.check(unsafe { driver.mem_release(mc_handle) }, "cuMemRelease"));
+            }
         }
         result
     }
@@ -389,19 +401,24 @@ impl Drop for StagingMulticast {
         //    before unbinding physical memory.
         for view in self.mc_views.iter().flatten() {
             let (context, mc_base) = view;
+            crate::driver_gate::wait_heavy_step_idle(context.device());
+            if reclaim::discarding() {
+                return;
+            }
             let _ = in_context(context.raw(), |driver| {
                 {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                    let _gate = VirtualRange::enter_vmm_op("cuMemUnmap");
                     // SAFETY: `[mc_base, mc_base + total_bytes)` matches one `cuMemMap` call.
                     let _ = unsafe { driver.mem_unmap(*mc_base, total_bytes) };
                 }
                 {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    let _gate = VirtualRange::enter_vmm_op("cuMemAddressFree");
                     // SAFETY: `mc_base` was reserved for `total_bytes` in this staging batch.
                     let _ = unsafe { driver.mem_address_free(*mc_base, total_bytes) };
                 }
                 Ok(())
             });
+            std::thread::yield_now();
         }
 
         // 2. Unmap unicast slices (1:1 with `cuMemMap`), unbind bound physical memory (1:1 with
@@ -409,14 +426,18 @@ impl Drop for StagingMulticast {
         let entries = std::mem::take(&mut self.entries);
         for entry in &entries {
             for slice in &entry.slices {
+                crate::driver_gate::wait_heavy_step_idle(slice.context.device());
+                if reclaim::discarding() {
+                    return;
+                }
                 let _ = in_context(slice.context.raw(), |driver| {
                     if slice.uc_addr != 0 {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                        let _gate = VirtualRange::enter_vmm_op("cuMemUnmap");
                         // SAFETY: `[uc_addr, uc_addr + entry.bytes)` matches one `cuMemMap` call.
                         let _ = unsafe { driver.mem_unmap(slice.uc_addr, entry.bytes) };
                     }
                     if driver.supports_multicast() {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
+                        let _gate = VirtualRange::enter_vmm_op("cuMulticastUnbind");
                         // SAFETY: `[entry.mc_offset, entry.bytes)` matches `cuMulticastBindMem`.
                         let _ = unsafe {
                             driver.multicast_unbind(
@@ -427,23 +448,27 @@ impl Drop for StagingMulticast {
                             )
                         };
                     }
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+                    let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
                     // SAFETY: `slice.phys_handle` is owned exclusively by this staging entry.
                     let _ = unsafe { driver.mem_release(slice.phys_handle) };
                     Ok(())
                 });
+                std::thread::yield_now();
             }
             if entry.team != 0 {
                 let team_bytes = entry.bytes * self.num_devices;
-                let first = entry.slices.first().map(|slice| slice.context.raw());
+                let first = entry.slices.first().map(|slice| &slice.context);
+                if let Some(context) = first {
+                    crate::driver_gate::wait_heavy_step_idle(context.device());
+                }
                 let free = |driver: &'static Driver| {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    let _gate = VirtualRange::enter_vmm_op("cuMemAddressFree");
                     // SAFETY: `entry.team` was reserved for `team_bytes` and unmapped above.
                     let _ = unsafe { driver.mem_address_free(entry.team, team_bytes) };
                     Ok(())
                 };
                 let _ = match first {
-                    Some(context) => in_context(context, free),
+                    Some(context) => in_context(context.raw(), free),
                     None => free(driver),
                 };
             }
@@ -451,8 +476,8 @@ impl Drop for StagingMulticast {
 
         // 3. Release the multicast object handle, then drop entries (lowering `PrivateReservation`s
         //    after every `cuMemRelease` completed).
-        {
-            let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+        if !reclaim::discarding() {
+            let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
             // SAFETY: all device bindings were unbound above.
             let _ = unsafe { driver.mem_release(mc_handle) };
         }
@@ -855,10 +880,16 @@ impl Drop for MulticastBuffer {
                 if reclaim::discarding() {
                     return result;
                 }
+                // Defer retiring multicast buffer VMM teardown outside `VMM_DRIVER_LOCK` and
+                // `driver_gate` while a heavy GPU step is running on `slice.context.device()`.
+                crate::driver_gate::wait_heavy_step_idle(slice.context.device());
+                if reclaim::discarding() {
+                    return result;
+                }
                 let step = in_context(slice.context.raw(), |driver| {
                     let mut local = Ok(());
                     if slice.uc_addr != 0 {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
+                        let _gate = VirtualRange::enter_vmm_op("cuMemUnmap");
                         // SAFETY: `[uc_addr, uc_addr + bytes)` matches the single whole-entry
                         // `cuMemMap(uc_addr, bytes, 0, phys_handle, 0)` from `create_batched`.
                         local = local.and(driver.check(
@@ -867,7 +898,7 @@ impl Drop for MulticastBuffer {
                         ));
                     }
                     if driver.supports_multicast() && !reclaim::discarding() {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
+                        let _gate = VirtualRange::enter_vmm_op("cuMulticastUnbind");
                         // SAFETY: `[mc_offset, bytes)` matches `cuMulticastBindMem` 1:1.
                         local = local.and(driver.check(
                             unsafe {
@@ -882,7 +913,7 @@ impl Drop for MulticastBuffer {
                         ));
                     }
                     if !reclaim::discarding() {
-                        let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
+                        let _gate = VirtualRange::enter_vmm_op("cuMemRelease");
                         // SAFETY: `slice.phys_handle` is owned exclusively by this buffer.
                         local = local.and(driver.check(
                             unsafe { driver.mem_release(slice.phys_handle) },
@@ -897,9 +928,12 @@ impl Drop for MulticastBuffer {
 
             if team != 0 && !reclaim::discarding() {
                 let team_bytes = bytes * slices.len();
-                let first = slices.first().map(|slice| slice.context.raw());
+                let first = slices.first().map(|slice| &slice.context);
+                if let Some(context) = first {
+                    crate::driver_gate::wait_heavy_step_idle(context.device());
+                }
                 let free = |driver: &'static Driver| {
-                    let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
+                    let _gate = VirtualRange::enter_vmm_op("cuMemAddressFree");
                     driver.check(
                         // SAFETY: every rank's place in the team range was unmapped above
                         // and the range was reserved by this buffer.
@@ -908,7 +942,7 @@ impl Drop for MulticastBuffer {
                     )
                 };
                 result = result.and(match first {
-                    Some(context) => in_context(context, free),
+                    Some(context) => in_context(context.raw(), free),
                     None => free(driver),
                 });
             }
