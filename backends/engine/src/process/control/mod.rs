@@ -285,13 +285,23 @@ pub(super) fn run_slot(
         Err(failed) => {
             let reason = format!("{:#}", failed.error);
             let sticky_fault = failed.sticky_fault || failed.engine.is_some();
-            tracing::error!(
-                engine = engine_id,
-                epoch,
-                sticky_fault,
-                %reason,
-                "epoch slot failed"
-            );
+            if sticky_fault {
+                tracing::error!(
+                    engine = engine_id,
+                    epoch,
+                    sticky_fault,
+                    %reason,
+                    "epoch slot failed"
+                );
+            } else {
+                tracing::warn!(
+                    engine = engine_id,
+                    epoch,
+                    sticky_fault,
+                    %reason,
+                    "epoch slot failed"
+                );
+            }
             host::SlotDone {
                 engine: engine_id,
                 epoch,
@@ -318,20 +328,25 @@ pub(crate) fn state_shared_memory() {
     }
 }
 
-/// How the control thread ended when its epoch failed: why, and the started epoch as the failure
-/// left it.
+/// How the control thread ended when its epoch failed: why, whether the failure is sticky for the
+/// hosting `EngineHost`, and any unclosed `Engine` left behind on a sticky/wedged fault.
 ///
-/// The epoch is passed to the caller, the owner of the process's lifetime, instead of being
-/// dropped: dropping a worker joins its thread, which a device that stopped making progress never
-/// lets end, and its storage, given back, could still be addressed by device work or a peer rank.
-/// The engine's executable ends the process while it holds the epoch ([`run`]).
+/// On a sticky fault (unrecoverable CUDA error, stalled worker/collective, dead operations lane,
+/// unexpected peer loss while active, or sanitizer memory tampering), the started epoch is passed
+/// back to the caller instead of being dropped: dropping a wedged worker joins its thread, which
+/// would hang process termination, and its storage could still be addressed by GPU work or a peer
+/// rank. On a non-sticky failure (such as a candidate sanitizer numerical refusal or start/quota
+/// error), `MainProcess::end` closes the epoch cleanly and leaves `engine` as `None` so sibling
+/// slots inside `EngineHost` continue serving uninterrupted.
 pub struct Failed {
-    /// Why the epoch failed: the start, a scheduler, a device, a stall or a lost peer.
+    /// Why the epoch failed: the start, a sanitizer refusal, a scheduler, a device, a stall, or a
+    /// lost peer.
     pub error: anyhow::Error,
-    /// The started epoch, boxed as the error of every return it travels in; `None` when the epoch
-    /// failed before its start ended.
+    /// The unclosed started epoch on a sticky/wedged fault; `None` when the epoch failed before
+    /// its start ended or closed cleanly during non-sticky teardown.
     pub engine: Option<Box<Engine>>,
-    /// Whether this failure observed a sticky device fault requiring immediate host process exit.
+    /// Whether this failure observed a sticky device/host/teardown fault requiring immediate
+    /// `EngineHost` process exit.
     pub sticky_fault: bool,
 }
 
@@ -734,15 +749,27 @@ impl MainProcess {
                     self.shutdown.request_orderly();
                     return;
                 }
+                let peer_closed_in_order =
+                    liveness.is_some_and(|liveness| liveness.peer_closed_in_order());
                 let reason = liveness
                     .and_then(|liveness| liveness.lost())
                     .unwrap_or(reason);
                 let fault =
                     lifecycle::fault(proto::process::FaultKind::ProcessExit, reason.clone(), None);
-                self.fail(
-                    format!("a main process of this epoch was lost: {reason}"),
-                    fault,
-                );
+                let full_reason = format!("a main process of this epoch was lost: {reason}");
+                if peer_closed_in_order && self.lifecycle != Lifecycle::Serving {
+                    // Peer closed in order (for example, cross-host `StopEpoch` skew during a
+                    // candidate rollback) while this slot was not actively serving: fail without
+                    // marking `sticky_fault` so this slot closes cleanly and keeps sibling slots
+                    // inside `EngineHost` alive.
+                    self.fail(full_reason, fault);
+                } else if self.engine.is_some() || self.start_handle.is_some() {
+                    // Abrupt peer loss (or peer exit while actively serving): local workers or
+                    // startup collectives may be wedged waiting on the vanished peer.
+                    self.fail_sticky(full_reason, fault);
+                } else {
+                    self.fail(full_reason, fault);
+                }
             }
         }
     }
@@ -897,27 +924,65 @@ impl MainProcess {
         self.links.flush_front(front);
     }
 
-    /// Ends the control thread: in order after a shutdown or once no daemon serves it; without
-    /// its orderly close after a failure, handing the engine to the caller as it is, since a
-    /// device or a collective may hold every rank ([`Failed`]).
+    /// Ends the control thread: cleanly closing the epoch on orderly shutdown or on a non-sticky
+    /// failure (such as a candidate sanitizer numerical refusal or recoverable start/promotion
+    /// failure), and bypassing blocking teardown on a sticky/wedged fault so `EngineHost` exits
+    /// immediately without hanging on wedged device or collective threads ([`Failed`]).
     pub(in crate::process) fn end(mut self, ending: Result<()>) -> std::result::Result<(), Failed> {
         self.shutting_down.store(true, Ordering::Release);
         // Stop the head reclaim watcher before closing the engine so it releases its weak ref
         // and socket fd cleanly before `Engine::close` tears down the session.
         self.storage.stop_reclaim_watch();
-        // Only detach temporary switch-time host regions on orderly shutdown: on a failure or
-        // sticky device fault, schedulers or workers may be wedged on a GPU/collective, so a
-        // blocking pause+detach sequence would deadlock fast exit.
-        if ending.is_ok()
-            && !self.shutdown.sticky_fault
-            && let Some(engine) = self.engine.as_ref()
+
+        // Catch any sticky worker or host-runtime fault that arrived right behind a non-sticky
+        // failure before attempting in-process teardown.
+        if self.engine.as_ref().is_some_and(|engine| {
+            engine
+                .execution
+                .workers
+                .iter()
+                .any(|worker| worker.fault().is_some())
+        }) || !host::runtime_healthy()
         {
+            self.shutdown.sticky_fault = true;
+        }
+
+        if self.shutdown.sticky_fault {
+            self.sanitizer.close();
+            if let Some(member) = self
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.peers.sanitizer_member.as_ref())
+            {
+                member.close();
+            }
+            // Avoid blocking on potentially wedged operations, worker, or collective threads when
+            // unwinding a sticky fault.
+            self.jobs.detach();
+            self.links.shutdown_fault();
+            let error = ending.err().unwrap_or_else(|| {
+                anyhow::anyhow!("the epoch observed a sticky device or host runtime fault")
+            });
+            return Err(Failed {
+                error,
+                engine: self.engine.take().map(Box::new),
+                sticky_fault: true,
+            });
+        }
+
+        if let Some(liveness) = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.peers.liveness.as_ref())
+        {
+            liveness.begin_shutdown();
+        }
+        if let Some(engine) = self.engine.as_ref() {
             self.storage.detach_switch_host_orderly(engine);
         }
         // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
-        // reports `Stopped`, after which its daemon ends the engine's session by signal: closed
-        // explicitly, as a starting sandbox's thread still holds the handle, the sandbox is
-        // reaped and its NCCL files removed here, starting or serving.
+        // reports `Stopped` or exits: closed explicitly, as a starting sandbox's thread still
+        // holds the handle, the sandbox is reaped and its NCCL files removed here.
         self.sanitizer.close();
         // A peer's member of the scheduler node's sanitizer ends likewise.
         if let Some(member) = self
@@ -927,24 +992,18 @@ impl MainProcess {
         {
             member.close();
         }
-        if let Err(error) = ending {
-            // Avoid blocking on a potentially wedged operations thread when unwinding a fault.
-            self.jobs.detach();
-            self.links.shutdown_fault();
-            return Err(Failed {
-                error,
-                engine: self.engine.take().map(Box::new),
-                sticky_fault: self.shutdown.sticky_fault,
-            });
-        }
 
-        self.lifecycle = Lifecycle::Stopped;
-        self.sync_cold_capture_idle();
-        // If orderly shutdown arrived while `StartJob` was still loading ranks, wait for the
-        // cancelled start thread to unwind its communicators, weights, and `SlotAccountingGuard`s
-        // before reporting `Stopped` / `EpochExited` so no orphaned thread retains dead-epoch HBM
-        // reservations inside a resident `EngineHost`. If `StartJob` produced a started `Engine`
-        // right before shutdown began, install it so `engine.close` tears it down cleanly below.
+        let orderly = ending.is_ok();
+        if orderly {
+            self.lifecycle = Lifecycle::Stopped;
+            self.sync_cold_capture_idle();
+        }
+        // If shutdown or a non-sticky failure arrived while `StartJob` was still loading ranks,
+        // wait for the cancelled start thread to unwind its communicators, weights, and
+        // `SlotAccountingGuard`s before reporting `Stopped` / `EpochExited` so no orphaned thread
+        // retains dead-epoch HBM reservations inside a resident `EngineHost`. If `StartJob`
+        // produced a started `Engine` right before shutdown began, install it so `engine.close`
+        // tears it down cleanly below.
         if let Some(handle) = self.start_handle.take() {
             let _ = handle.join();
         }
@@ -954,28 +1013,60 @@ impl MainProcess {
         {
             self.engine = Some(engine);
         }
-        self.refuse_held("the engine shut down");
-        if self.shutdown.terminated {
-            self.lose_requests();
+        if orderly {
+            self.refuse_held("the engine shut down");
+            if self.shutdown.terminated {
+                self.lose_requests();
+            }
+            self.metrics();
         }
-        self.metrics();
         // Signal any in-flight trial bucket switcher before closing ranks so it wakes once workers
         // stop, then join its thread cleanly below after `engine.close` finishes.
         self.generations.stop_switching();
-        // Every scheduler ends the requests it holds as aborted and stops, and their events are
-        // written before the engine states that it stopped.
+        // Every scheduler ends the requests it holds as aborted and stops; on orderly shutdown
+        // their events are written before the engine states that it stopped (on a non-sticky
+        // failure `MainProcess::fail` already broadcast `EngineState::Failed` and `self.lose()`).
         let closed = self.engine.take().map_or(Ok(()), |engine| {
             engine.close(|_, output| {
-                if let Output::Events(events) = output {
+                if orderly && let Output::Events(events) = output {
                     self.events(events);
                 }
             })
         });
         self.generations.finish_switching();
-        self.announce(false);
+        if orderly {
+            self.announce(false);
+        }
         self.links.shutdown_orderly();
-        closed?;
-        Ok(())
+        match (ending, closed) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(close_error)) => Err(Failed {
+                error: close_error,
+                engine: None,
+                sticky_fault: true,
+            }),
+            (Err(error), Ok(())) => {
+                // Escalate only if a host runtime fault surfaced while closing the slot.
+                let sticky_fault = !host::runtime_healthy();
+                Err(Failed {
+                    error,
+                    engine: None,
+                    sticky_fault,
+                })
+            }
+            (Err(error), Err(close_error)) => {
+                tracing::error!(
+                    error = %format!("{error:#}"),
+                    close_error = %format!("{close_error:#}"),
+                    "orderly teardown of failed epoch slot failed; escalating to sticky fault"
+                );
+                Err(Failed {
+                    error,
+                    engine: None,
+                    sticky_fault: true,
+                })
+            }
+        }
     }
 
     /// Ends every request the schedulers hold as lost (`Migratable { Loss }`), at the next step
@@ -1510,5 +1601,258 @@ mod tests {
             Some(from_engine::Kind::State(state))
                 if state.state == wire::EngineState::Stopped as i32
         ));
+    }
+
+    /// Builds a minimal started `Engine` with no GPU workers or schedulers and a custom `session`
+    /// close callback so control-thread teardown tests exercise real `Engine::close` without GPU.
+    pub(super) fn started_test_engine(
+        config: &proto::config::EngineConfig,
+        session: Box<dyn FnOnce() -> Result<()> + Send>,
+    ) -> Engine {
+        use crate::process::topology::binding::{Target as LoadTarget, WeightBinding};
+        use crate::process::topology::shapes::Bounds;
+        use crate::process::topology::start::{
+            EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane,
+        };
+
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        Engine {
+            schedulers: SchedulerPlane {
+                threads: Vec::new(),
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    Vec::new(),
+                )),
+                head: None,
+                session,
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        }
+    }
+
+    /// Builds a `Succession::Judged` sanitizer refusal matching `P5` (`d_mean > mean_bound`)
+    /// with configurable `poison_tampered_bytes`.
+    pub(super) fn sanitizer_refusal(
+        poison_tampered_bytes: usize,
+    ) -> crate::process::sanitizer::Succession {
+        use crate::process::sanitizer::{GateMetrics, Succession, Verdict};
+
+        Succession::Judged {
+            metrics: Box::new(GateMetrics {
+                d_max: 0.084237,
+                d_mean: 0.011508,
+                eps_nat_max: 0.063321,
+                eps_nat_mean: 0.005484,
+                max_bound: 0.126641,
+                mean_bound: 0.010968,
+                l_inf: 0.551205,
+                l1_mean: 0.131677,
+                rows: 136,
+                flips: 8,
+                draft_mismatches: 16,
+                diverged_rows: 0,
+                non_finite_rows: 0,
+                poison_tampered_bytes,
+                poison_tampering: None,
+                worst_step: Some((0, "followup decode 3 of 1 (1@57)".to_owned(), 0.084237)),
+            }),
+            verdict: Verdict::Refused(if poison_tampered_bytes > 0 {
+                format!("poison_tampered_bytes {poison_tampered_bytes} > 0")
+            } else {
+                "d_mean 0.011508 nats exceeds calibrated bound 0.010968".to_owned()
+            }),
+            reordered: Some("cross-layout reduction order: tp4 -> tp8".to_owned()),
+        }
+    }
+
+    /// Candidate-epoch sanitizer numerical refusal (`poison_tampered_bytes == 0`) must cleanly close
+    /// the candidate `Engine` and return `Failed { sticky_fault: false, engine: None }` so sibling
+    /// serving slots inside the same `EngineHost` stay alive without interruption.
+    #[test]
+    fn sanitizer_numerical_refusal_closes_candidate_engine_cleanly_without_sticky_fault() {
+        let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launch = testkit::serving::launch();
+        launch.epoch = 4;
+        launch.predecessor = Some(wire::Predecessor {
+            epoch: 3,
+            ..Default::default()
+        });
+        let mut main = MainProcess::new(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_session = Arc::clone(&closed);
+        main.engine = Some(started_test_engine(
+            &launch.engine_config,
+            Box::new(move || {
+                closed_session.store(true, Ordering::Release);
+                Ok(())
+            }),
+        ));
+
+        main.sanitized(Ok(Some(sanitizer_refusal(0))));
+        let ending = main
+            .shutdown
+            .take_ending()
+            .expect("refusal sets ending error");
+        let failed = main
+            .end(ending)
+            .expect_err("refused candidate returns Err(Failed)");
+        assert!(
+            !failed.sticky_fault,
+            "numerical sanitizer refusal must not set sticky_fault"
+        );
+        assert!(
+            failed.engine.is_none(),
+            "non-sticky candidate failure must close and release its Engine"
+        );
+        assert!(
+            closed.load(Ordering::Acquire),
+            "Engine::close must run and release session resources on non-sticky refusal"
+        );
+        assert!(failed.error.to_string().contains("d_mean 0.011508"));
+
+        let mut daemon = Connection::new(daemon_requests).unwrap();
+        let mut saw_failed = false;
+        loop {
+            match daemon.recv::<wire::FromEngine>(std::time::Duration::from_secs(1)) {
+                Ok(Some(frame)) => {
+                    if let Some(from_engine::Kind::State(state)) = frame.kind {
+                        assert_ne!(
+                            state.state,
+                            wire::EngineState::Stopped as i32,
+                            "non-sticky failure must not overwrite EngineState::Failed with Stopped"
+                        );
+                        if state.state == wire::EngineState::Failed as i32 {
+                            saw_failed = true;
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => panic!("unexpected daemon recv error: {error}"),
+            }
+        }
+        assert!(saw_failed, "daemon front must receive EngineState::Failed");
+    }
+
+    /// Candidate-epoch sanitizer refusal caused by bystander memory tampering
+    /// (`poison_tampered_bytes > 0`) must escalate to `sticky_fault = true` and bypass in-process
+    /// `Engine::close` so the host exits immediately without risking memory corruption on sibling
+    /// slots.
+    #[test]
+    fn sanitizer_poison_tampering_refusal_escalates_to_sticky_fault() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launch = testkit::serving::launch();
+        launch.epoch = 4;
+        launch.predecessor = Some(wire::Predecessor {
+            epoch: 3,
+            ..Default::default()
+        });
+        let mut main = MainProcess::new(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_session = Arc::clone(&closed);
+        main.engine = Some(started_test_engine(
+            &launch.engine_config,
+            Box::new(move || {
+                closed_session.store(true, Ordering::Release);
+                Ok(())
+            }),
+        ));
+
+        main.sanitized(Ok(Some(sanitizer_refusal(4))));
+        let ending = main
+            .shutdown
+            .take_ending()
+            .expect("poison refusal sets ending error");
+        let failed = main
+            .end(ending)
+            .expect_err("poison refusal returns Err(Failed)");
+        assert!(failed.sticky_fault);
+        assert!(failed.engine.is_some());
+        assert!(!closed.load(Ordering::Acquire));
+    }
+
+    /// When orderly `Engine::close` fails while tearing down a non-sticky candidate failure,
+    /// `MainProcess::end` must escalate to `sticky_fault = true` because slot handles could not
+    /// be reclaimed cleanly.
+    #[test]
+    fn failed_teardown_of_non_sticky_candidate_escalates_to_sticky_fault() {
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut launch = testkit::serving::launch();
+        launch.epoch = 4;
+        launch.predecessor = Some(wire::Predecessor {
+            epoch: 3,
+            ..Default::default()
+        });
+        let mut main = MainProcess::new(
+            Connection::new(engine_requests).unwrap(),
+            std::num::NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        main.engine = Some(started_test_engine(
+            &launch.engine_config,
+            Box::new(|| Err(anyhow::anyhow!("simulated storage session close failure"))),
+        ));
+
+        main.sanitized(Ok(Some(sanitizer_refusal(0))));
+        let ending = main
+            .shutdown
+            .take_ending()
+            .expect("refusal sets ending error");
+        let failed = main
+            .end(ending)
+            .expect_err("teardown failure returns Err(Failed)");
+        assert!(
+            failed.sticky_fault,
+            "failed Engine::close teardown must escalate to sticky_fault"
+        );
+        assert!(failed.engine.is_none());
     }
 }

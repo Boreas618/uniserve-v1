@@ -289,8 +289,7 @@ impl MainProcess {
             None => format!("the rank's device reports a sticky error: {error}"),
         };
         let fault = lifecycle::fault(proto::process::FaultKind::Device, error.to_string(), device);
-        self.shutdown.sticky_fault = true;
-        self.fail(reason, fault);
+        self.fail_sticky(reason, fault);
     }
 
     /// Fills `buf` with what each worker of the process has in flight, in rank order, reusing
@@ -311,21 +310,37 @@ impl MainProcess {
         }
     }
 
+    /// Fails the epoch and marks the fault as sticky, forcing immediate `EngineHost` termination
+    /// without attempting in-process `Engine::close` teardown.
+    ///
+    /// Escalates `sticky_fault` even if a non-sticky failure already transitioned the lifecycle to
+    /// `Failed`, so a sticky device fault arriving right behind a clean candidate rejection can
+    /// never be downgraded.
+    pub(in crate::process) fn fail_sticky(
+        &mut self,
+        reason: String,
+        report: proto::process::Report,
+    ) {
+        self.shutdown.sticky_fault = true;
+        self.fail(reason, report);
+    }
+
     /// The epoch fails for `reason`: every front is told why, then every request this engine
-    /// holds ends as migratable, the daemon receives `report`, and the process ends without its
-    /// orderly close. A failure after the first changes nothing more.
+    /// holds ends as migratable, the daemon receives `report`, and the control loop ends.
+    ///
+    /// Failures classified as sticky (`report_requires_sticky_fault` or [`Self::fail_sticky`])
+    /// unwind without blocking on teardown and terminate `EngineHost`; non-sticky failures (such
+    /// as candidate sanitizer numerical rejections or recoverable start/promotion failures) close
+    /// only this slot cleanly so co-resident serving slots continue uninterrupted. A failure after
+    /// the first changes nothing more except escalating `sticky_fault` if a sticky report arrives.
     pub(in crate::process) fn fail(&mut self, reason: String, report: proto::process::Report) {
+        if report_requires_sticky_fault(&report) {
+            self.shutdown.sticky_fault = true;
+        }
         if self.lifecycle == Lifecycle::Failed {
             return;
         }
-        if matches!(
-            &report.kind,
-            Some(report::Kind::Fault(fault))
-                if fault.kind == proto::process::FaultKind::Device as i32
-        ) {
-            self.shutdown.sticky_fault = true;
-        }
-        tracing::error!(%reason, "the epoch fails");
+        tracing::error!(%reason, sticky_fault = self.shutdown.sticky_fault, "the epoch fails");
         self.lifecycle = Lifecycle::Failed;
         self.sync_cold_capture_idle();
         // A front reads its frames in order: told first that this engine failed, a daemon holds
@@ -983,6 +998,25 @@ fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
     })
 }
 
+/// Returns whether `report` indicates a fault that may have poisoned a GPU context or left
+/// workers, collectives, or the operations lane wedged, requiring immediate `EngineHost` exit
+/// without attempting in-process slot teardown.
+///
+/// Candidate-epoch rejections and recoverable failures (`FaultKind::Start`, `Promote`, `Drain`,
+/// `Commit`, `Rollback`, `Release`, `Scheduler`, `Weights`, `Work`, and orderly `ProcessExit`)
+/// remain non-sticky by default; `MainProcess::end` still escalates to sticky if a worker fault,
+/// unhealthy `DeviceRuntime`, or failed `Engine::close` teardown is observed.
+pub(in crate::process) fn report_requires_sticky_fault(report: &proto::process::Report) -> bool {
+    match &report.kind {
+        Some(report::Kind::Stalled(_)) => true,
+        Some(report::Kind::Fault(fault)) => matches!(
+            proto::process::FaultKind::try_from(fault.kind),
+            Ok(proto::process::FaultKind::Device | proto::process::FaultKind::Operations)
+        ),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixStream;
@@ -1106,6 +1140,53 @@ mod tests {
                 );
             }
             other => panic!("expected Operated error frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn report_sticky_classification_isolates_candidate_and_recoverable_faults() {
+        use proto::process::{FaultKind, Stalled, report};
+
+        assert!(super::report_requires_sticky_fault(&lifecycle::fault(
+            FaultKind::Device,
+            "CUDA_ERROR_ILLEGAL_ADDRESS".to_owned(),
+            Some(0),
+        )));
+        assert!(super::report_requires_sticky_fault(&lifecycle::fault(
+            FaultKind::Operations,
+            "operations lane exited".to_owned(),
+            None,
+        )));
+        assert!(super::report_requires_sticky_fault(&lifecycle::report(
+            report::Kind::Stalled(Stalled {
+                generation: 0,
+                batch: "1".to_owned(),
+                job: "step".to_owned(),
+                elapsed_ms: 30_000,
+            }),
+        )));
+
+        for non_sticky in [
+            FaultKind::Start,
+            FaultKind::Promote,
+            FaultKind::Drain,
+            FaultKind::Commit,
+            FaultKind::Rollback,
+            FaultKind::Release,
+            FaultKind::Scheduler,
+            FaultKind::Weights,
+            FaultKind::Work,
+            FaultKind::ProcessExit,
+            FaultKind::Unspecified,
+        ] {
+            assert!(
+                !super::report_requires_sticky_fault(&lifecycle::fault(
+                    non_sticky,
+                    "recoverable failure".to_owned(),
+                    None,
+                )),
+                "{non_sticky:?} must not force sticky_fault unconditionally"
+            );
         }
     }
 }

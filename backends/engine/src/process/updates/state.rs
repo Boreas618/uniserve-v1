@@ -133,7 +133,8 @@ impl EpochStorage {
         drop(self.reclaim_watch.take());
     }
 
-    /// Detaches temporary switch-time host regions during orderly shutdown (skipped on faults).
+    /// Detaches temporary switch-time host regions during non-sticky shutdown (skipped on sticky
+    /// faults where workers or schedulers may be wedged).
     pub(in crate::process) fn detach_switch_host_orderly(&self, engine: &Engine) {
         if let Some(head) = engine.execution.head.as_ref() {
             let _ = operations::reclaim::detach_switch_host(
