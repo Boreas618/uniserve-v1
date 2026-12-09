@@ -2076,3 +2076,119 @@ fn prefix_seed_off_thread_trie_hashing_overlaps_and_matches_direct_chained() {
         );
     }
 }
+
+/// Zero-hit unique prompts (`shared_depth == 0 && cached < block_size`) must not be broadcast by
+/// `Message::PinSharedPrefixes` (they are already migrated directly to their single destination
+/// replica via pre-copy + handoff), while an isolated prompt that demonstrated prefix-cache reuse
+/// (`cached >= block_size`) is still seeded.
+#[test]
+fn pin_shared_prefixes_skips_unshared_zero_hit_prompts_but_keeps_reused_leaves() {
+    let (mut pred, mut pred_pool, _) = hybrid_scheduler(1, 10, 0x33, 0xBB, 1, false, true);
+    pred.groups[0].capacity.slots = 64;
+
+    let pred_root = pred.key_root(0);
+    let pred_salt = isolation_salt(&pred_root, None, 0);
+    let pred_ver = pred.serving.contexts().version();
+    let pred_decls = pred.serving.contexts().decls().to_vec();
+
+    let mut pred_catalogue = Vec::new();
+    let mut inserted = HashSet::new();
+    let mut unique_prompts: Vec<Vec<u32>> = Vec::new();
+    for lane in 0u32..5 {
+        let base = 50_000 + lane * 1_000;
+        let prompt: Vec<u32> = (base..base + 13).collect(); // 3 full blocks + 1 lookahead (`after = 1`)
+        let chain = Chained::new(
+            pred_salt.clone(),
+            prompt.clone(),
+            Vec::new(),
+            4,
+            pred_ver,
+            &pred_decls,
+        )
+        .expect("unique prompt Chained");
+        for class in [0usize, 2usize] {
+            for &d in &chain.block_digests()[class] {
+                let key = Key(d.0);
+                if inserted.insert((class as u8, key)) {
+                    pred_catalogue.push((key, class as u8, 4u16, 0u8, 1u64, 0u64));
+                }
+            }
+        }
+        let snap = chain.snapshot_digest(pred_ver, 1, 3).expect("snap k=3");
+        let snap_key = Key(snap.0);
+        if inserted.insert((1u8, snap_key)) {
+            pred_catalogue.push((snap_key, 1u8, 4u16, 0u8, 1u64, 0u64));
+        }
+        unique_prompts.push(prompt);
+    }
+    finish_initial_list(&mut pred, &mut pred_pool, pred_catalogue);
+
+    // Phase 1: 4 completely disjoint active prompts with `cached = 0` (`writes = true`).
+    for (idx, prompt) in unique_prompts[..4].iter().enumerate() {
+        insert_active_request(&mut pred, (idx + 1) as u64, prompt.clone(), None, 0);
+    }
+    pred.requests.waiting.clear();
+    let _ = drain_requests(&mut pred_pool);
+
+    let (pin_tx, pin_rx) = crossbeam_channel::bounded(1);
+    pred.apply(Message::PinSharedPrefixes(pin_tx));
+    pred.step();
+    assert!(
+        drain_requests(&mut pred_pool).is_empty(),
+        "zero-hit unshared prompts must submit zero Attach/Pin requests"
+    );
+    let pinned = pin_rx
+        .try_recv()
+        .expect("predecessor replies immediately with no candidates");
+    assert!(
+        pinned.is_empty(),
+        "zero-hit unshared prompts must not be seeded"
+    );
+
+    // Phase 2: add one disjoint prompt that already hit the prefix cache on admission (`cached = 8`).
+    insert_active_request(&mut pred, 5, unique_prompts[4].clone(), None, 8);
+    pred.requests.waiting.clear();
+    let _ = drain_requests(&mut pred_pool);
+
+    let (pin_tx2, pin_rx2) = crossbeam_channel::bounded(1);
+    pred.apply(Message::PinSharedPrefixes(pin_tx2));
+    pred.step();
+    let mut slot = 1u32;
+    for _ in 0..8 {
+        let reqs = drain_requests(&mut pred_pool);
+        if reqs.is_empty() {
+            break;
+        }
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pred_pool, id, Completion::Attached { slot });
+                    slot += 1;
+                }
+                PoolRequest::Pin { keys, .. } => {
+                    push_completion(
+                        &mut pred_pool,
+                        id,
+                        Completion::Pinned {
+                            blocks: vec![vec![]; keys.len()],
+                            host: 0,
+                        },
+                    );
+                }
+                other => panic!("unexpected pred request: {other:?}"),
+            }
+        }
+        pred.step();
+    }
+
+    let pinned2 = pin_rx2
+        .try_recv()
+        .expect("predecessor replies with reused isolated leaf");
+    assert_eq!(
+        pinned2.len(),
+        1,
+        "only the isolated prompt with admission cache reuse should be pinned"
+    );
+    assert_eq!(pinned2[0].blocks, 3);
+    assert_eq!(pinned2[0].prompt_prefix, unique_prompts[4]);
+}
