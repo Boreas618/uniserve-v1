@@ -98,8 +98,9 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
 
     // What no type states is refused whole: more tokens than the model stated, more than the
     // budget.
+    type BatchPlan<'a> = &'a [(GroupId, &'a [(RequestId, u32)])];
     let mut tight = two_requests(4);
-    let refused: [(&mut Scheduler, &[(GroupId, &[(RequestId, u32)])], Fault); 2] = [
+    let refused: [(&mut Scheduler, BatchPlan<'_>, Fault); 2] = [
         (
             &mut sched,
             &[(0, &[(1, 4)])],

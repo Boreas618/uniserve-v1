@@ -21,6 +21,7 @@ use super::frames::*;
 #[cfg(verus_keep_ghost)]
 use super::links::*;
 use super::*;
+#[cfg(verus_keep_ghost)]
 use crate::contexts::Request as CtxRequest;
 #[cfg(verus_keep_ghost)]
 use crate::contexts::{
@@ -34,6 +35,7 @@ use crate::contexts::{
     spec_withdraw_enabled,
 };
 use crate::decision::{Candidates, Pick};
+#[cfg(verus_keep_ghost)]
 use crate::requests::RequestRecord;
 #[cfg(verus_keep_ghost)]
 use crate::requests::{
@@ -64,10 +66,13 @@ use {arrival::*, completion::*, decision::*, declaration::*, loss::*, migration:
 
 verus! {
 
+/// One picked reservation range `(base, top, reserve)` drained from `Contexts`.
+pub(crate) type PickedRange = (usize, usize, Vec<(usize, usize)>);
+
 /// What `Contexts` gave for one input of `Serving`, beyond the effects already queued.
 pub(crate) struct Drained {
     /// The reservations picked: `(base, top, reserve)`.
-    pub(crate) picked: Vec<(usize, usize, Vec<(usize, usize)>)>,
+    pub(crate) picked: Vec<PickedRange>,
     /// Whether a shared block was reclaimed or demoted.
     pub(crate) reclaimed: bool,
     /// The cells a `Withdrawn` or a `Committed` left unreleased (`dropped`): only a reservation
