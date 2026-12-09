@@ -6,15 +6,17 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use crate::collections::{lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push};
+use crate::collections::{
+    lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_ext, lemma_seq_sum_push,
+    lemma_seq_sum_remove, lemma_seq_sum_swap_remove, lemma_seq_sum_update,
+};
 use crate::key::Key;
 
-use super::{BlockId, BufferPool};
 #[cfg(verus_keep_ghost)]
-use super::{
-    bid_seq_count, block_roles_ok_fields, f_bid_count, f_entry_host_refs, f_entry_refs, held_at,
-    held_eq, lemma_bid_seq_count_suffix_step,
-};
+use super::invariants::*;
+#[cfg(verus_keep_ghost)]
+use super::proofs::lemma_bid_seq_count_suffix_step;
+use super::{BlockId, BufferPool};
 #[cfg(verus_keep_ghost)]
 use crate::collections::seq_sum;
 
@@ -196,6 +198,329 @@ impl BufferPool {
         self.return_due();
         true
     }
+
+    fn holds_push_existing(&mut self, idx: usize, bid: BlockId)
+        requires
+            old(self).inv(),
+            idx < old(self).holds.keys_spec().len(),
+            held_at(old(self).ghost_held@, bid) >= 1,
+            seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(bid)) == 1,
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, bid, 1)),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+    {
+        let ghost pre_holds = self.holds.vals_spec();
+        let ghost pre_gh = self.ghost_held@;
+        let ghost pre_v = pre_holds[idx as int];
+        let mut v: Vec<BlockId> = Vec::new();
+        self.holds.swap_val(idx, &mut v);
+        v.push(bid);
+        let ghost new_v = v;
+        self.holds.swap_val(idx, &mut v);
+        proof {
+            self.ghost_held = Ghost(held_dec(pre_gh, bid, 1));
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    pre_gh,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    pre_holds,
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    b,
+                ));
+                lemma_seq_sum_push(pre_v@, bid, f_bid_count(b));
+                assert(self.holds.vals_spec() =~= pre_holds.update(idx as int, new_v));
+                lemma_seq_sum_update(pre_holds, idx as int, new_v, f_vec_bid_refs(b));
+            };
+            assert(roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+            )) by {
+                assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ) by {
+                    assert(block_roles_ok_fields(
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        pre_holds,
+                        self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
+                        pre_gh,
+                        self.ghost_priv@,
+                        self.ghost_commit@,
+                        b,
+                    ));
+                    lemma_seq_sum_push(pre_v@, bid, f_bid_count(b));
+                    assert(self.holds.vals_spec() =~= pre_holds.update(idx as int, new_v));
+                    lemma_seq_sum_update(pre_holds, idx as int, new_v, f_vec_bid_refs(b));
+                };
+            };
+        }
+    }
+
+    fn holds_push_new(&mut self, holder: u64, bid: BlockId)
+        requires
+            old(self).inv(),
+            !old(self).holds.dom_spec().contains(holder),
+            held_at(old(self).ghost_held@, bid) >= 1,
+            seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(bid)) == 1,
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, bid, 1)),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+    {
+        let ghost pre_holds = self.holds.vals_spec();
+        let ghost pre_gh = self.ghost_held@;
+        let mut v: Vec<BlockId> = Vec::with_capacity(1);
+        v.push(bid);
+        let ghost new_v = v;
+        let _ = self.holds.insert(holder, v);
+        proof {
+            reveal(crate::collections::dense_insert_vals_spec);
+            self.ghost_held = Ghost(held_dec(pre_gh, bid, 1));
+            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                b,
+            ) by {
+                assert(block_refs_ok_fields(
+                    self.blocks@,
+                    pre_gh,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    pre_holds,
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    b,
+                ));
+                lemma_seq_sum_push(Seq::empty(), bid, f_bid_count(b));
+                lemma_seq_sum_push(pre_holds, new_v, f_vec_bid_refs(b));
+            };
+            assert(roles_ok_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                self.imported_sources.vals_spec(),
+                self.ghost_held@,
+                self.ghost_priv@,
+                self.ghost_commit@,
+            )) by {
+                assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ) by {
+                    assert(block_roles_ok_fields(
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        pre_holds,
+                        self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
+                        pre_gh,
+                        self.ghost_priv@,
+                        self.ghost_commit@,
+                        b,
+                    ));
+                    lemma_seq_sum_push(Seq::empty(), bid, f_bid_count(b));
+                    lemma_seq_sum_push(pre_holds, new_v, f_vec_bid_refs(b));
+                };
+            };
+        }
+    }
+
+    pub(crate) fn holds_push(&mut self, holder: u64, bid: BlockId)
+        requires
+            old(self).inv(),
+            held_at(old(self).ghost_held@, bid) >= 1,
+            seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(bid)) == 1,
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, bid, 1)),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+    {
+        match self.holds.find(&holder) {
+            Some(idx) => self.holds_push_existing(idx, bid),
+            None => self.holds_push_new(holder, bid),
+        }
+    }
+
+    pub(crate) fn holds_remove(&mut self, holder: u64) -> (res: Option<Vec<BlockId>>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            match res {
+                Some(blks) => forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
+                    == held_at(old(self).ghost_held@, b) + bid_seq_count(blks@, b),
+                None => final(self).ghost_held@ == old(self).ghost_held@,
+            },
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            !final(self).holds.dom_spec().contains(holder),
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@ == old(self).regions@,
+            final(self).groups == old(self).groups,
+    {
+        let ghost pre_holds = self.holds.vals_spec();
+        let ghost pre_gh = self.ghost_held@;
+        let res = self.holds.remove(&holder);
+        proof {
+            reveal(crate::collections::dense_remove_vals_spec);
+            if res.is_some() {
+                let blks = res.unwrap();
+                let idx = choose|idx: int|
+                    0 <= idx < pre_holds.len()
+                    && old(self).holds.keys_spec()[idx] == holder
+                    && pre_holds[idx] == blks
+                    && self.holds.vals_spec() =~= if idx == pre_holds.len() - 1 {
+                        pre_holds.drop_last()
+                    } else {
+                        pre_holds.update(idx, pre_holds.last()).drop_last()
+                    };
+                self.ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| bid_seq_count(blks@, b)));
+                assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                    self.blocks@,
+                    self.ghost_held@,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    b,
+                ) by {
+                    assert(block_refs_ok_fields(
+                        self.blocks@,
+                        pre_gh,
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        pre_holds,
+                        self.borrows.vals_spec(),
+                        self.placing.vals_spec(),
+                        self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
+                        b,
+                    ));
+                    lemma_seq_sum_swap_remove(pre_holds, idx, f_vec_bid_refs(b));
+                };
+                assert(roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.imported_sources.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                )) by {
+                    assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        self.holds.vals_spec(),
+                        self.copies.vals_spec(),
+                        self.imported_sources.vals_spec(),
+                        self.ghost_held@,
+                        self.ghost_priv@,
+                        self.ghost_commit@,
+                        b,
+                    ) by {
+                        assert(block_roles_ok_fields(
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            pre_holds,
+                            self.copies.vals_spec(),
+                            self.imported_sources.vals_spec(),
+                            pre_gh,
+                            self.ghost_priv@,
+                            self.ghost_commit@,
+                            b,
+                        ));
+                        lemma_seq_sum_swap_remove(pre_holds, idx, f_vec_bid_refs(b));
+                    };
+                };
+            }
+        }
+        res
+    }
+
 }
 
 } // verus!
