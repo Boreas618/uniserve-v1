@@ -49,7 +49,7 @@ struct LibraryDriverOp {
 impl LibraryDriverOp {
     #[track_caller]
     fn enter(device: &Device, tag: &'static str) -> Result<Self> {
-        let budget = crate::driver_gate::HeavyDeferBudget::new();
+        let mut budget = crate::driver_gate::HeavyDeferBudget::new();
         loop {
             budget.wait_idle();
             let serial = lock(&LIBRARY_DRIVER_LOCK);
@@ -100,15 +100,11 @@ impl Drop for LoadedLibrary {
             if reclaim::discarding() {
                 return Ok(());
             }
-            // Defer `cuLibraryUnload` (which implicitly syncs in-flight GPU work across contexts
-            // inside `libcuda.so`) outside `LIBRARY_DRIVER_LOCK`, `capture_plan_gate`, and
-            // `driver_gate` while any heavy GPU step is executing in this process.
-            crate::driver_gate::wait_heavy_step_idle(device.id());
-            if reclaim::discarding() {
-                return Ok(());
-            }
             let driver = driver::driver()?;
             let result = {
+                // `LibraryDriverOp::enter` defers `cuLibraryUnload` across active heavy GPU steps
+                // outside `LIBRARY_DRIVER_LOCK`, `capture_plan_gate`, and `driver_gate` with one
+                // atomic `HeavyDeferBudget`.
                 let _op = LibraryDriverOp::enter(&device, "cuLibraryUnload")?;
                 driver.check(
                     // SAFETY: the library is owned and unloaded once.
