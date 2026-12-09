@@ -12,6 +12,7 @@ use hlse_core::dual_pool::{DualPool, DualPoolInput, Subregion};
 use hlse_core::machine::Machine;
 use platform::{DeviceId, SegmentKind, Stream};
 use proto::config::WriteProtection;
+use service::lock;
 
 use super::dual::DualShell;
 use super::extent::Extent;
@@ -92,9 +93,51 @@ pub(crate) struct SplitRelease {
 /// refused rather than unmap memory it may still write.
 const RETURN_BOUND: Duration = Duration::from_secs(60);
 
-/// Maximum segments released per chunk inside [`SplitRelease::run`] so concurrent serving steps
-/// and `LocalCopy` transfers interleave cleanly through the single in-process `driver_gate`.
-pub(super) const RELEASE_CHUNK_SEGMENTS: usize = 32;
+/// Maximum segments released or parked per chunk inside [`SplitRelease::run`] so concurrent
+/// serving steps and `LocalCopy` transfers interleave cleanly through `driver_gate` and Storage
+/// Server `unretain` bursts stay bounded (matching `GROW_CHUNK_SEGMENTS = 8` and
+/// `IMPORT_SLICE_SEGMENTS = 8`).
+pub(super) const RELEASE_CHUNK_SEGMENTS: usize = 8;
+
+/// Process-wide pacing serializer across co-resident rank threads executing [`SplitRelease::run`]
+/// chunks.
+///
+/// Without per-chunk pacing, 4+ ranks concurrently releasing 150+ segments pile up on
+/// `VMM_DRIVER_LOCK` and flood the Storage Server process with simultaneous `unretain` bursts
+/// (`cuMemRelease` inside the kernel NVIDIA RM lock outside `EngineHost`'s `driver_gate`),
+/// inducing multi-hundred-millisecond foreground `gpu_inter_step_gap` spikes at switchover.
+///
+/// Lock-order invariant: acquired ONLY inside [`SplitRelease::run`] (outside `KvStorage` lock and
+/// AFTER draining in-flight `LocalCopy` leases for the chunk) around a single bounded 8-segment
+/// unmap/park + `unretain` step.
+static RELEASE_CHUNK_GATE: Mutex<()> = Mutex::new(());
+
+/// Partitions a contiguous `park_tail` range `[start, start + count)` into high-to-low chunks of
+/// at most `max_segments` segments.
+///
+/// Calling `park_range(chunk_start, chunk_len, park_front, true)` in this high-to-low order
+/// produces the exact same `DualMapping::parked` deque order (for both `park_front = true` and
+/// `park_front = false`) as one monolithic `park_range(start, count, park_front, true)` while
+/// keeping the surviving mapped prefix contiguous and bounding each VMM unmap burst.
+pub(super) fn partition_park_tail_chunks(
+    start: usize,
+    count: usize,
+    max_segments: usize,
+) -> Vec<(usize, usize)> {
+    let chunk_size = max_segments.max(1);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::with_capacity(count.div_ceil(chunk_size));
+    let mut end = start.saturating_add(count);
+    while end > start {
+        let len = (end - start).min(chunk_size);
+        let chunk_start = end - len;
+        chunks.push((chunk_start, len));
+        end = chunk_start;
+    }
+    chunks
+}
 
 /// each, attaching parked-only `key_parts` (indices not in `indices`) to the first chunk so every
 /// mapped segment and every Storage Server key is released once without monolithic VMM stalls.
@@ -183,33 +226,63 @@ impl SplitRelease {
                         .storage
                         .release_parked_indices(release_parked_indices)?;
                 }
-                // Step 2: park borrowed peer tail handles back into `DualMapping::parked`.
+                // Step 2: park borrowed peer tail handles back into `DualMapping::parked` in
+                // bounded high-to-low chunks so each VMM unmap burst stays small and exact
+                // `DualMapping::parked` deque ordering is preserved.
                 let mut parked_back = 0usize;
                 if let Some((start, count, park_front)) = *park_tail {
-                    self.target
-                        .storage
-                        .park_range(start, count, park_front, true)?;
-                    parked_back = count;
+                    let park_chunks =
+                        partition_park_tail_chunks(start, count, RELEASE_CHUNK_SEGMENTS);
+                    let park_chunk_count = park_chunks.len();
+                    for (idx, (chunk_start, chunk_len)) in park_chunks.into_iter().enumerate() {
+                        let range_indices: Vec<usize> =
+                            (chunk_start..chunk_start + chunk_len).collect();
+                        // Drain active `LocalCopy` leases OUTSIDE `RELEASE_CHUNK_GATE`.
+                        self.target
+                            .storage
+                            .prepare_unmap_segments(&range_indices, false)?;
+                        {
+                            let _pace = lock(&RELEASE_CHUNK_GATE);
+                            self.target.storage.park_range(
+                                chunk_start,
+                                chunk_len,
+                                park_front,
+                                true,
+                            )?;
+                        }
+                        parked_back += chunk_len;
+                        if idx + 1 < park_chunk_count {
+                            std::thread::yield_now();
+                        }
+                    }
                 }
                 (release_parked_indices.len(), parked_back)
             }
         };
         // Step 3: unmap subregion-owned mapped tail segments and drop released Storage Server keys
-        // in bounded chunks (`RELEASE_CHUNK_SEGMENTS`) so concurrent serving steps and `LocalCopy`
-        // transfers interleave through `driver_gate` instead of stalling behind one monolithic
-        // unmap.
+        // in bounded paced chunks (`RELEASE_CHUNK_SEGMENTS`) so concurrent serving steps and
+        // `LocalCopy` transfers interleave cleanly through `driver_gate` and Storage Server
+        // `cuMemRelease` bursts stay bounded across concurrent ranks.
         let chunks =
             partition_release_chunks(&self.indices, &self.key_parts, RELEASE_CHUNK_SEGMENTS);
         let total_chunks = chunks.len();
         if !chunks.is_empty() {
             let config = self.target.segmented_config();
             for (chunk_idx, (seg_chunk, key_chunk)) in chunks.into_iter().enumerate() {
-                owner.release_segments_with_keys(
-                    &config,
-                    &self.target.storage,
-                    &seg_chunk,
-                    &key_chunk,
-                )?;
+                // Detach from `DeviceBufferRegistry` and drain active `LocalCopy` leases BEFORE
+                // acquiring `RELEASE_CHUNK_GATE` so a waiting copy never stalls other ranks.
+                self.target
+                    .storage
+                    .prepare_unmap_segments(&seg_chunk, true)?;
+                {
+                    let _pace = lock(&RELEASE_CHUNK_GATE);
+                    owner.release_segments_with_keys(
+                        &config,
+                        &self.target.storage,
+                        &seg_chunk,
+                        &key_chunk,
+                    )?;
+                }
                 if chunk_idx + 1 < total_chunks {
                     std::thread::yield_now();
                 }
