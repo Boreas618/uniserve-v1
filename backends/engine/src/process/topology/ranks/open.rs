@@ -1,5 +1,6 @@
 //! Opening ranks over an opened session, binding, worker spawning, and capacities.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
@@ -102,32 +103,33 @@ pub(crate) fn open_ranks_with(
         regions.push(Some((rw, ro)));
     }
 
-    let open_ctx = crate::process::control::host::SlotContext::current();
-    let opened: Vec<(Segments, Option<Segments>)> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(ranks.len());
-        for (index, (rank, region)) in ranks.iter_mut().zip(&regions).enumerate() {
-            let spec = region
+    let union_groups: Vec<Arc<crate::parallel::HostGroup>> = ranks
+        .iter()
+        .filter_map(|rank| {
+            let Loaded::Text(text) = &rank.loaded;
+            text.union.as_ref().map(|(group, ..)| Arc::clone(group))
+        })
+        .collect();
+    let specs: Vec<_> = regions
+        .iter()
+        .map(|region| {
+            region
                 .as_ref()
-                .map(|((_, rw), ro)| (*rw, ro.as_ref().map(|(_, ro)| *ro)));
-            let ctx = open_ctx.clone();
-            let handle = std::thread::Builder::new()
-                .name(format!("rank-open-{index}"))
-                .spawn_scoped(scope, move || {
-                    let _ctx = ctx.enter();
-                    open_rank(rank, spec, markers, store)
-                })
-                .context("starting a rank's opening")?;
-            handles.push(handle);
+                .map(|((_, rw), ro)| (*rw, ro.as_ref().map(|(_, ro)| *ro)))
+        })
+        .collect();
+    let opened = match run_rank_opens(
+        ranks.iter_mut().zip(specs),
+        &union_groups,
+        |rank| rank.model_runner.rank(),
+        |rank, spec, open_abort| open_rank(rank, spec, markers, store, open_abort),
+    ) {
+        Ok(opened) => opened,
+        Err(error) => {
+            cleanup_failed_open(ranks);
+            return Err(error);
         }
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("a rank's opening panicked"))?
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
+    };
 
     // Every rank that maps a region creates the same segments of it, which the head grants once.
     let mut created: Vec<(String, Segments)> = Vec::new();
@@ -158,6 +160,244 @@ pub(crate) fn open_ranks_with(
 type RegionTable<'a> = (u32, &'a Segments);
 type RankRegionSpec<'a> = (RegionTable<'a>, Option<RegionTable<'a>>);
 
+/// Marker embedded in sibling cancellation errors so [`run_rank_opens`] surfaces the real
+/// root-cause rank failure ahead of secondary abort/cancellation consequences.
+const SIBLING_ABORT_MSG: &str = "aborted after a sibling rank failed to open";
+
+/// RAII guard that aborts all local expert-union [`crate::parallel::HostGroup`]s and sets
+/// `open_abort` if a `rank-open-*` thread returns `Err` or unwinds from a panic, waking any
+/// sibling rank blocked inside `all_gather_bytes` / `barrier` within milliseconds.
+struct OpenAbortGuard<'a> {
+    abort: &'a AtomicBool,
+    groups: &'a [Arc<crate::parallel::HostGroup>],
+    armed: bool,
+}
+
+impl Drop for OpenAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.abort.store(true, Ordering::Release);
+            for group in self.groups {
+                group.abort();
+            }
+        }
+    }
+}
+
+/// Runs `work` on one scoped `rank-open-{index}` thread per item, inheriting the current
+/// [`crate::process::control::host::SlotContext`]. Any rank failure, panic, or thread-spawn
+/// error immediately aborts `union_groups` and sets the shared `open_abort` flag so sibling ranks
+/// blocked in `HostGroup` collectives unwind immediately, joins every spawned thread, and reports
+/// the root-cause failure(s) before secondary abort consequences.
+fn run_rank_opens<R, S, T>(
+    items: impl ExactSizeIterator<Item = (R, S)>,
+    union_groups: &[Arc<crate::parallel::HostGroup>],
+    rank_id: impl Fn(&R) -> u32,
+    work: impl Fn(R, S, &AtomicBool) -> Result<T> + Sync,
+) -> Result<Vec<T>>
+where
+    R: Send,
+    S: Send,
+    T: Send,
+{
+    let open_ctx = crate::process::control::host::SlotContext::current();
+    let open_abort = AtomicBool::new(false);
+    let count = items.len();
+    let outcomes: Vec<(u32, Result<T>)> = std::thread::scope(|scope| {
+        let mut spawned = Vec::with_capacity(count);
+        for (index, (item, spec)) in items.enumerate() {
+            let rank = rank_id(&item);
+            let ctx = open_ctx.clone();
+            let open_abort = &open_abort;
+            let work = &work;
+            let handle = std::thread::Builder::new()
+                .name(format!("rank-open-{index}"))
+                .spawn_scoped(scope, move || {
+                    let mut guard = OpenAbortGuard {
+                        abort: open_abort,
+                        groups: union_groups,
+                        armed: true,
+                    };
+                    let _ctx = ctx.enter();
+                    let result = work(item, spec, open_abort);
+                    if result.is_ok() {
+                        guard.armed = false;
+                    }
+                    result
+                });
+            if handle.is_err() {
+                open_abort.store(true, Ordering::Release);
+                for group in union_groups {
+                    group.abort();
+                }
+            }
+            spawned.push((rank, handle));
+        }
+
+        spawned
+            .into_iter()
+            .map(|(rank, handle)| {
+                let outcome = match handle {
+                    Ok(handle) => handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("a rank's opening panicked"))),
+                    Err(error) => {
+                        Err(anyhow::Error::new(error).context("starting a rank's opening"))
+                    }
+                };
+                (rank, outcome)
+            })
+            .collect()
+    });
+
+    let mut values = Vec::with_capacity(outcomes.len());
+    let mut root_causes = Vec::new();
+    let mut secondary = Vec::new();
+    for (rank, outcome) in outcomes {
+        match outcome {
+            Ok(value) => values.push(value),
+            Err(error) => {
+                let rendered = format!("{error:#}");
+                if rendered.contains(SIBLING_ABORT_MSG) || rendered.contains("host group aborted") {
+                    secondary.push(format!("rank {rank}: {rendered}"));
+                } else {
+                    root_causes.push(format!("rank {rank}: {rendered}"));
+                }
+            }
+        }
+    }
+    if !root_causes.is_empty() {
+        bail!("opening the ranks failed: {}", root_causes.join("; "));
+    }
+    if !secondary.is_empty() {
+        bail!("opening the ranks failed: {}", secondary.join("; "));
+    }
+    Ok(values)
+}
+
+/// Releases partially opened runners, pools, streams, and expert-exchange transports in parallel
+/// across all ranks when [`open_ranks_with`] aborts on a partial failure.
+fn cleanup_failed_open(ranks: &mut [LoadedRank]) {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ranks
+            .iter_mut()
+            .enumerate()
+            .map(|(index, rank)| {
+                std::thread::Builder::new()
+                    .name(format!("rank-open-cleanup-{index}"))
+                    .spawn_scoped(scope, move || {
+                        let Loaded::Text(text) = &mut rank.loaded;
+                        let member = text.runner.as_mut().and_then(Runner::leave_union);
+                        drop(text.runner.take());
+                        drop(text.media.take());
+                        drop(text.planning.take());
+                        drop(text.media_planned.take());
+                        drop(rank.pool.take());
+                        rank.streams.clear();
+                        if let Some(member) = member {
+                            let _ = member.release();
+                        }
+                    })
+            })
+            .collect();
+        for handle in handles.into_iter().flatten() {
+            let _ = handle.join();
+        }
+    });
+    let _ = platform::reclaim::flush();
+}
+
+/// Minimum whole-segment KV units needed at `open_rank` when a fresh region (`table.is_empty()`)
+/// opens beside a live predecessor epoch (`coexisting`).
+///
+/// Cold starts pre-allocate `first` units (`fewest_units + slots * state_bytes` rounded to whole
+/// segments — e.g. 63 segments / 8.46 GiB for 128 slots of Qwen3.6 GDN state). During a
+/// cross-layout switch while a live predecessor still occupies the same physical GPU, warm-up and
+/// CUDA graph capture address only the padding unit (`unit 0`) plus one request's minimum layout
+/// (`least`). Seeding just the minimum whole segments (`1 ro + least rw` in dual-arena mode, or
+/// `least` in single-arena mode) prevents pre-cutover quota overshoot before `epoch::settle_warm`
+/// (`create_fitting`) and post-cutover `epoch::grow` expand the pool into available room.
+fn cross_layout_seed_units(units: u32, least: u32, first: u32, unit_bytes: u64, dual: bool) -> u32 {
+    let per_segment = crate::storage::pool::segments::segment_units(unit_bytes, unit_bytes)
+        .unwrap_or(1)
+        .max(1);
+    let min_rw = least
+        .div_ceil(per_segment)
+        .max(1)
+        .saturating_mul(per_segment);
+    let seed = if dual {
+        min_rw.saturating_add(per_segment)
+    } else {
+        min_rw
+    };
+    seed.min(first).min(units)
+}
+
+/// Computes initial `(target_ro, target_rw)` segment counts for a dual-arena (`ro_spec.is_some()`)
+/// rank in [`open_rank`].
+fn initial_dual_targets(
+    units: u32,
+    least: u32,
+    first: u32,
+    unit_bytes: u64,
+    existing_ro: u32,
+    (standing_by, replaces, coexisting): (bool, bool, bool),
+) -> (u32, u32) {
+    let warm_rw = crate::storage::pool::warm_rw_segments(units);
+    let ro_empty = existing_ro == 0;
+    let creates = !standing_by && (!replaces || ro_empty);
+    if ro_empty {
+        let target_total = if !creates {
+            0
+        } else if coexisting || replaces {
+            cross_layout_seed_units(units, least, first, unit_bytes, true)
+        } else {
+            first.min(units)
+        };
+        crate::storage::pool::initial_dual_seed(units, (0, 0), target_total)
+    } else {
+        // `ImmutableArena` (`ro_table`) is shared across same-layout epochs via
+        // `BufferPool::segments`; `MutableArena` (`kv_rw`, `column = 3`) is always epoch-private
+        // and never enters `BufferPool::segments`. Import every existing `ro_table` segment,
+        // create additional `ro` segments only when `!standing_by && !replaces` and `first` asks
+        // beyond `existing_ro + warm_rw`, and seed this epoch's own `MutableArena` for warm-up
+        // (grown to `warm_rw` in `epoch::settle_warm`).
+        let target_total = if creates {
+            first.min(units).max(existing_ro)
+        } else {
+            existing_ro
+        };
+        let ideal_ro = target_total.saturating_sub(warm_rw.min(target_total));
+        let target_ro = ideal_ro.max(existing_ro).min(units);
+        let room_rw = units.saturating_sub(target_ro);
+        let seed_rw = if !creates || room_rw == 0 {
+            0
+        } else {
+            first.max(1).min(warm_rw).min(room_rw)
+        };
+        (target_ro, seed_rw)
+    }
+}
+
+/// Computes initial `held` units for a single-arena (`ro_spec.is_none()`) rank in [`open_rank`].
+fn initial_single_held(
+    units: u32,
+    least: u32,
+    first: u32,
+    unit_bytes: u64,
+    table_empty: bool,
+    (standing_by, replaces, coexisting): (bool, bool, bool),
+) -> u32 {
+    let creates = !standing_by && (!replaces || table_empty);
+    if !creates {
+        0
+    } else if table_empty && (coexisting || replaces) {
+        cross_layout_seed_units(units, least, first, unit_bytes, false)
+    } else {
+        first
+    }
+}
+
 /// Opens one rank over `region`, its KV region(s) of `units` units, the padding unit included, as
 /// the session numbers it, and the region's segment table `table` (steps 16-22, [`open_ranks`]).
 fn open_rank(
@@ -165,10 +405,18 @@ fn open_rank(
     region: Option<RankRegionSpec<'_>>,
     markers: Option<&Arc<crate::profiling::markers::Markers>>,
     store: &Arc<crate::stats::Store>,
+    open_abort: &AtomicBool,
 ) -> Result<(Segments, Option<Segments>)> {
-    if crate::process::control::host::slot_shutting_down() {
-        bail!("epoch slot shutting down");
-    }
+    let check_open_alive = || -> Result<()> {
+        if crate::process::control::host::slot_shutting_down() {
+            bail!("epoch slot shutting down");
+        }
+        if open_abort.load(Ordering::Acquire) {
+            bail!("{SIBLING_ABORT_MSG}");
+        }
+        Ok(())
+    };
+    check_open_alive()?;
     let device = rank.device()?;
     let began = std::time::Instant::now();
     let LoadedRank {
@@ -212,14 +460,15 @@ fn open_rank(
             (device, *multiprocessors),
             rank.model.as_ref(),
             Arc::clone(group),
-            join_hook(Arc::clone(targets), *place),
+            join_hook(Arc::clone(group), Arc::clone(targets), *place),
         )?,
         None => None,
     };
 
     let epoch = model_runner.epoch();
     let standing_by = model_runner.is_standby();
-    let creates_past = |table: &Segments| !standing_by && (!rank.replaces || table.is_empty());
+    let coexisting = super::model::beside(&model_runner.launch).is_some();
+    let least = fewest_units(&layout, rank.unit);
     let (segments, created_rw, created_ro, initial_rw_segments, defer_shared_prefix) = match region
     {
         Some(((_, rw_table), ro_spec)) => {
@@ -228,34 +477,24 @@ fn open_rank(
             // physical budget (`ro + rw == total`, 0 extra HBM).
             if let Some((_, ro_table)) = ro_spec {
                 let existing_ro: u32 = ro_table.iter().map(|&(_, _, u)| u).sum();
-                let warm_rw = crate::storage::pool::warm_rw_segments(units);
-                let creates = !standing_by && (!rank.replaces || ro_table.is_empty());
-                let (target_ro, target_rw) = if ro_table.is_empty() {
-                    let target_total = if creates { rank.first.min(units) } else { 0 };
-                    crate::storage::pool::initial_dual_seed(units, (0, 0), target_total)
-                } else {
-                    // `ImmutableArena` (`ro_table`) is shared across same-layout epochs via
-                    // `BufferPool::segments`; `MutableArena` (`kv_rw`, `column = 3`) is always
-                    // epoch-private and never enters `BufferPool::segments`. Import every existing
-                    // `ro_table` segment, create additional `ro` segments only when `!standing_by
-                    // && !replaces` and `rank.first` asks beyond `existing_ro + warm_rw`, and seed
-                    // this epoch's own `MutableArena` for warm-up (grown to `warm_rw` in
-                    // `epoch::settle_warm`).
-                    let target_total = if creates {
-                        rank.first.min(units).max(existing_ro)
-                    } else {
-                        existing_ro
-                    };
-                    let ideal_ro = target_total.saturating_sub(warm_rw.min(target_total));
-                    let target_ro = ideal_ro.max(existing_ro).min(units);
-                    let room_rw = units.saturating_sub(target_ro);
-                    let seed_rw = if !creates || room_rw == 0 {
-                        0
-                    } else {
-                        rank.first.max(1).min(warm_rw).min(room_rw)
-                    };
-                    (target_ro, seed_rw)
-                };
+                let (target_ro, target_rw) = initial_dual_targets(
+                    units,
+                    least,
+                    rank.first,
+                    rank.unit,
+                    existing_ro,
+                    (standing_by, rank.replaces, coexisting),
+                );
+                if ro_table.is_empty() && (coexisting || rank.replaces) && !standing_by {
+                    tracing::info!(
+                        rank = model_runner.rank(),
+                        units,
+                        first = rank.first,
+                        target_ro,
+                        target_rw,
+                        "seeding coexisting cross-layout dual arena with minimal pre-cutover segments"
+                    );
+                }
 
                 let (ro_segs, ro_new) = if target_ro == 0
                     && ro_table.is_empty()
@@ -307,11 +546,14 @@ fn open_rank(
                     defer_shared,
                 )
             } else {
-                let held = if creates_past(rw_table) {
-                    rank.first
-                } else {
-                    0
-                };
+                let held = initial_single_held(
+                    units,
+                    least,
+                    rank.first,
+                    rank.unit,
+                    rw_table.is_empty(),
+                    (standing_by, rank.replaces, coexisting),
+                );
                 let (segs, created) =
                     plane_segments(epoch, (units, held), rank.unit, rank.unit, rw_table)?;
                 // On a same-layout switch in single-arena mode (`Off`/`Trial`), map only the fewest
@@ -404,6 +646,7 @@ fn open_rank(
     let (_, fraction) = model_runner.fractions()?;
     let peers = model_runner.peers(device)?;
     let kv_peers = model_runner.kv_peers(device)?;
+    check_open_alive()?;
     let pool = GraphPool::open(
         Arc::clone(&client),
         (device, &peers),
@@ -416,6 +659,7 @@ fn open_rank(
     // Serving compute runs on a dedicated high-priority stream (`serving_priority`, e.g. `-4` on
     // GB200) strictly above background `least`-priority (`0`) capture, weight derivation, KV
     // offload, and sanitizer work while leaving `greatest` (`-5`) for collective side streams.
+    check_open_alive()?;
     let stream = Stream::with_serving_priority(device)
         .with_context(|| format!("creating device {}'s serving stream", device.0))?;
     // The arena's step pages lie after its region's memory in the same view.
@@ -508,7 +752,8 @@ fn open_rank(
     if let Some(plan) = rank.planning.take() {
         graphs.hold_planning(plan);
     }
-    let mut runner = model_runner.runner(
+    check_open_alive()?;
+    let runner = model_runner.runner(
         Arc::clone(&rank.model),
         config.clone(),
         graphs,
@@ -518,14 +763,21 @@ fn open_rank(
         member,
         kernels,
     )?;
+    // Publish `runner`, `pool`, `cache`, and `stream` immediately so any later failure unwinds
+    // through `open_ranks_with`'s parallel teardown rather than dropping a single rank's
+    // expert-exchange transport inline on one thread.
+    rank.config = config;
+    rank.cache = cache;
+    *rank_pool = Some(Arc::new(Mutex::new(pool)));
+    streams.push(("device", stream));
+    let runner = rank.runner.insert(runner);
     runner.set_store(Arc::clone(store));
     if rank.has_content {
         runner.set_content()?;
     }
     // A model of blocks computes each function over the groups of the block that computes it.
     runner.set_partitionings(model_runner.partitionings(&rank.block_axes));
-    crate::runner::Forward::graphs(&runner).adopt_profiles(&rank.profiles);
-    streams.push(("device", stream));
+    crate::runner::Forward::graphs(runner).adopt_profiles(&rank.profiles);
 
     tracing::info!(
         rank = model_runner.rank(),
@@ -533,12 +785,9 @@ fn open_rank(
         group = model_runner.group(),
         units,
         created = created.0.len() + created.1.as_ref().map_or(0, Vec::len),
+        initial_rw = initial_rw_segments.unwrap_or(0),
         "the rank opened its memory over the session's regions"
     );
-    rank.config = config;
-    rank.cache = cache;
-    *rank_pool = Some(Arc::new(Mutex::new(pool)));
-    rank.runner = Some(runner);
     Ok(created)
 }
 
@@ -1407,5 +1656,170 @@ mod tests {
         for peer in peers {
             assert!(peer.join().unwrap());
         }
+    }
+
+    #[test]
+    fn run_rank_opens_aborts_blocked_union_siblings_on_error_and_panic_and_surfaces_root_cause() {
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        // Case 1: Ranks 0 and 1 enter `HostGroup::all_gather_bytes` (matching `alltoall` 72-byte
+        // handle exchange) while rank 2 fails with a quota error. Both blocked siblings must
+        // unblock within milliseconds and the returned error must report rank 2's root cause.
+        let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(4)
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let entered = Arc::new(Barrier::new(4));
+        let began = Instant::now();
+        let err = run_rank_opens(
+            (0u32..4).map(|r| (r, Arc::clone(&groups[r as usize]))),
+            &groups,
+            |&r| r,
+            |rank, group, abort| {
+                if rank < 2 {
+                    entered.wait();
+                    group
+                        .all_gather_bytes(&[rank as u8; 72])
+                        .map_err(anyhow::Error::from)?;
+                    Ok(rank)
+                } else if rank == 2 {
+                    entered.wait();
+                    bail!("quota deficit 2188902400 bytes")
+                } else {
+                    entered.wait();
+                    if abort.load(Ordering::Acquire) {
+                        bail!("{SIBLING_ABORT_MSG}");
+                    }
+                    group
+                        .all_gather_bytes(&[rank as u8; 72])
+                        .map_err(anyhow::Error::from)?;
+                    Ok(rank)
+                }
+            },
+        )
+        .expect_err("partial rank failure must fail open");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "abort took {:?}",
+            began.elapsed()
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("rank 2: quota deficit 2188902400 bytes"),
+            "root cause must not be masked by secondary sibling abort: {msg}"
+        );
+        assert!(
+            !msg.contains("host group aborted"),
+            "secondary sibling abort must not clutter root cause: {msg}"
+        );
+
+        // Case 2: A panic on one rank must also trigger `OpenAbortGuard` and wake blocked
+        // siblings immediately instead of hanging `std::thread::scope`.
+        let groups: Vec<Arc<crate::parallel::HostGroup>> = crate::parallel::HostGroup::local(3)
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let entered = Arc::new(Barrier::new(3));
+        let began = Instant::now();
+        let panic_err = run_rank_opens(
+            (0u32..3).map(|r| (r, Arc::clone(&groups[r as usize]))),
+            &groups,
+            |&r| r,
+            |rank, group, _| {
+                entered.wait();
+                if rank == 2 {
+                    panic!("simulated rank open panic");
+                }
+                group
+                    .all_gather_bytes(&[rank as u8; 72])
+                    .map_err(anyhow::Error::from)?;
+                Ok(rank)
+            },
+        )
+        .expect_err("rank panic must fail open");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "panic abort took {:?}",
+            began.elapsed()
+        );
+        assert!(
+            format!("{panic_err:#}").contains("panicked"),
+            "{panic_err:#}"
+        );
+    }
+
+    #[test]
+    fn cross_layout_initial_seed_shrinks_coexisting_fresh_region_and_preserves_cold_and_same_layout()
+     {
+        const SLAB_128M: u64 = 128 << 20;
+        const SLAB_16M: u64 = 16 << 20;
+
+        // Cold start (`coexisting = false`, `replaces = false`, `existing_ro = 0`): keeps full
+        // `first = 63` segments (`ro = 1, rw = 62`) unchanged.
+        assert_eq!(
+            initial_dual_targets(805, 1, 63, SLAB_128M, 0, (false, false, false)),
+            (1, 62)
+        );
+
+        // Cross-layout switch beside live predecessor (`DP4 -> DEP4`, `coexisting = true`,
+        // `existing_ro = 0`): seeds only minimal `1 ro + 1 rw = 2` segments (saving 61 x 128 MiB
+        // = 8.19 GiB/GPU before `settle_warm` / `create_fitting` expands into free room).
+        assert_eq!(
+            initial_dual_targets(805, 1, 63, SLAB_128M, 0, (false, false, true)),
+            (1, 1)
+        );
+
+        // Smaller slab granularity where `least = 4` units: seeds `1 ro + 4 rw = 5` segments so
+        // warm-up and initial live state fit without allocating all 63 slot-state segments.
+        assert_eq!(
+            initial_dual_targets(400, 4, 63, SLAB_16M, 0, (false, false, true)),
+            (1, 4)
+        );
+
+        // Tiny 1-unit arena stays within `units` (`ro = 0, rw = 1`).
+        assert_eq!(
+            initial_dual_targets(1, 1, 1, SLAB_128M, 0, (false, false, true)),
+            (0, 1)
+        );
+
+        // Same-layout switch (`existing_ro > 0`): preserves shared `ImmutableArena` segments.
+        assert_eq!(
+            initial_dual_targets(494, 1, 63, SLAB_128M, 100, (false, false, true)),
+            (100, 63)
+        );
+
+        // Standby (`standing_by = true`): allocates zero new segments on both fresh and shared
+        // regions.
+        assert_eq!(
+            initial_dual_targets(805, 1, 63, SLAB_128M, 0, (true, false, true)),
+            (0, 0)
+        );
+        assert_eq!(
+            initial_dual_targets(494, 1, 63, SLAB_128M, 100, (true, false, false)),
+            (100, 0)
+        );
+
+        // Single-arena mode (`WriteProtection::Off`): cold start keeps `first = 63`, coexisting
+        // cross-layout fresh region shrinks to `least = 1`, same-layout non-empty table keeps
+        // `first = 63`, and standby stays `0`.
+        assert_eq!(
+            initial_single_held(805, 1, 63, SLAB_128M, true, (false, false, false)),
+            63
+        );
+        assert_eq!(
+            initial_single_held(805, 1, 63, SLAB_128M, true, (false, false, true)),
+            1
+        );
+        assert_eq!(
+            initial_single_held(494, 1, 63, SLAB_128M, false, (false, false, true)),
+            63
+        );
+        assert_eq!(
+            initial_single_held(805, 1, 63, SLAB_128M, true, (true, false, true)),
+            0
+        );
     }
 }
