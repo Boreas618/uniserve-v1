@@ -421,3 +421,124 @@ fn mesh_agree_on_enforces_cross_host_equality() {
     );
     assert!(mesh::agree_on("test", Some(7_u32), vec![Some(8)]).is_err());
 }
+
+/// `collect_segment_facts` must release every per-rank cache mutex BEFORE invoking blocking room
+/// queries (`client.usage` / `cuMemGetInfo_v2`), run concurrently across threads without any
+/// per-rank lock convoy, and coalesce duplicate room queries for ranks sharing the same `DeviceId`.
+#[test]
+fn segment_facts_drops_cache_lock_before_room_query_coalesces_devices_and_runs_concurrently() {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct FakeRank {
+        device: DeviceId,
+        gpu: [u8; 16],
+        cache: Mutex<Option<(CacheTable, u64)>>,
+    }
+
+    let ranks = vec![
+        FakeRank {
+            device: DeviceId(0),
+            gpu: [1; 16],
+            cache: Mutex::new(Some((table(2), 1024))),
+        },
+        FakeRank {
+            device: DeviceId(0),
+            gpu: [1; 16],
+            cache: Mutex::new(Some((table(3), 2048))),
+        },
+        FakeRank {
+            device: DeviceId(1),
+            gpu: [2; 16],
+            cache: Mutex::new(Some((table(1), 4096))),
+        },
+        FakeRank {
+            device: DeviceId(2),
+            gpu: [3; 16],
+            cache: Mutex::new(None),
+        },
+    ];
+
+    let rendezvous = (Mutex::new(0usize), Condvar::new());
+    let device0_queries = AtomicUsize::new(0);
+    let device1_queries = AtomicUsize::new(0);
+    let room_for = |device: DeviceId| Room {
+        quota: (device.0 as u64 + 1) * 100,
+        quota_deficit: 0,
+        free: (device.0 as u64 + 1) * 200,
+        elsewhere: 0,
+    };
+
+    // First verify on a single thread (zero cross-thread lock noise) that every cache mutex is
+    // strictly dropped BEFORE `query_room` executes.
+    let single = segments::collect_segment_facts(
+        &ranks,
+        |rank| rank.device,
+        |rank| rank.cache.lock().unwrap().clone(),
+        |rank| {
+            assert!(
+                rank.cache.try_lock().is_ok(),
+                "cache mutex remained locked during blocking room query"
+            );
+            Ok((rank.gpu, room_for(rank.device)))
+        },
+    )
+    .unwrap();
+
+    let run_sweep = || {
+        segments::collect_segment_facts(
+            &ranks,
+            |rank| rank.device,
+            |rank| rank.cache.lock().unwrap().clone(),
+            |rank| {
+                if rank.device == DeviceId(0) {
+                    device0_queries.fetch_add(1, Ordering::Relaxed);
+                    // Wait until BOTH threads enter `query_room` simultaneously on DeviceId(0),
+                    // proving zero per-rank lock serializes concurrent room queries.
+                    let (lock, cvar) = &rendezvous;
+                    let mut entered = lock.lock().unwrap();
+                    *entered += 1;
+                    cvar.notify_all();
+                    let (guard, timeout) = cvar
+                        .wait_timeout_while(entered, Duration::from_secs(5), |count| *count < 2)
+                        .unwrap();
+                    assert!(
+                        !timeout.timed_out() && *guard >= 2,
+                        "concurrent segment_facts calls serialized behind a per-rank lock"
+                    );
+                    drop(guard);
+                    // Both threads are past `ranks[0]`'s `snapshot_table`; its cache mutex must
+                    // be unlocked while `query_room` runs.
+                    assert!(
+                        rank.cache.try_lock().is_ok(),
+                        "cache mutex remained locked during concurrent blocking room query"
+                    );
+                } else if rank.device == DeviceId(1) {
+                    device1_queries.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok((rank.gpu, room_for(rank.device)))
+            },
+        )
+        .unwrap()
+    };
+
+    let (first, second) = std::thread::scope(|scope| {
+        let t1 = scope.spawn(run_sweep);
+        let t2 = scope.spawn(run_sweep);
+        (t1.join().unwrap(), t2.join().unwrap())
+    });
+
+    // Two concurrent threads each queried DeviceId(0) ONCE (coalesced across its two ranks) and
+    // DeviceId(1) ONCE, and skipped DeviceId(2) which had no split segment table.
+    assert_eq!(device0_queries.load(Ordering::Relaxed), 2);
+    assert_eq!(device1_queries.load(Ordering::Relaxed), 2);
+
+    let expected = vec![
+        ([1; 16], room_for(DeviceId(0)), table(2), 1024),
+        ([1; 16], room_for(DeviceId(0)), table(3), 2048),
+        ([2; 16], room_for(DeviceId(1)), table(1), 4096),
+    ];
+    assert_eq!(single, expected);
+    assert_eq!(first, expected);
+    assert_eq!(second, expected);
+}
