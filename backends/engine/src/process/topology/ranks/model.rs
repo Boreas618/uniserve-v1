@@ -494,13 +494,14 @@ impl ModelRunner {
             (source.clone(), constants("stamp")),
             (source, constants("clock")),
         ];
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         let compiled = std::thread::scope(|scope| {
             let handles: Vec<_> = self
                 .devices
                 .iter()
                 .map(|&device| {
                     let sources = &sources;
-                    scope.spawn(move || {
+                    slot_ctx.spawn_scoped(scope, move || {
                         let images = compiler.images(device, sources)?;
                         let kernels = crate::profiling::markers::Kernels {
                             stamp: Arc::clone(&images[0]),

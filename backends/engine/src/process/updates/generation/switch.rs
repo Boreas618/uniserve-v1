@@ -843,8 +843,11 @@ fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> 
     if !binding.has_peers() {
         return reclaim_local(workers, binding);
     }
+    let slot_ctx = crate::process::control::host::SlotContext::current();
     std::thread::scope(|scope| {
-        let peers = scope.spawn(|| binding.reclaim_peers().map_err(anyhow::Error::from));
+        let peers = slot_ctx.spawn_scoped(scope, || {
+            binding.reclaim_peers().map_err(anyhow::Error::from)
+        });
         let local = reclaim_local(workers, binding);
         let peers = peers
             .join()

@@ -52,6 +52,15 @@
 //! [`Engine::close`] ends the epoch in the order its parts depend on one another: the schedulers,
 //! then the workers, the peer links, the session, and the devices' contexts.
 
+mod peer;
+mod planes;
+pub(crate) use planes::{
+    EpochTransition, ExecutionPlane, Observability, PeerLinks, SchedulerPlane, SchedulerThread,
+};
+
+use peer::{
+    Links, held_groups, instrument, meet, start_peer, warm_up, warmup_profile, weight_binding,
+};
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -59,16 +68,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crate::batch::{Capacity, Generations, Numerics};
-use crate::executor::Route;
-use crate::executor::messages::{FromPeer, MainProcessResponse};
+use crate::executor::messages::MainProcessResponse;
 use crate::executor::peers::{Liveness, PendingResponse, Remote};
-use crate::executor::upstream::Upstream;
 use crate::profiling::counters::Counters;
-use crate::worker::Worker;
-use crate::worker::completion::Status;
 use anyhow::{Context as _, Result, bail};
 use arc_swap::ArcSwap;
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Sender;
 use platform::DeviceId;
 use proto::config::{DeviceKind, EngineArgs, SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::request::{GenerationFeatures, GenerationLimits};
@@ -77,109 +82,29 @@ use storage::runtime::{GroupId, Open, Opened, Segments};
 
 use super::binding::{Target as LoadTarget, WeightBinding};
 use super::ranks::{
-    Backing, FIRST_GENERATION, LoadedRank, Meeting, ModelRunner, Place, Placing, beside, bind,
-    capacities, group_numbers, layout, load_ranks_with_hook, open_ranks_with, served, spawn_with,
-    standby,
+    Backing, FIRST_GENERATION, ModelRunner, Place, Placing, beside, bind, capacities,
+    group_numbers, layout, load_ranks_with_hook, open_ranks_with, served, spawn_with, standby,
 };
 use super::shapes::{lowered, step_budget};
 use crate::executor::{Executor, WorkerExecutor};
-use crate::parallel::{Rendezvous, SERVING};
-use crate::process::sanitizer::SanitizerMember;
-use crate::process::updates::{epoch, operations};
-use crate::scheduler::{Ceilings, ceilings};
+use crate::process::updates::epoch;
+use crate::scheduler::ceilings;
 use crate::scheduler::{Message, Output, Scheduler};
 use crate::storage::client::{StorageClient, StorageLaunch};
 
 /// The started epoch: its schedulers and the ranks they drive (module documentation).
 pub struct Engine {
-    /// One per data-parallel rank, in the order of the session's schedulers.
-    pub(crate) schedulers: Vec<SchedulerThread>,
-    /// The generation limits requests are checked against, as the schedulers took them.
-    pub(crate) limits: GenerationLimits,
-    /// What each worker group of the session serves, by its number.
-    pub(crate) capacities: Vec<(GroupId, Capacity)>,
-    /// What every group's captured buckets bound a step to.
-    pub(crate) ceilings: Ceilings,
-    /// What the serving generation's graphs bound every scheduler to (`Message::SetGraphs`):
-    /// what a rollback of a generation of other graph options restores.
-    pub(crate) graphs: Arc<crate::scheduler::GraphLimits>,
-    /// The step values every scheduler reads from its next step on, which a `Tune` replaces.
-    pub(crate) tuning: Arc<ArcSwap<Tuning>>,
-    /// The requests every scheduler runs at once as it started: the deployment's
-    /// `max_running_requests`, within the slots the groups' ranks hold.
-    pub(crate) max_running_requests: usize,
-    /// The generation batches are assembled for, which the schedulers read and a switch moves.
-    pub(crate) served: Arc<Generations>,
-    /// What the serving generation's kernels compute with, which every scheduler binds its keys
-    /// to (`Message::Numerics`): another generation's from its commit on. A peer, which runs no
-    /// scheduler, holds its own computation of them.
-    pub(crate) numerics: Numerics,
-    /// What ends the session with the buffer pool once the workers have stopped: the head's
-    /// `Close`, or whatever stands for the buffer pool in its place.
-    pub(crate) session: Box<dyn FnOnce() -> Result<()> + Send>,
-    /// The node's workers, one per rank, in rank order; empty for an engine of no rank.
-    pub(crate) workers: Vec<Arc<Worker>>,
-    /// The node's workers and peer links by worker group, which the schedulers' executors
-    /// hand their jobs to.
-    pub(crate) groups: Option<Arc<Route>>,
-    /// The changes the engine makes to what its ranks hold; of no rank by default, so every
-    /// operation acts on none.
-    pub(crate) binding: Arc<WeightBinding>,
-    /// The head of the session with the buffer pool, which grants and withdraws its segments.
-    pub(crate) head: Option<StorageClient>,
-    /// On a peer, its local Storage Server head connection (`open_hosts`), watched for
-    /// unsolicited `Event::Reclaim` / `Event::LiftReclaim` signals on this host's GPUs.
-    pub(crate) peer_hosts: Option<StorageClient>,
-    /// On the scheduler node, the links to the epoch's other main processes.
-    pub(crate) remotes: Vec<Arc<Remote>>,
-    /// On a peer, its link to the scheduler node.
-    pub(crate) upstream: Option<Upstream>,
-    /// On a peer, synchronizes staged module loads with the scheduler node's batch boundary so
-    /// `cuLibraryLoadData` / `cuKernelGetFunction` never run concurrently with active collectives.
-    pub(crate) peer_modules: Option<Arc<super::super::updates::generation::PeerModules>>,
-    /// On a peer, its member of the scheduler node's sanitizer, which ends with the engine
-    /// (`crate::process::sanitizer::SanitizerMember`).
-    pub(crate) sanitizer_member: Option<Arc<SanitizerMember>>,
-    /// Whether every peer link still serves, which ends the process when one is lost.
-    pub(crate) liveness: Option<Arc<Liveness>>,
-    /// CUPTI's always-on counters of the ranks' streams and of the threads that wait for the
-    /// devices, for as long as the engine serves; `None` without devices, or when the process is
-    /// not subscribed to CUPTI.
-    pub(crate) counters: Arc<Mutex<Option<Counters>>>,
-    /// The streams the counters record, by the name they state (`device`, `copy`).
-    pub(crate) streams: Arc<Vec<(&'static str, platform::Stream)>>,
-    /// On the scheduler node, whether the device regions the start opened map segments another
-    /// epoch created: the engine names the serving epoch's regions (one of its layout and page
-    /// shapes), which keep their memory through a switch, rather than regions of its own
-    /// (`Parked.shares_regions`). `None` on a peer, which opens no session: its world's scheduler
-    /// node states it.
-    pub(crate) shares_regions: Option<bool>,
-    /// On the scheduler node of an epoch update's target, the predecessor epoch whose retirement
-    /// triggers a catalogue relist (`Message::Relist`) so shared-region blocks published during
-    /// the predecessor's drain become visible. `None` for every other start and on a peer.
-    pub(crate) relist_predecessor: Arc<Mutex<Option<u64>>>,
-    /// On the scheduler node of an epoch update's target, the transfer session it holds from its
-    /// start until its predecessor's storage is retired (`epoch::Transfers`): a grow on the
-    /// operations thread closes it then and clears it. `None` for every other start and on a
-    /// peer.
-    pub(crate) transfers: Arc<Mutex<Option<epoch::Transfers>>>,
-    /// On single-host epoch update targets, the on-demand sanitizer handle and its precomputed
-    /// cross-epoch [`crate::process::sanitizer::Succession`] overlapped with `plan_load +
-    /// open_ranks + warm_up` and joined cleanly before `epoch::settle_warm`. Always `None` on cold
-    /// starts (`workers = 0`), multi-host deployments, and peers.
-    pub(crate) early_sanitizer: Option<(
-        Arc<crate::process::sanitizer::Sanitizer>,
-        crate::process::sanitizer::Succession,
-    )>,
-    /// Epoch-owned probe runtime for host and device probes (`None` on meta starts without
-    /// instrumentation).
-    pub(crate) probing: Option<Arc<crate::probes::Probing>>,
-    /// Epoch-owned GPU range-marker runtime (`None` on meta starts or when markers are disabled).
-    pub(crate) markers: Option<Arc<crate::profiling::markers::Markers>>,
-    /// Epoch-owned CUPTI kernel-records controller updated on `Tune`.
-    pub(crate) kernel_records: Arc<crate::profiling::kernel_records::KernelRecords>,
-    /// Epoch-owned NVTX range switch read by workers and updated on `Tune`.
-    pub(crate) nvtx_ranges: Arc<AtomicBool>,
+    /// Scheduler threads, generation bounds, live tuning snapshot, and serving numerics.
+    pub(crate) schedulers: SchedulerPlane,
+    /// Local GPU workers, worker-group route, weight binding, and Storage Server session.
+    pub(crate) execution: ExecutionPlane,
+    /// Multi-host cluster peer links, peer module staging, sanitizer member, and liveness.
+    pub(crate) peers: PeerLinks,
+    /// Epoch-update transition state (region sharing, predecessor relist, transfers, early
+    /// sanitizer).
+    pub(crate) transition: EpochTransition,
+    /// Epoch-owned probes, range markers, CUPTI counters/kernel records, and NVTX range switch.
+    pub(crate) observability: Observability,
 }
 
 /// Overlapped epoch-update sanitizer thread spawned once all local ranks have published target
@@ -260,47 +185,23 @@ impl Drop for EarlySanitizer {
     }
 }
 
-/// One scheduler of an [`Engine`] and how the control thread reaches it.
-pub(crate) struct SchedulerThread {
-    /// The scheduler's one channel in.
-    pub(crate) inbox: Sender<Message>,
-    /// The scheduler's one channel out.
-    pub(crate) outputs: Receiver<Output>,
-    /// The thread the scheduler runs on until it stops.
-    pub(crate) thread: JoinHandle<()>,
-    /// Whether the scheduler holds no request, as its last `Output::Idle` stated: a new
-    /// scheduler holds none.
-    pub(crate) idle: bool,
-}
-
 impl Engine {
     /// What the engine holds its steps and its requests to under the serving generation's
     /// graphs ([`super::shapes::Bounds`]).
     pub(crate) fn bounds(&self) -> super::shapes::Bounds {
-        super::shapes::Bounds {
-            capacities: self.capacities.clone(),
-            ceilings: self.ceilings,
-            limits: self.limits.clone(),
-            scheduling: Arc::clone(&self.graphs),
-        }
+        self.schedulers.bounds.clone()
     }
 
     /// Holds the engine's steps and requests to `bounds` from here on: what its schedulers took
     /// with a generation's switch or rollback.
     pub(crate) fn set_bounds(&mut self, bounds: super::shapes::Bounds) {
-        self.capacities = bounds.capacities;
-        self.ceilings = bounds.ceilings;
-        self.limits = bounds.limits;
-        self.graphs = bounds.scheduling;
+        self.schedulers.bounds = bounds;
     }
 
     /// Each scheduler's inbox, in the order of the session's schedulers: what a job sends its
     /// messages to.
     pub(crate) fn inboxes(&self) -> Vec<Sender<Message>> {
-        self.schedulers
-            .iter()
-            .map(|scheduler| scheduler.inbox.clone())
-            .collect()
+        self.schedulers.inboxes()
     }
 
     /// The schedulers of the session `open` stated and `opened` responded, one per entry of
@@ -507,49 +408,31 @@ impl Engine {
         // The schedulers ask the model of the checkpoint they were opened over until a generation
         // of other graphs names another.
         let model = model.map(crate::scheduler::ModelCheckpoint);
-        let graphs = super::shapes::Bounds::of(
-            capacities.clone(),
-            ceilings,
-            limits.clone(),
-            (scheduling, model),
-        )
-        .scheduling;
+        let bounds = super::shapes::Bounds::of(capacities, ceilings, limits, (scheduling, model));
 
         Ok(Self {
-            schedulers,
-            limits,
-            capacities,
-            ceilings,
-            graphs,
-            tuning,
-            max_running_requests,
-            served,
-            numerics,
-            session,
-            workers: Vec::new(),
-            groups: None,
-            binding: Arc::new(WeightBinding::new(
-                Vec::new(),
-                LoadTarget::of(config, std::collections::BTreeMap::new()),
-                Vec::new(),
-            )),
-            head: None,
-            peer_hosts: None,
-            remotes: Vec::new(),
-            upstream: None,
-            peer_modules: None,
-            sanitizer_member: None,
-            liveness: None,
-            counters: Arc::new(Mutex::new(None)),
-            streams: Arc::new(Vec::new()),
-            shares_regions: None,
-            relist_predecessor: Arc::new(Mutex::new(None)),
-            transfers: Arc::new(Mutex::new(None)),
-            early_sanitizer: None,
-            probing,
-            markers: None,
-            kernel_records: Arc::new(crate::profiling::kernel_records::KernelRecords::new()),
-            nvtx_ranges: Arc::new(AtomicBool::new(config.profiling.nvtx_ranges)),
+            schedulers: SchedulerPlane {
+                threads: schedulers,
+                bounds,
+                tuning,
+                max_running_requests,
+                served,
+                numerics,
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, std::collections::BTreeMap::new()),
+                    Vec::new(),
+                )),
+                head: None,
+                session,
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, probing),
         })
     }
 
@@ -589,149 +472,39 @@ impl Engine {
     pub fn close(self, mut forward: impl FnMut(usize, Output)) -> Result<()> {
         let Self {
             schedulers,
-            workers,
-            groups,
-            binding,
-            head,
-            peer_hosts,
-            remotes,
-            upstream,
-            liveness,
-            session,
-            counters,
-            streams,
-            markers,
-            peer_modules,
-            sanitizer_member,
-            // What holds no device state: bounds, step values, stamps and descriptions.
-            limits: _,
-            capacities: _,
-            ceilings: _,
-            graphs: _,
-            tuning: _,
-            max_running_requests: _,
-            served: _,
-            numerics: _,
-            shares_regions: _,
-            relist_predecessor: _,
-            transfers: _,
-            early_sanitizer,
-            probing: _,
-            kernel_records: _,
-            nvtx_ranges: _,
+            execution,
+            mut peers,
+            transition,
+            observability,
         } = self;
         let mut result: Result<()> = Ok(());
 
-        if let Some((sanitizer, _)) = early_sanitizer {
-            sanitizer.close();
-        }
+        // 1. Close overlapped sanitizer handles and peer sanitizer members before workers stop.
+        transition.close();
+        peers.close_sanitizer();
 
-        // A peer's member of the scheduler node's sanitizer is a process of its own on this
-        // host's devices: it ends, reaped and its NCCL files removed, before the workers close.
-        if let Some(member) = sanitizer_member {
-            member.close();
-        }
+        // 2. Shut down schedulers, drain final outputs, and join scheduler threads.
+        result = result.and(schedulers.close(&mut forward));
 
-        // A scheduler holds a sender to its own channel through its executor's waiters, so its
-        // loop ends at `Shutdown`, not when this side's sender goes.
-        for scheduler in &schedulers {
-            let _ = scheduler.inbox.send(Message::Shutdown);
-        }
-        for (index, scheduler) in schedulers.into_iter().enumerate() {
-            for output in &scheduler.outputs {
-                forward(index, output);
-            }
-            if scheduler.thread.join().is_err() {
-                result = result.and(Err(anyhow::anyhow!("scheduler {index} panicked")));
-            }
-        }
-        // The counters record the streams the workers issue on, and stop before they close. The
-        // engine's handles of those streams go with them: each stream is destroyed with its last
-        // handle, the rank's that issues on it, which the worker's close ends below. A handle a
-        // job still holds would outlive the reset, which then waits for the process's exit.
-        drop(service::lock(&counters).take());
-        let streams_released = Arc::into_inner(streams).is_some();
+        // 3. Stop CUPTI counters and drop engine stream handles before workers destroy streams.
+        let (streams_released, markers) = observability.stop_counters();
 
-        // A worker's thread holds its runners, and an expert union's runners reach the other
-        // members' workers: every queue closes before any worker is joined.
-        let devices = workers.iter().any(|worker| worker.device().is_some());
-        for worker in &workers {
-            worker.close_queue();
-        }
-        drop(groups);
-        for worker in workers {
-            match Arc::into_inner(worker) {
-                Some(worker) => {
-                    if let Err(error) = worker.close() {
-                        result = result.and(Err(error.into()));
-                    }
-                }
-                None => tracing::warn!(
-                    "a worker is still held after the engine closed; its thread ends when the \
-                     last holder drops it"
-                ),
-            }
-        }
-        // Every peer is told first, so the peers' closes run together and the wait is for the
-        // slowest of them.
-        for remote in &remotes {
-            remote.end_epoch(crate::executor::peers::PEER_CLOSE);
-        }
-        for remote in &remotes {
-            remote.close();
-        }
-        if let Some(peer_modules) = &peer_modules {
-            peer_modules.close();
-        }
-        if let Some(upstream) = &upstream {
-            upstream.close();
-        }
-        drop((remotes, liveness, peer_modules));
-        // Release GPU marker buffers and loaded marker images once workers have dropped their
-        // `Graphs` / `StreamGuard`s and before primary contexts are flushed or reset.
+        // 4. Close worker queues, drop executor route, and join worker threads.
+        let (workers_closed, storage_teardown) = execution.close_workers();
+        result = result.and(workers_closed);
+
+        // 5. Notify peers of orderly close and release peer links/staging (keeping `upstream` last).
+        let (peer_hosts, upstream) = peers.close_links();
+
+        // 6. Release GPU marker buffers/images once workers dropped their graphs and stream guards.
         drop(markers);
 
-        // When running under `EngineHost` (`has_runtime()`), sibling epoch slots may still own
-        // active device streams and pooled slabs on the shared `DeviceRuntime`, so only standalone
-        // (non-hosted) engines enter `begin_discard` or `PrimaryContext::reset_all` here. Under
-        // `EngineHost`, final runtime shutdown and `reset_devices_on_exit` occur strictly when the
-        // last active slot exits.
-        let hosted = crate::process::control::host::has_runtime();
-        if devices && !hosted {
-            platform::reclaim::begin_discard();
-        }
-        // The weight binding holds the owners of every rank's device storage; a peer's
-        // operations thread held it until its link closed.
-        let binding_refs = Arc::strong_count(&binding);
-        let binding_released = Arc::into_inner(binding).is_some();
-        let released = binding_released && streams_released;
-        // Under `EngineHost`, flush deferred CUDA unmaps (`WeightStore`, `KvStorage`, `GraphPool`)
-        // synchronously before returning `Stopped` so retired GPU pages and Storage Server
-        // reservations leave the device deterministically before the next epoch starts.
-        if devices && hosted {
-            let _ = platform::reclaim::flush();
-        }
+        // 7. Release weight bindings, flush/discard deferred unmaps, close Storage Server session,
+        //    and reset CUDA primary contexts on standalone engines.
+        result = result.and(storage_teardown.finish(streams_released, peer_hosts));
 
-        result = result.and(session().context("ending the session with the buffer pool"));
-        drop((head, peer_hosts));
-
-        if devices && released && !hosted {
-            // SAFETY: the engine's workers are joined and the owners of their devices' storage
-            // released above; the main process makes no use of a device after its engine's close,
-            // which is its last step, and no other thread of it issues on one.
-            let reset = unsafe { platform::PrimaryContext::reset_all() };
-            result = result.and(reset.map(drop).context("resetting the devices' contexts"));
-        } else if devices && !released {
-            tracing::warn!(
-                hosted,
-                binding_released,
-                binding_refs,
-                streams_released,
-                "the weight binding or a stream is still held after the engine closed"
-            );
-        }
-
-        // A peer's last step: the connection's close tells the scheduler node its close ended.
+        // 8. Peer's last step: closing the upstream connection signals close completion to the
+        //    scheduler node.
         drop(upstream);
         result
     }
@@ -795,14 +568,19 @@ pub(crate) fn start(
     let ctx_preload: Vec<_> = if meta {
         Vec::new()
     } else {
+        let slot_ctx = crate::process::control::host::SlotContext::current();
         launch
             .devices
             .iter()
             .filter_map(|&ordinal| i32::try_from(ordinal).ok())
             .map(|ordinal| {
+                let slot_ctx = slot_ctx.clone();
                 std::thread::Builder::new()
                     .name(format!("cuda-ctx-preload-{ordinal}"))
-                    .spawn(move || platform::PrimaryContext::retain(DeviceId(ordinal)))
+                    .spawn(move || {
+                        let _guard = slot_ctx.enter();
+                        platform::PrimaryContext::retain(DeviceId(ordinal))
+                    })
             })
             .collect::<std::io::Result<Vec<_>>>()
             .context("spawning CUDA primary context preload threads")?
@@ -1194,23 +972,23 @@ pub(crate) fn start(
     )?;
 
     closing.release();
-    engine.workers = workers;
-    engine.groups = Some(route);
-    engine.binding = binding;
-    engine.counters = Arc::new(Mutex::new(counters));
-    engine.streams = Arc::new(streams);
-    engine.head = Some(head);
-    engine.shares_regions = shares_regions;
-    engine.relist_predecessor = Arc::new(Mutex::new(relist_predecessor));
-    engine.transfers = Arc::new(Mutex::new(transfers));
-    engine.early_sanitizer = early_sanitized;
-    engine.markers = markers;
-    engine.kernel_records = kernel_records;
-    engine.nvtx_ranges = nvtx_ranges;
+    engine.execution.workers = workers;
+    engine.execution.groups = Some(route);
+    engine.execution.binding = binding;
+    engine.execution.head = Some(head);
+    engine.observability.counters = Arc::new(Mutex::new(counters));
+    engine.observability.streams = Arc::new(streams);
+    engine.observability.markers = markers;
+    engine.observability.kernel_records = kernel_records;
+    engine.observability.nvtx_ranges = nvtx_ranges;
+    engine.transition.shares_regions = shares_regions;
+    engine.transition.relist_predecessor = Arc::new(Mutex::new(relist_predecessor));
+    engine.transition.transfers = Arc::new(Mutex::new(transfers));
+    engine.transition.early_sanitizer = early_sanitized;
     if !remotes.is_empty() {
-        engine.liveness = Some(liveness);
+        engine.peers.liveness = Some(liveness);
     }
-    engine.remotes = remotes.into_iter().map(|(_, remote)| remote).collect();
+    engine.peers.remotes = remotes.into_iter().map(|(_, remote)| remote).collect();
     Ok(engine)
 }
 
@@ -1288,474 +1066,6 @@ fn agree(created: &mut Vec<(String, Segments)>, region: String, segments: Segmen
         None => {
             created.push((region, segments));
             Ok(())
-        }
-    }
-}
-
-/// Starts this process as a peer of its epoch's scheduler node, over `channel`, its registered
-/// connection, once its ranks (`ranks`, of `model_runner`) loaded (module documentation): it
-/// reads the session the scheduler node relays, opens the session's host regions at its own
-/// host's Storage Server (`storage`), opens, binds, spawns and warms its ranks over the relayed
-/// session, responds with what they hold, and serves the scheduler node's jobs and operations,
-/// among them the reservation of its ranks' warm processes and the segments their quotas then
-/// hold, which the scheduler node's start asks for once every rank is warm.
-///
-/// The engine of a peer holds no scheduler and no session head: the scheduler node's schedulers
-/// drive its ranks, and its `session` closes the host regions' session at its host. It holds
-/// `numerics`, what its kernels compute with, as the generation its updates keep.
-///
-/// # Errors
-///
-/// As [`start`]'s steps, or a session that does not arrive.
-fn start_peer(
-    launch: &EngineArgs,
-    storage: &StorageLaunch,
-    (model_runner, mut ranks): (&ModelRunner, Vec<LoadedRank>),
-    (mut channel, numerics): (service::Connection, Numerics),
-    liveness: Arc<Liveness>,
-    (store, egress, nvtx_ranges, kernel_records): (
-        Arc<crate::stats::Store>,
-        Arc<dyn registry::Egress>,
-        Arc<AtomicBool>,
-        Arc<crate::profiling::kernel_records::KernelRecords>,
-    ),
-) -> Result<Engine> {
-    let (id, open, opened) = crate::executor::peers::session(&mut channel)?;
-
-    // The parts of the session's host regions lie on this host, created by its Storage Server,
-    // which follows the epoch's processes for the session's close as for any session.
-    let hosts = StorageClient::connect_head(
-        Path::new(&storage.socket),
-        &launch.deployment,
-        launch.epoch,
-        launch.engine,
-        storage.claim,
-    )?;
-    hosts.open_hosts(&open)?;
-
-    // What attaches to the graphs precedes opening ranks and spawning workers, as on the scheduler
-    // node.
-    let (probing, markers) = if launch.engine_config.device.device != DeviceKind::Meta {
-        let (probing, markers) = instrument(
-            launch,
-            model_runner,
-            crate::modules::kernels::compiler(),
-            &store,
-            &egress,
-        )?;
-        (Some(probing), markers)
-    } else {
-        (None, None)
-    };
-    let host_parts = Arc::new(crate::storage::pool::host_pages::HostParts::default());
-    let created = open_ranks_with(&mut ranks, &open, &opened, markers.as_ref(), &store)?;
-    // The scheduler node states where the ranks keep their units at its own host's buffer pool,
-    // naming this host's Storage Server.
-    let endpoint = storage.tcp.clone().unwrap_or_default();
-    let places = bind(
-        &mut ranks,
-        &open,
-        &opened,
-        Placing::Head(&endpoint),
-        &host_parts,
-    )?;
-
-    // A peer holds no queue pair: its ended sequences reach the scheduler node over its link.
-    let (route, workers) = spawn_with(
-        &mut ranks,
-        (&open, &opened),
-        &|_| Ok(Vec::new()),
-        Vec::new(),
-        markers.clone(),
-        Arc::clone(&nvtx_ranges),
-    )?;
-    // Until the engine holds the workers, a failure of the start closes all their queues before
-    // any worker is joined: an expert union's workers end together (`Closing`).
-    let closing = crate::worker::Closing::new(&workers);
-    warm_up(&workers, warmup_profile(launch))?;
-
-    let streams: Vec<(&'static str, platform::Stream)> = ranks
-        .iter()
-        .flat_map(|rank| rank.streams.iter().cloned())
-        .collect();
-    let counters = if streams.is_empty() {
-        None
-    } else {
-        Counters::start(&streams)
-    };
-    // The kernels' records, which the counters' kernel record carries, once the counters run.
-    kernel_records.set(launch.engine_config.profiling.kernel_records.as_deref());
-
-    let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
-    served(&mut capacities, (&ranks, &workers), &open)?;
-    let binding = weight_binding(
-        launch,
-        model_runner,
-        &ranks,
-        &workers,
-        Vec::new(),
-        host_parts,
-    )?;
-    // The first rank this peer holds orders its member among the sandbox's others.
-    let first_rank = ranks
-        .iter()
-        .map(|rank| rank.model_runner.rank())
-        .min()
-        .context("a peer holds no rank")?;
-    drop(ranks);
-
-    let placed = MainProcessResponse::Placed {
-        endpoint,
-        created,
-        places,
-        capacities: capacities.clone(),
-    };
-    channel
-        .deliver(&FromPeer {
-            id,
-            response: placed,
-        })
-        .context("responding to the scheduler node's session")?;
-
-    let peer_modules = Arc::new(super::super::updates::generation::PeerModules::default());
-    // A peer runs no scheduler: its step values are the launch's until the scheduler node relays
-    // a revision's, which its control thread takes (its watchdog's bound, its report period, its
-    // NVTX ranges).
-    let tuning = Arc::new(ArcSwap::from_pointee(Tuning::of(
-        &launch.engine_config,
-        launch.revision,
-    )));
-    // The scheduler node's sanitizer holds this host's ranks in a member the peer starts
-    // and ends as the scheduler node asks.
-    let sanitizer_member = Arc::new(SanitizerMember::new(
-        launch.clone(),
-        storage.clone(),
-        first_rank,
-    ));
-    let operate = operations::operator(
-        (Arc::clone(&binding), workers.clone()),
-        (
-            Arc::clone(&peer_modules),
-            Arc::clone(&sanitizer_member),
-            hosts.clone(),
-        ),
-        Arc::clone(&tuning),
-        (
-            Arc::clone(&nvtx_ranges),
-            Arc::clone(&kernel_records),
-            probing.clone(),
-        ),
-        launch.engine_config.builder.timeout,
-    );
-    let upstream = Upstream::serve(channel, Arc::clone(&route), Arc::clone(&liveness), operate)?;
-
-    let peer_hosts = hosts.clone();
-    let session: Box<dyn FnOnce() -> Result<()> + Send> = Box::new(move || hosts.close());
-    let ceilings = ceilings(capacities.iter().map(|(_, capacity)| capacity));
-    let limits = launch.engine_config.model.generation_limits.clone();
-    // A peer runs no scheduler, whose limits a generation would move: its own are the launch's.
-    let graphs = super::shapes::Bounds::of(
-        capacities.clone(),
-        ceilings,
-        limits.clone(),
-        (
-            SchedulerConfig::of(
-                &launch.engine_config,
-                launch.engine_config.scheduler.max_batch.get(),
-                step_budget(&launch.engine_config, &ceilings),
-            ),
-            None,
-        ),
-    )
-    .scheduling;
-    closing.release();
-    Ok(Engine {
-        schedulers: Vec::new(),
-        limits,
-        capacities,
-        ceilings,
-        graphs,
-        tuning,
-        // A peer runs no scheduler: the scheduler node serves the deployment's requests within
-        // its ranks' slots, and the peer states the launch's bound.
-        max_running_requests: launch.engine_config.max_running_requests.get(),
-        served: Arc::new(Generations::new(FIRST_GENERATION, FIRST_GENERATION)),
-        numerics,
-        session,
-        workers,
-        groups: Some(route),
-        binding,
-        head: None,
-        peer_hosts: Some(peer_hosts),
-        shares_regions: None,
-        relist_predecessor: Arc::new(Mutex::new(None)),
-        transfers: Arc::new(Mutex::new(None)),
-        early_sanitizer: None,
-        remotes: Vec::new(),
-        upstream: Some(upstream),
-        peer_modules: Some(peer_modules),
-        sanitizer_member: Some(sanitizer_member),
-        liveness: Some(liveness),
-        counters: Arc::new(Mutex::new(counters)),
-        streams: Arc::new(streams),
-        probing,
-        markers,
-        kernel_records,
-        nvtx_ranges,
-    })
-}
-
-/// Derives the foreground startup warmup profile from `launch`: cold starts warm greedy tiers
-/// with parallel capture threads, while co-resident replacements bound decode/verify tiers to the
-/// predecessor's observed concurrency and warm sampled/output graphs only when the predecessor
-/// served sampled or logprobs traffic.
-fn warmup_profile(launch: &EngineArgs) -> crate::runner::buckets::WarmupProfile {
-    match &launch.predecessor {
-        None => crate::runner::buckets::WarmupProfile::Cold,
-        Some(predecessor) => crate::runner::buckets::WarmupProfile::Replace {
-            warm_sampled: predecessor.warm_sampled,
-            active_rows: predecessor.active_rows,
-        },
-    }
-}
-
-/// Captures every bucket of every worker's runners, each worker's on its capture thread, and
-/// waits for each. Every bucket was planned by its rank's load before any worker started
-/// (`crate::process::ranks::load`): a first use of a kernel, and a plan a native module builds
-/// for a shape, waits for its device under a lock of the whole process, so each happened while
-/// no capture of the process was open, and the warm-up only captures.
-///
-/// The start creates only the fewest segments of each KV region before the warm-up
-/// (`ModelRunner::divide`), so what the warm-up and the graphs' instantiation add to a process
-/// (instantiated graphs, the libraries' state) lies in quota the cache has not taken, and the
-/// rest of the cache is created once the graphs are instantiated
-/// (`WeightBinding::instantiate_graphs`, `epoch::create_fitting`). Where other deployments'
-/// storage or other processes hold the device's memory, a warm-up allocation fails, and so does
-/// the start: the failure names the bytes the device had free as the warm-up began.
-///
-/// # Errors
-///
-/// The first worker whose warm-up failed or was cancelled.
-fn warm_up(workers: &[Arc<Worker>], profile: crate::runner::buckets::WarmupProfile) -> Result<()> {
-    // What each worker's device has free as the warm-up begins: the room its growth has.
-    let free: Vec<Option<(i32, u64)>> = workers
-        .iter()
-        .map(|worker| {
-            let device = worker.device()?;
-            let free = device.memory_info().ok()?.free;
-            Some((device.0, free))
-        })
-        .collect();
-    let began = std::time::Instant::now();
-    let submissions: Vec<_> = workers
-        .iter()
-        .map(|worker| worker.warm_up(profile))
-        .collect();
-
-    for (index, submission) in submissions.into_iter().enumerate() {
-        match submission?.wait() {
-            Status::Success(_) => {}
-            Status::Failed(fault) => match free.get(index).copied().flatten() {
-                Some((device, free)) => bail!(
-                    "rank {index}'s warm-up failed: {fault}; the warm-up grows the process beside \
-                     the storage the deployment's quota holds, into device {device}'s memory \
-                     outside the quota, of which {free} bytes were free as it began"
-                ),
-                None => bail!("rank {index}'s warm-up failed: {fault}"),
-            },
-            Status::Cancelled => bail!("rank {index}'s warm-up was cancelled"),
-        }
-    }
-    tracing::info!(
-        workers = workers.len(),
-        elapsed_ms = began.elapsed().as_millis() as u64,
-        "every worker captured its buckets"
-    );
-
-    Ok(())
-}
-
-/// The weight binding over `ranks`, each served by its worker of `workers`, and the ranks of the
-/// peers behind `remotes`: what the engine changes of the ranks' storages, and how it loads the
-/// model the launch serves again.
-fn weight_binding(
-    launch: &EngineArgs,
-    model_runner: &ModelRunner,
-    ranks: &[LoadedRank],
-    workers: &[Arc<Worker>],
-    remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
-    host_parts: Arc<crate::storage::pool::host_pages::HostParts>,
-) -> Result<Arc<WeightBinding>> {
-    let mut served = Vec::with_capacity(ranks.len());
-    for (rank, worker) in ranks.iter().zip(workers) {
-        if let Some(rank) = rank.data_rank(worker)? {
-            served.push(rank);
-        }
-    }
-
-    let target = LoadTarget::of(&launch.engine_config, model_runner.experts());
-    Ok(Arc::new(
-        WeightBinding::new(served, target, remotes)
-            .with_host_parts(host_parts)
-            .defer_cold_warmup(launch.predecessor.is_some()),
-    ))
-}
-
-/// Installs the probe points of the devices `model_runner` serves, after setting the NVTX
-/// ranges' switch as `profiling_config.nvtx_ranges` states and starting the engine's probe
-/// runtime over the launch's built-in packages and deployment's package: the range markers on every device, with their modules
-/// compiled through `compiler`, the compile cache of the devices, placing in the first
-/// generation's graphs the device functions the packages' probes attach to
-/// (`crate::probes::device`); and the counters' record of each graph launch as a whole, in which
-/// the executables are then instantiated ([`crate::profiling::counters::record_whole_graphs`]).
-///
-/// Called before the ranks' workers start and capture the warm-up's graphs.
-///
-/// # Errors
-///
-/// A marker module that does not compile or load, or a device that cannot hold the markers'
-/// buffers.
-fn instrument(
-    launch: &EngineArgs,
-    model_runner: &ModelRunner,
-    compiler: Option<&crate::modules::kernels::Compiler>,
-    store: &Arc<crate::stats::Store>,
-    egress: &Arc<dyn registry::Egress>,
-) -> Result<(
-    Arc<crate::probes::Probing>,
-    Option<Arc<crate::profiling::markers::Markers>>,
-)> {
-    let (builtins, package) = (
-        &launch.engine_config.builtins,
-        launch.engine_config.package.as_ref(),
-    );
-    let probing = Arc::new(crate::probes::Probing::start(
-        builtins,
-        package,
-        Arc::clone(store),
-        Arc::clone(egress),
-    ));
-
-    // A start of no device places no stamp, so its graphs carry none.
-    let markers = if let Some(compiler) = compiler
-        && let Some(kernels) = model_runner.compile_range_markers(
-            compiler,
-            &crate::modules::sources(builtins, package, None)
-                .context("reading the range markers' kernel sources")?,
-        )? {
-        let sink_probing = Arc::clone(&probing);
-        let markers = crate::profiling::markers::Markers::new(
-            kernels,
-            Arc::new(move |closed| sink_probing.close(closed)),
-        )
-        .context("installing the range markers")?;
-        markers.place(0, probing.device(builtins, package));
-        Some(markers)
-    } else {
-        None
-    };
-
-    crate::profiling::counters::record_whole_graphs();
-    Ok((probing, markers))
-}
-
-/// The session's numbers of the worker groups `groups` (numbered as `numbers`) that hold a rank on
-/// the host of the deployment's rank `rank`: the groups a peer link whose ranks start at `rank`
-/// serves ranks of.
-///
-/// # Errors
-///
-/// A rank the deployment's groups do not place.
-fn held_groups(
-    groups: &[WorkerGroupConfig],
-    numbers: &[GroupId],
-    rank: u32,
-) -> Result<Vec<GroupId>> {
-    let (group, position) = WorkerGroupConfig::member_rank(groups, rank as usize)
-        .with_context(|| format!("the deployment's worker groups place no rank {rank}"))?;
-    let host = &groups[group].ranks[position].host;
-
-    Ok(groups
-        .iter()
-        .zip(numbers)
-        .filter(|(group, _)| group.ranks.iter().any(|placed| placed.host == *host))
-        .map(|(_, number)| *number)
-        .collect())
-}
-
-/// The channels to the epoch's other main processes, as [`meet`] opened them.
-enum Links {
-    /// This process holds every rank of its group.
-    Alone,
-    /// The scheduler node's: every peer's registered channel, by the first rank it serves.
-    Accepted(Vec<(u32, service::Connection)>),
-    /// A peer's: its channel to the scheduler node.
-    Registered(service::Connection),
-}
-
-/// Meets the epoch's other main processes the launch names: the scheduler node accepts every
-/// peer's registration on the listener it inherited, and a peer connects to it and registers,
-/// each within the epoch's join bound (`worker_config.join_timeout`). Returns where the group's
-/// ranks form their host group, and the channels.
-///
-/// # Errors
-///
-/// Fails when a peer does not register in time, or registers for another epoch or build.
-fn meet(launch: &EngineArgs) -> Result<(Meeting, Links)> {
-    let Some(world) = &launch.world else {
-        return Ok((Meeting::Local, Links::Alone));
-    };
-    let join = launch.engine_config.worker.join_timeout;
-    let rendezvous = |listener| {
-        Meeting::World(Rendezvous {
-            listener,
-            endpoint: world.store.clone(),
-            epoch: world.scheduler,
-            formation: SERVING,
-            timeout: join,
-        })
-    };
-    match world.inherited {
-        Some(inherited) => {
-            // SAFETY: the daemon reserved both sockets for this process and its supervisor
-            // placed them at these descriptors (`Spawn::inherit`); nothing else in the process
-            // owns them.
-            let (channel, store) = unsafe {
-                (
-                    <std::net::TcpListener as std::os::fd::FromRawFd>::from_raw_fd(
-                        inherited.channel,
-                    ),
-                    <std::net::TcpListener as std::os::fd::FromRawFd>::from_raw_fd(inherited.store),
-                )
-            };
-            let listener = service::Listener::from_tcp(channel)
-                .context("taking the peer listener this process inherited")?;
-            tracing::info!(
-                peers = world.peers,
-                channel = %world.channel,
-                "awaiting the epoch's peer main processes"
-            );
-            let accepted = crate::executor::peers::accept(
-                &listener,
-                world.peers as usize,
-                launch.engine,
-                join,
-            )?;
-            Ok((rendezvous(Some(store)), Links::Accepted(accepted)))
-        }
-        None => {
-            let channel = crate::executor::peers::register(
-                &world.channel,
-                launch.rank,
-                world.scheduler,
-                join,
-            )?;
-            tracing::info!(
-                rank = launch.rank,
-                scheduler = %world.channel,
-                "registered with the epoch's scheduler node"
-            );
-            Ok((rendezvous(None), Links::Registered(channel)))
         }
     }
 }

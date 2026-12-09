@@ -1,0 +1,609 @@
+//! Temporary switch-time host DRAM region attachment, adoption, reclaim lifting, and detachment.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use anyhow::Result;
+use crossbeam_channel::Sender;
+use proto::config::EngineConfig;
+use service::lock;
+
+use super::state::{SwitchHostState, TemporaryHost};
+use super::{ReleaseContext, gpu_reclaim_info};
+use crate::process::topology::binding::WeightBinding;
+use crate::process::topology::ranks::switch_host_attachments;
+use crate::process::updates::epoch::{self, ask};
+use crate::scheduler::Message;
+use crate::storage::client::StorageClient;
+
+/// Lazily attaches or incrementally grows temporary canonical host regions via Interface v19
+/// `AttachHost` for eligible context classes that have unheld tail blocks past `kept` in
+/// `tail_by_class` and run with `host_tier = false`.
+pub(super) fn ensure_switch_host_attached(
+    ctx: &ReleaseContext<'_>,
+    tail_by_class: &[u32],
+    hosted_by_class: &[u32],
+    resident_by_class: &[u32],
+) -> Result<()> {
+    let Some((cache_layout, _arena_bytes)) = ctx.binding.cache_layout() else {
+        // Rankless CPU test harness: no device arena to map host parts onto.
+        return Ok(());
+    };
+    let needed_by_class: Vec<u32> = tail_by_class
+        .iter()
+        .enumerate()
+        .map(|(idx, &tail)| {
+            if tail == 0 {
+                return 0;
+            }
+            hosted_by_class
+                .get(idx)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(tail)
+        })
+        .collect();
+    let (attached_units, attached_regions, already_bytes) = {
+        let state = lock(ctx.switch_host);
+        (
+            state.attached_units(),
+            state.attached_region_numbers(),
+            state.attached_bytes(),
+        )
+    };
+    let host_available = platform::host::available_memory().unwrap_or(0);
+    let reserve = storage::ServerSettings::default().host_reserve_bytes();
+    // Respect both Storage Server's host-tier half-of-available cap (`fit_host_tiers`) and its
+    // host admission reserve (`admit_host`) so `HostPart` creation never oversubscribes host RAM.
+    let host_budget = (host_available / 2)
+        .min(host_available.saturating_sub(reserve))
+        .saturating_sub(already_bytes);
+    let page_size = crate::storage::pool::host_pages::os_page_size();
+    let plans = {
+        let (open, _) = epoch::session(ctx.head)?;
+        switch_host_attachments(
+            ctx.config,
+            &cache_layout,
+            &open,
+            &needed_by_class,
+            resident_by_class,
+            &attached_units,
+            host_budget,
+            page_size,
+        )?
+    };
+    if plans.is_empty() {
+        return Ok(());
+    }
+
+    apply_switch_host_plans(
+        plans,
+        &attached_regions,
+        ctx.switch_host,
+        (
+            |attachment| ctx.head.attach_host(attachment),
+            |names| {
+                for name in names {
+                    let _ = ctx.head.detach_host(name.clone());
+                }
+            },
+        ),
+        (
+            |attachments, entries| {
+                ctx.binding
+                    .attach_temporary_host_parts(attachments, entries)
+                    .map_err(Into::into)
+            },
+            |names| {
+                let _ = ctx.binding.detach_temporary_host_parts(names);
+            },
+        ),
+        |new_classes| {
+            ask(ctx.schedulers, |reply| {
+                Message::AttachHost(new_classes.clone(), ctx.host_link_bps, reply)
+            })
+            .map(drop)
+        },
+    )
+}
+
+/// Applies temporary switch-time host attachment and in-place growth plans while upholding the
+/// strict registration-before-publication invariant:
+/// - **In-place growth (`plan.is_growth == true`)**: extends CUDA host mapping registration on
+///   every local and peer worker BEFORE calling `attach_server` (`Request::AttachHost`) so the
+///   Storage Server never exposes newly grown units to concurrent `Store`/`Demote` copies while
+///   any rank's `HostMapping::registered_bytes` still reflects the smaller prefix. If another
+///   epoch concurrently extended the same shared canonical region beyond `target_units`, a
+///   follow-up registration covers the extra suffix.
+/// - **Initial attach (`plan.is_growth == false`)**: creates the region on the Storage Server
+///   first (while schedulers do not yet know the class has a host tier), maps and registers it on
+///   every local and peer worker, and only then opens the class on schedulers via
+///   `Message::AttachHost`.
+pub(super) fn apply_switch_host_plans(
+    plans: Vec<crate::process::topology::ranks::SwitchHostAttachment>,
+    attached_regions: &BTreeMap<u8, u8>,
+    switch_host: &Mutex<SwitchHostState>,
+    (mut attach_server, mut detach_server): (
+        impl FnMut(storage::runtime::HostAttachment) -> Result<(u8, u32)>,
+        impl FnMut(&[String]),
+    ),
+    (mut register_workers, mut detach_workers): (
+        impl FnMut(&[storage::runtime::HostAttachment], &[(u8, String, u64, u8)]) -> Result<()>,
+        impl FnMut(&[String]),
+    ),
+    mut open_schedulers: impl FnMut(Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let mut growth_plans = Vec::new();
+    let mut new_plans = Vec::new();
+    for plan in plans {
+        if plan.is_growth
+            && let Some(&region_number) = attached_regions.get(&plan.class)
+        {
+            growth_plans.push((plan, region_number));
+        } else {
+            new_plans.push(plan);
+        }
+    }
+
+    // Phase 1: pre-register the target grown prefix on every local and peer worker before the
+    // Storage Server expands the live host region.
+    if !growth_plans.is_empty() {
+        let pre_attachments: Vec<storage::runtime::HostAttachment> = growth_plans
+            .iter()
+            .map(|(plan, _)| plan.attachment.clone())
+            .collect();
+        let pre_entries: Vec<(u8, String, u64, u8)> = growth_plans
+            .iter()
+            .map(|(plan, region_number)| {
+                (
+                    plan.class,
+                    plan.attachment.region.name.clone(),
+                    plan.attachment.region.part_bytes,
+                    *region_number,
+                )
+            })
+            .collect();
+        register_workers(&pre_attachments, &pre_entries)?;
+    }
+
+    // Phase 2: commit growth and initial-attach plans on the Storage Server.
+    let mut post_entries: Vec<(u8, String, u64, u8)> = Vec::new();
+    let mut post_attachments: Vec<storage::runtime::HostAttachment> = Vec::new();
+    let mut new_classes = Vec::new();
+    let mut newly_recorded = Vec::new();
+    let mut grown_updates: Vec<(u8, u8, u32)> = Vec::new();
+
+    let server_result: Result<()> = (|| {
+        for (mut plan, existing_region) in growth_plans {
+            let class = plan.class;
+            let name = plan.attachment.region.name.clone();
+            let part_bytes = plan.attachment.region.part_bytes;
+            let limit_units = plan.attachment.region.limit;
+            let unit_bytes = plan.attachment.region.unit_bytes;
+            let pre_registered_units = plan.attachment.region.units;
+            let (region_number, actual_units) = attach_server(plan.attachment.clone())?;
+            plan.attachment.region.units = actual_units;
+            let pinned_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            tracing::info!(
+                class,
+                region = %name,
+                region_number,
+                active_units = actual_units,
+                limit_units,
+                part_bytes,
+                pinned_bytes,
+                limit_bytes = plan.limit_bytes,
+                is_growth = true,
+                "attached temporary switch-time host region for KV offload"
+            );
+            grown_updates.push((class, region_number, actual_units));
+            if actual_units > pre_registered_units || region_number != existing_region {
+                post_entries.push((class, name, part_bytes, region_number));
+                post_attachments.push(plan.attachment);
+            }
+        }
+
+        for mut plan in new_plans {
+            let class = plan.class;
+            let name = plan.attachment.region.name.clone();
+            let part_bytes = plan.attachment.region.part_bytes;
+            let limit_units = plan.attachment.region.limit;
+            let unit_bytes = plan.attachment.region.unit_bytes;
+            let (region_number, actual_units) = attach_server(plan.attachment.clone())?;
+            plan.attachment.region.units = actual_units;
+            let pinned_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            tracing::info!(
+                class,
+                region = %name,
+                region_number,
+                active_units = actual_units,
+                limit_units,
+                part_bytes,
+                pinned_bytes,
+                limit_bytes = plan.limit_bytes,
+                is_growth = plan.is_growth,
+                "attached temporary switch-time host region for KV offload"
+            );
+            post_entries.push((class, name.clone(), part_bytes, region_number));
+            post_attachments.push(plan.attachment);
+            if plan.is_growth {
+                grown_updates.push((class, region_number, actual_units));
+            } else {
+                new_classes.push(class);
+                newly_recorded.push(TemporaryHost {
+                    class,
+                    name,
+                    region_number,
+                    limit_units,
+                    active_units: actual_units,
+                    limit_bytes: plan.limit_bytes,
+                });
+            }
+        }
+        Ok(())
+    })();
+
+    // Persist any already-committed growth before propagating errors from later plans.
+    if !grown_updates.is_empty() {
+        let mut state = lock(switch_host);
+        for &(class, region_number, active_units) in &grown_updates {
+            if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
+                entry.region_number = region_number;
+                entry.active_units = entry.active_units.max(active_units);
+            }
+        }
+    }
+
+    if let Err(error) = server_result {
+        if !newly_recorded.is_empty() {
+            let names: Vec<String> = newly_recorded
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            detach_server(&names);
+        }
+        return Err(error);
+    }
+
+    // Phase 3: map and register newly attached classes (plus any externally extended suffix) on
+    // every local and peer worker before opening new classes to schedulers.
+    if !post_entries.is_empty()
+        && let Err(error) = register_workers(&post_attachments, &post_entries)
+    {
+        if !newly_recorded.is_empty() {
+            let names: Vec<String> = newly_recorded
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            detach_workers(&names);
+            detach_server(&names);
+        }
+        return Err(error);
+    }
+
+    // Phase 4: open newly attached classes on schedulers and record them in `SwitchHostState`.
+    // Roll back newly registered workers and server regions if any scheduler rejects or stopped.
+    if !new_classes.is_empty()
+        && let Err(error) = open_schedulers(new_classes)
+    {
+        if !newly_recorded.is_empty() {
+            let names: Vec<String> = newly_recorded
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect();
+            detach_workers(&names);
+            detach_server(&names);
+        }
+        return Err(error);
+    }
+    if !newly_recorded.is_empty() {
+        lock(switch_host).attached.extend(newly_recorded);
+    }
+    Ok(())
+}
+
+/// Zero-copy adopts any live canonical temporary switch-time host regions (`host kv <class> <hash>`)
+/// already created by a same-layout predecessor on the Storage Server, maps their active host
+/// parts on every rank, attaches their classes on all schedulers (`Message::AttachHost`), and
+/// refreshes each scheduler's catalogue (`Message::Relist`).
+///
+/// Called for same-layout successors (`shares_regions == Some(true)`) before parking
+/// (`ReadyPromotionJob`) and again asynchronously after promotion (`MainProcess::opened`, outside
+/// the admission-pause critical section):
+/// - Keeps the Storage Server session refcount above zero so predecessor shutdown preserves host
+///   memfds until this epoch finishes regrowing `kv_ro` after predecessor exit.
+/// - Probes `server_region_state` first and skips `attach_host` when an already-adopted class has
+///   not grown; only maps new parts and sends `Message::Relist` when a new class is adopted or an
+///   existing host region actually grew (`!entries.is_empty()`).
+/// - Returns the number of live switch-host classes currently attached after the probe.
+pub(crate) fn adopt_existing_switch_host(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    switch_host: &Mutex<SwitchHostState>,
+    config: &EngineConfig,
+) -> Result<usize> {
+    let Some((cache_layout, _arena_bytes)) = binding.cache_layout() else {
+        // Rankless CPU test harness: no device arena to map host parts onto.
+        return Ok(0);
+    };
+    let class_count = cache_layout.classes.len();
+    if class_count == 0 {
+        return Ok(0);
+    }
+
+    let ones = vec![1u32; class_count];
+    let empty_attached = BTreeMap::new();
+    let page_size = crate::storage::pool::host_pages::os_page_size();
+    let plans = {
+        let (open, _) = epoch::session(head)?;
+        switch_host_attachments(
+            config,
+            &cache_layout,
+            &open,
+            &ones,
+            &ones,
+            &empty_attached,
+            u64::MAX / 2,
+            page_size,
+        )?
+    };
+    if plans.is_empty() {
+        return Ok(0);
+    }
+
+    let existing_attached = lock(switch_host).attached_units();
+    let mut entries: Vec<(u8, String, u64, u8)> = Vec::new();
+    let mut raw_attachments = Vec::new();
+    let mut new_classes = Vec::new();
+    let mut newly_recorded = Vec::new();
+    let mut grown_updates: Vec<(u8, u8, u32, u64)> = Vec::new();
+    for mut plan in plans {
+        let class = plan.class;
+        let name = plan.attachment.region.name.clone();
+        let part_bytes = plan.attachment.region.part_bytes;
+        let unit_bytes = plan.attachment.region.unit_bytes;
+
+        let Ok((_, server_units, _)) = head.server_region_state(&name) else {
+            continue;
+        };
+        if server_units == Some(0) {
+            continue;
+        }
+        if let Some(&(cur_active, _)) = existing_attached.get(&class)
+            && server_units.is_some_and(|units| units <= cur_active)
+        {
+            continue;
+        }
+
+        plan.attachment.region.units = 0;
+        let (region_number, actual_units) = head.attach_host(plan.attachment.clone())?;
+        if actual_units == 0 {
+            if !existing_attached.contains_key(&class) {
+                let _ = head.detach_host(name);
+            }
+            continue;
+        }
+
+        if let Some(&(cur_active, _)) = existing_attached.get(&class) {
+            if actual_units <= cur_active {
+                continue;
+            }
+            plan.attachment.region.units = actual_units;
+            plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
+            let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            entries.push((class, name, part_bytes, region_number));
+            raw_attachments.push(plan.attachment);
+            grown_updates.push((class, region_number, actual_units, limit_bytes));
+        } else {
+            plan.attachment.region.units = actual_units;
+            plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
+            let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            tracing::info!(
+                class,
+                region = %name,
+                region_number,
+                active_units = actual_units,
+                part_bytes,
+                pinned_bytes = limit_bytes,
+                "adopted predecessor's live temporary switch-time host region"
+            );
+            entries.push((class, name.clone(), part_bytes, region_number));
+            raw_attachments.push(plan.attachment);
+            new_classes.push(class);
+            newly_recorded.push(TemporaryHost {
+                class,
+                name,
+                region_number,
+                limit_units: actual_units,
+                active_units: actual_units,
+                limit_bytes,
+            });
+        }
+    }
+
+    if !entries.is_empty() {
+        let attach_result = binding.attach_temporary_host_parts(&raw_attachments, &entries);
+        if let Err(error) = attach_result {
+            if !newly_recorded.is_empty() {
+                let names: Vec<String> = newly_recorded
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect();
+                let _ = binding.detach_temporary_host_parts(&names);
+                for name in names {
+                    let _ = head.detach_host(name);
+                }
+            }
+            return Err(error.into());
+        }
+        // Persist already-committed growth on existing regions before opening brand-new classes
+        // so a Phase 4 scheduler error never drops recorded growth while rolling back new regions.
+        if !grown_updates.is_empty() {
+            let mut state = lock(switch_host);
+            for (class, region_number, active_units, limit_bytes) in grown_updates {
+                if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
+                    entry.region_number = region_number;
+                    entry.active_units = entry.active_units.max(active_units);
+                    entry.limit_units = entry.limit_units.max(active_units);
+                    entry.limit_bytes = entry.limit_bytes.max(limit_bytes);
+                }
+            }
+        }
+        if !new_classes.is_empty()
+            && let Err(error) = ask(schedulers, |reply| {
+                Message::AttachHost(new_classes.clone(), None, reply)
+            })
+        {
+            if !newly_recorded.is_empty() {
+                let names: Vec<String> = newly_recorded
+                    .iter()
+                    .map(|entry| entry.name.clone())
+                    .collect();
+                let _ = binding.detach_temporary_host_parts(&names);
+                for name in names {
+                    let _ = head.detach_host(name);
+                }
+            }
+            return Err(error);
+        }
+        if !newly_recorded.is_empty() {
+            lock(switch_host).attached.extend(newly_recorded);
+        }
+        for scheduler in schedulers {
+            let _ = scheduler.send(Message::Relist);
+        }
+    }
+
+    let total_attached = lock(switch_host).attached.len();
+    Ok(total_attached)
+}
+
+/// Responds to `Event::LiftReclaim { gpu }` on the serial operations thread: regrows KV cache
+/// segments into newly available room and detaches temporary switch host regions once no GPU
+/// remains under active reclaim and this lift has not been superseded by a newer reclaim.
+pub(crate) fn lift_reclaim(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    switch_host: &Mutex<SwitchHostState>,
+    gpu: [u8; 16],
+    lift_gen: u64,
+) -> Result<()> {
+    let should_grow_and_detach = {
+        let mut state = lock(switch_host);
+        if !state.is_current_lift(gpu, lift_gen) {
+            return Ok(());
+        }
+        state.active_gpus.remove(&gpu);
+        state.active_gpus.is_empty() && state.pending_reclaim.is_empty()
+    };
+
+    if !should_grow_and_detach {
+        return Ok(());
+    }
+
+    // Re-issue region resizes up to already-mapped segments BEFORE checking `has_other_epoch(gpu)`:
+    // `Event::LiftReclaim` is also triggered by `Output::RegionCapLifted` when an older predecessor
+    // transitions to passive read-only lender or closes while still holding non-KV reservations.
+    // `epoch::grow_regions` allocates zero GPU segments and lets the buffer pool enforce any
+    // remaining active-writer peer cap authoritatively.
+    if let Err(error) = epoch::grow_regions(schedulers, head, binding) {
+        tracing::warn!(
+            gpu = %platform::DeviceUuid(gpu),
+            %error,
+            "re-issuing region resizes after Event::LiftReclaim failed"
+        );
+    }
+
+    // While another epoch of this deployment still holds reservations on `gpu` (an epoch switch is
+    // still preparing beside this predecessor), defer regrowing reclaimed KV segments and
+    // detaching temporary switch host regions so we do not immediately steal back the space we
+    // just freed for the successor. On rollback or promotion, `Command::Grow` / `CacheChange::Grow`
+    // or a subsequent `LiftReclaim` once the other epoch exits regrows and detaches cleanly.
+    if gpu_reclaim_info(head, binding, gpu).is_ok_and(|info| info.has_other_epoch) {
+        return Ok(());
+    }
+
+    if let Err(error) = epoch::grow(schedulers, head, binding) {
+        tracing::warn!(
+            gpu = %platform::DeviceUuid(gpu),
+            %error,
+            "regrowing KV cache after Event::LiftReclaim encountered an error"
+        );
+    }
+
+    // Re-check after `grow`: only detach temporary switch host regions if no new `Event::Reclaim`
+    // arrived while `grow` ran (`force = false` verifies atomically under `switch_host` lock).
+    if lock(switch_host).ready_to_detach() {
+        detach_switch_host(schedulers, head, binding, switch_host, false)?;
+    }
+    Ok(())
+}
+
+/// Takes attached temporary host regions for detachment. When `force` is false, requires
+/// `ready_to_detach()` atomically under lock and never clears concurrently arrived `active_gpus`.
+pub(super) fn take_attached_for_detach(
+    switch_host: &Mutex<SwitchHostState>,
+    force: bool,
+) -> Vec<TemporaryHost> {
+    let mut state = lock(switch_host);
+    if force {
+        state.active_gpus.clear();
+        std::mem::take(&mut state.attached)
+    } else if state.ready_to_detach() {
+        std::mem::take(&mut state.attached)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Detaches all temporary switch-time host regions from schedulers, ranks (local + peers), and
+/// the Storage Server head connection, restoring steady-state `host_tier = false` cleanly.
+///
+/// When `force` is false (normal lift/grow paths), detachment proceeds only if no GPU still has
+/// active or pending reclaim under `switch_host`'s lock and never wipes concurrently arrived
+/// `active_gpus` markers. Orderly shutdown passes `force = true`.
+pub(crate) fn detach_switch_host(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    switch_host: &Mutex<SwitchHostState>,
+    force: bool,
+) -> Result<()> {
+    let attached = take_attached_for_detach(switch_host, force);
+    if attached.is_empty() {
+        return Ok(());
+    }
+
+    let classes: Vec<u8> = attached.iter().map(|entry| entry.class).collect();
+    let names: Vec<String> = attached.iter().map(|entry| entry.name.clone()).collect();
+
+    // Ignore stopped schedulers during shutdown/drain cleanup.
+    let _ = ask(schedulers, |reply| {
+        Message::DetachHost(classes.clone(), reply)
+    });
+    let detach_result = binding.detach_temporary_host_parts(&names);
+    if let Err(error) = detach_result {
+        tracing::warn!(%error, "detaching temporary switch host parts on ranks failed");
+    }
+    for name in names {
+        match head.detach_host(name.clone()) {
+            Ok(retired) => {
+                tracing::info!(
+                    region = %name,
+                    retired,
+                    "detached temporary switch-time host region"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    region = %name,
+                    %error,
+                    "detaching temporary switch-time host region at Storage Server failed"
+                );
+            }
+        }
+    }
+    Ok(())
+}

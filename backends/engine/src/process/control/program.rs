@@ -117,7 +117,7 @@ impl MainProcess {
         if let Some(refusal) = self.lifecycle.boundary_refusal() {
             return self.operated(front, id, Err(anyhow::anyhow!("{refusal}")));
         }
-        if self.update != super::lifecycle::Update::Steady {
+        if self.generations.update != super::lifecycle::Update::Steady {
             return self.operated(
                 front,
                 id,
@@ -129,16 +129,19 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return self.operated(front, id, Err(starting()));
         };
-        let binding = Arc::clone(&engine.binding);
+        let binding = Arc::clone(&engine.execution.binding);
         let schedulers = engine.inboxes();
-        let probing = engine.probing.clone();
-        let store = Arc::clone(&self.store);
+        let probing = engine.observability.probing.clone();
+        let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
-            Arc::clone(&self.egress_relay) as Arc<dyn registry::Egress>;
-        let router = Arc::clone(&self.router);
-        let pooled = self.handlers.idle();
-        let chat = Arc::clone(&self.chat);
-        let serving = (self.options.builtins.clone(), self.options.package.clone());
+            Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
+        let router = Arc::clone(&self.services.router);
+        let pooled = self.services.handlers.idle();
+        let chat = Arc::clone(&self.services.chat);
+        let serving = (
+            self.generations.options.builtins.clone(),
+            self.generations.options.package.clone(),
+        );
         let target = (
             proto::config::Package {
                 directory: req.builtins,
@@ -158,7 +161,7 @@ impl MainProcess {
 
         // The program a swap replaced, kept ready since: it swaps at the next step, nothing
         // built, compared or instantiated. Any other program drops it.
-        if let Some(kept) = self.kept_program.take()
+        if let Some(kept) = self.generations.kept_program.take()
             && kept.target == target
         {
             return self.install_program(front, id, kept);
@@ -189,18 +192,18 @@ impl MainProcess {
         &mut self,
         replaced: (proto::config::Package, Option<proto::config::Package>),
     ) {
-        self.changes += 1;
-        let changes = self.changes;
+        self.generations.changes += 1;
+        let changes = self.generations.changes;
         let Some(engine) = self.engine.as_ref() else {
             return;
         };
         let schedulers = engine.inboxes();
-        let probing = engine.probing.clone();
-        let store = Arc::clone(&self.store);
+        let probing = engine.observability.probing.clone();
+        let store = Arc::clone(&self.telemetry.store);
         let egress: Arc<dyn registry::Egress> =
-            Arc::clone(&self.egress_relay) as Arc<dyn registry::Egress>;
-        let router = Arc::clone(&self.router);
-        let pooled = self.handlers.idle();
+            Arc::clone(&self.links.egress_relay) as Arc<dyn registry::Egress>;
+        let router = Arc::clone(&self.services.router);
+        let pooled = self.services.handlers.idle();
         self.dispatch(KeepProgramJob {
             changes,
             replaced,
@@ -411,8 +414,8 @@ impl Job for KeepProgramJob {
 
     fn finish((changes, program): Self::Output, proc: &mut MainProcess) {
         // A program kept is the swapped one's alternative only while nothing changed since.
-        if changes == proc.changes {
-            proc.kept_program = program;
+        if changes == proc.generations.changes {
+            proc.generations.kept_program = program;
         }
     }
 }
