@@ -25,6 +25,9 @@ pub(super) fn ensure_switch_host_attached(
     hosted_by_class: &[u32],
     resident_by_class: &[u32],
 ) -> Result<()> {
+    if ctx.is_cancelled() {
+        return Ok(());
+    }
     let Some((cache_layout, _arena_bytes)) = ctx.binding.cache_layout() else {
         // Rankless CPU test harness: no device arena to map host parts onto.
         return Ok(());
@@ -72,7 +75,7 @@ pub(super) fn ensure_switch_host_attached(
             page_size,
         )?
     };
-    if plans.is_empty() {
+    if plans.is_empty() || ctx.is_cancelled() {
         return Ok(());
     }
 
