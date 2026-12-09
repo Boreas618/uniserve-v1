@@ -1,28 +1,33 @@
 //! Deferred release of device and pinned host storage.
 //!
 //! Dropping a [`crate::DeviceAllocation`], [`crate::PeerMapping`] or
-//! [`crate::PinnedBuffer`] makes no CUDA call on the dropping thread. The
-//! release (`cuMemFree`, `cuMemUnmap` + `cuMemAddressFree` + `cuMemRelease`,
-//! `cuMemFreeHost`) is queued to one process-wide reclaimer thread instead,
-//! because:
+//! [`crate::PinnedBuffer`] makes no CUDA call on the dropping thread. Releases
+//! (`cuMemFree`, `cuMemUnmap` + `cuMemAddressFree` + `cuMemRelease`,
+//! `cuMemFreeHost`, and Storage Server budget lowerings) are queued to the
+//! process-wide `cuda-reclaim` release thread instead, because:
 //!
 //! - `cuMemFree`/`cuMemFreeHost` may synchronize the device, which a thread
 //!   that drops a last reference must not wait for;
 //! - a free issued from a thread that is capturing a CUDA graph in global
-//!   mode would invalidate the capture. The reclaimer thread runs in relaxed
-//!   capture mode, so its calls never interact with other threads' captures.
+//!   mode would invalidate the capture. Both reclaimer threads run in relaxed
+//!   capture mode, so their calls never interact with other threads' captures.
 //!
 //! A plain release ([`defer`]) is not ordered after device work: it frees
 //! storage whose owner dropped its last share, and every use of the storage
 //! holds a lease, a share of that owner, until the use was observed ended, so
 //! no use is left when the release is queued. A parked release ([`park`]) is
-//! ordered: the reclaimer observes the points recorded behind the work before it
-//! drops what the work held, which is how unfinished [`crate::Event`] work in
-//! [`crate::Pending`] state returns its leases. What work whose end can never be observed held is
-//! quarantined for the process's life ([`quarantine`]), never released.
+//! ordered and runs on a dedicated `cuda-reclaim-park` thread: it polls the
+//! points recorded behind unfinished [`crate::Event`] work in [`crate::Pending`]
+//! state and drops their leases as soon as the device passes those points,
+//! without ever waiting behind slow or blocking VMM / Storage Server releases
+//! on `cuda-reclaim`. Any heavy resource release triggered when dropping a
+//! parked item's `held` value defers asynchronously onto `cuda-reclaim`. What
+//! work whose end can never be observed held is quarantined for the process's
+//! life ([`quarantine`]), never released.
 //!
-//! [`flush`] waits for every release queued so far and reports failures; the
-//! worker calls it last during shutdown.
+//! [`flush`] drains parked work first and then waits for every release queued
+//! so far (including releases deferred by parked drops) and reports failures;
+//! the worker calls it last during shutdown.
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,7 +43,7 @@ use crate::{Error, Result, lock};
 type Release = Box<dyn FnOnce() -> Result<()> + Send>;
 
 /// Interval between non-blocking `Point::poll` passes when unfinished parked work is waiting
-/// while the reclaimer stays responsive to incoming `Release`/`Flush`/`Shutdown` messages.
+/// while `cuda-reclaim-park` stays responsive to incoming `Park`/`Flush`/`Shutdown` messages.
 const PARK_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 /// Unfinished device work parked until all of its recorded stream points complete.
@@ -47,9 +52,14 @@ struct ParkedWork {
     held: Box<dyn Any + Send>,
 }
 
-enum Message {
-    Release(Release),
+enum ParkMessage {
     Park(ParkedWork),
+    Flush(SyncSender<()>),
+    Shutdown,
+}
+
+enum ReleaseMessage {
+    Release(Release),
     Flush(SyncSender<()>),
     Shutdown,
 }
@@ -98,12 +108,16 @@ fn run_in(failures: &Mutex<(usize, Option<Error>)>, release: Release) {
     }
 }
 
-/// Background reclaimer worker state, factored so unit tests can exercise
-/// thread-exit and discard behavior on an isolated worker without altering the
-/// process-wide singleton.
+/// Background reclaimer worker state, factored into two independent threads
+/// (`<name>-park` for non-blocking `Point::poll` + lease drops, `<name>` for
+/// heavy CUDA/VMM/Storage Server releases) so unit tests can exercise thread-exit,
+/// discard, and non-blocking park progress on an isolated worker without altering
+/// the process-wide singleton.
 struct ReclaimerWorker {
-    sender: Sender<Message>,
-    handle: Mutex<Option<JoinHandle<()>>>,
+    park_sender: Sender<ParkMessage>,
+    park_handle: Mutex<Option<JoinHandle<()>>>,
+    release_sender: Sender<ReleaseMessage>,
+    release_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// Polls every pending parked entry non-blockingly, releasing entries whose points have all
@@ -169,25 +183,37 @@ fn drain_parked_blocking(
 impl ReclaimerWorker {
     fn spawn(
         name: &str,
-        discarding_flag: impl Fn() -> bool + Send + 'static,
-        record_failure: impl Fn(Error) + Send + 'static,
-        init_thread: impl FnOnce() + Send + 'static,
+        discarding_flag: impl Fn() -> bool + Send + Sync + 'static,
+        record_failure: impl Fn(Error) + Send + Sync + 'static,
+        init_thread: impl Fn() + Send + Sync + 'static,
     ) -> Option<Self> {
-        let (sender, receiver) = mpsc::channel::<Message>();
-        let handle = thread::Builder::new()
-            .name(name.into())
+        let discarding_flag = Arc::new(discarding_flag);
+        let record_failure = Arc::new(record_failure);
+        let init_thread = Arc::new(init_thread);
+
+        let (park_sender, park_receiver) = mpsc::channel::<ParkMessage>();
+        let park_discarding = Arc::clone(&discarding_flag);
+        let park_record = Arc::clone(&record_failure);
+        let park_init = Arc::clone(&init_thread);
+        let park_handle = thread::Builder::new()
+            .name(format!("{name}-park"))
             .spawn(move || {
-                ON_RECLAIMER.set(true);
-                init_thread();
+                // Deliberately keep `ON_RECLAIMER = false` on the park thread so heavy resource
+                // drops triggered by releasing parked `held` leases enqueue asynchronously onto
+                // the release thread instead of stalling event reaping.
+                ON_PARK_RECLAIMER.set(true);
+                park_init();
                 let mut pending_parks: Vec<ParkedWork> = Vec::new();
+                let discarding = || park_discarding();
+                let record = |error| park_record(error);
                 loop {
                     let next = if pending_parks.is_empty() {
-                        receiver.recv().ok()
+                        park_receiver.recv().ok()
                     } else {
-                        match receiver.recv_timeout(PARK_POLL_INTERVAL) {
+                        match park_receiver.recv_timeout(PARK_POLL_INTERVAL) {
                             Ok(message) => Some(message),
                             Err(RecvTimeoutError::Timeout) => {
-                                poll_parked(&mut pending_parks, &discarding_flag, &record_failure);
+                                poll_parked(&mut pending_parks, &discarding, &record);
                                 continue;
                             }
                             Err(RecvTimeoutError::Disconnected) => None,
@@ -197,83 +223,127 @@ impl ReclaimerWorker {
                         break;
                     };
                     match message {
-                        Message::Release(release) => {
-                            if !discarding_flag()
-                                && let Err(error) = release()
-                            {
-                                record_failure(error);
-                            }
-                        }
-                        Message::Park(work) => {
+                        ParkMessage::Park(work) => {
                             pending_parks.push(work);
-                            poll_parked(&mut pending_parks, &discarding_flag, &record_failure);
+                            poll_parked(&mut pending_parks, &discarding, &record);
                         }
-                        // Messages are handled in order, so draining parked work here guarantees
-                        // every park and release queued before `flush()` has completed.
-                        Message::Flush(done) => {
-                            drain_parked_blocking(
-                                &mut pending_parks,
-                                &discarding_flag,
-                                &record_failure,
-                            );
+                        ParkMessage::Flush(done) => {
+                            drain_parked_blocking(&mut pending_parks, &discarding, &record);
                             let _ = done.send(());
                         }
-                        Message::Shutdown => break,
+                        ParkMessage::Shutdown => break,
                     }
                     if !pending_parks.is_empty() {
-                        poll_parked(&mut pending_parks, &discarding_flag, &record_failure);
+                        poll_parked(&mut pending_parks, &discarding, &record);
                     }
                 }
                 drop(pending_parks);
             })
             .ok()?;
+
+        let (release_sender, release_receiver) = mpsc::channel::<ReleaseMessage>();
+        let Ok(release_handle) = thread::Builder::new().name(name.into()).spawn(move || {
+            ON_RECLAIMER.set(true);
+            init_thread();
+            while let Ok(message) = release_receiver.recv() {
+                match message {
+                    ReleaseMessage::Release(release) => {
+                        if !discarding_flag()
+                            && let Err(error) = release()
+                        {
+                            record_failure(error);
+                        }
+                    }
+                    ReleaseMessage::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                    ReleaseMessage::Shutdown => break,
+                }
+            }
+        }) else {
+            // Avoid leaking the park thread if spawning the release thread fails.
+            let _ = park_sender.send(ParkMessage::Shutdown);
+            let _ = park_handle.join();
+            return None;
+        };
+
         Some(Self {
-            sender,
-            handle: Mutex::new(Some(handle)),
+            park_sender,
+            park_handle: Mutex::new(Some(park_handle)),
+            release_sender,
+            release_handle: Mutex::new(Some(release_handle)),
         })
     }
 
     fn defer_or_run(&self, release: Release, fallback: impl FnOnce(Release)) {
-        if let Err(mpsc::SendError(Message::Release(release))) =
-            self.sender.send(Message::Release(release))
+        if let Err(mpsc::SendError(ReleaseMessage::Release(release))) =
+            self.release_sender.send(ReleaseMessage::Release(release))
         {
             fallback(release);
         }
     }
 
     fn park_or_run(&self, work: ParkedWork, fallback: impl FnOnce(ParkedWork)) {
-        if let Err(mpsc::SendError(Message::Park(work))) = self.sender.send(Message::Park(work)) {
+        if let Err(mpsc::SendError(ParkMessage::Park(work))) =
+            self.park_sender.send(ParkMessage::Park(work))
+        {
             fallback(work);
         }
     }
 
-    /// Waits for all queued releases to finish. Returns
-    /// [`Error::ReclaimThreadExited`] if the background worker thread has
+    /// Waits for all queued parked work and releases to finish. Returns
+    /// [`Error::ReclaimThreadExited`] if either background worker thread has
     /// exited or panicked before acknowledging the flush.
     fn flush_barrier(&self) -> Result<()> {
-        let (done, completed) = mpsc::sync_channel(1);
-        self.sender
-            .send(Message::Flush(done))
+        // Flush `cuda-reclaim-park` first: dropping parked `held` values synchronously enqueues
+        // any resulting deferred releases onto `release_sender`, so placing the release barrier
+        // afterward covers both pre-existing and park-triggered releases.
+        let (park_done, park_completed) = mpsc::sync_channel(1);
+        self.park_sender
+            .send(ParkMessage::Flush(park_done))
             .map_err(|_| Error::ReclaimThreadExited)?;
-        completed.recv().map_err(|_| Error::ReclaimThreadExited)
+        park_completed
+            .recv()
+            .map_err(|_| Error::ReclaimThreadExited)?;
+
+        let (release_done, release_completed) = mpsc::sync_channel(1);
+        self.release_sender
+            .send(ReleaseMessage::Flush(release_done))
+            .map_err(|_| Error::ReclaimThreadExited)?;
+        release_completed
+            .recv()
+            .map_err(|_| Error::ReclaimThreadExited)
     }
 
-    /// Signals the background worker to exit after any in-flight release
-    /// finishes and joins its thread so no background driver calls can race
-    /// with context destruction at process exit.
+    /// Signals both background threads to exit after any in-flight work finishes
+    /// and joins them so no background driver calls can race with context
+    /// destruction at process exit.
     fn shutdown_and_join(&self) -> Result<()> {
-        let _ = self.sender.send(Message::Shutdown);
-        let handle = self
-            .handle
+        let _ = self.park_sender.send(ParkMessage::Shutdown);
+        let _ = self.release_sender.send(ReleaseMessage::Shutdown);
+        let park_handle = self
+            .park_handle
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(handle) = handle
+        let release_handle = self
+            .release_handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+
+        let mut result = Ok(());
+        if let Some(handle) = park_handle
             && handle.join().is_err()
         {
-            return Err(Error::ReclaimThreadExited);
+            result = Err(Error::ReclaimThreadExited);
         }
-        Ok(())
+        if let Some(handle) = release_handle
+            && handle.join().is_err()
+        {
+            result = Err(Error::ReclaimThreadExited);
+        }
+        result
     }
 }
 
@@ -289,11 +359,16 @@ enum ReclaimerLifecycle {
 static LIFECYCLE: Mutex<ReclaimerLifecycle> = Mutex::new(ReclaimerLifecycle::Idle);
 
 thread_local! {
-    /// Whether this thread is a reclaimer's: a release it runs that defers another (the last
-    /// lease of an owner, dropped by a release, drops the owner, whose release defers in turn)
-    /// runs that one at once, inside the first, so a flush that waited for the first waited for
-    /// both.
+    /// Whether this thread is the `cuda-reclaim` release thread: a release it runs that defers
+    /// another (the last lease of an owner, dropped by a release, drops the owner, whose release
+    /// defers in turn) runs that one at once, inside the first, so a flush that waited for the
+    /// first waited for both.
     static ON_RECLAIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// Whether this thread is the `cuda-reclaim-park` polling thread: a nested [`park`] triggered
+    /// while dropping parked `held` values runs inline so [`flush`] covers it, while
+    /// `ON_RECLAIMER` remains `false` so heavy releases defer asynchronously onto `cuda-reclaim`.
+    static ON_PARK_RECLAIMER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn worker_for_enqueue() -> Option<Arc<ReclaimerWorker>> {
@@ -445,7 +520,7 @@ pub fn park<H: Send + 'static>(points: Vec<crate::Point>, held: H) {
             });
         });
     };
-    if ON_RECLAIMER.get() {
+    if ON_RECLAIMER.get() || ON_PARK_RECLAIMER.get() {
         run_inline(work);
         return;
     }
@@ -562,7 +637,7 @@ mod tests {
 
     #[test]
     fn flush_returns_explicit_error_when_reclaim_thread_has_exited() {
-        // Case 1: worker already exited before `flush_barrier` sends `Message::Flush`.
+        // Case 1: worker already exited before `flush_barrier` sends `Flush`.
         let worker = ReclaimerWorker::spawn("test-reclaim-dead", || false, |_| {}, || {}).unwrap();
         worker.shutdown_and_join().unwrap();
         assert!(matches!(
@@ -570,22 +645,152 @@ mod tests {
             Err(Error::ReclaimThreadExited)
         ));
 
-        // Case 2: receiver accepts `Message::Flush` and drops the reply sender
-        // without replying (simulating a worker exit/panic mid-flush).
-        let (sender, receiver) = mpsc::channel::<Message>();
-        let handle = thread::spawn(move || {
-            let _msg = receiver.recv();
-            // Exit immediately without replying on `done`.
+        // Case 2: park receiver accepts `ParkMessage::Flush` and drops the reply sender without
+        // replying (simulating a park thread exit/panic mid-flush).
+        let (park_sender, park_receiver) = mpsc::channel::<ParkMessage>();
+        let park_handle = thread::spawn(move || {
+            let _msg = park_receiver.recv();
+        });
+        let (release_sender, release_receiver) = mpsc::channel::<ReleaseMessage>();
+        let release_handle = thread::spawn(move || {
+            while let Ok(msg) = release_receiver.recv() {
+                if matches!(msg, ReleaseMessage::Shutdown) {
+                    break;
+                }
+            }
         });
         let worker = ReclaimerWorker {
-            sender,
-            handle: Mutex::new(Some(handle)),
+            park_sender,
+            park_handle: Mutex::new(Some(park_handle)),
+            release_sender,
+            release_handle: Mutex::new(Some(release_handle)),
         };
         assert!(matches!(
             worker.flush_barrier(),
             Err(Error::ReclaimThreadExited)
         ));
         worker.shutdown_and_join().unwrap();
+
+        // Case 3: park thread replies cleanly, then release receiver accepts
+        // `ReleaseMessage::Flush` and drops the reply sender without replying.
+        let (park_sender, park_receiver) = mpsc::channel::<ParkMessage>();
+        let park_handle = thread::spawn(move || {
+            while let Ok(msg) = park_receiver.recv() {
+                match msg {
+                    ParkMessage::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                    ParkMessage::Shutdown => break,
+                    ParkMessage::Park(_) => {}
+                }
+            }
+        });
+        let (release_sender, release_receiver) = mpsc::channel::<ReleaseMessage>();
+        let release_handle = thread::spawn(move || {
+            let _msg = release_receiver.recv();
+        });
+        let worker = ReclaimerWorker {
+            park_sender,
+            park_handle: Mutex::new(Some(park_handle)),
+            release_sender,
+            release_handle: Mutex::new(Some(release_handle)),
+        };
+        assert!(matches!(
+            worker.flush_barrier(),
+            Err(Error::ReclaimThreadExited)
+        ));
+        worker.shutdown_and_join().unwrap();
+    }
+
+    #[test]
+    fn park_progresses_immediately_while_release_thread_is_blocked() {
+        struct SignalOnDrop(Option<SyncSender<()>>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let worker =
+            ReclaimerWorker::spawn("test-reclaim-decoupled", || false, |_| {}, || {}).unwrap();
+
+        let (release_entered_tx, release_entered_rx) = mpsc::sync_channel(1);
+        let (unblock_release_tx, unblock_release_rx) = mpsc::sync_channel(1);
+        worker.defer_or_run(
+            Box::new(move || {
+                let _ = release_entered_tx.send(());
+                let _ = unblock_release_rx.recv();
+                Ok(())
+            }),
+            |_| unreachable!(),
+        );
+        // Confirm the release thread is actively blocked inside a heavy release.
+        release_entered_rx.recv().unwrap();
+
+        // Submit a ready parked item (empty point list requires no CUDA call) and verify its
+        // held lease drops immediately while the release thread remains blocked.
+        let (park_dropped_tx, park_dropped_rx) = mpsc::sync_channel(1);
+        worker.park_or_run(
+            ParkedWork {
+                points: Vec::new(),
+                held: Box::new(SignalOnDrop(Some(park_dropped_tx))),
+            },
+            |_| unreachable!(),
+        );
+        park_dropped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ready parked work must drop without waiting for a blocked release");
+
+        unblock_release_tx.send(()).unwrap();
+        worker.flush_barrier().unwrap();
+        worker.shutdown_and_join().unwrap();
+    }
+
+    #[test]
+    fn flush_covers_releases_deferred_by_parked_drop() {
+        struct DeferOnDrop {
+            park_saw_on_reclaimer: Arc<AtomicBool>,
+            release_saw_on_reclaimer: Arc<AtomicBool>,
+            ran: Arc<AtomicUsize>,
+        }
+        impl Drop for DeferOnDrop {
+            fn drop(&mut self) {
+                self.park_saw_on_reclaimer
+                    .store(ON_RECLAIMER.get(), Ordering::Release);
+                let ran = Arc::clone(&self.ran);
+                let release_flag = Arc::clone(&self.release_saw_on_reclaimer);
+                defer(move || {
+                    release_flag.store(ON_RECLAIMER.get(), Ordering::Release);
+                    ran.fetch_add(1, Ordering::AcqRel);
+                    Ok(())
+                });
+            }
+        }
+
+        let park_saw_on_reclaimer = Arc::new(AtomicBool::new(true));
+        let release_saw_on_reclaimer = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(AtomicUsize::new(0));
+        park(
+            Vec::new(),
+            DeferOnDrop {
+                park_saw_on_reclaimer: Arc::clone(&park_saw_on_reclaimer),
+                release_saw_on_reclaimer: Arc::clone(&release_saw_on_reclaimer),
+                ran: Arc::clone(&ran),
+            },
+        );
+
+        flush().unwrap();
+        assert_eq!(ran.load(Ordering::Acquire), 1);
+        assert!(
+            !park_saw_on_reclaimer.load(Ordering::Acquire),
+            "parked drop must not run with ON_RECLAIMER=true"
+        );
+        assert!(
+            release_saw_on_reclaimer.load(Ordering::Acquire),
+            "deferred release triggered by parked drop must execute on cuda-reclaim"
+        );
     }
 
     #[test]
