@@ -336,12 +336,20 @@ pub enum Request {
     /// Release every tensor the caller's scope retains in the caller's epoch
     /// that `keys` does not list; the copies of listed keys at the locations
     /// `at` lists are retained (every copy when `at` is empty).
-    Retain { keys: Vec<Key>, at: Vec<Location> },
+    Retain {
+        #[serde(with = "compact_keys")]
+        keys: Vec<Key>,
+        at: Vec<Location>,
+    },
     /// Release the caller's scope+epoch retention of `keys` (version 56), keeping every other
     /// tensor the scope retains in its epoch at `at` (every location when `at` is empty).
     /// Semantically equivalent to [`Request::Retain`] over the complement of `keys`, without
     /// serializing every retained key over the wire on each give-back. Responded with `Retained`.
-    Unretain { keys: Vec<Key>, at: Vec<Location> },
+    Unretain {
+        #[serde(with = "compact_keys")]
+        keys: Vec<Key>,
+        at: Vec<Location>,
+    },
     /// Epochs in the head's deployment retain their weights and the exact
     /// `cache_keys` holding completed rollback copies. Their retention of
     /// every other exclusive tensor ends. A tensor no other epoch retains
@@ -353,6 +361,7 @@ pub enum Request {
     /// Responded with `Retained`.
     KeepWeights {
         epochs: Vec<u64>,
+        #[serde(with = "compact_keys")]
         cache_keys: Vec<Key>,
     },
     /// From a head: epoch `epoch` of its deployment, whose processes exited,
@@ -382,6 +391,7 @@ pub enum Request {
     /// every location when `at` is empty), with their storages'
     /// descriptors, and the keys with no such copy.
     Get {
+        #[serde(with = "compact_keys")]
         keys: Vec<Key>,
         mode: Mode,
         at: Vec<Location>,
@@ -451,10 +461,16 @@ pub enum Request {
     },
     /// Make the caller the writer of exclusive tensors it holds in standby,
     /// once their previous writer is out.
-    Promote { keys: Vec<Key> },
+    Promote {
+        #[serde(with = "compact_keys")]
+        keys: Vec<Key>,
+    },
     /// Give up write access: the caller has drained its streams and
     /// unmapped or downgraded its mappings.
-    Release { keys: Vec<Key> },
+    Release {
+        #[serde(with = "compact_keys")]
+        keys: Vec<Key>,
+    },
     /// Every tensor, storage and claim the server holds.
     List,
     /// From a worker on this host (version 45): ask the Storage Server at `endpoint`, as a
@@ -882,7 +898,10 @@ pub enum Request {
     /// pages held, and may lag what the tiers hold, which costs only reuse. A server that holds
     /// no directory (one that reports to another) knows its own node alone. Responded with
     /// [`Response::Hits`], one entry per chain in order.
-    Hits { chains: Vec<Vec<Key>> },
+    Hits {
+        #[serde(with = "compact_key_chains")]
+        chains: Vec<Vec<Key>>,
+    },
     /// From the connection that opened its engine's session (version 51): attach a temporary host
     /// region to the open session for switch-time KV offload, binding the stated classes and
     /// per-group host parts. Responded with [`Response::HostAttached`].
@@ -942,6 +961,7 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Holding {
     pub tier: crate::runtime::Medium,
+    #[serde(with = "compact_keys")]
     pub keys: Vec<Key>,
     pub capacity: u64,
 }
@@ -1202,6 +1222,7 @@ pub enum Response {
     Tail {
         reach_bytes: u64,
         running_reach_bytes: u64,
+        #[serde(with = "compact_keys")]
         unheld_keys: Vec<Key>,
     },
     /// A [`Request::LocalCopyDone`] completion report was recorded (version 57).
@@ -1449,6 +1470,143 @@ impl service::Message for ServerMessage {
     }
 }
 
+/// Compact MessagePack wire codec for bulk `Vec<Key>` protocol fields.
+///
+/// Encodes `N` 32-byte keys as a single `32 * N`-byte binary blob instead of `N` nested 32-element
+/// integer arrays, avoiding tens of millions of per-byte integer deserializations on large
+/// `Request::Holdings` / `Response::Tail` / `Request::Hits` frames without changing `Key`'s global
+/// `Serialize`/`Deserialize` representation.
+mod compact_keys {
+    use std::fmt;
+
+    use serde::de::{self, Deserializer, Visitor};
+    use serde::ser::{self, Serializer};
+
+    use super::Key;
+
+    const KEY_BYTES: usize = 32;
+
+    pub(super) fn serialize<S>(keys: &[Key], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let total = keys
+            .len()
+            .checked_mul(KEY_BYTES)
+            .ok_or_else(|| ser::Error::custom("key batch byte length overflow"))?;
+        let mut bytes = vec![0_u8; total];
+        let (chunks, _) = bytes.as_chunks_mut::<KEY_BYTES>();
+        for (dst, key) in chunks.iter_mut().zip(keys) {
+            *dst = key.0;
+        }
+        serializer.serialize_bytes(&bytes)
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Key>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct KeysVisitor;
+
+        impl Visitor<'_> for KeysVisitor {
+            type Value = Vec<Key>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a contiguous byte block of 32-byte keys")
+            }
+
+            fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                let (chunks, remainder) = bytes.as_chunks::<KEY_BYTES>();
+                if !remainder.is_empty() {
+                    return Err(E::invalid_length(
+                        bytes.len(),
+                        &"a byte length that is a multiple of 32",
+                    ));
+                }
+                let mut keys = Vec::with_capacity(chunks.len());
+                keys.extend(chunks.iter().copied().map(Key));
+                Ok(keys)
+            }
+        }
+
+        deserializer.deserialize_bytes(KeysVisitor)
+    }
+}
+
+/// Compact MessagePack wire codec for `Vec<Vec<Key>>` prefix chains (`Request::Hits`).
+mod compact_key_chains {
+    use std::fmt;
+
+    use serde::de::{Deserialize, Deserializer, SeqAccess, Visitor};
+    use serde::ser::{Serialize, SerializeSeq, Serializer};
+
+    use super::{Key, compact_keys};
+
+    struct ChainRef<'a>(&'a [Key]);
+
+    impl Serialize for ChainRef<'_> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            compact_keys::serialize(self.0, serializer)
+        }
+    }
+
+    struct ChainOwned(Vec<Key>);
+
+    impl<'de> Deserialize<'de> for ChainOwned {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            compact_keys::deserialize(deserializer).map(Self)
+        }
+    }
+
+    pub(super) fn serialize<S>(chains: &[Vec<Key>], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut seq = serializer.serialize_seq(Some(chains.len()))?;
+        for chain in chains {
+            seq.serialize_element(&ChainRef(chain))?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Vec<Vec<Key>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ChainsVisitor;
+
+        impl<'de> Visitor<'de> for ChainsVisitor {
+            type Value = Vec<Vec<Key>>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a sequence of compact 32-byte key chains")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                let mut chains = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(chain) = seq.next_element::<ChainOwned>()? {
+                    chains.push(chain.0);
+                }
+                Ok(chains)
+            }
+        }
+
+        deserializer.deserialize_seq(ChainsVisitor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde::{Deserialize, Serialize};
@@ -1558,5 +1716,221 @@ mod tests {
                 spoken: 34
             }
         );
+    }
+
+    fn synthetic_keys(count: usize) -> Vec<Key> {
+        (0..count)
+            .map(|i| {
+                let mut raw = [0_u8; 32];
+                let mut state =
+                    (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
+                for word in raw.as_chunks_mut::<8>().0 {
+                    state = state.wrapping_mul(0x2545_F491_4F6C_DD1D).rotate_left(13) ^ (i as u64);
+                    *word = state.to_le_bytes();
+                }
+                Key(raw)
+            })
+            .collect()
+    }
+
+    /// `Request::Holdings` (350K keys) and the other bulk `Key` batch wire messages round-trip
+    /// byte-exactly as compact binary blocks without altering `Key`'s global serde representation.
+    #[test]
+    fn compact_key_batches_roundtrip_350k_holdings_and_keep_global_key_serde() {
+        use std::time::Instant;
+
+        use crate::runtime::Medium;
+
+        const HOLDINGS_KEYS: usize = 350_000;
+        let keys = synthetic_keys(HOLDINGS_KEYS);
+        let message = ClientMessage::Request {
+            id: 42,
+            request: Request::Holdings {
+                deployment: "qwen36".to_owned(),
+                node: "rank-1".to_owned(),
+                tiers: vec![
+                    Holding {
+                        tier: Medium::Device,
+                        keys: keys.clone(),
+                        capacity: 400_000,
+                    },
+                    Holding {
+                        tier: Medium::Host,
+                        keys: Vec::new(),
+                        capacity: 0,
+                    },
+                ],
+            },
+        };
+
+        let t_enc = Instant::now();
+        let encoded = encode(&message).unwrap();
+        let enc_elapsed = t_enc.elapsed();
+
+        // Compact encoding packs 350K * 32 B into one MessagePack binary chunk plus small framing,
+        // avoiding the >15 MB nested integer array expansion.
+        assert!(
+            encoded.len() < HOLDINGS_KEYS * 32 + 512,
+            "expected compact wire payload (< {} B), got {} B",
+            HOLDINGS_KEYS * 32 + 512,
+            encoded.len()
+        );
+
+        let t_dec = Instant::now();
+        let decoded: ClientMessage = decode(&encoded).unwrap();
+        let dec_elapsed = t_dec.elapsed();
+        assert_eq!(decoded, message);
+
+        // Emit exact timing for release profiling runs (`-- --nocapture`).
+        eprintln!(
+            "350K holdings wire: {} B, encode={:.2} ms, decode={:.2} ms",
+            encoded.len(),
+            enc_elapsed.as_secs_f64() * 1e3,
+            dec_elapsed.as_secs_f64() * 1e3,
+        );
+
+        // Verify the remaining bulk `Vec<Key>` and `Vec<Vec<Key>>` wire variants round-trip
+        // byte-exactly with compact binary payloads.
+        let sample = synthetic_keys(128);
+        let requests = [
+            Request::Retain {
+                keys: sample.clone(),
+                at: vec![Location::Host { numa_node: None }],
+            },
+            Request::Unretain {
+                keys: sample.clone(),
+                at: Vec::new(),
+            },
+            Request::KeepWeights {
+                epochs: vec![1, 2],
+                cache_keys: sample.clone(),
+            },
+            Request::Get {
+                keys: sample.clone(),
+                mode: Mode::Read,
+                at: Vec::new(),
+            },
+            Request::Promote {
+                keys: sample.clone(),
+            },
+            Request::Release {
+                keys: sample.clone(),
+            },
+            Request::Hits {
+                chains: vec![sample[..64].to_vec(), Vec::new(), sample[64..].to_vec()],
+            },
+        ];
+        for request in requests {
+            let wire = encode(&request).unwrap();
+            assert!(
+                wire.len() < sample.len() * 32 + 256,
+                "expected compact request payload, got {} B for {request:?}",
+                wire.len()
+            );
+            assert_eq!(decode::<Request>(&wire).unwrap(), request);
+        }
+
+        let tail = Response::Tail {
+            reach_bytes: 1 << 30,
+            running_reach_bytes: 1 << 29,
+            unheld_keys: sample.clone(),
+        };
+        let tail_wire = encode(&tail).unwrap();
+        assert!(tail_wire.len() < sample.len() * 32 + 256);
+        assert_eq!(decode::<Response>(&tail_wire).unwrap(), tail);
+
+        // `Key`'s global `Serialize`/`Deserialize` (used by JSON, WAL, and manifests) stays
+        // unchanged as a 32-element byte array.
+        let global_key = sample[0];
+        let json = serde_json::to_string(&global_key).unwrap();
+        let expected_json = serde_json::to_string(&global_key.0).unwrap();
+        assert_eq!(json, expected_json);
+        assert_eq!(serde_json::from_str::<Key>(&json).unwrap(), global_key);
+    }
+
+    /// Compact key wire fields reject any binary blob whose byte length is not a multiple of 32
+    /// and accept valid multiples (0, 32, 64).
+    #[test]
+    fn compact_keys_reject_non_multiple_of_32_byte_lengths() {
+        use std::io;
+
+        use crate::runtime::Medium;
+
+        #[derive(Serialize)]
+        struct RawHolding {
+            tier: Medium,
+            #[serde(with = "serde_bytes")]
+            keys: Vec<u8>,
+            capacity: u64,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "snake_case")]
+        enum RawRequest {
+            Holdings {
+                deployment: String,
+                node: String,
+                tiers: Vec<RawHolding>,
+            },
+            Hits {
+                chains: Vec<serde_bytes::ByteBuf>,
+            },
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "snake_case")]
+        enum RawResponse {
+            Tail {
+                reach_bytes: u64,
+                running_reach_bytes: u64,
+                #[serde(with = "serde_bytes")]
+                unheld_keys: Vec<u8>,
+            },
+        }
+
+        for bad_len in [1_usize, 15, 31, 33, 63, 65] {
+            let holdings = RawRequest::Holdings {
+                deployment: "d".to_owned(),
+                node: "n".to_owned(),
+                tiers: vec![RawHolding {
+                    tier: Medium::Device,
+                    keys: vec![0xAB; bad_len],
+                    capacity: 10,
+                }],
+            };
+            let err = decode::<Request>(&encode(&holdings).unwrap()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+            let hits = RawRequest::Hits {
+                chains: vec![
+                    serde_bytes::ByteBuf::from(vec![0_u8; 32]),
+                    serde_bytes::ByteBuf::from(vec![0xCD; bad_len]),
+                ],
+            };
+            let err = decode::<Request>(&encode(&hits).unwrap()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+            let tail = RawResponse::Tail {
+                reach_bytes: 0,
+                running_reach_bytes: 0,
+                unheld_keys: vec![0xEF; bad_len],
+            };
+            let err = decode::<Response>(&encode(&tail).unwrap()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
+
+        for good_keys in [0_usize, 1, 2] {
+            let raw_bytes: Vec<u8> = (0..(good_keys * 32) as u8).collect();
+            let holding = RawHolding {
+                tier: Medium::Device,
+                keys: raw_bytes.clone(),
+                capacity: good_keys as u64,
+            };
+            let decoded: Holding = decode(&encode(&holding).unwrap()).unwrap();
+            assert_eq!(decoded.keys.len(), good_keys);
+            for (i, key) in decoded.keys.iter().enumerate() {
+                assert_eq!(&key.0[..], &raw_bytes[i * 32..(i + 1) * 32]);
+            }
+        }
     }
 }
