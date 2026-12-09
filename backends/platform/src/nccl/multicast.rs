@@ -499,7 +499,8 @@ impl Drop for MulticastBuffer {
             let mut result = Ok(());
 
             // Unmap VAs and unbind physical memory in bounded <= 32 MiB chunks through
-            // `enter_background()` before releasing handles so foreground collectives interleave.
+            // `enter_driver_op()` before releasing handles so foreground collectives interleave
+            // without blocking teardown on `BACKGROUND_LANE`.
             for slice in &slices {
                 if reclaim::discarding() {
                     return result;
@@ -513,8 +514,6 @@ impl Drop for MulticastBuffer {
                             if reclaim::discarding() {
                                 return local;
                             }
-                            let _background =
-                                crate::driver_gate::enter_background("multicast_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                             // SAFETY: `[addr, addr + len)` is a mapped chunk of `mc_addr`.
                             local = local.and(
@@ -522,8 +521,6 @@ impl Drop for MulticastBuffer {
                             );
                         }
                         if !reclaim::discarding() {
-                            let _background =
-                                crate::driver_gate::enter_background("multicast_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                             // SAFETY: `mc_addr` was reserved for `bytes`.
                             local = local.and(driver.check(
@@ -539,8 +536,6 @@ impl Drop for MulticastBuffer {
                             if reclaim::discarding() {
                                 return local;
                             }
-                            let _background =
-                                crate::driver_gate::enter_background("multicast_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                             // SAFETY: `[addr, addr + len)` is a mapped chunk of `uc_addr`.
                             local = local.and(
@@ -554,8 +549,6 @@ impl Drop for MulticastBuffer {
                             if reclaim::discarding() {
                                 return local;
                             }
-                            let _background =
-                                crate::driver_gate::enter_background("multicast_vmm_teardown");
                             let _gate = crate::driver_gate::enter_driver_op("cuMulticastUnbind");
                             // SAFETY: `[offset, offset + len)` was bound onto `mc_handle`.
                             local = local.and(driver.check(
@@ -572,8 +565,6 @@ impl Drop for MulticastBuffer {
                         }
                     }
                     if !reclaim::discarding() {
-                        let _background =
-                            crate::driver_gate::enter_background("multicast_vmm_teardown");
                         let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                         // SAFETY: `slice.phys_handle` is owned exclusively by this buffer.
                         local = local.and(driver.check(
@@ -590,8 +581,6 @@ impl Drop for MulticastBuffer {
                 let team_bytes = bytes * slices.len();
                 let first = slices.first().map(|slice| slice.context.raw());
                 let free = |driver: &'static Driver| {
-                    let _background =
-                        crate::driver_gate::enter_background("multicast_vmm_teardown");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     driver.check(
                         // SAFETY: every rank's place in the team range was unmapped above
@@ -607,7 +596,6 @@ impl Drop for MulticastBuffer {
             }
 
             if !reclaim::discarding() {
-                let _background = crate::driver_gate::enter_background("multicast_vmm_teardown");
                 let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                 // SAFETY: all device bindings were unbound above; release the multicast object.
                 result = result

@@ -9,7 +9,12 @@
 //!
 //! Lock ordering across the crate is strictly acyclic:
 //! `background_lane < capture_plan_gate < private::lock_device_window(device) < driver_gate < CUDA driver locks`.
-//! Never call `reclaim::flush()` or perform RPCs while holding a `driver_gate` guard.
+//! Never hold `background_lane` or `driver_gate` across `reclaim::flush()`, `MeasuredWindow`, or
+//! any blocking Storage Server RPC (`reserve*` / `request_reclaim`) that can trigger in-process
+//! reclaim. Conversely, resource teardown and reclaim paths (`cuMemUnmap`, `cuMemAddressFree`,
+//! `cuMemRelease`, `cuMemHostUnregister`, `cuMulticastUnbind`, `VirtualPool` teardown) never
+//! acquire `background_lane`; they defer strictly to live serving collectives through
+//! [`enter_driver_op`] alone, making allocation-vs-reclaim AB-BA deadlock structurally impossible.
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -502,7 +507,10 @@ thread_local! {
 /// submissions ([`enter_collective_submit`]) via condvar notification without blind sleeping.
 ///
 /// Re-entrant on the same thread. Must be acquired outside [`enter_capture`], [`enter_plan`],
-/// `private::lock_device_window`, [`enter_driver_op`], and [`enter_collective_submit`].
+/// `private::lock_device_window`, [`enter_driver_op`], and [`enter_collective_submit`]. Must NEVER
+/// be held across blocking Storage Server RPCs (`reserve*`, `MeasuredWindow`, `request_reclaim`),
+/// and must NEVER be acquired by memory teardown / reclaim paths (which defer to serving via
+/// [`enter_driver_op`] alone).
 pub struct BackgroundGuard {
     _not_send: PhantomData<*const ()>,
 }
@@ -1268,5 +1276,88 @@ mod tests {
         let _bg = super::enter_background("recovery_bg");
         let _plan = super::enter_plan("recovery_plan");
         let _driver = super::enter_driver_op("recovery_op");
+    }
+
+    #[test]
+    fn reclaim_driver_op_completes_while_background_lane_is_held_and_defers_to_serving() {
+        use super::BackgroundLane;
+
+        // 1. Live process-wide contract: while thread A holds `BACKGROUND_LANE` and waits on a
+        // condvar (simulating a thread waiting on in-process reclaim), thread B executing a VMM
+        // reclaim chunk via `enter_driver_op` completes immediately without queuing on
+        // `BACKGROUND_LANE` and wakes thread A (zero AB-BA deadlock).
+        let (bg_held_tx, bg_held_rx) = std::sync::mpsc::sync_channel(1);
+        let reclaim_state = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let reclaim_waiter = Arc::clone(&reclaim_state);
+
+        let bg_holder = thread::spawn(move || {
+            let _bg = super::enter_background("simulated_bg_holder");
+            bg_held_tx.send(()).unwrap();
+            let (lock, cv) = &*reclaim_waiter;
+            let mut done = crate::lock(lock);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "reclaim thread deadlocked against BACKGROUND_LANE holder"
+                );
+                let (guard, timeout) = cv
+                    .wait_timeout(done, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                done = guard;
+                assert!(
+                    !timeout.timed_out() || *done,
+                    "reclaim thread deadlocked against BACKGROUND_LANE holder"
+                );
+            }
+        });
+
+        bg_held_rx.recv().unwrap();
+        let reclaim_worker = thread::spawn(move || {
+            let _op = super::enter_driver_op("cuMemUnmap");
+            drop(_op);
+            let (lock, cv) = &*reclaim_state;
+            *crate::lock(lock) = true;
+            cv.notify_one();
+        });
+
+        reclaim_worker.join().unwrap();
+        bg_holder.join().unwrap();
+
+        // 2. Serving priority preserved: even without `BACKGROUND_LANE`, reclaim (`enter_b_prefer_a`)
+        // still strictly defers while a serving collective (`enter_a_with`) is active, then
+        // completes as soon as serving exits even while `BackgroundLane` remains held.
+        let gate = Arc::new(test_gate());
+        let lane = Arc::new(BackgroundLane::new());
+        assert!(lane.acquire("bg", Location::caller(), None));
+        let tok_a = gate.enter_a_with("collective_submit", Location::caller(), None, u64::MAX);
+
+        let unmap_done = Arc::new(AtomicBool::new(false));
+        let unmap_done_c = Arc::clone(&unmap_done);
+        let g = Arc::clone(&gate);
+        let reclaim = thread::spawn(move || {
+            let tok_b = g.enter_b_prefer_a("cuMemUnmap", Location::caller());
+            unmap_done_c.store(true, Ordering::Release);
+            g.exit_b(tok_b);
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while gate.deferred_b.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "reclaim op did not defer behind active serving collective"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !unmap_done.load(Ordering::Acquire),
+            "reclaim op must not enter while serving collective is active"
+        );
+
+        gate.exit_a(Some(tok_a));
+        reclaim.join().unwrap();
+        assert!(unmap_done.load(Ordering::Acquire));
+        lane.release();
     }
 }

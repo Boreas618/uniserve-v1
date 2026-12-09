@@ -329,7 +329,6 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _bg = crate::driver_gate::enter_background("vmm_unmap");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemUnmap");
                     // SAFETY: each segment was mapped by this range.
                     let status = unsafe { driver.mem_unmap(segment, bytes) };
@@ -339,7 +338,6 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _bg = crate::driver_gate::enter_background("vmm_address_free");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemAddressFree");
                     // SAFETY: the range was reserved by this owner.
                     let status = unsafe { driver.mem_address_free(address, reserved) };
@@ -349,7 +347,6 @@ impl VirtualRange {
                     if reclaim::discarding() {
                         return result;
                     }
-                    let _bg = crate::driver_gate::enter_background("vmm_release");
                     let _gate = crate::driver_gate::enter_driver_op("cuMemRelease");
                     for &handle in batch {
                         // SAFETY: each handle is one reference owned by this range.
