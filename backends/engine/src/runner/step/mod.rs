@@ -375,6 +375,11 @@ impl<T> Trial<T> {
             f(value);
         }
     }
+
+    fn any(&self, mut f: impl FnMut(&T) -> bool) -> bool {
+        self.prepared.as_ref().is_some_and(|(_, value)| f(value))
+            || self.kept.as_ref().is_some_and(|(_, value)| f(value))
+    }
 }
 
 /// Async step-readback and lander-thread pipeline owned by [`ModelRunner`].
@@ -406,6 +411,12 @@ impl StepFlight {
         self.readback.as_ref().ok_or(Error::State(
             "the runner's graphs hold no device to read a step from",
         ))
+    }
+
+    fn has_retired(&self) -> bool {
+        self.readback
+            .as_ref()
+            .is_some_and(|readback| lock(readback).has_retired())
     }
 
     fn drain_retired(&self) -> usize {

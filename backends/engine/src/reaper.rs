@@ -24,6 +24,10 @@ fn worker() -> Option<&'static Sender<Task>> {
             match std::thread::Builder::new()
                 .name("reaper".to_owned())
                 .spawn(move || {
+                    // Lower background reaper priority (`nice 19` + `SCHED_BATCH`) so deferred
+                    // Wasmtime store drops and capture-arena `MADV_DONTNEED` purges never preempt
+                    // live serving threads.
+                    builder::child::lower_thread_priority();
                     for task in rx {
                         task();
                     }

@@ -1315,20 +1315,30 @@ fn load_rank(
         }
         let profiles = match backing {
             // A shadow rank's buckets are probe steps, each of which projects its logits rows'
-            // logits beside the step (`step::ModelRunner::shadow_forward`).
+            // logits beside the step (`step::ModelRunner::shadow_forward`). Defer symmetric buffer
+            // carving across all probe buckets so `commit_symmetric` packs every buffer of this
+            // communicator into one batched `cuMulticastCreate` / `cuMulticastBindMem` instead of
+            // one multicast object per symmetric buffer.
             Backing::Sanitizer { .. } => {
                 let graphs = crate::runner::Forward::graphs(&profiled);
                 let buckets: Vec<_> = crate::runner::Forward::buckets(&profiled)
                     .into_iter()
                     .chain(crate::runner::Forward::eager_buckets(&profiled))
                     .collect();
-                for bucket in &buckets {
-                    graphs.profile_with(
-                        bucket,
-                        crate::runner::Forward::packages(&profiled),
-                        || profiled.shadow_forward(bucket).map(drop),
-                    )?;
-                }
+                graphs.set_defer_profile_symmetric(true);
+                let profiled_result = buckets.iter().try_for_each(|bucket| {
+                    graphs
+                        .profile_with(bucket, crate::runner::Forward::packages(&profiled), || {
+                            profiled.shadow_forward(bucket).map(drop)
+                        })
+                        .map(|_| ())
+                });
+                graphs.set_defer_profile_symmetric(false);
+                let deferred = graphs.take_deferred_profile_symmetric();
+                profiled_result?;
+                ops::collective::commit_symmetric(deferred).context(
+                    "reserving the sanitizer rank's symmetric buffers in canonical order",
+                )?;
                 graphs.profiles()
             }
             Backing::Serving { .. } | Backing::Meta { .. } => {
@@ -1643,6 +1653,7 @@ fn load_rank(
                     std::thread::Builder::new()
                         .name(format!("rank-compile-{rank_num}"))
                         .spawn_scoped(scope, move || {
+                            builder::child::lower_thread_priority();
                             let _ctx = compile_ctx.enter();
                             let staged = compiler
                                 .prepare_load(device, module_keys_ref)

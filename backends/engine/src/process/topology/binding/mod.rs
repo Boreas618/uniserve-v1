@@ -409,6 +409,7 @@ pub(crate) struct WeightBinding {
     models: ModelStore,
     graphs: GraphLifecycle,
     ledger: QuotaLedger,
+    serving_guard: Mutex<Option<crate::modules::kernels::ServingTrafficGuard>>,
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -602,6 +603,7 @@ impl WeightBinding {
             models: ModelStore::new(target),
             graphs: GraphLifecycle::new(),
             ledger,
+            serving_guard: Mutex::new(None),
         }
     }
 
@@ -897,8 +899,17 @@ impl WeightBinding {
         }
     }
 
-    /// Propagates the head's serving-idle state to this process's local workers without blocking.
+    /// Propagates the head's serving-idle state to this process's local workers without blocking,
+    /// and updates the process-wide live-serving compile concurrency guard.
     pub(crate) fn set_serving_idle_local(&self, idle: bool) {
+        {
+            let mut guard = lock(&self.serving_guard);
+            if idle {
+                *guard = None;
+            } else if guard.is_none() {
+                *guard = Some(crate::modules::kernels::ServingTrafficGuard::enter());
+            }
+        }
         for rank in &self.ranks {
             if let Some(worker) = lock(rank).worker.upgrade() {
                 worker.set_serving_idle(idle);

@@ -17,6 +17,7 @@
 //! ([`crate::Error::Toolchain`]).
 
 use std::collections::BTreeMap;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -154,8 +155,18 @@ impl Environment {
                 )
                 .env_remove("VIRTUAL_ENV")
                 .env_remove("UV_PROJECT_ENVIRONMENT")
+                .env("RAYON_NUM_THREADS", "4")
+                .env("UV_CONCURRENT_INSTALLS", "4")
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
+            // SAFETY: `lower_child_priority` executes only async-signal-safe Linux syscalls
+            // (`setpriority`, `sched_setscheduler`, `ioprio_set`) in the freshly forked child.
+            unsafe {
+                command.pre_exec(|| {
+                    crate::child::lower_child_priority();
+                    Ok(())
+                });
+            }
             let child = command.spawn().map_err(|error| {
                 missing(format!(
                     "the compile environment cannot be created: {} cannot be run ({error}); \

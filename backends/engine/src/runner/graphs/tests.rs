@@ -1526,7 +1526,7 @@ fn evict_unused_and_model_switch_refreshes_stale_profile_on_demand() {
         .profiles
         .buckets
         .get_mut(&unused)
-        .and_then(|profile| profile.table.as_mut())
+        .and_then(|profile| profile.table.as_mut().map(Arc::make_mut))
         .unwrap()
         .push((
             std::borrow::Cow::Borrowed("all_reduce_add_rms_norm"),

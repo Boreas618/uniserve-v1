@@ -27,6 +27,16 @@ use crate::child::Child;
 /// tree: the toolchain the base is built with.
 const BASE_TOOLCHAIN: &str = include_str!("../../../rust-toolchain.toml");
 
+/// Bounded default `CARGO_BUILD_JOBS` so background Wasm/package crate builds never spawn
+/// `available_parallelism` concurrent `rustc`/LLVM processes across a live serving host.
+fn bounded_build_jobs(available_cpus: usize, inherited: Option<&str>) -> usize {
+    let cap = (available_cpus / 4).clamp(2, 8);
+    inherited
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&jobs| jobs > 0)
+        .map_or(cap, |jobs| jobs.min(cap))
+}
+
 /// A child running cargo (the one the process's `CARGO` names, else rustup's in
 /// `$HOME/.cargo/bin`, else `cargo` on the `PATH`) in `/` with the toolchain the crate in
 /// `directory` pins ([`toolchain`]), ended once it runs `timeout` or holds `memory` bytes.
@@ -49,9 +59,16 @@ pub fn child(directory: &Path, timeout: Duration, memory: u64) -> Result<Child, 
                 .filter(|cargo| cargo.exists())
         })
         .unwrap_or_else(|| PathBuf::from("cargo"));
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4);
+    let inherited = std::env::var("CARGO_BUILD_JOBS").ok();
+    let jobs = bounded_build_jobs(cpus, inherited.as_deref()).to_string();
     Ok(Child::new(cargo, timeout, memory)
         .current_dir("/")
-        .env("RUSTUP_TOOLCHAIN", toolchain(directory)?))
+        .env("RUSTUP_TOOLCHAIN", toolchain(directory)?)
+        .env("CARGO_BUILD_JOBS", &jobs)
+        .env("RAYON_NUM_THREADS", &jobs))
 }
 
 /// The toolchain channel the crate in `directory` is built with: the one the nearest
@@ -110,7 +127,17 @@ pub(crate) fn is_safe_name(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{BASE_TOOLCHAIN, channel, toolchain};
+    use super::{BASE_TOOLCHAIN, bounded_build_jobs, channel, toolchain};
+
+    #[test]
+    fn cargo_build_jobs_is_bounded_on_large_hosts_and_honors_lower_override() {
+        assert_eq!(bounded_build_jobs(72, None), 8);
+        assert_eq!(bounded_build_jobs(16, None), 4);
+        assert_eq!(bounded_build_jobs(4, None), 2);
+        assert_eq!(bounded_build_jobs(72, Some("3")), 3);
+        assert_eq!(bounded_build_jobs(72, Some("64")), 8);
+        assert_eq!(bounded_build_jobs(72, Some("0")), 8);
+    }
 
     /// A `rust-toolchain.toml` file's channel is the value of its `channel` key; a file without
     /// the key, a non-TOML legacy file, or one naming a path states none.
