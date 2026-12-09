@@ -511,3 +511,323 @@ fn generation_scoped_threads_inherit_non_meta_source_scope() {
     drop(_scope_guard);
     assert!(ops::current_scope().is_none());
 }
+
+/// Even when a generation has no uncached CUDA modules to load (`needs_load == false`),
+/// `generation::kernels` must execute `worker.prepare` inside the quiescent batch boundary so
+/// every rank observes an identical `Graphs::held()` / `uses` snapshot when transitioning
+/// `Steady -> Preparing`.
+#[test]
+fn generation_kernels_runs_worker_prepare_inside_boundary_without_module_load() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let node = Node::start();
+    let markers = crate::profiling::markers::Markers::new(Vec::new(), Arc::new(drop)).unwrap();
+    // Moving probe points forces `stage_kernels` to emit a `Plan::Kernels` preparation with zero
+    // uncached modules (`local_needs_load == false`).
+    markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
+
+    let boundary_calls = AtomicUsize::new(0);
+    let prepared_before_boundary = AtomicUsize::new(0);
+    let prepared_after_boundary = AtomicUsize::new(0);
+    let workers = &node.workers;
+    let schedulers = &node.schedulers;
+    let boundary = |job: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| -> anyhow::Result<()> {
+        boundary_calls.fetch_add(1, Ordering::SeqCst);
+        if workers.iter().any(|w| w.order(2).is_some()) {
+            prepared_before_boundary.fetch_add(1, Ordering::SeqCst);
+        }
+        let outcome = crate::process::updates::epoch::at_boundary(schedulers, job);
+        if workers.iter().all(|w| w.order(2).is_some()) {
+            prepared_after_boundary.fetch_add(1, Ordering::SeqCst);
+        }
+        outcome
+    };
+
+    super::kernels(
+        &node.workers,
+        (2, None),
+        &node.binding,
+        None,
+        Some(&markers),
+        &boundary,
+    )
+    .unwrap();
+
+    assert_eq!(boundary_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(prepared_before_boundary.load(Ordering::SeqCst), 0);
+    assert_eq!(prepared_after_boundary.load(Ordering::SeqCst), 1);
+    assert!(node.workers.iter().all(|w| w.order(2).is_some()));
+
+    for worker in &node.workers {
+        let rolled = worker.rollback(2).unwrap();
+        assert!(matches!(
+            rolled.wait_timeout(LONG),
+            Some(Status::Success(_))
+        ));
+    }
+}
+
+/// Verifies `PeerModules`' two-phase boundary coordination deterministically (no sleeps):
+/// 1. Combined in-place flow (`stage_combined_and_wait`) resolves Phase 1 as `false` (no extra
+///    boundary) and executes the combined load+prepare closure inside Phase 2 (`run_prepare`).
+/// 2. Split reshaped flow (`stage_and_wait` -> `stage_prepare_and_wait`) executes Phase 1 and
+///    Phase 2 in order across separate boundaries.
+/// 3. Post-Phase-1 failure (`finish_prepare_early(Err)`) and `cancel` wake waiting threads
+///    immediately without hanging.
+#[test]
+fn peer_modules_two_phase_combined_split_error_and_cancel() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let peer = Arc::new(super::PeerModules::default());
+    let bound = Duration::from_secs(5);
+
+    // 1. Combined in-place flow on generation 2.
+    let combined_ran = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let p = Arc::clone(&peer);
+        let ran = Arc::clone(&combined_ran);
+        let worker = scope.spawn(move || {
+            p.stage_combined_and_wait(
+                2,
+                Box::new(move || {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+            )
+        });
+        assert!(!peer.await_staged(2, bound).unwrap());
+        assert!(peer.await_prepare(2, bound).unwrap());
+        assert!(!combined_ran.load(Ordering::SeqCst));
+        peer.run_prepare(2).unwrap();
+        worker.join().unwrap().unwrap();
+    });
+    assert!(combined_ran.load(Ordering::SeqCst));
+
+    // 2. Split two-phase flow on generation 3 (e.g., `Plan::Shapes` with uncached modules).
+    let phase1_ran = Arc::new(AtomicBool::new(false));
+    let phase2_ran = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let p = Arc::clone(&peer);
+        let p1 = Arc::clone(&phase1_ran);
+        let p2 = Arc::clone(&phase2_ran);
+        let worker = scope.spawn(move || {
+            p.stage_and_wait(
+                3,
+                Box::new(move || {
+                    p1.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+            )?;
+            p.stage_prepare_and_wait(
+                3,
+                Box::new(move || {
+                    p2.store(true, Ordering::SeqCst);
+                    Ok(())
+                }),
+            )
+        });
+        assert!(peer.await_staged(3, bound).unwrap());
+        peer.run_load(3).unwrap();
+        assert!(phase1_ran.load(Ordering::SeqCst));
+        assert!(!phase2_ran.load(Ordering::SeqCst));
+        assert!(peer.await_prepare(3, bound).unwrap());
+        peer.run_prepare(3).unwrap();
+        worker.join().unwrap().unwrap();
+    });
+    assert!(phase2_ran.load(Ordering::SeqCst));
+
+    // 3. Post-Phase-1 failure propagates immediately to `await_prepare`.
+    peer.finish_prepare_early(4, Err("off-boundary shape open failed".to_owned()));
+    let err = peer.await_prepare(4, bound).unwrap_err();
+    assert!(
+        err.to_string().contains("off-boundary shape open failed"),
+        "{err:#}"
+    );
+
+    // 4. Cancelling generation 5 wakes a parked combined waiter and causes `run_prepare` to fail
+    //    instead of silently succeeding after cancellation.
+    std::thread::scope(|scope| {
+        let p = Arc::clone(&peer);
+        let (staged_tx, staged_rx) = crossbeam_channel::bounded(1);
+        let worker = scope.spawn(move || {
+            let res = p.stage_combined_and_wait(5, Box::new(|| Ok(())));
+            let _ = staged_tx.send(());
+            res
+        });
+        assert!(!peer.await_staged(5, bound).unwrap());
+        assert!(peer.await_prepare(5, bound).unwrap());
+        peer.cancel(5);
+        let _ = staged_rx.recv_timeout(bound);
+        assert!(worker.join().unwrap().is_err());
+    });
+    assert!(peer.run_prepare(5).is_err());
+
+    // 5. Multi-peer broadcast no-op: a peer that finished early without needing Phase 2 returns
+    //    `false` from `await_prepare` and treats a subsequent broadcast `run_prepare` as `Ok(())`.
+    peer.finish_early(6, Ok(()));
+    assert!(!peer.await_staged(6, bound).unwrap());
+    assert!(!peer.await_prepare(6, bound).unwrap());
+    peer.run_prepare(6).unwrap();
+}
+
+/// Cross-node synchronized prepare regression: when a peer stages a generation ahead of the
+/// scheduler node (with `needs_load == false`), neither the peer's worker nor the leader's worker
+/// transitions `Steady -> Preparing` before the scheduler node enters its quiescent batch
+/// boundary; both execute `worker.prepare` synchronously inside that single boundary.
+#[test]
+fn generation_kernels_synchronizes_leader_and_peer_prepare_inside_one_boundary() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::executor::Route;
+    use crate::executor::messages::{DataOperation, OperatedReply};
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::upstream::{Operate, Upstream};
+    use crate::process::topology::binding::{Target, WeightBinding};
+
+    let leader = Node::start();
+    let config = testkit::serving::launch().engine_config;
+    let peer_kernels = Arc::new(crate::modules::kernels::generation(1));
+    let peer_runner = SourceCheckRunner {
+        functions: vec!["decode".to_owned()],
+        graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&peer_kernels), 0),
+        expected_pkg: "builtin-kernels",
+        expected_file: "unused.cu",
+    };
+    let peer_worker = Arc::new(
+        crate::worker::Worker::spawn(
+            None,
+            vec![Box::new(peer_runner)],
+            peer_kernels,
+            crate::storage::pool::PageTable::new(crate::executor::tests::GROUP, &[(0, 64)], &[0]),
+            crate::worker::Watermark::new(crate::executor::tests::GROUP, 1, Vec::new()),
+            0,
+        )
+        .unwrap(),
+    );
+    let peer_binding = Arc::new(WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        Vec::new(),
+    ));
+    let peer_modules = Arc::new(super::PeerModules::default());
+
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+    let op_modules = Arc::clone(&peer_modules);
+    let peer_operate: Operate = Box::new(move |operation| match operation {
+        DataOperation::AwaitModules { generation } => op_modules
+            .await_staged(generation, LONG)
+            .map(OperatedReply::Bool)
+            .map_err(|e| format!("{e:#}")),
+        DataOperation::LoadModules { generation } => op_modules
+            .run_load(generation)
+            .map(|()| OperatedReply::Unit)
+            .map_err(|e| format!("{e:#}")),
+        DataOperation::AwaitPrepare { generation } => op_modules
+            .await_prepare(generation, LONG)
+            .map(OperatedReply::Bool)
+            .map_err(|e| format!("{e:#}")),
+        DataOperation::PrepareWorkers { generation } => op_modules
+            .run_prepare(generation)
+            .map(|()| OperatedReply::Unit)
+            .map_err(|e| format!("{e:#}")),
+        other => Err(format!("unexpected test data operation: {other:?}")),
+    });
+
+    let upstream_thread = std::thread::spawn(move || {
+        let channel = register(&address, 1, 1, Duration::from_secs(5)).unwrap();
+        let route = Arc::new(Route::new(Vec::new(), Vec::new(), Vec::new()).unwrap());
+        let liveness = Liveness::new(Arc::new(|| {}));
+        Upstream::serve(channel, route, liveness, peer_operate).unwrap()
+    });
+    let (peer_rank, channel) = accept(&listener, 1, 1, Duration::from_secs(5))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let remote = Remote::spawn(peer_rank, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+    let upstream = upstream_thread.join().unwrap();
+
+    let leader_binding = Arc::new(WeightBinding::new(
+        Vec::new(),
+        Target::of(&config, BTreeMap::new()),
+        vec![(vec![crate::executor::tests::GROUP], Arc::clone(&remote))],
+    ));
+
+    let leader_markers =
+        crate::profiling::markers::Markers::new(Vec::new(), Arc::new(drop)).unwrap();
+    let peer_markers = crate::profiling::markers::Markers::new(Vec::new(), Arc::new(drop)).unwrap();
+    leader_markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
+    peer_markers.place(2, Arc::new(BTreeSet::from(["probe_point".to_owned()])));
+
+    let boundary_calls = AtomicUsize::new(0);
+    let peer_workers = [Arc::clone(&peer_worker)];
+    std::thread::scope(|scope| {
+        let peer_task = scope.spawn(|| {
+            let unused_boundary =
+                |_job: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| -> anyhow::Result<()> {
+                    anyhow::bail!("peer must coordinate through PeerModules, not local boundary")
+                };
+            super::kernels(
+                &peer_workers,
+                (2, None),
+                &peer_binding,
+                Some(&peer_modules),
+                Some(&peer_markers),
+                &unused_boundary,
+            )
+        });
+
+        let leader_workers = &leader.workers;
+        let schedulers = &leader.schedulers;
+        let peer_ref = &peer_worker;
+        let boundary = |job: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| -> anyhow::Result<()> {
+            boundary_calls.fetch_add(1, Ordering::SeqCst);
+            assert!(
+                leader_workers.iter().all(|w| w.order(2).is_none()),
+                "leader must not enter Preparing before quiescent boundary"
+            );
+            assert!(
+                peer_ref.order(2).is_none(),
+                "peer must not enter Preparing before quiescent boundary"
+            );
+            let outcome = crate::process::updates::epoch::at_boundary(schedulers, job);
+            assert!(
+                leader_workers.iter().all(|w| w.order(2).is_some()),
+                "leader must finish worker.prepare inside boundary"
+            );
+            assert!(
+                peer_ref.order(2).is_some(),
+                "peer must finish worker.prepare inside boundary"
+            );
+            outcome
+        };
+
+        super::kernels(
+            &leader.workers,
+            (2, None),
+            &leader_binding,
+            None,
+            Some(&leader_markers),
+            &boundary,
+        )
+        .unwrap();
+        peer_task.join().unwrap().unwrap();
+    });
+
+    assert_eq!(boundary_calls.load(Ordering::SeqCst), 1);
+    assert!(leader.workers.iter().all(|w| w.order(2).is_some()));
+    assert!(peer_worker.order(2).is_some());
+
+    for worker in leader.workers.iter().chain(std::iter::once(&peer_worker)) {
+        let rolled = worker.rollback(2).unwrap();
+        assert!(matches!(
+            rolled.wait_timeout(LONG),
+            Some(Status::Success(_))
+        ));
+    }
+    remote.close();
+    upstream.close();
+    peer_worker.close_queue();
+}

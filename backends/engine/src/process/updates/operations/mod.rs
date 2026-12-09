@@ -567,6 +567,13 @@ fn operate(
             peer_modules.run_load(generation)?;
             OperatedReply::Unit
         }
+        Operation::AwaitPrepare { generation } => {
+            OperatedReply::Bool(peer_modules.await_prepare(generation, module_wait)?)
+        }
+        Operation::PrepareWorkers { generation } => {
+            peer_modules.run_prepare(generation)?;
+            OperatedReply::Unit
+        }
         Operation::Reclaim => {
             super::generation::reclaim_local(workers, binding)?;
             OperatedReply::Unit

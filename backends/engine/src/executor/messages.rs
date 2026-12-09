@@ -329,11 +329,20 @@ pub(crate) enum DataOperation {
     /// order: what the identity of the deployment's weights is the digest of.
     ServingOrder,
     /// Responds once the peer finished compiling and reading generation `generation`'s modules
-    /// from disk (`bool`: whether any device of the peer needs a CUDA driver load at a boundary).
+    /// from disk (`bool`: whether any device of the peer needs a pre-prepare CUDA driver load at
+    /// a boundary before off-boundary shape model loading).
     AwaitModules { generation: u64 },
     /// Loads the modules previously staged by [`Self::AwaitModules`] for generation `generation`
     /// into the peer's devices; invoked only while the scheduler node holds a batch boundary.
     LoadModules { generation: u64 },
+    /// Responds once the peer finished off-boundary preparation staging for generation
+    /// `generation` (`bool`: whether the peer needs to run worker preparation inside the
+    /// scheduler node's quiescent batch boundary).
+    AwaitPrepare { generation: u64 },
+    /// Runs the staged worker preparation (and any combined CUDA module load) for generation
+    /// `generation` on the peer; invoked only while the scheduler node holds a quiescent batch
+    /// boundary with zero batches in flight.
+    PrepareWorkers { generation: u64 },
     /// Reclaims evicted GPU module images and retired page-locked buffers on the peer and flushes
     /// deferred CUDA frees; invoked only while the scheduler node holds a quiescent batch boundary.
     Reclaim,
@@ -469,10 +478,11 @@ pub(crate) struct AdapterReport {
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SetDualRwDemand`,
     /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`, `WarmUpCold`,
-    /// `ServingIdle`, `InstantiateGraphs`, `LoadModules`, `Reclaim`, `StartSanitizerMember`,
-    /// `EndSanitizerMember`, `AttachHost`, `DetachHost`, `ReportReclaimed`).
+    /// `ServingIdle`, `InstantiateGraphs`, `LoadModules`, `PrepareWorkers`, `Reclaim`,
+    /// `StartSanitizerMember`, `EndSanitizerMember`, `AttachHost`, `DetachHost`,
+    /// `ReportReclaimed`).
     Unit,
-    /// Boolean reply (`AwaitModules`).
+    /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
     /// CUDA device ordinals freed by segment release (`ReleaseSegments`).
     Devices(Vec<u32>),
