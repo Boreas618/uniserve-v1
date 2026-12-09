@@ -126,27 +126,41 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
         Ok(index)
     }
 
-    fn written_groups(&self, rank: u32, mapped: &[Vec<Option<SourceChunk>>]) -> BTreeSet<&'r str> {
+    /// Returns the encoded groups and interleaved affine `(storage, field)` pairs that touch at
+    /// least one unmapped chunk of `rank`: both are written whole when any chunk is unmapped, so
+    /// no mapped chunk may remain overlapping them.
+    fn written_whole(
+        &self,
+        rank: u32,
+        mapped: &[Vec<Option<SourceChunk>>],
+    ) -> (BTreeSet<&'r str>, BTreeSet<(usize, usize)>) {
         let target = self.context.rank(Side::Target, rank);
-        let mut written = BTreeSet::new();
+        let mut groups = BTreeSet::new();
+        let mut interleaved = BTreeSet::new();
         for (storage, held) in target.storages.iter().enumerate() {
             for (chunk, value) in held.chunks.iter().enumerate() {
                 if mapped[storage][chunk].is_some() {
                     continue;
                 }
                 let window = value.offset..value.offset + value.length;
-                for field in &held.layout.fields {
+                for (field_idx, field) in held.layout.fields.iter().enumerate() {
                     let bytes = field.bytes();
-                    if let Encoding::Encoded { group, .. } = &field.encoding
-                        && bytes.start < window.end
-                        && bytes.end > window.start
-                    {
-                        written.insert(group.as_str());
+                    if bytes.start >= window.end || bytes.end <= window.start {
+                        continue;
+                    }
+                    match &field.encoding {
+                        Encoding::Encoded { group, .. } => {
+                            groups.insert(group.as_str());
+                        }
+                        Encoding::Affine if field.nested_order().is_none() => {
+                            interleaved.insert((storage, field_idx));
+                        }
+                        Encoding::Affine => {}
                     }
                 }
             }
         }
-        written
+        (groups, interleaved)
     }
 
     pub(super) fn rank(&mut self, rank: u32) -> Result<()> {
@@ -175,11 +189,12 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
                     .collect()
             })
             .collect();
-        // An encoded field is written whole by its group's conversion, so
-        // every chunk touching a group that is not mapped whole is written.
+        // An encoded field is written whole by its group's conversion, and an interleaved affine
+        // field (`nested_order().is_none()`) is written whole by `encoded_needs`, so every chunk
+        // touching one that is not mapped whole must be unmapped.
         if has_mapped {
             loop {
-                let written = self.written_groups(rank, &mapped);
+                let (written_groups, written_interleaved) = self.written_whole(rank, &mapped);
                 let mut changed = false;
                 for (storage, held) in target.storages.iter().enumerate() {
                     for (chunk, value) in held.chunks.iter().enumerate() {
@@ -187,13 +202,24 @@ impl<'c, 'o, 'r> RankDraft<'c, 'o, 'r> {
                             continue;
                         }
                         let window = value.offset..value.offset + value.length;
-                        let touches = held.layout.fields.iter().any(|field| {
-                            let bytes = field.bytes();
-                            bytes.start < window.end
-                                && bytes.end > window.start
-                                && matches!(&field.encoding, Encoding::Encoded { group, .. }
-                                    if written.contains(group.as_str()))
-                        });
+                        let touches =
+                            held.layout
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .any(|(field_idx, field)| {
+                                    let bytes = field.bytes();
+                                    bytes.start < window.end
+                                        && bytes.end > window.start
+                                        && match &field.encoding {
+                                            Encoding::Encoded { group, .. } => {
+                                                written_groups.contains(group.as_str())
+                                            }
+                                            Encoding::Affine => {
+                                                written_interleaved.contains(&(storage, field_idx))
+                                            }
+                                        }
+                                });
                         if touches {
                             mapped[storage][chunk] = None;
                             changed = true;

@@ -125,7 +125,8 @@ impl<'c, 'r> Draft<'c, 'r> {
             self.context.request.task_ns as f64 / 1e9 + transfer
         };
         let cutting = Instant::now();
-        let copies = self.copies()?;
+        let fills = merge_fills(std::mem::take(&mut self.fills));
+        let copies = self.copies(&fills)?;
         let copies_seconds = cutting.elapsed().as_secs_f64();
         let scheduling = Instant::now();
         let schedule = self.schedule(copies);
@@ -148,7 +149,7 @@ impl<'c, 'r> Draft<'c, 'r> {
             copies: schedule.copies,
             rounds: crate::transfer::Rounds(schedule.starts),
             decodes: self.decodes.into_values().collect(),
-            fills: merge_fills(self.fills),
+            fills,
             missing: self.missing,
             links,
             makespan,
@@ -296,7 +297,7 @@ impl<'c, 'r> Draft<'c, 'r> {
     }
 
     /// The byte copies of every block from its chosen source.
-    fn copies(&mut self) -> Result<Vec<Copy>> {
+    fn copies(&mut self, fills: &[Fill]) -> Result<Vec<Copy>> {
         let cells = std::mem::take(&mut self.cells);
         // Resolve every block's source/target space sequentially first so staging indices and
         // encode/decode entries are assigned in deterministic cell order, then expand runs in
@@ -413,6 +414,6 @@ impl<'c, 'r> Draft<'c, 'r> {
             }
             merged
         };
-        Ok(merge_copies(copies))
+        Ok(merge_copies(copies, fills))
     }
 }

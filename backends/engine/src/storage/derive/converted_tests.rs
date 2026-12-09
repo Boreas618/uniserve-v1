@@ -1024,3 +1024,545 @@ fn apportioned_stacked_experts_factor_into_shared_periodic_slices() {
     }
     assert_eq!(weight.apply(&staging), tgt_b);
 }
+
+/// End-to-end pure-CPU validation of all 12 directed topology edges among `TP4`, `TEP4`, `DP4`,
+/// and `DEP4` through real `CheckpointLoader` -> `engine::storage::manifest::storage` ->
+/// `Manifest::compute` (`check_plan`) -> `derive::part` -> `hlse_core::transfer_plan::check_derive`
+/// and bit-exact byte reconstruction (both direct copies and `Converted::apply`).
+///
+/// Exercises replicated KV heads (`num_kv_heads = 2 < TP = 4`), repeated `shared_expert_gate`
+/// rows, overlapping auxiliary `w_lin` layouts retained on `TP4`/`TEP4` alongside `fused_in`,
+/// column-sharded `o_proj`/`shared_down`, and `UP_GATE`-encoded MoE expert stacks.
+#[test]
+fn all_twelve_topology_edges_derive_through_engine_manifest_without_overlap() {
+    use std::collections::BTreeSet;
+
+    use hlse_core::transfer_plan::{Strided, TargetWrite, check_derive};
+    use storage::protocol::{EndBandwidth, Rounds};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Topology {
+        Tp4,
+        Tep4,
+        Dp4,
+        Dep4,
+    }
+
+    let hidden = 64_usize;
+    let head_dim = 8_usize;
+    let num_heads = 8_usize;
+    let num_kv_heads = 2_usize; // < TP = 4 -> replicated across (0,1) and (2,3)
+    let num_experts = 4_usize;
+    let expert_inter = 64_usize; // /4 = 16 -> 2 * 16 = 32 rows per expert in UP_GATE
+    let gate_stride = 8_usize;
+    let shared_inter = 32_usize; // /4 = 8 rows per TP rank
+
+    let directory = tempfile::tempdir().unwrap();
+    let make_values = |seed: usize, len: usize| -> Vec<f32> {
+        (0..len)
+            .map(|i| (((seed * 131 + i * 17) % 997) as f32 - 500.0) * 0.01)
+            .collect()
+    };
+    let tensors: Vec<(&str, Vec<usize>, Vec<f32>)> = vec![
+        (
+            "q_proj",
+            vec![num_heads * 2 * head_dim, hidden],
+            make_values(1, num_heads * 2 * head_dim * hidden),
+        ),
+        (
+            "k_proj",
+            vec![num_kv_heads * head_dim, hidden],
+            make_values(2, num_kv_heads * head_dim * hidden),
+        ),
+        (
+            "v_proj",
+            vec![num_kv_heads * head_dim, hidden],
+            make_values(3, num_kv_heads * head_dim * hidden),
+        ),
+        (
+            "o_proj",
+            vec![hidden, num_heads * head_dim],
+            make_values(4, hidden * num_heads * head_dim),
+        ),
+        (
+            "mlp.gate",
+            vec![num_experts, hidden],
+            make_values(5, num_experts * hidden),
+        ),
+        (
+            "mlp.shared_expert_gate",
+            vec![1, hidden],
+            make_values(6, hidden),
+        ),
+        (
+            "mlp.shared_expert.gate_proj",
+            vec![shared_inter, hidden],
+            make_values(7, shared_inter * hidden),
+        ),
+        (
+            "mlp.shared_expert.up_proj",
+            vec![shared_inter, hidden],
+            make_values(8, shared_inter * hidden),
+        ),
+        (
+            "mlp.shared_expert.down_proj",
+            vec![hidden, shared_inter],
+            make_values(9, hidden * shared_inter),
+        ),
+        (
+            "mlp.experts.gate_up_proj",
+            vec![num_experts, 2 * expert_inter, hidden],
+            make_values(10, num_experts * 2 * expert_inter * hidden),
+        ),
+    ];
+    write_checkpoint(directory.path(), &[&stored(DType::BF16, &tensors)]);
+    let cp = Checkpoint::open(directory.path()).unwrap();
+
+    let rows_part = |name: &str, first: usize, count: usize, cols: usize| -> (String, PartBlock) {
+        (
+            name.to_owned(),
+            PartBlock {
+                start: (first * cols) as u64,
+                rows: count as u64,
+                columns: cols as u64,
+                row_stride: cols as u64,
+            },
+        )
+    };
+
+    let load_rank = |topo: Topology, rank: usize| -> Vec<(WeightKey, Vec<u8>)> {
+        let (tp, tp_rank, ep, ep_rank) = match topo {
+            Topology::Tp4 => (4_usize, rank, 1_usize, 0_usize),
+            Topology::Tep4 => (4_usize, rank, 4_usize, rank),
+            Topology::Dp4 => (1_usize, 0_usize, 1_usize, 0_usize),
+            Topology::Dep4 => (1_usize, 0_usize, 4_usize, rank),
+        };
+        let expert_tp = if ep == 1 { tp } else { 1 };
+        let expert_tp_rank = if ep == 1 { tp_rank } else { 0 };
+
+        let mut loaded: Vec<(WeightKey, Vec<u8>)> = Vec::new();
+        let mut push_load = |name: &str, source: WeightSource, layout: Layout, shape: Shape| {
+            loaded.push(load_arranged(&cp, name, &source, layout, &shape));
+        };
+
+        // 1. GQA `qkv_gate`: interleaved `[Q | Gate]` + replicated KV heads when `tp > num_kv_heads`.
+        let heads_per_rank = num_heads / tp;
+        let q_start = tp_rank * heads_per_rank;
+        let mut qkv_parts = Vec::new();
+        for i in 0..heads_per_rank {
+            let h = q_start + i;
+            qkv_parts.push(rows_part("q_proj", h * 2 * head_dim, head_dim, hidden));
+        }
+        for i in 0..heads_per_rank {
+            let h = q_start + i;
+            qkv_parts.push(rows_part(
+                "q_proj",
+                h * 2 * head_dim + head_dim,
+                head_dim,
+                hidden,
+            ));
+        }
+        let (kv_start, kv_count) = if tp <= num_kv_heads {
+            let per = num_kv_heads / tp;
+            (tp_rank * per * head_dim, per * head_dim)
+        } else {
+            let replicas = tp / num_kv_heads;
+            ((tp_rank / replicas) * head_dim, head_dim)
+        };
+        qkv_parts.push(rows_part("k_proj", kv_start, kv_count, hidden));
+        qkv_parts.push(rows_part("v_proj", kv_start, kv_count, hidden));
+        let qkv_rows = 2 * heads_per_rank * head_dim + 2 * kv_count;
+        push_load(
+            "qkv_gate",
+            WeightSource::Blocks {
+                parts: qkv_parts,
+                shape: Shape::from((qkv_rows, hidden)),
+            },
+            Layout::ROW_MAJOR,
+            Shape::from((qkv_rows, hidden)),
+        );
+
+        // 2. Column-sharded `o_proj`.
+        let q_width = num_heads * head_dim;
+        let local_q = q_width / tp;
+        let o_parts: Vec<(String, PartBlock)> = (0..hidden)
+            .map(|r| {
+                (
+                    "o_proj".to_owned(),
+                    PartBlock {
+                        start: (r * q_width + tp_rank * local_q) as u64,
+                        rows: 1,
+                        columns: local_q as u64,
+                        row_stride: q_width as u64,
+                    },
+                )
+            })
+            .collect();
+        push_load(
+            "o_proj",
+            WeightSource::Blocks {
+                parts: o_parts,
+                shape: Shape::from((hidden, local_q)),
+            },
+            Layout::ROW_MAJOR,
+            Shape::from((hidden, local_q)),
+        );
+
+        // 3. `fused_in`: router + 8x repeated `shared_expert_gate` + TP-sharded shared gate/up.
+        let local_shared = shared_inter / tp;
+        let shared_start = tp_rank * local_shared;
+        let mut fused_parts = Vec::new();
+        fused_parts.push(rows_part("mlp.gate", 0, num_experts, hidden));
+        for _ in 0..gate_stride {
+            fused_parts.push(rows_part("mlp.shared_expert_gate", 0, 1, hidden));
+        }
+        fused_parts.push(rows_part(
+            "mlp.shared_expert.gate_proj",
+            shared_start,
+            local_shared,
+            hidden,
+        ));
+        fused_parts.push(rows_part(
+            "mlp.shared_expert.up_proj",
+            shared_start,
+            local_shared,
+            hidden,
+        ));
+        let fused_rows = num_experts + gate_stride + 2 * local_shared;
+        push_load(
+            "fused_in",
+            WeightSource::Blocks {
+                parts: fused_parts,
+                shape: Shape::from((fused_rows, hidden)),
+            },
+            Layout::ROW_MAJOR,
+            Shape::from((fused_rows, hidden)),
+        );
+
+        // 4. On TP4/TEP4, retain overlapping `w_lin` interleaving all 4 ranks' shared gate/up.
+        if tp == 4 {
+            let mut w_lin_parts = Vec::new();
+            w_lin_parts.push(rows_part("mlp.gate", 0, num_experts, hidden));
+            for _ in 0..gate_stride {
+                w_lin_parts.push(rows_part("mlp.shared_expert_gate", 0, 1, hidden));
+            }
+            for r in 0..4_usize {
+                let r_start = r * local_shared;
+                w_lin_parts.push(rows_part(
+                    "mlp.shared_expert.gate_proj",
+                    r_start,
+                    local_shared,
+                    hidden,
+                ));
+                w_lin_parts.push(rows_part(
+                    "mlp.shared_expert.up_proj",
+                    r_start,
+                    local_shared,
+                    hidden,
+                ));
+            }
+            let w_lin_rows = num_experts + gate_stride + 2 * shared_inter;
+            push_load(
+                "w_lin",
+                WeightSource::Blocks {
+                    parts: w_lin_parts,
+                    shape: Shape::from((w_lin_rows, hidden)),
+                },
+                Layout::ROW_MAJOR,
+                Shape::from((w_lin_rows, hidden)),
+            );
+        }
+
+        // 5. Column-sharded `shared_down`.
+        let sd_parts: Vec<(String, PartBlock)> = (0..hidden)
+            .map(|r| {
+                (
+                    "mlp.shared_expert.down_proj".to_owned(),
+                    PartBlock {
+                        start: (r * shared_inter + shared_start) as u64,
+                        rows: 1,
+                        columns: local_shared as u64,
+                        row_stride: shared_inter as u64,
+                    },
+                )
+            })
+            .collect();
+        push_load(
+            "shared_down",
+            WeightSource::Blocks {
+                parts: sd_parts,
+                shape: Shape::from((hidden, local_shared)),
+            },
+            Layout::ROW_MAJOR,
+            Shape::from((hidden, local_shared)),
+        );
+
+        // 6. `UP_GATE`-encoded stacked MoE experts (`gate_up_proj`: up rows then gate rows).
+        let experts_per_rank = num_experts / ep;
+        let expert_start = ep_rank * experts_per_rank;
+        let col_width = expert_inter / expert_tp;
+        let col_start = expert_tp_rank * col_width;
+        let expert_stride = 2 * expert_inter * hidden;
+        let mut exp_parts = Vec::new();
+        for e in expert_start..expert_start + experts_per_rank {
+            let base = e * expert_stride;
+            exp_parts.push((
+                "mlp.experts.gate_up_proj".to_owned(),
+                PartBlock {
+                    start: (base + (expert_inter + col_start) * hidden) as u64,
+                    rows: col_width as u64,
+                    columns: hidden as u64,
+                    row_stride: hidden as u64,
+                },
+            ));
+            exp_parts.push((
+                "mlp.experts.gate_up_proj".to_owned(),
+                PartBlock {
+                    start: (base + col_start * hidden) as u64,
+                    rows: col_width as u64,
+                    columns: hidden as u64,
+                    row_stride: hidden as u64,
+                },
+            ));
+        }
+        let exp_shape = Shape::from((experts_per_rank, 2 * col_width, hidden));
+        push_load(
+            "experts_up_gate",
+            WeightSource::Blocks {
+                parts: exp_parts,
+                shape: exp_shape.clone(),
+            },
+            UP_GATE,
+            exp_shape,
+        );
+
+        loaded
+    };
+
+    let gb200_links = || {
+        let mut ls = Vec::new();
+        for s in 0..4_u8 {
+            for d in 0..4_u8 {
+                ls.push(LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Device { gpu: gpu(s) },
+                        destination: LinkEnd::Device { gpu: gpu(d) },
+                    },
+                    bytes_per_second: if s == d {
+                        3_500_000_000_000
+                    } else {
+                        780_000_000_000 + (u64::from(s) * 7 + u64::from(d) * 13) * 1_000_000_000
+                    },
+                });
+            }
+        }
+        ls
+    };
+    let gb200_ends = || {
+        (0..4_u8)
+            .map(|i| EndBandwidth {
+                end: LinkEnd::Device { gpu: gpu(i) },
+                egress: 823_000_000_000,
+                ingress: 823_000_000_000,
+                duplex: 1_480_000_000_000,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    type RankWeights = Vec<(WeightKey, Vec<u8>)>;
+
+    let topologies = [Topology::Tp4, Topology::Tep4, Topology::Dp4, Topology::Dep4];
+    let rank_data: HashMap<Topology, Vec<RankWeights>> = topologies
+        .iter()
+        .map(|&topo| {
+            let ranks: Vec<_> = (0..4).map(|r| load_rank(topo, r)).collect();
+            (topo, ranks)
+        })
+        .collect();
+
+    let mut edges = 0_usize;
+    for &src in &topologies {
+        let mut source_ranks = Vec::new();
+        let mut source_by_key: HashMap<(storage::Key, storage::Location), Vec<u8>> = HashMap::new();
+        for (r, items) in rank_data[&src].iter().enumerate() {
+            let own = gpu(r as u8);
+            let mut storages = Vec::new();
+            for (key, bytes) in items {
+                let rec = storage::key::device_weight(&storage_key(key), &own);
+                storages.push(storage(key, rec).unwrap());
+                source_by_key.insert((rec, storage::Location::Device { gpu: own }), bytes.clone());
+            }
+            source_ranks.push(Rank {
+                gpu: Some(own),
+                storages,
+            });
+        }
+        let source_epoch = Epoch {
+            ranks: source_ranks,
+        };
+
+        for &dst in &topologies {
+            if src == dst {
+                continue;
+            }
+            edges += 1;
+
+            let target_groups: Vec<Vec<(usize, RankWeights)>> = if dst == Topology::Dp4 {
+                (0..4)
+                    .map(|g| vec![(g, rank_data[&Topology::Dp4][g].clone())])
+                    .collect()
+            } else {
+                vec![(0..4).map(|r| (r, rank_data[&dst][r].clone())).collect()]
+            };
+
+            for group in target_groups {
+                let gpus: Vec<[u8; 16]> = group.iter().map(|(g, _)| gpu(*g as u8)).collect();
+                let mut target_ranks = Vec::new();
+                let mut target_records: Vec<Vec<(storage::Key, storage::Location, Vec<u8>)>> =
+                    Vec::new();
+                for (g, items) in &group {
+                    let own = gpu(*g as u8);
+                    let mut storages = Vec::new();
+                    let mut recs = Vec::new();
+                    for (key, bytes) in items {
+                        let rec = storage::key::device_weight(&storage_key(key), &own);
+                        storages.push(storage(key, rec).unwrap());
+                        recs.push((rec, storage::Location::Device { gpu: own }, bytes.clone()));
+                    }
+                    target_ranks.push(Rank {
+                        gpu: Some(own),
+                        storages,
+                    });
+                    target_records.push(recs);
+                }
+
+                let request = Request {
+                    source: source_epoch.clone(),
+                    target: Epoch {
+                        ranks: target_ranks,
+                    },
+                    gpus,
+                    links: gb200_links(),
+                    ends: gb200_ends(),
+                    task_ns: 0,
+                    pools: Vec::new(),
+                    rows: Vec::new(),
+                };
+                let manifest = Manifest::compute(&request)
+                    .unwrap_or_else(|err| panic!("edge {src:?} -> {dst:?} failed: {err}"));
+                assert!(
+                    manifest.missing.is_empty(),
+                    "edge {src:?} -> {dst:?} missing: {:?}",
+                    manifest.missing
+                );
+
+                // Validate `derive::part` classifies every weight cleanly and check `check_derive`
+                // on all directly derived tensors plus exact byte reconstruction.
+                let mut direct_ids: HashMap<(storage::Key, storage::Location), usize> =
+                    HashMap::new();
+                let mut direct_bytes: Vec<u64> = Vec::new();
+                let mut direct_buffers: Vec<Vec<u8>> = Vec::new();
+                let mut direct_expected: Vec<Vec<u8>> = Vec::new();
+                for (rank_idx, recs) in target_records.iter().enumerate() {
+                    let part =
+                        super::super::part((&request, &manifest), rank_idx as u32, recs.len())
+                            .unwrap_or_else(|err| {
+                                panic!("edge {src:?} -> {dst:?} rank {rank_idx} part failed: {err}")
+                            });
+                    assert!(part.absent.is_empty() && part.unreachable.is_empty());
+                    let covered: BTreeSet<usize> = part
+                        .mapped
+                        .iter()
+                        .map(|&s| s as usize)
+                        .chain(part.derived.iter().copied())
+                        .chain(part.conversions.iter().map(|c| c.storage as usize))
+                        .collect();
+                    assert_eq!(covered.len(), recs.len());
+
+                    for &pos in &part.derived {
+                        let (rec, loc, expected) = &recs[pos];
+                        let id = direct_bytes.len();
+                        direct_ids.insert((*rec, *loc), id);
+                        direct_bytes.push(expected.len() as u64);
+                        direct_buffers.push(vec![0xAA; expected.len()]);
+                        direct_expected.push(expected.clone());
+                    }
+
+                    // Verify converted weights (e.g. encoded expert stacks) reconstruct bit-exact.
+                    for weight in &part.conversions {
+                        let mut staging = vec![0xEE_u8; weight.staging as usize];
+                        for read in &weight.reads {
+                            let Region::Tensor { key, at: Some(loc) } = read.source else {
+                                panic!("expected tensor read with location");
+                            };
+                            let src_img = &source_by_key[&(key, loc)];
+                            let (from, at, len) =
+                                (read.offset as usize, read.at as usize, read.bytes as usize);
+                            staging[at..at + len].copy_from_slice(&src_img[from..from + len]);
+                        }
+                        assert_eq!(
+                            weight.apply(&staging),
+                            recs[weight.storage as usize].2,
+                            "converted weight mismatch on {src:?} -> {dst:?} rank {rank_idx}"
+                        );
+                    }
+                }
+
+                if !direct_bytes.is_empty() {
+                    let mut spans_with_rounds = Vec::new();
+                    for spanned in manifest.bind(&request, &request.source).spans() {
+                        let (round, span) = spanned.unwrap();
+                        if let Region::Tensor { key, at: Some(loc) } = span.destination
+                            && let Some(&target_id) = direct_ids.get(&(key, loc))
+                        {
+                            spans_with_rounds.push((round, target_id, span));
+                        }
+                    }
+                    let rounds: Rounds = spans_with_rounds.iter().map(|(r, _, _)| *r).collect();
+                    let derive_writes: Vec<TargetWrite> = spans_with_rounds
+                        .iter()
+                        .map(|(_, target_id, span)| TargetWrite {
+                            space: *target_id as u32,
+                            region: Strided {
+                                offset: span.destination_offset,
+                                length: span.bytes,
+                                rows: span.rows,
+                                pitch: span.destination_pitch,
+                            },
+                        })
+                        .collect();
+                    let mut order: Vec<usize> = (0..derive_writes.len()).collect();
+                    order.sort_unstable_by_key(|&i| {
+                        (derive_writes[i].space, derive_writes[i].region.offset)
+                    });
+                    check_derive(&direct_bytes, &derive_writes, &rounds.0, &order).unwrap_or_else(
+                        |err| panic!("check_derive failed on {src:?} -> {dst:?}: {err:?}"),
+                    );
+
+                    for (_, target_id, span) in spans_with_rounds {
+                        let Region::Tensor { key, at: Some(loc) } = span.source else {
+                            panic!("expected tensor source");
+                        };
+                        let src_img = &source_by_key[&(key, loc)];
+                        for row in 0..span.rows {
+                            let from = (span.source_offset + row * span.source_pitch) as usize;
+                            let to =
+                                (span.destination_offset + row * span.destination_pitch) as usize;
+                            let len = span.bytes as usize;
+                            direct_buffers[target_id][to..to + len]
+                                .copy_from_slice(&src_img[from..from + len]);
+                        }
+                    }
+                    for (idx, (got, exp)) in direct_buffers.iter().zip(&direct_expected).enumerate()
+                    {
+                        assert_eq!(
+                            got, exp,
+                            "direct weight {idx} mismatch on {src:?} -> {dst:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(edges, 12);
+}

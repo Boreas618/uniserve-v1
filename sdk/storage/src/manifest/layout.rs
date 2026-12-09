@@ -416,7 +416,7 @@ impl Field {
     /// covers the span of the dimensions inside it): the local tensor is a
     /// row-major tensor whose rows may leave gaps, as a column view of a
     /// wider matrix does. `None` when the strides interleave.
-    fn nested_order(&self) -> Option<Vec<usize>> {
+    pub(super) fn nested_order(&self) -> Option<Vec<usize>> {
         let mut order: Vec<usize> = (0..self.shape.len())
             .filter(|&dim| self.shape[dim] > 1)
             .collect();
