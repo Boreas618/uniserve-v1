@@ -8,7 +8,7 @@ mod range;
 mod release;
 mod segmented;
 
-pub use dual::{DualMapping, SegmentKind};
+pub use dual::{DualMapping, DualView, SegmentKind};
 pub(super) use handle::import_descriptor;
 pub use handle::{HandleType, Protection, ShareableHandle};
 pub(crate) use handle::{OwnedAllocationHandle, ReservedAddress};
