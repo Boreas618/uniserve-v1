@@ -466,16 +466,12 @@ struct Mxfp4Stacks<'a> {
     width: usize,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_mxfp4_stacks<'a>(
     name: &str,
     hidden: usize,
-    up: &'a Tensor,
-    up_scales: &'a Tensor,
-    down: &'a Tensor,
-    down_scales: &'a Tensor,
-    norm: &'a Tensor,
-    eps: f32,
+    (up, up_scales): (&'a Tensor, &'a Tensor),
+    (down, down_scales): (&'a Tensor, &'a Tensor),
+    (norm, eps): (&'a Tensor, f32),
     activation_code: usize,
 ) -> Result<Mxfp4Stacks<'a>> {
     let gated = activation::gated(activation_code);
@@ -579,19 +575,13 @@ struct DirectPublish<'a> {
 
 /// Executes trtllm-gen MXFP4 `up` and `down` routed GEMMs followed by weighted (optionally
 /// expert-RMSNormed) combine into `out`.
-#[allow(clippy::too_many_arguments)]
 fn launch_mxfp4_gemms_and_combine(
     stacks: &Mxfp4Stacks<'_>,
-    tokens: usize,
-    hidden: usize,
-    top: usize,
-    tile: usize,
-    (cluster_rows, cluster_columns): (usize, usize),
-    x_codes: Tensor,
-    x_scales: Tensor,
+    (tokens, hidden, top): (usize, usize, usize),
+    (tile, (cluster_rows, cluster_columns)): (usize, (usize, usize)),
+    (x_codes, x_scales): (Tensor, Tensor),
     sorted: Sorted,
-    weights: &Tensor,
-    out: &mut Tensor,
+    (weights, out): (&Tensor, &mut Tensor),
     publish: Option<DirectPublish<'_>>,
 ) -> Result<()> {
     let Sorted {
@@ -712,12 +702,9 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
         let stacks = validate_mxfp4_stacks(
             NAME,
             hidden,
-            a.up,
-            a.up_scales,
-            a.down,
-            a.down_scales,
-            a.norm,
-            a.eps,
+            (a.up, a.up_scales),
+            (a.down, a.down_scales),
+            (a.norm, a.eps),
             a.activation,
         )?;
         let routing = Routing {
@@ -748,8 +735,13 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
 
         let (x_codes, x_scales, sorted) = encode_and_sort_mxfp4(&routing, tile, a.hidden)?;
         launch_mxfp4_gemms_and_combine(
-            &stacks, tokens, hidden, top, tile, cluster, x_codes, x_scales, sorted, a.weights,
-            a.out, None,
+            &stacks,
+            (tokens, hidden, top),
+            (tile, cluster),
+            (x_codes, x_scales),
+            sorted,
+            (a.weights, a.out),
+            None,
         )
     }
 }
@@ -774,12 +766,9 @@ impl Kernel<Mxfp4SparseExperts> for Mxfp4SparseExpertsKernel {
         let stacks = validate_mxfp4_stacks(
             NAME,
             hidden,
-            a.up,
-            a.up_scales,
-            a.down,
-            a.down_scales,
-            a.norm,
-            a.eps,
+            (a.up, a.up_scales),
+            (a.down, a.down_scales),
+            (a.norm, a.eps),
             a.activation,
         )?;
         if a.scores.shape() != [tokens, a.experts] {
@@ -936,8 +925,13 @@ impl Kernel<Mxfp4SparseExperts> for Mxfp4SparseExpertsKernel {
         };
 
         launch_mxfp4_gemms_and_combine(
-            &stacks, tokens, hidden, a.top, tile, cluster, x_codes, x_scales, sorted, &weights,
-            a.out, publish,
+            &stacks,
+            (tokens, hidden, a.top),
+            (tile, cluster),
+            (x_codes, x_scales),
+            sorted,
+            (&weights, a.out),
+            publish,
         )
     }
 }

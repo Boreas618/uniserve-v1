@@ -66,21 +66,18 @@ fn cublas_type(dtype: DType) -> Result<&'static str> {
     }
 }
 
-/// Launches `gemm.cpp` through cuBLASLt with explicit dimensions and strided-batch geometry.
-#[allow(clippy::too_many_arguments)]
+/// Launches `gemm.cpp` through cuBLASLt with explicit dimensions and optional strided-batch
+/// geometry (`Some((batch, (in_batch_stride, w_batch_stride, out_batch_stride)))`).
 fn launch_cublaslt_gemm(
-    input: &Tensor,
-    weight: &Tensor,
-    bias: Option<&Tensor>,
-    scales: Option<OperandScales<'_>>,
-    out: &mut Tensor,
+    (input, weight, out): (&Tensor, &Tensor, &mut Tensor),
+    (bias, scales): (Option<&Tensor>, Option<OperandScales<'_>>),
     (m, n, k): (usize, usize, usize),
     (in_stride, w_stride, out_stride): (usize, usize, usize),
-    batch: usize,
-    (in_batch_stride, w_batch_stride, out_batch_stride): (usize, usize, usize),
-    kxn: bool,
-    alpha: f32,
+    batched: Option<(usize, (usize, usize, usize))>,
+    (kxn, alpha): (bool, f32),
 ) -> Result<()> {
+    let (batch, (in_batch_stride, w_batch_stride, out_batch_stride)) =
+        batched.unwrap_or((1, (0, 0, 0)));
     let in_ty = cublas_type(input.dtype())?;
     let w_ty = cublas_type(weight.dtype())?;
     let out_ty = cublas_type(out.dtype())?;
@@ -250,17 +247,12 @@ pub(crate) fn launch_gemm(
     }
 
     launch_cublaslt_gemm(
-        input,
-        weight,
-        bias,
-        scales,
-        out,
+        (input, weight, out),
+        (bias, scales),
         (m, n, k),
         (in_stride, w_stride, out_stride),
-        1,
-        (0, 0, 0),
-        kxn,
-        alpha,
+        None,
+        (kxn, alpha),
     )
 }
 
@@ -283,17 +275,12 @@ pub(crate) fn launch_batched_gemm(
     let w_stride = row_stride(weight);
     let out_stride = row_stride(out);
     launch_cublaslt_gemm(
-        input,
-        weight,
-        None,
-        None,
-        out,
+        (input, weight, out),
+        (None, None),
         (m, n, k),
         (in_stride, w_stride, out_stride),
-        batch,
-        batch_strides,
-        kxn,
-        alpha,
+        Some((batch, batch_strides)),
+        (kxn, alpha),
     )
 }
 
