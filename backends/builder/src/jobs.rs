@@ -756,6 +756,7 @@ impl Jobs {
                  `builder_config.peak_memory.{}`",
                 request.source.kind().name()
             ))),
+            Outcome::Cancelled => Err(failed("compile job was cancelled".to_owned())),
         }
     }
 
