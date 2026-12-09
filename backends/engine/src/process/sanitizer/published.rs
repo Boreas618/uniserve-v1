@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use proto::config::ParallelConfig;
+use proto::config::{EngineConfig, WorkerGroupRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use storage::protocol::Sharing;
@@ -45,9 +45,11 @@ pub(crate) struct Identity {
     pub(crate) layout: String,
 }
 
-/// Canonical description of a deployment's parallel reduction layout.
-pub(crate) fn layout(parallel: &ParallelConfig) -> String {
-    let groups: BTreeSet<String> = parallel
+/// Canonical description of a deployment's parallel reduction layout, including tensor/pipeline
+/// group sharding and routed-expert parallelism (`moe.expert_parallel` and expert-union width).
+pub(crate) fn layout(config: &EngineConfig) -> String {
+    let groups: BTreeSet<String> = config
+        .parallel
         .worker_groups
         .iter()
         .map(|group| {
@@ -68,7 +70,34 @@ pub(crate) fn layout(parallel: &ParallelConfig) -> String {
         })
         .collect();
 
-    groups.into_iter().collect::<Vec<_>>().join("; ")
+    let base = groups.into_iter().collect::<Vec<_>>().join("; ");
+    if !config.moe.expert_parallel {
+        return base;
+    }
+
+    let ep = if config.expert_union() {
+        let dedicated_expert_ranks: usize = config
+            .parallel
+            .worker_groups
+            .iter()
+            .filter(|group| group.role == WorkerGroupRole::Experts)
+            .map(|group| group.ranks.len())
+            .sum();
+        let expert_ranks = if dedicated_expert_ranks > 0 {
+            dedicated_expert_ranks
+        } else {
+            config.parallel.data_parallel_size.get()
+        };
+        format!("ep=union{expert_ranks}")
+    } else {
+        "ep=group".to_owned()
+    };
+
+    if base.is_empty() {
+        ep
+    } else {
+        format!("{base}; {ep}")
+    }
 }
 
 impl Identity {
@@ -98,7 +127,7 @@ impl Identity {
     }
 
     /// Returns a diagnostic note when two epochs share weights/format but use different parallel
-    /// reduction layouts (e.g., TP4 -> TP8).
+    /// reduction layouts (e.g., TP4 -> TP8, TP8 -> TEP8, DP2xTP4 -> DP2xTEP4, or DEP4 -> DEP8).
     pub(crate) fn reordered(&self, theirs: &Self, predecessor: u64) -> Option<String> {
         (self.layout != theirs.layout).then(|| {
             format!(

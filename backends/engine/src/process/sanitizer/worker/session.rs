@@ -165,7 +165,7 @@ impl Session {
                 launch.engine_config.load.format, launch.engine_config.model.dtype
             ),
             batch_digest: batch_digest(&plan.batch),
-            layout: super::super::published::layout(&launch.engine_config.parallel),
+            layout: super::super::published::layout(&launch.engine_config),
         };
 
         Ok(Self {
