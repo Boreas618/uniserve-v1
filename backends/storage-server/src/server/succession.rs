@@ -62,8 +62,9 @@ use serde::{Deserialize, Serialize};
 use service::host::{SocketLock, SocketLockSnapshot};
 use service::{Checkpointable as _, Connection, ConnectionSnapshot, FdTable};
 
+use super::connections::Connections;
 use super::kv_storage::{KvSnapshot, KvStorage};
-use super::ledger::{Backing, Names};
+use super::ledger::{Backing, Names, Store};
 use super::moves::Moves;
 use super::sessions::{Places, PlacesMap, Restoring, Sessions, SessionsSnapshot};
 use super::shoot::ShootDowns;
@@ -551,6 +552,7 @@ impl Server {
     /// with the switchover, and the runtime versions the sessions agreed on.
     fn versions_in_use(&self) -> (Vec<u32>, Vec<u32>) {
         let protocol: BTreeSet<u32> = self
+            .connections
             .clients
             .values()
             .filter(|client| client.role.is_some())
@@ -721,9 +723,10 @@ impl Server {
                 // The storages the pre-copy sends: every one but those whose allocation is under
                 // way, which the boundary carries once it settled.
                 let pending: Vec<StorageId> = self
+                    .store
                     .storages
                     .keys()
-                    .filter(|storage| !self.allocating.contains_key(storage))
+                    .filter(|storage| !self.transfers.allocating.contains_key(storage))
                     .copied()
                     .collect();
                 switching.phase = Phase::Copying(pending);
@@ -744,11 +747,11 @@ impl Server {
             (Phase::Copying(pending), None) => {
                 let batch: Vec<StorageId> = pending
                     .drain(pending.len().saturating_sub(BATCH)..)
-                    .filter(|storage| self.storages.contains_key(storage))
+                    .filter(|storage| self.store.storages.contains_key(storage))
                     .collect();
                 let mut descriptors = Vec::with_capacity(batch.len());
                 for storage in &batch {
-                    let backing = &self.storages[storage];
+                    let backing = &self.store.storages[storage];
                     descriptors.push(
                         backing
                             .descriptor
@@ -786,8 +789,8 @@ impl Server {
     /// device-region runs, and Transfer Server allocations.
     fn ledger_state_version(&self) -> LedgerVersion {
         (
-            self.ledger_version,
-            self.names.count(),
+            self.store.ledger_version,
+            self.store.names.count(),
             self.sessions.places_version(),
             self.transfers.given_version(),
         )
@@ -819,6 +822,7 @@ impl Server {
             // Send any storage descriptors created since the previous pre-copy round so the
             // successor has every descriptor referenced by `LedgerSnapshot`.
             let unsent: Vec<StorageId> = self
+                .store
                 .storages
                 .keys()
                 .filter(|id| !switching.sent.contains(id))
@@ -828,7 +832,7 @@ impl Server {
                 let mut descriptors = Vec::with_capacity(chunk.len());
                 for id in chunk {
                     descriptors.push(
-                        self.storages[id]
+                        self.store.storages[id]
                             .descriptor
                             .try_clone()
                             .map_err(|error| failed("duplicating a storage's descriptor", error))?,
@@ -841,14 +845,16 @@ impl Server {
             }
             let snapshot = LedgerSnapshot {
                 version: current,
-                ledger: self.ledger.image(),
-                names: self.names.clone(),
+                ledger: self.store.ledger.image(),
+                names: self.store.names.clone(),
                 storages: self
+                    .store
                     .storages
                     .iter()
                     .map(|(id, backing)| (*id, backing.record))
                     .collect(),
                 totals: self
+                    .store
                     .totals
                     .iter()
                     .map(|(gpu, bytes)| (*gpu, *bytes))
@@ -902,21 +908,12 @@ impl Server {
     fn main_loop_quiet(&self) -> bool {
         self.shootdowns.is_empty()
             && self.reclaim.is_quiescent()
-            && self.allocating.is_empty()
             && self.moves.is_empty()
             && self.derives.is_empty()
-            && self.peer_weights == 0
-            && self.local_copies.is_empty()
-            && self.fallback_local_copies.is_empty()
+            && self.sessions.peer_weights_idle()
             && self.kv_storage.is_quiescent()
             && self.transfers.quiescent()
-            && self.events.is_empty()
-            && self.clients.values().all(|client| {
-                !client.held
-                    && client.queues_empty()
-                    && client.challenge.is_none()
-                    && client.connection.can_checkpoint()
-            })
+            && self.connections.is_quiescent()
     }
 
     /// Encodes the main loop's state with `sessions` and sends it with its [`FdTable`]. The
@@ -933,10 +930,10 @@ impl Server {
         let (protocol, runtime) = self.versions_in_use();
         let socket = self.socket()?;
         let mut pidfds = Pidfds::default();
-        let mut parked = Vec::with_capacity(self.clients.len());
-        let mut clients = Vec::with_capacity(self.clients.len());
+        let mut parked = Vec::with_capacity(self.connections.clients.len());
+        let mut clients = Vec::with_capacity(self.connections.clients.len());
         let mut failure = None;
-        for (id, client) in std::mem::take(&mut self.clients) {
+        for (id, client) in std::mem::take(&mut self.connections.clients) {
             let (client, connection) = Parked::of(client);
             // The connection is checkpointable: nothing waits to be written to it, and no
             // descriptor waits to be taken from it (`main_loop_quiet`).
@@ -968,6 +965,7 @@ impl Server {
         }
         let encoded = (|| -> io::Result<(State, Vec<OwnedFd>)> {
             let peers = self
+                .connections
                 .peers
                 .iter()
                 .map(|(id, (pid, pidfd))| (*id, *pid, pidfds.index(pidfd)))
@@ -977,10 +975,11 @@ impl Server {
             // A listener for other hosts the next settings state otherwise is bound by the
             // successor; this one closes with this server.
             let tcp = self
+                .connections
                 .tcp
                 .as_ref()
                 .filter(|_| switching.settings.server.tcp == self.settings.server.tcp);
-            let listener_fd = fds.push(OwnedFd::from(self.listener.try_clone()?));
+            let listener_fd = fds.push(OwnedFd::from(self.connections.listener.try_clone()?));
             let lock_fd = fds.push(lock.duplicate()?);
             let tcp = match tcp {
                 Some((listener, address)) => {
@@ -1007,10 +1006,10 @@ impl Server {
                 tcp,
                 pidfds: pidfd_slots,
                 clients,
-                next_client: self.next_client,
+                next_client: self.connections.next_client,
                 ledger_version,
                 peers,
-                next_part: self.next_part,
+                next_part: self.store.next_part,
                 sessions,
                 connector,
                 transfers,
@@ -1040,7 +1039,9 @@ impl Server {
         for (id, client, snap) in taken.clients {
             match Connection::restore(snap, &mut taken.fds, &()) {
                 Ok(connection) => {
-                    self.clients.insert(id, client.client(connection));
+                    self.connections
+                        .clients
+                        .insert(id, client.client(connection));
                 }
                 Err(error) => {
                     tracing::error!(%error, client = id, "a storage client's connection cannot be restored");
@@ -1105,6 +1106,7 @@ impl Server {
         )?);
         let pid = own.as_raw_nonzero().get();
         for client in self
+            .connections
             .clients
             .values_mut()
             .filter(|client| client.pid == predecessor)
@@ -1113,6 +1115,7 @@ impl Server {
             client.pidfd = Some(Arc::clone(&pidfd));
         }
         for (peer, peer_pidfd) in self
+            .connections
             .peers
             .values_mut()
             .filter(|(peer, _)| *peer == predecessor)
@@ -1379,19 +1382,8 @@ impl Server {
             &state.settings.server,
         )?;
         let mut server = Self {
-            listener,
-            tcp,
-            clients,
-            next_client: state.next_client,
-            storages,
-            next_part: state.next_part,
-            ledger,
-            ledger_version: 0,
-            names,
-            tally,
-            peers,
-            allocating: BTreeMap::new(),
-            totals,
+            connections: Connections::from_parts(listener, tcp, clients, state.next_client, peers),
+            store: Store::from_parts(storages, state.next_part, ledger, names, tally, totals),
             reclaim: super::reclaim::Coordinator::new()?,
             shootdowns,
             kv_storage,
@@ -1399,11 +1391,7 @@ impl Server {
             program,
             moves: Moves::default(),
             derives: super::derives::Derives::default(),
-            peer_weights: 0,
-            events: Vec::new(),
             switching: None,
-            local_copies: BTreeMap::new(),
-            fallback_local_copies: Vec::new(),
             trace: Trace::default(),
             sessions,
             readiness: None,
@@ -1412,11 +1400,10 @@ impl Server {
             directory,
             settings: state.settings.clone(),
             node,
-            low_cursor: 0,
-            pending_low_slice: false,
         };
         // Re-register connected local workers and engine heads with the reclaim coordinator.
         let connected: Vec<(ClientId, String, u64, bool)> = server
+            .connections
             .clients
             .iter()
             .filter_map(|(&cid, client)| {
@@ -1433,7 +1420,7 @@ impl Server {
             })
             .collect();
         for (cid, deployment, epoch, is_engine_head) in connected {
-            let dep_id = server.names.deployment_id(&deployment);
+            let dep_id = server.store.names.deployment_id(&deployment);
             server
                 .reclaim
                 .note_connected_proc(cid, dep_id, epoch, is_engine_head);
@@ -1443,8 +1430,8 @@ impl Server {
         server.trace = Trace::open(state.settings.server.server_trace.as_deref());
         server.traced(|_| serde_json::json!({ "kind": "taken_over" }));
         tracing::info!(
-            clients = server.clients.len(),
-            tensors = server.ledger.list_tensors().count(),
+            clients = server.connections.clients.len(),
+            tensors = server.store.ledger.list_tensors().count(),
             take_over_ms = started.elapsed().as_secs_f64() * 1e3,
             "the storage server serves after its predecessor"
         );

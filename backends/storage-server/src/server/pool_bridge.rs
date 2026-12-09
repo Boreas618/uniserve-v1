@@ -1,0 +1,718 @@
+//! Coordination between the authoritative ledger, buffer-pool sessions, host-region parts,
+//! Transfer Server allocations/tasks, and delegated same-PID local copies.
+
+use std::os::fd::OwnedFd;
+
+use ::storage::protocol::{
+    Allocation, Claim, ErrorKind, Event, Key, Location, Priority, Response, StorageRecord,
+    TaskStatus,
+};
+use hlse_core::device_storage::Refusal as LedgerRefusal;
+
+use super::connections::{Attachment, StepQueue};
+use super::kv_storage::{self, Task};
+use super::ledger::{Answer, Backing, Input, refused};
+use super::transfers::PendingLocalCopy;
+use super::{Handling, Server, StorageId, sessions, tensors, transfers};
+use crate::control::{invalid, resource};
+use crate::{ClientId, memory};
+
+impl Server {
+    /// See [`::storage::protocol::Request::Open`], from the local head `id` of `epoch` of
+    /// `deployment`, the main process of the engine of launch `generation`, stating `claim`. The
+    /// ledger opens the session only under the deployment's current claim, for an epoch the claim
+    /// holds, while no session of the engine is open or closing; the buffer pool then takes the
+    /// layout, and a pool that refuses it leaves no session open. The connection that opens the
+    /// session owns it from then on ([`sessions::Sessions::open_pool`]).
+    pub(super) fn open_session(
+        &mut self,
+        id: ClientId,
+        (deployment, epoch, generation): (&str, u64, u64),
+        claim: Option<Claim>,
+        layout: &::storage::runtime::Open,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let open = match self.take(Input::OpenSession {
+            head: id,
+            epoch,
+            generation,
+            token: tensors::stated(claim),
+        }) {
+            Answer::Open(open) => open,
+            Answer::Refused(LedgerRefusal::StaleClaim) if claim.is_none() => {
+                return Err(invalid(&format!(
+                    "a head of {deployment} that states no claim reaches no session: a session \
+                     opens only under the deployment's current claim"
+                )));
+            }
+            Answer::Refused(LedgerRefusal::StaleClaim | LedgerRefusal::UnheldEpoch) => {
+                return Err(invalid(&format!(
+                    "a head of epoch {epoch} of {deployment} states no current claim of the \
+                     deployment that holds the epoch"
+                )));
+            }
+            Answer::Refused(LedgerRefusal::SessionOpen) => {
+                return Err((
+                    ErrorKind::Held,
+                    format!(
+                        "the session of engine {generation} of epoch {epoch} of {deployment} is \
+                         open, or its engine's processes have not left yet"
+                    ),
+                ));
+            }
+            Answer::Refused(reason) => {
+                return Err(refused(
+                    reason,
+                    &format!("opening a session of {deployment}"),
+                ));
+            }
+            _ => {
+                return Err(invalid(
+                    "opening a session: the server's ledger gave no answer",
+                ));
+            }
+        };
+        match self
+            .sessions
+            .open_pool(id, (deployment, epoch, generation), layout)
+        {
+            Ok(handling) => Ok(handling),
+            Err(refusal) => {
+                self.report(open.refused());
+                Err(refusal)
+            }
+        }
+    }
+
+    /// Refuses a head's session request unless the head states `deployment`'s current claim and
+    /// `epoch` is an epoch the claim holds. The token is the server's own, issued to the claim's
+    /// holder, which passes it only to the processes it launches: a process that names the
+    /// deployment in its hello without it grows and places nothing of the deployment's buffer
+    /// pool.
+    pub(super) fn session_claim(
+        &self,
+        deployment: &str,
+        epoch: u64,
+        claim: Option<Claim>,
+    ) -> Result<(), (ErrorKind, String)> {
+        let Some(claim) = claim else {
+            return Err(invalid(&format!(
+                "a head of {deployment} that states no claim reaches no session: a session \
+                 opens only under the deployment's current claim"
+            )));
+        };
+        if !self.holds(deployment, epoch, claim) {
+            return Err(invalid(&format!(
+                "a head of epoch {epoch} of {deployment} states no current claim of the \
+                 deployment that holds the epoch"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Resolves rank `rank`'s part of the host region `region` of `deployment` to its storage id
+    /// and byte size for transfer span resolution.
+    pub(super) fn resolve_part_storage(
+        &self,
+        deployment: &str,
+        region: &str,
+        rank: u32,
+    ) -> Option<(StorageId, u64)> {
+        let storage = self.sessions.part_storage_id(deployment, region, rank)?;
+        let entry = self.store.storages.get(&storage)?;
+        Some((storage, entry.record.bytes))
+    }
+
+    /// Dispatches a Transfer Server progress or completion report to its owner and records
+    /// completion in the server trace.
+    pub(super) fn on_transfer_progress(
+        &mut self,
+        task: u64,
+        owner: transfers::Owner,
+        bytes: u64,
+        end: Option<TaskStatus>,
+    ) {
+        let finished = end.is_some();
+        match (owner, end) {
+            (transfers::Owner::Client(client), Some(status)) => {
+                let ended = Event::TaskEnded {
+                    task,
+                    bytes,
+                    status,
+                };
+                self.connections.push_event(client, ended, Vec::new());
+            }
+            (transfers::Owner::Client(client), None) => {
+                self.connections.push_event(
+                    client,
+                    Event::TaskProgress { task, bytes },
+                    Vec::new(),
+                );
+            }
+            (transfers::Owner::Move { number, index }, Some(status)) => {
+                self.moved(number, index, &status);
+            }
+            (transfers::Owner::Derive { number }, Some(status)) => {
+                self.derived(number, &status);
+            }
+            (transfers::Owner::Pool { number }, Some(status)) => {
+                if let TaskStatus::Failed { failure, message } = &status {
+                    tracing::warn!(task, ?failure, %message, "a buffer pool's transfer task failed");
+                }
+                let pid = self.transfers.process.pid();
+                self.sessions.transfer_ended(number, &status, pid);
+            }
+            (transfers::Owner::Timing { started, storages }, Some(status)) => {
+                self.task_timed(started, storages, &status);
+            }
+            (
+                transfers::Owner::Move { .. }
+                | transfers::Owner::Derive { .. }
+                | transfers::Owner::Pool { .. }
+                | transfers::Owner::Timing { .. },
+                None,
+            ) => {}
+        }
+        if finished {
+            self.traced(|_| serde_json::json!({ "kind": "task_end", "task": task }));
+        }
+    }
+
+    /// Dispatches the failed end of a transfer task whose Transfer Server exited.
+    pub(super) fn on_transfer_lost_ended(
+        &mut self,
+        task: u64,
+        owner: transfers::Owner,
+        bytes: u64,
+        failed: TaskStatus,
+    ) {
+        match owner {
+            transfers::Owner::Client(client) => {
+                self.connections.push_event(
+                    client,
+                    Event::TaskEnded {
+                        task,
+                        bytes,
+                        status: failed,
+                    },
+                    Vec::new(),
+                );
+            }
+            transfers::Owner::Move { number, index } => self.moved(number, index, &failed),
+            transfers::Owner::Derive { number } => self.derived(number, &failed),
+            transfers::Owner::Pool { number } => self.sessions.end_pool_task(number, false),
+            transfers::Owner::Timing { started, storages } => {
+                self.task_timed(started, storages, &failed);
+            }
+        }
+    }
+
+    /// See [`::storage::protocol::Request::HostPart`], from a current worker of `deployment`. A
+    /// rank's part of a host region lives with its deployment's buffer pool, outside the ledger:
+    /// its number is one of the range the ledger never reaches ([`super::ledger::PARTS`]).
+    pub(super) fn host_part(
+        &mut self,
+        deployment: &str,
+        (region, part): (&str, u32),
+        bytes: u64,
+        numa_node: Option<u32>,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let deployment = deployment.to_owned();
+        let limit = match self
+            .sessions
+            .check_host_part(&deployment, (region, part), bytes)?
+        {
+            Ok((limit, storage)) => {
+                return Ok(Handling::Response(
+                    Response::HostPart { units: limit },
+                    vec![Attachment::Storage(storage)],
+                ));
+            }
+            Err(limit) => limit,
+        };
+        let total = u64::from(limit) * bytes;
+        // The host tiers make room for the part within their share of the host's memory.
+        self.fit_host_tiers(total);
+        self.admit_host(total)?;
+        let (descriptor, _) =
+            memory::shared_memory("hlse-host-region", total, numa_node, false).map_err(resource)?;
+        let storage = self.store.alloc_part(Backing {
+            record: StorageRecord {
+                location: Location::Host { numa_node },
+                bytes: total,
+                segment: None,
+                fabric: None,
+            },
+            descriptor,
+        });
+        self.sessions
+            .insert_host_part(&deployment, (region, part), storage, bytes);
+        self.offer_parts();
+        tracing::info!(
+            deployment,
+            region,
+            part,
+            bytes = total,
+            "created a part of a host region"
+        );
+        Ok(Handling::Response(
+            Response::HostPart { units: limit },
+            vec![Attachment::Storage(storage)],
+        ))
+    }
+
+    /// Keeps the host tiers within their share of the host's memory before `adding` more bytes
+    /// of parts ([`sessions::Sessions::fit_host_tiers`]), and releases the parts of the host
+    /// regions that retired at once.
+    pub(super) fn fit_host_tiers(&mut self, adding: u64) {
+        let available = match platform::host::available_memory() {
+            Ok(available) => available,
+            Err(error) => {
+                tracing::error!(%error, "the host's available memory cannot be read; no host region retires");
+                return;
+            }
+        };
+        // What the parts already take was taken from what the host has available.
+        let resident: u64 = self
+            .sessions
+            .part_storages()
+            .iter()
+            .filter_map(|storage| self.store.storages.get(storage))
+            .map(|storage| {
+                rustix::fs::fstat(&storage.descriptor)
+                    .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512))
+            })
+            .sum();
+        let released = self
+            .sessions
+            .fit_host_tiers(adding, available.saturating_add(resident));
+        self.release_host_parts(released);
+    }
+
+    /// Releases the parts of a retired host region, each `(storage, pool)`: the server closes its
+    /// storage, the Transfer Server unmaps it once no task copies it, and the connector unmaps its
+    /// pool of pages once it runs no task on it. The memory returns to the host once the
+    /// engines that mapped a part have let go of it too.
+    pub(super) fn release_host_parts(&mut self, parts: Vec<(StorageId, u64)>) {
+        for (storage, pool) in parts {
+            if self.store.storages.remove(&storage).is_some() {
+                self.store.note_change();
+            }
+            self.allocation_released(Allocation::Storage { storage });
+            // Host memory: nothing waits for the Transfer Server's unmap of it.
+            self.mapped_freed(storage);
+            if let Some((connector, event)) = self.kv_storage.release(pool) {
+                self.connections.push_event(connector, event, Vec::new());
+            }
+        }
+    }
+
+    /// Frees the storages the ledger released: their descriptors close, and the Transfer Server
+    /// lets go of each it holds, the allocation it was given once no task copies it and the
+    /// creating handle of each it recorded a fabric handle of. A storage the Transfer Server
+    /// holds is released only once it reports nothing of it left ([`Self::storage_released`]),
+    /// so the request that freed it is responded when its memory has left the GPU.
+    pub(super) fn release_storages(&mut self, storages: &[StorageId]) {
+        for storage in storages {
+            if let Some(backing) = self.store.storages.remove(storage) {
+                if let Location::Device { gpu } = backing.record.location
+                    && let Some(loc) = self.store.names.find_gpu(&gpu)
+                {
+                    self.reclaim.note_freed_gpu(loc);
+                }
+                self.store.note_change();
+                self.allocation_released(Allocation::Storage { storage: *storage });
+                let mapped = self.mapped_freed(*storage);
+                if mapped || backing.record.fabric.is_some() {
+                    self.storage_released(*storage);
+                }
+            }
+        }
+    }
+
+    /// The session of `engine` closes in its buffer pool ([`sessions::Sessions::close_engine`]);
+    /// the host regions it alone named become unnamed, and retire if the host tiers outgrow
+    /// their share of the host's memory. Its epoch, if a claim retired it meanwhile, is no
+    /// longer live: what it left in the pool's tables leaves them.
+    pub(super) fn close_engine(&mut self, engine: &sessions::Engine) {
+        let _ = self.sessions.close_engine(engine);
+        self.reclaim_segments(&engine.0);
+        self.fit_host_tiers(0);
+    }
+
+    /// Withdraws from `deployment`'s buffer pool every table entry that nothing live holds, as
+    /// the ledger records who holds what ([`Self::segment_holders`],
+    /// [`sessions::Sessions::reclaim`]), so a later session of the layout finds only the entries
+    /// a live epoch granted or holds storage for.
+    pub(super) fn reclaim_segments(&mut self, deployment: &str) {
+        let holders = self.segment_holders(deployment);
+        self.sessions.reclaim(deployment, holders);
+    }
+
+    /// Gives the connector every part of a host region it does not map yet.
+    pub(super) fn offer_parts(&mut self) {
+        let Some(connector) = self.kv_storage.client() else {
+            return;
+        };
+        let kv_storage = &mut self.kv_storage;
+        let to_offer = self
+            .sessions
+            .unoffered_parts(|pool| kv_storage.mark_offered(pool));
+        for (pool, shape, limit, storage) in to_offer {
+            self.connections.push_event(
+                connector,
+                Event::Pool {
+                    pool,
+                    shape,
+                    slots: u64::from(limit),
+                },
+                vec![Attachment::Storage(storage)],
+            );
+        }
+    }
+
+    /// See [`::storage::protocol::Request::Pages`], from the head `id` of `deployment`, which
+    /// runs a task of its buffer pool on another host.
+    pub(super) fn pages_for(
+        &mut self,
+        id: ClientId,
+        deployment: &str,
+        (region, part): (&str, u32),
+        pages: &[(Key, u32)],
+        upload: bool,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        if !self.kv_storage.is_connected() {
+            return Err((
+                ErrorKind::Unavailable,
+                "no connector is connected".to_owned(),
+            ));
+        }
+        let pool = self
+            .sessions
+            .pages_pool(deployment, (region, part), pages)?;
+        self.offer_parts();
+        let task = self.assign(Task {
+            owner: kv_storage::Owner::Client(id),
+            pool,
+            pages: pages.to_vec(),
+            upload,
+        });
+        Ok(Handling::Response(Response::Submitted { task }, Vec::new()))
+    }
+
+    /// Runs the notices of the buffer pool's thread and its remote helpers.
+    pub(super) fn take_notices(&mut self) {
+        let notices = self.sessions.take_notices();
+        for notice in notices {
+            let connector_connected = self.kv_storage.is_connected();
+            let calibration = self.transfers.calibration();
+            match self
+                .sessions
+                .prepare_notice(notice, connector_connected, calibration)
+            {
+                None => {}
+                Some(sessions::Dispatch::CancelTransfer(number)) => {
+                    self.cancel_pool_transfer(number);
+                }
+                Some(sessions::Dispatch::Release(parts)) => self.release_host_parts(parts),
+                Some(sessions::Dispatch::PeerWeights {
+                    client,
+                    request,
+                    result,
+                }) => self.finish_peer_weights(client, request, result),
+                Some(sessions::Dispatch::RegionCapLifted { engine }) => {
+                    self.notify_region_cap_lifted(&engine);
+                }
+                Some(sessions::Dispatch::Pages {
+                    number,
+                    upload,
+                    local,
+                }) => {
+                    self.offer_parts();
+                    for (pool, pages, keys) in local {
+                        self.assign(Task {
+                            owner: kv_storage::Owner::Pool { number, keys },
+                            pool,
+                            pages,
+                            upload,
+                        });
+                    }
+                }
+                Some(sessions::Dispatch::Transfer {
+                    session,
+                    number,
+                    local,
+                    remote,
+                    local_heads,
+                }) => {
+                    if let Some(spans) = local {
+                        if let Some((dst_head, lender_head)) = local_heads
+                            && self.can_delegate_local_copy(dst_head, lender_head, &spans)
+                        {
+                            self.transfers.local_copies.insert(
+                                number,
+                                PendingLocalCopy {
+                                    head: dst_head,
+                                    session: session.clone(),
+                                    spans: spans.clone(),
+                                },
+                            );
+                            self.connections.push_event(
+                                dst_head,
+                                Event::LocalCopy { number, spans },
+                                Vec::new(),
+                            );
+                            let port = self.connections.tcp_port();
+                            self.sessions.finish_transfer_start(
+                                session,
+                                number,
+                                Ok(()),
+                                remote,
+                                port,
+                            );
+                            // Flush `Event::LocalCopy` onto `dst_head`'s Unix socket immediately
+                            // rather than waiting for the rest of the notice batch, and pump any
+                            // ready high-priority completions (such as `LocalCopyDone`) on it.
+                            self.send_events();
+                            let flush_failed = self
+                                .connections
+                                .clients
+                                .get_mut(&dst_head)
+                                .is_some_and(|client| client.connection.try_flush().is_err());
+                            if flush_failed {
+                                self.disconnect(dst_head);
+                            } else if self.switching.is_none() {
+                                self.read(dst_head);
+                                while self.serve_one(dst_head, true) == StepQueue::Continued {}
+                            }
+                            continue;
+                        }
+                        if self.transfers.starting() {
+                            self.transfers.pending_pool_transfers.push(
+                                transfers::PendingPoolTransfer {
+                                    session,
+                                    number,
+                                    local: spans,
+                                    remote,
+                                },
+                            );
+                            continue;
+                        }
+                        self.finish_pool_transfer(session, number, Some(spans), remote);
+                    } else {
+                        self.finish_pool_transfer(session, number, None, remote);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Dispatches buffer pool transfers that arrived while the Transfer Server was starting up,
+    /// once it has either connected or failed to start.
+    pub(super) fn drain_pending_pool_transfers(&mut self) {
+        if self.transfers.starting() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.transfers.pending_pool_transfers);
+        for transfer in pending {
+            self.finish_pool_transfer(
+                transfer.session,
+                transfer.number,
+                Some(transfer.local),
+                transfer.remote,
+            );
+        }
+        let fallbacks = std::mem::take(&mut self.transfers.fallback_local_copies);
+        for (session, number, spans) in fallbacks {
+            if let Err((_, message)) = self.submit_for(
+                transfers::Owner::Pool { number },
+                &session.0,
+                (&spans, &::storage::protocol::Rounds::default()),
+                Priority::Request,
+                None,
+                &[],
+            ) {
+                tracing::warn!(
+                    deployment = session.0,
+                    number,
+                    %message,
+                    "fallback Transfer Server submission failed for delegated local copy"
+                );
+                self.sessions.end_pool_task(number, false);
+            }
+        }
+    }
+
+    /// Returns whether local import `spans` between `lender_head` and `dst_head` can run directly
+    /// inside their shared `hlse engine` OS process via [`Event::LocalCopy`] instead of the
+    /// Transfer Server: both heads must be local Unix clients sharing one OS PID, `dst_head` must
+    /// speak [`::storage::protocol::LOCAL_COPY_VERSION`], and every span must be a device-to-device
+    /// tensor copy.
+    pub(super) fn can_delegate_local_copy(
+        &self,
+        dst_head: ClientId,
+        lender_head: ClientId,
+        spans: &[::storage::protocol::Span],
+    ) -> bool {
+        if spans.is_empty() {
+            return false;
+        }
+        let (Some(dst), Some(lender)) = (
+            self.connections.clients.get(&dst_head),
+            self.connections.clients.get(&lender_head),
+        ) else {
+            return false;
+        };
+        if dst.pidfd.is_none()
+            || lender.pidfd.is_none()
+            || dst.pid != lender.pid
+            || dst.version < ::storage::protocol::LOCAL_COPY_VERSION
+        {
+            return false;
+        }
+        spans.iter().all(|span| {
+            matches!(
+                (&span.source, &span.destination),
+                (
+                    ::storage::protocol::Region::Tensor {
+                        at: Some(::storage::Location::Device { .. }),
+                        ..
+                    },
+                    ::storage::protocol::Region::Tensor {
+                        at: Some(::storage::Location::Device { .. }),
+                        ..
+                    }
+                )
+            )
+        })
+    }
+
+    /// Handles [`::storage::protocol::Request::LocalCopyDone`]: completes a same-PID delegated
+    /// import or falls back to the Transfer Server when the engine host reports `fallback = true`.
+    pub(super) fn local_copy_done(
+        &mut self,
+        id: ClientId,
+        number: u64,
+        ok: bool,
+        fallback: bool,
+    ) -> Result<Handling, (ErrorKind, String)> {
+        let Some(pending) = self.transfers.local_copies.remove(&number) else {
+            return Err(invalid(&format!(
+                "local_copy_done named unknown or already completed task {number}"
+            )));
+        };
+        if pending.head != id {
+            self.transfers.local_copies.insert(number, pending);
+            return Err(invalid(&format!(
+                "local_copy_done for task {number} was sent by another client"
+            )));
+        }
+        if fallback {
+            if self.transfers.starting() {
+                self.transfers
+                    .fallback_local_copies
+                    .push((pending.session, number, pending.spans));
+            } else if let Err((_, message)) = self.submit_for(
+                transfers::Owner::Pool { number },
+                &pending.session.0,
+                (&pending.spans, &::storage::protocol::Rounds::default()),
+                Priority::Request,
+                None,
+                &[],
+            ) {
+                tracing::warn!(
+                    deployment = pending.session.0,
+                    number,
+                    %message,
+                    "fallback Transfer Server submission failed for delegated local copy"
+                );
+                self.sessions.end_pool_task(number, false);
+            }
+        } else {
+            self.sessions.end_pool_task(number, ok);
+        }
+        Ok(Handling::ok(Response::LocalCopyNoted))
+    }
+
+    /// Fails every in-flight [`Event::LocalCopy`] task delegated to a disconnected head client.
+    pub(super) fn fail_local_copies_for(&mut self, id: ClientId) {
+        let lost: Vec<u64> = self
+            .transfers
+            .local_copies
+            .iter()
+            .filter_map(|(&number, pending)| (pending.head == id).then_some(number))
+            .collect();
+        for number in lost {
+            self.transfers.local_copies.remove(&number);
+            self.sessions.end_pool_task(number, false);
+        }
+    }
+
+    fn finish_pool_transfer(
+        &mut self,
+        session: (String, u64),
+        number: u64,
+        local: Option<Vec<::storage::protocol::Span>>,
+        remote: sessions::RemoteTransfers,
+    ) {
+        let local_ok = match local {
+            Some(spans) => self
+                .submit_for(
+                    transfers::Owner::Pool { number },
+                    &session.0,
+                    (&spans, &::storage::protocol::Rounds::default()),
+                    Priority::Request,
+                    None,
+                    &[],
+                )
+                .map(|_| ())
+                .map_err(|(_, message)| message),
+            None => Ok(()),
+        };
+        let port = self.connections.tcp_port();
+        self.sessions
+            .finish_transfer_start(session, number, local_ok, remote, port);
+    }
+
+    /// Ends the lost tasks whose child process has exited: the pools' tasks and the connector
+    /// tasks of heads of other hosts.
+    pub(super) fn settle_lost(&mut self) {
+        self.sessions
+            .settle_lost([self.transfers.process.pid(), self.kv_storage.pid()]);
+        for (client, task, pages) in self.kv_storage.take_settled_lost() {
+            let results = vec![false; pages];
+            let event = Event::PagesMoved { task, results };
+            self.connections.push_event(client, event, Vec::new());
+        }
+    }
+
+    /// Dispatches the Transfer Server's response to an allocation request to whichever subsystem
+    /// initiated it (a worker allocation, a weight move target, or a derivation storage). Storage
+    /// with a fabric handle that no subsystem still awaits is released at once, so the Transfer
+    /// Server holds no creating handle of it.
+    pub(super) fn allocated(
+        &mut self,
+        storage: u64,
+        allocated: (u64, Option<::storage::protocol::FabricHandle>),
+        failure: Option<&str>,
+        descriptor: Option<OwnedFd>,
+    ) {
+        if self.transfers.allocating.contains_key(&storage) {
+            self.worker_allocated(storage, allocated, failure, descriptor);
+        } else if self.moves.has_allocating(storage) {
+            self.target_allocated(storage, allocated, failure, descriptor);
+        } else if self.derives.has_allocating(storage) {
+            self.derive_allocated(storage, allocated, failure, descriptor);
+        } else if allocated.1.is_some() {
+            // No allocation waits for it any more: the storage is not the server's.
+            self.storage_released(storage);
+        }
+    }
+
+    /// The Transfer Server ended: every allocation it owed fails, and the request, move, or
+    /// derivation that waits for it learns why.
+    pub(super) fn transfer_allocations_lost(&mut self) {
+        self.fail_worker_allocations();
+        self.fail_move_allocations();
+        self.fail_derive_allocations();
+    }
+}
