@@ -1705,14 +1705,15 @@ impl Deployment {
     }
 
     /// Attaches a temporary switch host region to open session `client`
-    /// ([`BufferPool::attach_host`]).
+    /// ([`BufferPool::attach_host`]), returning `(region_number, active_units, pool_limit_units)`.
     pub(super) fn attach_host(
         &mut self,
         deployment: &str,
         client: ClientId,
         attach: &storage::runtime::HostAttachment,
-    ) -> Result<(u8, u32), String> {
+    ) -> Result<(u8, u32, u32), String> {
         let attached = self.pool.attach_host(client, attach)?;
+        let limit = self.pool.limit_of(attached.0);
         self.watch
             .acted(deployment, || Input::AttachHost(client, attach.clone()));
         self.retiring.remove(&attach.region.name);
@@ -1725,9 +1726,10 @@ impl Deployment {
             region = attach.region.name,
             number = attached.0,
             units = attached.1,
+            limit,
             "attached a temporary host region to an open session"
         );
-        Ok(attached)
+        Ok((attached.0, attached.1, limit))
     }
 
     /// Detaches host region `region` from open session `client` ([`BufferPool::detach_host`]).

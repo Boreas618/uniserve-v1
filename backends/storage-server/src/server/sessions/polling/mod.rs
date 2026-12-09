@@ -554,13 +554,14 @@ impl Pools {
             .is_none_or(|hosted| hosted.retire_region(deployment, region))
     }
 
-    /// Attaches a temporary switch host region to open session `client` in `deployment`'s pool.
+    /// Attaches a temporary switch host region to open session `client` in `deployment`'s pool,
+    /// returning `(region_number, active_units, pool_limit_units)`.
     pub(super) fn attach_host(
         &mut self,
         deployment: &str,
         client: ClientId,
         attach: &storage::runtime::HostAttachment,
-    ) -> Result<(u8, u32), String> {
+    ) -> Result<(u8, u32, u32), String> {
         let Some(hosted) = self.deployments.get_mut(deployment) else {
             return Err(format!("deployment {deployment} has no open buffer pool"));
         };

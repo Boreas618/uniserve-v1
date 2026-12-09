@@ -1972,6 +1972,196 @@ fn attach_host_part_and_detach_releases_switch_host_memory() {
     );
 }
 
+/// Reopening a retired host region (via `Request::AttachHost` or `Request::Open`) with a smaller
+/// caller `limit` MUST preserve the `BufferPool`'s authoritative `span.1` in `Response::HostAttached`,
+/// `Opened::limits`, and `Request::HostPart` so sibling growth never allocates host units past the
+/// backing memfd length. On a cross-node peer host-only session (`parts.is_empty()`), `AttachHost`
+/// also honors the larger of local `pool_limit` and the remote head's `attach.region.limit`.
+#[test]
+fn reopened_host_region_after_retire_preserves_pool_limit_across_smaller_reattach_and_peer() {
+    let server = Running::with_children(None);
+    let (_daemon, claim) = claimed(&server.socket, &[1, 2, 3, 4]);
+    let mut head1 = engine_head(&server.socket, 1, claim);
+    let mut head2 = engine_head(&server.socket, 2, claim);
+    let mut worker1 = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: ::storage::protocol::Scope {
+                deployment: "model".to_owned(),
+                group: "text".to_owned(),
+                rank: 0,
+            },
+            generation: 1,
+            claim,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+
+    let strip_host = |epoch: u64| {
+        let mut l = layout(epoch);
+        l.regions.remove(HOST);
+        for class in &mut l.classes {
+            class.host = None;
+        }
+        for group in &mut l.groups {
+            for regs in &mut group.regions {
+                for r in regs {
+                    if usize::from(*r) > HOST {
+                        *r -= 1;
+                    }
+                }
+            }
+            group.parts.clear();
+        }
+        l
+    };
+    let _ = head1.open_pool(strip_host(1)).unwrap();
+    let _ = head2.open_pool(strip_host(2)).unwrap();
+
+    let switch_name = "host kv switch reopen".to_owned();
+    let make_attach =
+        |name: &str, units: u32, limit: u32, with_parts: bool| ::storage::runtime::HostAttachment {
+            region: Region {
+                name: name.to_owned(),
+                tier: Medium::Host,
+                space: name.to_owned(),
+                unit_bytes: 4096,
+                part_bytes: 4096,
+                reserved: 0,
+                units,
+                limit,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            bindings: vec![(0, 1)],
+            parts: if with_parts {
+                vec![(GroupId(0), vec![(0, vec![("node-0".to_owned(), 0)])])]
+            } else {
+                Vec::new()
+            },
+        };
+
+    // 1. First switch attaches with limit=8, units=4, then detaches so the region retires and its
+    //    memfd is released while `BufferPool` retains `regions[reg].span.1 == 8`.
+    let (reg1, units1, limit1) = head1
+        .attach_host_with_limit(make_attach(&switch_name, 4, 8, true))
+        .unwrap();
+    assert_eq!((units1, limit1), (4, 8));
+    let (part_units1, _fd1) = worker1
+        .host_part(switch_name.clone(), 0, 4096, None)
+        .unwrap();
+    assert_eq!(part_units1, 8);
+    assert!(head1.detach_host(switch_name.clone()).unwrap());
+    assert_eq!(
+        server_error(worker1.host_part(switch_name.clone(), 0, 4096, None)),
+        ErrorKind::Invalid
+    );
+
+    // 2. Next switch reopens the SAME canonical region with a smaller caller `limit = 4, units = 2`.
+    //    Storage Server MUST return `BufferPool`'s authoritative limit `8` and size `HostPart` to
+    //    `8` units so sibling session 2's growth to `units = 8` never overflows the memfd.
+    let (reg_reopen, units_reopen, limit_reopen) = head1
+        .attach_host_with_limit(make_attach(&switch_name, 2, 4, true))
+        .unwrap();
+    assert_eq!((reg_reopen, units_reopen, limit_reopen), (reg1, 2, 8));
+
+    let (reg_sib, units_sib, limit_sib) = head2
+        .attach_host_with_limit(make_attach(&switch_name, 8, 12, true))
+        .unwrap();
+    assert_eq!((reg_sib, units_sib, limit_sib), (reg1, 8, 8));
+
+    let (part_units_reopen, _fd_reopen) = worker1
+        .host_part(switch_name.clone(), 0, 4096, None)
+        .unwrap();
+    assert_eq!(
+        part_units_reopen, 8,
+        "reopened host part MUST cover BufferPool's authoritative 8-unit ceiling, not caller's 4"
+    );
+    assert!(!head1.detach_host(switch_name.clone()).unwrap());
+    assert!(head2.detach_host(switch_name).unwrap());
+
+    // 3. Peer host-only session (`groups = []`, `parts = []`): before any memfd is materialized, a
+    //    subsequent `AttachHost` carrying a remote head's larger authoritative limit (`8 > 4`)
+    //    must raise the stored host limit to `8`.
+    let mut peer_head = engine_head(&server.socket, 3, claim);
+    let mut peer_open = strip_host(3);
+    peer_open.regions.clear();
+    peer_open.groups.clear();
+    peer_open.schedulers.clear();
+    let _ = peer_head.open_pool(peer_open).unwrap();
+    let peer_name = "host kv switch peer".to_owned();
+    let (peer_reg, peer_u1, peer_l1) = peer_head
+        .attach_host_with_limit(make_attach(&peer_name, 2, 4, false))
+        .unwrap();
+    assert_eq!((peer_u1, peer_l1), (2, 4));
+    let (peer_reg2, _peer_u2, peer_l2) = peer_head
+        .attach_host_with_limit(make_attach(&peer_name, 4, 8, false))
+        .unwrap();
+    assert_eq!((peer_reg2, peer_l2), (peer_reg, 8));
+    let (peer_part_units, _peer_fd) = worker1.host_part(peer_name.clone(), 0, 4096, None).unwrap();
+    assert_eq!(peer_part_units, 8);
+    assert!(peer_head.detach_host(peer_name).unwrap());
+    peer_head.close_pool().unwrap();
+
+    // 4. Steady-state `Request::Open` reopening a retired host region with a smaller caller
+    //    `limit` must likewise honor `Opened::limits` when sizing `HostPart`.
+    let steady_name = "host steady reopen".to_owned();
+    let steady_attach = ::storage::runtime::HostAttachment {
+        region: Region {
+            name: steady_name.clone(),
+            tier: Medium::Host,
+            space: steady_name.clone(),
+            unit_bytes: 32,
+            part_bytes: 16,
+            reserved: 0,
+            units: 4,
+            limit: 8,
+            segments: Vec::new(),
+            memory: String::new(),
+        },
+        bindings: vec![(0, 1)],
+        parts: vec![(GroupId(0), vec![(0, vec![("node-0".to_owned(), 0)])])],
+    };
+    let (_, _, steady_limit) = head1.attach_host_with_limit(steady_attach).unwrap();
+    assert_eq!(steady_limit, 8);
+    assert_eq!(
+        worker1
+            .host_part(steady_name.clone(), 0, 16, None)
+            .unwrap()
+            .0,
+        8
+    );
+    assert!(head1.detach_host(steady_name.clone()).unwrap());
+    assert_eq!(
+        server_error(worker1.host_part(steady_name.clone(), 0, 16, None)),
+        ErrorKind::Invalid
+    );
+
+    let mut open_smaller = layout(4);
+    open_smaller.regions[HOST] = Region {
+        name: steady_name.clone(),
+        tier: Medium::Host,
+        space: steady_name.clone(),
+        unit_bytes: 32,
+        part_bytes: 16,
+        reserved: 0,
+        units: 4,
+        limit: 4,
+        segments: Vec::new(),
+        memory: String::new(),
+    };
+    let mut head4 = engine_head(&server.socket, 4, claim);
+    let (opened4, _) = head4.open_pool(open_smaller).unwrap();
+    assert_eq!(opened4.limits[HOST], 8);
+    assert_eq!(
+        worker1.host_part(steady_name, 0, 16, None).unwrap().0,
+        8,
+        "reopened steady-state host part via Open MUST match Opened::limits (8), not caller's 4"
+    );
+    head4.close_pool().unwrap();
+}
+
 /// Protocol v53 `Request::Segments`: an open engine head reads the authoritative segment table
 /// for a shared device region even after another epoch withdraws or grants segments.
 #[test]

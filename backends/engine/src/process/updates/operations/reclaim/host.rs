@@ -150,14 +150,13 @@ pub(super) fn ensure_switch_host_attached(
         &owned_units,
         &server_units_by_class,
     );
-    // When a sibling session created a canonical host region with a larger sparse limit than this
-    // session's initial local `resident_by_class`, do not clamp growth to our local initial limit;
-    // Storage Server's `attach_host` and `HostParts::map_prefix` clamp safely to the live limit.
-    for (idx, &needed) in needed_by_class.iter().enumerate() {
-        if let Ok(class_u8) = u8::try_from(idx)
-            && let Some((_, limit_cap)) = attached_units.get_mut(&class_u8)
-        {
-            *limit_cap = (*limit_cap).max(needed);
+    // `attached_units` already carries the Storage Server's authoritative `limit_units` returned
+    // by `attach_host_with_limit`. Only raise `limit_cap` to match `server_units` if an older
+    // server omitted `limit` and a sibling session grew the region past our local record; never
+    // bump `limit_cap` to unbounded local `needed` past the BufferPool / HostPart unit ceiling.
+    for (&class_u8, &server_units) in &server_units_by_class {
+        if let Some((_, limit_cap)) = attached_units.get_mut(&class_u8) {
+            *limit_cap = (*limit_cap).max(server_units);
         }
     }
     let group_scale = u32::try_from(open.groups.len().max(1)).unwrap_or(u32::MAX);
@@ -193,7 +192,7 @@ pub(super) fn ensure_switch_host_attached(
         &server_units_by_class,
         ctx.switch_host,
         (
-            |attachment| ctx.head.attach_host(attachment),
+            |attachment| ctx.head.attach_host_with_limit(attachment),
             |names| {
                 for name in names {
                     let _ = ctx.head.detach_host(name.clone());
@@ -237,7 +236,7 @@ pub(super) fn apply_switch_host_plans(
     pre_server_units: &BTreeMap<u8, u32>,
     switch_host: &Mutex<SwitchHostState>,
     (mut attach_server, mut detach_server): (
-        impl FnMut(storage::runtime::HostAttachment) -> Result<(u8, u32)>,
+        impl FnMut(storage::runtime::HostAttachment) -> Result<(u8, u32, u32)>,
         impl FnMut(&[String]),
     ),
     (mut register_workers, mut detach_workers): (
@@ -284,7 +283,7 @@ pub(super) fn apply_switch_host_plans(
     let mut post_attachments: Vec<storage::runtime::HostAttachment> = Vec::new();
     let mut new_classes = Vec::new();
     let mut newly_recorded = Vec::new();
-    let mut grown_updates: Vec<(u8, u8, u32)> = Vec::new();
+    let mut grown_updates: Vec<(u8, u8, u32, u32, u64)> = Vec::new();
 
     let server_result: Result<()> = (|| {
         for (mut plan, existing_region) in growth_plans {
@@ -294,23 +293,44 @@ pub(super) fn apply_switch_host_plans(
             let limit_units = plan.attachment.region.limit;
             let unit_bytes = plan.attachment.region.unit_bytes;
             let pre_registered_units = plan.attachment.region.units;
-            let (region_number, actual_units) = attach_server(plan.attachment.clone())?;
+            let (region_number, actual_units, actual_limit) =
+                attach_server(plan.attachment.clone())?;
+            let effective_limit = if actual_limit > 0 {
+                actual_limit.max(actual_units)
+            } else {
+                limit_units.max(actual_units)
+            };
             plan.attachment.region.units = actual_units;
+            plan.attachment.region.limit = effective_limit;
             let pinned_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            let effective_limit_bytes = if effective_limit == limit_units && plan.limit_bytes > 0 {
+                plan.limit_bytes
+            } else {
+                u64::from(effective_limit).saturating_mul(unit_bytes)
+            };
             tracing::info!(
                 class,
                 region = %name,
                 region_number,
                 active_units = actual_units,
-                limit_units,
+                limit_units = effective_limit,
                 part_bytes,
                 pinned_bytes,
-                limit_bytes = plan.limit_bytes,
+                limit_bytes = effective_limit_bytes,
                 is_growth = true,
                 "attached temporary switch-time host region for KV offload"
             );
-            grown_updates.push((class, region_number, actual_units));
-            if actual_units > pre_registered_units || region_number != existing_region {
+            grown_updates.push((
+                class,
+                region_number,
+                actual_units,
+                effective_limit,
+                unit_bytes,
+            ));
+            if actual_units > pre_registered_units
+                || effective_limit > limit_units
+                || region_number != existing_region
+            {
                 post_entries.push((class, name, part_bytes, region_number));
                 post_attachments.push(plan.attachment);
             }
@@ -322,25 +342,43 @@ pub(super) fn apply_switch_host_plans(
             let part_bytes = plan.attachment.region.part_bytes;
             let limit_units = plan.attachment.region.limit;
             let unit_bytes = plan.attachment.region.unit_bytes;
-            let (region_number, actual_units) = attach_server(plan.attachment.clone())?;
+            let (region_number, actual_units, actual_limit) =
+                attach_server(plan.attachment.clone())?;
+            let effective_limit = if actual_limit > 0 {
+                actual_limit.max(actual_units)
+            } else {
+                limit_units.max(actual_units)
+            };
+            let effective_limit_bytes = if effective_limit == limit_units && plan.limit_bytes > 0 {
+                plan.limit_bytes
+            } else {
+                u64::from(effective_limit).saturating_mul(unit_bytes)
+            };
             plan.attachment.region.units = actual_units;
+            plan.attachment.region.limit = effective_limit;
             let pinned_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
             tracing::info!(
                 class,
                 region = %name,
                 region_number,
                 active_units = actual_units,
-                limit_units,
+                limit_units = effective_limit,
                 part_bytes,
                 pinned_bytes,
-                limit_bytes = plan.limit_bytes,
+                limit_bytes = effective_limit_bytes,
                 is_growth = plan.is_growth,
                 "attached temporary switch-time host region for KV offload"
             );
             post_entries.push((class, name.clone(), part_bytes, region_number));
             post_attachments.push(plan.attachment);
             if plan.is_growth {
-                grown_updates.push((class, region_number, actual_units));
+                grown_updates.push((
+                    class,
+                    region_number,
+                    actual_units,
+                    effective_limit,
+                    unit_bytes,
+                ));
             } else {
                 let pre_server = pre_server_units.get(&class).copied().unwrap_or(0);
                 new_classes.push(class);
@@ -348,10 +386,10 @@ pub(super) fn apply_switch_host_plans(
                     class,
                     name,
                     region_number,
-                    limit_units: limit_units.max(actual_units),
+                    limit_units: effective_limit,
                     active_units: actual_units,
                     owned_units: actual_units.saturating_sub(pre_server),
-                    limit_bytes: plan.limit_bytes,
+                    limit_bytes: effective_limit_bytes,
                 });
             }
         }
@@ -361,7 +399,7 @@ pub(super) fn apply_switch_host_plans(
     // Persist any already-committed growth before propagating errors from later plans.
     if !grown_updates.is_empty() {
         let mut state = lock(switch_host);
-        for &(class, region_number, active_units) in &grown_updates {
+        for &(class, region_number, active_units, effective_limit, unit_bytes) in &grown_updates {
             if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
                 let baseline = entry
                     .active_units
@@ -371,7 +409,8 @@ pub(super) fn apply_switch_host_plans(
                     .owned_units
                     .saturating_add(active_units.saturating_sub(baseline));
                 entry.active_units = entry.active_units.max(active_units);
-                entry.limit_units = entry.limit_units.max(active_units);
+                entry.limit_units = effective_limit.max(entry.active_units);
+                entry.limit_bytes = u64::from(entry.limit_units).saturating_mul(unit_bytes);
             }
         }
     }
@@ -481,7 +520,7 @@ pub(crate) fn adopt_existing_switch_host(
     let mut raw_attachments = Vec::new();
     let mut new_classes = Vec::new();
     let mut newly_recorded = Vec::new();
-    let mut grown_updates: Vec<(u8, u8, u32, u64)> = Vec::new();
+    let mut grown_updates: Vec<(u8, u8, u32, u32, u64)> = Vec::new();
     for mut plan in plans {
         let class = plan.class;
         let name = plan.attachment.region.name.clone();
@@ -501,35 +540,49 @@ pub(crate) fn adopt_existing_switch_host(
         }
 
         plan.attachment.region.units = 0;
-        let (region_number, actual_units) = head.attach_host(plan.attachment.clone())?;
+        let (region_number, actual_units, actual_limit) =
+            head.attach_host_with_limit(plan.attachment.clone())?;
         if actual_units == 0 {
             if !existing_attached.contains_key(&class) {
                 let _ = head.detach_host(name);
             }
             continue;
         }
+        let effective_limit = if actual_limit > 0 {
+            actual_limit.max(actual_units)
+        } else {
+            plan.attachment.region.limit.max(actual_units)
+        };
+        let pinned_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+        let limit_bytes = u64::from(effective_limit).saturating_mul(unit_bytes);
 
         if let Some(&(cur_active, _)) = existing_attached.get(&class) {
             if actual_units <= cur_active {
                 continue;
             }
             plan.attachment.region.units = actual_units;
-            plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
-            let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            plan.attachment.region.limit = effective_limit;
             entries.push((class, name, part_bytes, region_number));
             raw_attachments.push(plan.attachment);
-            grown_updates.push((class, region_number, actual_units, limit_bytes));
+            grown_updates.push((
+                class,
+                region_number,
+                actual_units,
+                effective_limit,
+                limit_bytes,
+            ));
         } else {
             plan.attachment.region.units = actual_units;
-            plan.attachment.region.limit = plan.attachment.region.limit.max(actual_units);
-            let limit_bytes = u64::from(actual_units).saturating_mul(unit_bytes);
+            plan.attachment.region.limit = effective_limit;
             tracing::info!(
                 class,
                 region = %name,
                 region_number,
                 active_units = actual_units,
+                limit_units = effective_limit,
                 part_bytes,
-                pinned_bytes = limit_bytes,
+                pinned_bytes,
+                limit_bytes,
                 "adopted predecessor's live temporary switch-time host region"
             );
             entries.push((class, name.clone(), part_bytes, region_number));
@@ -539,7 +592,7 @@ pub(crate) fn adopt_existing_switch_host(
                 class,
                 name,
                 region_number,
-                limit_units: actual_units,
+                limit_units: effective_limit,
                 active_units: actual_units,
                 // Adopted units already hold the predecessor's offloaded blocks; count zero
                 // self-owned slack so any future offload by this session grows past them.
@@ -568,11 +621,12 @@ pub(crate) fn adopt_existing_switch_host(
         // so a Phase 4 scheduler error never drops recorded growth while rolling back new regions.
         if !grown_updates.is_empty() {
             let mut state = lock(switch_host);
-            for (class, region_number, active_units, limit_bytes) in grown_updates {
+            for (class, region_number, active_units, effective_limit, limit_bytes) in grown_updates
+            {
                 if let Some(entry) = state.attached.iter_mut().find(|entry| entry.class == class) {
                     entry.region_number = region_number;
                     entry.active_units = entry.active_units.max(active_units);
-                    entry.limit_units = entry.limit_units.max(active_units);
+                    entry.limit_units = effective_limit.max(entry.active_units);
                     entry.limit_bytes = entry.limit_bytes.max(limit_bytes);
                 }
             }

@@ -456,7 +456,7 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
                     .borrow_mut()
                     .push(format!("server_attach:{name}:{units}"));
                 let num = if name.contains("kv 0") { 3 } else { 7 };
-                Ok((num, units))
+                Ok((num, units, attach.region.limit))
             },
             |names| events.borrow_mut().push(format!("server_detach:{names:?}")),
         ),
@@ -507,7 +507,7 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
         (
             |_| {
                 server_called = true;
-                Ok((3, 700))
+                Ok((3, 700, 9388))
             },
             |_| {},
         ),
@@ -536,7 +536,7 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
         &attached_regions,
         &empty_server,
         &switch_host,
-        (|_| Ok((3, 768)), |_| {}),
+        (|_| Ok((3, 768, 9388)), |_| {}),
         (
             |attachments, _| {
                 reg_units.extend(attachments.iter().map(|a| a.region.units));
@@ -564,7 +564,7 @@ fn switch_host_growth_registers_workers_before_expanding_storage_server() {
         &empty_server,
         &switch_host,
         (
-            |attach| Ok((9, attach.region.units)),
+            |attach| Ok((9, attach.region.units, attach.region.limit)),
             |names| {
                 rollback_events
                     .borrow_mut()
@@ -1321,7 +1321,10 @@ fn apply_switch_host_plans_records_only_self_added_units_as_owned() {
         &BTreeMap::new(),
         &pre_server,
         &switch_host,
-        (|attach| Ok((5, attach.region.units)), |_| {}),
+        (
+            |attach| Ok((5, attach.region.units, attach.region.limit)),
+            |_| {},
+        ),
         (|_, _| Ok(()), |_| {}),
         |_| Ok(()),
     )
@@ -1330,4 +1333,123 @@ fn apply_switch_host_plans_records_only_self_added_units_as_owned() {
     let state = lock(&switch_host);
     assert_eq!(state.attached_units().get(&0), Some(&(1344, 4096)));
     assert_eq!(state.owned_units().get(&0), Some(&672));
+}
+
+#[test]
+fn apply_switch_host_plans_propagates_authoritative_server_limit_to_workers_and_state() {
+    use crate::process::topology::ranks::SwitchHostAttachment;
+
+    let unit_bytes = 32_194_560u64;
+    let part_bytes = 16_097_280u64;
+    let make_plan =
+        |class: u8, name: &str, units: u32, limit: u32, is_growth: bool| SwitchHostAttachment {
+            class,
+            attachment: storage::runtime::HostAttachment {
+                region: storage::runtime::Region {
+                    name: name.to_owned(),
+                    tier: storage::runtime::Medium::Host,
+                    space: name.to_owned(),
+                    unit_bytes,
+                    part_bytes,
+                    reserved: 0,
+                    units,
+                    limit,
+                    memory: String::new(),
+                    segments: Vec::new(),
+                },
+                bindings: vec![(class, 1)],
+                parts: Vec::new(),
+            },
+            limit_bytes: if is_growth {
+                0
+            } else {
+                u64::from(limit).saturating_mul(unit_bytes)
+            },
+            is_growth,
+        };
+
+    let switch_host = Mutex::new(SwitchHostState::default());
+    let empty_regions = BTreeMap::new();
+    let empty_server = BTreeMap::new();
+
+    // Case 1 (retire+reopen with smaller local limit) & Case 2 (sibling with larger local limit):
+    // - class 1 proposes (units=1084, limit=1100), server returns authoritative limit=1246;
+    // - class 2 proposes (units=1246, limit=1803), server returns authoritative limit=1246.
+    // Both worker/peer attachments AND `SwitchHostState` MUST adopt 1246.
+    let mut seen_worker_limits = Vec::new();
+    apply_switch_host_plans(
+        vec![
+            make_plan(1, "host kv 1 reopen", 1084, 1100, false),
+            make_plan(2, "host kv 2 sibling", 1246, 1803, false),
+        ],
+        &empty_regions,
+        &empty_server,
+        &switch_host,
+        (
+            |attach| {
+                let reg = if attach.region.name.contains("kv 1") {
+                    7
+                } else {
+                    8
+                };
+                Ok((reg, attach.region.units, 1246))
+            },
+            |_| {},
+        ),
+        (
+            |attachments, _| {
+                seen_worker_limits.extend(
+                    attachments
+                        .iter()
+                        .map(|a| (a.region.name.clone(), a.region.units, a.region.limit)),
+                );
+                Ok(())
+            },
+            |_| {},
+        ),
+        |_| Ok(()),
+    )
+    .expect("authoritative server limits propagate cleanly");
+
+    assert_eq!(
+        seen_worker_limits,
+        vec![
+            ("host kv 1 reopen".to_owned(), 1084, 1246),
+            ("host kv 2 sibling".to_owned(), 1246, 1246),
+        ]
+    );
+    {
+        let state = lock(&switch_host);
+        assert_eq!(state.attached_units().get(&1), Some(&(1084, 1246)));
+        assert_eq!(state.attached_units().get(&2), Some(&(1246, 1246)));
+        assert_eq!(state.attached_bytes(), 2 * 1246 * unit_bytes);
+    }
+
+    // Case 3: During growth on class 1, if Storage Server reports an even higher authoritative
+    // limit (`1600 > 1246`), Phase 3 follow-up worker registration must propagate `1600` to peers
+    // and update `SwitchHostState`.
+    let attached_regions = lock(&switch_host).attached_region_numbers();
+    let mut growth_worker_calls = Vec::new();
+    apply_switch_host_plans(
+        vec![make_plan(1, "host kv 1 reopen", 1200, 1246, true)],
+        &attached_regions,
+        &empty_server,
+        &switch_host,
+        (|_| Ok((7, 1200, 1600)), |_| {}),
+        (
+            |attachments, _| {
+                growth_worker_calls
+                    .extend(attachments.iter().map(|a| (a.region.units, a.region.limit)));
+                Ok(())
+            },
+            |_| {},
+        ),
+        |_| Ok(()),
+    )
+    .expect("growth propagates raised authoritative limit");
+
+    assert_eq!(growth_worker_calls, vec![(1200, 1246), (1200, 1600)]);
+    let state = lock(&switch_host);
+    assert_eq!(state.attached_units().get(&1), Some(&(1200, 1600)));
+    assert_eq!(state.attached_bytes(), (1600 + 1246) * unit_bytes);
 }

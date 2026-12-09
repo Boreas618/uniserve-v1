@@ -328,8 +328,20 @@ impl StorageClient {
     }
 
     /// Attaches a temporary switch-time host region to this head's open buffer pool session
-    /// (Interface v19 `AttachHost`).
+    /// (Interface v19 `AttachHost`), returning `(region_number, active_units)`.
     pub(crate) fn attach_host(&self, attach: HostAttachment) -> anyhow::Result<(u8, u32)> {
+        let (region, units, _) = self.attach_host_with_limit(attach)?;
+        Ok((region, units))
+    }
+
+    /// Attaches a temporary switch-time host region to this head's open buffer pool session
+    /// (Interface v19 `AttachHost`), returning `(region_number, active_units, limit_units)` where
+    /// `limit_units` is the Storage Server's authoritative host-part unit ceiling (`0` if omitted
+    /// by an older server).
+    pub(crate) fn attach_host_with_limit(
+        &self,
+        attach: HostAttachment,
+    ) -> anyhow::Result<(u8, u32, u32)> {
         match self
             .inner
             .transport
@@ -337,7 +349,11 @@ impl StorageClient {
             .context("attaching a temporary switch-time host region")?
             .0
         {
-            Response::HostAttached { region, units } => Ok((region, units)),
+            Response::HostAttached {
+                region,
+                units,
+                limit,
+            } => Ok((region, units, limit)),
             other => Err(
                 anyhow::Error::new(unexpected_response("attach_host", &other))
                     .context("attaching a temporary switch-time host region"),

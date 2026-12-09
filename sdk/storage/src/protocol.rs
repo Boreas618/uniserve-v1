@@ -1183,10 +1183,13 @@ pub enum Response {
     Hits {
         hits: Vec<Hits>,
     },
-    /// A [`Request::AttachHost`] attached the host region under `region` with `units` units.
+    /// A [`Request::AttachHost`] attached the host region under `region` with `units` active
+    /// units and `limit` maximum unit capacity (`0` from older servers that omit `limit`).
     HostAttached {
         region: u8,
         units: u32,
+        #[serde(default)]
+        limit: u32,
     },
     /// A [`Request::DetachHost`] detached the host region; `retired` is true when no open session
     /// names it and no live block holds a unit of it, so its host parts are already released.
