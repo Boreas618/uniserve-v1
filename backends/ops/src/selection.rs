@@ -111,7 +111,7 @@ static CHOSEN: Mutex<Option<Chosen>> = Mutex::new(None);
 
 /// Heap-pinned key and [`Table`] owned for the process's life by [`TABLES`] without `Box::leak`.
 struct OwnedTable {
-    _key: CString,
+    _key: Box<CStr>,
     table: Box<Table>,
 }
 
@@ -220,7 +220,12 @@ pub(crate) fn bind(image: &Image, directory: &Path) -> Result<()> {
     let table = table(module)?;
     // SAFETY: `table` lives in `TABLES` for the process and has the layout the header declares;
     // the entry records the pointer, issues no device work and takes no stream.
-    let status = unsafe { entry(table.cast::<c_void>(), std::ptr::null_mut()) };
+    let status = unsafe {
+        entry(
+            std::ptr::from_ref(table).cast::<c_void>(),
+            std::ptr::null_mut(),
+        )
+    };
     match status {
         0 => Ok(()),
         status => Err(Error::Native {
@@ -232,23 +237,27 @@ pub(crate) fn bind(image: &Image, directory: &Path) -> Result<()> {
 }
 
 /// The table of the module key `module`, made at its first load and owned for the process's life.
-fn table(module: &str) -> Result<*const Table> {
+fn table(module: &str) -> Result<&'static Table> {
     let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
     let tables = tables.get_or_insert_with(HashMap::new);
     if let Some(entry) = tables.get(module) {
-        return Ok(std::ptr::from_ref(entry.table.as_ref()));
+        let ptr = std::ptr::from_ref(entry.table.as_ref());
+        // SAFETY: `TABLES` entries are heap-pinned in `Box<Table>` and never removed or mutated
+        // for the lifetime of the process.
+        return Ok(unsafe { &*ptr });
     }
     let key = CString::new(module)
-        .map_err(|_| Error::Metadata(format!("invalid kernel selection module name `{module}`")))?;
-    let key_ptr = key.as_ptr().cast::<c_void>();
+        .map_err(|_| Error::Metadata(format!("invalid kernel selection module name `{module}`")))?
+        .into_boxed_c_str();
     let table = Box::new(Table {
-        handle: key_ptr,
-        find: find_entry,
-        agree: agree_entry,
+        handle: key.as_ptr().cast::<c_void>(),
+        find: ffi::find_entry,
+        agree: ffi::agree_entry,
     });
-    let table_ptr = std::ptr::from_ref(table.as_ref());
+    let ptr = std::ptr::from_ref(table.as_ref());
     tables.insert(module.to_owned(), OwnedTable { _key: key, table });
-    Ok(table_ptr)
+    // SAFETY: as above; `table` is now owned by `TABLES` for the lifetime of the process.
+    Ok(unsafe { &*ptr })
 }
 
 /// Looks up `key` in the in-memory selection cache without performing disk I/O.
@@ -319,135 +328,190 @@ fn publish(root: &Path, module: &str, problem: &[u8], proposal: &[u8]) -> Result
         .map_err(|error| Error::Metadata(format!("kernel selection {error}")))
 }
 
-/// Writes `message` into a module's `HLSE_MESSAGE`-byte error buffer, cut to fit with its
-/// NUL.
-///
-/// # Safety
-///
-/// `error` is null or points at `MESSAGE` writable bytes.
-unsafe fn report(error: *mut c_char, message: &str) {
-    if error.is_null() {
-        return;
-    }
-    let bytes = message.as_bytes();
-    let length = bytes.len().min(MESSAGE - 1);
-    // SAFETY: `error` holds `MESSAGE` bytes (caller) and `length + 1 <= MESSAGE`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), error, length);
-        *error.add(length) = 0;
-    }
-}
+/// Minimal C-ABI edge translating raw pointers from native modules into checked Rust slices and
+/// trapping panics before they can unwind across `extern "C"`.
+mod ffi {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// The module key and the problem a module's call names.
-///
-/// # Safety
-///
-/// `handle` is a table's handle ([`table`]) and `problem` points at `problem_bytes` bytes.
-unsafe fn arguments<'a>(
-    handle: *const c_void,
-    problem: *const u8,
-    problem_bytes: i64,
-) -> Option<(&'a str, &'a [u8])> {
-    let bytes = usize::try_from(problem_bytes).ok()?;
-    if handle.is_null() || problem.is_null() {
-        return None;
-    }
-    // SAFETY: `handle` points at a process-lifetime `CString` owned by `TABLES`, and `problem` at
-    // `bytes` bytes.
-    unsafe {
-        let module = CStr::from_ptr(handle.cast::<c_char>()).to_str().ok()?;
-        Some((module, std::slice::from_raw_parts(problem, bytes)))
-    }
-}
+    use super::{MESSAGE, agree, find};
 
-/// [`Table::find`].
-unsafe extern "C" fn find_entry(
-    handle: *const c_void,
-    problem: *const u8,
-    problem_bytes: i64,
-    choice: *mut u8,
-    choice_bytes: i64,
-    error: *mut c_char,
-) -> i32 {
-    // SAFETY: the module passes its table's handle and buffers of the sizes it states.
-    let Some((module, problem)) = (unsafe { arguments(handle, problem, problem_bytes) }) else {
-        // SAFETY: `error` holds `MESSAGE` bytes.
-        unsafe { report(error, "a selection names no problem") };
-        return -1;
-    };
-    match find(module, problem) {
-        Ok(None) => 0,
-        // SAFETY: `choice` holds `choice_bytes` bytes, `error` `MESSAGE`.
-        Ok(Some(found)) => unsafe { deliver(&found, choice, choice_bytes, error, 1) },
-        Err(failure) => {
-            // SAFETY: `error` holds `MESSAGE` bytes.
-            unsafe { report(error, &failure.to_string()) };
-            -1
+    /// Converts a non-null pointer and non-negative byte length (`<= isize::MAX`) into a shared
+    /// byte slice.
+    ///
+    /// # Safety
+    ///
+    /// When `ptr` is non-null and `0 <= len <= isize::MAX`, `ptr` must be valid for `len` readable
+    /// bytes for `'a`.
+    unsafe fn raw_bytes<'a>(ptr: *const u8, len: i64) -> Option<&'a [u8]> {
+        let len = usize::try_from(len).ok()?;
+        if ptr.is_null() || len > isize::MAX as usize {
+            return None;
+        }
+        // SAFETY: caller guarantees `ptr` is valid for `len` bytes, and `len <= isize::MAX`.
+        Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+
+    /// Converts a non-null pointer and non-negative byte length (`<= isize::MAX`) into a mutable
+    /// byte slice.
+    ///
+    /// # Safety
+    ///
+    /// When `ptr` is non-null and `0 <= len <= isize::MAX`, `ptr` must be valid and uniquely
+    /// accessible for `len` writable bytes for `'a`.
+    unsafe fn raw_bytes_mut<'a>(ptr: *mut u8, len: i64) -> Option<&'a mut [u8]> {
+        let len = usize::try_from(len).ok()?;
+        if ptr.is_null() || len > isize::MAX as usize {
+            return None;
+        }
+        // SAFETY: caller guarantees `ptr` is uniquely valid for `len` bytes, and `len <= isize::MAX`.
+        Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+    }
+
+    /// Borrows a module's `HLSE_MESSAGE`-byte error buffer as a mutable byte slice, or `None` when
+    /// the caller passed a null error pointer.
+    ///
+    /// # Safety
+    ///
+    /// `error` must be null or point at `MESSAGE` uniquely writable bytes for `'a`.
+    unsafe fn raw_error_buf<'a>(error: *mut c_char) -> Option<&'a mut [u8]> {
+        if error.is_null() {
+            return None;
+        }
+        // SAFETY: `error` is non-null and holds `MESSAGE` writable bytes (caller contract).
+        Some(unsafe { std::slice::from_raw_parts_mut(error.cast::<u8>(), MESSAGE) })
+    }
+
+    /// Borrows the process-lifetime module key string from a [`super::Table::handle`].
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or a [`super::Table::handle`] pointing at a process-lifetime NUL-
+    /// terminated UTF-8 string owned by `TABLES`.
+    unsafe fn module_from_handle<'a>(handle: *const c_void) -> Option<&'a str> {
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: `handle` points at a process-lifetime `Box<CStr>` owned by `TABLES`.
+        unsafe { CStr::from_ptr(handle.cast::<c_char>()).to_str().ok() }
+    }
+
+    /// Writes `message` into `error`, truncated to fit with a trailing NUL byte.
+    fn write_error(error: Option<&mut [u8]>, message: &str) {
+        let Some(buffer) = error else {
+            return;
+        };
+        let bytes = message.as_bytes();
+        let length = bytes.len().min(buffer.len().saturating_sub(1));
+        buffer[..length].copy_from_slice(&bytes[..length]);
+        if let Some(nul) = buffer.get_mut(length) {
+            *nul = 0;
         }
     }
-}
 
-/// [`Table::agree`].
-unsafe extern "C" fn agree_entry(
-    handle: *const c_void,
-    problem: *const u8,
-    problem_bytes: i64,
-    choice: *mut u8,
-    choice_bytes: i64,
-    error: *mut c_char,
-) -> i32 {
-    // SAFETY: the module passes its table's handle and buffers of the sizes it states.
-    let Some((module, problem)) = (unsafe { arguments(handle, problem, problem_bytes) }) else {
-        // SAFETY: `error` holds `MESSAGE` bytes.
-        unsafe { report(error, "a selection names no problem") };
-        return -1;
-    };
-    let Some(bytes) = usize::try_from(choice_bytes)
-        .ok()
-        .filter(|_| !choice.is_null())
-    else {
-        // SAFETY: `error` holds `MESSAGE` bytes.
-        unsafe { report(error, "a selection proposes no choice") };
-        return -1;
-    };
-    // SAFETY: `choice` holds `bytes` bytes (the module's buffer).
-    let proposal = unsafe { std::slice::from_raw_parts(choice, bytes) }.to_vec();
-    match agree(module, problem, &proposal) {
-        // SAFETY: `choice` holds `choice_bytes` bytes, `error` `MESSAGE`.
-        Ok(agreed) => unsafe { deliver(&agreed, choice, choice_bytes, error, 0) },
-        Err(failure) => {
-            // SAFETY: `error` holds `MESSAGE` bytes.
-            unsafe { report(error, &failure.to_string()) };
-            -1
+    /// Copies `recorded` into `out` and returns `status`, or writes an error and returns `-1` when
+    /// `out` is missing or has another size than `recorded`.
+    fn write_choice(
+        recorded: &[u8],
+        out: Option<&mut [u8]>,
+        choice_bytes: i64,
+        error: Option<&mut [u8]>,
+        status: i32,
+    ) -> i32 {
+        let Some(dst) = out.filter(|dst| dst.len() == recorded.len()) else {
+            let message = format!(
+                "the recorded choice holds {} bytes, and the module's choice {choice_bytes}",
+                recorded.len()
+            );
+            write_error(error, &message);
+            return -1;
+        };
+        dst.copy_from_slice(recorded);
+        status
+    }
+
+    /// Runs a safe FFI body and catches any panic before it can unwind into C.
+    fn guard_ffi(mut error: Option<&mut [u8]>, body: impl FnOnce(Option<&mut [u8]>) -> i32) -> i32 {
+        match catch_unwind(AssertUnwindSafe(|| body(error.as_deref_mut()))) {
+            Ok(status) => status,
+            Err(_) => {
+                write_error(error, "internal panic in kernel selection callback");
+                -1
+            }
         }
     }
-}
 
-/// Copies `recorded` into the module's `choice` buffer of `choice_bytes` bytes and returns
-/// `status`, or -1 when the record holds another size than the module's choice.
-///
-/// # Safety
-///
-/// `choice` points at `choice_bytes` writable bytes and `error` at `MESSAGE`.
-unsafe fn deliver(
-    recorded: &[u8],
-    choice: *mut u8,
-    choice_bytes: i64,
-    error: *mut c_char,
-    status: i32,
-) -> i32 {
-    if choice.is_null() || usize::try_from(choice_bytes).ok() != Some(recorded.len()) {
-        let message = format!(
-            "the recorded choice holds {} bytes, and the module's choice {choice_bytes}",
-            recorded.len()
-        );
-        // SAFETY: `error` holds `MESSAGE` bytes.
-        unsafe { report(error, &message) };
-        return -1;
+    /// [`super::Table::find`].
+    pub(super) unsafe extern "C" fn find_entry(
+        handle: *const c_void,
+        problem: *const u8,
+        problem_bytes: i64,
+        choice: *mut u8,
+        choice_bytes: i64,
+        error: *mut c_char,
+    ) -> i32 {
+        // SAFETY: native module passes its table handle and valid buffers of the stated sizes.
+        let (error, module, problem, choice) = unsafe {
+            (
+                raw_error_buf(error),
+                module_from_handle(handle),
+                raw_bytes(problem, problem_bytes),
+                raw_bytes_mut(choice, choice_bytes),
+            )
+        };
+        guard_ffi(error, |error| {
+            let (Some(module), Some(problem)) = (module, problem) else {
+                write_error(error, "a selection names no problem");
+                return -1;
+            };
+            match find(module, problem) {
+                Ok(None) => 0,
+                Ok(Some(found)) => write_choice(&found, choice, choice_bytes, error, 1),
+                Err(failure) => {
+                    write_error(error, &failure.to_string());
+                    -1
+                }
+            }
+        })
     }
-    // SAFETY: `choice` holds `recorded.len()` bytes (checked above).
-    unsafe { std::ptr::copy_nonoverlapping(recorded.as_ptr(), choice, recorded.len()) };
-    status
+
+    /// [`super::Table::agree`].
+    pub(super) unsafe extern "C" fn agree_entry(
+        handle: *const c_void,
+        problem: *const u8,
+        problem_bytes: i64,
+        choice: *mut u8,
+        choice_bytes: i64,
+        error: *mut c_char,
+    ) -> i32 {
+        // SAFETY: native module passes its table handle and valid buffers of the stated sizes.
+        let (error, module, problem, choice) = unsafe {
+            (
+                raw_error_buf(error),
+                module_from_handle(handle),
+                raw_bytes(problem, problem_bytes),
+                raw_bytes_mut(choice, choice_bytes),
+            )
+        };
+        guard_ffi(error, |error| {
+            let (Some(module), Some(problem)) = (module, problem) else {
+                write_error(error, "a selection names no problem");
+                return -1;
+            };
+            let Some(choice_buf) = choice else {
+                write_error(error, "a selection proposes no choice");
+                return -1;
+            };
+            let proposal = choice_buf.to_vec();
+            match agree(module, problem, &proposal) {
+                Ok(agreed) => write_choice(&agreed, Some(choice_buf), choice_bytes, error, 0),
+                Err(failure) => {
+                    write_error(error, &failure.to_string());
+                    -1
+                }
+            }
+        })
+    }
 }
 
 #[cfg(test)]
@@ -509,5 +573,103 @@ mod tests {
             find("mod_long_problem", &long_problem).unwrap(),
             Some(b"best".to_vec())
         );
+    }
+
+    #[test]
+    fn ffi_entries_validate_pointers_sizes_and_round_trip() {
+        let tbl = table("ffi-roundtrip-module").unwrap();
+        let problem = b"gemm-128x128";
+        let mut choice = [0_u8; 4];
+        let mut error = [0 as c_char; MESSAGE];
+
+        // Null handle or negative problem size is refused with a NUL-terminated error message.
+        // SAFETY: buffers match the stated sizes and `error` has `MESSAGE` bytes.
+        let status = unsafe {
+            (tbl.find)(
+                std::ptr::null(),
+                problem.as_ptr(),
+                problem.len() as i64,
+                choice.as_mut_ptr(),
+                choice.len() as i64,
+                error.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, -1);
+        assert!(abi::message(&error).is_some_and(|msg| msg.contains("no problem")));
+
+        // Miss returns 0 without modifying choice.
+        // SAFETY: valid table handle and buffers of stated sizes.
+        let status = unsafe {
+            (tbl.find)(
+                tbl.handle,
+                problem.as_ptr(),
+                problem.len() as i64,
+                choice.as_mut_ptr(),
+                choice.len() as i64,
+                error.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, 0);
+
+        // Agree records first proposal and overwrites a later proposal with the winning one.
+        let mut first = *b"algo";
+        // SAFETY: valid table handle and buffers of stated sizes.
+        let status = unsafe {
+            (tbl.agree)(
+                tbl.handle,
+                problem.as_ptr(),
+                problem.len() as i64,
+                first.as_mut_ptr(),
+                first.len() as i64,
+                error.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(&first, b"algo");
+
+        let mut second = *b"slow";
+        // SAFETY: valid table handle and buffers of stated sizes.
+        let status = unsafe {
+            (tbl.agree)(
+                tbl.handle,
+                problem.as_ptr(),
+                problem.len() as i64,
+                second.as_mut_ptr(),
+                second.len() as i64,
+                error.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(&second, b"algo");
+
+        // Hit returns 1 and writes the agreed choice; mismatched choice size returns -1.
+        // SAFETY: valid table handle and buffers of stated sizes.
+        let status = unsafe {
+            (tbl.find)(
+                tbl.handle,
+                problem.as_ptr(),
+                problem.len() as i64,
+                choice.as_mut_ptr(),
+                choice.len() as i64,
+                error.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, 1);
+        assert_eq!(&choice, b"algo");
+
+        let mut short = [0_u8; 2];
+        // SAFETY: valid table handle and buffers of stated sizes.
+        let status = unsafe {
+            (tbl.find)(
+                tbl.handle,
+                problem.as_ptr(),
+                problem.len() as i64,
+                short.as_mut_ptr(),
+                short.len() as i64,
+                error.as_mut_ptr(),
+            )
+        };
+        assert_eq!(status, -1);
+        assert!(abi::message(&error).is_some_and(|msg| msg.contains("holds 4 bytes")));
     }
 }

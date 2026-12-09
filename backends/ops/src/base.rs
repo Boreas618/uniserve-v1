@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -1051,14 +1052,14 @@ pub(crate) fn path(paths: &[String]) -> String {
     paths.last().cloned().unwrap_or_default()
 }
 
-/// The transport an exchange runs over: a borrowed, non-owning handle.
+/// The transport an exchange runs over: a borrowed, non-owning, non-null handle.
 ///
 /// The module's lifecycle entries create it on the device and keep it for the life of the expert
 /// group; the worker owns that lifetime and passes the handle here. A handle is only valid on the
 /// device and with the group it was created for, and only between its creation and its release.
 #[derive(Clone, Copy)]
 pub struct ExchangeTransport {
-    handle: *mut c_void,
+    handle: NonNull<c_void>,
 }
 
 // SAFETY: the handle is an opaque address the module reads on the thread that launches, and nothing
@@ -1068,19 +1069,19 @@ unsafe impl Send for ExchangeTransport {}
 unsafe impl Sync for ExchangeTransport {}
 
 impl ExchangeTransport {
-    /// Borrow the module's transport from its opaque handle.
+    /// Borrows the module's transport from its non-null opaque handle.
     ///
     /// # Safety
     ///
-    /// `handle` must be the value the module's creation entry returned for this device and group,
-    /// and must stay valid for every launch this transport is passed to.
-    pub const unsafe fn from_handle(handle: *mut c_void) -> Self {
+    /// `handle` must be the non-null value the module's creation entry returned for this device
+    /// and group, and must stay valid for every launch this transport is passed to.
+    pub(crate) const unsafe fn from_non_null(handle: NonNull<c_void>) -> Self {
         Self { handle }
     }
 
-    /// The opaque handle the module reads.
+    /// The opaque non-null handle the module reads.
     pub fn handle(self) -> *mut c_void {
-        self.handle
+        self.handle.as_ptr()
     }
 }
 
@@ -1088,7 +1089,7 @@ impl fmt::Debug for ExchangeTransport {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_tuple("ExchangeTransport")
-            .field(&format_args!("0x{:x}", self.handle as usize))
+            .field(&format_args!("0x{:x}", self.handle.as_ptr() as usize))
             .finish()
     }
 }
