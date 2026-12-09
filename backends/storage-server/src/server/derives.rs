@@ -163,17 +163,16 @@ impl Server {
     }
 
     /// Inner implementation of [`Self::begin_derive`]. When invoked while resolving a FIFO head
-    /// [`Waiter::Derive`](super::reclaim::Waiter::Derive) entry on `dequeued_from`, that GPU's own head
-    /// entry is not treated
-    /// as a blocking queue ahead of itself (while any remaining target GPU with a shortfall or
-    /// queue ahead is enqueued cleanly in deterministic `LocationId` order).
+    /// [`Waiter::Derive`](super::reclaim::Waiter::Derive) or multi-GPU group entry covering
+    /// `dequeued_from`, those GPUs' own head entries are not treated as blocking queues ahead of
+    /// themselves.
     pub(super) fn begin_derive_inner(
         &mut self,
         (id, request): (ClientId, u64),
         deployment: &str,
         tensors: &[(Location, TensorRecord)],
         (spans, rounds): (&[Span], &Rounds),
-        dequeued_from: Option<hlse_core::device_storage::LocationId>,
+        dequeued_from: Option<&BTreeSet<hlse_core::device_storage::LocationId>>,
     ) -> Result<Handling, (ErrorKind, String)> {
         let what = match tensors {
             [(_, tensor)] => format!("deriving {}", tensor.name),
@@ -285,28 +284,56 @@ impl Server {
         }
         let owner = hlse_core::device_storage::WindowOwner::Proc(id);
         let caller = self.proc_caller(id);
-        for (&loc, &needed_bytes) in &per_gpu_bytes {
-            let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
-            let must_queue = Some(loc) != dequeued_from && self.must_queue_on(loc, owner);
-            if (shortfall > 0 || must_queue)
-                && Some(loc) != dequeued_from
-                && let Some(held) = self.try_enqueue_admission(
+        if per_gpu_bytes.len() > 1 {
+            let needs_admission = per_gpu_bytes.iter().any(|(&loc, &needed_bytes)| {
+                let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
+                if already_dequeued {
+                    return false;
+                }
+                self.compute_shortfall(caller, loc, needed_bytes, true, None) > 0
+                    || self.must_queue_on(loc, owner)
+            });
+            if needs_admission
+                && let Some(held) = self.try_enqueue_multi_gpu_admission(
                     (id, request),
                     owner,
                     caller,
-                    loc,
-                    (needed_bytes, true),
-                    super::reclaim::Waiter::Derive {
-                        location: loc,
+                    per_gpu_bytes.clone(),
+                    super::reclaim::MultiGpuOp::Derive {
                         deployment: deployment.to_owned(),
                         tensors: tensors.to_vec(),
                         spans: spans.to_vec(),
                         rounds: rounds.clone(),
-                        needed_bytes,
                     },
                 )
             {
                 return Ok(held);
+            }
+        } else {
+            for (&loc, &needed_bytes) in &per_gpu_bytes {
+                let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
+                let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
+                let must_queue = !already_dequeued && self.must_queue_on(loc, owner);
+                if (shortfall > 0 || must_queue)
+                    && !already_dequeued
+                    && let Some(held) = self.try_enqueue_admission(
+                        (id, request),
+                        owner,
+                        caller,
+                        loc,
+                        (needed_bytes, true),
+                        super::reclaim::Waiter::Derive {
+                            location: loc,
+                            deployment: deployment.to_owned(),
+                            tensors: tensors.to_vec(),
+                            spans: spans.to_vec(),
+                            rounds: rounds.clone(),
+                            needed_bytes,
+                        },
+                    )
+                {
+                    return Ok(held);
+                }
             }
         }
 
@@ -352,26 +379,42 @@ impl Server {
             for (_, derive) in targets {
                 self.fail_pending_derive(derive);
             }
-            if reclaimable
-                && Some(location_id) != dequeued_from
-                && let Some(&needed_bytes) = per_gpu_bytes.get(&location_id)
-                && let Some(held) = self.try_enqueue_admission(
-                    (id, request),
-                    owner,
-                    caller,
-                    location_id,
-                    (needed_bytes, true),
-                    super::reclaim::Waiter::Derive {
-                        location: location_id,
-                        deployment: deployment.to_owned(),
-                        tensors: tensors.to_vec(),
-                        spans: spans.to_vec(),
-                        rounds: rounds.clone(),
-                        needed_bytes,
-                    },
-                )
-            {
-                return Ok(held);
+            let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&location_id));
+            if reclaimable && !already_dequeued {
+                if per_gpu_bytes.len() > 1 {
+                    if let Some(held) = self.try_enqueue_multi_gpu_admission(
+                        (id, request),
+                        owner,
+                        caller,
+                        per_gpu_bytes,
+                        super::reclaim::MultiGpuOp::Derive {
+                            deployment: deployment.to_owned(),
+                            tensors: tensors.to_vec(),
+                            spans: spans.to_vec(),
+                            rounds: rounds.clone(),
+                        },
+                    ) {
+                        return Ok(held);
+                    }
+                } else if let Some(&needed_bytes) = per_gpu_bytes.get(&location_id)
+                    && let Some(held) = self.try_enqueue_admission(
+                        (id, request),
+                        owner,
+                        caller,
+                        location_id,
+                        (needed_bytes, true),
+                        super::reclaim::Waiter::Derive {
+                            location: location_id,
+                            deployment: deployment.to_owned(),
+                            tensors: tensors.to_vec(),
+                            spans: spans.to_vec(),
+                            rounds: rounds.clone(),
+                            needed_bytes,
+                        },
+                    )
+                {
+                    return Ok(held);
+                }
             }
             return Err(refusal);
         }

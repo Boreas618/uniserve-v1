@@ -128,6 +128,11 @@ impl Run {
         Some(self.moves.swap_remove(at).1)
     }
 
+    /// Whether `slot` already has a move in flight recorded on this run.
+    pub(super) fn is_moving(&self, slot: u32) -> bool {
+        self.moves.iter().any(|&(held, _)| held == slot)
+    }
+
     pub(super) fn taken(&self, slot: u32) -> bool {
         self.used[(slot / 64) as usize] >> (slot % 64) & 1 == 1
     }

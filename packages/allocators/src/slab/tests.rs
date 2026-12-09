@@ -1255,3 +1255,198 @@ fn evacuate_tail_past_bound_does_not_inflate_closing_room() {
     let vac_done = base.run(|| slabs.vacancy(&[(0, KV, 128 * KIB)]));
     assert_eq!(vac_done[0].closing, 0);
 }
+
+/// When a tail cell past a lowered bound holds a large page class (`CHECKPOINT`) whose own class
+/// has zero vacant slots and zero free cells below `end`, `evacuate_tail` must compact
+/// partially-vacant runs of other classes below `end` to free a whole cell so the next step
+/// evacuates the tail class without deadlocking.
+#[test]
+fn evacuate_tail_breaks_cross_class_deadlock_by_compacting_below_bound() {
+    let pages = vec![(KV, 128 * KIB), (CONV, 64 * KIB), (CHECKPOINT, 512 * KIB)];
+    let mut base = Base::default();
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 3 * CELL,
+        pages: pages.clone(),
+    });
+    let mut slabs = Slabs::new(64);
+
+    // Fill cells 0 and 1 with KV (99 slots/cell = 198 pages) and cell 2 with CHECKPOINT (4 pages).
+    let kv_demand = |request| Demand {
+        align: 128 * KIB,
+        ..demand(request, 0, KV, 64)
+    };
+    let state_demand = |request| Demand {
+        align: 512 * KIB,
+        ..demand(request, 2, CHECKPOINT, 64)
+    };
+    let kv_placed: Vec<Page> = base
+        .run(|| slabs.allocate(&(1..=198).map(kv_demand).collect::<Vec<_>>()))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("KV fits in cells 0..2"),
+            bytes: KV,
+        })
+        .collect();
+    let state_placed: Vec<Page> = base
+        .run(|| slabs.allocate(&(200..=203).map(state_demand).collect::<Vec<_>>()))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("CHECKPOINT fits in cell 2"),
+            bytes: CHECKPOINT,
+        })
+        .collect();
+
+    // Free half of cell 0 and half of cell 1 (50 slots each -> 100 vacant KV slots across 2 runs,
+    // zero free whole cells, zero CHECKPOINT slots below `2 * CELL`).
+    base.run(|| slabs.deallocate(&kv_placed[0..50]));
+    base.run(|| slabs.deallocate(&kv_placed[99..149]));
+
+    // Lower bound to `2 * CELL`: cell 2's CHECKPOINT pages lie strictly past `end`.
+    let limit_bytes = 2 * CELL;
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: limit_bytes,
+        pages,
+    });
+
+    // Step 1: CHECKPOINT cannot place directly (`avail == 0`), so `evacuate_tail` triggers
+    // below-bound compaction of one half-empty KV cell into the other to free a 62 MiB cell.
+    let wave1 = base.run(|| slabs.migrate(&[]));
+    assert_eq!(
+        wave1.len(),
+        49,
+        "must compact the 49 remaining KV pages out of one cell below bound"
+    );
+    assert!(
+        wave1.iter().all(|mv| mv.page.bytes == KV),
+        "wave 1 compacts KV below bound to free a whole cell: {wave1:?}"
+    );
+    let freed1: Vec<Page> = wave1.iter().map(|mv| mv.page).collect();
+    base.run(|| slabs.deallocate(&freed1));
+
+    // Step 2: the newly freed whole cell below `2 * CELL` immediately receives all 4 tail
+    // CHECKPOINT pages from cell 2.
+    let wave2 = base.run(|| slabs.migrate(&[]));
+    assert_eq!(wave2.len(), 4);
+    for mv in &wave2 {
+        assert_eq!(mv.page.bytes, CHECKPOINT);
+        assert!(mv.page.end() > limit_bytes);
+        assert!(state_placed.contains(&mv.page));
+        let Location::Page(dst) = mv.to else {
+            panic!("expected in-arena destination, got {:?}", mv.to);
+        };
+        assert!(dst.end() <= limit_bytes);
+    }
+}
+
+/// A tail run past a lowered bound whose first partial evacuation wave is still in flight
+/// (`closing > 0`) must continue streaming remaining un-moving slots on subsequent `migrate(&[])`
+/// calls as room frees below `end`, without double-moving any in-flight slot.
+#[test]
+fn evacuate_tail_streams_partial_waves_out_of_closing_tail_cell() {
+    let pages = vec![(KV, 128 * KIB), (CONV, 64 * KIB), (CHECKPOINT, 512 * KIB)];
+    let mut base = Base::default();
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 2 * CELL,
+        pages: pages.clone(),
+    });
+    let mut slabs = Slabs::new(64);
+
+    let kv_demand = |request| Demand {
+        align: 128 * KIB,
+        ..demand(request, 0, KV, 64)
+    };
+    let placed: Vec<Page> = base
+        .run(|| slabs.allocate(&(1..=129).map(kv_demand).collect::<Vec<_>>()))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("fits in 2 cells"),
+            bytes: KV,
+        })
+        .collect();
+    // Free 10 slots in cell 0 so only 10 of cell 1's 30 pages fit in wave 1.
+    base.run(|| slabs.deallocate(&placed[0..10]));
+
+    let limit_bytes = CELL;
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: limit_bytes,
+        pages,
+    });
+
+    let wave1 = base.run(|| slabs.migrate(&[]));
+    assert_eq!(wave1.len(), 10);
+    // Without retiring wave 1 yet (cell 1 remains closing), free 10 more slots in cell 0.
+    base.run(|| slabs.deallocate(&placed[10..20]));
+
+    let wave2 = base.run(|| slabs.migrate(&[]));
+    assert_eq!(
+        wave2.len(),
+        10,
+        "closing tail cell must keep streaming remaining un-moving slots"
+    );
+    for mv2 in &wave2 {
+        assert!(mv2.page.end() > limit_bytes);
+        assert!(
+            wave1.iter().all(|mv1| mv1.page != mv2.page),
+            "in-flight slot must never be moved twice: {:?}",
+            mv2.page
+        );
+    }
+}
+
+/// Multi-cell tail evacuation must drain more than `COMPACTION_CELLS` (2) cells per `migrate(&[])`
+/// call up to `TAIL_EVACUATION_BYTES` when room below `end` is available.
+#[test]
+fn evacuate_tail_drains_multiple_cells_within_byte_budget() {
+    let pages = vec![(KV, 128 * KIB), (CONV, 64 * KIB), (CHECKPOINT, 512 * KIB)];
+    let mut base = Base::default();
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 8 * CELL,
+        pages: pages.clone(),
+    });
+    let mut slabs = Slabs::new(64);
+
+    let state_demand = |request| Demand {
+        align: 512 * KIB,
+        ..demand(request, 2, CHECKPOINT, 64)
+    };
+    let placed: Vec<Page> = base
+        .run(|| slabs.allocate(&(1..=32).map(state_demand).collect::<Vec<_>>()))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("fits in 8 cells"),
+            bytes: CHECKPOINT,
+        })
+        .collect();
+    // Free cells 0..4 (16 slots), leaving cells 4..8 (16 pages = ~256 MiB <= TAIL_EVACUATION_BYTES).
+    base.run(|| slabs.deallocate(&placed[0..16]));
+
+    let limit_bytes = 4 * CELL;
+    base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: limit_bytes,
+        pages,
+    });
+
+    let moves = base.run(|| slabs.migrate(&[]));
+    assert_eq!(
+        moves.len(),
+        16,
+        "all 4 tail cells (~256 MiB) must evacuate in one migrate call"
+    );
+    assert!(moves.iter().all(|mv| mv.page.end() > limit_bytes));
+}
