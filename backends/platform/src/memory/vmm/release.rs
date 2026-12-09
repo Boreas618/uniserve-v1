@@ -13,8 +13,41 @@ use crate::{DeviceId, Result};
 /// [`crate::driver_gate::enter_driver_op`] hold so collective graph launches interleave promptly.
 pub(super) const UNMAP_CHUNK_BYTES: usize = 32 << 20;
 
+/// Maximum bytes granted in a single coalesced `cuMemSetAccess` call (256 MiB), bounding each
+/// [`crate::driver_gate::enter_driver_op`] hold during large shared-segment imports and arena
+/// permission transitions so foreground collectives interleave without multi-tens-of-ms stalls.
+/// Coalescing never splits an individual segment.
+pub(super) const SET_ACCESS_CHUNK_BYTES: usize = 256 << 20;
+
 /// Number of `cuMemRelease` operations batched per [`crate::driver_gate::enter_driver_op`] entry.
 pub(super) const RELEASE_DRIVER_BATCH: usize = 16;
+
+/// Coalesces ascending `(offset, bytes, tag)` spans into contiguous runs capped at
+/// `max_run_bytes` (without ever splitting an individual span) whenever adjacent spans carry the
+/// same `tag` (e.g. [`super::Protection`]), bounding each `cuMemSetAccess` `driver_gate` hold.
+pub(super) fn coalesce_access_runs<T: Copy + Eq>(
+    spans: impl IntoIterator<Item = (usize, usize, T)>,
+    max_run_bytes: usize,
+) -> Vec<(usize, usize, T)> {
+    let cap = max_run_bytes.max(1);
+    let mut runs: Vec<(usize, usize, T)> = Vec::new();
+    for (offset, bytes, tag) in spans {
+        if bytes == 0 {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((start, len, run_tag))
+                if start.checked_add(*len) == Some(offset)
+                    && *run_tag == tag
+                    && len.checked_add(bytes).is_some_and(|total| total <= cap) =>
+            {
+                *len += bytes;
+            }
+            _ => runs.push((offset, bytes, tag)),
+        }
+    }
+    runs
+}
 
 /// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into sorted contiguous
 /// runs capped at `max_run_bytes` (without ever splitting an individual span) so `cuMemUnmap`
@@ -352,6 +385,36 @@ mod tests {
                 (0x3000, 0x1000, vec![3]),
                 (0x8000, 0x2000, vec![8]),
             ]
+        );
+    }
+
+    #[test]
+    fn coalesce_access_runs_bounds_run_length_without_splitting_spans() {
+        let seg = 128 << 20;
+        // 5 contiguous 128 MiB segments under a 256 MiB cap coalesce into [256M, 256M, 128M].
+        let spans = (0..5).map(|i| (i * seg, seg, true));
+        assert_eq!(
+            coalesce_access_runs(spans, SET_ACCESS_CHUNK_BYTES),
+            vec![
+                (0, 2 * seg, true),
+                (2 * seg, 2 * seg, true),
+                (4 * seg, seg, true)
+            ]
+        );
+
+        // Differing tags, gaps, zero-length spans, and spans larger than cap stay intact.
+        let mixed = vec![
+            (0, 64, 1),
+            (64, 64, 1),
+            (128, 64, 2),
+            (192, 0, 2),
+            (192, 64, 2),
+            (512, 300, 1),
+            (812, 64, 1),
+        ];
+        assert_eq!(
+            coalesce_access_runs(mixed, 128),
+            vec![(0, 128, 1), (128, 128, 2), (512, 300, 1), (812, 64, 1),]
         );
     }
 }

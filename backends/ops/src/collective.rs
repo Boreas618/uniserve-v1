@@ -257,31 +257,46 @@ impl DeferredSymmetric {
 /// Deduplicates `deferred` reservations and commits every buffer onto its communicator's
 /// [`SymmetricHeap`] in strict canonical `(name, reservation)` lexicographical order.
 ///
-/// Multi-host MNNVL fabric arenas carve granules sequentially per process without cross-host IPC;
-/// committing deferred discoveries from parallel profiling threads in canonical order guarantees
-/// every host maps the exact same `(name, reservation)` to the exact same arena granules.
+/// Groups reservations per communicator team and commits each team through
+/// [`SymmetricHeap::reserve_batch`], so single-process local NVSwitch heaps pack all buffers of
+/// one profile pass into a single `cuMulticastCreate` object while multi-host MNNVL fabric arenas
+/// carve granules sequentially in the exact same canonical order across hosts.
 ///
 /// # Errors
 ///
 /// [`Error::Platform`] when any reservation cannot be made or exceeds the fabric arena.
 pub fn commit_symmetric(deferred: impl IntoIterator<Item = DeferredSymmetric>) -> Result<()> {
-    let mut ordered: BTreeMap<(String, Reservation, usize), SymmetricHeap> = BTreeMap::new();
-    for entry in deferred {
-        ordered
-            .entry((entry.name, entry.reservation, entry.heap.team_id()))
-            .or_insert(entry.heap);
+    struct TeamBatch {
+        heap: SymmetricHeap,
+        entries: std::collections::BTreeSet<(String, Reservation)>,
     }
-    for ((name, reservation, _), heap) in ordered {
-        let window = heap.reserve(&name, reservation)?;
-        tracing::info!(
-            name = %name,
-            rank = window.rank,
-            ranks = window.ranks,
-            bytes = window.bytes,
-            local_bytes = window.local_bytes,
-            fill = %reservation.fill,
-            "committed symmetric buffer in canonical order"
-        );
+    let mut by_team: BTreeMap<usize, TeamBatch> = BTreeMap::new();
+    for entry in deferred {
+        let team_id = entry.heap.team_id();
+        let batch = by_team.entry(team_id).or_insert_with(|| TeamBatch {
+            heap: entry.heap,
+            entries: std::collections::BTreeSet::new(),
+        });
+        batch.entries.insert((entry.name, entry.reservation));
+    }
+    for batch in by_team.into_values() {
+        let specs: Vec<(String, Reservation)> = batch.entries.into_iter().collect();
+        let requests: Vec<(&str, Reservation)> = specs
+            .iter()
+            .map(|(name, reservation)| (name.as_str(), *reservation))
+            .collect();
+        let windows = batch.heap.reserve_batch(&requests)?;
+        for ((name, reservation), window) in specs.iter().zip(windows) {
+            tracing::info!(
+                name = %name,
+                rank = window.rank,
+                ranks = window.ranks,
+                bytes = window.bytes,
+                local_bytes = window.local_bytes,
+                fill = %reservation.fill,
+                "committed symmetric buffer in canonical order"
+            );
+        }
     }
     Ok(())
 }

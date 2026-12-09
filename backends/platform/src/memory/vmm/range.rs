@@ -4,7 +4,9 @@ use std::ffi::c_void;
 
 use super::handle::{OwnedAllocationHandle, Protection};
 use super::physical::count_created;
-use super::release::{RELEASE_DRIVER_BATCH, UNMAP_CHUNK_BYTES, coalesce_unmap_runs};
+use super::release::{
+    RELEASE_DRIVER_BATCH, SET_ACCESS_CHUNK_BYTES, UNMAP_CHUNK_BYTES, coalesce_unmap_runs,
+};
 use crate::driver::{driver, in_context, reserve_addresses};
 use crate::regions::Region;
 use crate::sys::cuda as sys;
@@ -277,8 +279,18 @@ impl VirtualRange {
     /// Grants `protection` over the whole range to each device. A grant
     /// over a mapped range changes its access in place, at an unchanged
     /// address.
+    ///
+    /// When individual mapped segments are tracked in `self.mapped`, coalesces them into runs
+    /// capped at [`SET_ACCESS_CHUNK_BYTES`] so multi-GiB ranges release `driver_gate` between
+    /// chunks without ever splitting a segment.
     pub(crate) fn grant(&self, devices: &[DeviceId], protection: Protection) -> Result<()> {
-        grant_devices(self.address, self.reserved, devices, protection)
+        if self.mapped.is_empty() {
+            return grant_devices(self.address, self.reserved, devices, protection);
+        }
+        for (addr, len) in coalesce_unmap_runs(self.mapped.clone(), SET_ACCESS_CHUNK_BYTES) {
+            grant_devices(addr, len, devices, protection)?;
+        }
+        Ok(())
     }
 
     /// Takes everything the range holds out of it (its mapped segments, its reserved addresses
