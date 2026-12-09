@@ -60,7 +60,6 @@ use crate::storage::{
 /// its host region by the pool's number of that region.
 pub use crate::storage::Class;
 
-pub use arena::ArenaState;
 pub use expand::{DualExpandPolicy, DualSide, ExpandInput, ExpandOutput, ExpandRule};
 pub use image::{FORMATS, Snapshot};
 pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
