@@ -903,6 +903,17 @@ impl Thread {
             }
         }
 
+        let heavy_device = self.device.filter(|_| is_heavy_gpu_step(&batch));
+        if heavy_device.is_some() {
+            // Pause a *new* heavy GPU step outside `LaunchBarrier`, `align_union_bucket`,
+            // `driver_gate`, and copy/table staging when a background implicit-sync driver op has
+            // escalated past its passive wait into the heavy-step drain barrier. Already in-flight
+            // prefills finish on their lander threads (`active == 0`), letting the background op
+            // execute in ~1–5 ms instead of breaking through into active 60–110 ms prefills;
+            // decode steps never enter here.
+            platform::driver_gate::wait_heavy_step_drain();
+        }
+
         let preparing = service::span::now();
         if let Some(sequence) = sequence
             && !is_alone
@@ -951,8 +962,6 @@ impl Thread {
         } else {
             false
         };
-
-        let heavy_device = self.device.filter(|_| is_heavy_gpu_step(&batch));
 
         // A numbered batch whose work runs on beyond its runner's call (host work on a thread
         // pool, or a step the device computes while the worker issues the next) leaves the worker

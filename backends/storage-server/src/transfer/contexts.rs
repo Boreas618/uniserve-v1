@@ -213,7 +213,6 @@ impl Contexts {
         rdma_idle_grace: Duration,
     ) -> std::io::Result<Self> {
         let reservations = Arc::new(reservations);
-        let retain_gate = Arc::new(Mutex::new(()));
         let (releases, released) = mpsc::channel::<Vec<Hold>>();
         // The thread ends when the contexts, and with them the queue's sender, drop.
         let release_thread = std::thread::Builder::new()
@@ -240,7 +239,6 @@ impl Contexts {
                     gpu,
                     reservations: Arc::clone(&reservations),
                     reaper: Arc::clone(&reaper),
-                    retain_gate: Arc::clone(&retain_gate),
                     idle_grace,
                     rdma_idle_grace,
                     state: Mutex::new(State {
@@ -443,15 +441,17 @@ fn reap_idle(reaper: &(Mutex<Reaper>, Condvar), slots: &[Arc<Slot>]) {
 }
 
 /// One GPU's holds and, while one of them used the GPU, its session.
+///
+/// Each GPU retains, measures, and releases its primary context independently (serialized per-GPU
+/// by `state.changing` + `changed` and coordinated with other processes via per-GPU Storage Server
+/// `WindowBegin`/`WindowEnd` RPCs and `platform::private::lock_device_window(device)`), avoiding
+/// cross-GPU mutex contention and cross-GPU `WindowBegin` head-of-line blocking during multi-GPU
+/// transfer session startup.
 pub(super) struct Slot {
     index: usize,
     gpu: GpuContext,
     reservations: Arc<Reservations>,
     reaper: Arc<(Mutex<Reaper>, Condvar)>,
-    /// Process-local mutex serializing `PrimaryContext::retain` + initial entry across GPUs and
-    /// Serializes cross-GPU primary-context creation and measurement so multi-GPU transfer
-    /// session startups do not concurrently hammer the NVIDIA RM driver across all GPUs at once.
-    retain_gate: Arc<Mutex<()>>,
     /// Grace period before tearing down an idle local GPU session.
     idle_grace: Duration,
     /// Grace period before tearing down an idle GPU session holding RDMA registrations.
@@ -484,6 +484,15 @@ impl Slot {
     /// closes at a time: a use while the previous session closes waits for
     /// the close, and then starts a new one.
     fn session(&self) -> Result<Arc<Session>, String> {
+        self.session_with(|| self.retain())
+    }
+
+    /// Per-GPU single-flight wrapper for [`Self::session`]: guarantees at most one retain/release
+    /// runs per GPU slot at a time while leaving distinct GPUs completely concurrent.
+    fn session_with(
+        &self,
+        start: impl FnOnce() -> Result<Arc<Session>, String>,
+    ) -> Result<Arc<Session>, String> {
         let mut state = self.lock();
         loop {
             if let Some(session) = &state.session {
@@ -499,7 +508,7 @@ impl Slot {
 
         // The caller's hold keeps the slot's holders above 0 meanwhile, so
         // no close runs beside the start.
-        let started = self.retain();
+        let started = start();
         let mut state = self.lock();
         state.changing = false;
         if let Ok(session) = &started {
@@ -517,24 +526,79 @@ impl Slot {
     /// driver-context size. On CUDA OOM, it exits the window, requests doubling-segment reclaim on
     /// the GPU, and retries.
     fn retain(&self) -> Result<Arc<Session>, String> {
-        const INITIAL_RECLAIM_BYTES: u64 = 256 << 20;
-        const MAX_OOM_ATTEMPTS: usize = 6;
-
         let nvml = platform::Nvml::init().map_err(|error| {
             format!(
                 "opening NVML to measure transfer context on {}: {error}",
                 self.name()
             )
         })?;
+        self.retain_with(|device, read_only_registration| {
+            let _ = platform::reclaim::flush();
+            let context = match PrimaryContext::retain(device) {
+                Ok(context) => context,
+                Err(error) => {
+                    let is_oom = matches!(error, platform::Error::Driver { code: 2, .. });
+                    return Err((
+                        format!("retaining the CUDA context of {}: {error}", self.name()),
+                        is_oom,
+                    ));
+                }
+            };
+            // Enter the context once to ensure driver initialization completes before sampling
+            // this process's NVML storage.
+            if let Err(error) = context.enter() {
+                drop(context);
+                return Err((
+                    format!("entering CUDA context of {}: {error}", self.name()),
+                    false,
+                ));
+            }
+            let (nvml_bytes, created_bytes, measured) = {
+                // Hold the local device window lock across flush + sampling (matching
+                // `MeasuredWindow::enter`/`settle`) so neither deferred `Drop` releases nor
+                // concurrent `PhysicalAllocation::create`/`release` calls can skew `created_bytes`
+                // relative to NVML.
+                let _local = platform::private::lock_device_window(device);
+                let _ = platform::reclaim::flush();
+                let nvml_bytes = nvml.process_storage(device).unwrap_or(0);
+                let created_bytes = platform::created_bytes(device);
+                let private_bytes = platform::private::nvml_counted_bytes(device);
+                (
+                    nvml_bytes,
+                    created_bytes,
+                    driver_context_bytes(nvml_bytes, created_bytes, private_bytes),
+                )
+            };
+            let session = Arc::new(Session {
+                device,
+                read_only_registration,
+                live: Mutex::new(Some(Live {
+                    remote: HashMap::new(),
+                    host: HashMap::new(),
+                    mappings: HashMap::new(),
+                    _context: context,
+                })),
+            });
+            Ok((session, nvml_bytes, created_bytes, measured))
+        })
+    }
+
+    /// Executes the per-GPU `WindowBegin` -> retain/measure -> `WindowEnd` protocol (with OOM
+    /// reclaim retry) using `acquire_context`, completely independent across GPUs.
+    fn retain_with(
+        &self,
+        mut acquire_context: impl FnMut(
+            DeviceId,
+            bool,
+        ) -> Result<(Arc<Session>, u64, u64, u64), (String, bool)>,
+    ) -> Result<Arc<Session>, String> {
+        const INITIAL_RECLAIM_BYTES: u64 = 256 << 20;
+        const MAX_OOM_ATTEMPTS: usize = 6;
+
         let started = Instant::now();
         let mut reclaim_step = INITIAL_RECLAIM_BYTES;
 
         for attempt in 0..=MAX_OOM_ATTEMPTS {
-            // Serialize cross-GPU primary-context creation and measurement so multi-GPU transfer
-            // session startups do not concurrently hammer the CUDA driver lock and stall a live
-            // co-resident serving engine. Released before any OOM reclaim RPC to prevent blocking
-            // other GPUs while waiting on Storage Server reclaim.
-            let retain_guard = ::service::lock(&self.retain_gate);
             let (win_tx, win_rx) = mpsc::sync_channel(1);
             self.reservations.send(Reservation::WindowBegin {
                 gpu: self.gpu.uuid,
@@ -550,33 +614,8 @@ impl Slot {
                     )
                 })?;
 
-            let _ = platform::reclaim::flush();
-            match PrimaryContext::retain(self.gpu.device) {
-                Ok(context) => {
-                    // Enter the context once to ensure driver initialization completes before
-                    // sampling the process's NVML storage.
-                    if let Err(error) = context.enter() {
-                        drop(context);
-                        let _ = platform::reclaim::flush();
-                        self.end_window_with(0);
-                        return Err(format!("entering CUDA context of {}: {error}", self.name()));
-                    }
-                    let (nvml_bytes, created_bytes, measured) = {
-                        // Hold the local device window lock across flush + sampling (matching
-                        // `MeasuredWindow::enter`/`settle`) so neither deferred `Drop` releases
-                        // nor concurrent `PhysicalAllocation::create`/`release` calls can skew
-                        // `created_bytes` relative to NVML.
-                        let _local = platform::private::lock_device_window(self.gpu.device);
-                        let _ = platform::reclaim::flush();
-                        let nvml_bytes = nvml.process_storage(self.gpu.device).unwrap_or(0);
-                        let created_bytes = platform::created_bytes(self.gpu.device);
-                        let private_bytes = platform::private::nvml_counted_bytes(self.gpu.device);
-                        (
-                            nvml_bytes,
-                            created_bytes,
-                            driver_context_bytes(nvml_bytes, created_bytes, private_bytes),
-                        )
-                    };
+            match acquire_context(self.gpu.device, self.gpu.read_only_registration) {
+                Ok((session, nvml_bytes, created_bytes, measured)) => {
                     let (end_tx, end_rx) = mpsc::sync_channel(1);
                     self.reservations.send(Reservation::WindowEnd {
                         gpu: self.gpu.uuid,
@@ -586,7 +625,6 @@ impl Slot {
                         response: Some(end_tx),
                     })?;
                     let _ = end_rx.recv();
-                    drop(retain_guard);
                     tracing::info!(
                         gpu = %self.name(),
                         nvml_bytes,
@@ -595,22 +633,11 @@ impl Slot {
                         milliseconds = started.elapsed().as_secs_f64() * 1e3,
                         "retained and measured the GPU's CUDA context for transfers"
                     );
-                    return Ok(Arc::new(Session {
-                        device: self.gpu.device,
-                        read_only_registration: self.gpu.read_only_registration,
-                        live: Mutex::new(Some(Live {
-                            remote: HashMap::new(),
-                            host: HashMap::new(),
-                            mappings: HashMap::new(),
-                            _context: context,
-                        })),
-                    }));
+                    return Ok(session);
                 }
-                Err(error) => {
+                Err((message, is_oom)) => {
                     let _ = platform::reclaim::flush();
                     self.end_window_with(0);
-                    drop(retain_guard);
-                    let is_oom = matches!(error, platform::Error::Driver { code: 2, .. });
                     if is_oom && attempt < MAX_OOM_ATTEMPTS {
                         flush_idle_on_pressure(&self.reaper);
                         tracing::warn!(
@@ -629,10 +656,7 @@ impl Slot {
                         reclaim_step = reclaim_step.saturating_mul(2);
                         continue;
                     }
-                    return Err(format!(
-                        "retaining the CUDA context of {}: {error}",
-                        self.name()
-                    ));
+                    return Err(message);
                 }
             }
         }
@@ -1262,5 +1286,167 @@ mod tests {
         assert_eq!(ended.len(), 3);
         assert!(ended.iter().all(|&(_, bytes)| bytes == 0));
         assert_eq!(ended[2], (gpu0, 0));
+    }
+
+    #[test]
+    fn concurrent_multi_gpu_retain_runs_without_cross_gpu_blocking_and_deduplicates_same_gpu() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let gpu0 = [10u8; 16];
+        let gpu1 = [20u8; 16];
+        let contexts = Arc::new(
+            Contexts::with_grace(
+                vec![
+                    GpuContext {
+                        device: DeviceId(0),
+                        uuid: gpu0,
+                        total: 1 << 30,
+                        read_only_registration: false,
+                    },
+                    GpuContext {
+                        device: DeviceId(1),
+                        uuid: gpu1,
+                        total: 1 << 30,
+                        read_only_registration: false,
+                    },
+                ],
+                Reservations {
+                    sender,
+                    wake: Arc::new(writer),
+                },
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            )
+            .unwrap(),
+        );
+
+        let (gpu0_began_tx, gpu0_began_rx) = mpsc::sync_channel::<()>(1);
+        let responder = std::thread::spawn(move || {
+            let mut held_gpu0_begin: Option<mpsc::SyncSender<Result<(), String>>> = None;
+            let mut ended = Vec::new();
+            while let Ok(msg) = receiver.recv() {
+                match msg {
+                    Reservation::WindowBegin { gpu, response } if gpu == gpu0 => {
+                        // Hold GPU 0's `WindowBegin` open until GPU 1 has both entered and exited
+                        // its own measurement window: any process-wide mutex across GPUs would
+                        // deadlock here.
+                        held_gpu0_begin = Some(response);
+                        let _ = gpu0_began_tx.send(());
+                    }
+                    Reservation::WindowBegin { response, .. } => {
+                        let _ = response.send(Ok(()));
+                    }
+                    Reservation::WindowEnd {
+                        gpu,
+                        bytes,
+                        response,
+                        ..
+                    } => {
+                        ended.push((gpu, bytes));
+                        if let Some(reply) = response {
+                            let _ = reply.send(Ok(()));
+                        }
+                        if gpu == gpu1
+                            && let Some(gpu0_reply) = held_gpu0_begin.take()
+                        {
+                            let _ = gpu0_reply.send(Ok(()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ended
+        });
+
+        let hold0 = contexts.hold(DeviceId(0)).unwrap();
+        let hold1 = contexts.hold(DeviceId(1)).unwrap();
+
+        let gpu0_retains = Arc::new(AtomicUsize::new(0));
+        let make_dummy_session = |device: DeviceId, read_only_registration: bool| {
+            let measured = 715_128_832_u64;
+            Ok((
+                Arc::new(Session {
+                    device,
+                    read_only_registration,
+                    live: Mutex::new(None),
+                }),
+                measured,
+                0,
+                measured,
+            ))
+        };
+
+        // Start two concurrent callers on GPU 0: first enters `WindowBegin(gpu0)` and suspends;
+        // second must wait on GPU 0's per-slot `changing` condvar and reuse the first's session.
+        let slot0_a = Arc::clone(&contexts.slots[0]);
+        let retains_a = Arc::clone(&gpu0_retains);
+        let t0a = std::thread::spawn(move || {
+            slot0_a.session_with(|| {
+                slot0_a.retain_with(|dev, ro| {
+                    retains_a.fetch_add(1, Ordering::AcqRel);
+                    make_dummy_session(dev, ro)
+                })
+            })
+        });
+
+        gpu0_began_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("GPU 0 did not reach WindowBegin");
+
+        let slot0_b = Arc::clone(&contexts.slots[0]);
+        let retains_b = Arc::clone(&gpu0_retains);
+        let t0b = std::thread::spawn(move || {
+            slot0_b.session_with(|| {
+                slot0_b.retain_with(|dev, ro| {
+                    retains_b.fetch_add(1, Ordering::AcqRel);
+                    make_dummy_session(dev, ro)
+                })
+            })
+        });
+
+        // While GPU 0 is suspended inside `WindowBegin`, GPU 1 must retain and settle its window
+        // immediately without blocking on GPU 0.
+        let slot1 = Arc::clone(&contexts.slots[1]);
+        let (gpu1_done_tx, gpu1_done_rx) = mpsc::sync_channel(1);
+        let t1 = std::thread::spawn(move || {
+            let res = slot1.session_with(|| slot1.retain_with(make_dummy_session));
+            let _ = gpu1_done_tx.send(res);
+        });
+
+        let session1 = gpu1_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("GPU 1 retain deadlocked behind GPU 0's held WindowBegin")
+            .expect("GPU 1 retain failed");
+        assert_eq!(session1.device, DeviceId(1));
+
+        let session0_a = t0a.join().unwrap().expect("GPU 0 caller A failed");
+        let session0_b = t0b.join().unwrap().expect("GPU 0 caller B failed");
+        t1.join().unwrap();
+
+        assert!(
+            Arc::ptr_eq(&session0_a, &session0_b),
+            "concurrent callers on the same GPU must share one single-flight session"
+        );
+        assert_eq!(
+            gpu0_retains.load(Ordering::Acquire),
+            1,
+            "same-GPU concurrent callers must invoke retain exactly once"
+        );
+
+        contexts.begin_shutdown();
+        drop(hold0);
+        drop(hold1);
+        drop(contexts);
+        let ended = responder.join().unwrap();
+        assert_eq!(
+            ended,
+            vec![(gpu1, 715_128_832), (gpu0, 715_128_832)],
+            "GPU 1 must complete WindowEnd before GPU 0 unblocks"
+        );
     }
 }

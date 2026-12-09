@@ -504,14 +504,10 @@ impl Drop for PinnedBuffer {
             if reclaim::discarding() {
                 return Ok(());
             }
-            // Defer `cuMemFreeHost` (`CU_MEMHOSTALLOC_PORTABLE`, which implicitly synchronizes
-            // across CUDA contexts inside `libcuda.so`) outside `HOST_PIN_DRIVER_LOCK` and
-            // `driver_gate` while any heavy GPU step is executing in this process.
-            crate::driver_gate::wait_heavy_step_idle(context.device());
-            if reclaim::discarding() {
-                return Ok(());
-            }
             let result = in_context(context.raw(), |driver| {
+                // `enter_host_pin_op_defer_heavy` defers `cuMemFreeHost` across active heavy GPU
+                // steps outside `HOST_PIN_DRIVER_LOCK` and `driver_gate` with one atomic
+                // `HeavyDeferBudget`.
                 let _op = enter_host_pin_op_defer_heavy("cuMemFreeHost");
                 // SAFETY: `pointer.0` is owned and freed once without stripping pointer provenance.
                 driver.check(
@@ -663,16 +659,11 @@ impl Drop for HostRegistration {
         if reclaim::discarding() {
             return;
         }
-        // Defer `cuMemHostUnregister` (`CU_MEMHOSTREGISTER_PORTABLE`, which holds `libcuda.so`
-        // context locks while implicitly synchronizing across devices) outside
-        // `HOST_PIN_DRIVER_LOCK` and `driver_gate` while any heavy GPU step is active in this
-        // process, re-checking atomically before committing `driver_gate` Side B.
-        crate::driver_gate::wait_heavy_step_idle(self.context.device());
-        if reclaim::discarding() {
-            return;
-        }
         let pointer = self.pointer.as_ptr();
         let _ = in_context(self.context.raw(), |driver| {
+            // `enter_host_pin_op_defer_heavy` defers `cuMemHostUnregister`
+            // (`CU_MEMHOSTREGISTER_PORTABLE`) across active process-wide heavy GPU steps outside
+            // `HOST_PIN_DRIVER_LOCK` and `driver_gate` with one atomic `HeavyDeferBudget`.
             let _op = enter_host_pin_op_defer_heavy("cuMemHostUnregister");
             // SAFETY: `pointer` was registered by this owner and is still mapped.
             driver.check(

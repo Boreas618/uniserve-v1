@@ -656,15 +656,31 @@ impl BackgroundLane {
 /// (covers 8+ local GPUs with overlapped prefills without heap allocation).
 const HEAVY_STEP_CREATOR_SLOTS: usize = 64;
 
-/// Bounded safety ceiling for one heavy-step deferral wait (including retries across leaf driver
-/// locks and `driver_gate`), covering multi-GPU `DP4`/`DEP4` 8K prefills (~114 ms) and 3-batch
-/// prefill bursts (~315 ms) while guaranteeing bounded forward progress under continuous PD
-/// prefill storms and never hanging `reclaim::flush()`.
+/// Passive wait window before a waiting background implicit-sync driver op escalates into the
+/// heavy-step drain barrier. Under light load or natural inter-prefill gaps, background ops slip
+/// into `active == 0` with zero impact on prefill workers; under continuous overlapped `2P2D`/`DP`
+/// prefill streams where `active` never naturally reaches zero, escalating after this window
+/// briefly pauses *new* heavy prefill launches (never decode steps) so in-flight prefills finish
+/// cleanly instead of forcing a timeout breakout into active 60–110 ms GPU steps.
+const HEAVY_STEP_PASSIVE_WAIT: Duration = Duration::from_millis(60);
+
+/// Bounded safety ceiling for one heavy-step deferral wait (passive wait + drain phase + retries
+/// across leaf driver locks and `driver_gate`), large enough to drain two back-to-back 111 ms 8K
+/// prefills cleanly to `active == 0` while guaranteeing bounded forward progress and never hanging
+/// `reclaim::flush()`.
 const HEAVY_STEP_WAIT_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Bounded safety ceiling for a foreground worker pausing a *new* heavy prefill launch at
+/// [`wait_heavy_step_drain`], covering the drain of up to two in-flight 111 ms prefills plus one
+/// 1–5 ms background driver op without ever stalling a prefill worker indefinitely.
+const HEAVY_DRAIN_PAUSE_TIMEOUT: Duration = Duration::from_millis(350);
 
 /// Process-wide heavy GPU step tracking state guarded by [`HeavyStepGate::state`].
 struct HeavyStepState {
     active: usize,
+    /// Number of background implicit-sync driver-op waiters currently requesting a brief drain of
+    /// in-flight heavy GPU steps before committing `driver_gate` Side B.
+    draining_waiters: usize,
     next_token: u64,
     /// Creator thread IDs of currently active heavy steps across the process, keyed by monotonic
     /// token, so a thread that created a [`HeavyStepGuard`] never self-blocks even if the guard is
@@ -676,6 +692,7 @@ impl HeavyStepState {
     const fn new() -> Self {
         Self {
             active: 0,
+            draining_waiters: 0,
             next_token: 1,
             creators: [None; HEAVY_STEP_CREATOR_SLOTS],
         }
@@ -727,6 +744,9 @@ struct HeavyStepGate {
     /// Lock-free mirror of `state.active` so fast paths take zero mutex locks when no heavy GPU
     /// step is active anywhere in the process.
     active_fast: AtomicUsize,
+    /// Lock-free mirror of `state.draining_waiters` so foreground workers launching heavy prefills
+    /// take a single atomic load when no background op is draining.
+    draining_fast: AtomicUsize,
     state: Mutex<HeavyStepState>,
     wake: Condvar,
 }
@@ -735,6 +755,7 @@ impl HeavyStepGate {
     const fn new() -> Self {
         Self {
             active_fast: AtomicUsize::new(0),
+            draining_fast: AtomicUsize::new(0),
             state: Mutex::new(HeavyStepState::new()),
             wake: Condvar::new(),
         }
@@ -776,18 +797,113 @@ impl HeavyStepGate {
         state.active > 0 && !state.has_creator(tid)
     }
 
-    /// Parks until all process-wide heavy GPU steps drain to zero, `deadline` expires, the caller
-    /// becomes a creator, or `reclaim::discarding()` activates.
+    /// Parks passively until all process-wide heavy GPU steps drain to zero, `deadline` expires,
+    /// the caller becomes a creator, or `reclaim::discarding()` activates (without arming drain).
+    #[cfg(test)]
     fn wait_idle_until(&self, deadline: Instant) {
+        let mut armed_drain = false;
+        self.wait_idle_budget(deadline, deadline, &mut armed_drain);
+    }
+
+    /// Parks until all process-wide heavy GPU steps drain to zero, `deadline` expires, the caller
+    /// becomes a creator, or `reclaim::discarding()` activates. Once `passive_deadline` passes
+    /// with `state.active > 0`, escalates by incrementing `draining_waiters` (recorded in
+    /// `*armed_drain`) so newly arriving heavy prefills pause outside `LaunchBarrier`/`driver_gate`
+    /// while in-flight heavy steps drain cleanly to zero.
+    ///
+    /// Keeps `*armed_drain == true` on return ONLY when `state.active == 0` was reached cleanly
+    /// without discard, so the caller retains drain protection across its brief handoff into
+    /// `driver_gate` Side B and releases it via [`Self::exit_drain`] when `HeavyDeferBudget` drops.
+    fn wait_idle_budget(
+        &self,
+        passive_deadline: Instant,
+        deadline: Instant,
+        armed_drain: &mut bool,
+    ) {
         if self.active_fast.load(Ordering::Acquire) == 0 {
             return;
         }
         let tid = std::thread::current().id();
         let mut state = crate::lock(&self.state);
         if state.active == 0 || state.has_creator(tid) {
+            if *armed_drain && state.active > 0 {
+                self.release_drain_locked(&mut state, armed_drain);
+            }
             return;
         }
         while state.active > 0 && !crate::reclaim::discarding() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            if !*armed_drain && now >= passive_deadline {
+                state.draining_waiters += 1;
+                self.draining_fast
+                    .store(state.draining_waiters, Ordering::Release);
+                *armed_drain = true;
+            }
+            let wait_until = if *armed_drain {
+                deadline
+            } else {
+                passive_deadline.min(deadline)
+            };
+            let Some(remaining) = wait_until.checked_duration_since(now) else {
+                continue;
+            };
+            if remaining.is_zero() {
+                continue;
+            }
+            let (next, result) = self
+                .wake
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if state.has_creator(tid) {
+                break;
+            }
+            if *armed_drain && result.timed_out() {
+                break;
+            }
+        }
+        if *armed_drain && (state.active > 0 || crate::reclaim::discarding()) {
+            self.release_drain_locked(&mut state, armed_drain);
+        }
+    }
+
+    fn release_drain_locked(&self, state: &mut HeavyStepState, armed_drain: &mut bool) {
+        if !*armed_drain {
+            return;
+        }
+        *armed_drain = false;
+        debug_assert!(state.draining_waiters > 0);
+        state.draining_waiters = state.draining_waiters.saturating_sub(1);
+        self.draining_fast
+            .store(state.draining_waiters, Ordering::Release);
+        if state.draining_waiters == 0 {
+            self.wake.notify_all();
+        }
+    }
+
+    fn exit_drain(&self) {
+        let mut state = crate::lock(&self.state);
+        debug_assert!(state.draining_waiters > 0);
+        state.draining_waiters = state.draining_waiters.saturating_sub(1);
+        self.draining_fast
+            .store(state.draining_waiters, Ordering::Release);
+        if state.draining_waiters == 0 {
+            self.wake.notify_all();
+        }
+    }
+
+    /// Pauses a worker about to launch a *new* heavy GPU step until all active drain waiters have
+    /// completed their handoff into `driver_gate` Side B, `deadline` expires, or
+    /// `reclaim::discarding()` activates.
+    fn wait_drain_until(&self, deadline: Instant) {
+        if self.draining_fast.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut state = crate::lock(&self.state);
+        while state.draining_waiters > 0 && !crate::reclaim::discarding() {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -799,7 +915,7 @@ impl HeavyStepGate {
                 .wait_timeout(state, remaining)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
-            if state.has_creator(tid) || result.timed_out() {
+            if result.timed_out() {
                 break;
             }
         }
@@ -985,14 +1101,23 @@ fn caller_defers_heavy_steps() -> bool {
 /// Bounded deferral budget shared across one background driver op's wait-and-retry loop so total
 /// heavy-step deferral never resets across retries and strictly terminates within
 /// [`HEAVY_STEP_WAIT_TIMEOUT`].
+///
+/// Escalates from passive waiting to an RAII heavy-step drain ticket once
+/// [`HEAVY_STEP_PASSIVE_WAIT`] elapses with heavy steps still continuously active, holding the
+/// drain ticket across the microsecond handoff into `driver_gate` Side B and releasing it on drop.
 pub(crate) struct HeavyDeferBudget {
+    passive_deadline: Instant,
     deadline: Instant,
+    armed_drain: bool,
 }
 
 impl HeavyDeferBudget {
     pub(crate) fn new() -> Self {
+        let now = Instant::now();
         Self {
-            deadline: Instant::now() + HEAVY_STEP_WAIT_TIMEOUT,
+            passive_deadline: now + HEAVY_STEP_PASSIVE_WAIT,
+            deadline: now + HEAVY_STEP_WAIT_TIMEOUT,
+            armed_drain: false,
         }
     }
 
@@ -1003,9 +1128,22 @@ impl HeavyDeferBudget {
 
     /// Parks outside all driver/serializer locks until process-wide heavy GPU steps drain to zero
     /// or this budget expires.
-    pub(crate) fn wait_idle(&self) {
+    pub(crate) fn wait_idle(&mut self) {
         if self.should_defer() {
-            HEAVY_STEP_GATE.wait_idle_until(self.deadline);
+            HEAVY_STEP_GATE.wait_idle_budget(
+                self.passive_deadline,
+                self.deadline,
+                &mut self.armed_drain,
+            );
+        }
+    }
+}
+
+impl Drop for HeavyDeferBudget {
+    fn drop(&mut self) {
+        if self.armed_drain {
+            self.armed_drain = false;
+            HEAVY_STEP_GATE.exit_drain();
         }
     }
 }
@@ -1023,10 +1161,26 @@ impl HeavyDeferBudget {
 /// Must be called outside `driver_gate` and leaf driver serializer locks so parked callers never
 /// block foreground collective submissions.
 pub fn wait_heavy_step_idle(_device: DeviceId) {
-    if !caller_defers_heavy_steps() {
+    let mut budget = HeavyDeferBudget::new();
+    budget.wait_idle();
+}
+
+/// Pauses a foreground worker BEFORE preparing or launching a *new* heavy GPU step when a
+/// background implicit-sync driver op has escalated past [`HEAVY_STEP_PASSIVE_WAIT`] into the
+/// heavy-step drain barrier.
+///
+/// Must be called strictly outside `LaunchBarrier`, `align_union_bucket`, `driver_gate`,
+/// `capture_plan_gate`, and leaf driver serializer locks, and ONLY for heavy GPU steps (never for
+/// decode steps). Fast path when no background op is draining is a single lock-free atomic load.
+pub fn wait_heavy_step_drain() {
+    if HEAVY_STEP_GATE.draining_fast.load(Ordering::Acquire) == 0 || crate::reclaim::discarding() {
         return;
     }
-    HEAVY_STEP_GATE.wait_idle_until(Instant::now() + HEAVY_STEP_WAIT_TIMEOUT);
+    let ts = LOCK_STATE.get();
+    if BG_DEPTH.get() > 0 || ts.capture_depth > 0 || ts.plan_depth > 0 || ts.driver_op_depth > 0 {
+        return;
+    }
+    HEAVY_STEP_GATE.wait_drain_until(Instant::now() + HEAVY_DRAIN_PAUSE_TIMEOUT);
 }
 
 /// RAII guard for the process-wide single-lane serving-priority background driver lane obtained
@@ -1391,7 +1545,7 @@ pub(crate) fn enter_serialized_defer_heavy(
     serializer: &'static Mutex<()>,
     tag: &'static str,
 ) -> impl Drop {
-    let budget = HeavyDeferBudget::new();
+    let mut budget = HeavyDeferBudget::new();
     loop {
         budget.wait_idle();
         let serial = crate::lock(serializer);
@@ -1414,7 +1568,7 @@ pub(crate) fn enter_background_serialized_defer_heavy(
     serializer: &'static Mutex<()>,
     tag: &'static str,
 ) -> impl Drop {
-    let budget = HeavyDeferBudget::new();
+    let mut budget = HeavyDeferBudget::new();
     loop {
         budget.wait_idle();
         let bg = enter_background(bg_tag);
@@ -1439,7 +1593,7 @@ pub(crate) fn enter_background_driver_op_defer_heavy(
     bg_tag: &'static str,
     tag: &'static str,
 ) -> impl Drop {
-    let budget = HeavyDeferBudget::new();
+    let mut budget = HeavyDeferBudget::new();
     loop {
         budget.wait_idle();
         let bg = enter_background(bg_tag);
@@ -1450,6 +1604,49 @@ pub(crate) fn enter_background_driver_op_defer_heavy(
             };
         }
         drop(bg);
+    }
+}
+
+/// RAII guard holding `driver_gate` Side A across one `GraphExec::launch` (`cuGraphLaunch`).
+///
+/// Ensures single-rank (`TP=1`, e.g. `2P2D` disaggregation) launches obey the exact same
+/// `driver_gate` mutual exclusion and ARM64 `HeavyStepGate` visibility handoff as multi-rank
+/// `LaunchBarrier` collective launches, while cleanly nesting inside an already-held
+/// `enter_collective_submit` on `TP > 1`.
+pub(crate) struct GraphLaunchGuard {
+    token: Option<u64>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for GraphLaunchGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            GATE.exit_a(Some(token));
+        }
+    }
+}
+
+/// Enters `driver_gate` Side A for a `GraphExec::launch` call unless the thread already holds
+/// `background_lane`, `driver_op`, or `capture` (in which case acquiring Side A would violate
+/// lock ordering and this returns a no-op guard).
+#[track_caller]
+pub(crate) fn enter_graph_launch() -> GraphLaunchGuard {
+    let ts = LOCK_STATE.get();
+    if BG_DEPTH.get() > 0 || ts.driver_op_depth > 0 || ts.in_capture() {
+        return GraphLaunchGuard {
+            token: None,
+            _not_send: PhantomData,
+        };
+    }
+    let token = GATE.enter_a_with(
+        "graph_launch",
+        Location::caller(),
+        None,
+        driver_gate_wait_threshold_us(),
+    );
+    GraphLaunchGuard {
+        token: Some(token),
+        _not_send: PhantomData,
     }
 }
 
@@ -2622,17 +2819,27 @@ mod tests {
             }));
         }
 
-        // Foreground worker thread submitting collectives, nested foreground refresh, and
-        // launch-armed heavy steps handed off to the lander thread.
-        for _ in 0..80 {
+        // Foreground worker threads submitting both multi-rank collectives (`enter_collective_submit`
+        // + nested `enter_graph_launch`) and single-rank `TP=1` graph launches (`enter_graph_launch`
+        // alone), plus `wait_heavy_step_drain` before each heavy step, handing off to the lander.
+        for step in 0..80_u32 {
             let _fg = super::enter_foreground_serving();
+            super::wait_heavy_step_drain();
             super::wait_heavy_step_idle(dev);
             let handle = super::HeavyStepHandle::new(dev);
             let _scope = handle.arm_on_launch();
-            super::enter_collective_submit();
-            super::arm_pending_heavy_step();
-            thread::yield_now();
-            super::exit_collective_submit();
+            if step.is_multiple_of(2) {
+                super::enter_collective_submit();
+                let _launch = super::enter_graph_launch();
+                super::arm_pending_heavy_step();
+                thread::yield_now();
+                drop(_launch);
+                super::exit_collective_submit();
+            } else {
+                let _launch = super::enter_graph_launch();
+                super::arm_pending_heavy_step();
+                thread::yield_now();
+            }
             lander_tx.send(handle).unwrap();
         }
 
@@ -2646,5 +2853,191 @@ mod tests {
             super::HEAVY_STEP_GATE.active_fast.load(Ordering::Acquire),
             0
         );
+        assert_eq!(
+            super::HEAVY_STEP_GATE.draining_fast.load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn graph_launch_guard_excludes_side_b_and_closes_tp1_heavy_step_toctou() {
+        let _test_guard = crate::lock(&GLOBAL_HEAVY_TEST_LOCK);
+        static TP1_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        // 1. Single-rank (`TP=1`) `enter_graph_launch` holds `driver_gate` Side A across
+        //    `arm_pending_heavy_step()`, excluding concurrent Side-B entry and forcing Side-B
+        //    waiters waking on guard drop to observe the armed `HeavyStepHandle` without TOCTOU.
+        let launch_guard = super::enter_graph_launch();
+        assert!(
+            launch_guard.token.is_some(),
+            "single-rank graph launch must acquire driver_gate Side A"
+        );
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let acquired = Arc::new(AtomicBool::new(false));
+        let acquired_bg = Arc::clone(&acquired);
+        let bg = thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            let _op = super::enter_serialized_defer_heavy(&TP1_SERIAL, "test_tp1_toctou");
+            acquired_bg.store(true, Ordering::Release);
+        });
+        entered_rx.recv().unwrap();
+
+        while TP1_SERIAL.try_lock().is_ok() {
+            thread::yield_now();
+        }
+
+        let handle = super::HeavyStepHandle::new(crate::DeviceId(0));
+        let scope = handle.arm_on_launch();
+        super::arm_pending_heavy_step();
+        drop(scope);
+        drop(launch_guard);
+
+        let drop_wait = Instant::now();
+        loop {
+            if let Ok(guard) = TP1_SERIAL.try_lock() {
+                drop(guard);
+                break;
+            }
+            assert!(
+                drop_wait.elapsed() < Duration::from_millis(200),
+                "Side-B waiter did not drop serializer after TP=1 graph launch armed heavy step"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            !acquired.load(Ordering::Acquire),
+            "Side-B op committed into an active TP=1 heavy step"
+        );
+
+        let release_handle = handle.clone();
+        let lander = thread::spawn(move || release_handle.release());
+        lander.join().unwrap();
+        bg.join().unwrap();
+        assert!(acquired.load(Ordering::Acquire));
+
+        // 2. Nesting inside `enter_collective_submit` (`TP > 1`) succeeds without blocking, and
+        //    calling while already holding `driver_op` or `background_lane` returns a no-op guard.
+        super::enter_collective_submit();
+        let nested = super::enter_graph_launch();
+        assert!(nested.token.is_some());
+        drop(nested);
+        super::exit_collective_submit();
+
+        {
+            let _op = super::enter_driver_op("test_nested_graph_launch");
+            assert!(super::enter_graph_launch().token.is_none());
+        }
+        {
+            let _bg = super::enter_background("test_bg_graph_launch");
+            assert!(super::enter_graph_launch().token.is_none());
+        }
+    }
+
+    #[test]
+    fn heavy_step_drain_quiesces_sustained_2p2d_prefills_without_timeout_breakout() {
+        let gate = Arc::new(super::HeavyStepGate::new());
+
+        // Simulate two dedicated `2P2D` prefill GPUs already running overlapped prefills.
+        let tok_p0 = gate.enter();
+        let tok_p1 = gate.enter();
+
+        // Background op escalates immediately (`passive_deadline == now`) into the drain barrier.
+        let gate_bg = Arc::clone(&gate);
+        let (handed_off_tx, handed_off_rx) = std::sync::mpsc::channel::<(usize, usize)>();
+        let (release_drain_tx, release_drain_rx) = std::sync::mpsc::channel::<()>();
+        let bg = thread::spawn(move || {
+            let now = Instant::now();
+            let mut armed_drain = false;
+            gate_bg.wait_idle_budget(now, now + Duration::from_secs(5), &mut armed_drain);
+            assert!(
+                armed_drain,
+                "clean drain to active == 0 must retain drain across Side-B handoff"
+            );
+            let active_seen = gate_bg.active_fast.load(Ordering::Acquire);
+            let draining_seen = gate_bg.draining_fast.load(Ordering::Acquire);
+            handed_off_tx.send((active_seen, draining_seen)).unwrap();
+            release_drain_rx.recv().unwrap();
+            gate_bg.exit_drain();
+        });
+
+        while gate.draining_fast.load(Ordering::Acquire) == 0 {
+            thread::yield_now();
+        }
+
+        // A *new* heavy prefill arriving while draining must pause outside `driver_gate` until
+        // the background op finishes its Side-B handoff and drops its drain ticket.
+        let gate_next = Arc::clone(&gate);
+        let (next_started_tx, next_started_rx) = std::sync::mpsc::channel::<()>();
+        let next_resumed = Arc::new(AtomicBool::new(false));
+        let next_resumed_worker = Arc::clone(&next_resumed);
+        let next_prefill = thread::spawn(move || {
+            next_started_tx.send(()).unwrap();
+            gate_next.wait_drain_until(Instant::now() + Duration::from_secs(5));
+            next_resumed_worker.store(true, Ordering::Release);
+        });
+        next_started_rx.recv().unwrap();
+        for _ in 0..64 {
+            thread::yield_now();
+        }
+        assert!(
+            !next_resumed.load(Ordering::Acquire),
+            "new heavy prefill must pause while background drain is active"
+        );
+
+        // In-flight prefills finish on their lander threads (`2 -> 1 -> 0`): `bg` wakes only at 0.
+        gate.exit(tok_p0);
+        for _ in 0..32 {
+            thread::yield_now();
+        }
+        assert!(
+            handed_off_rx.try_recv().is_err(),
+            "draining background op must not wake while P1 prefill is still active"
+        );
+        gate.exit(tok_p1);
+
+        let (active_seen, draining_seen) = handed_off_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("draining background op did not wake once in-flight prefills finished");
+        assert_eq!(
+            active_seen, 0,
+            "background op must reach Side B with zero active heavy steps"
+        );
+        assert_eq!(draining_seen, 1);
+        assert!(
+            !next_resumed.load(Ordering::Acquire),
+            "new heavy prefill must stay paused until background op drops its drain ticket"
+        );
+
+        // Releasing the drain ticket immediately resumes the paused heavy prefill worker.
+        let resume_at = Instant::now();
+        release_drain_tx.send(()).unwrap();
+        bg.join().unwrap();
+        next_prefill.join().unwrap();
+        assert!(next_resumed.load(Ordering::Acquire));
+        assert!(
+            resume_at.elapsed() < Duration::from_millis(200),
+            "paused heavy prefill did not resume promptly after drain release"
+        );
+        assert_eq!(gate.active_fast.load(Ordering::Acquire), 0);
+        assert_eq!(gate.draining_fast.load(Ordering::Acquire), 0);
+
+        // Timeout cleanup: if a heavy step exceeds `deadline`, `wait_idle_budget` releases its
+        // drain ticket immediately so `draining_fast` never leaks.
+        let tok_stuck = gate.enter();
+        let gate_timeout = Arc::clone(&gate);
+        let timeout_waiter = thread::spawn(move || {
+            let now = Instant::now();
+            let mut armed_drain = false;
+            gate_timeout.wait_idle_budget(now, now + Duration::from_millis(20), &mut armed_drain);
+            assert!(
+                !armed_drain,
+                "timed-out wait_idle_budget must release armed_drain before returning"
+            );
+        });
+        timeout_waiter.join().unwrap();
+        assert_eq!(gate.draining_fast.load(Ordering::Acquire), 0);
+        gate.exit(tok_stuck);
+        assert_eq!(gate.active_fast.load(Ordering::Acquire), 0);
     }
 }
