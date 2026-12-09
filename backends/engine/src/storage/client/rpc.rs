@@ -193,6 +193,13 @@ impl StorageClient {
             .map_err(|error| storage_error(what, error))
     }
 
+    /// Ends this rank's retention of `keys` at `at` (every location when empty) without disturbing
+    /// other tensors retained by the same `(scope, epoch)`.
+    pub(crate) fn unretain(&self, what: &str, keys: Vec<Key>, at: Vec<Location>) -> Result<u64> {
+        self.unretain_raw(keys, at)
+            .map_err(|error| storage_error(what, error))
+    }
+
     pub(super) fn retain_raw(&self, keys: Vec<Key>, at: Vec<Location>) -> storage::Result<u64> {
         match self
             .inner

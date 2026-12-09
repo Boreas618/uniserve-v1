@@ -1457,6 +1457,132 @@ fn same_logits_epoch_chain_preserves_each_epochs_reference_after_retirement() {
 }
 
 #[test]
+fn multi_replica_same_and_cross_epoch_reads_preserve_published_reference() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::numeric_gate::CalibrationBaseline;
+    use super::published::Publisher;
+    use super::replay::SuiteOutputs;
+
+    let server = StorageServer::start();
+    let mut daemon = storage::ClaimClient::connect(&server.socket, DEPLOYMENT).unwrap();
+    let scopes = vec![storage::Scope {
+        deployment: DEPLOYMENT.into(),
+        group: proto::SANITIZER_BASELINE_GROUP.into(),
+        rank: 0,
+    }];
+    let launch = |epoch: u64, claim: storage::Claim| StorageLaunch {
+        socket: server.socket.to_string_lossy().into_owned(),
+        deployment: DEPLOYMENT.into(),
+        claim: claim.0,
+        tcp: None,
+        peers: Vec::new(),
+        epoch,
+        standby: false,
+        standby_storage: StandbyStorage::default(),
+    };
+    let batch = sample_multi_row_batch(200, 4);
+    let identity = Identity {
+        checkpoint: "/checkpoints/model".into(),
+        format: "auto:BFloat16".into(),
+        batch_digest: [9; 32],
+        layout: "Model [model tp2 pp1 Local None]".into(),
+    };
+    let calibration = CalibrationBaseline {
+        eps_nat_max: 0.004,
+        eps_nat_mean: 0.001,
+        rows: 136,
+        non_finite_rows: 0,
+    };
+    let suite = SuiteOutputs {
+        steps: vec![StepOutputs {
+            rows: 2,
+            chosen: vec![4, 5],
+            logits: vec![1.0, 2.0, 0.5, -1.0, 0.25, 3.0, -0.5, 0.0],
+            futures: Vec::new(),
+            lengths: Vec::new(),
+            scored: true,
+        }],
+    };
+
+    // Epoch 1 on a multi-replica host (`DP4xTP2` / `DP8`): sibling replica A publishes epoch 1's
+    // reference, then sibling replica B (fresh `Publisher`) reads epoch 1 to dedup calibration and
+    // publication. Reading the same epoch must NOT wipe replica A's retained reference.
+    let c1 = daemon
+        .claim(Claimant::Head, 1, scopes.clone(), Vec::new())
+        .unwrap();
+    let mut p1_a = Publisher::new(launch(1, c1), 0);
+    p1_a.publish(&identity, &batch, &suite, &calibration)
+        .unwrap();
+    drop(p1_a);
+    let mut p1_b = Publisher::new(launch(1, c1), 0);
+    let dedup = p1_b
+        .read(1)
+        .unwrap()
+        .expect("sibling replica B sees epoch 1's reference published by replica A");
+    assert_eq!(dedup.identity, identity);
+    assert_eq!(dedup.calibration, calibration);
+    drop(p1_b);
+    daemon.publish(vec![1]).unwrap();
+
+    // Epoch 2 (`DP4xTEP2`): replica A reads epoch 1 and publishes epoch 2; THEN replica B (fresh
+    // `Publisher` that has not published yet) reads predecessor epoch 1. Replica B's cross-epoch
+    // `unretain` must drop ONLY epoch 1's borrowed key without wiping replica A's epoch 2
+    // reference, and a same-epoch `verify` read on epoch 2 must preserve epoch 2 as well.
+    let c2 = daemon
+        .claim(Claimant::Head, 2, scopes.clone(), Vec::new())
+        .unwrap();
+    let mut p2_a = Publisher::new(launch(2, c2), 0);
+    let e1_from_a = p2_a
+        .read(1)
+        .unwrap()
+        .expect("epoch 2 replica A must still see epoch 1 after epoch 1 replica B read it");
+    assert_eq!(e1_from_a.batch.seq, batch.seq);
+    let identity_e2 = Identity {
+        layout: "Model [model tp2 pp1 Local None]; ep=group".into(),
+        ..identity.clone()
+    };
+    p2_a.publish(&identity_e2, &batch, &suite, &calibration)
+        .unwrap();
+    drop(p2_a);
+
+    let mut p2_b = Publisher::new(launch(2, c2), 0);
+    let e1_from_b = p2_b
+        .read(1)
+        .unwrap()
+        .expect("epoch 2 replica B reads epoch 1 after replica A published epoch 2");
+    assert_eq!(e1_from_b.batch.seq, batch.seq);
+    let e2_verify_read = p2_b
+        .read(2)
+        .unwrap()
+        .expect("same-epoch verify read must see replica A's epoch 2 reference");
+    assert_eq!(e2_verify_read.identity, identity_e2);
+    drop(p2_b);
+
+    daemon.publish(vec![2]).unwrap();
+    let _ = daemon
+        .claim(Claimant::Head, 2, scopes.clone(), vec![1])
+        .unwrap();
+
+    // Epoch 3 must still read epoch 2's reference, while retired epoch 1's reference must be
+    // cleanly released (not pinned by epoch 2's cross-epoch read).
+    let c3 = daemon.claim(Claimant::Head, 3, scopes, Vec::new()).unwrap();
+    let mut p3 = Publisher::new(launch(3, c3), 0);
+    assert!(
+        p3.read(1).unwrap().is_none(),
+        "retired epoch 1 reference must not remain pinned by epoch 2"
+    );
+    let read_e2 = p3
+        .read(2)
+        .unwrap()
+        .expect("epoch 2 reference must survive sibling cross-epoch and same-epoch reads");
+    assert_eq!(read_e2.identity, identity_e2);
+    assert_eq!(read_e2.calibration, calibration);
+    assert_eq!(read_e2.outputs.steps[0].logits, suite.steps[0].logits);
+}
+
+#[test]
 fn needs_forced_rerun_skips_second_pass_only_when_feeding_steps_match() {
     use super::replay::SuiteOutputs;
     use super::worker::needs_forced_rerun;
