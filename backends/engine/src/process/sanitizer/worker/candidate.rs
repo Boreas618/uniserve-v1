@@ -741,6 +741,7 @@ fn compare_rank_offline(
                 earlier.label
             ));
             let bucket = &plan.buckets[earlier.bucket];
+            rank.runner.prepare_shadow_exchange(bucket)?;
             let graphs = Forward::graphs(&rank.runner);
             graphs.run_shadow_eager(
                 &rank.runner,
@@ -754,6 +755,9 @@ fn compare_rank_offline(
             )?;
         }
 
+        let target = &plan.steps[step];
+        let bucket = &plan.buckets[target.bucket];
+        rank.runner.prepare_shadow_exchange(bucket)?;
         let runner = match candidate.replacement.as_mut() {
             Some((model, runner, region, _)) => {
                 if let Some((region, _)) = region {
@@ -764,7 +768,6 @@ fn compare_rank_offline(
             }
             None => &mut rank.runner,
         };
-        let target = &plan.steps[step];
         if !target.force_before.is_empty() {
             let updates: Vec<(u32, &[u32])> = target
                 .force_before
@@ -773,7 +776,6 @@ fn compare_rank_offline(
                 .collect();
             runner.set_probe_futures_batch(&updates)?;
         }
-        let bucket = &plan.buckets[target.bucket];
         rank.watch
             .step(format!("diagnostic step {step} ({})", target.label));
         let graphs = Forward::graphs(runner);

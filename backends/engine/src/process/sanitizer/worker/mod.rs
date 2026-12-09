@@ -142,10 +142,14 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
             return Err(anyhow!(failure.reason));
         }
     };
-    engine.send(&SanitizerFrame::Loaded {
+    if let Err(error) = engine.send(&SanitizerFrame::Loaded {
         init_ms: began.elapsed().as_millis() as u64,
         ranks,
-    })?;
+    }) {
+        session.teardown(false);
+        let _ = std::io::stderr().flush();
+        return Err(error);
+    }
 
     // `Session::load` already executed pinned Gen 0 `golden_full` with `PoisonPool` verification
     // and exact NVML enforcement; matched-sample `B/2 + B/2` self-calibration runs lazily only
@@ -155,9 +159,13 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
         let _ = std::io::stderr().flush();
         return Err(anyhow!(failure.reason));
     }
-    engine.send(&SanitizerFrame::Ready {
+    if let Err(error) = engine.send(&SanitizerFrame::Ready {
         suite_ms: session.golden_full_elapsed.as_millis() as u64,
-    })?;
+    }) {
+        session.teardown(false);
+        let _ = std::io::stderr().flush();
+        return Err(error);
+    }
 
     loop {
         let request = match engine.recv() {
@@ -247,7 +255,11 @@ pub(crate) fn run_sanitizer_worker(spec: RawFd, ipc: Option<RawFd>) -> Result<()
         };
         match outcome {
             Ok(frame) => {
-                engine.send(&frame)?;
+                if let Err(error) = engine.send(&frame) {
+                    session.teardown(false);
+                    let _ = std::io::stderr().flush();
+                    return Err(error);
+                }
             }
             Err(failure) if failure.agreed && !peers.speaks() => {}
             Err(failure) => {
