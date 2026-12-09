@@ -1643,99 +1643,131 @@ fn load_rank(
 
     let module_keys = crate::modules::kernels::module_keys(&keys)?;
     let compile_began = std::time::Instant::now();
-    let (prepared_modules, compile_ms, store) = std::thread::scope(|scope| -> Result<_> {
-        let compile_thread = match (compiler, !module_keys.is_empty()) {
-            (Some(compiler), true) => {
-                let rank_num = model_runner.rank();
-                let module_keys_ref = &module_keys;
-                let compile_ctx = crate::process::control::host::SlotContext::current();
-                Some(
-                    std::thread::Builder::new()
-                        .name(format!("rank-compile-{rank_num}"))
-                        .spawn_scoped(scope, move || {
-                            builder::child::lower_thread_priority();
-                            let _ctx = compile_ctx.enter();
-                            let staged = compiler
-                                .prepare_load(device, module_keys_ref)
-                                .context("staging the rank's kernels")?;
-                            Ok::<_, anyhow::Error>((
-                                staged,
-                                compile_began.elapsed().as_millis() as u64,
-                            ))
-                        })
-                        .context("starting the rank's kernel compile thread")?,
-                )
-            }
-            _ => None,
-        };
-
-        // Step 10: the weights, retained at the Storage Server and mapped on the device.
-        let derive_result = (|| -> Result<_> {
-            let mut store = WeightStore::new(Arc::clone(&client), device)?;
-            if let Some(converter) = converter {
-                store = store.with_converter(converter);
-            }
-            let store = Arc::new(store);
-            // A rank whose blocks keep their weights in host storage holds its layer stack's
-            // matrices there, as the meta load places them, before the load reads any
-            // (`memory::offload`).
-            let loads = planned.into_loads();
-            if let Some(scope) = model_runner.offloaded()? {
-                store
-                    .offload(&loads, &scope)
-                    .context("placing the layer stack's weights in host storage")?;
-            }
-            // The device's and the ledger's statement of the GPU before derivation: what the load
-            // takes beside the ledger shows as `outside` growing.
-            let (free, ledger, outside) = device_memory(&client, device)?;
-            // The weights another epoch retains on this host's GPUs or on peer hosts
-            // (`weight_peers`) are derived on this rank's GPU from their copies, by the copy
-            // manifest the host's ranks compute together, before the load maps them; the rest it
-            // reads.
-            let derived = crate::storage::derive::derive(
-                store.as_ref(),
-                &loads,
-                &model_runner.launch.weight_peers,
-                host_share,
-            )
-            .context("deriving the rank's weights from another epoch's copies")?;
-            if derived.mapped + derived.derived > 0 {
-                let (free_after, ledger_after, outside_after) = device_memory(&client, device)?;
-                tracing::info!(
-                    rank = model_runner.rank(),
-                    device = %device,
-                    mapped = derived.mapped,
-                    derived = derived.derived,
-                    derived_bytes = derived.bytes,
-                    loaded = derived.loaded,
-                    free_before = free,
-                    ledger_before = ledger,
-                    outside_before = outside,
-                    free_after,
-                    ledger_after,
-                    outside_after,
-                    "the rank's weights from another epoch's copies"
-                );
-            }
-            Ok(store)
-        })();
-
-        let compiled = compile_thread.map(|handle| {
-            handle
+    // Run weight derivation concurrently with kernel staging (`compiler.prepare_load`). When
+    // `compiler` is the process-global `'static` compiler (all serving/sanitizer launches), spawn
+    // an unscoped thread so any early derivation failure (such as an invalid copy manifest or
+    // quota refusal) returns and reports `Fault(Start)` to the daemon immediately instead of
+    // blocking up to ~45 s waiting for `compile_thread.join()` while sibling engines trigger
+    // `SwitchReclaim`.
+    let static_compiler = compiler.and_then(|c| {
+        crate::modules::kernels::compiler().filter(|global| std::ptr::eq(c, *global))
+    });
+    let run_derive = || -> Result<_> {
+        let mut store = WeightStore::new(Arc::clone(&client), device)?;
+        if let Some(converter) = converter {
+            store = store.with_converter(converter);
+        }
+        let store = Arc::new(store);
+        // A rank whose blocks keep their weights in host storage holds its layer stack's
+        // matrices there, as the meta load places them, before the load reads any
+        // (`memory::offload`).
+        let loads = planned.into_loads();
+        if let Some(scope) = model_runner.offloaded()? {
+            store
+                .offload(&loads, &scope)
+                .context("placing the layer stack's weights in host storage")?;
+        }
+        // The device's and the ledger's statement of the GPU before derivation: what the load
+        // takes beside the ledger shows as `outside` growing.
+        let (free, ledger, outside) = device_memory(&client, device)?;
+        // The weights another epoch retains on this host's GPUs or on peer hosts
+        // (`weight_peers`) are derived on this rank's GPU from their copies, by the copy
+        // manifest the host's ranks compute together, before the load maps them; the rest it
+        // reads.
+        let derived = crate::storage::derive::derive(
+            store.as_ref(),
+            &loads,
+            &model_runner.launch.weight_peers,
+            host_share,
+        )
+        .context("deriving the rank's weights from another epoch's copies")?;
+        if derived.mapped + derived.derived > 0 {
+            let (free_after, ledger_after, outside_after) = device_memory(&client, device)?;
+            tracing::info!(
+                rank = model_runner.rank(),
+                device = %device,
+                mapped = derived.mapped,
+                derived = derived.derived,
+                derived_bytes = derived.bytes,
+                loaded = derived.loaded,
+                free_before = free,
+                ledger_before = ledger,
+                outside_before = outside,
+                free_after,
+                ledger_after,
+                outside_after,
+                "the rank's weights from another epoch's copies"
+            );
+        }
+        Ok(store)
+    };
+    let (prepared_modules, compile_ms, store) = match (static_compiler, !module_keys.is_empty()) {
+        (Some(global_compiler), true) => {
+            let rank_num = model_runner.rank();
+            let compile_ctx = crate::process::control::host::SlotContext::current();
+            let compile_thread = std::thread::Builder::new()
+                .name(format!("rank-compile-{rank_num}"))
+                .spawn(move || {
+                    builder::child::lower_thread_priority();
+                    let _ctx = compile_ctx.enter();
+                    let staged = global_compiler
+                        .prepare_load(device, &module_keys)
+                        .context("staging the rank's kernels")?;
+                    Ok::<_, anyhow::Error>((staged, compile_began.elapsed().as_millis() as u64))
+                })
+                .context("starting the rank's kernel compile thread")?;
+            // Fail fast on derivation errors: dropping `compile_thread` detaches the background
+            // stage thread instead of holding `Fault(Start)` silent for tens of seconds.
+            let store = run_derive()?;
+            let (prepared, ms) = compile_thread
                 .join()
-                .map_err(|_| anyhow::anyhow!("the rank's kernel compile thread panicked"))
-                .and_then(|res| res)
-        });
-        let store = derive_result?;
-        let (prepared, compile_ms) = match compiled {
-            Some(res) => {
-                let (prepared, ms) = res?;
-                (Some(prepared), ms)
-            }
-            None => (None, 0),
-        };
-        Ok((prepared, compile_ms, store))
-    })?;
+                .map_err(|_| anyhow::anyhow!("the rank's kernel compile thread panicked"))??;
+            (Some(prepared), ms, store)
+        }
+        _ => std::thread::scope(|scope| -> Result<_> {
+            let compile_thread = match (compiler, !module_keys.is_empty()) {
+                (Some(compiler), true) => {
+                    let rank_num = model_runner.rank();
+                    let module_keys_ref = &module_keys;
+                    let compile_ctx = crate::process::control::host::SlotContext::current();
+                    Some(
+                        std::thread::Builder::new()
+                            .name(format!("rank-compile-{rank_num}"))
+                            .spawn_scoped(scope, move || {
+                                builder::child::lower_thread_priority();
+                                let _ctx = compile_ctx.enter();
+                                let staged = compiler
+                                    .prepare_load(device, module_keys_ref)
+                                    .context("staging the rank's kernels")?;
+                                Ok::<_, anyhow::Error>((
+                                    staged,
+                                    compile_began.elapsed().as_millis() as u64,
+                                ))
+                            })
+                            .context("starting the rank's kernel compile thread")?,
+                    )
+                }
+                _ => None,
+            };
+
+            let derive_result = run_derive();
+            let compiled = compile_thread.map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("the rank's kernel compile thread panicked"))
+                    .and_then(|res| res)
+            });
+            let store = derive_result?;
+            let (prepared, compile_ms) = match compiled {
+                Some(res) => {
+                    let (prepared, ms) = res?;
+                    (Some(prepared), ms)
+                }
+                None => (None, 0),
+            };
+            Ok((prepared, compile_ms, store))
+        })?,
+    };
 
     let load_began = std::time::Instant::now();
     let modules = match (compiler, prepared_modules) {

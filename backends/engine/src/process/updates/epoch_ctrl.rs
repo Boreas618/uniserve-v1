@@ -810,6 +810,20 @@ impl MainProcess {
             self.storage.grow = true;
             return;
         }
+        // `Command::Grow` arrives when a failed target epoch rolls back or a predecessor retires
+        // and the serving epoch reclaims full GPU headroom. Cancel any active/queued SwitchReclaim
+        // immediately on the control thread and lift scheduler bounds so an in-flight `reclaim_gpu`
+        // aborts before attaching temporary host storage, offloading, or blocking Pass 2 — and so
+        // `GrowRoundJob` sees `active_gpus` empty and detaches any temporary switch host regions.
+        if lock(&self.storage.switch_host).clear_all_pending()
+            && let Some(engine) = self.engine.as_ref()
+        {
+            for scheduler in &engine.schedulers.threads {
+                let _ = scheduler
+                    .inbox
+                    .send(crate::scheduler::Message::LiftBound(None));
+            }
+        }
         if self.storage.grow_in_flight {
             self.storage.grow_retrigger.store(true, Ordering::Release);
             return;

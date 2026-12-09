@@ -105,10 +105,15 @@ fn modules_alone(
     let kernels = |config: &EngineConfig| {
         (
             config.builtins.kernels.clone(),
+            // Treat a root package with zero kernel sources identically to `package = None` so
+            // switching between a host-only package (e.g., a custom PD schedule) and the built-in
+            // schedule stays on the `Effect::Program` fast path instead of escalating to a full
+            // generation + sanitizer update.
             config
                 .package
                 .as_ref()
-                .map(|package| package.kernels.clone()),
+                .map(|package| package.kernels.clone())
+                .filter(|kernels| !kernels.is_empty()),
         )
     };
     let graphs = |config: &EngineConfig| {

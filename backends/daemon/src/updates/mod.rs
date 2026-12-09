@@ -187,6 +187,9 @@ pub(crate) struct Updater {
     /// Woken whenever an epoch update asks a serving world to hold or release its sanitizer
     /// ([`Self::hold_sanitizers`]).
     hold_sanitizer: tokio::sync::Notify,
+    /// Optional observation recorder used to mark stale package/probe gauges (such as
+    /// `prefill_groups`) when a program/generation/epoch switch replaces the active schedule.
+    recorder: Option<crate::observation::record::Recorder>,
     trace: OnceLock<Arc<trace::Trace>>,
 }
 
@@ -312,6 +315,7 @@ struct Driven {
     restart: bool,
     revocation: bool,
     hold_sanitizer: bool,
+    expire_probed_gauges: bool,
 }
 
 impl State {
@@ -404,8 +408,16 @@ impl Updater {
             restart: tokio::sync::Notify::new(),
             revocation: tokio::sync::Notify::new(),
             hold_sanitizer: tokio::sync::Notify::new(),
+            recorder: None,
             trace: OnceLock::new(),
         }
+    }
+
+    /// Attaches the deployment's observation recorder so module/schedule switches mark stale
+    /// probed gauges immediately in `/metrics`.
+    pub(crate) fn with_recorder(mut self, recorder: crate::observation::record::Recorder) -> Self {
+        self.recorder = Some(recorder);
+        self
     }
 
     /// Builds the leader's updater, shared epoch table, and service wake channel from `daemon`;
@@ -417,9 +429,29 @@ impl Updater {
     ) -> Option<(Arc<Self>, Arc<Epochs>, std::sync::mpsc::Receiver<()>)> {
         let (link, awake, table) = daemon.take_leader_handles()?;
         let epochs = Arc::new(Epochs::new(table));
-        let processes = Processes::new(Arc::clone(&epochs), deployment, link, recorder);
-        let updater = Arc::new(Self::new(Arc::clone(&epochs), processes));
+        let processes = Processes::new(Arc::clone(&epochs), deployment, link, recorder.clone());
+        let updater = Arc::new(Self::new(Arc::clone(&epochs), processes).with_recorder(recorder));
         Some((updater, epochs, awake))
+    }
+
+    /// Marks stale every gauge metric previously emitted by packages/probes so switching off a
+    /// schedule (for example `pd_schedule` → built-in `Arrival`) immediately clears its gauges
+    /// (such as `prefill_groups`) from `/metrics`, while preserving counters, histograms, and any
+    /// fresh gauge readings emitted by the newly installed schedule after the switch.
+    fn expire_probed_gauges(&self) {
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
+        let store = recorder.store();
+        let stats = store.stats();
+        let before = store.now() + Duration::from_nanos(1);
+        for name in recorder.probed() {
+            if stats.series(&name).window(Duration::ZERO).instrument()
+                == Some(crate::observation::Instrument::Gauge)
+            {
+                store.mark_stale(&name, before, |_| true);
+            }
+        }
     }
 
     fn now_ns(&self) -> u64 {
@@ -645,6 +677,7 @@ impl Updater {
                 {
                     self.epochs.switched(id, target_engine);
                 }
+                driven.expire_probed_gauges = true;
             }
             core::Output::EpochCommitted { epoch } => {
                 if let Some(id) = self.epochs.recorded(epoch) {
@@ -655,6 +688,7 @@ impl Updater {
                 if let Some(id) = self.epochs.recorded(epoch) {
                     self.epochs.rolled_back(id);
                 }
+                driven.expire_probed_gauges = true;
             }
             core::Output::EpochRecorded {
                 epoch,
@@ -854,6 +888,9 @@ impl Updater {
         }
         if driven.hold_sanitizer {
             self.hold_sanitizer.notify_one();
+        }
+        if driven.expire_probed_gauges {
+            self.expire_probed_gauges();
         }
         if let Some((number, report)) = driven.ended {
             for (_, phase) in driven.entered {
