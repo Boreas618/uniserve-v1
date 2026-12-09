@@ -198,25 +198,29 @@ pub(crate) fn profile(
         crate::runner::Forward::graphs(instance).set_defer_profile_symmetric(true);
     }
 
+    let slot_ctx = crate::process::control::host::SlotContext::current();
     let found = std::thread::scope(
         |scope| -> Result<Vec<(Profiles, Vec<ops::collective::DeferredSymmetric>)>> {
             let mut threads = Vec::with_capacity(beside.len());
             for (index, instance) in beside.into_iter().enumerate() {
                 let share = share(index + 1);
                 let thread =
-                    std::thread::Builder::new()
-                        .name(format!("rank-profile-{}", index + 1))
-                        .spawn_scoped(scope, move || {
-                            let graphs = crate::runner::Forward::graphs(&instance);
-                            graphs.profile_buckets(&instance, &share)?;
-                            Ok::<
-                                (Profiles, Vec<ops::collective::DeferredSymmetric>),
-                                crate::error::Error,
-                            >((
-                                graphs.profiles(),
-                                graphs.take_deferred_profile_symmetric(),
-                            ))
-                        })
+                    slot_ctx
+                        .spawn_scoped_named(
+                            scope,
+                            format!("rank-profile-{}", index + 1),
+                            move || {
+                                let graphs = crate::runner::Forward::graphs(&instance);
+                                graphs.profile_buckets(&instance, &share)?;
+                                Ok::<
+                                    (Profiles, Vec<ops::collective::DeferredSymmetric>),
+                                    crate::error::Error,
+                                >((
+                                    graphs.profiles(),
+                                    graphs.take_deferred_profile_symmetric(),
+                                ))
+                            },
+                        )
                         .context("starting a thread of the rank's profile pass")?;
                 threads.push(thread);
             }

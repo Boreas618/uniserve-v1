@@ -46,7 +46,6 @@ use crate::storage::storage_key;
 /// GPU (nothing to permute), the host's Storage Server or a GPU's identity cannot be read, or the
 /// costs cannot be computed.
 pub fn describe(describing: &Describing) -> Result<Description> {
-    let _source_scope = ops::SourceScope::new().enter();
     let began = Instant::now();
     std::thread::scope(|scope| {
         let reading = scope.spawn(|| read_retained(describing));

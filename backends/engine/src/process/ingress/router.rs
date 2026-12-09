@@ -97,6 +97,15 @@ struct Fields {
     isolation_key: Option<u64>,
 }
 
+/// Request descriptor passed into `Router::decided` / `Router::ask`.
+#[derive(Clone, Copy)]
+struct PickRequest<'a> {
+    id: u64,
+    fields: Fields,
+    extras: &'a BTreeMap<String, String>,
+    held: Option<usize>,
+}
+
 #[derive(Debug, Default)]
 struct Inputs {
     fields: HashMap<u64, Fields>,
@@ -494,16 +503,13 @@ impl RouterCore {
         };
 
         let first = loop {
-            match Self::decided(
-                &mut served,
-                config,
-                slots,
-                &hits,
+            let pick = PickRequest {
                 id,
                 fields,
-                &request.extras,
-                None,
-            ) {
+                extras: &request.extras,
+                held: None,
+            };
+            match Self::decided(&mut served, config, slots, &hits, pick) {
                 Ok(Some(group)) => break group,
                 Ok(None) => {}
                 Err(fault) => {
@@ -546,16 +552,13 @@ impl RouterCore {
                 pending: 1,
                 ..fields
             };
-            match Self::decided(
-                &mut served,
-                config,
-                slots,
-                &hits,
+            let pick = PickRequest {
                 id,
-                running,
-                &request.extras,
-                Some(first),
-            ) {
+                fields: running,
+                extras: &request.extras,
+                held: Some(first),
+            };
+            match Self::decided(&mut served, config, slots, &hits, pick) {
                 Ok(group) => group.unwrap_or(first),
                 Err(fault) => {
                     keep_served &= self.faulted(&fault);
@@ -663,20 +666,16 @@ impl RouterCore {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn decided(
         served: &mut Served,
         config: &EngineConfig,
         slots: &[Slot],
         hits: &[u32],
-        id: u64,
-        fields: Fields,
-        extras: &BTreeMap<String, String>,
-        held: Option<usize>,
+        pick: PickRequest<'_>,
     ) -> Result<Option<usize>, Fault> {
         loop {
             let before = served.registry.taken_down().len();
-            let fault = match Self::ask(served, config, slots, hits, id, fields, extras, held) {
+            let fault = match Self::ask(served, config, slots, hits, pick) {
                 Ok(group) => return Ok(group),
                 Err(fault) => fault,
             };
@@ -689,17 +688,19 @@ impl RouterCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn ask(
         served: &mut Served,
         config: &EngineConfig,
         slots: &[Slot],
         hits: &[u32],
-        id: u64,
-        fields: Fields,
-        extras: &BTreeMap<String, String>,
-        held: Option<usize>,
+        pick: PickRequest<'_>,
     ) -> Result<Option<usize>, Fault> {
+        let PickRequest {
+            id,
+            fields,
+            extras,
+            held,
+        } = pick;
         let unprepared = |reason: String| Fault::Package(registry::Error::Load(reason));
         let mut inputs = Inputs {
             extras: extras.clone(),
