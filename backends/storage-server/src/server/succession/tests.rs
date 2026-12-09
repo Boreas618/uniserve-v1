@@ -690,6 +690,12 @@ fn a_successor_goes_on_with_the_versions_its_windows_hold() {
     let older = runtime::VERSIONS.oldest() - 1;
     let reason = speaks(&[protocol], &[older], FORMATS.newest()).unwrap_err();
     assert!(reason.contains(&format!("version {older}")), "{reason}");
+    let older_format = FORMATS.oldest() - 1;
+    let reason = speaks(&[protocol], &[sessions], older_format).unwrap_err();
+    assert!(
+        reason.contains(&format!("format {older_format}")),
+        "{reason}"
+    );
     let reason = speaks(&[protocol], &[sessions], FORMATS.newest() + 1).unwrap_err();
     assert!(
         reason.contains(&format!("format {}", FORMATS.newest() + 1)),

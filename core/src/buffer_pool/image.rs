@@ -44,7 +44,11 @@ use super::{
 };
 
 /// The snapshot formats this build reads, of which it writes the newest.
-pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(16, 16);
+///
+/// Format 17 adds `Region::immutable_partner` (15-field `Region`) and `Snapshot::unpublished`,
+/// superseding format 16 so older binaries are refused during version negotiation rather than
+/// failing mid-deserialization.
+pub const FORMATS: crate::storage::Versions = crate::storage::Versions::new(17, 17);
 
 verus! {
 
