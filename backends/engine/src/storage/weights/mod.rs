@@ -101,7 +101,7 @@ use crate::storage::allocation::Storage;
 use crate::storage::client::{StorageClient, byte_tensor};
 use crate::storage::manifest;
 use crate::storage::offload::{HostLayers, Plan, Scope};
-use crate::storage::pool::local_copy::BufferRegistration;
+use crate::storage::pool::local_copy::{BufferRegistration, COPY_DRAIN_BOUND};
 pub(crate) use crate::storage::storage_key;
 
 /// One granted storage in a batch allocation: `(storage_id, record, descriptor)`.
@@ -128,14 +128,15 @@ pub(crate) struct WeightsUpdated {
 /// The mappings of a shared allocation share its physical memory.
 #[derive(Clone)]
 struct Mapping {
+    /// RAII registration in the host-owned [`DeviceBufferRegistry`] so co-resident `EpochSlot`s
+    /// resolve this weight's live VA directly for zero-IPC P2P derivation. Declared BEFORE
+    /// `storage` so dropping a mapping unregisters before its storage drops.
+    registration: Option<Arc<BufferRegistration>>,
     storage: Arc<Storage>,
     /// The weight's first byte in the allocation.
     offset: u64,
     /// The weight's length in bytes, as its record states it.
     length: u64,
-    /// RAII registration in the host-owned [`DeviceBufferRegistry`] so co-resident `EpochSlot`s
-    /// resolve this weight's live VA directly for zero-IPC P2P derivation.
-    registration: Option<Arc<BufferRegistration>>,
 }
 
 impl Mapping {
@@ -863,16 +864,27 @@ impl WeightStore {
 
         let mut rebound = Vec::with_capacity(planned.len());
         let mut released = BTreeSet::new();
-        for (serving_key, replacement_key, target, source) in planned {
+        for (serving_key, replacement_key, mut target, source) in planned {
+            // Unregister `serving_key` from `DeviceBufferRegistry` and drain any active local
+            // copy/derivation lease BEFORE `Storage::rebind` unmaps `target.storage`'s VA.
+            if let Some(reg) = target.registration.take() {
+                reg.unregister_and_drain(COPY_DRAIN_BOUND)
+                    .map_err(|active| {
+                        Error::Invalid(format!(
+                            "{active} active in-process copies still lease weight {serving_key:?} \
+                         being rebound"
+                        ))
+                    })?;
+            }
             target.storage.rebind(&source.storage, quiet)?;
             // The mapping the replacement was published through ends with `source`: its address
-            // is one nothing reads, and the allocation lives on behind the serving address. Drop
-            // old registrations outside `self.state` and register under `replacement_key`.
+            // is one nothing reads, and the allocation lives on behind the serving address.
+            // Register under `replacement_key` at the serving address and drop `source` (any
+            // in-flight copy lease still pins `source.storage` until `CopyTicket::wait()` ends).
             let mapping = self.with_live_buffer(
                 replacement_key,
                 Mapping::new(target.storage, target.offset, source.length),
             );
-            drop(target.registration);
             drop(source);
             rebound.push((replacement_key, mapping));
             released.insert(serving_key);

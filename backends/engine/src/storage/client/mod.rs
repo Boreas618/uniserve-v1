@@ -73,7 +73,7 @@ use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
 use crate::storage::capacity::CapacityPlanner;
 use crate::storage::exclusive::{CachePlaneRun, SegmentPart};
-use crate::storage::pool::local_copy::{DeviceBufferRegistry, LiveDeviceBuffer};
+use crate::storage::pool::local_copy::DeviceBufferRegistry;
 
 /// The Storage Server a rank retains its storage at, and its deployment's claim there: what a
 /// rank's connection is made from ([`StorageClient::connect_rank`]).
@@ -171,20 +171,16 @@ struct LocalState {
     /// retained weights the rank's derivations read ([`StorageClient::record_retained_at`]).
     elsewhere: BTreeSet<Location>,
     /// Live segmented [`Storage`] weak handles keyed by base VA so `restore_many` and
-    /// `import_existing_segments` can pin keepalives in `buffers` without extending
-    /// storage lifetime past `Arena::drop`.
+    /// `import_existing_segments` can attach `DeviceBufferRegistry` registrations directly to the
+    /// owning `Storage` (and detach them cleanly on client drop) without extending storage
+    /// lifetime past `Arena::drop`.
     storages: HashMap<u64, Weak<Storage>>,
-    /// Host-owned device buffer registry used for segment registration and cleanup on drop.
-    buffers: Arc<DeviceBufferRegistry>,
-    /// Registrations placed by this rank in `buffers` for in-process zero-IPC P2P copies,
-    /// automatically unregistered on segment give-back or client drop.
-    buffer_tokens: HashMap<(Key, [u8; 16]), u64>,
 }
 
 impl Drop for LocalState {
     fn drop(&mut self) {
-        for ((key, gpu), token) in self.buffer_tokens.drain() {
-            self.buffers.unregister(key, gpu, token);
+        for storage in self.storages.values().filter_map(Weak::upgrade) {
+            storage.unregister_all_buffers();
         }
     }
 }
@@ -205,52 +201,6 @@ impl LocalState {
             }
         }
         locations
-    }
-
-    /// Registers one mapped cache segment part in the host-owned [`DeviceBufferRegistry`] for
-    /// in-process zero-IPC `LocalCopy` transfers, replacing any prior registration for `(key, gpu)`.
-    fn register_segment_buffer(
-        &mut self,
-        key: Key,
-        (gpu, device): ([u8; 16], DeviceId),
-        storage: &Arc<Storage>,
-        (part_offset, part_len): (u64, u64),
-        dual_ro: bool,
-    ) {
-        if part_len == 0 {
-            return;
-        }
-        let read_ptr = storage.address().saturating_add(part_offset);
-        let write_ptr = if dual_ro {
-            storage
-                .write_lease_at(part_offset, part_len)
-                .ok()
-                .map(|lease| {
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "base-private CopyEngine destination for in-process LocalCopy; \
-                                  never exposed to ops tensors or package handles"
-                    )]
-                    // SAFETY: `LiveDeviceBuffer` holds `Arc::clone(storage)` as its keepalive, so
-                    // the base-private VA stays reserved and valid while the registry entry lives.
-                    unsafe {
-                        lease.launch_address()
-                    }
-                })
-        } else {
-            None
-        };
-        let registry = &self.buffers;
-        if let Some(prev) = self.buffer_tokens.remove(&(key, gpu)) {
-            registry.unregister(key, gpu, prev);
-        }
-        let keepalive: Arc<dyn std::any::Any + Send + Sync> =
-            Arc::clone(storage) as Arc<dyn std::any::Any + Send + Sync>;
-        let token = registry.register_raw(
-            key,
-            LiveDeviceBuffer::new(device, gpu, read_ptr, write_ptr, part_len, keepalive),
-        );
-        self.buffer_tokens.insert((key, gpu), token);
     }
 }
 
@@ -356,8 +306,6 @@ impl StorageClient {
                     retained_synced: false,
                     elsewhere: BTreeSet::new(),
                     storages: HashMap::new(),
-                    buffers: Arc::clone(&buffers),
-                    buffer_tokens: HashMap::new(),
                 }),
                 session: RwLock::new(None),
                 window_launch,
