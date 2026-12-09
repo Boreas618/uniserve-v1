@@ -807,9 +807,16 @@ fn shared_host_needed_by_class_accounts_for_sibling_session_units_and_local_slac
     // Session 2 arrives with zero owned units and needs 665 tail blocks -> MUST request 1330
     // units so Storage Server grows by +665 instead of attaching with `missing = 0`.
     let server_units = BTreeMap::from([(0u8, 665u32)]);
+    let empty_attached = BTreeMap::new();
     let empty_owned = BTreeMap::new();
     assert_eq!(
-        shared_host_needed_by_class(&[665, 0], &[0, 0], &empty_owned, &server_units),
+        shared_host_needed_by_class(
+            &[665, 0],
+            &[0, 0],
+            &empty_attached,
+            &empty_owned,
+            &server_units
+        ),
         vec![1330, 0]
     );
 
@@ -817,17 +824,465 @@ fn shared_host_needed_by_class_accounts_for_sibling_session_units_and_local_slac
     // session 2 grew the canonical region to 1344 units. When session 1 now needs 200 more blocks,
     // it only needs 188 new units past 1344 (`target = 1532`).
     let server_after_s2 = BTreeMap::from([(0u8, 1344u32)]);
+    let s1_attached = BTreeMap::from([(0u8, (672u32, 4096u32))]);
     let s1_owned = BTreeMap::from([(0u8, 672u32)]);
     assert_eq!(
-        shared_host_needed_by_class(&[200], &[660], &s1_owned, &server_after_s2),
+        shared_host_needed_by_class(&[200], &[660], &s1_attached, &s1_owned, &server_after_s2),
         vec![1532]
     );
 
     // If session 1 only used 200 of its 672 owned units (local_slack = 472 >= tail 200),
     // `extra_needed = 0` so `target = 1344` (registers session 2's prefix without extra growth).
     assert_eq!(
-        shared_host_needed_by_class(&[200], &[200], &s1_owned, &server_after_s2),
+        shared_host_needed_by_class(&[200], &[200], &s1_attached, &s1_owned, &server_after_s2),
         vec![1344]
+    );
+
+    // Regression (DP4 shared host region overrun): session 1 attached class 0 at 5,326 units and
+    // class 2 at 21,788 units; sibling sessions 2..4 grew Storage Server to 17,832 / 52,690 units.
+    // Even when session 1 currently has `tail == 0` (or an empty `tail_by_class`), it MUST emit
+    // `server_units` so local workers proactively pre-register up to the live BufferPool extent
+    // before `DemoteUnheld` issues copies into `[5326..17832)`.
+    let dp4_attached =
+        BTreeMap::from([(0u8, (5_326u32, 27_442u32)), (2u8, (21_788u32, 77_867u32))]);
+    let dp4_owned = BTreeMap::from([(0u8, 5_326u32), (2u8, 21_788u32)]);
+    let dp4_server = BTreeMap::from([(0u8, 17_832u32), (2u8, 52_690u32)]);
+    assert_eq!(
+        shared_host_needed_by_class(
+            &[0, 0, 0],
+            &[0, 0, 0],
+            &dp4_attached,
+            &dp4_owned,
+            &dp4_server
+        ),
+        vec![17_832, 0, 52_690]
+    );
+    assert_eq!(
+        shared_host_needed_by_class(&[], &[], &dp4_attached, &dp4_owned, &dp4_server),
+        vec![17_832, 0, 52_690]
+    );
+
+    // Once session 1 has caught up (`cur_active == server_units`) and `tail == 0`, returns zeros
+    // so no redundant attach/registration RPC is issued.
+    let dp4_synced = BTreeMap::from([(0u8, (17_832u32, 27_442u32)), (2u8, (52_690u32, 77_867u32))]);
+    assert_eq!(
+        shared_host_needed_by_class(&[0, 0, 0], &[0, 0, 0], &dp4_synced, &dp4_owned, &dp4_server),
+        vec![0, 0, 0]
+    );
+}
+
+#[test]
+fn running_block_keeps_non_exhausted_only_when_bound_allowed_or_retained_remains() {
+    // Retained `kv_ro` pinned by running requests (`allows_bound = true`) stays non-exhausted so
+    // Pass 2 can compact and reclaim it.
+    assert!(running_block_keeps_non_exhausted(true, true));
+    assert!(running_block_keeps_non_exhausted(true, false));
+
+    // Writable `kv_rw` skipped only because sibling `kv_ro` still holds releasable segments
+    // (`has_retained_releasable = true`) stays non-exhausted.
+    assert!(running_block_keeps_non_exhausted(false, true));
+
+    // Once every retained `kv_ro` is at `from = 1` (`has_retained_releasable = false`) and
+    // `NoStarveWriteArena` forbids bounding writable `kv_rw` below `running_reach`
+    // (`allows_bound = false`), reclaim MUST NOT stay non-exhausted and spin.
+    assert!(!running_block_keeps_non_exhausted(false, false));
+}
+
+/// End-to-end behavioral regression (Task 2): once retained `kv_ro` is drained to its minimum
+/// floor (`from = 1`, zero releasable segments) and writable `kv_rw` has active decode requests
+/// covering its entire tail (`NoStarveWriteArena` forbids bounding `kv_rw` below `running_reach`),
+/// `reclaim_gpu_with_budgets` MUST:
+/// 1. harvest any empty tail strictly above `running_reach` first (`freed_bytes > 0`, `exhausted = false`),
+/// 2. on the follow-up reclaim with zero empty tail left above `running_reach`, issue zero
+///    `Message::Bound` to `kv_rw` and immediately report `ReportReclaimed { gpu, exhausted: true }`
+///    (without spinning `exhausted = false`), while
+/// 3. still reporting `exhausted = false` and running Pass 2 when retained `kv_ro` holds a
+///    releasable pinned segment (`table.len() > 1`).
+#[test]
+fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_releasable() {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use storage::runtime::{self, Class, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::executor::tests::GROUP;
+    use crate::process::topology::binding::{Room, Target, WeightBinding};
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::{CacheSegment, CacheTable};
+
+    const SEG_UNITS: u32 = 16;
+    const UNIT_BYTES: u64 = 4096;
+
+    let open_dual = |rw_segs: u32, ro_segs: u32| -> Open {
+        let make_segs = |n: u32| {
+            (0..n)
+                .map(|ord| {
+                    (
+                        storage::Segment {
+                            epoch: 1,
+                            ordinal: ord,
+                        },
+                        ord * SEG_UNITS,
+                        SEG_UNITS,
+                    )
+                })
+                .collect()
+        };
+        let rw_units = rw_segs * SEG_UNITS;
+        let ro_units = ro_segs * SEG_UNITS;
+        let class = |units| Class {
+            units,
+            host: None,
+            tensors: [0; 32],
+            encoding: [0; 32],
+            context: None,
+            pages: Vec::new(),
+        };
+        Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch: 1,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: "kv rw 1".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv rw 1".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 1,
+                    units: rw_units - 1,
+                    limit: rw_units,
+                    segments: make_segs(rw_segs),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv ro".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv ro".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 1,
+                    units: ro_units - 1,
+                    limit: ro_units,
+                    segments: make_segs(ro_segs),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots 1".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots 1".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 4,
+                    limit: 5,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![class(1), class(0)],
+            trajectory: 1,
+            groups: vec![runtime::Group {
+                id: GROUP,
+                memory: "memory".to_owned(),
+                slots: 1,
+                regions: vec![vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![GROUP]],
+        }
+    };
+
+    // Helper that runs one reclaim pass against a mock peer + scheduler and returns
+    // `(reported_exhausted_flags, rw_bound_calls, ro_bound_calls, final_rw_segs)`.
+    let run_case = |rw_segs: u32,
+                    ro_segs: u32,
+                    rw_running_reach: u32,
+                    ro_running_reach: u32,
+                    wait_budget: Duration| {
+        let server = StorageServer::start();
+        let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
+            .expect("connect head");
+        let _pairs = head.open(open_dual(rw_segs, ro_segs)).expect("open dual");
+        let (_, opened) = head.session().expect("session");
+        let rw_num = opened.regions[0].0;
+        let _ro_num = opened.regions[1].0;
+        let config = testkit::serving::launch().engine_config;
+        let gpu = [0xA7_u8; 16];
+
+        let rw_owned = Arc::new(AtomicU32::new(rw_segs));
+        let ro_owned = Arc::new(AtomicU32::new(ro_segs));
+        let rw_owned_bg = Arc::clone(&rw_owned);
+        let ro_owned_bg = Arc::clone(&ro_owned);
+        let reported = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let reported_bg = Arc::clone(&reported);
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let reply = match &operation {
+                            DataOperation::DeviceRooms { .. } => {
+                                OperatedReply::DeviceRooms(vec![(
+                                    gpu,
+                                    Room {
+                                        quota: 1 << 30,
+                                        free: 1 << 30,
+                                        elsewhere: 0,
+                                        quota_deficit: 0,
+                                    },
+                                    UNIT_BYTES,
+                                )])
+                            }
+                            DataOperation::SegmentTables { region, .. } => {
+                                let count = if *region == rw_num {
+                                    rw_owned_bg.load(Ordering::Acquire)
+                                } else {
+                                    ro_owned_bg.load(Ordering::Acquire)
+                                };
+                                let segments = (0..count)
+                                    .map(|ord| CacheSegment {
+                                        epoch: 1,
+                                        ordinal: ord,
+                                        units: SEG_UNITS,
+                                    })
+                                    .collect();
+                                OperatedReply::Tables(vec![Some(CacheTable {
+                                    segments,
+                                    held: count,
+                                })])
+                            }
+                            DataOperation::ReleaseSegments { region, from, .. } => {
+                                if *region == rw_num {
+                                    rw_owned_bg.fetch_min(*from, Ordering::AcqRel);
+                                } else {
+                                    ro_owned_bg.fetch_min(*from, Ordering::AcqRel);
+                                }
+                                OperatedReply::Devices(Vec::new())
+                            }
+                            DataOperation::DualReclaimInfo { .. } => {
+                                OperatedReply::DualReclaim(None)
+                            }
+                            DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
+                                crate::storage::client::ReclaimGpuInfo::default(),
+                            ),
+                            DataOperation::Places { .. } => OperatedReply::Places(Vec::new()),
+                            DataOperation::ReportReclaimed { exhausted, .. } => {
+                                lock(&reported_bg).push(*exhausted);
+                                OperatedReply::Unit
+                            }
+                            other => panic!("unexpected peer operation: {other:?}"),
+                        };
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::Operated { reply },
+                            })
+                            .expect("deliver peer reply");
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        );
+
+        let rw_bounds = Arc::new(AtomicUsize::new(0));
+        let ro_bounds = Arc::new(AtomicUsize::new(0));
+        let rw_bounds_bg = Arc::clone(&rw_bounds);
+        let ro_bounds_bg = Arc::clone(&ro_bounds);
+        let (tx, rx) = crossbeam_channel::unbounded::<Message>();
+        let sched_thread = std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    Message::InspectTail(region, kept, _, reply) => {
+                        let reach = if region == rw_num {
+                            rw_running_reach
+                        } else {
+                            ro_running_reach
+                        };
+                        let past_running = usize::from(reach > kept);
+                        let _ = reply.send(crate::scheduler::TailState {
+                            reach,
+                            running_reach: reach,
+                            past_unowned: 0,
+                            past_running,
+                            tail_by_class: Vec::new(),
+                            hosted_by_class: Vec::new(),
+                            resident_by_class: Vec::new(),
+                            pending_demand: 0,
+                        });
+                    }
+                    Message::Bound(region, kept, deadline, _, reply) => {
+                        if region == rw_num {
+                            rw_bounds_bg.fetch_add(1, Ordering::AcqRel);
+                            // Empty-tail bound strictly above `running_reach` succeeds immediately.
+                            if kept > rw_running_reach {
+                                let _ = reply.send(crate::scheduler::Bounded::Reached(kept));
+                            } else {
+                                let _ = reply.send(crate::scheduler::Bounded::Held {
+                                    units: rw_running_reach,
+                                    reach: rw_running_reach,
+                                    requests: 2,
+                                });
+                            }
+                        } else {
+                            ro_bounds_bg.fetch_add(1, Ordering::AcqRel);
+                            let wait = deadline.saturating_duration_since(Instant::now());
+                            if !wait.is_zero() {
+                                let _ = rx.recv_timeout(wait);
+                            }
+                            let _ = reply.send(crate::scheduler::Bounded::Held {
+                                units: ro_running_reach,
+                                reach: ro_running_reach,
+                                requests: 2,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let switch_host = Mutex::new(SwitchHostState::default());
+        let started = Instant::now();
+        reclaim_gpu_with_budgets(
+            std::slice::from_ref(&tx),
+            &head,
+            &binding,
+            &switch_host,
+            &config,
+            gpu,
+            u64::from(2 * SEG_UNITS) * UNIT_BYTES,
+            Duration::from_millis(50),
+            wait_budget,
+        )
+        .expect("reclaim succeeds");
+        let elapsed = started.elapsed();
+
+        drop(tx);
+        sched_thread.join().expect("scheduler thread joined");
+        drop(binding);
+        remote.close();
+        peer_thread.join().expect("peer thread joined");
+
+        let flags = lock(&reported).clone();
+        (
+            flags,
+            rw_bounds.load(Ordering::Acquire),
+            ro_bounds.load(Ordering::Acquire),
+            rw_owned.load(Ordering::Acquire),
+            elapsed,
+        )
+    };
+
+    // Case 1: `kv_ro` already at `from = 1` (0 releasable segments), writable `kv_rw` has 4
+    // segments with active decode pinning up to the top segment (`running_reach = 63`, 0 empty
+    // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and immediately
+    // report `exhausted = true` (zero 50 ms pace sleep / zero Pass 2 wait).
+    let (flags1, rw_b1, ro_b1, rw_rem1, elapsed1) =
+        run_case(4, 1, 4 * SEG_UNITS - 1, 0, Duration::from_millis(400));
+    assert_eq!(flags1, vec![true], "must report exhausted=true immediately");
+    assert_eq!(
+        rw_b1, 0,
+        "must never bound writable kv_rw below running_reach"
+    );
+    assert_eq!(ro_b1, 0, "kv_ro at floor has no releasable tail");
+    assert_eq!(rw_rem1, 4);
+    assert!(
+        elapsed1 < Duration::from_millis(200),
+        "exhausted reclaim must return promptly without waiting Pass 2 budget (took {elapsed1:?})"
+    );
+
+    // Case 2a: `kv_ro` at `from = 1`, writable `kv_rw` has 4 segments with `running_reach = 30`
+    // (strictly below segment 2's addressable start `31 = 2 * SEG_UNITS - reserved`), leaving 2
+    // empty tail segments above `running_reach`. Fast harvest releases both (`rw_rem == 2`) and
+    // reports `exhausted = false`.
+    let (flags2a, rw_b2a, ro_b2a, rw_rem2a, _) =
+        run_case(4, 1, 2 * SEG_UNITS - 2, 0, Duration::from_millis(400));
+    assert_eq!(
+        flags2a,
+        vec![false],
+        "empty tail release strictly above running_reach must report exhausted=false"
+    );
+    assert_eq!(
+        rw_b2a, 1,
+        "bound strictly above running_reach on kv_rw is allowed"
+    );
+    assert_eq!(ro_b2a, 0);
+    assert_eq!(
+        rw_rem2a, 2,
+        "2 empty tail segments must be released from kv_rw"
+    );
+
+    // Case 2b: `kv_ro` at `from = 1`, writable `kv_rw` has 4 segments and `running_reach = 31`
+    // (landing right on segment 2's addressable start `kept = 31`), leaving segment 3 (addressable
+    // `[47..63)`) empty strictly above `running_reach`. Step 1a (`empty_tail`) must still harvest
+    // segment 3 (`rw_rem == 3`) and report `exhausted = false`.
+    let (flags2b, rw_b2b, ro_b2b, rw_rem2b, _) =
+        run_case(4, 1, 2 * SEG_UNITS - 1, 0, Duration::from_millis(400));
+    assert_eq!(
+        flags2b,
+        vec![false],
+        "boundary-aligned running_reach with an empty segment above must report exhausted=false"
+    );
+    assert_eq!(
+        rw_b2b, 1,
+        "Step 1a empty_tail bound strictly above boundary running_reach is allowed"
+    );
+    assert_eq!(ro_b2b, 0);
+    assert_eq!(
+        rw_rem2b, 3,
+        "segment 3 strictly above boundary running_reach must be released from kv_rw"
+    );
+
+    // Case 3: `kv_ro` STILL has 2 segments (`from = 2`, 1 releasable segment) pinned by running
+    // requests (`ro_running_reach = 31`). Pass 2 MUST run on `kv_ro` (never `kv_rw`) and report
+    // `exhausted = false` so Storage Server keeps waiting for Pass 2 compaction.
+    let (flags3, rw_b3, ro_b3, _, elapsed3) = run_case(
+        4,
+        2,
+        4 * SEG_UNITS - 1,
+        2 * SEG_UNITS - 1,
+        Duration::from_millis(200),
+    );
+    assert_eq!(
+        flags3,
+        vec![false],
+        "pinned retained kv_ro with releasable segment must stay non-exhausted"
+    );
+    assert_eq!(
+        rw_b3, 0,
+        "must never bound kv_rw while kv_ro still has releasable segments"
+    );
+    assert!(
+        ro_b3 >= 1,
+        "Pass 2 must issue Message::Bound on retained kv_ro"
+    );
+    assert!(
+        elapsed3 >= Duration::from_millis(150),
+        "Pass 2 must actually wait its budget on retained kv_ro (took {elapsed3:?})"
     );
 }
 

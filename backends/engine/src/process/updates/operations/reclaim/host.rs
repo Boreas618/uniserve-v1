@@ -26,26 +26,44 @@ use crate::storage::client::StorageClient;
 /// offsets the new `tail` demand; units allocated by sibling sessions are preserved as a floor so
 /// sibling attach/growth always grows the canonical host region by the needed delta instead of
 /// attaching with `missing = 0`.
+///
+/// Even when `tail == 0` for an already-attached class, if a sibling session grew the shared
+/// canonical host region on the Storage Server past this session's local `active_units`
+/// (`server_units > cur_active`), returns `server_units` so this session pre-registers its local
+/// worker mappings up to the live BufferPool extent before submitting `DemoteUnheld` copies.
 pub(super) fn shared_host_needed_by_class(
     tail_by_class: &[u32],
     hosted_by_class: &[u32],
+    attached_units_by_class: &BTreeMap<u8, (u32, u32)>,
     owned_by_class: &BTreeMap<u8, u32>,
     server_units_by_class: &BTreeMap<u8, u32>,
 ) -> Vec<u32> {
-    tail_by_class
-        .iter()
-        .enumerate()
-        .map(|(idx, &tail)| {
-            if tail == 0 {
-                return 0;
-            }
+    let max_attached_len = attached_units_by_class
+        .keys()
+        .copied()
+        .max()
+        .map_or(0, |class| usize::from(class) + 1);
+    let class_count = tail_by_class.len().max(max_attached_len);
+    (0..class_count)
+        .map(|idx| {
+            let tail = tail_by_class.get(idx).copied().unwrap_or(0);
             let local_hosted = hosted_by_class.get(idx).copied().unwrap_or(0);
             let local_needed = local_hosted.saturating_add(tail);
             let Ok(class_u8) = u8::try_from(idx) else {
-                return local_needed;
+                return if tail == 0 { 0 } else { local_needed };
             };
-            let owned = owned_by_class.get(&class_u8).copied().unwrap_or(0);
             let server_units = server_units_by_class.get(&class_u8).copied().unwrap_or(0);
+            if tail == 0 {
+                let cur_active = attached_units_by_class
+                    .get(&class_u8)
+                    .map_or(0, |&(active, _)| active);
+                return if cur_active > 0 && server_units > cur_active {
+                    server_units
+                } else {
+                    0
+                };
+            }
+            let owned = owned_by_class.get(&class_u8).copied().unwrap_or(0);
             let local_slack = owned.saturating_sub(local_hosted);
             let extra_needed = tail.saturating_sub(local_slack);
             server_units.saturating_add(extra_needed).max(local_needed)
@@ -55,7 +73,8 @@ pub(super) fn shared_host_needed_by_class(
 
 /// Lazily attaches or incrementally grows temporary canonical host regions via Interface v19
 /// `AttachHost` for eligible context classes that have unheld tail blocks past `kept` in
-/// `tail_by_class` and run with `host_tier = false`.
+/// `tail_by_class` and run with `host_tier = false`, and proactively catches up local CUDA host
+/// registration whenever a sibling session grew an already-attached shared canonical host region.
 pub(super) fn ensure_switch_host_attached(
     ctx: &ReleaseContext<'_>,
     tail_by_class: &[u32],
@@ -74,13 +93,34 @@ pub(super) fn ensure_switch_host_attached(
     let page_size = crate::storage::pool::host_pages::os_page_size();
     let (open, _) = epoch::session(ctx.head)?;
 
-    // Discover the canonical host region names for all eligible classes with pending tail offload
-    // and query Storage Server's live active units so sibling sessions sharing a canonical host
-    // region (e.g. DP4 replicas) grow past units already occupied by sibling sessions.
+    let (mut attached_units, owned_units, attached_regions, attached_names, already_bytes) = {
+        let state = lock(ctx.switch_host);
+        (
+            state.attached_units(),
+            state.owned_units(),
+            state.attached_region_numbers(),
+            state.attached_names(),
+            state.attached_bytes(),
+        )
+    };
+
+    // Query Storage Server's live active units for BOTH:
+    // 1. every already-attached temporary host class (so sibling DP sessions that grew the shared
+    //    canonical host region trigger background worker registration even when `tail == 0`), and
+    // 2. any not-yet-attached class with pending tail offload.
     let mut server_units_by_class: BTreeMap<u8, u32> = BTreeMap::new();
+    for (class, name) in &attached_names {
+        if let Ok((_, Some(units), _)) = ctx.head.server_region_state(name) {
+            server_units_by_class.insert(*class, units);
+        }
+    }
     let probe_needed: Vec<u32> = tail_by_class
         .iter()
-        .map(|&tail| u32::from(tail > 0))
+        .enumerate()
+        .map(|(idx, &tail)| {
+            let already = u8::try_from(idx).is_ok_and(|class| attached_units.contains_key(&class));
+            u32::from(tail > 0 && !already)
+        })
         .collect();
     if probe_needed.iter().any(|&needed| needed > 0) {
         let empty_attached = BTreeMap::new();
@@ -103,18 +143,10 @@ pub(super) fn ensure_switch_host_attached(
         }
     }
 
-    let (mut attached_units, owned_units, attached_regions, already_bytes) = {
-        let state = lock(ctx.switch_host);
-        (
-            state.attached_units(),
-            state.owned_units(),
-            state.attached_region_numbers(),
-            state.attached_bytes(),
-        )
-    };
     let needed_by_class = shared_host_needed_by_class(
         tail_by_class,
         hosted_by_class,
+        &attached_units,
         &owned_units,
         &server_units_by_class,
     );
