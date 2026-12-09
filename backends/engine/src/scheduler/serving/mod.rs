@@ -472,7 +472,7 @@ impl Scheduler {
                     .buckets
                     .iter()
                     .find(|shape| {
-                        shape.mode.progress
+                        shape.mode.is_progress()
                             && shape.rows > 0
                             && shape.tokens == shape.rows.saturating_mul(positions)
                             && capacity.serves(&shape.function)
@@ -485,7 +485,7 @@ impl Scheduler {
                     .buckets
                     .iter()
                     .find(|shape| {
-                        shape.mode.progress
+                        shape.mode.is_progress()
                             && shape.rows > 0
                             && shape.tokens == shape.rows
                             && capacity.serves(&shape.function)
@@ -2104,13 +2104,13 @@ mod carrier_tests {
 
         let (function, mode) = carrier_function(&capacity).unwrap();
         assert_eq!(function, "verify");
-        assert!(!mode.host);
+        assert!(!mode.is_host());
 
         // Media-only groups fall back to the media encoder function with `StepMode::HOST`.
         capacity.functions.remove("prefill");
         capacity.functions.remove("verify");
         let (media_fn, media_mode) = carrier_function(&capacity).unwrap();
         assert_eq!(media_fn, "encode_image");
-        assert!(media_mode.host);
+        assert!(media_mode.is_host());
     }
 }

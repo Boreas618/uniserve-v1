@@ -7,9 +7,9 @@
 //! `proto::process::FromHost`).
 //!
 //! Invariants enforced here:
-//! - Every slot runs in an isolated [`SlotContext`] binding its own [`ops::SourceScope`],
-//!   [`egress::Relay`], and [`DeviceRuntime`] reference across its control thread, job pools, rank
-//!   startup threads, and schedulers.
+//! - Every slot runs in an isolated [`SlotContext`] binding its own [`ops::SourceScope`] and
+//!   [`DeviceRuntime`] reference across its control thread, job pools, rank startup threads, and
+//!   schedulers.
 //! - Non-last slot exit drops only that slot's state (returning its `SlabLease`s to `SlabPool`),
 //!   and never shuts down or resets the shared [`DeviceRuntime`].
 //! - Last active slot exit sets `exiting = true`, refuses any racing `SpawnEpoch` with a non-empty
@@ -40,7 +40,6 @@ use proto::process::{
 use proto::request::{ModelDtype, PrefixCacheDtype};
 use service::{Connection, lock};
 
-use super::super::ingress::egress;
 use super::{Input, state_shared_memory};
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 
@@ -130,17 +129,15 @@ thread_local! {
 #[derive(Clone, Default)]
 pub(crate) struct SlotContext {
     pub(crate) source_scope: Option<ops::SourceScope>,
-    pub(crate) egress: Option<Arc<egress::Relay>>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
     slot_models: Option<SlotModelMap>,
 }
 
-/// RAII guard restoring the calling thread's previous [`SlotContext`], [`ops::SourceScope`], and
-/// outbound [`egress::Relay`] on drop.
+/// RAII guard restoring the calling thread's previous [`SlotContext`] and [`ops::SourceScope`] on
+/// drop.
 pub(crate) struct SlotContextGuard {
     previous: SlotContext,
-    _egress: Option<egress::EgressScope>,
     _source: Option<ops::ScopeGuard>,
 }
 
@@ -167,14 +164,9 @@ impl SlotContext {
     /// Enters this slot context on the calling thread until the returned guard is dropped.
     pub(crate) fn enter(&self) -> SlotContextGuard {
         let source_guard = self.source_scope.as_ref().map(ops::SourceScope::enter);
-        let egress_guard = self
-            .egress
-            .as_ref()
-            .map(|relay| egress::enter(Arc::clone(relay)));
         let previous = CURRENT_SLOT.with(|cell| cell.replace(self.clone()));
         SlotContextGuard {
             previous,
-            _egress: egress_guard,
             _source: source_guard,
         }
     }

@@ -290,7 +290,7 @@ impl ModelRunner {
         let buckets: Vec<_> = config
             .buckets
             .iter()
-            .filter(|bucket| !bucket.mode.join)
+            .filter(|bucket| !bucket.mode.is_join())
             .map(|bucket| bucket.shape())
             .collect();
 

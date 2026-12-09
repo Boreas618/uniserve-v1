@@ -444,7 +444,7 @@ mod image_bytes {
 ///
 /// A row continues either from what the host stages (a prompt chunk: its ids, positions and
 /// cache positions) or from its request's progress on the device (a row of a progress step,
-/// [`StepMode::progress`], whose ids, positions and cache slots `prepare_inputs` computes from
+/// [`StepMode::is_progress`], whose ids, positions and cache slots `prepare_inputs` computes from
 /// the slot's progress; the host's values for such a row state where the scheduler expects it to
 /// start, which the device does not read).
 ///
@@ -559,208 +559,108 @@ pub struct Row {
     pub rows: std::ops::Range<u32>,
 }
 
-/// Per-step execution modifiers that distinguish captured graphs of the same function.
+/// Per-step execution mode distinguishing captured graphs of the same function.
 ///
-/// A function like `"prefill"` may execute with KV-write only (`outputs = false`), greedy token
-/// selection (`greedy = true`), distribution drawing (`greedy = false`), or full-prompt scoring
-/// (`scores = true`). Host work (`host = true`) runs outside device graphs and imposes no row
-/// bucket bound; `dealt = true` runs in every process holding ranks of the group.
+/// The 10 variants form the complete valid execution-mode algebra (making all 118 invalid flag
+/// combinations unconstructible at compile time). Variants are declared in ascending order of the
+/// former `(greedy, scores, outputs, host, dealt, progress, join)` tuple to preserve `Ord` order
+/// across bucket and shape tables.
 #[derive(
     Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize,
 )]
-pub struct StepMode {
-    /// Picks each row's token by argmax rather than drawing from the shaped distribution.
-    pub greedy: bool,
-    /// Scores every prompt token whose target the batch names ([`Columns::targets`]).
-    pub scores: bool,
-    /// Projects sampling rows' logits (`false` for write-only prefills).
-    pub outputs: bool,
-    /// Executed on host threads rather than a device graph; captures no bucket bound.
-    pub host: bool,
-    /// Host batch executed in every process holding ranks of its group.
-    pub dealt: bool,
-    /// Continues each row from its request's progress on the device: the rows are strided, row
-    /// `r` at token `r · stride`, and `prepare_inputs` computes their inputs.
-    #[serde(default)]
-    pub progress: bool,
+pub enum StepMode {
+    /// Default device step with no execution modifiers (e.g., `settle` or generic shapes).
+    #[default]
+    Default,
     /// Auxiliary expert-parallel union join step.
-    #[serde(default)]
-    pub join: bool,
+    ExpertJoin,
+    /// Executed on host threads rather than a device graph; captures no bucket bound.
+    Host,
+    /// Host batch executed in every process holding ranks of its group.
+    HostDealt,
+    /// Prefill projecting sampling logits for non-greedy selection.
+    PrefillOutput,
+    /// Continues rows from device progress, drawing tokens from shaped distributions.
+    DecodeSampled,
+    /// Prefill scoring every prompt token whose target the batch names ([`Columns::targets`]).
+    PrefillScored,
+    /// Prefill writing KV cache only without projecting logits.
+    PrefillWrite,
+    /// Prefill selecting each row's token by argmax.
+    PrefillGreedy,
+    /// Continues rows from device progress, selecting each row's token by argmax.
+    DecodeGreedy,
 }
 
 impl StepMode {
-    pub const DEFAULT: Self = Self {
-        greedy: false,
-        scores: false,
-        outputs: false,
-        host: false,
-        dealt: false,
-        progress: false,
-        join: false,
-    };
-
-    pub const EXPERT_JOIN: Self = Self {
-        greedy: false,
-        scores: false,
-        outputs: false,
-        host: false,
-        dealt: false,
-        progress: false,
-        join: true,
-    };
-
-    pub const DECODE_GREEDY: Self = Self {
-        greedy: true,
-        scores: false,
-        outputs: true,
-        host: false,
-        dealt: false,
-        progress: true,
-        join: false,
-    };
-
-    pub const DECODE_SAMPLED: Self = Self {
-        greedy: false,
-        scores: false,
-        outputs: true,
-        host: false,
-        dealt: false,
-        progress: true,
-        join: false,
-    };
-
-    pub const PREFILL_WRITE: Self = Self {
-        greedy: true,
-        scores: false,
-        outputs: false,
-        host: false,
-        dealt: false,
-        progress: false,
-        join: false,
-    };
-
-    pub const PREFILL_GREEDY: Self = Self {
-        greedy: true,
-        scores: false,
-        outputs: true,
-        host: false,
-        dealt: false,
-        progress: false,
-        join: false,
-    };
-
-    pub const PREFILL_OUTPUT: Self = Self {
-        greedy: false,
-        scores: false,
-        outputs: true,
-        host: false,
-        dealt: false,
-        progress: false,
-        join: false,
-    };
-
-    pub const PREFILL_SCORED: Self = Self {
-        greedy: false,
-        scores: true,
-        outputs: true,
-        host: false,
-        dealt: false,
-        progress: false,
-        join: false,
-    };
-
-    pub const HOST: Self = Self {
-        greedy: false,
-        scores: false,
-        outputs: false,
-        host: true,
-        dealt: false,
-        progress: false,
-        join: false,
-    };
-
-    pub const HOST_DEALT: Self = Self {
-        greedy: false,
-        scores: false,
-        outputs: false,
-        host: true,
-        dealt: true,
-        progress: false,
-        join: false,
-    };
-
-    /// Whether this mode matches one of the 10 defined execution modes rather than an invalid
-    /// combination of the underlying modifier flags.
-    pub const fn is_valid(&self) -> bool {
-        matches!(
-            *self,
-            Self::DEFAULT
-                | Self::EXPERT_JOIN
-                | Self::DECODE_GREEDY
-                | Self::DECODE_SAMPLED
-                | Self::PREFILL_WRITE
-                | Self::PREFILL_GREEDY
-                | Self::PREFILL_OUTPUT
-                | Self::PREFILL_SCORED
-                | Self::HOST
-                | Self::HOST_DEALT
-        )
-    }
+    pub const DEFAULT: Self = Self::Default;
+    pub const EXPERT_JOIN: Self = Self::ExpertJoin;
+    pub const DECODE_GREEDY: Self = Self::DecodeGreedy;
+    pub const DECODE_SAMPLED: Self = Self::DecodeSampled;
+    pub const PREFILL_WRITE: Self = Self::PrefillWrite;
+    pub const PREFILL_GREEDY: Self = Self::PrefillGreedy;
+    pub const PREFILL_OUTPUT: Self = Self::PrefillOutput;
+    pub const PREFILL_SCORED: Self = Self::PrefillScored;
+    pub const HOST: Self = Self::Host;
+    pub const HOST_DEALT: Self = Self::HostDealt;
 
     /// Whether this mode picks each row's token by argmax.
     pub const fn is_greedy(&self) -> bool {
-        self.greedy
+        matches!(
+            self,
+            Self::DecodeGreedy | Self::PrefillWrite | Self::PrefillGreedy
+        )
     }
 
     /// Whether this mode scores prompt targets.
     pub const fn is_scores(&self) -> bool {
-        self.scores
+        matches!(self, Self::PrefillScored)
     }
 
     /// Whether this mode projects sampling logits.
     pub const fn has_outputs(&self) -> bool {
-        self.outputs
+        matches!(
+            self,
+            Self::DecodeGreedy
+                | Self::DecodeSampled
+                | Self::PrefillGreedy
+                | Self::PrefillOutput
+                | Self::PrefillScored
+        )
     }
 
     /// Whether this mode executes outside device token graphs.
     pub const fn is_host(&self) -> bool {
-        self.host
+        matches!(self, Self::Host | Self::HostDealt)
     }
 
     /// Whether this host mode executes in every process holding ranks of its group.
     pub const fn is_dealt(&self) -> bool {
-        self.dealt
+        matches!(self, Self::HostDealt)
     }
 
     /// Whether this mode continues rows from device progress.
     pub const fn is_progress(&self) -> bool {
-        self.progress
+        matches!(self, Self::DecodeGreedy | Self::DecodeSampled)
     }
 
     /// Whether this mode is an auxiliary expert-parallel union join step.
     pub const fn is_join(&self) -> bool {
-        self.join
+        matches!(self, Self::ExpertJoin)
     }
 
     /// Human-readable step label combining `function` and this mode for logs and error messages.
     pub fn label<'a>(&self, function: &'a str) -> Cow<'a, str> {
-        if *self == Self::DEFAULT || self.host || self.join {
-            return Cow::Borrowed(function);
-        }
-        if self.progress {
-            return Cow::Owned(format!(
-                "{function}_{}",
-                if self.greedy { "greedy" } else { "sampled" }
-            ));
-        }
-        if self.scores {
-            Cow::Owned(format!("{function}_scored"))
-        } else if !self.outputs {
-            Cow::Owned(format!("{function}_write"))
-        } else if self.greedy {
-            Cow::Owned(format!("{function}_greedy"))
-        } else {
-            Cow::Owned(format!("{function}_output"))
+        match self {
+            Self::Default | Self::Host | Self::HostDealt | Self::ExpertJoin => {
+                Cow::Borrowed(function)
+            }
+            Self::DecodeGreedy => Cow::Owned(format!("{function}_greedy")),
+            Self::DecodeSampled => Cow::Owned(format!("{function}_sampled")),
+            Self::PrefillScored => Cow::Owned(format!("{function}_scored")),
+            Self::PrefillWrite => Cow::Owned(format!("{function}_write")),
+            Self::PrefillGreedy => Cow::Owned(format!("{function}_greedy")),
+            Self::PrefillOutput => Cow::Owned(format!("{function}_output")),
         }
     }
 }
@@ -837,22 +737,22 @@ impl Shape {
 
     /// Whether this shape continues its rows from their progress on the device.
     pub fn is_decode(&self) -> bool {
-        self.mode.progress
+        self.mode.is_progress()
     }
 
     /// Whether this shape is an ingest (prefill) forward.
     pub fn is_prefill(&self) -> bool {
-        !self.mode.host && !self.mode.progress && !self.mode.join
+        !self.mode.is_host() && !self.mode.is_progress() && !self.mode.is_join()
     }
 
     /// Whether this shape is an expert-union join.
     pub fn is_expert_join(&self) -> bool {
-        self.mode.join
+        self.mode.is_join()
     }
 
     /// Whether this shape is a host/media computation rather than a device token step.
     pub fn is_media(&self) -> bool {
-        self.mode.host
+        self.mode.is_host()
     }
 
     /// Display label combining function name and mode.
@@ -1060,7 +960,7 @@ pub struct MediaRow {
     /// alone. `None` when every rank of the group runs its share: a video decode round, whose
     /// units are dealt to the ranks of the decoder group, in order in an even round and in reverse
     /// in an odd one, each decoding its own, and the encode of a round, which each process runs
-    /// over the units its ranks decoded ([`StepMode::dealt`]).
+    /// over the units its ranks decoded ([`StepMode::is_dealt`]).
     pub rank: Option<u32>,
     /// The declared results the call reads, then those it writes, as positions in the request's
     /// product table, which holds one block per declared result in the order the scheduler asked
@@ -1118,12 +1018,6 @@ impl ScheduleOutput {
     ///
     /// [`ValidationError`] naming the first rule the batch breaks.
     pub fn check(&self) -> ValidationResult<()> {
-        ensure_valid!(
-            self.shape.mode.is_valid(),
-            "batch {} carries an illegal StepMode combination: {:?}",
-            self.id.0,
-            self.shape.mode
-        );
         let mut requests = HashSet::with_capacity(self.requests.len());
         ensure_valid!(
             self.requests
@@ -1358,14 +1252,14 @@ impl Columns {
         Ok(())
     }
 
-    /// Checks that prompt-scoring targets match `shape.mode.scores` and banned token lists are sorted.
+    /// Checks that prompt-scoring targets match `shape.mode.is_scores()` and banned token lists are sorted.
     fn check_targets_and_bans(&self, shape: &Shape) -> ValidationResult<()> {
         let scores = self.targets.iter().any(|target| *target >= 0);
         ensure_valid!(
-            scores == shape.mode.scores,
+            scores == shape.mode.is_scores(),
             "a {} batch {} prompt targets",
             shape.label(),
-            if shape.mode.scores {
+            if shape.mode.is_scores() {
                 "names no"
             } else {
                 "names"
@@ -1809,53 +1703,81 @@ mod tests {
     }
 
     #[test]
-    fn step_mode_rejects_illegal_flag_combinations() {
-        for valid in [
-            StepMode::DEFAULT,
-            StepMode::EXPERT_JOIN,
-            StepMode::DECODE_GREEDY,
-            StepMode::DECODE_SAMPLED,
-            StepMode::PREFILL_WRITE,
-            StepMode::PREFILL_GREEDY,
-            StepMode::PREFILL_OUTPUT,
-            StepMode::PREFILL_SCORED,
-            StepMode::HOST,
-            StepMode::HOST_DEALT,
-        ] {
-            assert!(valid.is_valid(), "{valid:?} must be valid");
-        }
-
-        let illegal = [
-            StepMode {
-                host: true,
-                progress: true,
-                ..StepMode::DEFAULT
-            },
-            StepMode {
-                join: true,
-                greedy: true,
-                ..StepMode::DEFAULT
-            },
-            StepMode {
-                progress: true,
-                scores: true,
-                outputs: true,
-                ..StepMode::DEFAULT
-            },
-            StepMode {
-                dealt: true,
-                ..StepMode::DEFAULT
-            },
-            StepMode {
-                scores: true,
-                ..StepMode::DEFAULT
-            },
+    fn step_mode_enum_preserves_predicate_algebra_labels_and_ordering() {
+        let modes = [
+            (
+                StepMode::Default,
+                (false, false, false, false, false, false, false),
+                "f",
+            ),
+            (
+                StepMode::ExpertJoin,
+                (false, false, false, false, false, false, true),
+                "f",
+            ),
+            (
+                StepMode::Host,
+                (false, false, false, true, false, false, false),
+                "f",
+            ),
+            (
+                StepMode::HostDealt,
+                (false, false, false, true, true, false, false),
+                "f",
+            ),
+            (
+                StepMode::PrefillOutput,
+                (false, false, true, false, false, false, false),
+                "f_output",
+            ),
+            (
+                StepMode::DecodeSampled,
+                (false, false, true, false, false, true, false),
+                "f_sampled",
+            ),
+            (
+                StepMode::PrefillScored,
+                (false, true, true, false, false, false, false),
+                "f_scored",
+            ),
+            (
+                StepMode::PrefillWrite,
+                (true, false, false, false, false, false, false),
+                "f_write",
+            ),
+            (
+                StepMode::PrefillGreedy,
+                (true, false, true, false, false, false, false),
+                "f_greedy",
+            ),
+            (
+                StepMode::DecodeGreedy,
+                (true, false, true, false, false, true, false),
+                "f_greedy",
+            ),
         ];
-        for mode in illegal {
-            assert!(!mode.is_valid(), "{mode:?} must be rejected as illegal");
-            let mut batch = verification();
-            batch.shape.mode = mode;
-            assert!(refusal(&batch).contains("illegal StepMode combination"));
+
+        for (mode, expected, label) in modes {
+            let actual = (
+                mode.is_greedy(),
+                mode.is_scores(),
+                mode.has_outputs(),
+                mode.is_host(),
+                mode.is_dealt(),
+                mode.is_progress(),
+                mode.is_join(),
+            );
+            assert_eq!(actual, expected, "predicates for {mode:?}");
+            assert_eq!(mode.label("f"), label, "label for {mode:?}");
+            let encoded = service::msgpack::encode(&mode).expect("encode StepMode");
+            let decoded: StepMode = service::msgpack::decode(&encoded).expect("decode StepMode");
+            assert_eq!(decoded, mode);
         }
+        assert!(
+            modes
+                .windows(2)
+                .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1),
+            "enum Ord matches lexicographic (greedy, scores, outputs, host, dealt, progress, join)"
+        );
     }
 }

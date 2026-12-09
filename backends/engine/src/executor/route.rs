@@ -35,11 +35,11 @@
 //!   the round's units (`runners::decoder`). A rank whose runners do not serve the batch's phase
 //!   passes it too.
 //! - **Host work where its blocks lie.** A batch of a host phase (an image's encoding for a
-//!   token request, [`crate::batch::StepMode::host`]) is work of the host, not of a rank's
+//!   token request, [`crate::batch::StepMode::is_host`]) is work of the host, not of a rank's
 //!   device. A batch whose rows name no rank runs on one rank of each process that runs it, the
 //!   first of the process's workers of the group that serves its phase, as if its rows named
 //!   that rank, and every other rank passes its number. A video encode round runs in every
-//!   process that holds ranks of the group ([`crate::batch::StepMode::dealt`]): each encodes the
+//!   process that holds ranks of the group ([`crate::batch::StepMode::is_dealt`]): each encodes the
 //!   units its own ranks decoded, which no other process reaches, into their encoded blocks
 //!   there; a process none of whose workers serves the phase passes it. Every other host batch
 //!   runs once: here when a worker of this node serves its phase, otherwise on the group's
@@ -541,7 +541,7 @@ impl Route {
 impl Group {
     /// Whether `batch`, passed with `pass`, is host work its rows leave to no rank
     /// (module documentation): `None` for any other job; otherwise whether every process runs
-    /// it ([`crate::batch::StepMode::dealt`]) and the rank of this node that runs it, the first
+    /// it ([`crate::batch::StepMode::is_dealt`]) and the rank of this node that runs it, the first
     /// of this node's workers of the group that serves its phase, `None` when none here does.
     fn host_work(
         &self,
@@ -550,7 +550,7 @@ impl Group {
         pass: bool,
     ) -> Result<Option<(bool, Option<u32>)>> {
         let mode = batch.shape.mode;
-        if pass || !mode.host || batch.media.is_empty() || named.is_some() {
+        if pass || !mode.is_host() || batch.media.is_empty() || named.is_some() {
             return Ok(None);
         }
         // A call of a media request is device work of the block that computes its function:
@@ -571,7 +571,7 @@ impl Group {
                     .map_err(|_| Error::Invalid(format!("rank {place} of a group overflows a u32")))
             })
             .transpose()?;
-        Ok(Some((mode.dealt, rank)))
+        Ok(Some((mode.is_dealt(), rank)))
     }
 
     /// Whether the group's ranks can take `batch`: a rank it names is one of this node's

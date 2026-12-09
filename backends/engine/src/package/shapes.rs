@@ -182,7 +182,9 @@ fn probe_shapes(
         true => shape_host,
         false => shape_host.placed_in(blocks.clone(), unread.to_vec()),
     };
-    let (shape_objects, shape_host) = shape_host.into_objects();
+    let store = Arc::new(crate::stats::Store::new());
+    let (shape_objects, shape_host) =
+        shape_host.into_objects(&store, Arc::new(registry::Unreachable));
     let mut shapes =
         Registry::with_builtins(builtins, module, shape_objects, Budget::MODEL).map_err(refused)?;
     if !shapes.resolves(MODEL, architecture) {

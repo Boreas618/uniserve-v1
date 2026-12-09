@@ -518,9 +518,9 @@ fn usage(pages: Pages) -> f64 {
 /// are counted in, derived from its step mode flags: `decode` (1) for token progress, `flow` (2)
 /// for host/media work and expert-join auxiliary steps, and `prefill` (0) for context ingestion.
 fn domain_of(shape: &crate::batch::Shape) -> usize {
-    if shape.mode.progress {
+    if shape.mode.is_progress() {
         1
-    } else if shape.mode.host || shape.mode.join {
+    } else if shape.mode.is_host() || shape.mode.is_join() {
         2
     } else {
         0
