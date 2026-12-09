@@ -84,7 +84,7 @@ use super::contexts::{Contexts, Hold};
 use super::network::{Direction, Inbound, Lease, Network, Source};
 use super::storage::{Fabric, Mapping};
 use super::storage_name;
-use super::transport::{ActiveTransfer, RowTransfer, remote_path};
+use super::transport::{ActiveTransfer, RegionHandle, RowTransfer, remote_path};
 
 /// What runs a copy thread's copies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -439,6 +439,15 @@ struct State {
 /// completion event on a device copy thread (matching `platform::CopyBatch`'s 256-entry hardware
 /// batch size while keeping preemption latency bounded by `Sizing::bytes`).
 const MAX_DEVICE_BATCH_PIECES: usize = 256;
+
+/// Maximum number of small pieces coalesced into a single RDMA submission on a network copy
+/// thread, reducing per-piece NIXL/UCX descriptor-list and agent-mutex overhead by orders of
+/// magnitude while keeping pacing and preemption latency bounded by `Sizing::bytes`.
+const MAX_NETWORK_BATCH_PIECES: usize = 256;
+
+/// Maximum individual row descriptors packed into a single RDMA request so 2D pitched batches
+/// keep per-request NIXL/UCX critical sections bounded.
+const MAX_NETWORK_BATCH_DESCRIPTORS: usize = 512;
 
 /// What a copy thread does next.
 enum Next {
@@ -1685,8 +1694,30 @@ impl Copier for HostCopier {
     }
 }
 
-/// This process's NIXL agent and Transfer Engine, with READs from another host's storage into
-/// this host's and WRITEs the other way.
+/// One sub-batch of resolved pieces ready to post as a single batched RDMA request.
+struct PreparedSubBatch {
+    endpoint: String,
+    direction: Direction,
+    items: Vec<(RegionHandle, Arc<Source>, RowTransfer)>,
+}
+
+/// In-flight RDMA transfer(s) submitted for one [`NetworkCopier`] batch.
+struct NetworkFlight {
+    /// Transfers already posted on the RDMA transport (length 1 for the common homogeneous,
+    /// disjoint batch).
+    active: Vec<ActiveTransfer>,
+    /// Deferred sub-batches that overlap an earlier destination range in the same batch and must
+    /// post sequentially only after `active` completes.
+    serialized: VecDeque<PreparedSubBatch>,
+    /// Failure from posting a later sub-batch after an earlier one was already posted:
+    /// `complete_batch` waits/settles all `active` transfers before surfacing this error.
+    post_error: Option<String>,
+    /// When the batch's bytes are due at the link's calibrated bandwidth.
+    due: Instant,
+}
+
+/// This process's NIXL agent and Transfer Engine, with batched READs from another host's storage
+/// into this host's and WRITEs the other way.
 struct NetworkCopier<'a> {
     network: &'a Network,
     /// The rate of the link's READs, in bytes per second.
@@ -1696,102 +1727,465 @@ struct NetworkCopier<'a> {
 }
 
 impl Copier for NetworkCopier<'_> {
-    /// The READ or WRITE, and when its bytes are due.
-    type Flight = (ActiveTransfer, Instant);
+    type Flight = NetworkFlight;
 
     const ASYNCHRONOUS: bool = true;
+    const MAX_BATCH_PIECES: usize = MAX_NETWORK_BATCH_PIECES;
 
     fn submit_batch(&mut self, pieces: &[Piece]) -> Result<Self::Flight, String> {
-        let piece = &pieces[0];
-        let transfer = post(self.network, piece)?;
-        // Its bytes follow those of the READs posted before it.
-        let seconds = piece.copied() as f64 / self.bandwidth;
+        let (disjoint, mut serialized) = prepare_network_sub_batches(self.network, pieces)?;
+        let mut active = Vec::with_capacity(disjoint.len());
+        let mut post_error = None;
+        for sub in disjoint {
+            match post_sub_batch(self.network, &sub) {
+                Ok(transfer) => active.push(transfer),
+                Err(error) => {
+                    if active.is_empty() {
+                        return Err(error);
+                    }
+                    // Earlier sub-batches are already in flight on the NIC: return them inside
+                    // `NetworkFlight` so `complete_batch` settles every in-flight transfer before
+                    // failing the task and releasing `pieces`.
+                    serialized.clear();
+                    post_error = Some(error);
+                    break;
+                }
+            }
+        }
+        let batch_bytes: u64 = pieces.iter().map(Piece::copied).sum();
+        let seconds = batch_bytes as f64 / self.bandwidth;
         self.due = self.due.max(Instant::now()) + Duration::from_secs_f64(seconds);
-        Ok((transfer, self.due))
+        tracing::debug!(
+            task = pieces[0].task,
+            pieces = pieces.len(),
+            batches = active.len() + serialized.len(),
+            bytes = batch_bytes,
+            "posted a batched transfer with another host"
+        );
+        Ok(NetworkFlight {
+            active,
+            serialized,
+            post_error,
+            due: self.due,
+        })
     }
 
-    fn complete_batch(&mut self, pieces: &[Piece], (mut transfer, due): Self::Flight) -> Copied {
-        let piece = &pieces[0];
-        // A READ or a WRITE that failed (another host or the network failed) fails its task, not
-        // the process: no CUDA context took part in it. It frees its regions only once the
-        // transport saw it end or stop.
-        let Err(error) = transfer.wait(due, NETWORK_WAIT_TIMEOUT) else {
-            tracing::debug!(task = piece.task, "a transfer with another host completed");
-            return Copied::Whole;
-        };
-        let message = format!("a transfer with another host failed: {error}");
-        if transfer.settle() {
-            tracing::debug!(
-                task = piece.task,
+    fn complete_batch(&mut self, pieces: &[Piece], mut flight: Self::Flight) -> Copied {
+        let task = pieces[0].task;
+        // Wait for every already-posted transfer. If any transfer fails, settle every remaining
+        // in-flight transfer in `flight.active` before returning `Failed` so no RDMA operation can
+        // outlive `pieces`'s buffers; any unsettled transfer escalates to `Copied::Lost`.
+        let mut first_error: Option<String> = None;
+        let mut unsettled: Vec<ActiveTransfer> = Vec::new();
+        for mut transfer in flight.active {
+            let wait_due = if first_error.is_some() {
+                Instant::now()
+            } else {
+                flight.due
+            };
+            if let Err(error) = transfer.wait(wait_due, NETWORK_WAIT_TIMEOUT) {
+                let message = format!("a transfer with another host failed: {error}");
+                if first_error.is_none() {
+                    first_error = Some(message.clone());
+                }
+                if transfer.settle() {
+                    tracing::debug!(task, message, "a transfer with another host ended");
+                } else {
+                    tracing::error!(
+                        task,
+                        message,
+                        "a transfer with another host was not seen to end; its regions stay held \
+                         while this process runs"
+                    );
+                    unsettled.push(transfer);
+                }
+            }
+        }
+        if !unsettled.is_empty() {
+            let message = first_error
+                .unwrap_or_else(|| "a transfer with another host was not seen to end".to_owned());
+            return Copied::Lost {
                 message,
-                "a transfer with another host ended"
-            );
+                held: Box::new((pieces.to_vec(), unsettled)),
+            };
+        }
+        if let Some(message) = first_error {
             return Copied::Failed(message);
         }
-        tracing::error!(
-            task = piece.task,
-            message,
-            "a transfer with another host was not seen to end; its regions stay held while this process runs"
-        );
-        Copied::Lost {
-            message,
-            held: Box::new((piece.clone(), transfer)),
+        if let Some(message) = flight.post_error {
+            return Copied::Failed(message);
         }
+
+        // Run any deferred WAW-overlapping sub-batches strictly sequentially now that earlier
+        // writes completed.
+        while let Some(sub) = flight.serialized.pop_front() {
+            let mut transfer = match post_sub_batch(self.network, &sub) {
+                Ok(transfer) => transfer,
+                Err(message) => return Copied::Failed(message),
+            };
+            if let Err(error) = transfer.wait(Instant::now(), NETWORK_WAIT_TIMEOUT) {
+                let message = format!("a transfer with another host failed: {error}");
+                if transfer.settle() {
+                    tracing::debug!(task, message, "a transfer with another host ended");
+                    return Copied::Failed(message);
+                }
+                tracing::error!(
+                    task,
+                    message,
+                    "a transfer with another host was not seen to end; its regions stay held \
+                     while this process runs"
+                );
+                return Copied::Lost {
+                    message,
+                    held: Box::new((pieces.to_vec(), transfer)),
+                };
+            }
+        }
+
+        tracing::debug!(
+            task,
+            pieces = pieces.len(),
+            "a batched transfer with another host completed"
+        );
+        Copied::Whole
     }
 }
 
-/// Posts `piece` as one READ or WRITE over the transport named by its remote endpoint: registers
-/// this host's allocation if needed (device storage in its GPU session, host storage on the
-/// allocation) and submits the row-strided spans through [`Network::post`].
-fn post(network: &Network, piece: &Piece) -> Result<ActiveTransfer, String> {
-    let (remote, mapped, hold, transfer) = match (&piece.source, &piece.destination) {
-        (End::Remote(source), End::Given { mapped, hold }) => (
-            source,
-            mapped,
-            hold,
-            RowTransfer {
-                direction: Direction::Read,
-                local_offset: piece.destination_offset,
-                local_pitch: piece.destination_pitch,
-                remote_offset: piece.source_offset,
-                remote_pitch: piece.source_pitch,
-                row_bytes: piece.bytes,
-                rows: piece.rows,
-            },
-        ),
-        (End::Given { mapped, hold }, End::Remote(destination)) => (
-            destination,
-            mapped,
-            hold,
-            RowTransfer {
-                direction: Direction::Write,
-                local_offset: piece.source_offset,
-                local_pitch: piece.source_pitch,
-                remote_offset: piece.destination_offset,
-                remote_pitch: piece.destination_pitch,
-                row_bytes: piece.bytes,
-                rows: piece.rows,
-            },
-        ),
-        _ => {
-            return Err(
-                "a READ or a WRITE moves bytes between another host's storage and this host's"
-                    .into(),
-            );
+fn post_sub_batch(network: &Network, sub: &PreparedSubBatch) -> Result<ActiveTransfer, String> {
+    let refs: Vec<(&RegionHandle, &super::transport::RemoteTarget, RowTransfer)> = sub
+        .items
+        .iter()
+        .map(|(local, remote, transfer)| (local, &remote.reach, *transfer))
+        .collect();
+    network.post_batch(&sub.endpoint, sub.direction, &refs)
+}
+
+/// Resolves local registrations (cached per `(transport, mapping_id)` across the batch) and
+/// partitions `pieces` into disjoint batched RDMA requests plus any deferred WAW-overlapping
+/// sub-batches.
+fn prepare_network_sub_batches(
+    network: &Network,
+    pieces: &[Piece],
+) -> Result<(Vec<PreparedSubBatch>, VecDeque<PreparedSubBatch>), String> {
+    let mut reg_cache: HashMap<(Transport, u64), RegionHandle> = HashMap::new();
+    let mut resolved = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let (remote, mapped, hold, transfer, dst_key, dst_interval) =
+            match (&piece.source, &piece.destination) {
+                (End::Remote(source), End::Given { mapped, hold }) => {
+                    let span = piece_extent(piece.rows, piece.bytes, piece.destination_pitch)
+                        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+                    let dst_end = piece
+                        .destination_offset
+                        .checked_add(span)
+                        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+                    (
+                        source,
+                        mapped,
+                        hold,
+                        RowTransfer {
+                            direction: Direction::Read,
+                            local_offset: piece.destination_offset,
+                            local_pitch: piece.destination_pitch,
+                            remote_offset: piece.source_offset,
+                            remote_pitch: piece.source_pitch,
+                            row_bytes: piece.bytes,
+                            rows: piece.rows,
+                        },
+                        mapped.id(),
+                        (piece.destination_offset, dst_end),
+                    )
+                }
+                (End::Given { mapped, hold }, End::Remote(destination)) => {
+                    let span = piece_extent(piece.rows, piece.bytes, piece.destination_pitch)
+                        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+                    let dst_end = piece
+                        .destination_offset
+                        .checked_add(span)
+                        .ok_or_else(|| "a piece's destination range overflows".to_owned())?;
+                    (
+                        destination,
+                        mapped,
+                        hold,
+                        RowTransfer {
+                            direction: Direction::Write,
+                            local_offset: piece.source_offset,
+                            local_pitch: piece.source_pitch,
+                            remote_offset: piece.destination_offset,
+                            remote_pitch: piece.destination_pitch,
+                            row_bytes: piece.bytes,
+                            rows: piece.rows,
+                        },
+                        Arc::as_ptr(destination) as usize as u64,
+                        (piece.destination_offset, dst_end),
+                    )
+                }
+                _ => {
+                    return Err(
+                        "a READ or a WRITE moves bytes between another host's storage and this \
+                         host's"
+                            .into(),
+                    );
+                }
+            };
+        let transport = remote.reach.transport();
+        let cache_key = (transport, mapped.id());
+        let local = match reg_cache.get(&cache_key) {
+            Some(cached) => cached.clone(),
+            None => {
+                let handle = network.register_local(transport, mapped, hold.as_ref())?;
+                reg_cache.insert(cache_key, handle.clone());
+                handle
+            }
+        };
+        resolved.push((local, Arc::clone(remote), transfer, dst_key, dst_interval));
+    }
+
+    Ok(partition_network_sub_batches(resolved))
+}
+
+type ResolvedNetworkItem = (RegionHandle, Arc<Source>, RowTransfer, u64, (u64, u64));
+
+/// Partitions resolved RDMA items into disjoint batched sub-batches (bounded by
+/// [`MAX_NETWORK_BATCH_DESCRIPTORS`] and compatible remote target) plus sequential `serialized`
+/// sub-batches whenever a WAW destination overlap hazard is present.
+fn partition_network_sub_batches(
+    resolved: Vec<ResolvedNetworkItem>,
+) -> (Vec<PreparedSubBatch>, VecDeque<PreparedSubBatch>) {
+    let mut disjoint: Vec<PreparedSubBatch> = Vec::new();
+    let mut serialized: VecDeque<PreparedSubBatch> = VecDeque::new();
+    let mut dst_trackers: HashMap<u64, BatchOverlapTracker> = HashMap::new();
+    let mut current_descs: usize = 0;
+    let mut in_serialized = false;
+
+    for (local, remote, transfer, dst_key, dst_interval) in resolved {
+        let item_descs = transfer.descriptor_count();
+        let overlaps_prior = dst_trackers
+            .get(&dst_key)
+            .is_some_and(|tracker| tracker.conflicts(dst_interval, (0, 0)));
+
+        if overlaps_prior {
+            // A destination-overlap (WAW) hazard requires earlier writes to complete before this
+            // piece is posted; move into sequential `serialized` sub-batches and reset trackers.
+            in_serialized = true;
+            dst_trackers.clear();
+            serialized.push_back(PreparedSubBatch {
+                endpoint: remote.endpoint.clone(),
+                direction: transfer.direction,
+                items: vec![(local, remote, transfer)],
+            });
+            dst_trackers
+                .entry(dst_key)
+                .or_default()
+                .record(dst_interval, (0, 0));
+            current_descs = item_descs;
+            continue;
         }
+
+        let target_list: Option<&mut PreparedSubBatch> = if in_serialized {
+            serialized.back_mut()
+        } else {
+            disjoint.last_mut()
+        };
+        let can_append = target_list.as_ref().is_some_and(|batch| {
+            batch.endpoint == remote.endpoint
+                && batch.direction == transfer.direction
+                && batch.items.first().is_some_and(|(_, first_remote, _)| {
+                    first_remote.reach.same_target(&remote.reach)
+                })
+                && current_descs.saturating_add(item_descs) <= MAX_NETWORK_BATCH_DESCRIPTORS
+        });
+
+        if can_append && let Some(batch) = target_list {
+            batch.items.push((local, remote, transfer));
+            current_descs = current_descs.saturating_add(item_descs);
+        } else {
+            let new_batch = PreparedSubBatch {
+                endpoint: remote.endpoint.clone(),
+                direction: transfer.direction,
+                items: vec![(local, remote, transfer)],
+            };
+            if in_serialized {
+                serialized.push_back(new_batch);
+            } else {
+                disjoint.push(new_batch);
+            }
+            current_descs = item_descs;
+        }
+        dst_trackers
+            .entry(dst_key)
+            .or_default()
+            .record(dst_interval, (0, 0));
+    }
+
+    (disjoint, serialized)
+}
+
+fn piece_extent(rows: u64, bytes: u64, pitch: u64) -> Option<u64> {
+    (rows.max(1) - 1)
+        .checked_mul(pitch)
+        .and_then(|step| step.checked_add(bytes))
+}
+
+/// Coalesces physically contiguous [`Inbound`] moves within each task round to shrink span count
+/// before exposure, registration, and RDMA submission.
+///
+/// - Contiguous 2D moves (`rows > 1 && bytes == remote_pitch == local_pitch`) are folded into 1D.
+/// - When all moves in a round write pairwise-disjoint destination intervals (true for all KV,
+///   GDN, MTP, and weight migrations; note source and destination live on different hosts so
+///   RAW/WAR is impossible), moves are sorted by `(remote_offset, local_offset)` per
+///   `(endpoint, deployment, direction, transport, region, local_id)` bucket and every contiguous
+///   run is merged into one move.
+/// - If any two moves in a round have overlapping destination intervals (WAW hazard), input order
+///   is strictly preserved and only consecutive contiguous moves are merged.
+fn coalesce_inbound(moves: Vec<Inbound>) -> Vec<Inbound> {
+    if moves.is_empty() {
+        return moves;
+    }
+
+    // Group by round in ascending round order while folding contiguous 2D moves into 1D.
+    let mut by_round: BTreeMap<u32, Vec<Inbound>> = BTreeMap::new();
+    for mut m in moves {
+        if m.rows > 1
+            && m.bytes == m.remote_pitch
+            && m.bytes == m.local_pitch
+            && let Some(total) = m.bytes.checked_mul(m.rows)
+        {
+            m.bytes = total;
+            m.rows = 1;
+            m.remote_pitch = 0;
+            m.local_pitch = 0;
+        }
+        by_round.entry(m.round).or_default().push(m);
+    }
+
+    let mut out = Vec::new();
+    for (_, round_moves) in by_round {
+        if round_moves.len() <= 1 {
+            out.extend(round_moves);
+            continue;
+        }
+        if inbound_destinations_disjoint(&round_moves) {
+            coalesce_disjoint_inbound(round_moves, &mut out);
+        } else {
+            coalesce_adjacent_inbound(round_moves, &mut out);
+        }
+    }
+    out
+}
+
+/// Returns whether every move in `moves` writes a strictly disjoint destination byte interval.
+fn inbound_destinations_disjoint(moves: &[Inbound]) -> bool {
+    type RemoteDstKey<'a> = (&'a str, &'a str, &'a ::storage::protocol::Region);
+    let mut local_dsts: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    let mut remote_dsts: HashMap<RemoteDstKey<'_>, Vec<(u64, u64)>> = HashMap::new();
+
+    for m in moves {
+        match m.direction {
+            Direction::Read => {
+                let Some(extent) = piece_extent(m.rows, m.bytes, m.local_pitch) else {
+                    return false;
+                };
+                let Some(end) = m.local_offset.checked_add(extent) else {
+                    return false;
+                };
+                local_dsts
+                    .entry(m.local.id())
+                    .or_default()
+                    .push((m.local_offset, end));
+            }
+            Direction::Write => {
+                let Some(extent) = piece_extent(m.rows, m.bytes, m.remote_pitch) else {
+                    return false;
+                };
+                let Some(end) = m.remote_offset.checked_add(extent) else {
+                    return false;
+                };
+                remote_dsts
+                    .entry((&m.endpoint, &m.deployment, &m.region))
+                    .or_default()
+                    .push((m.remote_offset, end));
+            }
+        }
+    }
+
+    let all_disjoint = |intervals: &mut [(u64, u64)]| {
+        intervals.sort_unstable();
+        intervals.windows(2).all(|pair| pair[0].1 <= pair[1].0)
     };
-    let transport = remote.reach.transport();
-    let local = network.register_local(transport, mapped, hold.as_ref())?;
-    let flight = network.post(&remote.endpoint, &remote.reach, &local, transfer)?;
-    tracing::debug!(
-        task = piece.task,
-        bytes = piece.bytes,
-        endpoint = remote.endpoint,
-        ?transport,
-        direction = ?transfer.direction,
-        "posted a transfer with another host"
+    local_dsts
+        .values_mut()
+        .all(|intervals| all_disjoint(intervals))
+        && remote_dsts
+            .values_mut()
+            .all(|intervals| all_disjoint(intervals))
+}
+
+fn can_merge_inbound(prev: &Inbound, next: &Inbound) -> bool {
+    prev.rows == 1
+        && next.rows == 1
+        && prev.bytes > 0
+        && next.bytes > 0
+        && prev.round == next.round
+        && prev.direction == next.direction
+        && prev.transport == next.transport
+        && prev.local.id() == next.local.id()
+        && prev.endpoint == next.endpoint
+        && prev.deployment == next.deployment
+        && prev.region == next.region
+        && prev.remote_offset.checked_add(prev.bytes) == Some(next.remote_offset)
+        && prev.local_offset.checked_add(prev.bytes) == Some(next.local_offset)
+        && prev.bytes.checked_add(next.bytes).is_some()
+}
+
+fn coalesce_disjoint_inbound(moves: Vec<Inbound>, out: &mut Vec<Inbound>) {
+    type BucketKey = (
+        String,
+        String,
+        Direction,
+        Transport,
+        ::storage::protocol::Region,
+        u64,
     );
-    Ok(flight)
+    let mut order: Vec<BucketKey> = Vec::new();
+    let mut buckets: HashMap<BucketKey, Vec<Inbound>> = HashMap::new();
+    for m in moves {
+        let key = (
+            m.endpoint.clone(),
+            m.deployment.clone(),
+            m.direction,
+            m.transport,
+            m.region.clone(),
+            m.local.id(),
+        );
+        let bucket = buckets.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            Vec::new()
+        });
+        bucket.push(m);
+    }
+
+    for key in order {
+        let Some(mut bucket) = buckets.remove(&key) else {
+            continue;
+        };
+        bucket.sort_unstable_by_key(|m| (m.remote_offset, m.local_offset));
+        coalesce_adjacent_inbound(bucket, out);
+    }
+}
+
+fn coalesce_adjacent_inbound(moves: Vec<Inbound>, out: &mut Vec<Inbound>) {
+    let base = out.len();
+    for m in moves {
+        if out.len() > base
+            && let Some(last) = out.last_mut()
+            && can_merge_inbound(last, &m)
+        {
+            last.bytes += m.bytes;
+        } else {
+            out.push(m);
+        }
+    }
 }
 
 /// A task's pieces from other hosts, each on its copy thread, and the exposures
@@ -1812,6 +2206,8 @@ pub(super) fn pieces(
     moves: Vec<Inbound>,
     cancelled: &AtomicBool,
 ) -> Result<Sources, (TaskFailure, String)> {
+    let raw_moves = moves.len();
+    let moves = coalesce_inbound(moves);
     // The time other hosts took to expose their ranges, and this host to register its own
     // allocations with the transport (the first registration of an allocation is the slow one):
     // the stages of a task's copies from other hosts before any is posted.
@@ -1823,6 +2219,7 @@ pub(super) fn pieces(
         Ok(pieces) => {
             tracing::info!(
                 task,
+                raw_moves,
                 pieces = pieces.len(),
                 expose_ms,
                 register_ms = registering.elapsed().as_millis() as u64,
@@ -1849,6 +2246,9 @@ fn build_pieces(
     let mut pieces = Vec::with_capacity(moves.len());
     // Each fabric handle is imported once per task and GPU.
     let mut imports: HashMap<([u8; 64], DeviceId), Arc<Fabric>> = HashMap::new();
+    // Each local allocation is checked/registered with a transport once per task instead of once
+    // per span, avoiding thousands of redundant `Session::live` mutex locks.
+    let mut registered_local: HashSet<(Transport, u64)> = HashSet::new();
     for copy in moves {
         if cancelled.load(Ordering::Acquire) {
             return Err(copy_err(
@@ -1873,9 +2273,13 @@ fn build_pieces(
         };
         if copy.direction == Direction::Write {
             // A WRITE posts from this host's allocation into the other host's region.
-            network
-                .register_local(transport, &copy.local, copy.hold.as_ref())
-                .map_err(copy_err)?;
+            let reg_key = (transport, copy.local.id());
+            if !registered_local.contains(&reg_key) {
+                network
+                    .register_local(transport, &copy.local, copy.hold.as_ref())
+                    .map_err(copy_err)?;
+                registered_local.insert(reg_key);
+            }
             let link = Link {
                 source: copy.local.link_end(),
                 destination: source.end.clone(),
@@ -1952,9 +2356,13 @@ fn build_pieces(
                 }
             }
         }
-        network
-            .register_local(transport, mapped, hold.as_ref())
-            .map_err(copy_err)?;
+        let reg_key = (transport, mapped.id());
+        if !registered_local.contains(&reg_key) {
+            network
+                .register_local(transport, mapped, hold.as_ref())
+                .map_err(copy_err)?;
+            registered_local.insert(reg_key);
+        }
         let link = Link {
             source: source.end.clone(),
             destination: mapped.link_end(),
@@ -2354,5 +2762,290 @@ mod tests {
         assert_eq!(reports[0].0, 42);
         assert_eq!(reports[0].1, count as u64 * piece_bytes);
         assert!(matches!(reports[0].2, Some(TaskStatus::Complete)));
+    }
+
+    fn test_mapping(bytes: u64) -> Arc<Mapping> {
+        let (_read, write) = rustix::pipe::pipe().unwrap();
+        let gpus = crate::transfer::devices::Gpus::of(&[]).unwrap();
+        Arc::new(Mapping::new(
+            LinkEnd::Host,
+            bytes,
+            true,
+            write,
+            &gpus,
+            Arc::new(|_| {}),
+            None,
+        ))
+    }
+
+    fn test_inbound(
+        region_id: u64,
+        local: &Arc<Mapping>,
+        direction: Direction,
+        (remote_offset, local_offset): (u64, u64),
+        (bytes, rows, pitch): (u64, u64, u64),
+        round: u32,
+    ) -> Inbound {
+        Inbound {
+            endpoint: "peer-0:41007".to_owned(),
+            deployment: "dep".to_owned(),
+            direction,
+            transport: Transport::Nixl,
+            region: ::storage::protocol::Region::Part {
+                region: format!("region-{region_id}"),
+                rank: 0,
+            },
+            remote_offset,
+            local: Arc::clone(local),
+            hold: None,
+            local_offset,
+            bytes,
+            rows,
+            remote_pitch: pitch,
+            local_pitch: pitch,
+            round,
+        }
+    }
+
+    #[test]
+    fn coalesce_inbound_merges_out_of_order_disjoint_contiguous_runs_and_folds_2d() {
+        let local_a = test_mapping(1 << 30);
+        let local_b = test_mapping(1 << 30);
+
+        // Construct 2,560 fragmented 176 KiB spans across 4 (region, local) buckets in shuffled
+        // reverse order: each bucket has 640 contiguous spans -> must collapse to 4 spans total,
+        // plus 1 contiguous 2D move folded into 1D and merged with its neighbor, plus 1 separate
+        // round that must never merge across rounds.
+        let span = 176 * 1024_u64;
+        let mut moves = Vec::new();
+        for bucket in 0..4u64 {
+            let local = if bucket < 2 { &local_a } else { &local_b };
+            let local_base = (bucket % 2) * (512 << 20);
+            for i in (0..640u64).rev() {
+                moves.push(test_inbound(
+                    bucket,
+                    local,
+                    Direction::Read,
+                    (i * span, local_base + i * span),
+                    (span, 1, 0),
+                    0,
+                ));
+            }
+        }
+        // Contiguous 2D move immediately extending bucket 0's run (4 rows × 4096 bytes).
+        moves.push(test_inbound(
+            0,
+            &local_a,
+            Direction::Read,
+            (640 * span, 640 * span),
+            (4096, 4, 4096),
+            0,
+        ));
+        // Separate round 1 starting at the next offset must stay separate.
+        moves.push(test_inbound(
+            0,
+            &local_a,
+            Direction::Read,
+            (640 * span + 16_384, 640 * span + 16_384),
+            (4096, 1, 0),
+            1,
+        ));
+
+        let expected_bytes: u64 = moves.iter().map(|m| m.bytes * m.rows).sum();
+        let coalesced = coalesce_inbound(moves);
+        let actual_bytes: u64 = coalesced.iter().map(|m| m.bytes * m.rows).sum();
+        assert_eq!(actual_bytes, expected_bytes);
+        // 4 collapsed buckets in round 0 (bucket 0 absorbs the folded 2D move) + 1 move in round 1.
+        assert_eq!(coalesced.len(), 5);
+        assert_eq!(coalesced[0].bytes, 640 * span + 16_384);
+        assert_eq!(coalesced[0].rows, 1);
+        assert_eq!(coalesced[4].round, 1);
+        assert_eq!(coalesced[4].bytes, 4096);
+    }
+
+    #[test]
+    fn coalesce_inbound_preserves_order_on_overlapping_destinations_and_never_absorbs_zero() {
+        let local = test_mapping(1 << 20);
+
+        // Overlapping destination (WAW): move 0 writes [0..8192), move 1 writes [4096..12288).
+        // Must NOT reorder and must preserve exact sequence.
+        let waw_read = vec![
+            test_inbound(1, &local, Direction::Read, (8192, 0), (8192, 1, 0), 0),
+            test_inbound(1, &local, Direction::Read, (0, 4096), (8192, 1, 0), 0),
+        ];
+        let out = coalesce_inbound(waw_read);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].remote_offset, 8192);
+        assert_eq!(out[0].local_offset, 0);
+        assert_eq!(out[1].remote_offset, 0);
+        assert_eq!(out[1].local_offset, 4096);
+
+        // Same for Direction::Write with overlapping remote destination.
+        let waw_write = vec![
+            test_inbound(1, &local, Direction::Write, (0, 8192), (8192, 1, 0), 0),
+            test_inbound(1, &local, Direction::Write, (4096, 0), (8192, 1, 0), 0),
+        ];
+        let out_write = coalesce_inbound(waw_write);
+        assert_eq!(out_write.len(), 2);
+        assert_eq!(out_write[0].remote_offset, 0);
+        assert_eq!(out_write[1].remote_offset, 4096);
+
+        // A zero-byte span adjacent to a valid span must never be silently absorbed.
+        let with_zero = vec![
+            test_inbound(1, &local, Direction::Read, (0, 0), (4096, 1, 0), 0),
+            test_inbound(1, &local, Direction::Read, (4096, 4096), (0, 1, 0), 0),
+        ];
+        let out_zero = coalesce_inbound(with_zero);
+        assert_eq!(out_zero.len(), 2);
+        assert_eq!(out_zero[1].bytes, 0);
+    }
+
+    #[test]
+    fn network_copier_batches_up_to_max_pieces_and_splits_on_waw_or_descriptor_limit() {
+        const {
+            assert!(NetworkCopier::MAX_BATCH_PIECES == MAX_NETWORK_BATCH_PIECES);
+            assert!(NetworkCopier::MAX_BATCH_PIECES >= 256);
+        }
+
+        // Verify `run()` with a NetworkCopier-like batch size batches 409 small pieces into 2
+        // submissions instead of 409 individual NIXL transfers (the exact rank-1 PD regression).
+        struct CountingNetworkCopier {
+            batch_sizes: Vec<usize>,
+        }
+        impl Copier for CountingNetworkCopier {
+            type Flight = usize;
+            const ASYNCHRONOUS: bool = true;
+            const MAX_BATCH_PIECES: usize = MAX_NETWORK_BATCH_PIECES;
+
+            fn submit_batch(&mut self, pieces: &[Piece]) -> Result<usize, String> {
+                self.batch_sizes.push(pieces.len());
+                Ok(pieces.len())
+            }
+            fn complete_batch(&mut self, _pieces: &[Piece], _flight: usize) -> Copied {
+                Copied::Whole
+            }
+        }
+
+        let (shared, _wake_read, thread) = test_shared();
+        let piece_bytes = 176 * 1024;
+        enqueue_task(
+            &shared,
+            &thread,
+            7,
+            Priority::Request,
+            (0..409)
+                .map(|_| test_piece(7, piece_bytes, 1, piece_bytes))
+                .collect(),
+        );
+        // 50 GB/s RDMA link at 1 ms chunk -> ~50 MiB chunk budget (~290 pieces) capped by 256.
+        let cost = Cost {
+            bytes_per_second: 50_000_000_000,
+            overhead_ns: 30_000,
+        };
+        let mut copier = CountingNetworkCopier {
+            batch_sizes: Vec::new(),
+        };
+        run(&shared, &thread, &mut copier, cost, Instant::now());
+        assert_eq!(copier.batch_sizes, vec![256, 153]);
+
+        // Verify `partition_network_sub_batches`:
+        // (a) 200 disjoint pieces for one NIXL peer collapse into 1 single sub-batch;
+        // (b) a 2D piece pushing descriptor count over MAX_NETWORK_BATCH_DESCRIPTORS splits;
+        // (c) a WAW destination overlap moves into `serialized` so it posts only after prior
+        //     writes complete.
+        let local_handle =
+            RegionHandle::new::<super::super::nixl::Agent>(super::super::nixl::Region {
+                segment: super::super::nixl::Segment::Device,
+                address: 0x1000_0000,
+                len: 64 << 20,
+                key: 1,
+            });
+        let source = Arc::new(Source {
+            endpoint: "peer-0:41007".to_owned(),
+            end: LinkEnd::Remote {
+                endpoint: "peer-0:41007".to_owned(),
+                gpu: Some([1; 16]),
+            },
+            reach: super::super::transport::RemoteTarget::new::<super::super::nixl::Agent>(
+                super::super::transport::NixlEndpoint {
+                    peer: "nixl-peer-0".to_owned(),
+                    region: super::super::nixl::Region {
+                        segment: super::super::nixl::Segment::Device,
+                        address: 0x2000_0000,
+                        len: 64 << 20,
+                        key: 2,
+                    },
+                },
+            ),
+            offset: 0,
+            len: 64 << 20,
+            fabric: None,
+        });
+
+        let mut items: Vec<ResolvedNetworkItem> = (0..200u64)
+            .map(|i| {
+                let off = i * 8192;
+                (
+                    local_handle.clone(),
+                    Arc::clone(&source),
+                    RowTransfer {
+                        direction: Direction::Read,
+                        local_offset: off,
+                        local_pitch: 0,
+                        remote_offset: off,
+                        remote_pitch: 0,
+                        row_bytes: 4096,
+                        rows: 1,
+                    },
+                    1,
+                    (off, off + 4096),
+                )
+            })
+            .collect();
+
+        let (disjoint_only, serialized_empty) = partition_network_sub_batches(items.clone());
+        assert_eq!(disjoint_only.len(), 1);
+        assert_eq!(disjoint_only[0].items.len(), 200);
+        assert!(serialized_empty.is_empty());
+
+        // Add a non-contiguous 2D piece with 400 rows (200 + 400 = 600 > 512) -> splits disjoint.
+        let wide_off = 200 * 8192;
+        items.push((
+            local_handle.clone(),
+            Arc::clone(&source),
+            RowTransfer {
+                direction: Direction::Read,
+                local_offset: wide_off,
+                local_pitch: 8192,
+                remote_offset: wide_off,
+                remote_pitch: 8192,
+                row_bytes: 4096,
+                rows: 400,
+            },
+            1,
+            (wide_off, wide_off + 400 * 8192),
+        ));
+        // Add a WAW-overlapping write into offset 0..4096 -> deferred into `serialized`.
+        items.push((
+            local_handle,
+            source,
+            RowTransfer {
+                direction: Direction::Read,
+                local_offset: 0,
+                local_pitch: 0,
+                remote_offset: 4096,
+                remote_pitch: 0,
+                row_bytes: 4096,
+                rows: 1,
+            },
+            1,
+            (0, 4096),
+        ));
+        let (disjoint, serialized) = partition_network_sub_batches(items);
+        assert_eq!(disjoint.len(), 2);
+        assert_eq!(disjoint[0].items.len(), 200);
+        assert_eq!(disjoint[1].items.len(), 1);
+        assert_eq!(serialized.len(), 1);
+        assert_eq!(serialized[0].items.len(), 1);
     }
 }
