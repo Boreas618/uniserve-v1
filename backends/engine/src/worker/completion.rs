@@ -85,14 +85,22 @@ impl Submission {
 
     /// Waits until the submission completed and returns its status.
     ///
-    /// Short-circuits immediately if this submission or any earlier peer fails or is cancelled,
-    /// avoiding blocking indefinitely on a faulted peer rank.
+    /// Short-circuits immediately if this submission or any earlier peer fails or is cancelled
+    /// without carrying stamped copy/move completions (`Error::Copies`), avoiding blocking
+    /// indefinitely on a faulted peer rank. When a failure carries stamped copy/move completions
+    /// (`Error::finished`), waits for every remaining peer so the group's watermark covers every
+    /// stamp before the caller submits those completions.
     pub(crate) fn wait(&self) -> Status<(BatchOutput, Vec<Request>), Fault> {
         let own = self.state.completion.wait();
         let Status::Success((mut output, mut requests)) = own else {
+            if carries_finished(&own) {
+                for peer in &self.peers {
+                    let _ = peer.wait();
+                }
+            }
             return own;
         };
-        for peer in &self.peers {
+        for (index, peer) in self.peers.iter().enumerate() {
             match peer.wait() {
                 Status::Success((theirs, returned)) => {
                     if let Err(error) = join_requests(&mut requests, returned)
@@ -101,7 +109,14 @@ impl Submission {
                         return Status::Failed(Arc::new(error));
                     }
                 }
-                failed => return failed,
+                failed => {
+                    if carries_finished(&failed) {
+                        for remaining in &self.peers[index + 1..] {
+                            let _ = remaining.wait();
+                        }
+                    }
+                    return failed;
+                }
             }
         }
         Status::Success((output, requests))
@@ -118,10 +133,15 @@ impl Submission {
             .completion
             .wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
         let Status::Success((mut output, mut requests)) = own else {
+            if carries_finished(&own) {
+                for peer in &self.peers {
+                    peer.wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                }
+            }
             return Some(own);
         };
 
-        for peer in &self.peers {
+        for (index, peer) in self.peers.iter().enumerate() {
             let status = peer.wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
             match status {
                 Status::Success((theirs, returned)) => {
@@ -131,19 +151,33 @@ impl Submission {
                         return Some(Status::Failed(Arc::new(error)));
                     }
                 }
-                failed => return Some(failed),
+                failed => {
+                    if carries_finished(&failed) {
+                        for remaining in &self.peers[index + 1..] {
+                            remaining
+                                .wait_timeout(deadline.saturating_duration_since(Instant::now()))?;
+                        }
+                    }
+                    return Some(failed);
+                }
             }
         }
         Some(Status::Success((output, requests)))
     }
 
-    /// The submission's status, once every part completed (or once a part failed/cancelled).
+    /// The submission's status, once every part completed (or once a part failed/cancelled
+    /// without stamped copy/move completions).
     pub(crate) fn status(&self) -> Option<Status<(BatchOutput, Vec<Request>), Fault>> {
         let own = self.state.completion.status()?;
         let Status::Success((mut output, mut requests)) = own else {
+            if carries_finished(&own) {
+                for peer in &self.peers {
+                    peer.status()?;
+                }
+            }
             return Some(own);
         };
-        for peer in &self.peers {
+        for (index, peer) in self.peers.iter().enumerate() {
             match peer.status()? {
                 Status::Success((theirs, returned)) => {
                     if let Err(error) = join_requests(&mut requests, returned)
@@ -152,11 +186,31 @@ impl Submission {
                         return Some(Status::Failed(Arc::new(error)));
                     }
                 }
-                failed => return Some(failed),
+                failed => {
+                    if carries_finished(&failed) {
+                        for remaining in &self.peers[index + 1..] {
+                            remaining.status()?;
+                        }
+                    }
+                    return Some(failed);
+                }
             }
         }
         Some(Status::Success((output, requests)))
     }
+}
+
+/// Whether `status` is a batch failure carrying stamped copy/move completions (`Error::Copies`)
+/// that require every peer rank in the group to have ended the batch and advanced its watermark
+/// before being observed by the caller.
+fn carries_finished(status: &Status<(BatchOutput, Vec<Request>), Fault>) -> bool {
+    matches!(
+        status,
+        Status::Failed(fault)
+            if fault
+                .downcast_ref::<Error>()
+                .is_some_and(|error| !error.finished().is_empty())
+    )
 }
 
 impl SubmissionState {
@@ -628,6 +682,39 @@ mod tests {
             Some(Status::Cancelled)
         ));
         assert!(matches!(joined_peer_cancel.wait(), Status::Cancelled));
+    }
+
+    #[test]
+    fn a_failed_submission_with_copies_waits_for_all_peers_before_completing() {
+        let finish = Request::Finish {
+            copy: RequestId(10),
+            ok: false,
+            after: vec![(GroupId(3), 1)],
+        };
+        let (own, own_state) = Submission::pending(SubmissionId(1));
+        let (peer, peer_state) = Submission::pending(SubmissionId(2));
+        own_state.finish(Status::Failed(Arc::new(Error::Copies {
+            error: Box::new(Error::State("rank 0 refused")),
+            finished: vec![finish.clone()],
+        })));
+
+        let joined = own.joined(vec![peer]);
+        // Peer has not finished yet, so `status` and a short `wait_timeout` must not publish
+        // `Error::Copies` ahead of the peer's watermark advance.
+        assert!(joined.status().is_none());
+        assert!(joined.wait_timeout(Duration::from_millis(10)).is_none());
+
+        peer_state.finish(Status::Failed(Arc::new(Error::Copies {
+            error: Box::new(Error::State("rank 1 refused")),
+            finished: vec![finish.clone()],
+        })));
+        let Some(Status::Failed(fault)) = joined.status() else {
+            panic!("joined failure must settle once every peer settled");
+        };
+        assert_eq!(
+            fault.downcast_ref::<Error>().map(Error::finished),
+            Some(&[finish][..])
+        );
     }
 
     #[test]
