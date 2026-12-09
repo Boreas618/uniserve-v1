@@ -438,6 +438,31 @@ impl WarmupProfile {
 /// the smallest `PREFILL_GREEDY` bucket is included for short continuation prefills, and sampled
 /// decode/verify tiers plus the smallest `PREFILL_OUTPUT` bucket are included only when
 /// `warm_sampled` is true. Preserves the relative order of `buckets`.
+/// Structural shape family grouping buckets that share function, capacity class, microbatches,
+/// and media extent during hot-tier selection.
+type ShapeFamily<'a> = (&'a str, u32, u32, BatchExtent);
+
+/// Buckets belonging to one [`ShapeFamily`], partitioned by decode/prefill role in a single pass.
+#[derive(Default)]
+struct FamilyBuckets<'a> {
+    decode_greedy: Vec<&'a Bucket>,
+    decode_sampled: Vec<&'a Bucket>,
+    decode_any: Vec<&'a Bucket>,
+    prefill_greedy: Vec<&'a Bucket>,
+    prefill_write: Vec<&'a Bucket>,
+    prefill_output: Vec<&'a Bucket>,
+    prefill_any: Vec<&'a Bucket>,
+}
+
+fn bucket_family(bucket: &Bucket) -> ShapeFamily<'_> {
+    (
+        bucket.function.as_ref(),
+        bucket.capacity,
+        bucket.microbatches,
+        bucket.extent,
+    )
+}
+
 pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) -> Vec<Bucket> {
     if buckets.len() <= HOT_STARTUP_PASSTHROUGH {
         return buckets.to_vec();
@@ -452,114 +477,75 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) ->
     };
 
     let mut selected = BTreeSet::new();
-
-    // Group progress (decode/verify) and prefill buckets by their structural shape family so each
-    // function, expert capacity class, microbatch count, and media extent gets coverage.
-    type Family<'a> = (&'a str, u32, u32, BatchExtent);
-    let mut decode_greedy: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
+    let mut families: std::collections::BTreeMap<ShapeFamily<'_>, FamilyBuckets<'_>> =
         std::collections::BTreeMap::new();
-    let mut decode_sampled: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
-        std::collections::BTreeMap::new();
-    let mut decode_any: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
-        std::collections::BTreeMap::new();
-    let mut prefill_greedy: std::collections::BTreeMap<Family<'_>, &Bucket> =
-        std::collections::BTreeMap::new();
-    let mut prefill_greedy_smallest: std::collections::BTreeMap<Family<'_>, &Bucket> =
-        std::collections::BTreeMap::new();
-    let mut prefill_greedy_all: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
-        std::collections::BTreeMap::new();
-    let mut prefill_write_all: std::collections::BTreeMap<Family<'_>, Vec<&Bucket>> =
-        std::collections::BTreeMap::new();
-    let mut prefill_output_smallest: std::collections::BTreeMap<Family<'_>, &Bucket> =
-        std::collections::BTreeMap::new();
-    let mut prefill_any: std::collections::BTreeMap<Family<'_>, &Bucket> =
-        std::collections::BTreeMap::new();
-
     for bucket in buckets {
         if bucket.is_expert_join() || bucket.is_media() {
             selected.insert(bucket.clone());
             continue;
         }
-        let family = (
-            bucket.function.as_ref(),
-            bucket.capacity,
-            bucket.microbatches,
-            bucket.extent,
-        );
+        let family = families.entry(bucket_family(bucket)).or_default();
         if bucket.is_decode() {
             if bucket.mode.is_greedy() {
-                decode_greedy.entry(family).or_default().push(bucket);
+                family.decode_greedy.push(bucket);
             } else {
-                decode_sampled.entry(family).or_default().push(bucket);
+                family.decode_sampled.push(bucket);
             }
-            decode_any.entry(family).or_default().push(bucket);
+            family.decode_any.push(bucket);
         } else if bucket.is_prefill() {
-            let larger =
-                |held: &Bucket, next: &Bucket| (next.tokens, next.rows) > (held.tokens, held.rows);
-            let smaller =
-                |held: &Bucket, next: &Bucket| (next.tokens, next.rows) < (held.tokens, held.rows);
             if bucket.mode == StepMode::PREFILL_GREEDY {
-                prefill_greedy
-                    .entry(family)
-                    .and_modify(|held| {
-                        if larger(held, bucket) {
-                            *held = bucket;
-                        }
-                    })
-                    .or_insert(bucket);
-                prefill_greedy_smallest
-                    .entry(family)
-                    .and_modify(|held| {
-                        if smaller(held, bucket) {
-                            *held = bucket;
-                        }
-                    })
-                    .or_insert(bucket);
-                prefill_greedy_all.entry(family).or_default().push(bucket);
+                family.prefill_greedy.push(bucket);
             } else if bucket.mode == StepMode::PREFILL_WRITE {
-                prefill_write_all.entry(family).or_default().push(bucket);
+                family.prefill_write.push(bucket);
             } else if bucket.mode == StepMode::PREFILL_OUTPUT {
-                prefill_output_smallest
-                    .entry(family)
-                    .and_modify(|held| {
-                        if smaller(held, bucket) {
-                            *held = bucket;
-                        }
-                    })
-                    .or_insert(bucket);
+                family.prefill_output.push(bucket);
             }
-            prefill_any
-                .entry(family)
-                .and_modify(|held| {
-                    if larger(held, bucket) {
-                        *held = bucket;
-                    }
-                })
-                .or_insert(bucket);
+            family.prefill_any.push(bucket);
         }
     }
 
-    // Select up to `HOT_DECODE_CAP` sizes per decode family, preferring greedy decode buckets and
-    // keeping both endpoints (largest and smallest) when capping larger families. When replacing a
-    // busy predecessor (`active_rows > 0`), cap rows at the smallest available tier `>= active_rows`
-    // so co-resident graph instantiation skips unused higher-concurrency tiers until retirement.
-    for (family, any) in decode_any {
-        let mut group = decode_greedy.remove(&family).unwrap_or(any);
+    for family in families.into_values() {
+        select_decode_tiers(&family, active_rows, warm_sampled, &mut selected);
+        select_prefill_tiers(
+            &family,
+            (is_replace, warm_sampled, active_rows),
+            &mut selected,
+        );
+    }
+
+    buckets
+        .iter()
+        .filter(|bucket| selected.contains(*bucket))
+        .cloned()
+        .collect()
+}
+
+/// Selects up to [`HOT_DECODE_CAP`] greedy (or fallback) decode tiers and optional sampled decode
+/// tiers for one shape family.
+fn select_decode_tiers(
+    family: &FamilyBuckets<'_>,
+    active_rows: u32,
+    warm_sampled: bool,
+    selected: &mut BTreeSet<Bucket>,
+) {
+    if !family.decode_any.is_empty() {
+        let mut group = if !family.decode_greedy.is_empty() {
+            family.decode_greedy.clone()
+        } else {
+            family.decode_any.clone()
+        };
         if active_rows > 0 {
             group.sort_by_key(|a| (a.rows, a.tokens));
             let row_cap = group
                 .iter()
                 .find(|bucket| bucket.rows >= active_rows)
                 .or_else(|| group.last())
-                .map(|bucket| bucket.rows)
-                .unwrap_or(active_rows);
+                .map_or(active_rows, |bucket| bucket.rows);
             group.retain(|bucket| bucket.rows <= row_cap);
         }
         group.sort_by_key(|a| std::cmp::Reverse((a.rows, a.tokens)));
         if group.len() <= HOT_DECODE_CAP {
-            for bucket in group {
-                selected.insert(bucket.clone());
-            }
+            selected.extend(group.into_iter().cloned());
         } else {
             let last = group.len() - 1;
             for slot in 0..HOT_DECODE_CAP {
@@ -569,131 +555,104 @@ pub(crate) fn hot_startup_buckets(buckets: &[Bucket], profile: WarmupProfile) ->
         }
     }
 
-    // On epoch replacement of a predecessor serving sampled or logprobs traffic, also include
-    // sampled decode/verify tiers up to the active concurrency (or `HOT_SAMPLED_DECODE_TIERS` when
-    // idle) so those steps hit already-instantiated graphs immediately after promotion.
-    if warm_sampled {
-        for mut sampled in decode_sampled.into_values() {
-            sampled.sort_by_key(|b| (b.rows, b.tokens));
-            let row_cap = if active_rows > 0 {
-                sampled
-                    .iter()
-                    .find(|bucket| bucket.rows >= active_rows)
-                    .or_else(|| sampled.last())
-                    .map(|bucket| bucket.rows)
-            } else {
-                None
-            };
-            for target_rows in HOT_SAMPLED_DECODE_TIERS {
-                if row_cap.is_some_and(|cap| target_rows > cap) {
-                    continue;
-                }
-                if let Some(bucket) = sampled.iter().find(|b| b.rows >= target_rows) {
-                    selected.insert((*bucket).clone());
-                }
-            }
-            if let Some(cap) = row_cap
-                && let Some(bucket) = sampled.iter().find(|b| b.rows >= cap)
-            {
-                selected.insert((*bucket).clone());
-            }
+    if !warm_sampled || family.decode_sampled.is_empty() {
+        return;
+    }
+    let mut sampled = family.decode_sampled.clone();
+    sampled.sort_by_key(|b| (b.rows, b.tokens));
+    let row_cap = (active_rows > 0).then(|| {
+        sampled
+            .iter()
+            .find(|bucket| bucket.rows >= active_rows)
+            .or_else(|| sampled.last())
+            .map_or(active_rows, |bucket| bucket.rows)
+    });
+    for target_rows in HOT_SAMPLED_DECODE_TIERS {
+        if row_cap.is_some_and(|cap| target_rows > cap) {
+            continue;
         }
+        if let Some(&bucket) = sampled.iter().find(|b| b.rows >= target_rows) {
+            selected.insert(bucket.clone());
+        }
+    }
+    if let Some(cap) = row_cap
+        && let Some(&bucket) = sampled.iter().find(|b| b.rows >= cap)
+    {
+        selected.insert(bucket.clone());
+    }
+}
+
+/// Selects cold-start or co-resident replacement prefill tiers for one shape family.
+fn select_prefill_tiers(
+    family: &FamilyBuckets<'_>,
+    (is_replace, warm_sampled, active_rows): (bool, bool, u32),
+    selected: &mut BTreeSet<Bucket>,
+) {
+    fn widest<'a>(group: &[&'a Bucket]) -> Option<&'a Bucket> {
+        group.iter().copied().max_by_key(|b| (b.tokens, b.rows))
+    }
+    fn smallest<'a>(group: &[&'a Bucket]) -> Option<&'a Bucket> {
+        group.iter().copied().min_by_key(|b| (b.tokens, b.rows))
     }
 
-    // On cold starts and idle replacements, include the widest prefill bucket per family (e.g.
-    // `64/8192`). On busy co-resident replacements (`is_replace && active_rows > 0`), skip the
-    // wide `64×8192` prefill tier when min-row chunked prefill (`8/8192`, `8/4096`, `8/64`) is
-    // available below: `64×8192` runs a ~627 ms planning burst on the shared GPU, whereas
-    // `plan_load` sizes `PlanningRegion` to the exact full profiled peak on CPU without running
-    // that wide kernel.
-    if !is_replace || active_rows == 0 {
-        for (family, fallback) in prefill_any {
-            let chosen = prefill_greedy.remove(&family).unwrap_or(fallback);
-            selected.insert(chosen.clone());
-        }
-    } else {
-        for (family, fallback) in prefill_any {
-            if !prefill_greedy_all.contains_key(&family) && !prefill_write_all.contains_key(&family)
-            {
-                let chosen = prefill_greedy.remove(&family).unwrap_or(fallback);
-                selected.insert(chosen.clone());
-            }
-        }
+    let include_widest = !is_replace
+        || active_rows == 0
+        || (family.prefill_greedy.is_empty() && family.prefill_write.is_empty());
+    if include_widest
+        && let Some(chosen) = widest(&family.prefill_greedy).or_else(|| widest(&family.prefill_any))
+    {
+        selected.insert(chosen.clone());
     }
-    // Pre-warm all min-row short and chunked-prefill tiers (`tokens >= 64`, e.g.
-    // `64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192`) for both
-    // `PREFILL_GREEDY` and `PREFILL_WRITE` on cold starts and busy replacements so neither initial
-    // long prefills nor mid-sized/short post-switch continuations (such as `8/256`) trigger
-    // synchronous on-demand cold capture during live serving. On busy replacements, `plan_load`
-    // (`load_plan_buckets`) still skips `>= 4096` prefill walks and lets `warm_up` capture them
-    // gently under `6 * dt` closed-loop pacing once native first-uses are already planned.
+
     if !is_replace || active_rows > 0 {
-        let add_min_row_prefill = |group: &[&Bucket], selected: &mut BTreeSet<Bucket>| {
-            let Some(min_rows) = group.iter().map(|b| b.rows).min() else {
-                return;
-            };
-            let mut at_min: Vec<&Bucket> = group
-                .iter()
-                .copied()
-                .filter(|b| b.rows == min_rows)
-                .collect();
-            at_min.sort_by_key(|b| b.tokens);
-            let mut added = false;
-            for &bucket in at_min.iter().filter(|b| b.tokens >= 64) {
-                selected.insert(bucket.clone());
-                added = true;
-            }
-            if !added && let Some(&largest) = at_min.last() {
-                selected.insert(largest.clone());
-            }
-        };
-        for group in prefill_greedy_all.values() {
-            add_min_row_prefill(group, &mut selected);
-        }
-        for group in prefill_write_all.values() {
-            add_min_row_prefill(group, &mut selected);
-        }
+        add_min_row_prefill(&family.prefill_greedy, selected);
+        add_min_row_prefill(&family.prefill_write, selected);
     }
-    // On busy co-resident replacements (`active_rows > 0`), single-wave promotion lands all active
-    // requests on the first post-switch step together (e.g. `prefill_greedy/16 rows/16 tokens` at
-    // c16). Pre-warm the smallest-token `PREFILL_GREEDY` bucket at the smallest row tier
-    // `>= active_rows` so the switch step never hits an on-demand cold capture.
+
     if is_replace && active_rows > 0 {
-        for group in prefill_greedy_all.values() {
-            let Some(row_tier) = group
-                .iter()
-                .map(|b| b.rows)
-                .filter(|&rows| rows >= active_rows)
-                .min()
-                .or_else(|| group.iter().map(|b| b.rows).max())
-            else {
-                continue;
-            };
-            if let Some(&switch_step) = group
+        let row_tier = family
+            .prefill_greedy
+            .iter()
+            .map(|b| b.rows)
+            .filter(|&rows| rows >= active_rows)
+            .min()
+            .or_else(|| family.prefill_greedy.iter().map(|b| b.rows).max());
+        if let Some(row_tier) = row_tier
+            && let Some(&switch_step) = family
+                .prefill_greedy
                 .iter()
                 .filter(|b| b.rows == row_tier)
                 .min_by_key(|b| b.tokens)
-            {
-                selected.insert(switch_step.clone());
-            }
+        {
+            selected.insert(switch_step.clone());
         }
     }
-    if is_replace {
-        for bucket in prefill_greedy_smallest.into_values() {
-            selected.insert(bucket.clone());
-        }
+    if is_replace && let Some(bucket) = smallest(&family.prefill_greedy) {
+        selected.insert(bucket.clone());
     }
-    if warm_sampled {
-        for bucket in prefill_output_smallest.into_values() {
-            selected.insert(bucket.clone());
-        }
+    if warm_sampled && let Some(bucket) = smallest(&family.prefill_output) {
+        selected.insert(bucket.clone());
     }
+}
 
-    buckets
+fn add_min_row_prefill(group: &[&Bucket], selected: &mut BTreeSet<Bucket>) {
+    let Some(min_rows) = group.iter().map(|b| b.rows).min() else {
+        return;
+    };
+    let mut at_min: Vec<&Bucket> = group
         .iter()
-        .filter(|bucket| selected.contains(*bucket))
-        .cloned()
-        .collect()
+        .copied()
+        .filter(|b| b.rows == min_rows)
+        .collect();
+    at_min.sort_by_key(|b| b.tokens);
+    let mut added = false;
+    for &bucket in at_min.iter().filter(|b| b.tokens >= 64) {
+        selected.insert(bucket.clone());
+        added = true;
+    }
+    if !added && let Some(&largest) = at_min.last() {
+        selected.insert(largest.clone());
+    }
 }
 
 /// Picks the buckets that a rank's load planning pass (`process::ranks::load::plan_load`) walks
@@ -712,9 +671,9 @@ pub(crate) fn load_plan_buckets(buckets: &[Bucket], profile: WarmupProfile) -> V
         return buckets.to_vec();
     }
 
-    match profile {
+    let selected: BTreeSet<Bucket> = match profile {
         WarmupProfile::Cold => {
-            let mut selected: BTreeSet<Bucket> = hot_startup_buckets(
+            let mut set: BTreeSet<Bucket> = hot_startup_buckets(
                 buckets,
                 WarmupProfile::Replace {
                     warm_sampled: true,
@@ -724,84 +683,63 @@ pub(crate) fn load_plan_buckets(buckets: &[Bucket], profile: WarmupProfile) -> V
             .into_iter()
             .chain(hot_startup_buckets(buckets, WarmupProfile::Cold))
             .collect();
-
-            type ModeFamily<'a> = (&'a str, StepMode, u32, u32, BatchExtent);
-            let mut widest_per_mode: std::collections::BTreeMap<ModeFamily<'_>, &Bucket> =
-                std::collections::BTreeMap::new();
-            for bucket in buckets {
-                let key = (
-                    bucket.function.as_ref(),
-                    bucket.mode,
-                    bucket.capacity,
-                    bucket.microbatches,
-                    bucket.extent,
-                );
-                widest_per_mode
-                    .entry(key)
-                    .and_modify(|held| {
-                        if (bucket.tokens, bucket.rows) > (held.tokens, held.rows) {
-                            *held = bucket;
-                        }
-                    })
-                    .or_insert(bucket);
-            }
-            for bucket in widest_per_mode.into_values() {
-                selected.insert(bucket.clone());
-            }
-
-            buckets
-                .iter()
-                .filter(|bucket| selected.contains(*bucket))
-                .cloned()
-                .collect()
+            let widest = widest_by(
+                buckets.iter(),
+                |b| {
+                    (
+                        b.function.as_ref(),
+                        b.mode,
+                        b.capacity,
+                        b.microbatches,
+                        b.extent,
+                    )
+                },
+                |b| (b.tokens, b.rows),
+            );
+            set.extend(widest.into_iter().cloned());
+            set
         }
         WarmupProfile::Replace { active_rows, .. } => {
-            let mut selected: BTreeSet<Bucket> = hot_startup_buckets(buckets, profile)
+            let mut set: BTreeSet<Bucket> = hot_startup_buckets(buckets, profile)
                 .into_iter()
-                // Skip `>= 4096`-token prefill walks in co-resident `plan_load` beside an active
-                // predecessor so large prefill kernels never spike the shared GPU during load
-                // planning; `plan_load` sizes `PlanningRegion` to the full pure-CPU profiled peak
-                // across all buckets, and `warm_up` captures those buckets gently under `6 * dt`
-                // pacing once `8/64` and `<= 3072` buckets have planned native first-uses.
                 .filter(|bucket| !(active_rows > 0 && bucket.is_prefill() && bucket.tokens >= 4096))
                 .collect();
-
-            // Retain only the single widest sampled decode bucket per decode family (its logits
-            // buffer sets the standing `PlanningRegion` high-water mark) without planning
-            // redundant intermediate sampled tiers or `prefill_scored`/`prefill_output` shapes
-            // beside a live predecessor.
-            type Family<'a> = (&'a str, u32, u32, BatchExtent);
-            let mut widest_decode_sampled: std::collections::BTreeMap<Family<'_>, &Bucket> =
-                std::collections::BTreeMap::new();
-            for bucket in buckets {
-                if bucket.is_decode() && !bucket.mode.is_greedy() {
-                    let family = (
-                        bucket.function.as_ref(),
-                        bucket.capacity,
-                        bucket.microbatches,
-                        bucket.extent,
-                    );
-                    widest_decode_sampled
-                        .entry(family)
-                        .and_modify(|held| {
-                            if (bucket.rows, bucket.tokens) > (held.rows, held.tokens) {
-                                *held = bucket;
-                            }
-                        })
-                        .or_insert(bucket);
-                }
-            }
-            for bucket in widest_decode_sampled.into_values() {
-                selected.insert(bucket.clone());
-            }
-
-            buckets
-                .iter()
-                .filter(|bucket| selected.contains(*bucket))
-                .cloned()
-                .collect()
+            let widest = widest_by(
+                buckets
+                    .iter()
+                    .filter(|b| b.is_decode() && !b.mode.is_greedy()),
+                bucket_family,
+                |b| (b.rows, b.tokens),
+            );
+            set.extend(widest.into_iter().cloned());
+            set
         }
+    };
+
+    buckets
+        .iter()
+        .filter(|bucket| selected.contains(*bucket))
+        .cloned()
+        .collect()
+}
+
+fn widest_by<'a, K: Ord, S: Ord>(
+    buckets: impl IntoIterator<Item = &'a Bucket>,
+    key: impl Fn(&'a Bucket) -> K,
+    size: impl Fn(&'a Bucket) -> S,
+) -> Vec<&'a Bucket> {
+    let mut widest: std::collections::BTreeMap<K, &'a Bucket> = std::collections::BTreeMap::new();
+    for bucket in buckets {
+        widest
+            .entry(key(bucket))
+            .and_modify(|held| {
+                if size(bucket) > size(held) {
+                    *held = bucket;
+                }
+            })
+            .or_insert(bucket);
     }
+    widest.into_values().collect()
 }
 
 /// Maximum number of hot buckets that gate `Prepared` and `Switch` during a live generation

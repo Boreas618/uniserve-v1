@@ -318,11 +318,164 @@ impl State {
     }
 }
 
+/// Dual-generation trial slot for live shape or model updates: holds a `prepared` candidate
+/// before switching, then the `kept` predecessor while the generation serves on trial.
+struct Trial<T> {
+    prepared: Option<(u64, T)>,
+    kept: Option<(u64, T)>,
+}
+
+impl<T> Default for Trial<T> {
+    fn default() -> Self {
+        Self {
+            prepared: None,
+            kept: None,
+        }
+    }
+}
+
+impl<T> Trial<T> {
+    const fn is_active(&self) -> bool {
+        self.prepared.is_some() || self.kept.is_some()
+    }
+
+    fn prepared(&self) -> Option<(u64, &T)> {
+        self.prepared.as_ref().map(|(n, v)| (*n, v))
+    }
+
+    fn kept(&self) -> Option<(u64, &T)> {
+        self.kept.as_ref().map(|(n, v)| (*n, v))
+    }
+
+    fn set_prepared(&mut self, number: u64, value: T) {
+        self.prepared = Some((number, value));
+    }
+
+    fn set_kept(&mut self, number: u64, value: T) {
+        self.kept = Some((number, value));
+    }
+
+    fn take_prepared(&mut self, number: u64) -> Option<T> {
+        self.prepared
+            .take_if(|(prepared, _)| *prepared == number)
+            .map(|(_, value)| value)
+    }
+
+    fn take_kept(&mut self, number: u64) -> Option<T> {
+        self.kept
+            .take_if(|(kept, _)| *kept == number)
+            .map(|(_, value)| value)
+    }
+
+    fn for_each_mut(&mut self, mut f: impl FnMut(&mut T)) {
+        if let Some((_, value)) = self.prepared.as_mut() {
+            f(value);
+        }
+        if let Some((_, value)) = self.kept.as_mut() {
+            f(value);
+        }
+    }
+}
+
+/// Async step-readback and lander-thread pipeline owned by [`ModelRunner`].
+struct StepFlight {
+    /// The page-locked memory each step's outputs are copied to behind it, which the runner's
+    /// lander thread reads them from; `None` for graphs that hold no device.
+    readback: Option<Arc<Mutex<Readback>>>,
+    /// The steps [`Runner::start`] launched and whose settling turn has not come, oldest first.
+    flights: VecDeque<(crate::batch::BatchId, Arc<Landed>)>,
+    /// The thread that wakes the worker once a step in `flights` completed on the device,
+    /// started with the runner's first such step.
+    lander: Option<super::Lander<Landing>>,
+}
+
+impl StepFlight {
+    fn new(readback: Option<Arc<Mutex<Readback>>>) -> Self {
+        Self {
+            readback,
+            flights: VecDeque::new(),
+            lander: None,
+        }
+    }
+
+    const fn has_device(&self) -> bool {
+        self.readback.is_some()
+    }
+
+    fn readback(&self) -> Result<&Arc<Mutex<Readback>>> {
+        self.readback.as_ref().ok_or(Error::State(
+            "the runner's graphs hold no device to read a step from",
+        ))
+    }
+
+    fn drain_retired(&self) -> usize {
+        self.readback
+            .as_ref()
+            .map_or(0, |readback| lock(readback).drain_retired())
+    }
+
+    fn ensure_lander(&mut self) -> Result<()> {
+        if self.lander.is_none() {
+            self.lander = Some(crate::runner::Lander::spawn(
+                "lander",
+                "starting a runner's lander thread",
+                Landing::land,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        batch: &Arc<ScheduleOutput>,
+        flight: Flight,
+        copies: &mut Option<Event<platform::Pending>>,
+        store: &Arc<crate::stats::Store>,
+        resume: Waker,
+    ) -> Result<()> {
+        let readback = Arc::clone(self.readback()?);
+        let landed = Arc::new(Landed::default());
+        let landing = Landing {
+            flight,
+            batch: Arc::clone(batch),
+            copies: copies.take(),
+            readback,
+            store: Arc::clone(store),
+            landed: Arc::clone(&landed),
+            resume,
+        };
+        let watched = match &self.lander {
+            Some(lander) => lander.submit(landing),
+            None => Err(Box::new(landing)),
+        };
+        // A step no thread lands would never be read: it is read here, which frees its turn,
+        // and the batch fails.
+        if let Err(mut landing) = watched {
+            *copies = landing.copies.take();
+            let _ = land(&landing.readback, &landing.store, batch, landing.flight);
+            return Err(Error::State("a runner's lander thread has stopped"));
+        }
+        self.flights.push_back((batch.id, landed));
+        Ok(())
+    }
+
+    fn take_landed(
+        &mut self,
+        id: crate::batch::BatchId,
+    ) -> Option<Result<Event<Completed, BatchOutput>>> {
+        let pos = self.flights.iter().position(|(held, _)| *held == id)?;
+        let (_, landed) = self.flights.remove(pos)?;
+        Some(lock(&landed.0).take().unwrap_or(Err(Error::State(
+            "a step's settling turn came before its lander landed it",
+        ))))
+    }
+}
+
 /// The runner of a causal language model (module documentation).
 pub struct ModelRunner {
     /// Active serving shape: model, config, graphs, input layout, slot state, buckets, runner
     /// policy, content staging, draft-retention flags, and recurrent-state handle — exchanged
-    /// atomically with `prepared` / `kept` on shape switches.
+    /// atomically with `shapes` on shape switches.
     active: Form,
     /// How the forwards of each function of a model of blocks are partitioned: the axes of the
     /// function's block and the rank's groups along them, which every forward of the function
@@ -359,33 +512,12 @@ pub struct ModelRunner {
     /// The bytes of the input block of the step being prepared: a batch's columns are padded
     /// here, where a refusal costs nothing, before anything of the step is issued.
     inputs: Vec<u8>,
-    /// The page-locked memory each step's outputs are copied to behind it, which the runner's
-    /// lander thread reads them from; `None` for graphs that hold no device.
-    readback: Option<Arc<Mutex<Readback>>>,
-    /// The steps [`Runner::start`] launched and whose settling turn has not come, oldest first:
-    /// each batch's landed outputs, which the lander thread fills.
-    flights: VecDeque<(crate::batch::BatchId, Arc<Landed>)>,
-    /// The thread that wakes the worker once a step in `flights` completed on the device,
-    /// started with the runner's first such step.
-    lander: Option<super::Lander<Landing>>,
-    /// The shape a kernel generation of other options prepared beside the serving one, with
-    /// the generation's number ([`Runner::reshape`]).
-    prepared: Option<(u64, Form)>,
-    /// The shape that served before the generation of this number switched to its own, kept
-    /// for its rollback until its commit ([`Runner::switch_shape`]).
-    kept: Option<(u64, Form)>,
-    /// The serving shape computing with the model a generation of other modules prepared, with
-    /// the generation's number ([`Runner::prepare_model`]): a forward instance over graphs beside
-    /// the runner's, whose input tensors are the runner's, holding the model and its runner
-    /// policy. It writes the host values of each step that computes at the generation
-    /// ([`ModelRunner::writer`]).
-    next_model: Option<(u64, Box<ModelRunner>)>,
-    /// After the switch to the generation of this number, the instance [`ModelRunner::next_model`]
-    /// was holding the model and the policy that served before: it writes the host values of the
-    /// steps that still compute at the kept generation (a batch stamped before the switch, a
-    /// bucket the generation holds), until the generation commits or serves it again on a
-    /// rollback ([`Runner::switch_model`]).
-    kept_model: Option<(u64, Box<ModelRunner>)>,
+    /// Async readback ring, in-flight launched batches, and dedicated lander thread.
+    flight: StepFlight,
+    /// Live shape-update trial state (`prepared` / `kept` [`Form`]).
+    shapes: Trial<Form>,
+    /// Live model-update trial state (`prepared` / `kept` [`ModelRunner`] writer instance).
+    models: Trial<Box<ModelRunner>>,
     /// Slot-owned metrics store recording per-step GPU queue/exec/gap timings.
     store: Arc<crate::stats::Store>,
 }
@@ -803,13 +935,9 @@ impl ModelRunner {
             regions: None,
             stream,
             inputs: Vec::new(),
-            readback,
-            flights: VecDeque::new(),
-            lander: None,
-            prepared: None,
-            kept: None,
-            next_model: None,
-            kept_model: None,
+            flight: StepFlight::new(readback),
+            shapes: Trial::default(),
+            models: Trial::default(),
             store,
         };
 
@@ -1168,13 +1296,9 @@ impl ModelRunner {
             regions: self.regions.clone(),
             stream: None,
             inputs: Vec::new(),
-            readback: None,
-            flights: VecDeque::new(),
-            lander: None,
-            prepared: None,
-            kept: None,
-            next_model: None,
-            kept_model: None,
+            flight: StepFlight::new(None),
+            shapes: Trial::default(),
+            models: Trial::default(),
             store: Arc::clone(&self.store),
         }
     }
@@ -1491,14 +1615,14 @@ impl ModelRunner {
     /// whichever generation serves it: both models' launches of it are equal, fingerprints and
     /// input copies included, so either writes host values its graph reads.
     fn writer(&self, bucket: &Bucket) -> &dyn Forward {
-        if self.next_model.is_none() && self.kept_model.is_none() {
+        if !self.models.is_active() {
             return self;
         }
 
         let at = self.active.graphs.computes_at(bucket);
-        match (&self.next_model, &self.kept_model) {
-            (Some((number, next)), _) if *number == at => &**next,
-            (_, Some((number, kept))) if at < *number => &**kept,
+        match (self.models.prepared(), self.models.kept()) {
+            (Some((number, next)), _) if number == at => &**next,
+            (_, Some((number, kept))) if at < number => &**kept,
             _ => self,
         }
     }
