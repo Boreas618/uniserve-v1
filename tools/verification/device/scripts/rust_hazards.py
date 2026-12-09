@@ -34,16 +34,16 @@ def _dev(old: str, new: str, count: int = 1) -> rh.Mutation:
 
 
 def _dual(old: str, new: str, count: int = 1) -> rh.Mutation:
-    return rh.Mutation("core/src/dual_pool.rs", old, new, count)
+    return rh.Mutation("core/src/dual_pool/mod.rs", old, new, count)
 
 
 def _exp(old: str, new: str, count: int = 1) -> rh.Mutation:
-    return rh.Mutation("core/src/buffer_pool/expand.rs", old, new, count)
+    return rh.Mutation("core/src/dual_pool/expand.rs", old, new, count)
 
 
 DEVICE_MODEL = rh.ModelSpec(
     name="device",
-    roots=("device", "dual_pool", "buffer_pool"),
+    roots=("device", "dual_pool"),
     harness_rs=HARNESS_RS,
     hazards=(
         rh.HazardSpec(

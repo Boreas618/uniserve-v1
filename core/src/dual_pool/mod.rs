@@ -4,6 +4,18 @@
 //! `backends/engine/src/storage/pool/` wraps this machine: every VMM segment
 //! map/park/migrate/detach/restore decision is gated here and verified in place by Verus.
 
+pub mod expand;
+
+pub use expand::{
+    DUAL_EXPAND_BATCH_MIN_UNITS, DUAL_EXPAND_BATCH_TINY_POOL_DIVISOR, DUAL_EXPAND_CAP_UNITS,
+    DUAL_EXPAND_FRACTION_DIVISOR, DUAL_LOW_WATERMARK_MIN_UNITS,
+    DUAL_LOW_WATERMARK_TINY_POOL_DIVISOR, DUAL_STEADY_RW_HEADROOM_CAP_UNITS,
+    DUAL_STEADY_RW_HEADROOM_FRACTION_DIVISOR, DUAL_STEADY_RW_HEADROOM_MIN_UNITS,
+    DUAL_STEADY_RW_HEADROOM_TINY_POOL_DIVISOR, DualExpandPolicy, DualPairState, ExpandFlight,
+    ExpandInput, ExpandOutput, ExpandRule, expand_batch_units, low_watermark_units,
+    steady_rw_headroom_units,
+};
+
 use vstd::prelude::*;
 
 use crate::collections::FifoQueue;
