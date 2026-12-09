@@ -1630,6 +1630,20 @@ impl ModelRunner {
         Ok(Some((chosen, logits)))
     }
 
+    /// Stamps `bucket.capacity` into this rank's expert-exchange transport window ahead of a
+    /// shadow forward or offline per-operator diagnostic launch.
+    ///
+    /// Serving steps update the transport's `step`/`live` slots inside `align_union_bucket` and
+    /// `join_step`; shadow replay runs identical synced steps across all union ranks via
+    /// [`Self::shadow_forward`] directly and therefore writes `bucket.capacity` onto the runner's
+    /// stream before each step. No-op outside an expert union or without a device stream.
+    pub(crate) fn prepare_shadow_exchange(&mut self, bucket: &Bucket) -> Result<()> {
+        if let (Some(member), Some(stream)) = (self.union.as_mut(), &self.stream) {
+            member.write(bucket.capacity, stream)?;
+        }
+        Ok(())
+    }
+
     /// Profiles `model`, a candidate generation's, over this runner's slot state, cache,
     /// communicators and expert union, under `kernels`: every bucket of `buckets` as a probe step
     /// computes it ([`ModelRunner::shadow_forward`]), over graphs that hold no device.

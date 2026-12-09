@@ -243,6 +243,9 @@ pub(crate) struct ReplayShape {
     pub(crate) max_prefill_chunk: u32,
     /// Model vocabulary size for token-id bounds validation.
     pub(crate) vocabulary: u32,
+    /// Whether the sanitizer ranks form an expert union (`DEP` / disaggregated experts), requiring
+    /// every replay bucket to carry its exact per-step exchange capacity.
+    pub(crate) expert_union: bool,
 }
 
 impl ReplayShape {
@@ -1269,7 +1272,10 @@ struct ReplayPlanBuilder<'a> {
 }
 
 impl ReplayPlanBuilder<'_> {
-    fn bucket(&mut self, bucket: Bucket) -> usize {
+    fn bucket(&mut self, mut bucket: Bucket) -> usize {
+        if self.shape.expert_union && bucket.capacity == 0 && !bucket.is_media() {
+            bucket.capacity = bucket.tokens.max(1);
+        }
         match self.buckets.iter().position(|held| *held == bucket) {
             Some(index) => index,
             None => {

@@ -491,6 +491,52 @@ pub(crate) mod experts {
         Ok(Buckets::new(buckets))
     }
 
+    /// Validates and returns `configured` directly when every bucket already carries an explicit
+    /// expert-exchange capacity (`capacity > 0`), or `Ok(None)` when `configured` is un-stamped
+    /// (`capacity == 0`, the serving configuration expanded through `Policy::plan_expert_buckets`).
+    ///
+    /// Shadow replay callers (such as the sanitizer) stamp every replay bucket with its exact
+    /// per-step exchange capacity so `ModelRunner::join_union` preserves exact 4-tuple replay
+    /// shapes without rounding rows or inflating the transport window to serving tiers.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] if `configured` mixes capacity-stamped (`capacity > 0`) and un-stamped
+    /// (`capacity == 0`) buckets, if any explicit capacity exceeds `max_capacity`, or if
+    /// [`union_buckets`] refuses its microbatch split.
+    pub(crate) fn explicit_union_buckets(
+        configured: &Buckets,
+        max_capacity: u32,
+    ) -> Result<Option<Buckets>> {
+        if configured.is_empty() {
+            return Ok(None);
+        }
+        let stamped = configured
+            .iter()
+            .filter(|bucket| bucket.capacity > 0)
+            .count();
+        if stamped == 0 {
+            return Ok(None);
+        }
+        if stamped != configured.iter().len() {
+            return Err(Error::Invalid(
+                "expert union buckets must either all omit capacity or all state an explicit \
+                 exchange capacity"
+                    .into(),
+            ));
+        }
+        for bucket in configured.iter() {
+            if bucket.capacity > max_capacity {
+                return Err(Error::Invalid(format!(
+                    "bucket {bucket} states exchange capacity {} above the union member's maximum \
+                     {max_capacity}",
+                    bucket.capacity
+                )));
+            }
+        }
+        union_buckets(configured).map(Some)
+    }
+
     /// The parts the runner cuts a step of `bucket`'s shape into: the most any captured bucket of
     /// the shape states, at any capacity class, since a bucket the runner cuts is captured whole
     /// too ([`union_buckets`]).
@@ -661,6 +707,41 @@ pub(crate) mod experts {
             ]);
 
             assert!(union_buckets(&planned).is_err());
+        }
+
+        #[test]
+        fn explicit_union_buckets_preserves_exact_stamped_shapes_and_rejects_invalid_configs() {
+            // Serving passes un-stamped buckets (`capacity == 0`): defers to policy expansion.
+            let unstamped = Buckets::new([
+                Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 1, 48),
+                Bucket::step("verify", crate::batch::StepMode::DECODE_GREEDY, 4, 16),
+            ]);
+            assert!(explicit_union_buckets(&unstamped, 48).unwrap().is_none());
+
+            // Shadow replay stamps exact per-step capacities: preserved verbatim without rounding
+            // rows or expanding to serving capacity classes.
+            let prefill = Bucket::step("prefill", crate::batch::StepMode::PREFILL_GREEDY, 1, 48)
+                .at_capacity(48);
+            let verify = Bucket::step("verify", crate::batch::StepMode::DECODE_GREEDY, 4, 16)
+                .at_capacity(16);
+            let stamped = Buckets::new([prefill.clone(), verify.clone()]);
+            let resolved = explicit_union_buckets(&stamped, 48)
+                .unwrap()
+                .expect("explicitly stamped union buckets must resolve directly");
+            assert_eq!(resolved.iter().len(), 2);
+            assert!(resolved.contains(&prefill));
+            assert!(resolved.contains(&verify));
+
+            // Exceeding the union member's maximum transport capacity is rejected.
+            assert!(explicit_union_buckets(&stamped, 32).is_err());
+
+            // Mixing stamped and un-stamped buckets is rejected rather than silently dropping
+            // capacities or expanding half of the set.
+            let mixed = Buckets::new([
+                prefill,
+                Bucket::step("verify", crate::batch::StepMode::DECODE_GREEDY, 4, 16),
+            ]);
+            assert!(explicit_union_buckets(&mixed, 48).is_err());
         }
 
         #[test]
@@ -1439,7 +1520,9 @@ pub(crate) mod wiring {
     }
 }
 
-pub(crate) use experts::{Agreed, JoinHook, Member, Regions, asked_parts, union_buckets};
+pub(crate) use experts::{
+    Agreed, JoinHook, Member, Regions, asked_parts, explicit_union_buckets, union_buckets,
+};
 pub(crate) use parts::Step;
 #[cfg(test)]
 pub(crate) use wiring::page_work;

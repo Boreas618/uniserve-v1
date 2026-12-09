@@ -48,6 +48,7 @@ fn test_shape(decode_rows: u32) -> ReplayShape {
         drafts: 0,
         max_prefill_chunk: 64,
         vocabulary: 16,
+        expert_union: false,
     }
 }
 
@@ -901,6 +902,7 @@ fn half_batches_preserve_original_poison_pool_slots_for_asymmetric_lengths() {
         drafts: 3,
         max_prefill_chunk: 512,
         vocabulary: 1024,
+        expert_union: false,
     };
     let short_prefix: Vec<u32> = (1..=39).collect();
     let long_prefix: Vec<u32> = (100..313).collect();
@@ -1727,6 +1729,7 @@ fn select_fitting_batch_trims_long_prefix_before_halving_row_count() {
         drafts: 3,
         max_prefill_chunk: 512,
         vocabulary: 32,
+        expert_union: false,
     };
 
     let make_long_decode_row = |req_id: u64, prefix_len: usize| -> ReplayRow {
@@ -2058,6 +2061,7 @@ fn offline_diagnostic_bytes_fit_within_budget_via_compact_poison_guards() {
         drafts: 0,
         max_prefill_chunk: 512,
         vocabulary: 32,
+        expert_union: false,
     };
 
     // 16-row short real prefill batch reproducing TP1 under 2 GiB where dense per-slot bystander
@@ -2765,6 +2769,7 @@ fn select_fitting_batch_prefers_lighter_dense_batch_over_heavier_compact_batch()
         drafts: 0,
         max_prefill_chunk: 512,
         vocabulary: 32,
+        expert_union: false,
     };
     let unit = crate::storage::pool::layout::MAX_ALIGN;
 
@@ -2898,6 +2903,7 @@ fn select_batch_with_lazy_headroom_reserves_headroom_without_shrinking_rows() {
         drafts: 0,
         max_prefill_chunk: 512,
         vocabulary: 32,
+        expert_union: false,
     };
     let unit = crate::storage::pool::layout::MAX_ALIGN;
     let batch_4 = ReplayBatch {
@@ -2964,4 +2970,123 @@ fn select_batch_with_lazy_headroom_reserves_headroom_without_shrinking_rows() {
     .expect("4-row batch must still fit on tight budget");
     assert_eq!(picked_tight.rows.len(), 4);
     assert_eq!(sizing_tight, tight_avail);
+}
+
+#[test]
+fn expert_union_replay_plan_and_candidate_buckets_stamp_exact_per_step_capacity() {
+    let union_shape = ReplayShape {
+        max_model_len: 2048,
+        prefill: std::borrow::Cow::Borrowed("prefill"),
+        decode: std::borrow::Cow::Borrowed("verify"),
+        decode_rows: 8,
+        drafts: 3,
+        max_prefill_chunk: 512,
+        vocabulary: 32,
+        expert_union: true,
+    };
+    let batch = ReplayBatch {
+        seq: 700,
+        rows: (0..4)
+            .map(|row| {
+                let prefix: Vec<u32> = (0..48).map(|t| ((row + t) % 15 + 1) as u32).collect();
+                let step: Vec<u32> = (48..52).map(|t| ((row + t) % 15 + 1) as u32).collect();
+                let followup: Vec<u32> = (52..68).map(|t| ((row + t) % 15 + 1) as u32).collect();
+                sample_row(
+                    row as u64 + 1,
+                    &prefix,
+                    &step,
+                    &followup,
+                    ReplayKind::Decode,
+                )
+            })
+            .collect(),
+    };
+
+    let (candidates, _) =
+        candidate_buckets(std::slice::from_ref(&batch), &union_shape, 16).unwrap();
+    let plan = CalibratedPlan::build(&batch, &union_shape, 16).unwrap();
+
+    // Every replay bucket across `full`, `halves`, `all_buckets`, and `candidate_buckets` must
+    // carry its exact per-step exchange capacity (`tokens.max(1)`) and resolve identically in
+    // `candidate_buckets` (matching `ModelRunner::forward_step`'s exact 4-tuple lookup).
+    for bucket in plan
+        .all_buckets
+        .iter()
+        .chain(plan.full.buckets.iter())
+        .chain(plan.halves.iter().flat_map(|half| half.buckets.iter()))
+    {
+        assert_eq!(
+            bucket.capacity,
+            bucket.tokens.max(1),
+            "DEP replay bucket {bucket} must carry exact per-step exchange capacity"
+        );
+        assert!(
+            candidates.contains(bucket),
+            "DEP replay bucket {bucket} missing from pre-profiled candidate_buckets"
+        );
+    }
+    assert!(
+        plan.full.buckets.iter().any(|bucket| !bucket.is_decode()
+            && bucket.rows == 4
+            && bucket.tokens == 192
+            && bucket.capacity == 192),
+        "expected prefill_greedy/4 rows/192 tokens/192 expert rows in DEP plan: {:?}",
+        plan.full.buckets
+    );
+    assert!(
+        plan.full.buckets.iter().any(|bucket| bucket.is_decode()
+            && bucket.rows == 4
+            && bucket.tokens == 16
+            && bucket.capacity == 16),
+        "expected verify_greedy/4 rows/16 tokens/16 expert rows in DEP plan: {:?}",
+        plan.full.buckets
+    );
+
+    // Single-row prefill (`prefill_greedy/1 rows/48 tokens/48 expert rows`) matches the exact
+    // DEP4 shape that previously failed `forward_step` when un-stamped (`capacity == 0`).
+    let single_row = ReplayBatch {
+        seq: 701,
+        rows: vec![sample_row(
+            1,
+            &[],
+            &(0..48).map(|t| (t % 15 + 1) as u32).collect::<Vec<u32>>(),
+            &[1, 2, 3, 4],
+            ReplayKind::Prefill,
+        )],
+    };
+    let (single_candidates, _) =
+        candidate_buckets(std::slice::from_ref(&single_row), &union_shape, 16).unwrap();
+    let single_plan = CalibratedPlan::build(&single_row, &union_shape, 16).unwrap();
+    let expected_prefill = crate::runner::buckets::Bucket::step(
+        "prefill",
+        crate::batch::StepMode::PREFILL_GREEDY,
+        1,
+        48,
+    )
+    .at_capacity(48);
+    assert!(
+        single_plan.full.buckets.contains(&expected_prefill),
+        "expected {expected_prefill} in single-row DEP plan: {:?}",
+        single_plan.full.buckets
+    );
+    assert!(
+        single_candidates.contains(&expected_prefill),
+        "expected {expected_prefill} in single-row DEP candidate_buckets: {:?}",
+        single_candidates
+    );
+
+    // Non-union deployments (`TEP` / `TP`) continue to emit un-stamped (`capacity == 0`) buckets.
+    let non_union_shape = ReplayShape {
+        expert_union: false,
+        ..union_shape
+    };
+    let non_union_plan = CalibratedPlan::build(&batch, &non_union_shape, 16).unwrap();
+    assert!(
+        non_union_plan
+            .all_buckets
+            .iter()
+            .all(|bucket| bucket.capacity == 0),
+        "non-union replay buckets must stay un-stamped: {:?}",
+        non_union_plan.all_buckets
+    );
 }
