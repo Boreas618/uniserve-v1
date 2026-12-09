@@ -524,6 +524,59 @@ fn read_all(status: OwnedFd) -> Record {
     record
 }
 
+/// Lowers the calling background thread's CPU scheduling priority (`nice 19` + `SCHED_BATCH`) so
+/// background compilation, module teardown, and host heap purging never preempt live serving
+/// worker or scheduler threads. Best-effort: failures keep the default scheduling policy.
+pub fn lower_thread_priority() {
+    // SAFETY: `setpriority(PRIO_PROCESS, 0, 19)` and `sched_setscheduler(0, SCHED_BATCH, ...)`
+    // target only the calling Linux thread (`who = 0` / `pid = 0`), require no privilege, and
+    // touch no shared Rust memory.
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        let param = libc::sched_param { sched_priority: 0 };
+        let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+    }
+}
+
+/// Lowers a newly forked toolchain child's CPU priority (`nice 19`, `SCHED_BATCH`) and I/O
+/// scheduling class (`IOPRIO_CLASS_IDLE`, falling back to lowest best-effort) so background
+/// compilers and descendants never preempt live serving threads or contend on storage I/O.
+///
+/// # Safety
+///
+/// Async-signal-safe raw system calls only; safe to invoke in a freshly forked child process
+/// (including `CommandExt::pre_exec`).
+pub(crate) unsafe fn lower_child_priority() {
+    const IOPRIO_WHO_PROCESS: libc::c_long = 1;
+    const IOPRIO_CLASS_BE: libc::c_long = 2;
+    const IOPRIO_CLASS_IDLE: libc::c_long = 3;
+    const IOPRIO_CLASS_SHIFT: u32 = 13;
+
+    // SAFETY: every call below is an async-signal-safe raw Linux syscall operating solely on the
+    // calling process (`0`) and stack values.
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        let param = libc::sched_param { sched_priority: 0 };
+        let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+        let idle = IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT;
+        if libc::syscall(
+            libc::SYS_ioprio_set,
+            IOPRIO_WHO_PROCESS,
+            0 as libc::c_long,
+            idle,
+        ) != 0
+        {
+            let lowest_be = (IOPRIO_CLASS_BE << IOPRIO_CLASS_SHIFT) | 7;
+            let _ = libc::syscall(
+                libc::SYS_ioprio_set,
+                IOPRIO_WHO_PROCESS,
+                0 as libc::c_long,
+                lowest_be,
+            );
+        }
+    }
+}
+
 /// The reaper: the forked process between the base and the program. It forks the program, reaps
 /// every process reparented to it, and kills the whole tree once the program exits or its
 /// lifeline closes, then reports the program's end and exits.
@@ -551,6 +604,8 @@ unsafe fn reap(prepared: &Prepared) -> ! {
         // before it ended the tree (a freshly forked process leads no group, so this succeeds).
         libc::setsid();
         libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+        // Keep the reaper's polling wakes at lowest CPU priority beside serving threads.
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
 
         // The base's signal mask and its ignored SIGPIPE are the base's own; the program starts
         // with neither, as every program the shell starts.
@@ -635,9 +690,9 @@ unsafe fn start(prepared: &Prepared) -> ! {
         }
         libc::setrlimit(libc::RLIMIT_CPU, &prepared.cpu);
         // A toolchain child prepares what a deployment loads later, beside serving: at the
-        // lowest CPU priority, it and every process it starts take no core a serving thread
-        // wants. Lowering one's own priority needs no privilege; a failure keeps the default.
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+        // lowest CPU/IO priority under `SCHED_BATCH`, it and every process it starts take no core
+        // or disk queue a serving thread wants. Lowering one's own priority needs no privilege.
+        lower_child_priority();
 
         // Landlock binds the process and everything it starts from here on; no new privileges
         // is what lets an unprivileged process bind itself, and keeps a set-user-ID program from

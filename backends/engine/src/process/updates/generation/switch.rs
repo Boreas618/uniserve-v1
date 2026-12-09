@@ -707,28 +707,81 @@ fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
     ask(schedulers, |reply| Message::Numerics(numerics, reply)).map(drop)
 }
 
+/// Maximum unreferenced GPU module images unloaded inside one quiescent boundary pause so
+/// cross-epoch image accumulation never introduces a tens-of-milliseconds serving stall.
+const MAX_BOUNDARY_IMAGE_UNLOADS: usize = 8;
+
+/// Checks whether the process exceeds its warm NVML reservation on any bound device.
+fn check_exceeding_reservation(binding: &WeightBinding) -> bool {
+    match binding.exceeding_reservation() {
+        Ok(exceeding) => {
+            for (device, process, reserved) in &exceeding {
+                tracing::info!(
+                    device = device.0,
+                    process,
+                    reserved,
+                    "the process holds more device memory than its warm process reserved \
+                     in the GPU's quota: its unreferenced module images are unloaded"
+                );
+            }
+            !exceeding.is_empty()
+        }
+        Err(error) => {
+            // Without the figure the process is not known to fit its reservation.
+            tracing::warn!(
+                %error,
+                "the process's device memory could not be measured: its unreferenced module \
+                 images are unloaded"
+            );
+            true
+        }
+    }
+}
+
+/// Unique worker devices whose CUDA graph memory pool currently holds non-zero reserved bytes.
+fn devices_with_reserved_graph_memory(
+    workers: &[Arc<Worker>],
+) -> Vec<(platform::DeviceId, (u64, u64))> {
+    let mut seen = BTreeSet::new();
+    let mut to_trim = Vec::new();
+    for worker in workers {
+        let Some(device) = worker.device() else {
+            continue;
+        };
+        if !seen.insert(device) {
+            continue;
+        }
+        match device.graph_memory_bytes() {
+            Ok((used, reserved)) if reserved > 0 => to_trim.push((device, (used, reserved))),
+            Ok(_) => {}
+            Err(_) => to_trim.push((device, (0, 0))),
+        }
+    }
+    to_trim
+}
+
+/// Worker indices that currently hold at least one retired page-locked buffer requiring a
+/// quiescent drain (`cuMemFreeHost`). Checked outside `at_boundary` so workers with zero retired
+/// buffers are never round-tripped during the serving pause.
+fn workers_with_retired_buffers(workers: &[Arc<Worker>]) -> Result<Vec<usize>> {
+    let mut retired = Vec::new();
+    for (index, worker) in workers.iter().enumerate() {
+        let has_retired = worker.call("checking retired page-locked buffers", |runners| {
+            Ok(runners.iter().any(|runner| runner.has_retired_buffers()))
+        })?;
+        if has_retired {
+            retired.push(index);
+        }
+    }
+    Ok(retired)
+}
+
 /// Reclaims what superseded generations left on this process's workers: retired page-locked
 /// buffers, unreferenced GPU module images ([`Compiler::reclaim_unused_images`]), package modules
 /// no generation holds any more (`crate::modules::release_unused_modules`), deferred CUDA graph
 /// and buffer releases (`platform::reclaim::flush()`) and unused CUDA graph memory pools
 /// (`cuDeviceGraphMemTrim`), and the host memory the released graphs' driver allocations leave
 /// free in the C heap's capture arena (`crate::heap::release`, on a thread of its own).
-///
-/// Unreferenced images are kept for a re-attach within a count, and only while the process holds
-/// no more device memory beside its pools and storages than its ranks reserved as their warm
-/// process in each GPU's quota (`WeightBinding::exceeding_reservation`, measured once the
-/// deferred releases are flushed): a process that holds more unloads every unreferenced image,
-/// which frees what their code and what a native module allocated for itself took. The warm
-/// figure stays their budget, because the process's reservation follows what it measures: kept
-/// images are charged in the quota with the rest of the process, and a budget of the charged
-/// figure would keep every image a generation left and shrink the KV cache by each.
-///
-/// Last, the process's `StorageTag::Process` in each GPU's quota is set to what it measures once all of
-/// that is released and trimmed, with the growth part of the standing update room the next
-/// generation takes (`WeightBinding::settle_process`): it falls by what the superseded
-/// generation's storages took past that room, which a generation's preparation charged
-/// (`crate::process::operations::charge_process`), and the KV cache grows into it at the update's
-/// end.
 ///
 /// Caller invariant: invoked only while every scheduler is paused at a quiescent batch boundary so
 /// zero NCCL collectives are in flight on any rank (local or peer).
@@ -745,57 +798,32 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
         })?;
     }
     let compiler = crate::modules::kernels::compiler();
-    let mut unloaded_images = compiler.map_or(0, |compiler| compiler.reclaim_unused_images(false));
+    let mut unloaded_images = compiler.map_or(0, |compiler| {
+        compiler.reclaim_unused_images(false, Some(MAX_BOUNDARY_IMAGE_UNLOADS))
+    });
 
     // The package modules (wasm) of the superseded generations: their schedulers, handlers and
     // runtimes released them before this boundary.
     let released_modules = crate::modules::release_unused_modules();
 
-    // Always flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuMemFreeHost`
-    // / `cuLibraryUnload` queued during generation commit or rollback, then trim each device's
-    // CUDA graph memory pool so superseded generations do not retain device memory across
-    // consecutive hot-updates.
+    // Flush deferred `cuGraphExecDestroy` / `cuGraphDestroy` / `cuMemFree` / `cuMemFreeHost`
+    // / `cuLibraryUnload` queued during generation commit or rollback before checking NVML.
     platform::reclaim::flush()
         .context("flushing deferred CUDA releases at quiescent generation boundary")?;
 
-    // What the process holds past its warm reservation once the superseded generations'
-    // releases ran: an unreferenced image is kept for a re-attach only within the warm figure.
-    // The process is measured here only when there is such an image to unload.
-    if let Some(compiler) = compiler.filter(|compiler| compiler.holds_unused_images()) {
-        let exceeded = match binding.exceeding_reservation() {
-            Ok(exceeding) => {
-                for (device, process, reserved) in &exceeding {
-                    tracing::info!(
-                        device = device.0,
-                        process,
-                        reserved,
-                        "the process holds more device memory than its warm process reserved \
-                         in the GPU's quota: its unreferenced module images are unloaded"
-                    );
-                }
-                !exceeding.is_empty()
-            }
-            Err(error) => {
-                // Without the figure the process is not known to fit its reservation.
-                tracing::warn!(
-                    %error,
-                    "the process's device memory could not be measured: its unreferenced module \
-                     images are unloaded"
-                );
-                true
-            }
-        };
-        if exceeded {
-            let unloaded = compiler.reclaim_unused_images(true);
-            if unloaded > 0 {
-                unloaded_images += unloaded;
-                platform::reclaim::flush()
-                    .context("flushing the unloads of unreferenced module images")?;
-            }
+    if let Some(compiler) = compiler.filter(|compiler| compiler.holds_unused_images())
+        && check_exceeding_reservation(binding)
+    {
+        let unloaded = compiler.reclaim_unused_images(true, None);
+        if unloaded > 0 {
+            unloaded_images += unloaded;
+            platform::reclaim::flush()
+                .context("flushing the unloads of unreferenced module images")?;
         }
     }
 
     let mut seen_devices = BTreeSet::new();
+    let mut trimmed_any = false;
     for worker in workers {
         let Some(device) = worker.device() else {
             continue;
@@ -804,10 +832,18 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
             continue;
         }
         let before_graph = device.graph_memory_bytes().ok();
-        if let Err(error) = device.trim_graph_memory() {
-            tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
+        let should_trim = before_graph.is_none_or(|(_, reserved)| reserved > 0);
+        if should_trim {
+            trimmed_any = true;
+            if let Err(error) = device.trim_graph_memory() {
+                tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
+            }
         }
-        let after_graph = device.graph_memory_bytes().ok();
+        let after_graph = if should_trim {
+            device.graph_memory_bytes().ok()
+        } else {
+            before_graph
+        };
         tracing::info!(
             %device,
             drained_buffers,
@@ -821,20 +857,76 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
         );
     }
 
-    // Flush any deferred releases created by graph trimming before measuring and settling exact
-    // `Item::Process` bytes inside each device's exclusive measurement window.
-    let _ = platform::reclaim::flush();
+    if trimmed_any {
+        let _ = platform::reclaim::flush();
+    }
 
-    // The driver's host memory of the superseded generations' graphs, freed by the flush above,
-    // lies in the capture arena: it goes back to the system off this thread, so the boundary's
-    // pause does not wait for it, and off every serving thread, which never allocates there.
     crate::heap::release();
 
-    // What the process holds is final for this boundary once the graph memory is trimmed: its
-    // reservation follows the exact NVML reading inside each device's measurement window.
     binding
         .settle_process()
         .context("setting the process's reservation to what it holds once released")
+}
+
+/// Runs the strictly quiescent subset of local reclamation inside `at_boundary`: drains only
+/// workers that reported retired page-locked buffers, unloads at most `MAX_BOUNDARY_IMAGE_UNLOADS`
+/// GPU module images, trims only devices with non-zero reserved graph memory, and flushes only
+/// when a quiescent CUDA release actually ran.
+fn reclaim_quiescent_local(
+    workers: &[Arc<Worker>],
+    retired_workers: &[usize],
+    devices_to_trim: &[(platform::DeviceId, (u64, u64))],
+    exceeded: bool,
+    released_modules: usize,
+) -> Result<usize> {
+    let mut drained_buffers = 0_usize;
+    for &index in retired_workers {
+        drained_buffers +=
+            workers[index].call("reclaiming retired page-locked buffers", |runners| {
+                Ok(runners
+                    .iter_mut()
+                    .map(|runner| runner.drain_retired())
+                    .sum::<usize>())
+            })?;
+    }
+    let compiler = crate::modules::kernels::compiler();
+    let unloaded_images = compiler.map_or(0, |compiler| {
+        compiler.reclaim_unused_images(exceeded, Some(MAX_BOUNDARY_IMAGE_UNLOADS))
+    });
+    if drained_buffers > 0 || unloaded_images > 0 {
+        platform::reclaim::flush()
+            .context("flushing quiescent page-locked and image unloads at generation boundary")?;
+    }
+    let mut trimmed_any = false;
+    for &(device, (used_before, reserved_before)) in devices_to_trim {
+        trimmed_any = true;
+        if let Err(error) = device.trim_graph_memory() {
+            tracing::warn!(%device, %error, "trimming CUDA graph memory pool at generation boundary failed");
+        }
+        let after_graph = device.graph_memory_bytes().ok();
+        tracing::info!(
+            %device,
+            drained_buffers,
+            unloaded_images,
+            released_modules,
+            graph_used_before = Some(used_before),
+            graph_reserved_before = Some(reserved_before),
+            graph_used_after = after_graph.map(|(u, _)| u),
+            graph_reserved_after = after_graph.map(|(_, r)| r),
+            "reclaimed deferred CUDA resources and trimmed graph memory at batch boundary"
+        );
+    }
+    if trimmed_any {
+        let _ = platform::reclaim::flush();
+    } else if drained_buffers > 0 || unloaded_images > 0 || released_modules > 0 {
+        tracing::info!(
+            drained_buffers,
+            unloaded_images,
+            released_modules,
+            "reclaimed deferred CUDA resources at minimal batch boundary"
+        );
+    }
+    Ok(unloaded_images)
 }
 
 /// Runs [`reclaim_local`] and peer reclamation (`DataOperation::Reclaim`) inside an already-held
@@ -857,9 +949,11 @@ fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> 
     })
 }
 
-/// Pauses schedulers at a quiescent batch boundary to flush deferred CUDA releases (dropped
-/// graphs, shapes, and buffers), evict unused GPU module images, trim CUDA graph memory pools,
-/// and drain retired page-locked buffers across local and peer ranks.
+/// Reclaims resources after generation commit or discard while keeping the quiescent `at_boundary`
+/// pause minimal: host Wasmtime drops, deferred CUDA graph/buffer flushes, NVML reservation
+/// checks, capture-heap release, and `settle_process` all run outside `at_boundary`; only retired
+/// pinned-buffer drains, bounded GPU module image unloads, non-zero graph pool trims, and peer
+/// reclamation run inside `at_boundary`.
 pub(crate) fn reclaim_at_boundary(
     schedulers: &[Sender<Message>],
     workers: &[Arc<Worker>],
@@ -868,7 +962,83 @@ pub(crate) fn reclaim_at_boundary(
     if schedulers.is_empty() {
         return Ok(());
     }
-    at_boundary(schedulers, || reclaim_inside_boundary(workers, binding))
+
+    // 1. Pre-boundary work that does not contend with in-flight TP collectives.
+    let released_modules = crate::modules::release_unused_modules();
+    platform::reclaim::flush()
+        .context("flushing deferred CUDA releases before generation boundary")?;
+
+    let compiler = crate::modules::kernels::compiler();
+    let exceeded = compiler.is_some_and(|compiler| compiler.holds_unused_images())
+        && check_exceeding_reservation(binding);
+    let retired_workers = workers_with_retired_buffers(workers)?;
+    let devices_to_trim = devices_with_reserved_graph_memory(workers);
+    let needs_images = compiler.is_some_and(|compiler| compiler.excess_unused_images(exceeded) > 0);
+    let needs_boundary = !retired_workers.is_empty()
+        || needs_images
+        || !devices_to_trim.is_empty()
+        || binding.has_peers();
+
+    // 2. Minimal quiescent boundary pause for collective-sensitive CUDA operations only.
+    if needs_boundary {
+        at_boundary(schedulers, || {
+            if !binding.has_peers() {
+                reclaim_quiescent_local(
+                    workers,
+                    &retired_workers,
+                    &devices_to_trim,
+                    exceeded,
+                    released_modules,
+                )
+                .map(|_| ())
+            } else {
+                let slot_ctx = crate::process::control::host::SlotContext::current();
+                std::thread::scope(|scope| {
+                    let peers = slot_ctx.spawn_scoped(scope, || {
+                        binding.reclaim_peers().map_err(anyhow::Error::from)
+                    });
+                    let local = reclaim_quiescent_local(
+                        workers,
+                        &retired_workers,
+                        &devices_to_trim,
+                        exceeded,
+                        released_modules,
+                    );
+                    let peers = peers
+                        .join()
+                        .map_err(|_| anyhow!("reclaiming peer buffers and images panicked"))?;
+                    peers?;
+                    local.map(|_| ())
+                })
+            }
+        })?;
+
+        // Under genuine NVML reservation pressure (`exceeded`), unload any remaining unused images
+        // in bounded waves across brief boundaries so live decode batches interleave between waves
+        // instead of freezing behind one monolithic unload storm.
+        if exceeded && let Some(compiler) = compiler {
+            while compiler.holds_unused_images() {
+                let unloaded = at_boundary(schedulers, || {
+                    let count =
+                        compiler.reclaim_unused_images(true, Some(MAX_BOUNDARY_IMAGE_UNLOADS));
+                    if count > 0 {
+                        platform::reclaim::flush()
+                            .context("flushing bounded unloads of unreferenced module images")?;
+                    }
+                    Ok(count)
+                })?;
+                if unloaded == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Post-boundary host heap release and NVML quota settlement outside any serving pause.
+    crate::heap::release();
+    binding
+        .settle_process()
+        .context("setting the process's reservation to what it holds once released")
 }
 
 /// Gives back what was prepared of generation `generation`, which never served (a `Rollback`

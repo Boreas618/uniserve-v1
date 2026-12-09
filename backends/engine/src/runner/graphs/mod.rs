@@ -139,7 +139,7 @@ type Copies = Vec<ops::InputCopy>;
 /// Per-bucket profile measurements collected by meta profiling or planning walks.
 #[derive(Clone, Debug, Default)]
 pub(super) struct BucketProfile {
-    pub(super) table: Option<Table>,
+    pub(super) table: Option<Arc<Table>>,
     pub(super) shadow: Option<u64>,
     pub(super) inputs: Option<u64>,
     pub(super) peak: Option<u64>,
@@ -236,7 +236,7 @@ impl Profiles {
     pub(super) fn table(&self, bucket: &Bucket) -> Option<&Table> {
         self.buckets
             .get(bucket)
-            .and_then(|profile| profile.table.as_ref())
+            .and_then(|profile| profile.table.as_deref())
     }
 
     pub(super) fn has_table(&self, bucket: &Bucket) -> bool {
@@ -246,17 +246,17 @@ impl Profiles {
     pub(super) fn tables(&self) -> impl Iterator<Item = &Table> {
         self.buckets
             .values()
-            .filter_map(|profile| profile.table.as_ref())
+            .filter_map(|profile| profile.table.as_deref())
     }
 
     pub(super) fn set_table(&mut self, bucket: Bucket, table: Table) {
-        self.buckets.entry(bucket).or_default().table = Some(table);
+        self.buckets.entry(bucket).or_default().table = Some(Arc::new(table));
     }
 
     pub(super) fn ensure_table(&mut self, bucket: &Bucket, table: impl FnOnce() -> Table) {
         let entry = self.buckets.entry(bucket.clone()).or_default();
         if entry.table.is_none() {
-            entry.table = Some(table());
+            entry.table = Some(Arc::new(table()));
         }
     }
 
@@ -279,7 +279,7 @@ impl Profiles {
         peak: u64,
     ) {
         let entry = self.buckets.entry(bucket.clone()).or_default();
-        entry.table = Some(table);
+        entry.table = Some(Arc::new(table));
         entry.shadow = Some(shadow);
         entry.inputs = Some(inputs);
         entry.peak = Some(peak);
@@ -321,7 +321,7 @@ impl Profiles {
         for (bucket, incoming) in &other.buckets {
             let entry = self.buckets.entry(bucket.clone()).or_default();
             if let Some(table) = &incoming.table {
-                entry.table = Some(table.clone());
+                entry.table = Some(Arc::clone(table));
             }
             if let Some(shadow) = incoming.shadow {
                 entry.shadow = Some(shadow);
@@ -1421,6 +1421,19 @@ impl Graphs {
         self.state.borrow_mut().profiles.adopt(profiles);
     }
 
+    /// Promotes a capture or planning `Graphs` instance to match the newly committed `serving`
+    /// generation and `profiles`, releasing references to superseded kernel generations and
+    /// pruning stale bucket tables cleared by [`Graphs::commit`].
+    pub(crate) fn promote_committed(&self, serving: Arc<Generation>, profiles: Profiles) {
+        let number = serving.number();
+        let mut state = self.state.borrow_mut();
+        state.generations.clear();
+        state.generations.insert(number, Arc::clone(&serving));
+        state.serving = serving;
+        state.lifecycle = hlse_core::graph_lease::GraphLifecycle::new(number);
+        state.profiles = profiles;
+    }
+
     /// Keeps `bucket`'s profile: its launch table, the bound of its input copies, the most one
     /// compared call of it carves (`shadow`) and the furthest byte of the allocator's region its
     /// forward reached (`reached`).
@@ -2271,6 +2284,7 @@ impl Graphs {
         // Drain observed stream items in `GraphLifecycle` so `stream_queue` stays bounded and
         // every dropped launched graph transitions to observed.
         let mut state = self.state.borrow_mut();
+        state.commit_point = None;
         while state.lifecycle.pass_stream().is_ok() {}
         Ok(())
     }

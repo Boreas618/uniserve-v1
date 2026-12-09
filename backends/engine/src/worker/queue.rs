@@ -383,6 +383,17 @@ impl Queue {
         }
     }
 
+    /// Clears the worker thread's current `in_flight` slot when a control job (such as
+    /// `Job::Commit`) hands its tail renewal and teardown work off to the capture thread so the
+    /// worker immediately resumes serving batches. Returns the in-flight description for error
+    /// context on asynchronous completion.
+    pub(super) fn take_in_flight(&self) -> Option<String> {
+        lock(&self.state)
+            .in_flight
+            .take()
+            .map(|in_flight| in_flight.describe())
+    }
+
     /// Posts the completion of the job in flight, whose submission is `submission`. A failure is
     /// posted with the work that was in flight when it was taken, in the error.
     pub(super) fn complete(

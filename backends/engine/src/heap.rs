@@ -37,7 +37,13 @@
 use std::ffi::{CString, c_void};
 use std::ptr;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+/// Coalesces concurrent asynchronous capture-arena purge requests onto a single `MADV_DONTNEED`
+/// pass on the background reaper thread instead of serializing multiple capture threads behind
+/// redundant back-to-back arena locks.
+static PURGE_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// The capture arena, created at its first use; `None` when jemalloc refused to create it, in
 /// which case the capture side allocates in the automatic arenas like every other thread.
@@ -141,13 +147,9 @@ pub(crate) fn on_capture_side<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
-/// Returns the capture arena's free pages to the system, on the calling thread, which must be a
-/// capture thread: first the calling thread's cache of freed blocks goes back to their arenas, so
-/// the blocks it holds pin no page.
-pub(crate) fn purge() {
-    let Some(arena) = arena() else {
-        return;
-    };
+/// Flushes the calling capture thread's jemalloc tcache back into the capture arena so none of
+/// its cached blocks pin free pages.
+fn flush_tcache() {
     // SAFETY: `thread.tcache.flush` takes no value and returns none; the name is a valid C string.
     let flushed = unsafe {
         tikv_jemalloc_sys::mallctl(
@@ -164,18 +166,46 @@ pub(crate) fn purge() {
             "a capture thread's cache could not be flushed"
         );
     }
+}
+
+/// Returns the capture arena's free pages to the system, on the calling thread, which must be a
+/// capture thread: first the calling thread's cache of freed blocks goes back to their arenas, so
+/// the blocks it holds pin no page.
+#[cfg(test)]
+pub(crate) fn purge() {
+    let Some(arena) = arena() else {
+        return;
+    };
+    flush_tcache();
     purge_arena(arena);
+}
+
+/// Flushes the calling capture thread's tcache inline (sub-millisecond) and schedules a coalesced
+/// asynchronous capture-arena `MADV_DONTNEED` purge on the low-priority background reaper thread
+/// so the capture thread never stalls answering priority `CaptureNow` or `Renew` jobs.
+pub(crate) fn release_from_capture() {
+    if arena().is_none() {
+        return;
+    }
+    flush_tcache();
+    release();
 }
 
 /// Returns the capture arena's free pages to the system on the bounded background reaper thread,
 /// so that neither the caller (a generation boundary, whose pause it would lengthen) nor any
-/// serving thread does the work. Call it once the boundary's releases ran
-/// (`platform::reclaim::flush`).
+/// serving or capture thread does the work. Concurrent requests coalesce into a single purge.
 pub(crate) fn release() {
     let Some(arena) = arena() else {
         return;
     };
-    crate::reaper::run(move || purge_arena(arena));
+    if PURGE_QUEUED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::reaper::run(move || {
+        // Clear before purging so pages freed concurrently with this pass schedule one follow-up.
+        PURGE_QUEUED.store(false, Ordering::Release);
+        purge_arena(arena);
+    });
 }
 
 /// Purges every free page of `arena` (`MADV_DONTNEED`), holding the arena's own locks only.

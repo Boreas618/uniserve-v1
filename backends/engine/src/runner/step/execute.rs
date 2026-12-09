@@ -806,6 +806,12 @@ impl Runner for ModelRunner {
         self.union.take().map(crate::runner::UnionMember::new)
     }
 
+    fn has_retired_buffers(&self) -> bool {
+        self.flight.has_retired()
+            || self.active.slots.has_retired()
+            || self.shapes.any(|shape| shape.slots.has_retired())
+    }
+
     fn drain_retired(&mut self) -> usize {
         let mut drained = self.flight.drain_retired() + self.active.slots.drain_retired();
         self.shapes.for_each_mut(|shape| {
@@ -987,6 +993,16 @@ impl Runner for ModelRunner {
         self.models.take_kept(number).is_some()
     }
 
+    fn take_committed_model(
+        &mut self,
+        number: u64,
+    ) -> (bool, Option<Box<dyn std::any::Any + Send>>) {
+        match self.models.take_kept(number) {
+            Some(kept) => (true, Some(Box::new(kept))),
+            None => (false, None),
+        }
+    }
+
     fn rollback_model(&mut self, number: u64) {
         if self.models.take_prepared(number).is_some() {
             return;
@@ -1045,12 +1061,19 @@ impl Runner for ModelRunner {
     }
 
     fn commit_shape(&mut self, number: u64) -> Result<bool> {
+        self.take_committed_shape(number)
+            .map(|(reshaped, _)| reshaped)
+    }
+
+    fn take_committed_shape(
+        &mut self,
+        number: u64,
+    ) -> Result<(bool, Option<Box<dyn std::any::Any + Send>>)> {
         let Some(shape) = self.shapes.take_kept(number) else {
-            return Ok(false);
+            return Ok((false, None));
         };
         shape.graphs.wait()?;
-        drop(shape);
-        Ok(true)
+        Ok((true, Some(Box::new(shape))))
     }
 
     fn rollback_shape(&mut self, number: u64) -> Result<bool> {
@@ -1579,11 +1602,18 @@ impl ModelRunner {
             false => profiled.active.slots.keeping(distributed),
         };
         let graphs = Forward::graphs(profiled.as_ref());
-        for bucket in buckets {
-            graphs.profile_with(bucket, Forward::packages(profiled.as_ref()), || {
-                profiled.shadow_forward(bucket).map(drop)
-            })?;
-        }
+        graphs.set_defer_profile_symmetric(true);
+        let profiled_result = buckets.iter().try_for_each(|bucket| {
+            graphs
+                .profile_with(bucket, Forward::packages(profiled.as_ref()), || {
+                    profiled.shadow_forward(bucket).map(drop)
+                })
+                .map(|_| ())
+        });
+        graphs.set_defer_profile_symmetric(false);
+        let deferred = graphs.take_deferred_profile_symmetric();
+        profiled_result?;
+        ops::collective::commit_symmetric(deferred)?;
         Ok(ShadowProfile {
             profiles: graphs.profiles(),
             keys: graphs.keys(),
