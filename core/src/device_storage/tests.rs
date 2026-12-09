@@ -2006,6 +2006,46 @@ fn unretain_drops_only_named_keys_and_marks_only_touched_storages() {
         vec![Output::Done(Done::Retained { released: 0 })]
     );
     assert!(m.take_changed().is_empty());
+
+    // Multiple mutations touching the same storage deduplicate in `take_changed` (S9-073).
+    m.take(Input::Allocate {
+        proc_id: 10,
+        location: 0,
+        bytes: 128,
+        tag: 77,
+    });
+    let Some(Output::Allocate(alloc)) = outputs(&mut m).pop() else {
+        panic!("expected Allocate");
+    };
+    let packed_s = alloc.storage();
+    m.take(alloc.done(128));
+    let _ = outputs(&mut m);
+    m.take(Input::Put {
+        proc_id: 10,
+        storages: vec![packed_s],
+        tensors: vec![
+            Put {
+                key: key(50),
+                access: TensorAccess::Shared,
+                storage: packed_s,
+                offset: 0,
+                len: 64,
+                meta: vec![],
+            },
+            Put {
+                key: key(51),
+                access: TensorAccess::Shared,
+                storage: packed_s,
+                offset: 64,
+                len: 64,
+                meta: vec![],
+            },
+        ],
+    });
+    let _ = outputs(&mut m);
+    let deduped = m.take_changed();
+    assert_eq!(deduped, vec![packed_s]);
+    assert!(m.take_changed().is_empty());
 }
 
 #[test]

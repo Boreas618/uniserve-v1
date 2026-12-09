@@ -39,10 +39,10 @@ impl DeviceStorage {
         procs: &Vec<(ProcId, ProcState)>,
         proc_id: ProcId,
         retainer: Retainer,
-        old_res: &Vec<((LocationId, ItemId), u64)>,
-        init_lost: Vec<((LocationId, ItemId), u64)>,
+        old_res: &SlotMap,
+        init_lost: SlotMap,
         _pre_procs: Ghost<Map<ProcId, SpecProc>>,
-    ) -> (res: Vec<((LocationId, ItemId), u64)>)
+    ) -> (res: SlotMap)
         requires
             kv_unique(procs@),
             forall|i: int| 0 <= i < procs@.len() ==> procs@[i].1.wf(),
@@ -266,7 +266,7 @@ impl DeviceStorage {
         let keep = dep_holds_ep && !vec_set_contains(&self.weights_only, (retainer.0, retainer.2));
         let ghost mut final_lost_seq: Seq<((LocationId, ItemId), u64)> = Seq::empty();
         if keep {
-            let init_lost: Vec<((LocationId, ItemId), u64)> = match self.find_lost(retainer) {
+            let init_lost: SlotMap = match self.find_lost(retainer) {
                 Some(l_idx) => copy_vec(&self.lost[l_idx].1),
                 None => Vec::new(),
             };
@@ -379,10 +379,10 @@ impl DeviceStorage {
 
 
     pub(crate) fn apply_slot_vec(
-        base: &Vec<((LocationId, ItemId), u64)>,
+        base: &SlotMap,
         gpu: LocationId,
         items: &Vec<(ItemId, u64)>,
-    ) -> (res: Vec<((LocationId, ItemId), u64)>)
+    ) -> (res: SlotMap)
         requires
             slot_map_wf(base@),
             kv_unique(items@),
@@ -470,10 +470,10 @@ impl DeviceStorage {
 
     /// Filters `src` to keep only slots not updated on `gpu` by `items`.
     fn filter_lost_slots(
-        src: &Vec<((LocationId, ItemId), u64)>,
+        src: &SlotMap,
         gpu: LocationId,
         items: &Vec<(ItemId, u64)>,
-    ) -> (res: Vec<((LocationId, ItemId), u64)>)
+    ) -> (res: SlotMap)
         requires
             slot_map_wf(src@),
             kv_unique(items@),
@@ -481,7 +481,7 @@ impl DeviceStorage {
             slot_map_wf(res@),
             slot_map_view(res@) =~= spec_reserve_lost_kept(slot_map_view(src@), gpu, item_map_nat_view(items@)),
     {
-        let mut kept: Vec<((LocationId, ItemId), u64)> = Vec::new();
+        let mut kept: SlotMap = Vec::new();
         let mut si: usize = 0;
         while si < src.len()
             invariant
@@ -755,8 +755,8 @@ impl DeviceStorage {
         d: DeploymentId,
         gpu: LocationId,
         lim_ov: Option<(EpochId, u64)>,
-        proc_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
-        lost_ov: Option<&(usize, Vec<((LocationId, ItemId), u64)>)>,
+        proc_ov: Option<&(usize, SlotMap)>,
+        lost_ov: Option<&(usize, SlotMap)>,
         cand_spec: Ghost<DeviceStorageSpec>,
     ) -> (res: Option<Refusal>)
         requires
@@ -821,24 +821,21 @@ impl DeviceStorage {
     fn commit_reserve_in_place(
         &mut self,
         p_idx: usize,
-        d: DeploymentId,
         gpu: LocationId,
-        ep: EpochId,
         retainer: Retainer,
         lim_ov: Option<(EpochId, u64)>,
-        new_res: Vec<((LocationId, ItemId), u64)>,
-        lost_ov: Option<(usize, Vec<((LocationId, ItemId), u64)>)>,
+        updates: (SlotMap, Option<(usize, SlotMap)>),
         any_pos: bool,
     )
         requires
             old(self).wf_struct(),
             (p_idx as int) < old(self).procs@.len(),
-            slot_map_wf(new_res@),
+            slot_map_wf(updates.0@),
             match lim_ov {
                 Some((_, nv)) => nv > 0,
                 None => true,
             },
-            match lost_ov {
+            match updates.1 {
                 Some((li, slots)) => (li as int) < old(self).lost@.len()
                     && old(self).lost@[li as int].0 == retainer
                     && slot_map_wf(slots@),
@@ -849,25 +846,27 @@ impl DeviceStorage {
             final(self).queued() == old(self).queued(),
             final(self).spec_view() == (DeviceStorageSpec {
                 limits: match lim_ov {
-                    Some((ov_ep, nv)) => old(self).spec_view().limits.insert((d, gpu, ov_ep), nv as nat),
+                    Some((ov_ep, nv)) => old(self).spec_view().limits.insert((retainer.0, gpu, ov_ep), nv as nat),
                     None => old(self).spec_view().limits,
                 },
-                procs: Self::spec_procs_with_ov(old(self).procs@, Some((p_idx, new_res@))),
+                procs: Self::spec_procs_with_ov(old(self).procs@, Some((p_idx, updates.0@))),
                 lost: Self::spec_lost_with_ov(
                     old(self).lost@,
-                    match lost_ov {
+                    match updates.1 {
                         Some((li, slots)) => Some((li, slots@)),
                         None => None,
                     },
                 ),
                 weights_only: if any_pos {
-                    old(self).spec_view().weights_only.remove((d, ep))
+                    old(self).spec_view().weights_only.remove((retainer.0, retainer.2))
                 } else {
                     old(self).spec_view().weights_only
                 },
                 ..old(self).spec_view()
             }),
     {
+        let (d, _, ep) = retainer;
+        let (new_res, lost_ov) = updates;
         if let Some((ov_ep, nv)) = lim_ov {
             self.set_limit_in_place(d, gpu, ov_ep, nv);
         }
@@ -966,7 +965,7 @@ impl DeviceStorage {
         };
         let proc_ov = (p_idx, Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, items_in));
         let l_idx = self.find_lost(retainer);
-        let lost_ov: Option<(usize, Vec<((LocationId, ItemId), u64)>)> = match l_idx {
+        let lost_ov: Option<(usize, SlotMap)> = match l_idx {
             Some(li) => Some((li, Self::filter_lost_slots(&self.lost[li].1, gpu, items_in))),
             None => None,
         };
@@ -1030,7 +1029,7 @@ impl DeviceStorage {
 
         let any_pos = Self::has_positive_item(items_in);
         let (_, new_res) = proc_ov;
-        self.commit_reserve_in_place(p_idx, d, gpu, ep, retainer, lim_ov, new_res, lost_ov, any_pos);
+        self.commit_reserve_in_place(p_idx, gpu, retainer, lim_ov, (new_res, lost_ov), any_pos);
         self.respond(Done::Reserved { gpu, deployment: Some(d) });
         proof {
             let pre_s = old(self).spec_view();
@@ -1090,7 +1089,7 @@ impl DeviceStorage {
             _ => None,
         };
         let proc_ov = (p_idx, Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, items_in));
-        let lost_ov: Option<(usize, Vec<((LocationId, ItemId), u64)>)> = match self.find_lost(retainer) {
+        let lost_ov: Option<(usize, SlotMap)> = match self.find_lost(retainer) {
             Some(li) => Some((li, Self::filter_lost_slots(&self.lost[li].1, gpu, items_in))),
             None => None,
         };
@@ -1487,7 +1486,7 @@ impl DeviceStorage {
     fn ts_reserve_admits(
         &self,
         gpu: LocationId,
-        ts1: &Vec<((LocationId, ItemId), u64)>,
+        ts1: &SlotMap,
         cand_spec: Ghost<DeviceStorageSpec>,
     ) -> (res: Option<Refusal>)
         requires
@@ -1672,7 +1671,7 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::Calibrate { gpu, bytes }),
     {
-        if !vec_set_contains(&self.gpu_locations, gpu) {
+        if !vec_set_contains(&self.devices.gpu_locations, gpu) {
             self.refuse(Refusal::NotAllocated);
             return;
         }
@@ -1693,14 +1692,14 @@ impl DeviceStorage {
                 return;
             }
         }
-        let ghost pre_rooms = self.device_room@;
+        let ghost pre_rooms = self.devices.device_room@;
         let ghost pre_s = self.spec_view();
-        self.device_room.push((gpu, bytes));
+        self.devices.device_room.push((gpu, bytes));
         proof {
             lemma_kv_dom_finite(pre_rooms);
             lemma_kv_push_fresh(pre_rooms, gpu, bytes);
-            lemma_kv_dom_finite(self.device_room@);
-            assert(room_view(self.device_room@) =~= pre_s.device_room.insert(gpu, bytes as nat));
+            lemma_kv_dom_finite(self.devices.device_room@);
+            assert(room_view(self.devices.device_room@) =~= pre_s.device_room.insert(gpu, bytes as nat));
             let post_s = self.spec_view();
             assert(post_s =~~= DeviceStorageSpec { device_room: pre_s.device_room.insert(gpu, bytes as nat), ..pre_s });
             assert(spec_calibrate(pre_s, post_s, gpu, bytes as nat));
@@ -1720,7 +1719,7 @@ impl DeviceStorage {
         ensures
             stepped(*old(self), *final(self), Input::SetOutsideLimit { deployment, gpu, bytes }),
     {
-        if !vec_set_contains(&self.gpu_locations, gpu) {
+        if !vec_set_contains(&self.devices.gpu_locations, gpu) {
             self.refuse(Refusal::NotAllocated);
             return;
         }
@@ -1733,27 +1732,27 @@ impl DeviceStorage {
                     return;
                 }
             }
-            let ghost pre_ol = self.outside_limits;
+            let ghost pre_ol = self.devices.outside_limits;
             proof {
                 reveal(outside_limits_wf);
             }
-            self.outside_limits.insert((deployment, gpu), bytes);
+            self.devices.outside_limits.insert((deployment, gpu), bytes);
             proof {
                 pre_ol.lemma_wf_facts();
-                self.outside_limits.lemma_wf_facts();
-                assert(outside_limits_view(self.outside_limits)
+                self.devices.outside_limits.lemma_wf_facts();
+                assert(outside_limits_view(self.devices.outside_limits)
                     =~= pre_s.outside_limits.insert((deployment, gpu), bytes as nat));
             }
         } else {
-            let ghost pre_ol = self.outside_limits;
+            let ghost pre_ol = self.devices.outside_limits;
             proof {
                 reveal(outside_limits_wf);
             }
-            let _ = self.outside_limits.remove(&(deployment, gpu));
+            let _ = self.devices.outside_limits.remove(&(deployment, gpu));
             proof {
                 pre_ol.lemma_wf_facts();
-                self.outside_limits.lemma_wf_facts();
-                assert(outside_limits_view(self.outside_limits)
+                self.devices.outside_limits.lemma_wf_facts();
+                assert(outside_limits_view(self.devices.outside_limits)
                     =~= pre_s.outside_limits.remove((deployment, gpu)));
             }
         }
@@ -1933,21 +1932,21 @@ impl DeviceStorage {
         // The pending allocations, as a list: freeing one changes the index.
         let mut pend: Vec<StorageId> = Vec::new();
         let mut i: usize = 0;
-        proof { self.pending.lemma_wf_facts(); }
-        while i < self.pending.len()
+        proof { self.indexes.pending.lemma_wf_facts(); }
+        while i < self.indexes.pending.len()
             invariant
                 self.wf_struct(),
                 self == old(self),
-                0 <= i <= self.pending.keys_spec().len(),
-                pend@ =~= self.pending.keys_spec().subrange(0, i as int),
-            decreases self.pending.keys_spec().len() - i,
+                0 <= i <= self.indexes.pending.keys_spec().len(),
+                pend@ =~= self.indexes.pending.keys_spec().subrange(0, i as int),
+            decreases self.indexes.pending.keys_spec().len() - i,
         {
-            pend.push(*self.pending.key_at(i));
+            pend.push(*self.indexes.pending.key_at(i));
             i += 1;
         }
         proof {
-            self.pending.lemma_wf_facts();
-            assert(pend@ =~= self.pending.keys_spec());
+            self.indexes.pending.lemma_wf_facts();
+            assert(pend@ =~= self.indexes.pending.keys_spec());
         }
         let ghost target = spec_drop_allocated(pre.storages, p);
         let mut released: Vec<StorageId> = Vec::new();
@@ -1956,7 +1955,7 @@ impl DeviceStorage {
             invariant
                 self.wf_struct(),
                 0 <= j <= pend@.len(),
-                pend@ == old(self).pending.keys_spec(),
+                pend@ == old(self).indexes.pending.keys_spec(),
                 seq_unique(pend@),
                 pre == old(self).spec_view(),
                 pre.spec_inv(),
@@ -2025,8 +2024,8 @@ impl DeviceStorage {
             assert(cur.storages =~= target) by {
                 assert forall|s: StorageId| #[trigger] cur.storages.contains_key(s) <==> target.contains_key(s) by {
                     if pre.storages.contains_key(s) && pre.storages[s].state == StorageState::Allocated(StorageHolder::Proc(p)) {
-                        assert(old(self).pending.dom_spec().contains(s));
-                        assert(old(self).pending.keys_spec().contains(s));
+                        assert(old(self).indexes.pending.dom_spec().contains(s));
+                        assert(old(self).indexes.pending.keys_spec().contains(s));
                         let m = choose|m: int| 0 <= m < pend@.len() && pend@[m] == s;
                     }
                 };
@@ -2140,7 +2139,7 @@ impl DeviceStorage {
         }
         let ghost after_procs = self.spec_view();
         // Every tensor that names the process stops naming it.
-        let ids = index_snapshot(&self.refs, p);
+        let ids = index_snapshot(&self.indexes.refs, p);
         let mut i: usize = 0;
         while i < ids.len()
             invariant
@@ -2393,8 +2392,8 @@ impl DeviceStorage {
                 self.lost@ == old(self).lost@,
                 self.weights_only@ == old(self).weights_only@,
                 self.ts_reservations@ == old(self).ts_reservations@,
-                self.gpu_locations@ == old(self).gpu_locations@,
-                self.device_room@ == old(self).device_room@,
+                self.devices.gpu_locations@ == old(self).devices.gpu_locations@,
+                self.devices.device_room@ == old(self).devices.device_room@,
                 self.tensors == old(self).tensors,
                 self.storages == old(self).storages,
             decreases self.heads@.len() - h,

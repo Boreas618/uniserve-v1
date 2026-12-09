@@ -652,7 +652,7 @@ impl DeviceStorage {
         }
         let (loc, origin) = match host {
             Some(h) => {
-                if rec.location == h || !vec_set_contains(&self.gpu_locations, rec.location) {
+                if rec.location == h || !vec_set_contains(&self.devices.gpu_locations, rec.location) {
                     return None;
                 }
                 (h, Some(rec.location))
@@ -719,7 +719,7 @@ impl DeviceStorage {
 
     /// The copies a move of `epoch` of `d` makes: one per storage of a read-only tensor the
     /// epoch retains that the move moves (`move_source`), found via O(1) lookup in the
-    /// `(deployment, epoch)` bucket of `self.retained`.
+    /// `(deployment, epoch)` bucket of `self.indexes.retained`.
     pub(crate) fn plan_move(&self, d: DeploymentId, epoch: EpochId, host: Option<LocationId>) -> (plan: Vec<Planned>)
         requires
             self.wf_struct(),
@@ -729,9 +729,9 @@ impl DeviceStorage {
         let mut plan: Vec<Planned> = Vec::new();
         let mut seen: DenseMap<StorageId, ()> = DenseMap::new();
         proof {
-            assert(self.retained.map_view().dom() =~= self.retained.dom_spec());
+            assert(self.indexes.retained.map_view().dom() =~= self.indexes.retained.dom_spec());
         }
-        let ep_map = match self.retained.get(&(d, epoch)) {
+        let ep_map = match self.indexes.retained.get(&(d, epoch)) {
             Some(m) => m,
             None => return plan,
         };
@@ -742,8 +742,8 @@ impl DeviceStorage {
         while i < ep_map.len()
             invariant
                 self.wf_struct(),
-                self.retained.dom_spec().contains((d, epoch)),
-                *ep_map == self.retained.map_view()[(d, epoch)],
+                self.indexes.retained.dom_spec().contains((d, epoch)),
+                *ep_map == self.indexes.retained.map_view()[(d, epoch)],
                 index_wf(*ep_map),
                 0 <= i <= ep_map.keys_spec().len(),
                 seen.wf(),
@@ -1034,7 +1034,7 @@ impl DeviceStorage {
                 lemma_target_fresh(pre, d, plan@, made, next0, cur, t);
                 assert(self.spec_view().storage_bytes(d, loc) == pre.storage_bytes(d, loc) + added_at(plan@, k as int, loc));
             }
-            self.add_storage(t, loc, size, d, StorageState::Allocating(StorageHolder::Move), origin, None);
+            self.add_storage(t, (loc, size, d), StorageState::Allocating(StorageHolder::Move), origin, None);
             let ghost out = Output::Move(Move { source, target: t, location: loc, bytes: size, tag });
             self.outputs.push_back(Output::Move(Move { source, target: t, location: loc, bytes: size, tag }));
             proof {
@@ -1381,7 +1381,7 @@ impl DeviceStorage {
             pre.storages[source].location != loc,
             seq_unique(ids@),
             forall|x: TensorId| #[trigger] ids@.contains(x) ==> pre.tensors.contains_key(x) && pre.tensors[x].storage == source,
-            old(self).locations@.contains(loc),
+            old(self).devices.locations@.contains(loc),
         ensures
             final(self).wf_struct(),
             final(self).spec_view() == (DeviceStorageSpec { tensors: final(self).spec_view().tensors, ..pre }),
@@ -1404,7 +1404,7 @@ impl DeviceStorage {
                 pre.storages[source].location != loc,
                 seq_unique(ids@),
                 forall|x: TensorId| #[trigger] ids@.contains(x) ==> pre.tensors.contains_key(x) && pre.tensors[x].storage == source,
-                self.locations@.contains(loc),
+                self.devices.locations@.contains(loc),
                 0 <= k <= ids@.len(),
                 self.spec_view() == (DeviceStorageSpec { tensors: self.spec_view().tensors, ..pre }),
                 self.spec_view().tensors == relocating(pre, source, target, loc, ids@.subrange(0, k as int).to_set()),
@@ -1494,7 +1494,7 @@ impl DeviceStorage {
             None => self.unallocate_move(target, Refusal::NotAllocated),
             Some(observed) => match self.relocation(source, target, loc, d, tsize, observed) {
                 Err(reason) => self.unallocate_move(target, reason),
-                Ok((ids, moves)) => self.complete_move(source, target, loc, Ghost(d), Ghost(tsize), observed, &ids, moves, m.tag),
+                Ok((ids, moves)) => self.complete_move((source, target, loc), Ghost((d, tsize)), observed, &ids, moves, m.tag),
             },
         }
     }
@@ -1545,11 +1545,8 @@ impl DeviceStorage {
     /// had a copy there), and `source` is freed.
     pub(crate) fn complete_move(
         &mut self,
-        source: StorageId,
-        target: StorageId,
-        loc: LocationId,
-        Ghost(d): Ghost<DeploymentId>,
-        Ghost(tsize): Ghost<u64>,
+        route: (StorageId, StorageId, LocationId),
+        Ghost(meta): Ghost<(DeploymentId, u64)>,
         observed: u64,
         ids: &Vec<TensorId>,
         moves: bool,
@@ -1558,19 +1555,31 @@ impl DeviceStorage {
         requires
             old(self).wf_struct(),
             old(self).spec_view().spec_inv(),
-            old(self).spec_view().storages.contains_key(target),
-            old(self).spec_view().storages[target].state == StorageState::Allocating(StorageHolder::Move),
-            old(self).spec_view().storages[target].location == loc,
-            old(self).spec_view().storages[target].owner == d,
-            old(self).spec_view().storages[target].size == tsize as nat,
-            relocation_ok(old(self).spec_view(), source, target, loc, d, tsize as nat, observed as nat, ids@, moves),
+            old(self).spec_view().storages.contains_key(route.1),
+            old(self).spec_view().storages[route.1].state == StorageState::Allocating(StorageHolder::Move),
+            old(self).spec_view().storages[route.1].location == route.2,
+            old(self).spec_view().storages[route.1].owner == meta.0,
+            old(self).spec_view().storages[route.1].size == meta.1 as nat,
+            relocation_ok(
+                old(self).spec_view(),
+                route.0,
+                route.1,
+                route.2,
+                meta.0,
+                meta.1 as nat,
+                observed as nat,
+                ids@,
+                moves,
+            ),
         ensures
             final(self).wf_struct(),
             final(self).spec_view().spec_inv(),
             grew(old(self).queued(), final(self).queued()),
-            spec_relocate(old(self).spec_view(), final(self).spec_view(), source, target, observed as nat),
+            spec_relocate(old(self).spec_view(), final(self).spec_view(), route.0, route.1, observed as nat),
             spec_effects(old(self).spec_view(), final(self).spec_view(), appended(old(self).queued(), final(self).queued())),
     {
+        let (source, target, loc) = route;
+        let ghost (d, tsize) = meta;
         let ghost pre = old(self).spec_view();
         self.ensure_location(loc);
         proof {
