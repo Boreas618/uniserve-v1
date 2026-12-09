@@ -3,7 +3,7 @@
 use std::cell::{OnceCell, RefCell};
 
 use hlse::compute::Started;
-use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
+use layers::nn::{Embedding, RmsNorm, sample};
 use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
 use layers::step::{VERIFY, greedy, next_step};
@@ -328,37 +328,56 @@ impl Model for DeepseekV41 {
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config = Config::read(checkpoint)?;
         let weights = checkpoint.weights(DType::Bf16);
-        if config.compress_ratios.len() < config.num_hidden_layers {
+        if config.attention.compress_ratios.len() < config.num_hidden_layers {
             return Err(Error::new(format!(
                 "{} compression ratios for {} layers",
-                config.compress_ratios.len(),
+                config.attention.compress_ratios.len(),
                 config.num_hidden_layers
             )));
         }
 
-        let hashing = match config.engram_layer_ids.is_empty() {
+        let hashing = match config.engram.engram_layer_ids.is_empty() {
             true => None,
-            false => Some(Hashing::new(&config, checkpoint)?),
+            false => Some(Hashing::new(&config.engram, config.vocab_size, checkpoint)?),
         };
-        let layout = Layout::new(&config)?;
-        let rope = Rope::new(&config)?;
+        let layout = Layout::new(
+            &config.attention,
+            config.num_hidden_layers,
+            config.positions(),
+        )?;
+        let rope = Rope::new(&config.rope, config.attention.qk_rope_head_dim)?;
         let eps = config.rms_norm_eps;
         let hidden = config.hidden_size;
         let blocks = (0..config.num_hidden_layers)
             .map(|index| {
                 let block = weights.at("layers").at(index);
-                let engram = match config.engram_layer_ids.iter().position(|id| *id == index) {
+                let engram = match config
+                    .engram
+                    .engram_layer_ids
+                    .iter()
+                    .position(|id| *id == index)
+                {
                     Some(order) => Some(Engram::new(&config, block.at("engram"), mesh, order)?),
                     None => None,
                 };
                 Ok(Block {
                     engram,
-                    attn_connection: Connection::new(&block, "hc_attn", config.hc_mult, hidden)?,
+                    attn_connection: Connection::new(
+                        &block,
+                        "hc_attn",
+                        config.hyper.hc_mult,
+                        hidden,
+                    )?,
                     attn_norm: RmsNorm::new(block.at("attn_norm"), hidden, eps)?,
                     attn: Attention::new(&config, block.at("attn"), mesh, index, &layout)?,
-                    ffn_connection: Connection::new(&block, "hc_ffn", config.hc_mult, hidden)?,
+                    ffn_connection: Connection::new(
+                        &block,
+                        "hc_ffn",
+                        config.hyper.hc_mult,
+                        hidden,
+                    )?,
                     ffn_norm: RmsNorm::new(block.at("ffn_norm"), hidden, eps)?,
-                    ffn: Experts::new(&config, block.at("ffn"), mesh)?,
+                    ffn: Experts::new(hidden, &config.moe, block.at("ffn"), mesh)?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -386,7 +405,7 @@ impl Model for DeepseekV41 {
             }
         };
 
-        let dspark = match checkpoint.drafts() > 0 && config.has_dspark() {
+        let dspark = match checkpoint.drafts() > 0 && config.dspark.enabled() {
             true => Some(Dspark::open(
                 &config,
                 &weights,
@@ -403,16 +422,11 @@ impl Model for DeepseekV41 {
             blocks,
             norm: RmsNorm::new(weights.at("norm"), hidden, eps)?,
             head: Head::new(head_proj, config.vocab_size, ranks, split.index as usize),
-            streams: Streams::new(SinkhornConfig {
-                streams: HyperStreams::new(config.hc_mult, hidden),
-                iterations: config.hc_sinkhorn_iters,
-                norm_eps: eps,
-                eps: config.hc_eps,
-            }),
+            streams: Streams::new(config.hyper.sinkhorn(hidden, eps)),
             layout,
             rope,
             dspark,
-            carries_drafter: config.has_dspark(),
+            carries_drafter: config.dspark.enabled(),
         })
     }
 

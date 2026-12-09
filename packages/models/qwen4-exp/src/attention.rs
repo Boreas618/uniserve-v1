@@ -135,22 +135,20 @@ impl Attention {
 
         let tensor = mesh.tensor;
         let parts = tensor.parts as usize;
+        let attn = config.attention;
+        let idx = config.indexer;
         // Each rank projects its block of the query heads and the key/value heads they read: a
         // block of them, or the one head it shares with consecutive ranks when the split
         // outnumbers them.
-        let kv = kv_split(
-            tensor,
-            config.num_attention_heads,
-            config.num_key_value_heads,
-        )?;
+        let kv = kv_split(tensor, attn.num_attention_heads, attn.num_key_value_heads)?;
         let column = |split: Split| match split.parts {
             1 => Parallel::None,
             _ => Parallel::Column(split),
         };
         let hidden = config.hidden_size;
-        let full_q = config.num_attention_heads * config.head_dim;
-        let full_kv = config.num_key_value_heads * config.head_dim;
-        let index_qk_out = (config.indexer_n_heads + 1) * config.indexer_head_dim;
+        let full_q = attn.num_attention_heads * attn.head_dim;
+        let full_kv = attn.num_key_value_heads * attn.head_dim;
+        let index_qk_out = (idx.indexer_n_heads + 1) * idx.indexer_head_dim;
 
         Ok(Self {
             // A head's query rows and its gate's are adjacent, so a rank's rows are its heads'.
@@ -176,8 +174,8 @@ impl Attention {
                 column(kv),
             )?,
             o_proj: RowLinear::new(weights.at("o_proj"), quantization, full_q, hidden, tensor)?,
-            q_norm: gain(weights.at("q_norm"), config.head_dim)?,
-            k_norm: gain(weights.at("k_norm"), config.head_dim)?,
+            q_norm: gain(weights.at("q_norm"), attn.head_dim)?,
+            k_norm: gain(weights.at("k_norm"), attn.head_dim)?,
             index_qk_proj: Linear::new(
                 index.at("index_qk_proj"),
                 quantization,
@@ -185,19 +183,19 @@ impl Attention {
                 index_qk_out,
                 Parallel::None,
             )?,
-            q_layernorm: gain(index.at("q_layernorm"), config.indexer_head_dim)?,
-            k_layernorm: gain(index.at("k_layernorm"), config.indexer_head_dim)?,
-            heads: config.num_attention_heads / parts,
-            kv_heads: config.num_key_value_heads / kv.parts as usize,
-            head_dim: config.head_dim,
-            index_heads: config.indexer_n_heads,
-            index_dim: config.indexer_head_dim,
-            ratio: config.indexer_compress_ratio,
-            block_topk: config.block_topk(),
-            selection: config.selection(),
+            q_layernorm: gain(index.at("q_layernorm"), idx.indexer_head_dim)?,
+            k_layernorm: gain(index.at("k_layernorm"), idx.indexer_head_dim)?,
+            heads: attn.num_attention_heads / parts,
+            kv_heads: attn.num_key_value_heads / kv.parts as usize,
+            head_dim: attn.head_dim,
+            index_heads: idx.indexer_n_heads,
+            index_dim: idx.indexer_head_dim,
+            ratio: idx.indexer_compress_ratio,
+            block_topk: idx.block_topk(),
+            selection: idx.selection(),
             capacity,
             eps: config.rms_norm_eps,
-            scale: (config.head_dim as f32).powf(-0.5),
+            scale: (attn.head_dim as f32).powf(-0.5),
         })
     }
 

@@ -76,7 +76,7 @@ pub fn encode_multipart(frames: &[Vec<u8>]) -> Vec<u8> {
 pub fn decode_multipart(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut reader = Reader::default();
     reader.feed(bytes);
-    reader.next()
+    reader.next_message()
 }
 
 /// One frame at the front of `bytes`: its flags, payload and length on the wire; `None` while
@@ -120,11 +120,7 @@ impl Reader {
     }
 
     /// The next complete message, its frames in order; `None` until one arrived whole.
-    #[allow(
-        clippy::should_implement_trait,
-        reason = "a reader is fed between its reads"
-    )]
-    pub fn next(&mut self) -> Option<Vec<Vec<u8>>> {
+    pub fn next_message(&mut self) -> Option<Vec<Vec<u8>>> {
         loop {
             let mut at = 0usize;
             let mut frames = Vec::new();
@@ -348,7 +344,7 @@ impl Router {
                 }
             };
             let mut written = live;
-            while written && let Some(request) = reader.next() {
+            while written && let Some(request) = reader.next_message() {
                 for message in answer(&request) {
                     if base::connection_write(*connection, &encode_multipart(&message)).is_err() {
                         written = false;
@@ -394,14 +390,14 @@ mod tests {
             reader.feed(chunk);
         }
         assert_eq!(
-            reader.next(),
+            reader.next_message(),
             Some(vec![Vec::new(), 5u64.to_be_bytes().to_vec()])
         );
-        assert_eq!(reader.next(), Some(vec![long]));
-        assert_eq!(reader.next(), None);
+        assert_eq!(reader.next_message(), Some(vec![long]));
+        assert_eq!(reader.next_message(), None);
 
         let mut partial = Reader::new();
         partial.feed(&stream[..GREETING + 3]);
-        assert_eq!(partial.next(), None);
+        assert_eq!(partial.next_message(), None);
     }
 }

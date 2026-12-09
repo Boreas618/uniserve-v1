@@ -1,8 +1,8 @@
 //! The model: open, declare, next, forward.
 
 use layers::nn::{
-    Attention, Embedding, Head, Heads, Linear, Mlp, Moe, Partial, Pipeline, RmsNorm, Rotary,
-    Routing, attention_context, sample, ulysses,
+    Attention, Embedding, Head, Linear, Mlp, Moe, Partial, Pipeline, RmsNorm, Rotary, Routing,
+    attention_context, sample, ulysses,
 };
 use layers::prelude::*;
 
@@ -34,16 +34,6 @@ impl FeedForward {
     }
 }
 
-/// The attention heads of every layer of the model `config` states, whole.
-fn heads(config: &Config) -> Heads {
-    Heads {
-        heads: config.num_attention_heads,
-        kv_heads: config.num_key_value_heads,
-        head_dim: config.head_dim,
-        max_kv_len: config.max_position_embeddings,
-    }
-}
-
 /// One decoder layer.
 struct DecoderLayer {
     input_layernorm: RmsNorm,
@@ -58,7 +48,7 @@ impl DecoderLayer {
             1 => Parallel::None,
             _ => Parallel::Column(mesh.tensor),
         };
-        let heads = heads(config);
+        let heads = config.attention.heads(config.max_position_embeddings);
         // A member of a sequence split attends its share of the heads of every row.
         let self_attn = match mesh.sequence.parts {
             1 => Attention::new(
@@ -216,7 +206,10 @@ impl Model for Qwen3 {
             1 => mesh.tensor,
             _ => mesh.sequence,
         };
-        let kv_heads = heads(&config).kv_slice(heads_split)?;
+        let kv_heads = config
+            .attention
+            .heads(config.max_position_embeddings)
+            .kv_slice(heads_split)?;
 
         Ok(Self {
             lm_head: Head::vocab_parallel(
@@ -227,8 +220,11 @@ impl Model for Qwen3 {
                 mesh.tensor,
             )?,
             norm: RmsNorm::new(weights.at("norm"), config.hidden_size, config.rms_norm_eps)?,
-            rotary: Rotary::new(config.rope_theta().map_err(Error::new)?, config.head_dim)?,
-            kv: (held.len(), kv_heads, config.head_dim),
+            rotary: Rotary::new(
+                config.rope_theta().map_err(Error::new)?,
+                config.attention.head_dim,
+            )?,
+            kv: (held.len(), kv_heads, config.attention.head_dim),
             embed_tokens,
             layers,
             pipeline,

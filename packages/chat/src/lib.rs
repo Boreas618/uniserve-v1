@@ -267,6 +267,24 @@ impl Chat {
         })
     }
 
+    /// Lowers `messages` into the model's prompt ([`Self::render`]) and runs `size` on any
+    /// extracted media inputs (`prompt.inputs`) when non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Any refusal from [`Self::render`] or `size`.
+    pub fn render_with(
+        &self,
+        messages: &Messages,
+        size: impl FnOnce(&mut [Input]) -> Result<(), Refusal>,
+    ) -> Result<Prompt, Refusal> {
+        let mut prompt = self.render(messages)?;
+        if !prompt.inputs.is_empty() {
+            size(&mut prompt.inputs)?;
+        }
+        Ok(prompt)
+    }
+
     /// Parses `completion` into the message it states, as JSON: its `content`,
     /// `reasoning_content` and `tool_calls`. A completion still generating holds back what a
     /// later token may still turn into a delimiter.

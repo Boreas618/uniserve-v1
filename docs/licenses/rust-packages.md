@@ -4,7 +4,7 @@
 
 The crates the packages of the installed sysroot (`<prefix>/share/hlse/packages`) build into a deployment's WebAssembly module. The sysroot holds these packages' sources and the lockfile; a deployment's build fetches the crates.io crates below on the host that builds it.
 
-147 crates for `wasm32-unknown-unknown`: 114 linked, 33 used only by the build.
+146 crates for `wasm32-unknown-unknown`: 113 linked, 33 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -97,7 +97,6 @@ The crates the packages of the installed sysroot (`<prefix>/share/hlse/packages`
 | proc-macro2 | 1.0.106 | MIT OR Apache-2.0 | crates.io | build |  |
 | quote | 1.0.46 | MIT OR Apache-2.0 | crates.io | build |  |
 | qwen3 | 2.0.0 | Apache-2.0 | workspace: packages/models/qwen3 | linked |  |
-| qwen3-vl | 2.0.0 | Apache-2.0 | workspace: packages/models/qwen3-vl | linked |  |
 | qwen36 | 2.0.0 | Apache-2.0 | workspace: packages/models/qwen36 | linked |  |
 | qwen4-exp | 2.0.0 | Apache-2.0 | workspace: packages/models/qwen4-exp | linked |  |
 | ref-cast | 1.0.25 | MIT OR Apache-2.0 | crates.io | linked |  |
