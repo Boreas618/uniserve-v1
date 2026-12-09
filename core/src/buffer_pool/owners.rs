@@ -33,15 +33,15 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
             forall|bid: BlockId| bid_seq_count(blocks@, bid) == owner_refs(found, bid),
     {
         self.disown_block(found.slot);
@@ -60,15 +60,15 @@ impl BufferPool {
         while ti < found.tables.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.copies == old(self).copies,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
                 0 <= ti <= found.tables@.len(),
                 forall|bid: BlockId|
                     bid_seq_count(blocks@, bid)
@@ -82,15 +82,15 @@ impl BufferPool {
             while tj < table.len()
                 invariant
                     self.inv(),
-                    self.ghost_held@ == old(self).ghost_held@,
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
                     keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
-                    self.groups == old(self).groups,
-                    self.owners == old(self).owners,
-                    self.copies == old(self).copies,
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.owners == old(self).workload.owners,
+                    self.workload.copies == old(self).workload.copies,
                     0 <= ti < found.tables@.len(),
                     table@ == found.tables@[ti as int]@,
                     0 <= tj <= table@.len(),
@@ -141,8 +141,8 @@ impl BufferPool {
         blocks
     }
 
-    /// Inserts `(pos, held)` into `self.owners.val_at(oidx).tables[class]`, returning any previous
-    /// entry. Transfers 1 reference of `held.block_id()` from `ghost_held` into `self.owners` (and
+    /// Inserts `(pos, held)` into `self.workload.owners.val_at(oidx).tables[class]`, returning any previous
+    /// entry. Transfers 1 reference of `held.block_id()` from `ghost_held` into `self.workload.owners` (and
     /// 1 private token from `ghost_priv` when `held` is `Held::Private`), moving any displaced
     /// `prev.block_id()`'s reference into `ghost_held`.
     #[verifier::spinoff_prover]
@@ -155,73 +155,73 @@ impl BufferPool {
     ) -> (prev: Option<Held>)
         requires
             old(self).inv(),
-            oidx < old(self).owners.keys_spec().len(),
-            (class as usize) < old(self).owners.vals_spec()[oidx as int].tables@.len(),
-            held_at(old(self).ghost_held@, held.block_id_spec()) >= 1,
+            oidx < old(self).workload.owners.keys_spec().len(),
+            (class as usize) < old(self).workload.owners.vals_spec()[oidx as int].tables@.len(),
+            held_at(old(self)._ghost_held@, held.block_id_spec()) >= 1,
             match held {
-                Held::Private(b) => held_at(old(self).ghost_priv@, b) >= 1
-                    && (b as int) < old(self).blocks@.len()
-                    && old(self).blocks@[b as int].is_some()
-                    && old(self).blocks@[b as int].unwrap().valid.nonempty_spec(),
+                Held::Private(b) => held_at(old(self)._ghost_priv@, b) >= 1
+                    && (b as int) < old(self).store.blocks@.len()
+                    && old(self).store.blocks@[b as int].is_some()
+                    && old(self).store.blocks@[b as int].unwrap().valid.nonempty_spec(),
                 Held::Shared(b) => (
-                    seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) == 1
+                    seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(b)) == 1
                         // The owner's session sees the block's device copy (P5).
                         && block_seen_map(
-                            old(self).cache.map_view(),
-                            old(self).sessions.map_view(),
+                            old(self).store.cache.map_view(),
+                            old(self).topology.sessions.map_view(),
                             b,
-                            old(self).owners.keys_spec()[oidx as int].0,
+                            old(self).workload.owners.keys_spec()[oidx as int].0,
                         )
                 ) || (
                     exists|k: ImportSourceKey|
-                        old(self).imported_sources.dom_spec().contains(k)
-                            && (#[trigger] old(self).imported_sources.map_view()[k]) == b
-                            && k.client == old(self).owners.keys_spec()[oidx as int].0
+                        old(self).handoffs.imported_sources.dom_spec().contains(k)
+                            && (#[trigger] old(self).handoffs.imported_sources.map_view()[k]) == b
+                            && k.client == old(self).workload.owners.keys_spec()[oidx as int].0
                 ),
             },
         ensures
             final(self).inv(),
-            final(self).sessions == old(self).sessions,
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
+            final(self).topology.sessions == old(self).topology.sessions,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
                 + (if held.block_id_spec() == b { 1nat } else { 0nat })
-                == held_at(old(self).ghost_held@, b)
+                == held_at(old(self)._ghost_held@, b)
                     + match prev { Some(h) if h.block_id_spec() == b => 1nat, _ => 0nat },
             match held {
-                Held::Private(b) => held_eq(final(self).ghost_priv@, held_dec(old(self).ghost_priv@, b, 1)),
-                Held::Shared(_) => final(self).ghost_priv@ == old(self).ghost_priv@,
+                Held::Private(b) => held_eq(final(self)._ghost_priv@, held_dec(old(self)._ghost_priv@, b, 1)),
+                Held::Shared(_) => final(self)._ghost_priv@ == old(self)._ghost_priv@,
             },
             match prev {
-                Some(h) => held_at(final(self).ghost_priv@, h.block_id_spec())
-                    < held_at(final(self).ghost_held@, h.block_id_spec())
-                    && held_at(final(self).ghost_commit@, h.block_id_spec())
-                        < held_at(final(self).ghost_held@, h.block_id_spec()),
+                Some(h) => held_at(final(self)._ghost_priv@, h.block_id_spec())
+                    < held_at(final(self)._ghost_held@, h.block_id_spec())
+                    && held_at(final(self)._ghost_commit@, h.block_id_spec())
+                        < held_at(final(self)._ghost_held@, h.block_id_spec()),
                 None => true,
             },
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_pending_commits(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@ == old(self).blocks@,
-            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
-        let ghost pre_owners = self.owners.vals_spec();
-        let ghost pre_owners_map = self.owners.map_view();
+        let ghost pre_owners = self.workload.owners.vals_spec();
+        let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_owner = pre_owners[oidx as int];
-        let ghost okey = self.owners.keys_spec()[oidx as int];
-        let ghost pre_gh = self.ghost_held@;
-        let ghost pre_gp = self.ghost_priv@;
+        let ghost okey = self.workload.owners.keys_spec()[oidx as int];
+        let ghost pre_gh = self._ghost_held@;
+        let ghost pre_gp = self._ghost_priv@;
         let mut owner = Owner {
             group: GroupId(0),
             slot: 0,
             tables: Vec::new(),
             moving: false,
         };
-        self.owners.swap_val(oidx, &mut owner);
+        self.workload.owners.swap_val(oidx, &mut owner);
         let prev = if (class as usize) < owner.tables.len() {
             let mut tbl: Vec<(u32, Held)> = Vec::new();
             owner.tables.set_and_swap(class as usize, &mut tbl);
@@ -232,143 +232,143 @@ impl BufferPool {
             None
         };
         let ghost new_owner = owner;
-        self.owners.swap_val(oidx, &mut owner);
+        self.workload.owners.swap_val(oidx, &mut owner);
         proof {
             let dec_gh = held_dec(pre_gh, held.block_id_spec(), 1);
-            self.ghost_held = Ghost(match prev {
+            self._ghost_held = Ghost(match prev {
                 Some(h) => held_inc(dec_gh, h.block_id_spec(), 1),
                 None => dec_gh,
             });
             match held {
                 Held::Private(hb) => {
-                    self.ghost_priv = Ghost(held_dec(pre_gp, hb, 1));
+                    self._ghost_priv = Ghost(held_dec(pre_gp, hb, 1));
                 }
                 Held::Shared(_) => {}
             }
             assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-            assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
-            lemma_owner_table_insert_sums(pre_owners, self.owners.vals_spec(), oidx as int, class as int, held, prev);
+            assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+            lemma_owner_table_insert_sums(pre_owners, self.workload.owners.vals_spec(), oidx as int, class as int, held, prev);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
-                    self.blocks@,
+                    self.store.blocks@,
                     pre_gh,
-                    self.cache.vals_spec(),
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
             };
             assert(roles_ok_fields(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             )) by {
                 assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ) by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
+                        self.store.cache.vals_spec(),
                         pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
-                        self.ghost_commit@,
+                        self._ghost_commit@,
                         b,
                     ));
                     if held == Held::Shared(b)
-                        && seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) != 1
+                        && seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(b)) != 1
                     {
-                        old(self).imported_sources.lemma_wf_lens();
+                        old(self).handoffs.imported_sources.lemma_wf_lens();
                         let ik = choose|ik: ImportSourceKey|
-                            old(self).imported_sources.dom_spec().contains(ik)
-                                && (#[trigger] old(self).imported_sources.map_view()[ik]) == b
+                            old(self).handoffs.imported_sources.dom_spec().contains(ik)
+                                && (#[trigger] old(self).handoffs.imported_sources.map_view()[ik]) == b
                                 && ik.client == okey.0;
-                        let ii = choose|ii: int| 0 <= ii < old(self).imported_sources.keys_spec().len()
-                            && old(self).imported_sources.keys_spec()[ii] == ik;
-                        old(self).imported_sources.lemma_map_view_at(ii);
-                        lemma_seq_sum_at(old(self).imported_sources.vals_spec(), ii, f_bid_count(b));
+                        let ii = choose|ii: int| 0 <= ii < old(self).handoffs.imported_sources.keys_spec().len()
+                            && old(self).handoffs.imported_sources.keys_spec()[ii] == ik;
+                        old(self).handoffs.imported_sources.lemma_map_view_at(ii);
+                        lemma_seq_sum_at(old(self).handoffs.imported_sources.vals_spec(), ii, f_bid_count(b));
                     }
                 };
             };
             if let Some(h) = prev {
                 let pb = h.block_id_spec();
                 assert(block_roles_ok_fields(
-                    self.cache.vals_spec(),
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
                     pre_gp,
-                    self.ghost_commit@,
+                    self._ghost_commit@,
                     pb,
                 ));
                 if held == Held::Shared(pb)
-                    && seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(pb)) != 1
+                    && seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(pb)) != 1
                 {
-                    old(self).imported_sources.lemma_wf_lens();
+                    old(self).handoffs.imported_sources.lemma_wf_lens();
                     let ik = choose|ik: ImportSourceKey|
-                        old(self).imported_sources.dom_spec().contains(ik)
-                            && (#[trigger] old(self).imported_sources.map_view()[ik]) == pb
+                        old(self).handoffs.imported_sources.dom_spec().contains(ik)
+                            && (#[trigger] old(self).handoffs.imported_sources.map_view()[ik]) == pb
                             && ik.client == okey.0;
-                    let ii = choose|ii: int| 0 <= ii < old(self).imported_sources.keys_spec().len()
-                        && old(self).imported_sources.keys_spec()[ii] == ik;
-                    old(self).imported_sources.lemma_map_view_at(ii);
-                    lemma_seq_sum_at(old(self).imported_sources.vals_spec(), ii, f_bid_count(pb));
+                    let ii = choose|ii: int| 0 <= ii < old(self).handoffs.imported_sources.keys_spec().len()
+                        && old(self).handoffs.imported_sources.keys_spec()[ii] == ik;
+                    old(self).handoffs.imported_sources.lemma_map_view_at(ii);
+                    lemma_seq_sum_at(old(self).handoffs.imported_sources.vals_spec(), ii, f_bid_count(pb));
                 }
                 lemma_seq_sum_at(pre_owners, oidx as int, f_owner_shared_refs(pb));
                 lemma_seq_sum_at(pre_owners, oidx as int, f_owner_priv_refs(pb));
                 lemma_seq_sum_at(pre_owner.tables@, class as int, f_owner_table_shared_refs(pb));
                 lemma_seq_sum_at(pre_owner.tables@, class as int, f_owner_table_priv_refs(pb));
             }
-            assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
             assert(pre_owners_map[okey] == pre_owner) by {
-                old(self).owners.lemma_map_view_at(oidx as int);
+                old(self).workload.owners.lemma_map_view_at(oidx as int);
             };
-            assert(owner_tables_wf(self.owners.map_view())) by {
+            assert(owner_tables_wf(self.workload.owners.map_view())) by {
                 assert forall|ok: (ClientId, OwnerId), c: int|
-                    #![trigger self.owners.map_view()[ok].tables@[c]]
-                    self.owners.map_view().dom().contains(ok)
-                        && 0 <= c < self.owners.map_view()[ok].tables@.len()
-                implies table_sorted(self.owners.map_view()[ok].tables@[c]@) by {
+                    #![trigger self.workload.owners.map_view()[ok].tables@[c]]
+                    self.workload.owners.map_view().dom().contains(ok)
+                        && 0 <= c < self.workload.owners.map_view()[ok].tables@.len()
+                implies table_sorted(self.workload.owners.map_view()[ok].tables@[c]@) by {
                     if ok != okey {
-                        assert(self.owners.map_view()[ok].tables@[c] == pre_owners_map[ok].tables@[c]);
+                        assert(self.workload.owners.map_view()[ok].tables@[c] == pre_owners_map[ok].tables@[c]);
                     } else if c != class as int {
                         assert(new_owner.tables@[c] == pre_owners_map[okey].tables@[c]);
                     } else {
@@ -378,17 +378,17 @@ impl BufferPool {
             };
             lemma_owner_table_insert_commits(*old(self), *self, oidx as int, class, pos, held, prev);
             lemma_slot_copies_wf_same_slot(
-                self.copies.map_view(),
+                self.workload.copies.map_view(),
                 pre_owners_map,
-                self.owners.map_view(),
+                self.workload.owners.map_view(),
                 okey,
                 new_owner,
             );
             assert(pre_owners[oidx as int] == pre_owner);
             lemma_owners_priv_valid_wf_table(
                 pre_owners,
-                self.owners.vals_spec(),
-                self.blocks@,
+                self.workload.owners.vals_spec(),
+                self.store.blocks@,
                 oidx as int,
                 class as int,
                 pos,
@@ -397,19 +397,19 @@ impl BufferPool {
             // A pin the insert adds is either a cached device copy the owner's session sees (P5)
             // or a session-scoped imported source block belonging to this session (`okey.0`).
             lemma_owner_table_insert_visibility(
-                &self.cache,
-                &self.imported_sources,
-                self.blocks@,
+                &self.store.cache,
+                &self.handoffs.imported_sources,
+                self.store.blocks@,
                 pre_owners,
                 pre_owners_map,
-                self.owners.map_view(),
-                self.sessions.map_view(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
                 pre_gh,
                 pre_gp,
-                self.ghost_commit@,
+                self._ghost_commit@,
                 okey,
                 pre_owner,
                 new_owner,
@@ -420,163 +420,163 @@ impl BufferPool {
         prev
     }
 
-    /// Updates `self.owners.val_at(oidx).moving`.
+    /// Updates `self.workload.owners.val_at(oidx).moving`.
     pub(crate) fn owner_set_moving(&mut self, oidx: usize, moving: bool)
         requires
             old(self).inv(),
-            oidx < old(self).owners.keys_spec().len(),
+            oidx < old(self).workload.owners.keys_spec().len(),
         ensures
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_pending_commits(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@ == old(self).blocks@,
-            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@ == old(self).store.blocks@,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
     {
-        let ghost pre_owners = self.owners.vals_spec();
-        let ghost pre_owners_map = self.owners.map_view();
+        let ghost pre_owners = self.workload.owners.vals_spec();
+        let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_owner = pre_owners[oidx as int];
-        let ghost okey = self.owners.keys_spec()[oidx as int];
+        let ghost okey = self.workload.owners.keys_spec()[oidx as int];
         let mut owner = Owner {
             group: GroupId(0),
             slot: 0,
             tables: Vec::new(),
             moving: false,
         };
-        self.owners.swap_val(oidx, &mut owner);
+        self.workload.owners.swap_val(oidx, &mut owner);
         owner.moving = moving;
         let ghost new_owner = owner;
-        self.owners.swap_val(oidx, &mut owner);
+        self.workload.owners.swap_val(oidx, &mut owner);
         proof {
             // The tables are unchanged: no pin is added (P5).
-            assert(pins_visible_wf(self.owners.map_view(), self.cache.map_view(), self.sessions.map_view())) by {
-                old(self).owners.lemma_map_view_at(oidx as int);
-                assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+            assert(pins_visible_wf(self.workload.owners.map_view(), self.store.cache.map_view(), self.topology.sessions.map_view())) by {
+                old(self).workload.owners.lemma_map_view_at(oidx as int);
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
                 assert(new_owner.tables == pre_owners_map[okey].tables);
                 lemma_pins_visible_owner_same(
                     pre_owners_map,
-                    self.cache.map_view(),
-                    self.sessions.map_view(),
+                    self.store.cache.map_view(),
+                    self.topology.sessions.map_view(),
                     okey,
                     new_owner,
                 );
             };
             assert(imported_sources_wf(
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.blocks@,
-                self.owners.map_view(),
-                self.sessions.map_view(),
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
             )) by {
-                old(self).owners.lemma_map_view_at(oidx as int);
-                assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+                old(self).workload.owners.lemma_map_view_at(oidx as int);
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
                 assert(new_owner.tables == pre_owners_map[okey].tables);
                 lemma_imported_sources_owner_same(
-                    self.imported_sources.keys_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.blocks@,
+                    self.handoffs.imported_sources.keys_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self.store.blocks@,
                     pre_owners_map,
-                    self.sessions.map_view(),
+                    self.topology.sessions.map_view(),
                     okey,
                     new_owner,
                 );
             };
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+                assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_refs(b));
             };
             assert forall|b: BlockId|
-                seq_sum(self.owners.vals_spec(), f_owner_slot_refs(b))
+                seq_sum(self.workload.owners.vals_spec(), f_owner_slot_refs(b))
                     == seq_sum(pre_owners, f_owner_slot_refs(b))
-                && seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b))
+                && seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b))
                     == seq_sum(pre_owners, f_owner_priv_refs(b))
-                && seq_sum(self.owners.vals_spec(), f_owner_shared_refs(b))
+                && seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(b))
                     == seq_sum(pre_owners, f_owner_shared_refs(b))
             by {
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+                assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_slot_refs(b));
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_priv_refs(b));
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_shared_refs(b));
             };
             assert(roles_ok_fields(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             )) by {
                 assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ) by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
+                        self.store.cache.vals_spec(),
                         pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self._ghost_held@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
             };
-            assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
             assert(pre_owners_map[okey] == pre_owner) by {
-                old(self).owners.lemma_map_view_at(oidx as int);
+                old(self).workload.owners.lemma_map_view_at(oidx as int);
             };
-            assert(owner_tables_wf(self.owners.map_view())) by {
-                let post = self.owners.map_view();
+            assert(owner_tables_wf(self.workload.owners.map_view())) by {
+                let post = self.workload.owners.map_view();
                 assert forall|o: (ClientId, OwnerId), cls: int|
                     post.dom().contains(o) && 0 <= cls < post[o].tables@.len()
                     implies table_sorted(#[trigger] post[o].tables@[cls]@)
@@ -591,49 +591,49 @@ impl BufferPool {
                 };
             };
             assert(deferred_commits_wf(
-                self.groups.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.blocks@,
+                self.workload.groups.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.store.blocks@,
             )) by {
                 assert forall|gi: int, di: int|
-                    0 <= gi < self.groups.vals_spec().len()
-                        && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                 implies deferred_item_wf(
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.blocks@,
-                    (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.blocks@,
+                    (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
                 ) by {
-                    let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.blocks@, d));
+                    let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                 };
             };
-            assert(slot_copies_wf(self.copies.map_view(), self.owners.map_view())) by {
+            assert(slot_copies_wf(self.workload.copies.map_view(), self.workload.owners.map_view())) by {
                 assert forall|task: (QueueId, RequestId), ci: int|
-                    self.copies.dom_spec().contains(task)
-                        && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
+                    self.workload.copies.dom_spec().contains(task)
+                        && 0 <= ci < (#[trigger] self.workload.copies.map_view()[task])@.len()
                 implies {
-                    let cp = (#[trigger] self.copies.map_view()[task]@[ci]);
+                    let cp = (#[trigger] self.workload.copies.map_view()[task]@[ci]);
                     match cp.to {
                         Target::Slot { owner: ow } => {
                             &&& !cp.fill
                             &&& forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
+                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                self.workload.owners.dom_spec().contains((c2, o2))
+                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
                                     ==> c2 == task.0.0 && o2 == ow
                         }
                         _ => true,
                     }
                 } by {
-                    let cp = self.copies.map_view()[task]@[ci];
+                    let cp = self.workload.copies.map_view()[task]@[ci];
                     match cp.to {
                         Target::Slot { owner: ow } => {
                             assert forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
+                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                self.workload.owners.dom_spec().contains((c2, o2))
+                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
                             implies c2 == task.0.0 && o2 == ow by {
                                 assert(pre_owners_map[(c2, o2)].slot == cp.write);
                             };
@@ -642,34 +642,21 @@ impl BufferPool {
                     }
                 };
             };
-            assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
+            assert(owners_priv_valid_wf(self.workload.owners.vals_spec(), self.store.blocks@)) by {
                 assert forall|oi: int, cls: int, j: int|
-                    0 <= oi < self.owners.vals_spec().len()
-                        && 0 <= cls < (#[trigger] self.owners.vals_spec()[oi]).tables@.len()
-                        && 0 <= j < (#[trigger] self.owners.vals_spec()[oi].tables@[cls])@.len()
-                implies match (#[trigger] self.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
-                    Held::Private(bid) => (bid as int) < self.blocks@.len()
-                        && self.blocks@[bid as int].is_some()
-                        && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                    0 <= oi < self.workload.owners.vals_spec().len()
+                        && 0 <= cls < (#[trigger] self.workload.owners.vals_spec()[oi]).tables@.len()
+                        && 0 <= j < (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls])@.len()
+                implies match (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
+                    Held::Private(bid) => (bid as int) < self.store.blocks@.len()
+                        && self.store.blocks@[bid as int].is_some()
+                        && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec(),
                     Held::Shared(_) => true,
                 } by {
-                    assert(self.owners.vals_spec()[oi].tables@ == pre_owners[oi].tables@);
+                    assert(self.workload.owners.vals_spec()[oi].tables@ == pre_owners[oi].tables@);
                 };
             };
         }
-    }
-
-    pub(crate) fn owners_find(&self, client: ClientId, owner: OwnerId) -> (res: Option<usize>)
-        requires
-            self.owners.wf(),
-        ensures
-            match res {
-                Some(idx) => idx < self.owners.keys_spec().len()
-                    && self.owners.keys_spec()[idx as int] == (client, owner),
-                None => !self.owners.dom_spec().contains((client, owner)),
-            },
-    {
-        self.owners.find(&(client, owner))
     }
 
     #[verifier::spinoff_prover]
@@ -679,47 +666,47 @@ impl BufferPool {
         ensures
             final(self).inv(),
             match res {
-                Some(o) => forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
-                    == held_at(old(self).ghost_held@, b) + owner_refs(o, b),
-                None => final(self).ghost_held@ == old(self).ghost_held@,
+                Some(o) => forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + owner_refs(o, b),
+                None => final(self)._ghost_held@ == old(self)._ghost_held@,
             },
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_pending_commits(*old(self), *final(self)),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).copies == old(self).copies,
-            final(self).owners.dom_spec() =~= old(self).owners.dom_spec().remove((client, owner)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec().remove((client, owner)),
     {
-        let ghost pre_owners = self.owners.vals_spec();
-        let ghost pre_owners_map = self.owners.map_view();
-        let ghost pre_gh = self.ghost_held@;
-        let res = self.owners.remove(&(client, owner));
+        let ghost pre_owners = self.workload.owners.vals_spec();
+        let ghost pre_owners_map = self.workload.owners.map_view();
+        let ghost pre_gh = self._ghost_held@;
+        let res = self.workload.owners.remove(&(client, owner));
         proof {
             // Removing an owner removes only its pins (P5).
             let none = |_b: BlockId| false;
-            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
+            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.workload.owners.map_view(), o, b)
                 implies owner_pins(pre_owners_map, o, b) || (o.0 == client && none(b))
             by {
-                assert(self.owners.map_view()[o] == pre_owners_map[o]);
+                assert(self.workload.owners.map_view()[o] == pre_owners_map[o]);
             };
             lemma_pins_visible_owners(
                 pre_owners_map,
-                self.owners.map_view(),
-                self.cache.map_view(),
-                self.sessions.map_view(),
+                self.workload.owners.map_view(),
+                self.store.cache.map_view(),
+                self.topology.sessions.map_view(),
                 client,
                 none,
             );
             lemma_imported_sources_owners(
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.store.blocks@,
                 pre_owners_map,
-                self.owners.map_view(),
-                self.sessions.map_view(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
                 client,
                 none,
             );
@@ -728,48 +715,48 @@ impl BufferPool {
                 let o = res.unwrap();
                 let idx = choose|idx: int|
                     0 <= idx < pre_owners.len()
-                    && old(self).owners.keys_spec()[idx] == (client, owner)
+                    && old(self).workload.owners.keys_spec()[idx] == (client, owner)
                     && pre_owners[idx] == o
-                    && self.owners.vals_spec() =~= if idx == pre_owners.len() - 1 {
+                    && self.workload.owners.vals_spec() =~= if idx == pre_owners.len() - 1 {
                         pre_owners.drop_last()
                     } else {
                         pre_owners.update(idx, pre_owners.last()).drop_last()
                     };
-                self.ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| owner_refs(o, b)));
+                self._ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| owner_refs(o, b)));
                 assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
-                        self.blocks@,
+                        self.store.blocks@,
                         pre_gh,
-                        self.cache.vals_spec(),
+                        self.store.cache.vals_spec(),
                         pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_owners, idx, f_owner_refs(b));
                 };
                 assert forall|b: BlockId|
-                    seq_sum(self.owners.vals_spec(), f_owner_slot_refs(b)) + f_owner_slot_refs(b)(o)
+                    seq_sum(self.workload.owners.vals_spec(), f_owner_slot_refs(b)) + f_owner_slot_refs(b)(o)
                         == seq_sum(pre_owners, f_owner_slot_refs(b))
-                    && seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b)) + f_owner_priv_refs(b)(o)
+                    && seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b)) + f_owner_priv_refs(b)(o)
                         == seq_sum(pre_owners, f_owner_priv_refs(b))
-                    && seq_sum(self.owners.vals_spec(), f_owner_shared_refs(b)) + f_owner_shared_refs(b)(o)
+                    && seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(b)) + f_owner_shared_refs(b)(o)
                         == seq_sum(pre_owners, f_owner_shared_refs(b))
                 by {
                     lemma_seq_sum_swap_remove(pre_owners, idx, f_owner_slot_refs(b));
@@ -777,77 +764,77 @@ impl BufferPool {
                     lemma_seq_sum_swap_remove(pre_owners, idx, f_owner_shared_refs(b));
                 };
                 assert(roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                 )) by {
                     assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self._ghost_held@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ) by {
                         assert(block_roles_ok_fields(
-                            self.cache.vals_spec(),
+                            self.store.cache.vals_spec(),
                             pre_owners,
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             pre_gh,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
+                            self._ghost_priv@,
+                            self._ghost_commit@,
                             b,
                         ));
                     };
                 };
                 assert(deferred_commits_wf(
-                    self.groups.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.blocks@,
+                    self.workload.groups.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.blocks@,
                 )) by {
-                    old(self).owners.lemma_wf_lens();
-                    assert(self.owners.map_view() =~= pre_owners_map.remove((client, owner)));
+                    old(self).workload.owners.lemma_wf_lens();
+                    assert(self.workload.owners.map_view() =~= pre_owners_map.remove((client, owner)));
                     assert(pre_owners_map[(client, owner)] == o) by {
-                        old(self).owners.lemma_map_view_at(idx);
+                        old(self).workload.owners.lemma_map_view_at(idx);
                     };
                     assert forall|gi: int, di: int|
-                        0 <= gi < self.groups.vals_spec().len()
-                            && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                        0 <= gi < self.workload.groups.vals_spec().len()
+                            && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                     implies deferred_item_wf(
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.blocks@,
-                        (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.store.blocks@,
+                        (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
                     ) by {
-                        let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                        assert(deferred_item_wf(pre_owners, pre_owners_map, self.blocks@, d));
+                        let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                        assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                         match d {
                             Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
-                                if seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                                if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                                     assert(block_roles_ok_fields(
-                                        self.cache.vals_spec(),
+                                        self.store.cache.vals_spec(),
                                         pre_owners,
-                                        self.groups.vals_spec(),
-                                        self.holds.vals_spec(),
-                                        self.copies.vals_spec(),
-                                        self.imported_sources.vals_spec(),
+                                        self.workload.groups.vals_spec(),
+                                        self.store.holds.vals_spec(),
+                                        self.workload.copies.vals_spec(),
+                                        self.handoffs.imported_sources.vals_spec(),
                                         pre_gh,
-                                        self.ghost_priv@,
-                                        self.ghost_commit@,
+                                        self._ghost_priv@,
+                                        self._ghost_commit@,
                                         b2,
                                     ));
                                     assert(f_owner_priv_refs(b2)(o) == 0);
@@ -867,27 +854,27 @@ impl BufferPool {
                     };
                 };
                 assert(keeps_pending_commits(*old(self), *self)) by {
-                    old(self).owners.lemma_wf_lens();
-                    assert(self.owners.map_view() =~= pre_owners_map.remove((client, owner)));
+                    old(self).workload.owners.lemma_wf_lens();
+                    assert(self.workload.owners.map_view() =~= pre_owners_map.remove((client, owner)));
                     assert(pre_owners_map[(client, owner)] == o) by {
-                        old(self).owners.lemma_map_view_at(idx);
+                        old(self).workload.owners.lemma_map_view_at(idx);
                     };
                     assert forall|c: ClientId, ow: OwnerId, cls: u8, a: u32, b2: BlockId|
-                        #![trigger owner_priv_at_ok(self.owners.vals_spec(), self.owners.map_view(), c, ow, cls, a, b2)]
-                        held_at(self.ghost_commit@, b2) >= 1
+                        #![trigger owner_priv_at_ok(self.workload.owners.vals_spec(), self.workload.owners.map_view(), c, ow, cls, a, b2)]
+                        held_at(self._ghost_commit@, b2) >= 1
                             && owner_priv_at_ok(pre_owners, pre_owners_map, c, ow, cls, a, b2)
-                    implies owner_priv_at_ok(self.owners.vals_spec(), self.owners.map_view(), c, ow, cls, a, b2) by {
-                        if seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                    implies owner_priv_at_ok(self.workload.owners.vals_spec(), self.workload.owners.map_view(), c, ow, cls, a, b2) by {
+                        if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                             assert(block_roles_ok_fields(
-                                self.cache.vals_spec(),
+                                self.store.cache.vals_spec(),
                                 pre_owners,
-                                self.groups.vals_spec(),
-                                self.holds.vals_spec(),
-                                self.copies.vals_spec(),
-                                self.imported_sources.vals_spec(),
+                                self.workload.groups.vals_spec(),
+                                self.store.holds.vals_spec(),
+                                self.workload.copies.vals_spec(),
+                                self.handoffs.imported_sources.vals_spec(),
                                 pre_gh,
-                                self.ghost_priv@,
-                                self.ghost_commit@,
+                                self._ghost_priv@,
+                                self._ghost_commit@,
                                 b2,
                             ));
                             assert(f_owner_priv_refs(b2)(o) == 0);
@@ -903,32 +890,32 @@ impl BufferPool {
                         }
                     };
                 };
-                assert(slot_copies_wf(self.copies.map_view(), self.owners.map_view())) by {
-                    assert(self.owners.map_view() =~= pre_owners_map.remove((client, owner)));
+                assert(slot_copies_wf(self.workload.copies.map_view(), self.workload.owners.map_view())) by {
+                    assert(self.workload.owners.map_view() =~= pre_owners_map.remove((client, owner)));
                     assert forall|task: (QueueId, RequestId), ci: int|
-                        self.copies.dom_spec().contains(task)
-                            && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
+                        self.workload.copies.dom_spec().contains(task)
+                            && 0 <= ci < (#[trigger] self.workload.copies.map_view()[task])@.len()
                     implies {
-                        let cp = (#[trigger] self.copies.map_view()[task]@[ci]);
+                        let cp = (#[trigger] self.workload.copies.map_view()[task]@[ci]);
                         match cp.to {
                             Target::Slot { owner: ow } => {
                                 &&& !cp.fill
                                 &&& forall|c2: ClientId, o2: OwnerId|
-                                    #![trigger self.owners.map_view()[(c2, o2)]]
-                                    self.owners.dom_spec().contains((c2, o2))
-                                        && self.owners.map_view()[(c2, o2)].slot == cp.write
+                                    #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                    self.workload.owners.dom_spec().contains((c2, o2))
+                                        && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
                                         ==> c2 == task.0.0 && o2 == ow
                             }
                             _ => true,
                         }
                     } by {
-                        let cp = self.copies.map_view()[task]@[ci];
+                        let cp = self.workload.copies.map_view()[task]@[ci];
                         match cp.to {
                             Target::Slot { owner: ow } => {
                                 assert forall|c2: ClientId, o2: OwnerId|
-                                    #![trigger self.owners.map_view()[(c2, o2)]]
-                                    self.owners.dom_spec().contains((c2, o2))
-                                        && self.owners.map_view()[(c2, o2)].slot == cp.write
+                                    #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                    self.workload.owners.dom_spec().contains((c2, o2))
+                                        && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
                                 implies c2 == task.0.0 && o2 == ow by {
                                     assert(pre_owners_map.dom().contains((c2, o2)));
                                     assert(pre_owners_map[(c2, o2)].slot == cp.write);
@@ -938,8 +925,8 @@ impl BufferPool {
                         }
                     };
                 };
-                assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
-                    let post = self.owners.vals_spec();
+                assert(owners_priv_valid_wf(self.workload.owners.vals_spec(), self.store.blocks@)) by {
+                    let post = self.workload.owners.vals_spec();
                     assert forall|i: int| 0 <= i < post.len()
                         implies exists|k: int| 0 <= k < pre_owners.len() && #[trigger] post[i] == pre_owners[k]
                     by {
@@ -949,7 +936,7 @@ impl BufferPool {
                             assert(post[i] == pre_owners[i]);
                         }
                     };
-                    lemma_owners_priv_valid_wf_sub(pre_owners, post, self.blocks@);
+                    lemma_owners_priv_valid_wf_sub(pre_owners, post, self.store.blocks@);
                 };
             }
         }
@@ -967,31 +954,31 @@ impl BufferPool {
         count: u32,
     ) -> (res: bool)
         requires
-            self.owners.wf(),
-            self.copies.wf(),
+            self.workload.owners.wf(),
+            self.workload.copies.wf(),
         ensures
             res ==> (
                 count <= u32::MAX - at
-                && self.owners.dom_spec().contains((client, owner))
-                && (class as usize) < self.owners.map_view()[(client, owner)].tables@.len()
+                && self.workload.owners.dom_spec().contains((client, owner))
+                && (class as usize) < self.workload.owners.map_view()[(client, owner)].tables@.len()
                 && forall|i: int|
-                    0 <= i < self.owners.map_view()[(client, owner)].tables@[class as int]@.len()
-                    ==> !(at <= (#[trigger] self.owners.map_view()[(client, owner)].tables@[class as int]@[i]).0
-                        && self.owners.map_view()[(client, owner)].tables@[class as int]@[i].0 < at + count)
+                    0 <= i < self.workload.owners.map_view()[(client, owner)].tables@[class as int]@.len()
+                    ==> !(at <= (#[trigger] self.workload.owners.map_view()[(client, owner)].tables@[class as int]@[i]).0
+                        && self.workload.owners.map_view()[(client, owner)].tables@[class as int]@[i].0 < at + count)
             ),
     {
         if count > u32::MAX - at {
             return false;
         }
         let end = at + count;
-        let oidx = match self.owners_find(client, owner) {
+        let oidx = match self.workload.owners_find(client, owner) {
             Some(i) => i,
             None => return false,
         };
         proof {
-            self.owners.lemma_map_view_at(oidx as int);
+            self.workload.owners.lemma_map_view_at(oidx as int);
         }
-        let tables = &self.owners.val_at(oidx).tables;
+        let tables = &self.workload.owners.val_at(oidx).tables;
         if (class as usize) >= tables.len() {
             return false;
         }
@@ -999,14 +986,14 @@ impl BufferPool {
             return false;
         }
         let mut ci: usize = 0;
-        while ci < self.copies.len()
+        while ci < self.workload.copies.len()
             invariant
-                self.copies.wf(),
-                0 <= ci <= self.copies.keys_spec().len(),
-            decreases self.copies.keys_spec().len() - ci,
+                self.workload.copies.wf(),
+                0 <= ci <= self.workload.copies.keys_spec().len(),
+            decreases self.workload.copies.keys_spec().len() - ci,
         {
-            if self.copies.key_at(ci).0.0 == client {
-                let list = self.copies.val_at(ci);
+            if self.workload.copies.key_at(ci).0.0 == client {
+                let list = self.workload.copies.val_at(ci);
                 let mut cj: usize = 0;
                 while cj < list.len()
                     invariant
@@ -1046,45 +1033,45 @@ impl BufferPool {
     /// `owner`, preventing cross-queue-pair `OwnerId` reuse after `Detach` while async work runs.
     fn owner_in_flight(&self, client: ClientId, owner: OwnerId) -> (res: bool)
         requires
-            self.copies.wf(),
-            self.placing.wf(),
+            self.workload.copies.wf(),
+            self.paging.placing.wf(),
         ensures
             !res ==> (
                 (forall|task: (QueueId, RequestId), ci: int|
-                    self.copies.dom_spec().contains(task)
+                    self.workload.copies.dom_spec().contains(task)
                         && task.0.0 == client
-                        && 0 <= ci < self.copies.map_view()[task]@.len()
-                    ==> !target_names_owner((#[trigger] self.copies.map_view()[task]@[ci]).to, owner))
+                        && 0 <= ci < self.workload.copies.map_view()[task]@.len()
+                    ==> !target_names_owner((#[trigger] self.workload.copies.map_view()[task]@[ci]).to, owner))
                 && (forall|pi: int|
-                    0 <= pi < self.placing.vals_spec().len()
-                    ==> !((#[trigger] self.placing.vals_spec()[pi]).queue.0 == client
-                        && self.placing.vals_spec()[pi].owner == owner))
+                    0 <= pi < self.paging.placing.vals_spec().len()
+                    ==> !((#[trigger] self.paging.placing.vals_spec()[pi]).queue.0 == client
+                        && self.paging.placing.vals_spec()[pi].owner == owner))
             ),
     {
         proof {
-            self.copies.lemma_wf_lens();
-            self.placing.lemma_wf_lens();
+            self.workload.copies.lemma_wf_lens();
+            self.paging.placing.lemma_wf_lens();
         }
         let mut ti: usize = 0;
-        while ti < self.copies.len()
+        while ti < self.workload.copies.len()
             invariant
-                self.copies.wf(),
-                self.copies.vals_spec().len() == self.copies.keys_spec().len(),
-                0 <= ti <= self.copies.keys_spec().len(),
+                self.workload.copies.wf(),
+                self.workload.copies.vals_spec().len() == self.workload.copies.keys_spec().len(),
+                0 <= ti <= self.workload.copies.keys_spec().len(),
                 forall|a: int, ci: int|
                     0 <= a < ti
-                        && self.copies.keys_spec()[a].0.0 == client
-                        && 0 <= ci < self.copies.vals_spec()[a]@.len()
-                    ==> !target_names_owner((#[trigger] self.copies.vals_spec()[a]@[ci]).to, owner),
-            decreases self.copies.keys_spec().len() - ti,
+                        && self.workload.copies.keys_spec()[a].0.0 == client
+                        && 0 <= ci < self.workload.copies.vals_spec()[a]@.len()
+                    ==> !target_names_owner((#[trigger] self.workload.copies.vals_spec()[a]@[ci]).to, owner),
+            decreases self.workload.copies.keys_spec().len() - ti,
         {
-            if self.copies.key_at(ti).0.0 == client {
-                let list = self.copies.val_at(ti);
+            if self.workload.copies.key_at(ti).0.0 == client {
+                let list = self.workload.copies.val_at(ti);
                 let mut ci: usize = 0;
                 while ci < list.len()
                     invariant
-                        0 <= ti < self.copies.keys_spec().len(),
-                        *list == self.copies.vals_spec()[ti as int],
+                        0 <= ti < self.workload.copies.keys_spec().len(),
+                        *list == self.workload.copies.vals_spec()[ti as int],
                         0 <= ci <= list@.len(),
                         forall|k: int| 0 <= k < ci ==> !target_names_owner((#[trigger] list@[k]).to, owner),
                     decreases list@.len() - ci,
@@ -1104,17 +1091,17 @@ impl BufferPool {
             ti = ti + 1;
         }
         let mut pi: usize = 0;
-        while pi < self.placing.len()
+        while pi < self.paging.placing.len()
             invariant
-                self.placing.wf(),
-                0 <= pi <= self.placing.keys_spec().len(),
-                self.placing.vals_spec().len() == self.placing.keys_spec().len(),
+                self.paging.placing.wf(),
+                0 <= pi <= self.paging.placing.keys_spec().len(),
+                self.paging.placing.vals_spec().len() == self.paging.placing.keys_spec().len(),
                 forall|j: int| 0 <= j < pi ==>
-                    !((#[trigger] self.placing.vals_spec()[j]).queue.0 == client
-                        && self.placing.vals_spec()[j].owner == owner),
-            decreases self.placing.keys_spec().len() - pi,
+                    !((#[trigger] self.paging.placing.vals_spec()[j]).queue.0 == client
+                        && self.paging.placing.vals_spec()[j].owner == owner),
+            decreases self.paging.placing.keys_spec().len() - pi,
         {
-            let p = self.placing.val_at(pi);
+            let p = self.paging.placing.val_at(pi);
             if p.queue.0 == client && p.owner.0 == owner.0 {
                 return true;
             }
@@ -1122,14 +1109,14 @@ impl BufferPool {
         }
         proof {
             assert forall|task: (QueueId, RequestId), ci: int|
-                self.copies.dom_spec().contains(task)
+                self.workload.copies.dom_spec().contains(task)
                     && task.0.0 == client
-                    && 0 <= ci < self.copies.map_view()[task]@.len()
-            implies !target_names_owner((#[trigger] self.copies.map_view()[task]@[ci]).to, owner) by {
+                    && 0 <= ci < self.workload.copies.map_view()[task]@.len()
+            implies !target_names_owner((#[trigger] self.workload.copies.map_view()[task]@[ci]).to, owner) by {
                 let a = choose|a: int|
-                    0 <= a < self.copies.keys_spec().len() && self.copies.keys_spec()[a] == task;
-                self.copies.lemma_map_view_at(a);
-                assert(self.copies.vals_spec()[a]@[ci] == self.copies.map_view()[task]@[ci]);
+                    0 <= a < self.workload.copies.keys_spec().len() && self.workload.copies.keys_spec()[a] == task;
+                self.workload.copies.lemma_map_view_at(a);
+                assert(self.workload.copies.vals_spec()[a]@[ci] == self.workload.copies.map_view()[task]@[ci]);
             };
         }
         false
@@ -1140,41 +1127,41 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
     {
         let client = queue.0;
         // R1: an owner number is taken once on its queue pair, and once in its session, and may
         // not be reused while detached copies or placements still reference it.
-        let taken = match self.numbers_find(queue) {
-            Some(idx) => self.numbers.val_at(idx).0,
+        let taken = match self.workload.numbers_find(queue) {
+            Some(idx) => self.workload.numbers.val_at(idx).0,
             None => 0,
         };
         if owner.0 <= taken
-            || self.owners_find(client, owner).is_some()
+            || self.workload.owners_find(client, owner).is_some()
             || self.owner_in_flight(client, owner)
         {
             return Err(Cause::Owner);
         }
-        let gidx = match self.groups_find(client, group) {
+        let gidx = match self.workload.groups_find(client, group) {
             Some(i) => i,
             None => return Err(Cause::Group),
         };
         proof {
-            self.groups.lemma_map_view_at(gidx as int);
+            self.workload.groups.lemma_map_view_at(gidx as int);
         }
-        let slots = self.groups.val_at(gidx).slots;
+        let slots = self.workload.groups.val_at(gidx).slots;
         let (block_id, slot) = match self.take_row_and_alloc_block(slots) {
             Some(pair) => pair,
             None => return Ok(Some(Completion::Shortage { owner: Some(owner) })),
         };
-        let class_count = match self.classes_find(client) {
-            Some(cidx) => self.classes.val_at(cidx).0.len(),
+        let class_count = match self.topology.classes_find(client) {
+            Some(cidx) => self.topology.classes.val_at(cidx).0.len(),
             None => 0,
         };
         let mut tables: Vec<Vec<(u32, Held)>> = Vec::with_capacity(class_count);
@@ -1192,10 +1179,10 @@ impl BufferPool {
             tables.push(Vec::new());
             ci = ci + 1;
         }
-        let ghost pre_owners = self.owners.vals_spec();
-        let ghost pre_owners_map = self.owners.map_view();
-        let ghost pre_gh = self.ghost_held@;
-        let ghost pre_gp = self.ghost_priv@;
+        let ghost pre_owners = self.workload.owners.vals_spec();
+        let ghost pre_owners_map = self.workload.owners.map_view();
+        let ghost pre_gh = self._ghost_held@;
+        let ghost pre_gp = self._ghost_priv@;
         let new_owner = Owner {
             group,
             slot: block_id,
@@ -1203,12 +1190,12 @@ impl BufferPool {
             moving: false,
         };
         let ghost ins_o = new_owner;
-        let _ = self.owners.insert((client, owner), new_owner);
+        let _ = self.workload.owners.insert((client, owner), new_owner);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
             // The new owner's tables are empty: it pins nothing (P5).
             let none = |_b: BlockId| false;
-            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
+            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.workload.owners.map_view(), o, b)
                 implies owner_pins(pre_owners_map, o, b) || (o.0 == client && none(b))
             by {
                 if o == (client, owner) {
@@ -1217,53 +1204,53 @@ impl BufferPool {
                     by {};
                     lemma_seq_sum_zero(ins_o.tables@, f_owner_table_shared_refs(b));
                 } else {
-                    assert(self.owners.map_view()[o] == pre_owners_map[o]);
+                    assert(self.workload.owners.map_view()[o] == pre_owners_map[o]);
                 }
             };
             lemma_pins_visible_owners(
                 pre_owners_map,
-                self.owners.map_view(),
-                self.cache.map_view(),
-                self.sessions.map_view(),
+                self.workload.owners.map_view(),
+                self.store.cache.map_view(),
+                self.topology.sessions.map_view(),
                 client,
                 none,
             );
             lemma_imported_sources_owners(
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.store.blocks@,
                 pre_owners_map,
-                self.owners.map_view(),
-                self.sessions.map_view(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
                 client,
                 none,
             );
-            self.ghost_held = Ghost(held_dec(pre_gh, block_id, 1));
-            self.ghost_priv = Ghost(held_dec(pre_gp, block_id, 1));
+            self._ghost_held = Ghost(held_dec(pre_gh, block_id, 1));
+            self._ghost_priv = Ghost(held_dec(pre_gp, block_id, 1));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
-                    self.blocks@,
+                    self.store.blocks@,
                     pre_gh,
-                    self.cache.vals_spec(),
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
                 assert forall|c: int| 0 <= c < ins_o.tables@.len() implies
@@ -1274,11 +1261,11 @@ impl BufferPool {
                 lemma_seq_sum_push(pre_owners, ins_o, f_owner_refs(b));
             };
             assert forall|b: BlockId|
-                seq_sum(self.owners.vals_spec(), f_owner_slot_refs(b))
+                seq_sum(self.workload.owners.vals_spec(), f_owner_slot_refs(b))
                     == seq_sum(pre_owners, f_owner_slot_refs(b)) + (if block_id == b { 1nat } else { 0nat })
-                && seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b))
+                && seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b))
                     == seq_sum(pre_owners, f_owner_priv_refs(b))
-                && seq_sum(self.owners.vals_spec(), f_owner_shared_refs(b))
+                && seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(b))
                     == seq_sum(pre_owners, f_owner_shared_refs(b))
             by {
                 assert forall|c: int| 0 <= c < ins_o.tables@.len() implies
@@ -1292,141 +1279,141 @@ impl BufferPool {
                 lemma_seq_sum_push(pre_owners, ins_o, f_owner_shared_refs(b));
             };
             assert(roles_ok_fields(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             )) by {
                 assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ) by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
+                        self.store.cache.vals_spec(),
                         pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
                         pre_gp,
-                        self.ghost_commit@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
             };
             assert(sessions_meta_wf(
-                self.sessions.map_view(),
-                self.trial.map_view(),
-                self.groups.map_view(),
-                self.owners.map_view(),
-                self.copies.map_view(),
-                self.imports.dom_spec(),
-                self.ghost_closing@,
+                self.topology.sessions.map_view(),
+                self.topology.trial.map_view(),
+                self.workload.groups.map_view(),
+                self.workload.owners.map_view(),
+                self.workload.copies.map_view(),
+                self.handoffs.imports.dom_spec(),
+                self._ghost_closing@,
             )) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), ins_o));
-                assert(self.groups.dom_spec().contains((client, group)));
-                assert(self.sessions.dom_spec().contains(client));
-                assert forall|k: (ClientId, OwnerId)| #[trigger] self.owners.dom_spec().contains(k) implies {
-                    &&& self.sessions.dom_spec().contains(k.0)
-                    &&& (self.ghost_closing@ != Some(k.0)
-                        ==> self.groups.dom_spec().contains((k.0, self.owners.map_view()[k].group)))
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), ins_o));
+                assert(self.workload.groups.dom_spec().contains((client, group)));
+                assert(self.topology.sessions.dom_spec().contains(client));
+                assert forall|k: (ClientId, OwnerId)| #[trigger] self.workload.owners.dom_spec().contains(k) implies {
+                    &&& self.topology.sessions.dom_spec().contains(k.0)
+                    &&& (self._ghost_closing@ != Some(k.0)
+                        ==> self.workload.groups.dom_spec().contains((k.0, self.workload.owners.map_view()[k].group)))
                 } by {
                     if k == (client, owner) {
-                        assert(self.owners.map_view()[k] == ins_o);
+                        assert(self.workload.owners.map_view()[k] == ins_o);
                     } else {
                         assert(pre_owners_map.dom().contains(k));
-                        assert(self.owners.map_view()[k] == pre_owners_map[k]);
+                        assert(self.workload.owners.map_view()[k] == pre_owners_map[k]);
                     }
                 };
             };
             assert(deferred_commits_wf(
-                self.groups.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.blocks@,
+                self.workload.groups.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.store.blocks@,
             )) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), ins_o));
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), ins_o));
                 assert(!pre_owners_map.dom().contains((client, owner)));
                 assert forall|gi: int, di: int|
-                    0 <= gi < self.groups.vals_spec().len()
-                        && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                 implies deferred_item_wf(
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.blocks@,
-                    (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.blocks@,
+                    (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
                 ) by {
-                    let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.blocks@, d));
+                    let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                 };
             };
-            assert(slot_copies_wf(self.copies.map_view(), self.owners.map_view())) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), ins_o));
+            assert(slot_copies_wf(self.workload.copies.map_view(), self.workload.owners.map_view())) by {
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), ins_o));
                 assert(block_roles_ok_fields(
-                    self.cache.vals_spec(),
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
                     pre_gp,
-                    self.ghost_commit@,
+                    self._ghost_commit@,
                     block_id,
                 ));
                 assert forall|task: (QueueId, RequestId), ci2: int|
-                    self.copies.dom_spec().contains(task)
-                        && 0 <= ci2 < (#[trigger] self.copies.map_view()[task])@.len()
+                    self.workload.copies.dom_spec().contains(task)
+                        && 0 <= ci2 < (#[trigger] self.workload.copies.map_view()[task])@.len()
                 implies {
-                    let cp = (#[trigger] self.copies.map_view()[task]@[ci2]);
+                    let cp = (#[trigger] self.workload.copies.map_view()[task]@[ci2]);
                     match cp.to {
                         Target::Slot { owner: ow } => {
                             &&& !cp.fill
                             &&& forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
+                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                self.workload.owners.dom_spec().contains((c2, o2))
+                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
                                     ==> c2 == task.0.0 && o2 == ow
                         }
                         _ => true,
                     }
                 } by {
-                    let cp = self.copies.map_view()[task]@[ci2];
+                    let cp = self.workload.copies.map_view()[task]@[ci2];
                     match cp.to {
                         Target::Slot { owner: ow } => {
                             assert forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
+                                #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                self.workload.owners.dom_spec().contains((c2, o2))
+                                    && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
                             implies c2 == task.0.0 && o2 == ow by {
                                 if (c2, o2) == (client, owner) {
                                     assert(cp.write == block_id);
                                     let tidx = choose|ti: int|
-                                        0 <= ti < self.copies.keys_spec().len()
-                                            && self.copies.keys_spec()[ti] == task;
-                                    self.copies.lemma_wf_lens();
-                                    self.copies.lemma_map_view_at(tidx);
+                                        0 <= ti < self.workload.copies.keys_spec().len()
+                                            && self.workload.copies.keys_spec()[ti] == task;
+                                    self.workload.copies.lemma_wf_lens();
+                                    self.workload.copies.lemma_map_view_at(tidx);
                                     lemma_seq_sum_at(
-                                        self.copies.vals_spec()[tidx]@,
+                                        self.workload.copies.vals_spec()[tidx]@,
                                         ci2,
                                         f_copy_slot_write_refs(block_id),
                                     );
                                     lemma_seq_sum_at(
-                                        self.copies.vals_spec(),
+                                        self.workload.copies.vals_spec(),
                                         tidx,
                                         f_copy_list_slot_write_refs(block_id),
                                     );
@@ -1440,33 +1427,33 @@ impl BufferPool {
                     }
                 };
             };
-            assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
+            assert(owners_priv_valid_wf(self.workload.owners.vals_spec(), self.store.blocks@)) by {
                 assert forall|oi: int, cls: int, j: int|
-                    0 <= oi < self.owners.vals_spec().len()
-                        && 0 <= cls < (#[trigger] self.owners.vals_spec()[oi]).tables@.len()
-                        && 0 <= j < (#[trigger] self.owners.vals_spec()[oi].tables@[cls])@.len()
-                implies match (#[trigger] self.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
-                    Held::Private(bid) => (bid as int) < self.blocks@.len()
-                        && self.blocks@[bid as int].is_some()
-                        && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                    0 <= oi < self.workload.owners.vals_spec().len()
+                        && 0 <= cls < (#[trigger] self.workload.owners.vals_spec()[oi]).tables@.len()
+                        && 0 <= j < (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls])@.len()
+                implies match (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
+                    Held::Private(bid) => (bid as int) < self.store.blocks@.len()
+                        && self.store.blocks@[bid as int].is_some()
+                        && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec(),
                     Held::Shared(_) => true,
                 } by {
                     if oi < pre_owners.len() {
-                        assert(self.owners.vals_spec()[oi] == pre_owners[oi]);
+                        assert(self.workload.owners.vals_spec()[oi] == pre_owners[oi]);
                     } else {
-                        assert(self.owners.vals_spec()[oi] == ins_o);
+                        assert(self.workload.owners.vals_spec()[oi] == ins_o);
                         assert(ins_o.tables@[cls]@.len() == 0);
                     }
                 };
             };
         }
-        match self.numbers_find(queue) {
+        match self.workload.numbers_find(queue) {
             Some(idx) => {
-                let req_max = self.numbers.val_at(idx).1;
-                self.numbers.set_val(idx, (owner.0, req_max));
+                let req_max = self.workload.numbers.val_at(idx).1;
+                self.workload.numbers.set_val(idx, (owner.0, req_max));
             }
             None => {
-                let _ = self.numbers.insert(queue, (owner.0, 0));
+                let _ = self.workload.numbers.insert(queue, (owner.0, 0));
             }
         }
         Ok(Some(Completion::Attached { slot }))
@@ -1477,34 +1464,34 @@ impl BufferPool {
     fn retire(&mut self, client: ClientId, blocks: Vec<BlockId>, after: &Stamps)
         requires
             old(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_held@, b) >= bid_seq_count(blocks@, b),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) + bid_seq_count(blocks@, b)
-                <= held_at(old(self).ghost_held@, b),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) + bid_seq_count(blocks@, b)
-                <= held_at(old(self).ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_held@, b) >= bid_seq_count(blocks@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) + bid_seq_count(blocks@, b)
+                <= held_at(old(self)._ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) + bid_seq_count(blocks@, b)
+                <= held_at(old(self)._ghost_held@, b),
         ensures
             final(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b) + bid_seq_count(blocks@, b)
-                == held_at(old(self).ghost_held@, b),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) + bid_seq_count(blocks@, b)
+                == held_at(old(self)._ghost_held@, b),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
-        let ghost start_gh = self.ghost_held@;
-        let ghost start_gp = self.ghost_priv@;
-        let ghost start_gc = self.ghost_commit@;
+        let ghost start_gh = self._ghost_held@;
+        let ghost start_gp = self._ghost_priv@;
+        let ghost start_gc = self._ghost_commit@;
         let mut si: usize = 0;
         while si < after.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, start_gh),
-                self.ghost_priv@ == start_gp,
-                self.ghost_commit@ == start_gc,
+                held_eq(self._ghost_held@, start_gh),
+                self._ghost_priv@ == start_gp,
+                self._ghost_commit@ == start_gc,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= si <= after@.len(),
                 forall|b: BlockId| #[trigger] held_at(start_gh, b) >= bid_seq_count(blocks@, b),
                 forall|b: BlockId| #[trigger] held_at(start_gp, b) + bid_seq_count(blocks@, b)
@@ -1515,21 +1502,21 @@ impl BufferPool {
         {
             let group = after[si].0;
             let stamp = after[si].1;
-            if let Some(gidx) = self.groups_find(client, group) {
-                if self.groups.val_at(gidx).completed < stamp {
-                    let ghost iter_gh = self.ghost_held@;
+            if let Some(gidx) = self.workload.groups_find(client, group) {
+                if self.workload.groups.val_at(gidx).completed < stamp {
+                    let ghost iter_gh = self._ghost_held@;
                     let mut bi: usize = 0;
                     while bi < blocks.len()
                         invariant
                             self.inv(),
-                            self.ghost_priv@ == start_gp,
-                            self.ghost_commit@ == start_gc,
+                            self._ghost_priv@ == start_gp,
+                            self._ghost_commit@ == start_gc,
                             keeps_outputs(*old(self), *self),
-                            self.now == old(self).now,
-                            self.regions@.len() == old(self).regions@.len(),
-                            gidx < self.groups.keys_spec().len(),
+                            self.workload.now == old(self).workload.now,
+                            self.topology.regions@.len() == old(self).topology.regions@.len(),
+                            gidx < self.workload.groups.keys_spec().len(),
                             0 <= bi <= blocks@.len(),
-                            forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                                 == held_at(iter_gh, b) + bid_seq_count(blocks@.subrange(0, bi as int), b),
                             forall|b: BlockId| #[trigger] held_at(iter_gh, b) >= bid_seq_count(blocks@, b),
                             forall|b: BlockId| #[trigger] held_at(start_gp, b) <= held_at(iter_gh, b)
@@ -1538,14 +1525,14 @@ impl BufferPool {
                     {
                         proof {
                             lemma_seq_sum_at(blocks@, bi as int, f_bid_count(blocks@[bi as int]));
-                            assert(held_at(self.ghost_held@, blocks@[bi as int]) >= 1);
+                            assert(held_at(self._ghost_held@, blocks@[bi as int]) >= 1);
                             self.lemma_held_is_live(blocks@[bi as int]);
                         }
                         self.retain_block(blocks[bi]);
                         proof {
                             assert(blocks@.subrange(0, bi + 1).drop_last() =~= blocks@.subrange(0, bi as int));
                             assert(blocks@.subrange(0, bi + 1).last() == blocks@[bi as int]);
-                            assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                                 == held_at(iter_gh, b) + bid_seq_count(blocks@.subrange(0, bi + 1), b)
                             by {
                                 lemma_seq_sum_push(blocks@.subrange(0, bi as int), blocks@[bi as int], f_bid_count(b));
@@ -1558,124 +1545,124 @@ impl BufferPool {
                     }
                     let cloned = crate::collections::copy_vec(&blocks);
                     let mut at: usize = 0;
-                    let def_len = self.groups.val_at(gidx).deferred.len();
-                    while at < def_len && self.groups.val_at(gidx).deferred[at].0 <= stamp
+                    let def_len = self.workload.groups.val_at(gidx).deferred.len();
+                    while at < def_len && self.workload.groups.val_at(gidx).deferred[at].0 <= stamp
                         invariant
                             self.inv(),
-                            self.ghost_priv@ == start_gp,
-                            self.ghost_commit@ == start_gc,
+                            self._ghost_priv@ == start_gp,
+                            self._ghost_commit@ == start_gc,
                             keeps_outputs(*old(self), *self),
-                            self.now == old(self).now,
-                            self.regions@.len() == old(self).regions@.len(),
-                            gidx < self.groups.keys_spec().len(),
-                            def_len == self.groups.vals_spec()[gidx as int].deferred@.len(),
+                            self.workload.now == old(self).workload.now,
+                            self.topology.regions@.len() == old(self).topology.regions@.len(),
+                            gidx < self.workload.groups.keys_spec().len(),
+                            def_len == self.workload.groups.vals_spec()[gidx as int].deferred@.len(),
                             0 <= at <= def_len,
-                            forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                                 == held_at(iter_gh, b) + bid_seq_count(blocks@, b),
                         decreases def_len - at,
                     {
                         at = at + 1;
                     }
-                    let ghost pre_groups = self.groups.vals_spec();
+                    let ghost pre_groups = self.workload.groups.vals_spec();
                     let ghost pre_grp = pre_groups[gidx as int];
-                    let ghost pre_gh = self.ghost_held@;
+                    let ghost pre_gh = self._ghost_held@;
                     let mut grp = Group::new(0, 0, Vec::new());
-                    self.groups.swap_val(gidx, &mut grp);
+                    self.workload.groups.swap_val(gidx, &mut grp);
                     let item = (stamp, Deferred::Release { blocks: cloned });
                     let ghost ins_item = item;
                     grp.deferred.insert(at, item);
                     let ghost new_grp = grp;
-                    self.groups.swap_val(gidx, &mut grp);
+                    self.workload.groups.swap_val(gidx, &mut grp);
                     proof {
-                        assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
-                        lemma_immutable_partners_wf_frame(self.regions@, self.regions@, pre_groups, self.groups.vals_spec());
-                        self.ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| bid_seq_count(blocks@, b)));
+                        assert(self.workload.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                        lemma_immutable_partners_wf_frame(self.topology.regions@, self.topology.regions@, pre_groups, self.workload.groups.vals_spec());
+                        self._ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| bid_seq_count(blocks@, b)));
                         assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                            self.blocks@,
-                            self.ghost_held@,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
-                            self.placing.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.store.blocks@,
+                            self._ghost_held@,
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
+                            self.paging.placing.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             b,
                         ) by {
                             assert(block_refs_ok_fields(
-                                self.blocks@,
+                                self.store.blocks@,
                                 pre_gh,
-                                self.cache.vals_spec(),
-                                self.owners.vals_spec(),
+                                self.store.cache.vals_spec(),
+                                self.workload.owners.vals_spec(),
                                 pre_groups,
-                                self.holds.vals_spec(),
-                                self.borrows.vals_spec(),
-                                self.placing.vals_spec(),
-                                self.copies.vals_spec(),
-                                self.imported_sources.vals_spec(),
+                                self.store.holds.vals_spec(),
+                                self.handoffs.borrows.vals_spec(),
+                                self.paging.placing.vals_spec(),
+                                self.workload.copies.vals_spec(),
+                                self.handoffs.imported_sources.vals_spec(),
                                 b,
                             ));
                             assert(new_grp.deferred@ =~= pre_grp.deferred@.insert(at as int, ins_item));
                             lemma_seq_sum_insert(pre_grp.deferred@, at as int, ins_item, f_deferred_pair_refs(b));
-                            assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                            assert(self.workload.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
                             lemma_seq_sum_update(pre_groups, gidx as int, new_grp, f_group_refs(b));
                         };
                         assert(roles_ok_fields(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
-                            self.ghost_held@,
-                            self.ghost_priv@,
-                            self.ghost_commit@,
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
+                            self._ghost_held@,
+                            self._ghost_priv@,
+                            self._ghost_commit@,
                         )) by {
                             assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                                self.cache.vals_spec(),
-                                self.owners.vals_spec(),
-                                self.groups.vals_spec(),
-                                self.holds.vals_spec(),
-                                self.copies.vals_spec(),
-                                self.imported_sources.vals_spec(),
-                                self.ghost_held@,
-                                self.ghost_priv@,
-                                self.ghost_commit@,
+                                self.store.cache.vals_spec(),
+                                self.workload.owners.vals_spec(),
+                                self.workload.groups.vals_spec(),
+                                self.store.holds.vals_spec(),
+                                self.workload.copies.vals_spec(),
+                                self.handoffs.imported_sources.vals_spec(),
+                                self._ghost_held@,
+                                self._ghost_priv@,
+                                self._ghost_commit@,
                                 b,
                             ) by {
                                 assert(block_roles_ok_fields(
-                                    self.cache.vals_spec(),
-                                    self.owners.vals_spec(),
+                                    self.store.cache.vals_spec(),
+                                    self.workload.owners.vals_spec(),
                                     pre_groups,
-                                    self.holds.vals_spec(),
-                                    self.copies.vals_spec(),
-                                    self.imported_sources.vals_spec(),
+                                    self.store.holds.vals_spec(),
+                                    self.workload.copies.vals_spec(),
+                                    self.handoffs.imported_sources.vals_spec(),
                                     pre_gh,
-                                    self.ghost_priv@,
-                                    self.ghost_commit@,
+                                    self._ghost_priv@,
+                                    self._ghost_commit@,
                                     b,
                                 ));
                                 assert(new_grp.deferred@ =~= pre_grp.deferred@.insert(at as int, ins_item));
                                 lemma_seq_sum_insert(pre_grp.deferred@, at as int, ins_item, f_deferred_pair_commit_refs(b));
-                                assert(self.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
+                                assert(self.workload.groups.vals_spec() =~= pre_groups.update(gidx as int, new_grp));
                                 lemma_seq_sum_update(pre_groups, gidx as int, new_grp, f_group_commit_refs(b));
                             };
                         };
                         assert(deferred_commits_wf(
-                            self.groups.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.owners.map_view(),
-                            self.blocks@,
+                            self.workload.groups.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.owners.map_view(),
+                            self.store.blocks@,
                         )) by {
                             assert forall|gi2: int, di2: int|
-                                0 <= gi2 < self.groups.vals_spec().len()
-                                    && 0 <= di2 < (#[trigger] self.groups.vals_spec()[gi2]).deferred@.len()
+                                0 <= gi2 < self.workload.groups.vals_spec().len()
+                                    && 0 <= di2 < (#[trigger] self.workload.groups.vals_spec()[gi2]).deferred@.len()
                             implies deferred_item_wf(
-                                self.owners.vals_spec(),
-                                self.owners.map_view(),
-                                self.blocks@,
-                                (#[trigger] self.groups.vals_spec()[gi2].deferred@[di2]).1,
+                                self.workload.owners.vals_spec(),
+                                self.workload.owners.map_view(),
+                                self.store.blocks@,
+                                (#[trigger] self.workload.groups.vals_spec()[gi2].deferred@[di2]).1,
                             ) by {
                                 if gi2 == gidx as int {
                                     if di2 < at as int {
@@ -1686,18 +1673,18 @@ impl BufferPool {
                                         assert(new_grp.deferred@[di2] == pre_grp.deferred@[di2 - 1]);
                                     }
                                 } else {
-                                    assert(self.groups.vals_spec()[gi2] == pre_groups[gi2]);
+                                    assert(self.workload.groups.vals_spec()[gi2] == pre_groups[gi2]);
                                 }
                             };
                         };
-                        assert(memories_indices_wf(self.groups.vals_spec(), self.regions@)) by {
-                            assert forall|gi2: int| 0 <= gi2 < self.groups.vals_spec().len() implies
-                                (#[trigger] self.groups.vals_spec()[gi2]).memory < 64
+                        assert(memories_indices_wf(self.workload.groups.vals_spec(), self.topology.regions@)) by {
+                            assert forall|gi2: int| 0 <= gi2 < self.workload.groups.vals_spec().len() implies
+                                (#[trigger] self.workload.groups.vals_spec()[gi2]).memory < 64
                             by {
                                 if gi2 == gidx as int {
-                                    assert(self.groups.vals_spec()[gi2].memory == pre_groups[gi2].memory);
+                                    assert(self.workload.groups.vals_spec()[gi2].memory == pre_groups[gi2].memory);
                                 } else {
-                                    assert(self.groups.vals_spec()[gi2] == pre_groups[gi2]);
+                                    assert(self.workload.groups.vals_spec()[gi2] == pre_groups[gi2]);
                                 }
                             };
                         };
@@ -1710,13 +1697,13 @@ impl BufferPool {
         while bi < blocks.len()
             invariant
                 self.inv(),
-                self.ghost_priv@ == start_gp,
-                self.ghost_commit@ == start_gc,
+                self._ghost_priv@ == start_gp,
+                self._ghost_commit@ == start_gc,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= bi <= blocks@.len(),
-                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     + bid_seq_count(blocks@.subrange(0, bi as int), b)
                     == held_at(start_gh, b),
                 forall|b: BlockId| #[trigger] held_at(start_gh, b) >= bid_seq_count(blocks@, b),
@@ -1734,13 +1721,13 @@ impl BufferPool {
                     f_bid_count(blocks@[bi as int]),
                 );
                 lemma_bid_seq_count_suffix_step(blocks@, bi as int);
-                assert(held_at(self.ghost_held@, blocks@[bi as int]) >= 1);
+                assert(held_at(self._ghost_held@, blocks@[bi as int]) >= 1);
             }
             self.reclaim(blocks[bi]);
             proof {
                 assert(blocks@.subrange(0, bi + 1).drop_last() =~= blocks@.subrange(0, bi as int));
                 assert(blocks@.subrange(0, bi + 1).last() == blocks@[bi as int]);
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     + bid_seq_count(blocks@.subrange(0, bi + 1), b)
                     == held_at(start_gh, b)
                 by {
@@ -1759,49 +1746,49 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
-        if self.owners_find(queue.0, owner).is_none() {
+        if self.workload.owners_find(queue.0, owner).is_none() {
             return Err(Cause::Owner);
         }
-        if let Err(c) = self.stamped(queue.0, after) {
+        if let Err(c) = self.workload.stamped(queue.0, after) {
             return Err(c);
         }
         self.orphan(queue.0, owner);
-        let ghost pre_rem_gh = self.ghost_held@;
+        let ghost pre_rem_gh = self._ghost_held@;
         proof {
-            assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) <= held_at(pre_rem_gh, b)
+            assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) <= held_at(pre_rem_gh, b)
             by {
                 assert(block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_rem_gh,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ));
             };
-            assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b) <= held_at(pre_rem_gh, b)
+            assert forall|b: BlockId| #[trigger] held_at(self._ghost_commit@, b) <= held_at(pre_rem_gh, b)
             by {
                 assert(block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_rem_gh,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ));
             };
@@ -1830,37 +1817,37 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
     {
         let mut writes: Vec<BlockId> = Vec::new();
         let mut ci: usize = 0;
-        while ci < self.copies.len()
+        while ci < self.workload.copies.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                0 <= ci <= self.copies.keys_spec().len(),
-            decreases self.copies.keys_spec().len() - ci,
+                0 <= ci <= self.workload.copies.keys_spec().len(),
+            decreases self.workload.copies.keys_spec().len() - ci,
         {
-            if self.copies.key_at(ci).0.0 == client {
-                let list = self.copies.val_at(ci);
+            if self.workload.copies.key_at(ci).0.0 == client {
+                let list = self.workload.copies.val_at(ci);
                 let mut cj: usize = 0;
                 while cj < list.len()
                     invariant
                         self.inv(),
-                        self.ghost_held@ == old(self).ghost_held@,
-                        self.ghost_priv@ == old(self).ghost_priv@,
-                        self.ghost_commit@ == old(self).ghost_commit@,
+                        self._ghost_held@ == old(self)._ghost_held@,
+                        self._ghost_priv@ == old(self)._ghost_priv@,
+                        self._ghost_commit@ == old(self)._ghost_commit@,
                         keeps_outputs(*old(self), *self),
                         0 <= cj <= list@.len(),
                     decreases list@.len() - cj,
@@ -1883,15 +1870,15 @@ impl BufferPool {
         while wi < writes.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.copies == old(self).copies,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
                 0 <= wi <= writes@.len(),
             decreases writes@.len() - wi,
         {
@@ -1913,15 +1900,15 @@ impl BufferPool {
         ensures
             blocks@.len() <= keys@.len(),
             forall|j: int| 0 <= j < blocks@.len() ==> block_seen_map(
-                self.cache.map_view(),
-                self.sessions.map_view(),
+                self.store.cache.map_view(),
+                self.topology.sessions.map_view(),
                 #[trigger] blocks@[j],
                 client,
             ),
             forall|j: int| 0 <= j < blocks@.len() ==> {
-                &&& (blocks@[j] as int) < self.blocks@.len()
-                &&& self.blocks@[blocks@[j] as int].is_some()
-                &&& seq_sum(self.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+                &&& (blocks@[j] as int) < self.store.blocks@.len()
+                &&& self.store.blocks@[blocks@[j] as int].is_some()
+                &&& seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
             },
     {
         let mut blocks: Vec<BlockId> = Vec::new();
@@ -1932,15 +1919,15 @@ impl BufferPool {
                 0 <= ki <= keys@.len(),
                 blocks@.len() == ki,
                 forall|j: int| 0 <= j < blocks@.len() ==> block_seen_map(
-                    self.cache.map_view(),
-                    self.sessions.map_view(),
+                    self.store.cache.map_view(),
+                    self.topology.sessions.map_view(),
                     #[trigger] blocks@[j],
                     client,
                 ),
                 forall|j: int| 0 <= j < blocks@.len() ==> {
-                    &&& (blocks@[j] as int) < self.blocks@.len()
-                    &&& self.blocks@[blocks@[j] as int].is_some()
-                    &&& seq_sum(self.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+                    &&& (blocks@[j] as int) < self.store.blocks@.len()
+                    &&& self.store.blocks@[blocks@[j] as int].is_some()
+                    &&& seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
                 },
             decreases keys@.len() - ki,
         {
@@ -1984,10 +1971,10 @@ impl BufferPool {
                 0 <= hi <= keys@.len(),
             decreases keys@.len() - hi,
         {
-            let ok = match self.cache_get(&keys[hi]) {
+            let ok = match self.store.cache_get(&keys[hi]) {
                 Some(entry) => match entry.host {
                     Some((hid, maker, _)) => {
-                        self.visible(maker, client) && self.loadable(client, group, class, hid)
+                        self.topology.visible(maker, client) && self.loadable(client, group, class, hid)
                     }
                     None => false,
                 },
@@ -2006,55 +1993,55 @@ impl BufferPool {
         requires
             old(self).inv(),
             forall|j: int| 0 <= j < blocks@.len() ==> {
-                &&& (blocks@[j] as int) < old(self).blocks@.len()
-                &&& old(self).blocks@[blocks@[j] as int].is_some()
-                &&& seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+                &&& (blocks@[j] as int) < old(self).store.blocks@.len()
+                &&& old(self).store.blocks@[blocks@[j] as int].is_some()
+                &&& seq_sum(old(self).store.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
             },
         ensures
             final(self).inv(),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).sessions == old(self).sessions,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).blocks@.len() == old(self).blocks@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|j: int| 0 <= j < blocks@.len() ==> {
-                &&& (blocks@[j] as int) < final(self).blocks@.len()
-                &&& final(self).blocks@[blocks@[j] as int].is_some()
-                &&& seq_sum(final(self).cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+                &&& (blocks@[j] as int) < final(self).store.blocks@.len()
+                &&& final(self).store.blocks@[blocks@[j] as int].is_some()
+                &&& seq_sum(final(self).store.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
             },
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
-                == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
+                == held_at(old(self)._ghost_held@, b) + bid_seq_count(blocks@, b),
     {
-        let ghost start_gh = self.ghost_held@;
+        let ghost start_gh = self._ghost_held@;
         let mut stated: Vec<Vec<Page>> = Vec::with_capacity(blocks.len());
         let mut bi: usize = 0;
         while bi < blocks.len()
             invariant
                 self.inv(),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.sessions == old(self).sessions,
-                self.imported_sources == old(self).imported_sources,
-                self.blocks@.len() == old(self).blocks@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                self.store.blocks@.len() == old(self).store.blocks@.len(),
                 forall|j: int| 0 <= j < blocks@.len() ==> {
-                    &&& (blocks@[j] as int) < self.blocks@.len()
-                    &&& self.blocks@[blocks@[j] as int].is_some()
-                    &&& seq_sum(self.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
+                    &&& (blocks@[j] as int) < self.store.blocks@.len()
+                    &&& self.store.blocks@[blocks@[j] as int].is_some()
+                    &&& seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
                 },
                 0 <= bi <= blocks@.len(),
-                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     == held_at(start_gh, b) + bid_seq_count(blocks@.subrange(0, bi as int), b),
             decreases blocks@.len() - bi,
         {
@@ -2064,7 +2051,7 @@ impl BufferPool {
             proof {
                 assert(blocks@.subrange(0, bi + 1).drop_last() =~= blocks@.subrange(0, bi as int));
                 assert(blocks@.subrange(0, bi + 1).last() == blocks@[bi as int]);
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     == held_at(start_gh, b) + bid_seq_count(blocks@.subrange(0, bi + 1), b)
                 by {
                     lemma_seq_sum_push(blocks@.subrange(0, bi as int), bid, f_bid_count(b));
@@ -2411,19 +2398,19 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         let client = queue.0;
-        let group = match self.settled(client, owner) {
-            Ok(idx) => self.owners.val_at(idx).group,
+        let group = match self.workload.settled(client, owner) {
+            Ok(idx) => self.workload.owners.val_at(idx).group,
             Err(c) => return Err(c),
         };
-        if let Err(c) = self.class(client, class) {
+        if let Err(c) = self.topology.class(client, class) {
             return Err(c);
         }
         let blocks = self.pin_collect_blocks(queue, client, group, class, keys);
@@ -2435,64 +2422,64 @@ impl BufferPool {
         let host = self.pin_count_host(client, group, class, keys, blocks.len());
         let stated = self.pin_retain_blocks(&blocks);
 
-        if let Some(oidx) = self.owners_find(client, owner) {
+        if let Some(oidx) = self.workload.owners_find(client, owner) {
             proof {
-                self.owners.lemma_map_view_at(oidx as int);
+                self.workload.owners.lemma_map_view_at(oidx as int);
             }
-            let ghost pre_owners = self.owners.vals_spec();
-            let ghost pre_owners_map = self.owners.map_view();
+            let ghost pre_owners = self.workload.owners.vals_spec();
+            let ghost pre_owners_map = self.workload.owners.map_view();
             let ghost pre_owner = pre_owners[oidx as int];
             let ghost pre_tbl = pre_owner.tables@[class as int]@;
-            let ghost pre_gh = self.ghost_held@;
+            let ghost pre_gh = self._ghost_held@;
             let mut found = Owner {
                 group,
                 slot: 0,
                 tables: Vec::new(),
                 moving: false,
             };
-            self.owners.swap_val(oidx, &mut found);
+            self.workload.owners.swap_val(oidx, &mut found);
             if (class as usize) < found.tables.len() {
                 Self::pin_insert_table_entries(
                     &mut found.tables[class as usize],
                     &blocks,
                     at,
-                    Ghost(self.blocks@),
+                    Ghost(self.store.blocks@),
                 );
             }
             let ghost new_owner = found;
-            self.owners.swap_val(oidx, &mut found);
+            self.workload.owners.swap_val(oidx, &mut found);
             proof {
-                self.owners.lemma_map_view_at(oidx as int);
-                assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+                self.workload.owners.lemma_map_view_at(oidx as int);
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
                 assert(pre_owners_map[(client, owner)] == pre_owner);
                 assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
-                assert(owner_tables_wf(self.owners.map_view())) by {
+                assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+                assert(owner_tables_wf(self.workload.owners.map_view())) by {
                     assert forall|ok: (ClientId, OwnerId), c: int|
-                        self.owners.map_view().dom().contains(ok)
-                            && 0 <= c < (#[trigger] self.owners.map_view()[ok].tables@).len()
-                    implies table_sorted((#[trigger] self.owners.map_view()[ok].tables@[c])@) by {
+                        self.workload.owners.map_view().dom().contains(ok)
+                            && 0 <= c < (#[trigger] self.workload.owners.map_view()[ok].tables@).len()
+                    implies table_sorted((#[trigger] self.workload.owners.map_view()[ok].tables@[c])@) by {
                         if ok != (client, owner) {
-                            assert(self.owners.map_view()[ok] == pre_owners_map[ok]);
+                            assert(self.workload.owners.map_view()[ok] == pre_owners_map[ok]);
                         }
                     };
                 };
-                self.ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| bid_seq_count(blocks@, b)));
+                self._ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| bid_seq_count(blocks@, b)));
                 Self::lemma_pin_attach_refs(
-                    self.blocks@,
-                    self.cache.vals_spec(),
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     oidx as int,
                     class as int,
                     pre_owner,
@@ -2500,49 +2487,49 @@ impl BufferPool {
                     blocks@,
                 );
                 assert(deferred_commits_wf(
-                    self.groups.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.blocks@,
+                    self.workload.groups.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.blocks@,
                 )) by {
                     assert forall|gi: int, di: int|
-                        0 <= gi < self.groups.vals_spec().len()
-                            && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                        0 <= gi < self.workload.groups.vals_spec().len()
+                            && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                     implies deferred_item_wf(
-                        self.owners.vals_spec(),
-                        self.owners.map_view(),
-                        self.blocks@,
-                        (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
+                        self.workload.owners.vals_spec(),
+                        self.workload.owners.map_view(),
+                        self.store.blocks@,
+                        (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
                     ) by {
-                        let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                        assert(deferred_item_wf(pre_owners, pre_owners_map, self.blocks@, d));
+                        let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                        assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                     };
                 };
-                assert(slot_copies_wf(self.copies.map_view(), self.owners.map_view())) by {
+                assert(slot_copies_wf(self.workload.copies.map_view(), self.workload.owners.map_view())) by {
                     assert forall|task: (QueueId, RequestId), ci: int|
-                        self.copies.dom_spec().contains(task)
-                            && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
+                        self.workload.copies.dom_spec().contains(task)
+                            && 0 <= ci < (#[trigger] self.workload.copies.map_view()[task])@.len()
                     implies {
-                        let cp = (#[trigger] self.copies.map_view()[task]@[ci]);
+                        let cp = (#[trigger] self.workload.copies.map_view()[task]@[ci]);
                         match cp.to {
                             Target::Slot { owner: ow } => {
                                 &&& !cp.fill
                                 &&& forall|c2: ClientId, o2: OwnerId|
-                                    #![trigger self.owners.map_view()[(c2, o2)]]
-                                    self.owners.dom_spec().contains((c2, o2))
-                                        && self.owners.map_view()[(c2, o2)].slot == cp.write
+                                    #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                    self.workload.owners.dom_spec().contains((c2, o2))
+                                        && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
                                         ==> c2 == task.0.0 && o2 == ow
                             }
                             _ => true,
                         }
                     } by {
-                        let cp = self.copies.map_view()[task]@[ci];
+                        let cp = self.workload.copies.map_view()[task]@[ci];
                         match cp.to {
                             Target::Slot { owner: ow } => {
                                 assert forall|c2: ClientId, o2: OwnerId|
-                                    #![trigger self.owners.map_view()[(c2, o2)]]
-                                    self.owners.dom_spec().contains((c2, o2))
-                                        && self.owners.map_view()[(c2, o2)].slot == cp.write
+                                    #![trigger self.workload.owners.map_view()[(c2, o2)]]
+                                    self.workload.owners.dom_spec().contains((c2, o2))
+                                        && self.workload.owners.map_view()[(c2, o2)].slot == cp.write
                                 implies c2 == task.0.0 && o2 == ow by {
                                     assert(pre_owners_map[(c2, o2)].slot == cp.write);
                                 };
@@ -2551,40 +2538,40 @@ impl BufferPool {
                         }
                     };
                 };
-                assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
+                assert(owners_priv_valid_wf(self.workload.owners.vals_spec(), self.store.blocks@)) by {
                     assert forall|oi: int, cls: int, j: int|
-                        0 <= oi < self.owners.vals_spec().len()
-                            && 0 <= cls < (#[trigger] self.owners.vals_spec()[oi]).tables@.len()
-                            && 0 <= j < (#[trigger] self.owners.vals_spec()[oi].tables@[cls])@.len()
-                    implies match (#[trigger] self.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
-                        Held::Private(bid) => (bid as int) < self.blocks@.len()
-                            && self.blocks@[bid as int].is_some()
-                            && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                        0 <= oi < self.workload.owners.vals_spec().len()
+                            && 0 <= cls < (#[trigger] self.workload.owners.vals_spec()[oi]).tables@.len()
+                            && 0 <= j < (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls])@.len()
+                    implies match (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
+                        Held::Private(bid) => (bid as int) < self.store.blocks@.len()
+                            && self.store.blocks@[bid as int].is_some()
+                            && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec(),
                         Held::Shared(_) => true,
                     } by {
                         if oi != oidx as int {
-                            assert(self.owners.vals_spec()[oi] == pre_owners[oi]);
+                            assert(self.workload.owners.vals_spec()[oi] == pre_owners[oi]);
                         } else if cls != class as int {
-                            assert(self.owners.vals_spec()[oi].tables@[cls]@ == pre_owners[oi].tables@[cls]@);
+                            assert(self.workload.owners.vals_spec()[oi].tables@[cls]@ == pre_owners[oi].tables@[cls]@);
                         }
                     };
                 };
                 Self::lemma_pin_attach_visibility(
                     pre_owners_map,
-                    self.owners.map_view(),
-                    self.cache.map_view(),
-                    self.sessions.map_view(),
-                    self.imported_sources.keys_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.blocks@,
-                    self.cache.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.cache.map_view(),
+                    self.topology.sessions.map_view(),
+                    self.handoffs.imported_sources.keys_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
                     pre_gh,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     client,
                     owner,
                     class as int,
@@ -2601,12 +2588,12 @@ impl BufferPool {
         while pi < blocks.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= pi <= blocks@.len(),
             decreases blocks@.len() - pi,
         {
@@ -2632,30 +2619,30 @@ impl BufferPool {
     ) -> (removed: Vec<Held>)
         requires
             old(self).inv(),
-            oidx < old(self).owners.keys_spec().len(),
-            (class as usize) < old(self).owners.vals_spec()[oidx as int].tables@.len(),
+            oidx < old(self).workload.owners.keys_spec().len(),
+            (class as usize) < old(self).workload.owners.vals_spec()[oidx as int].tables@.len(),
             count > 0,
             count <= u32::MAX - at,
         ensures
             final(self).inv(),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
-                == held_at(old(self).ghost_held@, b)
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
+                == held_at(old(self)._ghost_held@, b)
                     + seq_sum(removed@, |h: Held| if h.block_id_spec() == b { 1nat } else { 0nat }),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
     {
         let end = at + count;
-        let ghost pre_owners = self.owners.vals_spec();
-        let ghost pre_owners_map = self.owners.map_view();
+        let ghost pre_owners = self.workload.owners.vals_spec();
+        let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_owner = pre_owners[oidx as int];
         let ghost pre_tbl = pre_owner.tables@[class as int]@;
-        let ghost pre_gh = self.ghost_held@;
+        let ghost pre_gh = self._ghost_held@;
         let mut removed: Vec<Held> = Vec::with_capacity(count as usize);
         let mut found = Owner {
             group: GroupId(0),
@@ -2663,7 +2650,7 @@ impl BufferPool {
             tables: Vec::new(),
             moving: false,
         };
-        self.owners.swap_val(oidx, &mut found);
+        self.workload.owners.swap_val(oidx, &mut found);
         if (class as usize) < found.tables.len() {
             let mut pos = at;
             while pos < end
@@ -2692,9 +2679,9 @@ impl BufferPool {
                             == if at <= p && p < pos { None } else { table_lookup_spec(pre_tbl, p) },
                     forall|k: int|
                         0 <= k < found.tables@[class as int]@.len() ==> match (#[trigger] found.tables@[class as int]@[k]).1 {
-                            Held::Private(bid) => (bid as int) < self.blocks@.len()
-                                && self.blocks@[bid as int].is_some()
-                                && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                            Held::Private(bid) => (bid as int) < self.store.blocks@.len()
+                                && self.store.blocks@[bid as int].is_some()
+                                && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec(),
                             Held::Shared(_) => true,
                         },
                 decreases end - pos,
@@ -2737,9 +2724,9 @@ impl BufferPool {
                     assert forall|k: int|
                         0 <= k < found.tables@[class as int]@.len()
                     implies match (#[trigger] found.tables@[class as int]@[k]).1 {
-                        Held::Private(bid) => (bid as int) < self.blocks@.len()
-                            && self.blocks@[bid as int].is_some()
-                            && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                        Held::Private(bid) => (bid as int) < self.store.blocks@.len()
+                            && self.store.blocks@[bid as int].is_some()
+                            && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec(),
                         Held::Shared(_) => true,
                     } by {
                         let cur_t = found.tables@[class as int]@;
@@ -2763,14 +2750,14 @@ impl BufferPool {
             }
         }
         let ghost new_owner = found;
-        self.owners.swap_val(oidx, &mut found);
+        self.workload.owners.swap_val(oidx, &mut found);
         proof {
             // Releasing positions only removes pins (P5).
-            let okey = self.owners.keys_spec()[oidx as int];
+            let okey = self.workload.owners.keys_spec()[oidx as int];
             let (client, owner) = okey;
-            old(self).owners.lemma_map_view_at(oidx as int);
+            old(self).workload.owners.lemma_map_view_at(oidx as int);
             assert(pre_owners_map[okey] == pre_owner);
-            assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
             assert forall|b: BlockId| #[trigger] owner_shared_refs(new_owner, b) > 0
                 implies owner_shared_refs(pre_owners_map[okey], b) > 0
             by {
@@ -2788,48 +2775,48 @@ impl BufferPool {
             };
             lemma_pins_visible_owner_same(
                 pre_owners_map,
-                self.cache.map_view(),
-                self.sessions.map_view(),
+                self.store.cache.map_view(),
+                self.topology.sessions.map_view(),
                 okey,
                 new_owner,
             );
             lemma_imported_sources_owner_same(
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.store.blocks@,
                 pre_owners_map,
-                self.sessions.map_view(),
+                self.topology.sessions.map_view(),
                 okey,
                 new_owner,
             );
-            self.ghost_held = Ghost(held_map_add(
+            self._ghost_held = Ghost(held_map_add(
                 pre_gh,
                 |b: BlockId| seq_sum(removed@, |h: Held| if h.block_id_spec() == b { 1nat } else { 0nat }),
             ));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
-                    self.blocks@,
+                    self.store.blocks@,
                     pre_gh,
-                    self.cache.vals_spec(),
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
                 assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
@@ -2839,21 +2826,21 @@ impl BufferPool {
                     new_owner.tables@[class as int],
                     f_owner_table_refs(b),
                 );
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+                assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_refs(b));
             };
             assert forall|b: BlockId|
-                seq_sum(self.owners.vals_spec(), f_owner_slot_refs(b))
+                seq_sum(self.workload.owners.vals_spec(), f_owner_slot_refs(b))
                     == seq_sum(pre_owners, f_owner_slot_refs(b))
-                && seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b))
+                && seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b))
                     + seq_sum(removed@, |h: Held| match h { Held::Private(id) if id == b => 1nat, _ => 0nat })
                     == seq_sum(pre_owners, f_owner_priv_refs(b))
-                && seq_sum(self.owners.vals_spec(), f_owner_shared_refs(b))
+                && seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(b))
                     + seq_sum(removed@, |h: Held| match h { Held::Shared(id) if id == b => 1nat, _ => 0nat })
                     == seq_sum(pre_owners, f_owner_shared_refs(b))
             by {
                 assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+                assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_slot_refs(b));
                 lemma_seq_sum_update(
                     pre_owner.tables@,
@@ -2871,76 +2858,76 @@ impl BufferPool {
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_shared_refs(b));
             };
             assert(roles_ok_fields(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             )) by {
                 assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ) by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
+                        self.store.cache.vals_spec(),
                         pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
             };
             assert(deferred_commits_wf(
-                self.groups.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.blocks@,
+                self.workload.groups.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.store.blocks@,
             )) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
                 assert(pre_owners_map[(client, owner)] == pre_owner) by {
-                    old(self).owners.lemma_map_view_at(oidx as int);
+                    old(self).workload.owners.lemma_map_view_at(oidx as int);
                 };
                 assert forall|gi: int, di: int|
-                    0 <= gi < self.groups.vals_spec().len()
-                        && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                 implies deferred_item_wf(
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.blocks@,
-                    (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.blocks@,
+                    (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
                 ) by {
-                    let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.blocks@, d));
+                    let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                     match d {
                         Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
-                            if seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                            if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                                 assert(block_roles_ok_fields(
-                                    self.cache.vals_spec(),
+                                    self.store.cache.vals_spec(),
                                     pre_owners,
-                                    self.groups.vals_spec(),
-                                    self.holds.vals_spec(),
-                                    self.copies.vals_spec(),
-                                    self.imported_sources.vals_spec(),
+                                    self.workload.groups.vals_spec(),
+                                    self.store.holds.vals_spec(),
+                                    self.workload.copies.vals_spec(),
+                                    self.handoffs.imported_sources.vals_spec(),
                                     pre_gh,
-                                    self.ghost_priv@,
-                                    self.ghost_commit@,
+                                    self._ghost_priv@,
+                                    self._ghost_commit@,
                                     b2,
                                 ));
                                 assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) == 1);
@@ -2983,57 +2970,57 @@ impl BufferPool {
                 };
             };
             lemma_slot_copies_wf_same_slot(
-                self.copies.map_view(),
+                self.workload.copies.map_view(),
                 pre_owners_map,
-                self.owners.map_view(),
+                self.workload.owners.map_view(),
                 okey,
                 new_owner,
             );
-            assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
+            assert(owners_priv_valid_wf(self.workload.owners.vals_spec(), self.store.blocks@)) by {
                 assert forall|oi: int, cls: int, j: int|
-                    0 <= oi < self.owners.vals_spec().len()
-                        && 0 <= cls < (#[trigger] self.owners.vals_spec()[oi]).tables@.len()
-                        && 0 <= j < (#[trigger] self.owners.vals_spec()[oi].tables@[cls])@.len()
-                implies match (#[trigger] self.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
-                    Held::Private(bid) => (bid as int) < self.blocks@.len()
-                        && self.blocks@[bid as int].is_some()
-                        && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
+                    0 <= oi < self.workload.owners.vals_spec().len()
+                        && 0 <= cls < (#[trigger] self.workload.owners.vals_spec()[oi]).tables@.len()
+                        && 0 <= j < (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls])@.len()
+                implies match (#[trigger] self.workload.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
+                    Held::Private(bid) => (bid as int) < self.store.blocks@.len()
+                        && self.store.blocks@[bid as int].is_some()
+                        && self.store.blocks@[bid as int].unwrap().valid.nonempty_spec(),
                     Held::Shared(_) => true,
                 } by {
                     if oi != oidx as int {
-                        assert(self.owners.vals_spec()[oi] == pre_owners[oi]);
+                        assert(self.workload.owners.vals_spec()[oi] == pre_owners[oi]);
                     } else if cls != class as int {
-                        assert(self.owners.vals_spec()[oi].tables@[cls]@ == pre_owners[oi].tables@[cls]@);
+                        assert(self.workload.owners.vals_spec()[oi].tables@[cls]@ == pre_owners[oi].tables@[cls]@);
                     }
                 };
             };
-            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(pre_gh, b)
+            assert forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(pre_gh, b)
             by {
                 assert(block_roles_ok_fields(
-                    self.cache.vals_spec(),
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
                     b,
                 ));
             };
-            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(pre_gh, b)
+            assert forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(pre_gh, b)
             by {
                 assert(block_roles_ok_fields(
-                    self.cache.vals_spec(),
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
                     b,
                 ));
             };
@@ -3055,36 +3042,36 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         let client = queue.0;
-        if let Err(c) = self.settled(client, owner) {
+        if let Err(c) = self.workload.settled(client, owner) {
             return Err(c);
         }
-        if let Err(c) = self.class(client, class) {
+        if let Err(c) = self.topology.class(client, class) {
             return Err(c);
         }
-        if let Err(c) = self.stamped(client, after) {
+        if let Err(c) = self.workload.stamped(client, after) {
             return Err(c);
         }
         if count == 0 || count > u32::MAX - at {
             return Err(Cause::Position);
         }
         let end = at + count;
-        let oidx = match self.owners_find(client, owner) {
+        let oidx = match self.workload.owners_find(client, owner) {
             Some(i) => i,
             None => return Err(Cause::Owner),
         };
-        if (class as usize) >= self.owners.val_at(oidx).tables.len() {
+        if (class as usize) >= self.workload.owners.val_at(oidx).tables.len() {
             return Err(Cause::Position);
         }
         if table_count_in_range(
-            self.owners.val_at(oidx).tables[class as usize].as_slice(),
+            self.workload.owners.val_at(oidx).tables[class as usize].as_slice(),
             at,
             end,
         ) != count
@@ -3092,7 +3079,7 @@ impl BufferPool {
             return Err(Cause::Position);
         }
 
-        let ghost pre_gh = self.ghost_held@;
+        let ghost pre_gh = self._ghost_held@;
         let removed = self.owner_table_remove_range(oidx, class, at, count);
 
         let mut blocks: Vec<BlockId> = Vec::with_capacity(removed.len());
@@ -3100,17 +3087,17 @@ impl BufferPool {
         while i < removed.len()
             invariant
                 self.inv(),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     == held_at(pre_gh, b)
                         + seq_sum(removed@, |h: Held| if h.block_id_spec() == b { 1nat } else { 0nat }),
-                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(pre_gh, b),
-                forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(pre_gh, b),
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(pre_gh, b),
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(pre_gh, b),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
                 0 <= i <= removed@.len(),
                 forall|b: BlockId|
                     bid_seq_count(blocks@, b)

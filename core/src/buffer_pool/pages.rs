@@ -397,7 +397,64 @@ fn last_position(table: &Vec<(u32, Held)>) -> Option<u32> {
     }
 }
 
-impl BufferPool {
+/// Arena ledgers, dirty-retirement set, in-flight page placements, place ownership index, and
+/// dual-arena publish retry map owned by [`BufferPool`].
+pub(crate) struct Paging {
+    /// Per ledger identity `(owner_queue, tag)`, the ledger of its arenas and allocator questions.
+    pub(crate) ledgers: DenseMap<LedgerId, arena::Arenas>,
+    /// Ledgers that recorded a retirement since the last [`BufferPool::return_due`] flush (`S9-006`).
+    pub(crate) dirty_ledgers: DenseMap<LedgerId, ()>,
+    /// The page sets asked of a ledger and not yet placed or short, by number.
+    pub(crate) placing: DenseMap<u64, Placing>,
+    /// The paged block that holds each place `(arena, offset)` placed for it.
+    pub(crate) places: DenseMap<(u32, u64), u64>,
+    /// The number of the next page set.
+    pub(crate) next_set: usize,
+    /// Transient retry map for committed blocks whose publish relocation to `arena_ro` found no
+    /// room and waits for `arena_ro` to grow or free pages, keyed by `(block, page_index, arena)`
+    /// for O(1) lookup, update, deduplication, and removal.
+    pub(crate) unpublished: DenseMap<UnpublishedKey, UnpublishedItem>,
+}
+
+impl Paging {
+    /// Structural invariant of arena ledgers, dirty-ledger set, placements, places, and
+    /// unpublished publish retries.
+    pub(crate) open spec fn wf(&self) -> bool {
+        &&& self.ledgers.wf()
+        &&& forall|q: LedgerId|
+            #[trigger] self.ledgers.dom_spec().contains(q) ==> self.ledgers.map_view()[q].wf()
+        &&& super::dirty_ledgers_wf(self.dirty_ledgers)
+        &&& self.placing.wf()
+        &&& self.places.wf()
+        &&& self.unpublished.wf()
+    }
+
+    pub(crate) fn new() -> (res: Self)
+        ensures
+            res.wf(),
+            res.ledgers.dom_spec() =~= Set::empty(),
+            res.dirty_ledgers.dom_spec() =~= Set::empty(),
+            res.placing.dom_spec() =~= Set::empty(),
+            res.placing.keys_spec() =~= Seq::empty(),
+            res.placing.vals_spec() =~= Seq::empty(),
+            res.places.dom_spec() =~= Set::empty(),
+            res.next_set == 0,
+            res.unpublished.dom_spec() =~= Set::empty(),
+    {
+        let res = Self {
+            ledgers: DenseMap::new(),
+            dirty_ledgers: DenseMap::new(),
+            placing: DenseMap::new(),
+            places: DenseMap::new(),
+            next_set: 0,
+            unpublished: DenseMap::new(),
+        };
+        proof {
+            reveal(super::dirty_ledgers_wf);
+        }
+        res
+    }
+
     /// The ledger named `ledger`, if it exists.
     pub(crate) fn ledger_find(&self, ledger: LedgerId) -> (res: Option<usize>)
         requires
@@ -411,19 +468,120 @@ impl BufferPool {
         self.ledgers.find(&ledger)
     }
 
+
+    /// Runs `input` on ledger `queue`, updates `dirty_ledgers`, and returns its drained outputs
+    /// together with the ledger's lessee and first arena (preserving `self.wf()`).
+    pub(crate) fn take_ledger_outputs(
+        &mut self,
+        queue: LedgerId,
+        input: arena::Input,
+    ) -> (res: Option<(QueueId, Option<u32>, Vec<arena::Output>)>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).placing == old(self).placing,
+            final(self).places == old(self).places,
+            final(self).next_set == old(self).next_set,
+            final(self).unpublished == old(self).unpublished,
+    {
+        if self.ledger_find(queue).is_none() {
+            return None;
+        }
+        let mut ledger = match self.ledgers.remove(&queue) {
+            Some(l) => l,
+            None => return None,
+        };
+        let ghost taken = ledger;
+        proof {
+            assert(old(self).ledgers.dom_spec().contains(queue));
+            assert(taken == old(self).ledgers.map_view()[queue]);
+        }
+        let may_retire = match &input {
+            arena::Input::Release { .. } | arena::Input::Finished(_) => true,
+            _ => false,
+        };
+        ledger.take(input);
+        let has_ret = ledger.has_retirements();
+        let outputs = ledger.drain();
+        let lessee = ledger.lessee();
+        let first_arena = ledger.first_arena();
+        let _ = self.ledgers.insert(queue, ledger);
+        proof {
+            reveal(super::dirty_ledgers_wf);
+        }
+        if may_retire && has_ret {
+            let _ = self.dirty_ledgers.insert(queue, ());
+        } else if !has_ret {
+            let _ = self.dirty_ledgers.remove(&queue);
+        }
+        proof {
+            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                if q != queue {
+                    assert(old(self).ledgers.dom_spec().contains(q));
+                }
+            };
+        }
+        Some((lessee, first_arena, outputs))
+    }
+
+    /// Flushes due retirements on ledger `queue` without advancing `completed` words and returns
+    /// its drained outputs together with its lessee and first arena (`S9-006`).
+    pub(crate) fn flush_ledger_outputs(
+        &mut self,
+        queue: LedgerId,
+    ) -> (res: Option<(QueueId, Option<u32>, Vec<arena::Output>)>)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).placing == old(self).placing,
+            final(self).places == old(self).places,
+            final(self).next_set == old(self).next_set,
+            final(self).unpublished == old(self).unpublished,
+    {
+        if self.ledger_find(queue).is_none() {
+            return None;
+        }
+        let mut ledger = match self.ledgers.remove(&queue) {
+            Some(l) => l,
+            None => return None,
+        };
+        let ghost taken = ledger;
+        proof {
+            assert(old(self).ledgers.dom_spec().contains(queue));
+            assert(taken == old(self).ledgers.map_view()[queue]);
+        }
+        ledger.flush_retired();
+        let outputs = ledger.drain();
+        let lessee = ledger.lessee();
+        let first_arena = ledger.first_arena();
+        let _ = self.ledgers.insert(queue, ledger);
+        proof {
+            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+                if q != queue {
+                    assert(old(self).ledgers.dom_spec().contains(q));
+                }
+            };
+        }
+        Some((lessee, first_arena, outputs))
+    }
+}
+
+impl BufferPool {
     /// Whether `region` is the immutable (`ro`, index 1) partner of any open dual-arena group.
     fn is_immutable_arena(&self, region: u8) -> bool
         requires
             self.inv(),
     {
         let mut g: usize = 0;
-        while g < self.groups.len()
+        while g < self.workload.groups.len()
             invariant
                 self.inv(),
                 0 <= g,
-            decreases self.groups.keys_spec().len() - g,
+            decreases self.workload.groups.keys_spec().len() - g,
         {
-            let group = self.groups.val_at(g);
+            let group = self.workload.groups.val_at(g);
             let mut c: usize = 0;
             while c < group.regions.len()
                 invariant
@@ -472,268 +630,268 @@ impl BufferPool {
     /// rank's part, shared by every rank of the group).
     pub(crate) fn arena_bytes(&self, region: u8) -> u64 {
         let r = region as usize;
-        if r < self.regions.len() {
-            super::util::sat_mul_u64(self.regions[r].units() as u64, self.regions[r].part_bytes)
+        if r < self.topology.regions.len() {
+            super::util::sat_mul_u64(self.topology.regions[r].units() as u64, self.topology.regions[r].part_bytes)
         } else {
             0
         }
     }
 
-    /// Removes page set `set` from `self.placing`, transferring its block references into `ghost_held`.
+    /// Removes page set `set` from `self.paging.placing`, transferring its block references into `ghost_held`.
     pub(crate) fn placing_remove(&mut self, set: u64) -> (res: Option<Placing>)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
             match res {
-                Some(p) => forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
-                    == held_at(old(self).ghost_held@, b) + placing_refs(p, b),
-                None => final(self).ghost_held@ == old(self).ghost_held@,
+                Some(p) => forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + placing_refs(p, b),
+                None => final(self)._ghost_held@ == old(self)._ghost_held@,
             },
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        let ghost pre_placing = self.placing.vals_spec();
-        let ghost pre_gh = self.ghost_held@;
-        let res = self.placing.remove(&set);
+        let ghost pre_placing = self.paging.placing.vals_spec();
+        let ghost pre_gh = self._ghost_held@;
+        let res = self.paging.placing.remove(&set);
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
             if res.is_some() {
                 let p = res.unwrap();
                 let idx = choose|idx: int|
                     0 <= idx < pre_placing.len()
-                    && old(self).placing.keys_spec()[idx] == set
+                    && old(self).paging.placing.keys_spec()[idx] == set
                     && pre_placing[idx] == p
-                    && self.placing.vals_spec() =~= if idx == pre_placing.len() - 1 {
+                    && self.paging.placing.vals_spec() =~= if idx == pre_placing.len() - 1 {
                         pre_placing.drop_last()
                     } else {
                         pre_placing.update(idx, pre_placing.last()).drop_last()
                     };
-                self.ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| placing_refs(p, b)));
+                self._ghost_held = Ghost(held_map_add(pre_gh, |b: BlockId| placing_refs(p, b)));
                 assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                    self.blocks@,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.blocks@,
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ) by {
                     assert(block_refs_ok_fields(
-                        self.blocks@,
+                        self.store.blocks@,
                         pre_gh,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
                         pre_placing,
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         b,
                     ));
                     lemma_seq_sum_swap_remove(pre_placing, idx, f_placing_refs(b));
                 };
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) <= held_at(self.ghost_held@, b)
-                    && held_at(self.ghost_commit@, b) <= held_at(self.ghost_held@, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) <= held_at(self._ghost_held@, b)
+                    && held_at(self._ghost_commit@, b) <= held_at(self._ghost_held@, b)
                 by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
                 lemma_roles_ok_ghost_held_monotone(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                 );
             }
         }
         res
     }
 
-    /// Inserts a fresh page set `set` into `self.placing` (key not present), consuming its block
+    /// Inserts a fresh page set `set` into `self.paging.placing` (key not present), consuming its block
     /// references from `ghost_held` without modifying any other table or `blocks`.
     fn placing_insert_fresh(&mut self, set: u64, placing: Placing)
         requires
             old(self).inv(),
-            !old(self).placing.dom_spec().contains(set),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_held@, b) >= placing_refs(placing, b),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) + placing_refs(placing, b)
-                <= held_at(old(self).ghost_held@, b),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) + placing_refs(placing, b)
-                <= held_at(old(self).ghost_held@, b),
+            !old(self).paging.placing.dom_spec().contains(set),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_held@, b) >= placing_refs(placing, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) + placing_refs(placing, b)
+                <= held_at(old(self)._ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) + placing_refs(placing, b)
+                <= held_at(old(self)._ghost_held@, b),
         ensures
             final(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b) + placing_refs(placing, b)
-                == held_at(old(self).ghost_held@, b),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) + placing_refs(placing, b)
+                == held_at(old(self)._ghost_held@, b),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).classes == old(self).classes,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        let ghost pre_placing = self.placing.vals_spec();
-        let ghost pre_gh = self.ghost_held@;
+        let ghost pre_placing = self.paging.placing.vals_spec();
+        let ghost pre_gh = self._ghost_held@;
         let ghost ins_p = placing;
-        let _ = self.placing.insert(set, placing);
+        let _ = self.paging.placing.insert(set, placing);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
-            self.ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| placing_refs(ins_p, b)));
+            self._ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| placing_refs(ins_p, b)));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
-                    self.blocks@,
+                    self.store.blocks@,
                     pre_gh,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
                     pre_placing,
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
                 lemma_seq_sum_push(pre_placing, ins_p, f_placing_refs(b));
             };
             lemma_roles_ok_ghost_held_monotone(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 pre_gh,
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             );
         }
     }
 
-    /// Inserts page set `set` into `self.placing`, reclaiming any displaced prior entry's blocks
+    /// Inserts page set `set` into `self.paging.placing`, reclaiming any displaced prior entry's blocks
     /// so `set` wraparound never leaks references.
     fn placing_insert(&mut self, set: u64, placing: Placing)
         requires
             old(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_held@, b) >= placing_refs(placing, b),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) + placing_refs(placing, b)
-                <= held_at(old(self).ghost_held@, b),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) + placing_refs(placing, b)
-                <= held_at(old(self).ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_held@, b) >= placing_refs(placing, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) + placing_refs(placing, b)
+                <= held_at(old(self)._ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) + placing_refs(placing, b)
+                <= held_at(old(self)._ghost_held@, b),
         ensures
             final(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b) + placing_refs(placing, b)
-                == held_at(old(self).ghost_held@, b),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) + placing_refs(placing, b)
+                == held_at(old(self)._ghost_held@, b),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-            final(self).copies == old(self).copies,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
     {
-        let ghost pre_placing = self.placing.vals_spec();
-        let ghost pre_gh = self.ghost_held@;
-        let ghost pre_gp = self.ghost_priv@;
-        let ghost pre_gc = self.ghost_commit@;
+        let ghost pre_placing = self.paging.placing.vals_spec();
+        let ghost pre_gh = self._ghost_held@;
+        let ghost pre_gp = self._ghost_priv@;
+        let ghost pre_gc = self._ghost_commit@;
         let ghost ins_p = placing;
-        let prev = self.placing.insert(set, placing);
+        let prev = self.paging.placing.insert(set, placing);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
         }
         match prev {
             None => {
                 proof {
-                    self.ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| placing_refs(ins_p, b)));
+                    self._ghost_held = Ghost(held_map_sub(pre_gh, |b: BlockId| placing_refs(ins_p, b)));
                     assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.blocks@,
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         b,
                     ) by {
                         assert(block_refs_ok_fields(
-                            self.blocks@,
+                            self.store.blocks@,
                             pre_gh,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
                             pre_placing,
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             b,
                         ));
                         lemma_seq_sum_push(pre_placing, ins_p, f_placing_refs(b));
                     };
                     lemma_roles_ok_ghost_held_monotone(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_held@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                     );
                 }
             }
@@ -741,64 +899,64 @@ impl BufferPool {
                 proof {
                     let idx = choose|idx: int|
                         0 <= idx < pre_placing.len()
-                        && old(self).placing.keys_spec()[idx] == set
+                        && old(self).paging.placing.keys_spec()[idx] == set
                         && pre_placing[idx] == old_p
-                        && self.placing.vals_spec() =~= pre_placing.update(idx, ins_p);
+                        && self.paging.placing.vals_spec() =~= pre_placing.update(idx, ins_p);
                     let sub_gh = held_map_sub(pre_gh, |b: BlockId| placing_refs(ins_p, b));
-                    self.ghost_held = Ghost(held_map_add(sub_gh, |b: BlockId| placing_refs(old_p, b)));
+                    self._ghost_held = Ghost(held_map_add(sub_gh, |b: BlockId| placing_refs(old_p, b)));
                     assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                        self.blocks@,
-                        self.ghost_held@,
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.borrows.vals_spec(),
-                        self.placing.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.blocks@,
+                        self._ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.handoffs.borrows.vals_spec(),
+                        self.paging.placing.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         b,
                     ) by {
                         assert(block_refs_ok_fields(
-                            self.blocks@,
+                            self.store.blocks@,
                             pre_gh,
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.borrows.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.handoffs.borrows.vals_spec(),
                             pre_placing,
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             b,
                         ));
                         lemma_seq_sum_update(pre_placing, idx, ins_p, f_placing_refs(b));
                     };
                     lemma_roles_ok_ghost_held_monotone(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
-                        self.ghost_held@,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_held@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                     );
                 }
-                let ghost after_ins = self.ghost_held@;
+                let ghost after_ins = self._ghost_held@;
                 let mut k: usize = 0;
                 while k < old_p.blocks.len()
                     invariant
                         self.inv(),
                         keeps_outputs(*old(self), *self),
-                        self.now == old(self).now,
-                        self.regions@.len() == old(self).regions@.len(),
-                        self.groups == old(self).groups,
-                        self.copies == old(self).copies,
-                        self.ghost_priv@ == pre_gp,
-                        self.ghost_commit@ == pre_gc,
+                        self.workload.now == old(self).workload.now,
+                        self.topology.regions@.len() == old(self).topology.regions@.len(),
+                        self.workload.groups == old(self).workload.groups,
+                        self.workload.copies == old(self).workload.copies,
+                        self._ghost_priv@ == pre_gp,
+                        self._ghost_commit@ == pre_gc,
                         0 <= k <= old_p.blocks@.len(),
                         forall|b: BlockId| #[trigger] held_at(pre_gh, b) >= placing_refs(ins_p, b),
                         forall|b: BlockId| #[trigger] held_at(pre_gp, b) + placing_refs(ins_p, b)
@@ -807,7 +965,7 @@ impl BufferPool {
                             <= held_at(pre_gh, b),
                         forall|b: BlockId| #[trigger] held_at(after_ins, b) + placing_refs(ins_p, b)
                             == held_at(pre_gh, b) + placing_refs(old_p, b),
-                        forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                             + seq_sum(old_p.blocks@.subrange(0, k as int), f_placing_block_refs(b))
                             == held_at(after_ins, b),
                     decreases old_p.blocks@.len() - k,
@@ -823,14 +981,14 @@ impl BufferPool {
                         );
                         lemma_placing_blocks_suffix_step(old_p.blocks@, k as int);
                         assert(held_at(pre_gh, bid) >= placing_refs(ins_p, bid));
-                        assert(held_at(self.ghost_held@, bid) >= 1);
+                        assert(held_at(self._ghost_held@, bid) >= 1);
                     }
                     self.reclaim(bid);
                     proof {
                         assert(old_p.blocks@.subrange(0, k + 1).drop_last()
                             =~= old_p.blocks@.subrange(0, k as int));
                         assert(old_p.blocks@.subrange(0, k + 1).last() == old_p.blocks@[k as int]);
-                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                             + seq_sum(old_p.blocks@.subrange(0, k + 1), f_placing_block_refs(b))
                             == held_at(after_ins, b)
                         by {
@@ -858,65 +1016,29 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        let effects: Vec<Effect> = Vec::new();
-        if self.ledger_find(queue).is_none() {
-            return effects;
+        match self.paging.take_ledger_outputs(queue, input) {
+            Some((lessee, first_arena, outputs)) => {
+                self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
+            }
+            None => Vec::new(),
         }
-        let mut ledger = match self.ledgers.remove(&queue) {
-            Some(l) => l,
-            None => return effects,
-        };
-        let ghost taken = ledger;
-        proof {
-            assert(old(self).ledgers.dom_spec().contains(queue));
-            assert(taken == old(self).ledgers.map_view()[queue]);
-        }
-        let may_retire = match &input {
-            arena::Input::Release { .. } | arena::Input::Finished(_) => true,
-            _ => false,
-        };
-        ledger.take(input);
-        let has_ret = ledger.has_retirements();
-        let outputs = ledger.drain();
-        // Questions and free places go to the lessee, whose allocator answers; a move goes to the
-        // lessee whose allocator named it (`arena::Move::owner`), whose workers carry it out and
-        // repoint their tables. Answers and ends come back to this ledger by its name.
-        let lessee = ledger.lessee();
-        let first_arena = ledger.first_arena();
-        let _ = self.ledgers.insert(queue, ledger);
-        proof {
-            reveal(super::dirty_ledgers_wf);
-        }
-        if may_retire && has_ret {
-            let _ = self.dirty_ledgers.insert(queue, ());
-        } else if !has_ret {
-            let _ = self.dirty_ledgers.remove(&queue);
-        }
-        proof {
-            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
-                if q != queue {
-                    assert(old(self).ledgers.dom_spec().contains(q));
-                }
-            };
-        }
-        self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
     }
 
     /// Flushes any due retirements on ledger `queue` without advancing its `completed` words or
@@ -926,48 +1048,29 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if self.ledger_find(queue).is_none() {
-            return Vec::new();
+        match self.paging.flush_ledger_outputs(queue) {
+            Some((lessee, first_arena, outputs)) => {
+                self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
+            }
+            None => Vec::new(),
         }
-        let mut ledger = match self.ledgers.remove(&queue) {
-            Some(l) => l,
-            None => return Vec::new(),
-        };
-        let ghost taken = ledger;
-        proof {
-            assert(old(self).ledgers.dom_spec().contains(queue));
-            assert(taken == old(self).ledgers.map_view()[queue]);
-        }
-        ledger.flush_retired();
-        let outputs = ledger.drain();
-        let lessee = ledger.lessee();
-        let first_arena = ledger.first_arena();
-        let _ = self.ledgers.insert(queue, ledger);
-        proof {
-            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
-                if q != queue {
-                    assert(old(self).ledgers.dom_spec().contains(q));
-                }
-            };
-        }
-        self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
     }
 
     /// Translates `outputs` drained from ledger `queue` into backend [`Output`]s (queued via
@@ -983,22 +1086,22 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut effects: Vec<Effect> = Vec::new();
         let tag_arena = self.upcall_arena(queue, lessee, first_arena);
@@ -1006,7 +1109,7 @@ impl BufferPool {
         super::util::vec_reverse(&mut outputs);
         while outputs.len() > 0
             invariant
-                self.sessions.wf(),
+                self.topology.sessions.wf(),
             decreases outputs@.len(),
         {
             let item = match outputs.pop() {
@@ -1033,7 +1136,7 @@ impl BufferPool {
                             // lessee's `Deallocate` so its worker tables retire carried-move
                             // entries before the lessee can reallocate these pages
                             // (`NoStaleCarryReuse`).
-                            if (prev.0 != lessee.0 || prev.1 != lessee.1) && self.sessions_find(prev.0).is_some() {
+                            if (prev.0 != lessee.0 || prev.1 != lessee.1) && self.topology.sessions_find(prev.0).is_some() {
                                 forward.push(Output::Freed { queue: prev, pages });
                             }
                         },
@@ -1091,45 +1194,45 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut rest = outputs;
         super::util::vec_reverse(&mut rest);
         while rest.len() > 0
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.copies == old(self).copies,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.classes == old(self).classes,
-                self.trial == old(self).trial,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
             decreases rest@.len(),
         {
             if let Some(output) = rest.pop() {
-                self.asked.push_back(output);
+                self.outbox.asked.push_back(output);
             }
         }
     }
@@ -1140,21 +1243,21 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            super::regions_units_le(old(self).regions@, final(self).regions@),
-            final(self).groups == old(self).groups,
-            final(self).sessions == old(self).sessions,
-            final(self).imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
-            final(self).copies.dom_spec().subset_of(old(self).copies.dom_spec()),
-            forall|t: (QueueId, RequestId)| #[trigger] final(self).copies.dom_spec().contains(t) ==> (
-                old(self).copies.dom_spec().contains(t)
-                && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            final(self).workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+            forall|t: (QueueId, RequestId)| #[trigger] final(self).workload.copies.dom_spec().contains(t) ==> (
+                old(self).workload.copies.dom_spec().contains(t)
+                && final(self).workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
             ),
     {
         let mut rest = effects;
@@ -1162,21 +1265,21 @@ impl BufferPool {
         while rest.len() > 0
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                super::regions_units_le(old(self).regions@, self.regions@),
-                self.groups == old(self).groups,
-                self.sessions == old(self).sessions,
-                self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
-                self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
-                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
-                    old(self).copies.dom_spec().contains(t)
-                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.workload.groups == old(self).workload.groups,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+                self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
+                    old(self).workload.copies.dom_spec().contains(t)
+                    && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                 ),
             decreases rest@.len(),
         {
@@ -1199,21 +1302,21 @@ impl BufferPool {
                     while ai < arenas.len()
                         invariant
                             self.inv(),
-                            held_eq(self.ghost_held@, old(self).ghost_held@),
-                            held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                            self.ghost_commit@ == old(self).ghost_commit@,
+                            held_eq(self._ghost_held@, old(self)._ghost_held@),
+                            held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                            self._ghost_commit@ == old(self)._ghost_commit@,
                             keeps_outputs(*old(self), *self),
-                            self.now == old(self).now,
-                            self.regions@.len() == old(self).regions@.len(),
-                            super::regions_units_le(old(self).regions@, self.regions@),
-                            self.groups == old(self).groups,
-                            self.sessions == old(self).sessions,
-                            self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-                            self.owners.dom_spec() =~= old(self).owners.dom_spec(),
-                            self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
-                            forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
-                                old(self).copies.dom_spec().contains(t)
-                                && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                            self.workload.now == old(self).workload.now,
+                            self.topology.regions@.len() == old(self).topology.regions@.len(),
+                            super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                            self.workload.groups == old(self).workload.groups,
+                            self.topology.sessions == old(self).topology.sessions,
+                            self.handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+                            self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+                            self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                            forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
+                                old(self).workload.copies.dom_spec().contains(t)
+                                && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                             ),
                             0 <= ai <= arenas@.len(),
                         decreases arenas@.len() - ai,
@@ -1241,18 +1344,18 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            super::regions_units_le(old(self).regions@, final(self).regions@),
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
     {
         let placing = match self.placing_remove(set as u64) {
             Some(p) => p,
@@ -1267,35 +1370,35 @@ impl BufferPool {
                 return;
             }
         };
-        let ghost after_rm = self.ghost_held@;
+        let ghost after_rm = self._ghost_held@;
         proof {
-            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+            assert forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b)
             by {
                 assert(block_roles_ok_fields(
-                    old(self).cache.vals_spec(),
-                    old(self).owners.vals_spec(),
-                    old(self).groups.vals_spec(),
-                    old(self).holds.vals_spec(),
-                    old(self).copies.vals_spec(),
-                    old(self).imported_sources.vals_spec(),
-                    old(self).ghost_held@,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
                     b,
                 ));
             };
-            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+            assert forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b)
             by {
                 assert(block_roles_ok_fields(
-                    old(self).cache.vals_spec(),
-                    old(self).owners.vals_spec(),
-                    old(self).groups.vals_spec(),
-                    old(self).holds.vals_spec(),
-                    old(self).copies.vals_spec(),
-                    old(self).imported_sources.vals_spec(),
-                    old(self).ghost_held@,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
                     b,
                 ));
             };
@@ -1307,22 +1410,22 @@ impl BufferPool {
             invariant
                 self.inv(),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                super::regions_units_le(old(self).regions@, self.regions@),
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 0 <= i <= placing.blocks@.len(),
-                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
-                forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) <= held_at(old(self)._ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) <= held_at(old(self)._ghost_held@, b),
                 forall|b: BlockId| #[trigger] held_at(after_rm, b)
-                    == held_at(old(self).ghost_held@, b) + placing_refs(placing, b),
-                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + placing_refs(placing, b),
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     + seq_sum(placing.blocks@.subrange(0, i as int), f_placing_block_refs(b))
                     == held_at(after_rm, b),
             decreases placing.blocks@.len() - i,
@@ -1341,7 +1444,7 @@ impl BufferPool {
             }
             self.set_block_pages(bid, &own);
             // Only the placement references a block its holder gave up before it was placed.
-            if self.block_refs(bid) > 1 {
+            if self.store.refs(bid) > 1 {
                 stated.push((class, position, own));
             }
             proof {
@@ -1353,14 +1456,14 @@ impl BufferPool {
                     f_placing_block_refs(bid),
                 );
                 lemma_placing_blocks_suffix_step(placing.blocks@, i as int);
-                assert(held_at(self.ghost_held@, bid) >= 1);
+                assert(held_at(self._ghost_held@, bid) >= 1);
             }
             self.reclaim(bid);
             proof {
                 assert(placing.blocks@.subrange(0, i + 1).drop_last()
                     =~= placing.blocks@.subrange(0, i as int));
                 assert(placing.blocks@.subrange(0, i + 1).last() == placing.blocks@[i as int]);
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     + seq_sum(placing.blocks@.subrange(0, i + 1), f_placing_block_refs(b))
                     == held_at(after_rm, b)
                 by {
@@ -1387,9 +1490,9 @@ impl BufferPool {
             }
             Continuation::Task => {
                 // The task starts once the last of its page sets is placed, if it still copies.
-                if self.copies_find(task).is_some() && !self.waits_placing(task) {
+                if self.workload.copies_find(task).is_some() && !self.waits_placing(task) {
                     self.begin_span(task);
-                    self.started.push_back(task);
+                    self.outbox.started.push_back(task);
                 }
             }
         }
@@ -1402,26 +1505,26 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        let trace = match self.traces_get(task) {
+        let trace = match self.handoffs.traces_get(task) {
             Some(t) => t,
             None => return,
         };
         let mut bytes: u64 = 0;
-        if let Some(idx) = self.copies_find(task) {
-            let copies = self.copies.val_at(idx);
+        if let Some(idx) = self.workload.copies_find(task) {
+            let copies = self.workload.copies.val_at(idx);
             let mut i: usize = 0;
             while i < copies.len()
                 invariant
@@ -1437,8 +1540,8 @@ impl BufferPool {
                     decreases places@.len() - k,
                 {
                     let region = places[k].arena as usize;
-                    let ranks = if region < self.regions.len() && self.regions[region].part_bytes > 0 {
-                        self.regions[region].unit_bytes / self.regions[region].part_bytes
+                    let ranks = if region < self.topology.regions.len() && self.topology.regions[region].part_bytes > 0 {
+                        self.topology.regions[region].unit_bytes / self.topology.regions[region].part_bytes
                     } else {
                         1
                     };
@@ -1448,7 +1551,7 @@ impl BufferPool {
                 i = i + 1;
             }
         }
-        self.spans.push_back(super::SpanEvent::Begin { trace, bytes });
+        self.outbox.spans.push_back(super::SpanEvent::Begin { trace, bytes });
     }
 
     /// Whether a page set of task `task` is still to be placed.
@@ -1457,13 +1560,13 @@ impl BufferPool {
             self.inv(),
     {
         let mut i: usize = 0;
-        while i < self.placing.len()
+        while i < self.paging.placing.len()
             invariant
                 self.inv(),
                 0 <= i,
-            decreases self.placing.keys_spec().len() - i,
+            decreases self.paging.placing.keys_spec().len() - i,
         {
-            let placing = self.placing.val_at(i);
+            let placing = self.paging.placing.val_at(i);
             if placing.queue == task.0 && placing.request == task.1 {
                 return true;
             }
@@ -1478,8 +1581,8 @@ impl BufferPool {
             self.inv(),
     {
         let mut to: Vec<Page> = Vec::new();
-        if let Some(idx) = self.copies_find(task) {
-            let copies = self.copies.val_at(idx);
+        if let Some(idx) = self.workload.copies_find(task) {
+            let copies = self.workload.copies.val_at(idx);
             let mut i: usize = 0;
             while i < copies.len()
                 invariant
@@ -1515,20 +1618,20 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).blocks@.len() == old(self).blocks@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).store.blocks@.len() == old(self).store.blocks@.len(),
     {
-        if bid >= self.blocks.len() {
+        if bid >= self.store.blocks.len() {
             return;
         }
         let mut located: Vec<Location> = Vec::with_capacity(pages.len());
@@ -1541,8 +1644,8 @@ impl BufferPool {
             located.push(Location::Page(pages[i]));
             i = i + 1;
         }
-        let ghost pre_blocks = self.blocks@;
-        let mut slot = self.blocks[bid].take();
+        let ghost pre_blocks = self.store.blocks@;
+        let mut slot = self.store.blocks[bid].take();
         if let Some(mut b) = slot {
             if let Some(mut paged) = b.paged {
                 paged.pages = located;
@@ -1550,71 +1653,71 @@ impl BufferPool {
             }
             slot = Some(b);
         }
-        self.blocks.set(bid, slot);
+        self.store.blocks.set(bid, slot);
         proof {
-            super::lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+            super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
                     pre_blocks,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
             };
             lemma_blocks_meta_preserves_roles_inv(
                 pre_blocks,
-                self.blocks@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.groups.vals_spec(),
-                self.copies.vals_spec(),
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.workload.groups.vals_spec(),
+                self.workload.copies.vals_spec(),
             );
             lemma_blocks_meta_preserves_imported_sources(
                 pre_blocks,
-                self.blocks@,
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.owners.map_view(),
-                self.sessions.map_view(),
+                self.store.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
             );
         }
         let mut k: usize = 0;
         while k < pages.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.copies == old(self).copies,
-                self.blocks@.len() == old(self).blocks@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.copies == old(self).workload.copies,
+                self.store.blocks@.len() == old(self).store.blocks@.len(),
                 0 <= k <= pages@.len(),
             decreases pages@.len() - k,
         {
-            let _ = self.places.insert((pages[k].arena, pages[k].offset), bid as u64);
+            let _ = self.paging.places.insert((pages[k].arena, pages[k].offset), bid as u64);
             k = k + 1;
         }
     }
@@ -1632,22 +1735,22 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         if rw_ledger.0.0 == ro_ledger.0.0
             && rw_ledger.0.1 == ro_ledger.0.1
@@ -1655,12 +1758,12 @@ impl BufferPool {
         {
             return;
         }
-        let still_pending = match self.ledger_find(ro_ledger) {
+        let still_pending = match self.paging.ledger_find(ro_ledger) {
             Some(lidx) => {
                 proof {
-                    self.ledgers.lemma_map_view_at(lidx as int);
+                    self.paging.ledgers.lemma_map_view_at(lidx as int);
                 }
-                self.ledgers.val_at(lidx).has_external_publish_for(set)
+                self.paging.ledgers.val_at(lidx).has_external_publish_for(set)
             }
             None => false,
         };
@@ -1682,40 +1785,40 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if self.ledger_find(ro_ledger).is_none() {
+        if self.paging.ledger_find(ro_ledger).is_none() {
             return;
         }
-        let mut ledger = match self.ledgers.remove(&ro_ledger) {
+        let mut ledger = match self.paging.ledgers.remove(&ro_ledger) {
             Some(l) => l,
             None => return,
         };
         proof {
-            assert(old(self).ledgers.dom_spec().contains(ro_ledger));
-            assert(ledger == old(self).ledgers.map_view()[ro_ledger]);
+            assert(old(self).paging.ledgers.dom_spec().contains(ro_ledger));
+            assert(ledger == old(self).paging.ledgers.map_view()[ro_ledger]);
         }
         ledger.cancel_external_publish(page);
-        let _ = self.ledgers.insert(ro_ledger, ledger);
+        let _ = self.paging.ledgers.insert(ro_ledger, ledger);
         proof {
-            assert forall|q: LedgerId| #[trigger] self.ledgers.dom_spec().contains(q) implies self.ledgers.map_view()[q].wf() by {
+            assert forall|q: LedgerId| #[trigger] self.paging.ledgers.dom_spec().contains(q) implies self.paging.ledgers.map_view()[q].wf() by {
                 if q != ro_ledger {
-                    assert(old(self).ledgers.dom_spec().contains(q));
+                    assert(old(self).paging.ledgers.dom_spec().contains(q));
                 }
             };
         }
@@ -1736,23 +1839,23 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
     {
         if from.arena > 255 {
             return;
         }
         let rw_ledger = match self.arena_ledger(from.arena as u8) {
-            Some(lidx) => *self.ledgers.key_at(lidx),
+            Some(lidx) => *self.paging.ledgers.key_at(lidx),
             None => return,
         };
         if released {
@@ -1787,26 +1890,26 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
     {
-        // Peek `self.places` before removing so a stale or unmatched repoint cannot erase the
+        // Peek `self.paging.places` before removing so a stale or unmatched repoint cannot erase the
         // `places` entry of another block that reused `(from.arena, from.offset)`.
         let mut matched_bid: Option<BlockId> = None;
-        if let Some(pidx) = self.places.find(&(from.arena, from.offset)) {
-            let bid_u64 = *self.places.val_at(pidx);
-            if bid_u64 < self.blocks.len() as u64 {
+        if let Some(pidx) = self.paging.places.find(&(from.arena, from.offset)) {
+            let bid_u64 = *self.paging.places.val_at(pidx);
+            if bid_u64 < self.store.blocks.len() as u64 {
                 let candidate = bid_u64 as usize;
-                let matches_set = match &self.blocks[candidate] {
+                let matches_set = match &self.store.blocks[candidate] {
                     Some(b) => match &b.paged {
                         Some(paged) => {
                             if paged.set == set {
@@ -1853,15 +1956,15 @@ impl BufferPool {
                 return;
             }
         };
-        let _ = self.places.remove(&(from.arena, from.offset));
-        let ghost pre_blocks = self.blocks@;
+        let _ = self.paging.places.remove(&(from.arena, from.offset));
+        let ghost pre_blocks = self.store.blocks@;
         let mut republish: Option<u8> = None;
         let mut cross_release: Option<(LedgerId, Vec<Page>)> = None;
         let mut moved_indices: Vec<usize> = Vec::new();
         let mut num_pages: usize = 0;
         let mut rw_region: u8 = 0;
         let mut has_rw_region = false;
-        let mut slot = self.blocks[bid].take();
+        let mut slot = self.store.blocks[bid].take();
         if let Some(mut b) = slot {
             if let Some(mut paged) = b.paged {
                 if paged.set == set {
@@ -1882,7 +1985,7 @@ impl BufferPool {
                         i = i + 1;
                     }
                     if let Location::Page(q) = to {
-                        let _ = self.places.insert((q.arena, q.offset), bid as u64);
+                        let _ = self.paging.places.insert((q.arena, q.offset), bid as u64);
                     }
                     let cross = old_ledger.0.0 != ro_ledger.0.0
                         || old_ledger.0.1 != ro_ledger.0.1
@@ -1912,7 +2015,7 @@ impl BufferPool {
                         // initial `Publish` used the old source offset, re-queue publish from the
                         // new offset so the block never stays stranded in `rw`.
                         if b.cached.is_some()
-                            && self.made_by(paged.writer).is_none()
+                            && self.topology.made_by(paged.writer).is_none()
                             && q.arena == paged.arena as u32
                         {
                             republish = b.class;
@@ -1923,52 +2026,52 @@ impl BufferPool {
             }
             slot = Some(b);
         }
-        self.blocks.set(bid, slot);
+        self.store.blocks.set(bid, slot);
         proof {
-            super::lemma_regions_covered_same_runs(self.regions@, pre_blocks, self.blocks@);
+            super::lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
                     pre_blocks,
-                    self.ghost_held@,
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
             };
             lemma_blocks_meta_preserves_roles_inv(
                 pre_blocks,
-                self.blocks@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.groups.vals_spec(),
-                self.copies.vals_spec(),
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.workload.groups.vals_spec(),
+                self.workload.copies.vals_spec(),
             );
             lemma_blocks_meta_preserves_imported_sources(
                 pre_blocks,
-                self.blocks@,
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.owners.map_view(),
-                self.sessions.map_view(),
+                self.store.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
             );
         }
         if let Some((rw_ledger, remaining_rw)) = cross_release {
@@ -2003,7 +2106,7 @@ impl BufferPool {
             if from.arena <= 255 {
                 if let Some(ro_region) = self.immutable_region_for(from.arena as u8) {
                     if let Some(ro_lidx) = self.arena_ledger(ro_region) {
-                        let ro_partner = *self.ledgers.key_at(ro_lidx);
+                        let ro_partner = *self.paging.ledgers.key_at(ro_lidx);
                         if ro_partner.0.0 != ro_ledger.0.0
                             || ro_partner.0.1 != ro_ledger.0.1
                             || ro_partner.1 != ro_ledger.1
@@ -2050,21 +2153,21 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            super::regions_units_le(old(self).regions@, final(self).regions@),
-            final(self).groups == old(self).groups,
-            final(self).sessions == old(self).sessions,
-            final(self).imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
-            final(self).copies.dom_spec().subset_of(old(self).copies.dom_spec()),
-            forall|t: (QueueId, RequestId)| #[trigger] final(self).copies.dom_spec().contains(t) ==> (
-                old(self).copies.dom_spec().contains(t)
-                && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            final(self).workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+            forall|t: (QueueId, RequestId)| #[trigger] final(self).workload.copies.dom_spec().contains(t) ==> (
+                old(self).workload.copies.dom_spec().contains(t)
+                && final(self).workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
             ),
     {
         let mut short_regions: Vec<(ClientId, u8)> = Vec::new();
@@ -2072,21 +2175,21 @@ impl BufferPool {
         while i < demands.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                super::regions_units_le(old(self).regions@, self.regions@),
-                self.groups == old(self).groups,
-                self.sessions == old(self).sessions,
-                self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
-                self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
-                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
-                    old(self).copies.dom_spec().contains(t)
-                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.workload.groups == old(self).workload.groups,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+                self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
+                    old(self).workload.copies.dom_spec().contains(t)
+                    && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                 ),
                 0 <= i <= demands@.len(),
             decreases demands@.len() - i,
@@ -2095,9 +2198,9 @@ impl BufferPool {
             let ghost pre_rm = *self;
             let demand_arena = demands[i].arena;
             if let Some(placing) = self.placing_remove(demands[i].block as u64) {
-                let ghost after_rm = self.ghost_held@;
-                let ghost pre_gp = self.ghost_priv@;
-                let ghost pre_gc = self.ghost_commit@;
+                let ghost after_rm = self._ghost_held@;
+                let ghost pre_gp = self._ghost_priv@;
+                let ghost pre_gc = self._ghost_commit@;
                 let client = placing.queue.0;
                 if demand_arena <= u8::MAX as u32 {
                     let region = demand_arena as u8;
@@ -2129,12 +2232,12 @@ impl BufferPool {
                     assert forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(after_rm, b)
                     by {
                         assert(block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             after_rm,
                             pre_gp,
                             pre_gc,
@@ -2144,45 +2247,45 @@ impl BufferPool {
                     assert forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(after_rm, b)
                     by {
                         assert(block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            self.owners.vals_spec(),
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            self.imported_sources.vals_spec(),
+                            self.store.cache.vals_spec(),
+                            self.workload.owners.vals_spec(),
+                            self.workload.groups.vals_spec(),
+                            self.store.holds.vals_spec(),
+                            self.workload.copies.vals_spec(),
+                            self.handoffs.imported_sources.vals_spec(),
                             after_rm,
                             pre_gp,
                             pre_gc,
                             b,
                         ));
                     };
-                    assert forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(old(self).ghost_held@, b)
+                    assert forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(old(self)._ghost_held@, b)
                     by {
                         assert(block_roles_ok_fields(
-                            pre_rm.cache.vals_spec(),
-                            pre_rm.owners.vals_spec(),
-                            pre_rm.groups.vals_spec(),
-                            pre_rm.holds.vals_spec(),
-                            pre_rm.copies.vals_spec(),
-                            pre_rm.imported_sources.vals_spec(),
-                            pre_rm.ghost_held@,
-                            pre_rm.ghost_priv@,
-                            pre_rm.ghost_commit@,
+                            pre_rm.store.cache.vals_spec(),
+                            pre_rm.workload.owners.vals_spec(),
+                            pre_rm.workload.groups.vals_spec(),
+                            pre_rm.store.holds.vals_spec(),
+                            pre_rm.workload.copies.vals_spec(),
+                            pre_rm.handoffs.imported_sources.vals_spec(),
+                            pre_rm._ghost_held@,
+                            pre_rm._ghost_priv@,
+                            pre_rm._ghost_commit@,
                             b,
                         ));
                     };
-                    assert forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(old(self).ghost_held@, b)
+                    assert forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(old(self)._ghost_held@, b)
                     by {
                         assert(block_roles_ok_fields(
-                            pre_rm.cache.vals_spec(),
-                            pre_rm.owners.vals_spec(),
-                            pre_rm.groups.vals_spec(),
-                            pre_rm.holds.vals_spec(),
-                            pre_rm.copies.vals_spec(),
-                            pre_rm.imported_sources.vals_spec(),
-                            pre_rm.ghost_held@,
-                            pre_rm.ghost_priv@,
-                            pre_rm.ghost_commit@,
+                            pre_rm.store.cache.vals_spec(),
+                            pre_rm.workload.owners.vals_spec(),
+                            pre_rm.workload.groups.vals_spec(),
+                            pre_rm.store.holds.vals_spec(),
+                            pre_rm.workload.copies.vals_spec(),
+                            pre_rm.handoffs.imported_sources.vals_spec(),
+                            pre_rm._ghost_held@,
+                            pre_rm._ghost_priv@,
+                            pre_rm._ghost_commit@,
                             b,
                         ));
                     };
@@ -2202,26 +2305,26 @@ impl BufferPool {
                             invariant
                                 self.inv(),
                                 keeps_outputs(*old(self), *self),
-                                self.now == old(self).now,
-                                self.regions@.len() == old(self).regions@.len(),
-                                super::regions_units_le(old(self).regions@, self.regions@),
-                                self.groups == old(self).groups,
-                                self.sessions == old(self).sessions,
-                                self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-                                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
-                                self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
-                                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
-                                    old(self).copies.dom_spec().contains(t)
-                                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                                self.workload.now == old(self).workload.now,
+                                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                                self.workload.groups == old(self).workload.groups,
+                                self.topology.sessions == old(self).topology.sessions,
+                                self.handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+                                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+                                self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                                forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
+                                    old(self).workload.copies.dom_spec().contains(t)
+                                    && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                                 ),
-                                self.ghost_commit@ == pre_gc,
+                                self._ghost_commit@ == pre_gc,
                                 forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(after_rm, b),
                                 forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(after_rm, b),
-                                forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(old(self).ghost_held@, b),
-                                forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(old(self).ghost_held@, b),
-                                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                                forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(old(self)._ghost_held@, b),
+                                forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(old(self)._ghost_held@, b),
+                                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                                     == held_at(after_rm, b) + copy_list_refs(rest@, b),
-                                forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                                forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b)
                                     == held_at(pre_gp, b) + copy_list_priv_write_refs(rest@, b),
                             decreases rest@.len(),
                         {
@@ -2250,7 +2353,7 @@ impl BufferPool {
                     }
                     if self.imports_remove(task).is_some() {
                         let _ = self.responses_remove(task);
-                        if let Some(oidx) = self.owners_find(client, placing.owner) {
+                        if let Some(oidx) = self.workload.owners_find(client, placing.owner) {
                             self.owner_set_moving(oidx, false);
                         }
                     }
@@ -2260,26 +2363,26 @@ impl BufferPool {
                     invariant
                         self.inv(),
                         keeps_outputs(*old(self), *self),
-                        self.now == old(self).now,
-                        self.regions@.len() == old(self).regions@.len(),
-                        super::regions_units_le(old(self).regions@, self.regions@),
-                        self.groups == old(self).groups,
-                        self.sessions == old(self).sessions,
-                        self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-                        self.owners.dom_spec() =~= old(self).owners.dom_spec(),
-                        self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
-                        forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
-                            old(self).copies.dom_spec().contains(t)
-                            && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                        self.workload.now == old(self).workload.now,
+                        self.topology.regions@.len() == old(self).topology.regions@.len(),
+                        super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                        self.workload.groups == old(self).workload.groups,
+                        self.topology.sessions == old(self).topology.sessions,
+                        self.handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+                        self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+                        self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                        forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
+                            old(self).workload.copies.dom_spec().contains(t)
+                            && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                         ),
-                        held_eq(self.ghost_priv@, pre_gp),
-                        self.ghost_commit@ == pre_gc,
+                        held_eq(self._ghost_priv@, pre_gp),
+                        self._ghost_commit@ == pre_gc,
                         0 <= k <= placing.blocks@.len(),
-                        forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(old(self).ghost_held@, b),
-                        forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(old(self).ghost_held@, b),
+                        forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(old(self)._ghost_held@, b),
+                        forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(old(self)._ghost_held@, b),
                         forall|b: BlockId| #[trigger] held_at(after_rm, b)
-                            == held_at(old(self).ghost_held@, b) + placing_refs(placing, b),
-                        forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            == held_at(old(self)._ghost_held@, b) + placing_refs(placing, b),
+                        forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                             + seq_sum(placing.blocks@.subrange(0, k as int), f_placing_block_refs(b))
                             == held_at(after_rm, b),
                     decreases placing.blocks@.len() - k,
@@ -2297,14 +2400,14 @@ impl BufferPool {
                             f_placing_block_refs(bid),
                         );
                         lemma_placing_blocks_suffix_step(placing.blocks@, k as int);
-                        assert(held_at(self.ghost_held@, bid) >= 1);
+                        assert(held_at(self._ghost_held@, bid) >= 1);
                     }
                     self.reclaim(bid);
                     proof {
                         assert(placing.blocks@.subrange(0, k + 1).drop_last()
                             =~= placing.blocks@.subrange(0, k as int));
                         assert(placing.blocks@.subrange(0, k + 1).last() == placing.blocks@[k as int]);
-                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                             + seq_sum(placing.blocks@.subrange(0, k + 1), f_placing_block_refs(b))
                             == held_at(after_rm, b)
                         by {
@@ -2333,21 +2436,21 @@ impl BufferPool {
         while sr < short_regions.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                super::regions_units_le(old(self).regions@, self.regions@),
-                self.groups == old(self).groups,
-                self.sessions == old(self).sessions,
-                self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
-                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
-                self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
-                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
-                    old(self).copies.dom_spec().contains(t)
-                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.workload.groups == old(self).workload.groups,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports.dom_spec().subset_of(old(self).handoffs.imports.dom_spec()),
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+                self.workload.copies.dom_spec().subset_of(old(self).workload.copies.dom_spec()),
+                forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
+                    old(self).workload.copies.dom_spec().contains(t)
+                    && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                 ),
                 0 <= sr <= short_regions@.len(),
             decreases short_regions@.len() - sr,
@@ -2366,28 +2469,28 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            super::regions_units_le(old(self).regions@, final(self).regions@),
-            final(self).groups == old(self).groups,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
-            final(self).copies == old(self).copies,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            final(self).workload.copies == old(self).workload.copies,
     {
-        let oidx = match self.owners_find(client, owner) {
+        let oidx = match self.workload.owners_find(client, owner) {
             Some(i) => i,
             None => return,
         };
         proof {
-            self.owners.lemma_map_view_at(oidx as int);
+            self.workload.owners.lemma_map_view_at(oidx as int);
         }
-        let listed = if (class as usize) < self.owners.val_at(oidx).tables.len() {
-            match table_get(&self.owners.val_at(oidx).tables[class as usize], position) {
+        let listed = if (class as usize) < self.workload.owners.val_at(oidx).tables.len() {
+            match table_get(&self.workload.owners.val_at(oidx).tables[class as usize], position) {
                 Some(Held::Private(b)) => b == bid,
                 _ => false,
             }
@@ -2397,63 +2500,63 @@ impl BufferPool {
         if !listed {
             return;
         }
-        let ghost pre_owners = self.owners.vals_spec();
-        let ghost pre_owners_map = self.owners.map_view();
+        let ghost pre_owners = self.workload.owners.vals_spec();
+        let ghost pre_owners_map = self.workload.owners.map_view();
         let ghost pre_owner = pre_owners[oidx as int];
-        let ghost pre_gh = self.ghost_held@;
+        let ghost pre_gh = self._ghost_held@;
         let mut found = super::Owner { group: GroupId(0), slot: 0, tables: Vec::new(), moving: false };
-        self.owners.swap_val(oidx, &mut found);
+        self.workload.owners.swap_val(oidx, &mut found);
         let _removed = table_remove(&mut found.tables[class as usize], position);
         let ghost new_owner = found;
-        self.owners.swap_val(oidx, &mut found);
+        self.workload.owners.swap_val(oidx, &mut found);
         proof {
             // Taking out a private entry removes no pin (P5).
             assert(pre_owners_map[(client, owner)] == pre_owner);
-            assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
             assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
             super::lemma_owner_table_shrink_pins(pre_owner, new_owner, class as int);
             super::lemma_pins_visible_owner_same(
                 pre_owners_map,
-                self.cache.map_view(),
-                self.sessions.map_view(),
+                self.store.cache.map_view(),
+                self.topology.sessions.map_view(),
                 (client, owner),
                 new_owner,
             );
             lemma_imported_sources_owner_same(
-                self.imported_sources.keys_spec(),
-                self.imported_sources.vals_spec(),
-                self.blocks@,
+                self.handoffs.imported_sources.keys_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self.store.blocks@,
                 pre_owners_map,
-                self.sessions.map_view(),
+                self.topology.sessions.map_view(),
                 (client, owner),
                 new_owner,
             );
             assert(_removed == Some(Held::Private(bid)));
-            self.ghost_held = Ghost(held_inc(pre_gh, bid, 1));
+            self._ghost_held = Ghost(held_inc(pre_gh, bid, 1));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.store.blocks@,
+                self._ghost_held@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.handoffs.borrows.vals_spec(),
+                self.paging.placing.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 b,
             ) by {
                 assert(block_refs_ok_fields(
-                    self.blocks@,
+                    self.store.blocks@,
                     pre_gh,
-                    self.cache.vals_spec(),
+                    self.store.cache.vals_spec(),
                     pre_owners,
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.handoffs.borrows.vals_spec(),
+                    self.paging.placing.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     b,
                 ));
                 assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
@@ -2463,20 +2566,20 @@ impl BufferPool {
                     new_owner.tables@[class as int],
                     f_owner_table_refs(b),
                 );
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+                assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_refs(b));
             };
             assert forall|b: BlockId|
-                seq_sum(self.owners.vals_spec(), f_owner_slot_refs(b))
+                seq_sum(self.workload.owners.vals_spec(), f_owner_slot_refs(b))
                     == seq_sum(pre_owners, f_owner_slot_refs(b))
-                && seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b))
+                && seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b))
                     + (if b == bid { 1nat } else { 0nat })
                     == seq_sum(pre_owners, f_owner_priv_refs(b))
-                && seq_sum(self.owners.vals_spec(), f_owner_shared_refs(b))
+                && seq_sum(self.workload.owners.vals_spec(), f_owner_shared_refs(b))
                     == seq_sum(pre_owners, f_owner_shared_refs(b))
             by {
                 assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+                assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_slot_refs(b));
                 lemma_seq_sum_update(
                     pre_owner.tables@,
@@ -2494,88 +2597,88 @@ impl BufferPool {
                 lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_shared_refs(b));
             };
             assert(roles_ok_fields(
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self.store.cache.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
+                self._ghost_held@,
+                self._ghost_priv@,
+                self._ghost_commit@,
             )) by {
                 assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
-                    self.ghost_priv@,
-                    self.ghost_commit@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
                     b,
                 ) by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
+                        self.store.cache.vals_spec(),
                         pre_owners,
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_gh,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
             };
             assert(block_roles_ok_fields(
-                self.cache.vals_spec(),
+                self.store.cache.vals_spec(),
                 pre_owners,
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.copies.vals_spec(),
-                self.imported_sources.vals_spec(),
+                self.workload.groups.vals_spec(),
+                self.store.holds.vals_spec(),
+                self.workload.copies.vals_spec(),
+                self.handoffs.imported_sources.vals_spec(),
                 pre_gh,
-                self.ghost_priv@,
-                self.ghost_commit@,
+                self._ghost_priv@,
+                self._ghost_commit@,
                 bid,
             ));
-            assert(held_at(self.ghost_priv@, bid) < held_at(self.ghost_held@, bid));
-            assert(held_at(self.ghost_commit@, bid) < held_at(self.ghost_held@, bid));
+            assert(held_at(self._ghost_priv@, bid) < held_at(self._ghost_held@, bid));
+            assert(held_at(self._ghost_commit@, bid) < held_at(self._ghost_held@, bid));
             assert(deferred_commits_wf(
-                self.groups.vals_spec(),
-                self.owners.vals_spec(),
-                self.owners.map_view(),
-                self.blocks@,
+                self.workload.groups.vals_spec(),
+                self.workload.owners.vals_spec(),
+                self.workload.owners.map_view(),
+                self.store.blocks@,
             )) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+                assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
                 assert(pre_owners_map[(client, owner)] == pre_owner);
                 assert forall|gi: int, di: int|
-                    0 <= gi < self.groups.vals_spec().len()
-                        && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
+                    0 <= gi < self.workload.groups.vals_spec().len()
+                        && 0 <= di < (#[trigger] self.workload.groups.vals_spec()[gi]).deferred@.len()
                 implies super::deferred_item_wf(
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.blocks@,
-                    (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
+                    self.workload.owners.vals_spec(),
+                    self.workload.owners.map_view(),
+                    self.store.blocks@,
+                    (#[trigger] self.workload.groups.vals_spec()[gi].deferred@[di]).1,
                 ) by {
-                    let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                    assert(super::deferred_item_wf(pre_owners, pre_owners_map, self.blocks@, d));
+                    let d = self.workload.groups.vals_spec()[gi].deferred@[di].1;
+                    assert(super::deferred_item_wf(pre_owners, pre_owners_map, self.store.blocks@, d));
                     match d {
                         super::Deferred::Commit { queue: dq, owner: oid, class: c2, at: at2, block: b2, .. } => {
-                            if seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                            if seq_sum(self.workload.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
                                 assert(block_roles_ok_fields(
-                                    self.cache.vals_spec(),
+                                    self.store.cache.vals_spec(),
                                     pre_owners,
-                                    self.groups.vals_spec(),
-                                    self.holds.vals_spec(),
-                                    self.copies.vals_spec(),
-                                    self.imported_sources.vals_spec(),
+                                    self.workload.groups.vals_spec(),
+                                    self.store.holds.vals_spec(),
+                                    self.workload.copies.vals_spec(),
+                                    self.handoffs.imported_sources.vals_spec(),
                                     pre_gh,
-                                    self.ghost_priv@,
-                                    self.ghost_commit@,
+                                    self._ghost_priv@,
+                                    self._ghost_commit@,
                                     b2,
                                 ));
                                 assert(b2 != bid);
@@ -2589,32 +2692,32 @@ impl BufferPool {
                     }
                 };
             };
-            assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+            assert(self.workload.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
             super::lemma_slot_copies_wf_same_slot(
-                self.copies.map_view(),
+                self.workload.copies.map_view(),
                 pre_owners_map,
-                self.owners.map_view(),
+                self.workload.owners.map_view(),
                 (client, owner),
                 new_owner,
             );
             super::lemma_sessions_meta_wf_same_group(
-                self.sessions.map_view(),
-                self.trial.map_view(),
-                self.groups.map_view(),
+                self.topology.sessions.map_view(),
+                self.topology.trial.map_view(),
+                self.workload.groups.map_view(),
                 pre_owners_map,
-                self.owners.map_view(),
-                self.copies.map_view(),
-                self.imports.dom_spec(),
-                self.ghost_closing@,
+                self.workload.owners.map_view(),
+                self.workload.copies.map_view(),
+                self.handoffs.imports.dom_spec(),
+                self._ghost_closing@,
                 (client, owner),
                 new_owner,
             );
-            assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+            assert(self.workload.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
             assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
             super::lemma_owners_priv_valid_wf_remove(
                 pre_owners,
-                self.owners.vals_spec(),
-                self.blocks@,
+                self.workload.owners.vals_spec(),
+                self.store.blocks@,
                 oidx as int,
                 class as int,
                 position,
@@ -2633,13 +2736,13 @@ impl BufferPool {
             self.inv(),
         ensures
             match res {
-                Some(s) => s@.len() > 0 ==> self.groups.dom_spec().contains((queue.0, group)),
+                Some(s) => s@.len() > 0 ==> self.workload.groups.dom_spec().contains((queue.0, group)),
                 None => true,
             },
     {
         let client = queue.0;
-        let cidx = self.classes_find(client)?;
-        let classes = &self.classes.val_at(cidx).0;
+        let cidx = self.topology.classes_find(client)?;
+        let classes = &self.topology.classes.val_at(cidx).0;
         let mut held: Option<usize> = None;
         let mut out: Vec<Shape> = Vec::new();
         let mut c: usize = 0;
@@ -2647,15 +2750,15 @@ impl BufferPool {
             invariant
                 self.inv(),
                 0 <= c,
-                out@.len() > 0 ==> self.groups.dom_spec().contains((client, group)),
+                out@.len() > 0 ==> self.workload.groups.dom_spec().contains((client, group)),
                 match held {
-                    Some(lidx) => lidx < self.ledgers.keys_spec().len(),
+                    Some(lidx) => lidx < self.paging.ledgers.keys_spec().len(),
                     None => true,
                 },
             decreases classes@.len() - c,
         {
             if let Some(context) = classes[c].context {
-                let region = match self.region(client, group, c as u8) {
+                let region = match self.workload.region(client, group, c as u8) {
                     Ok(r) => r,
                     Err(_) => return None,
                 };
@@ -2667,10 +2770,10 @@ impl BufferPool {
                     },
                 };
                 held = Some(lidx);
-                if !self.ledgers.val_at(lidx).holds_arena(region as u32) || classes[c].pages.len() == 0 {
+                if !self.paging.ledgers.val_at(lidx).holds_arena(region as u32) || classes[c].pages.len() == 0 {
                     return None;
                 }
-                let ledger = *self.ledgers.key_at(lidx);
+                let ledger = *self.paging.ledgers.key_at(lidx);
                 out.push(Shape { ledger, class: c as u8, context, pages: crate::collections::copy_vec(&classes[c].pages), region });
             }
             c = c + 1;
@@ -2698,15 +2801,15 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         let client = queue.0;
-        if self.groups_find(client, group).is_none() {
+        if self.workload.groups_find(client, group).is_none() {
             return Err(Cause::Group);
         }
         let shapes = match self.shapes(queue, group) {
@@ -2718,12 +2821,12 @@ impl BufferPool {
         while v < items.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                self.groups == old(self).groups,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                self.workload.groups == old(self).workload.groups,
                 client == queue.0,
-                self.groups.dom_spec().contains((client, group)),
+                self.workload.groups.dom_spec().contains((client, group)),
                 0 <= v <= items@.len(),
             decreases items@.len() - v,
         {
@@ -2732,33 +2835,33 @@ impl BufferPool {
             if !reaches_named(&shapes, reaches) {
                 return Err(Cause::Class);
             }
-            let oidx = match self.settled(client, owner) {
+            let oidx = match self.workload.settled(client, owner) {
                 Ok(i) => i,
                 Err(cause) => return Err(cause),
             };
-            if self.owners.val_at(oidx).group != group {
+            if self.workload.owners.val_at(oidx).group != group {
                 return Err(Cause::Group);
             }
             let mut s: usize = 0;
             while s < shapes.len()
                 invariant
                     self.inv(),
-                    self.ghost_held@ == old(self).ghost_held@,
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
-                    self.groups == old(self).groups,
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
+                    self.workload.groups == old(self).workload.groups,
                     0 <= s <= shapes@.len(),
-                    oidx < self.owners.keys_spec().len(),
+                    oidx < self.workload.owners.keys_spec().len(),
                 decreases shapes@.len() - s,
             {
                 let shape = &shapes[s];
                 let reach = reach_of(reaches, shape.class);
                 let through = match reach { Some(t) => t, None => 0 };
-                let tabled = (shape.class as usize) < self.owners.val_at(oidx).tables.len();
+                let tabled = (shape.class as usize) < self.workload.owners.val_at(oidx).tables.len();
                 match shape.context {
                     Context::Appended { positions } => {
                         let (held, need) = if reach.is_some() && tabled {
-                            let table = &self.owners.val_at(oidx).tables[shape.class as usize];
+                            let table = &self.workload.owners.val_at(oidx).tables[shape.class as usize];
                             appended(last_position(table), positions, through)
                         } else {
                             (0, 0)
@@ -2779,7 +2882,7 @@ impl BufferPool {
                     },
                     Context::Overwritten => {
                         let (live, saved) = if reach.is_some() && tabled {
-                            overwritten(&self.owners.val_at(oidx).tables[shape.class as usize], through)
+                            overwritten(&self.workload.owners.val_at(oidx).tables[shape.class as usize], through)
                         } else {
                             (false, false)
                         };
@@ -2803,52 +2906,52 @@ impl BufferPool {
         while i < items.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
-                self.groups == old(self).groups,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                self.workload.groups == old(self).workload.groups,
                 client == queue.0,
-                self.groups.dom_spec().contains((client, group)),
+                self.workload.groups.dom_spec().contains((client, group)),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= i <= items@.len(),
             decreases items@.len() - i,
         {
             let owner = items[i].0;
             let through = reaches_top(&shapes, &items[i].1);
-            let set = self.next_set;
-            self.next_set = if self.next_set < usize::MAX { self.next_set + 1 } else { 0 };
-            let ghost pre_item_gh = self.ghost_held@;
+            let set = self.paging.next_set;
+            self.paging.next_set = if self.paging.next_set < usize::MAX { self.paging.next_set + 1 } else { 0 };
+            let ghost pre_item_gh = self._ghost_held@;
             proof {
                 assert(client == queue.0);
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) <= held_at(pre_item_gh, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b) <= held_at(pre_item_gh, b)
                 by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_item_gh,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b) <= held_at(pre_item_gh, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_commit@, b) <= held_at(pre_item_gh, b)
                 by {
                     assert(block_roles_ok_fields(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
                         pre_item_gh,
-                        self.ghost_priv@,
-                        self.ghost_commit@,
+                        self._ghost_priv@,
+                        self._ghost_commit@,
                         b,
                     ));
                 };
@@ -2888,17 +2991,17 @@ impl BufferPool {
     ) -> (blocks: Vec<(BlockId, u8, u32, u32)>)
         requires
             old(self).inv(),
-            old(self).groups.dom_spec().contains((queue.0, group)),
+            old(self).workload.groups.dom_spec().contains((queue.0, group)),
         ensures
             final(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
-                == held_at(old(self).ghost_held@, b) + seq_sum(blocks@, f_placing_block_refs(b)),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
+                == held_at(old(self)._ghost_held@, b) + seq_sum(blocks@, f_placing_block_refs(b)),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
     {
         let client = queue.0;
         let mut blocks: Vec<(BlockId, u8, u32, u32)> = Vec::new();
@@ -2907,32 +3010,32 @@ impl BufferPool {
         while s < shapes.len()
             invariant
                 self.inv(),
-                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                    == held_at(old(self).ghost_held@, b) + seq_sum(blocks@, f_placing_block_refs(b)),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                    == held_at(old(self)._ghost_held@, b) + seq_sum(blocks@, f_placing_block_refs(b)),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 memory.0 != 0,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
                 0 <= s <= shapes@.len(),
             decreases shapes@.len() - s,
         {
             let shape = &shapes[s];
             let class = shape.class;
-            let oidx = match self.owners_find(client, owner) {
+            let oidx = match self.workload.owners_find(client, owner) {
                 Some(i) => i,
                 None => return blocks,
             };
             let reach = reach_of(reaches.as_slice(), class);
             let through = match reach { Some(t) => t, None => 0 };
-            let tabled = (class as usize) < self.owners.val_at(oidx).tables.len();
+            let tabled = (class as usize) < self.workload.owners.val_at(oidx).tables.len();
             let valid = Validity::In(self.lies_in(shape.region, memory));
             match shape.context {
                 Context::Appended { positions } => {
                     let (first, end) = if reach.is_some() && tabled {
-                        appended(last_position(&self.owners.val_at(oidx).tables[class as usize]), positions, through)
+                        appended(last_position(&self.workload.owners.val_at(oidx).tables[class as usize]), positions, through)
                     } else {
                         (0, 0)
                     };
@@ -2940,15 +3043,15 @@ impl BufferPool {
                     while position < end && position <= u32::MAX as u64
                         invariant
                             self.inv(),
-                            forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
-                                == held_at(old(self).ghost_held@, b) + seq_sum(blocks@, f_placing_block_refs(b)),
-                            held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                            self.ghost_commit@ == old(self).ghost_commit@,
+                            forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
+                                == held_at(old(self)._ghost_held@, b) + seq_sum(blocks@, f_placing_block_refs(b)),
+                            held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                            self._ghost_commit@ == old(self)._ghost_commit@,
                             valid.nonempty_spec(),
                             keeps_outputs(*old(self), *self),
-                            self.now == old(self).now,
-                            self.regions@.len() == old(self).regions@.len(),
-                            self.groups == old(self).groups,
+                            self.workload.now == old(self).workload.now,
+                            self.topology.regions@.len() == old(self).topology.regions@.len(),
+                            self.workload.groups == old(self).workload.groups,
                         decreases end - position,
                     {
                         self.grow_block(client, owner, shape, set, through, valid, position as u32, demands, &mut blocks);
@@ -2957,7 +3060,7 @@ impl BufferPool {
                 },
                 Context::Overwritten => {
                     let (live, saved) = if reach.is_some() && tabled {
-                        overwritten(&self.owners.val_at(oidx).tables[class as usize], through)
+                        overwritten(&self.workload.owners.val_at(oidx).tables[class as usize], through)
                     } else {
                         (false, false)
                     };
@@ -2995,16 +3098,16 @@ impl BufferPool {
             valid.nonempty_spec(),
         ensures
             final(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
                 + seq_sum(old(blocks)@, f_placing_block_refs(b))
-                == held_at(old(self).ghost_held@, b)
+                == held_at(old(self)._ghost_held@, b)
                     + seq_sum(final(blocks)@, f_placing_block_refs(b)),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
     {
         let class = shape.class;
         let pages = &shape.pages;
@@ -3017,11 +3120,11 @@ impl BufferPool {
             pages: Vec::new(),
         };
         // The owner's table and the placement each hold the block.
-        let encoding = self.representation(client, class);
+        let encoding = self.topology.representation(client, class);
         let bid = self.alloc_paged_block(class, encoding, valid, paged);
         let mut tabled = false;
-        if let Some(oidx) = self.owners_find(client, owner) {
-            if (class as usize) < self.owners.val_at(oidx).tables.len() {
+        if let Some(oidx) = self.workload.owners_find(client, owner) {
+            if (class as usize) < self.workload.owners.val_at(oidx).tables.len() {
                 tabled = true;
                 if let Some(prev) = self.owner_table_insert(oidx, class, position, Held::Private(bid)) {
                     if prev.is_private() {
@@ -3034,30 +3137,30 @@ impl BufferPool {
         if !tabled {
             self.disown_block(bid);
             proof {
-                let ghost pre_gp = self.ghost_priv@;
+                let ghost pre_gp = self._ghost_priv@;
                 assert(block_roles_ok_fields(
-                    old(self).cache.vals_spec(),
-                    old(self).owners.vals_spec(),
-                    old(self).groups.vals_spec(),
-                    old(self).holds.vals_spec(),
-                    old(self).copies.vals_spec(),
-                    old(self).imported_sources.vals_spec(),
-                    old(self).ghost_held@,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
                     bid,
                 ));
-                self.ghost_priv = Ghost(held_dec(pre_gp, bid, 1));
+                self._ghost_priv = Ghost(held_dec(pre_gp, bid, 1));
                 lemma_roles_ok_drop_ghost_priv(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
-                    self.ghost_held@,
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
+                    self._ghost_held@,
                     pre_gp,
-                    self.ghost_commit@,
+                    self._ghost_commit@,
                     bid,
                 );
             }
@@ -3086,9 +3189,9 @@ impl BufferPool {
         let entry = (bid, class, position, pages.len() as u32);
         blocks.push(entry);
         proof {
-            assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+            assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                 + seq_sum(pre_blocks, f_placing_block_refs(b))
-                == held_at(old(self).ghost_held@, b)
+                == held_at(old(self)._ghost_held@, b)
                     + seq_sum(blocks@, f_placing_block_refs(b))
             by {
                 lemma_seq_sum_push(pre_blocks, entry, f_placing_block_refs(b));
@@ -3098,11 +3201,11 @@ impl BufferPool {
 
     /// First ledger index `>= from` holding arena `region`, if any.
     pub(crate) open spec fn first_arena_ledger_spec(&self, region: u8, from: int) -> Option<int>
-        decreases self.ledgers.vals_spec().len() - from,
+        decreases self.paging.ledgers.vals_spec().len() - from,
     {
-        if from < 0 || from >= self.ledgers.vals_spec().len() {
+        if from < 0 || from >= self.paging.ledgers.vals_spec().len() {
             None
-        } else if self.ledgers.vals_spec()[from].holds_arena_spec(region as u32) {
+        } else if self.paging.ledgers.vals_spec()[from].holds_arena_spec(region as u32) {
             Some(from)
         } else {
             self.first_arena_ledger_spec(region, from + 1)
@@ -3116,25 +3219,25 @@ impl BufferPool {
         ensures
             match res {
                 Some(idx) => {
-                    &&& idx < self.ledgers.keys_spec().len()
+                    &&& idx < self.paging.ledgers.keys_spec().len()
                     &&& self.first_arena_ledger_spec(region, 0) == Some(idx as int)
-                    &&& self.ledgers.vals_spec()[idx as int].holds_arena_spec(region as u32)
+                    &&& self.paging.ledgers.vals_spec()[idx as int].holds_arena_spec(region as u32)
                 },
                 None => self.first_arena_ledger_spec(region, 0) is None,
             },
     {
         proof {
-            self.ledgers.lemma_wf_lens();
+            self.paging.ledgers.lemma_wf_lens();
         }
         let mut i: usize = 0;
-        while i < self.ledgers.len()
+        while i < self.paging.ledgers.len()
             invariant
                 self.inv(),
-                0 <= i <= self.ledgers.keys_spec().len(),
+                0 <= i <= self.paging.ledgers.keys_spec().len(),
                 self.first_arena_ledger_spec(region, 0) == self.first_arena_ledger_spec(region, i as int),
-            decreases self.ledgers.keys_spec().len() - i,
+            decreases self.paging.ledgers.keys_spec().len() - i,
         {
-            if self.ledgers.val_at(i).holds_arena(region as u32) {
+            if self.paging.ledgers.val_at(i).holds_arena(region as u32) {
                 return Some(i);
             }
             i = i + 1;
@@ -3151,7 +3254,7 @@ impl BufferPool {
     {
         match self.arena_ledger(region) {
             Some(lidx) => {
-                let ledger = self.ledgers.val_at(lidx);
+                let ledger = self.paging.ledgers.val_at(lidx);
                 ledger.owner() == queue || ledger.lessee() == queue
             },
             None => true,
@@ -3166,14 +3269,14 @@ impl BufferPool {
         requires
             self.inv(),
     {
-        if bid >= self.blocks.len() {
+        if bid >= self.store.blocks.len() {
             return false;
         }
-        match &self.blocks[bid] {
+        match &self.store.blocks[bid] {
             Some(block) => match &block.paged {
-                Some(paged) => match self.ledger_find((paged.ledger, paged.tag)) {
+                Some(paged) => match self.paging.ledger_find((paged.ledger, paged.tag)) {
                     Some(lidx) => {
-                        let ledger = self.ledgers.val_at(lidx);
+                        let ledger = self.paging.ledgers.val_at(lidx);
                         ledger.owner() == queue || ledger.lessee() == queue
                     },
                     None => true,
@@ -3190,22 +3293,22 @@ impl BufferPool {
             self.inv(),
         ensures
             match res {
-                Some(idx) => idx < self.ledgers.keys_spec().len(),
+                Some(idx) => idx < self.paging.ledgers.keys_spec().len(),
                 None => true,
             },
     {
         proof {
-            self.ledgers.lemma_wf_lens();
+            self.paging.ledgers.lemma_wf_lens();
         }
         let mut i: usize = 0;
-        while i < self.ledgers.len()
+        while i < self.paging.ledgers.len()
             invariant
                 self.inv(),
                 0 <= i,
-            decreases self.ledgers.keys_spec().len() - i,
+            decreases self.paging.ledgers.keys_spec().len() - i,
         {
-            let key = *self.ledgers.key_at(i);
-            let lessee = self.ledgers.val_at(i).lessee();
+            let key = *self.paging.ledgers.key_at(i);
+            let lessee = self.paging.ledgers.val_at(i).lessee();
             if key.1 == tag && lessee.0 == queue.0 && lessee.1 == queue.1 {
                 return Some(i);
             }
@@ -3220,20 +3323,20 @@ impl BufferPool {
         requires
             self.inv(),
     {
-        let cidx = match self.classes_find(client) {
+        let cidx = match self.topology.classes_find(client) {
             Some(i) => i,
             None => return false,
         };
-        let classes = &self.classes.val_at(cidx).0;
+        let classes = &self.topology.classes.val_at(cidx).0;
         let mut g: usize = 0;
-        while g < self.groups.len()
+        while g < self.workload.groups.len()
             invariant
                 self.inv(),
                 0 <= g,
-            decreases self.groups.keys_spec().len() - g,
+            decreases self.workload.groups.keys_spec().len() - g,
         {
-            if self.groups.key_at(g).0 == client {
-                let group = self.groups.val_at(g);
+            if self.workload.groups.key_at(g).0 == client {
+                let group = self.workload.groups.val_at(g);
                 let mut c: usize = 0;
                 while c < classes.len() && c < group.regions.len()
                     invariant
@@ -3265,12 +3368,12 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         if arena > 255 {
             return Err(Cause::Class);
@@ -3279,22 +3382,22 @@ impl BufferPool {
             Some(i) => i,
             None => return Err(Cause::Class),
         };
-        let ledger = *self.ledgers.key_at(lidx);
+        let ledger = *self.paging.ledgers.key_at(lidx);
         if let Some(other) = self.lease_find_tag(queue, ledger.1) {
             if other != lidx {
                 return Err(Cause::Class);
             }
         }
-        let prev_client = self.ledgers.val_at(lidx).lessee().0;
-        let arenas = self.ledgers.val_at(lidx).arenas();
+        let prev_client = self.paging.ledgers.val_at(lidx).lessee().0;
+        let arenas = self.paging.ledgers.val_at(lidx).arenas();
         let mut arena_ids: Vec<u32> = Vec::with_capacity(arenas.len());
         let mut a: usize = 0;
         while a < arenas.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 0 <= a <= arenas@.len(),
             decreases arenas@.len() - a,
         {
@@ -3327,24 +3430,24 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         let mut any_evicted = false;
         let mut a: usize = 0;
         while a < arenas.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= a <= arenas@.len(),
             decreases arenas@.len() - a,
         {
@@ -3368,19 +3471,19 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
     {
-        if self.unpublished.len() == 0 {
+        if self.paging.unpublished.len() == 0 {
             return;
         }
         let saved = self.take_unpublished();
@@ -3405,7 +3508,7 @@ impl BufferPool {
             }
             i = i + 1;
         }
-        self.unpublished = kept;
+        self.paging.unpublished = kept;
     }
 
     /// Removes any queued unpublished publish retry items belonging to `bid` across page indices
@@ -3415,49 +3518,49 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if self.unpublished.len() == 0 {
+        if self.paging.unpublished.len() == 0 {
             return;
         }
         let mut k: usize = 0;
         while k < num_pages
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.classes == old(self).classes,
-                self.trial == old(self).trial,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= k <= num_pages,
             decreases num_pages - k,
         {
             let key: UnpublishedKey = (bid, k, dst_arena);
-            let _ = self.unpublished.remove(&key);
+            let _ = self.paging.unpublished.remove(&key);
             k = k + 1;
         }
     }
@@ -3474,54 +3577,54 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if self.unpublished.len() == 0 {
+        if self.paging.unpublished.len() == 0 {
             return;
         }
         let mut i: usize = 0;
         while i < indices.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.classes == old(self).classes,
-                self.trial == old(self).trial,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= i <= indices@.len(),
             decreases indices@.len() - i,
         {
             let key: UnpublishedKey = (bid, indices[i], dst_arena);
-            let _ = self.unpublished.remove(&key);
+            let _ = self.paging.unpublished.remove(&key);
             i = i + 1;
         }
     }
 
-    /// If every compacted page in `moved_indices` is already parked in `self.unpublished` with
+    /// If every compacted page in `moved_indices` is already parked in `self.paging.unpublished` with
     /// `retry_pending == false`, updates each entry's `demand.copy_of` and `demand.bytes` to
     /// `to_page` in place in O(moved_indices.len()) and returns `true`. Returns `false` if any
     /// moved page is absent or marked `retry_pending == true` so the caller publishes immediately.
@@ -3536,37 +3639,37 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if moved_indices.len() == 0 || self.unpublished.len() == 0 {
+        if moved_indices.len() == 0 || self.paging.unpublished.len() == 0 {
             return false;
         }
         let mut all_quiet = true;
         let mut mi: usize = 0;
         while mi < moved_indices.len() && all_quiet
             invariant
-                self.unpublished.wf(),
+                self.paging.unpublished.wf(),
                 0 <= mi <= moved_indices@.len(),
             decreases moved_indices@.len() - mi,
         {
             let key: UnpublishedKey = (bid, moved_indices[mi], dst_arena);
-            match self.unpublished.find(&key) {
+            match self.paging.unpublished.find(&key) {
                 Some(uidx) => {
-                    if self.unpublished.val_at(uidx).retry_pending {
+                    if self.paging.unpublished.val_at(uidx).retry_pending {
                         all_quiet = false;
                     }
                 }
@@ -3583,30 +3686,30 @@ impl BufferPool {
         while ui < moved_indices.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.classes == old(self).classes,
-                self.trial == old(self).trial,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= ui <= moved_indices@.len(),
             decreases moved_indices@.len() - ui,
         {
             let key: UnpublishedKey = (bid, moved_indices[ui], dst_arena);
-            if let Some(uidx) = self.unpublished.find(&key) {
-                let mut item = *self.unpublished.val_at(uidx);
+            if let Some(uidx) = self.paging.unpublished.find(&key) {
+                let mut item = *self.paging.unpublished.val_at(uidx);
                 item.demand.bytes = to_page.bytes;
                 item.demand.copy_of = Some(Location::Page(to_page));
-                self.unpublished.set_val(uidx, item);
+                self.paging.unpublished.set_val(uidx, item);
             }
             ui = ui + 1;
         }
@@ -3622,25 +3725,25 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         let r_idx = region as usize;
-        if r_idx >= self.regions.len() {
+        if r_idx >= self.topology.regions.len() {
             return;
         }
-        let reserved = self.regions[r_idx].span().0;
-        let cur_units = self.regions[r_idx].units();
+        let reserved = self.topology.regions[r_idx].span().0;
+        let cur_units = self.topology.regions[r_idx].units();
         let cur_end = super::util::sat_add_u32(reserved, cur_units);
         if cur_units == 0 || first >= cur_end {
             return;
         }
         let kept_units = super::util::sat_sub_u32(first, reserved);
-        let part_bytes = self.regions[r_idx].part_bytes;
+        let part_bytes = self.topology.regions[r_idx].part_bytes;
         let kept_bytes: u64 = if kept_units == 0 {
             0
         } else if part_bytes > 0 && (kept_units as u64) <= u64::MAX / part_bytes {
@@ -3660,7 +3763,7 @@ impl BufferPool {
         self.return_due();
         self.restore_unpublished(saved);
         let owner = match self.arena_ledger(region) {
-            Some(lidx) => Some(*self.ledgers.key_at(lidx)),
+            Some(lidx) => Some(*self.paging.ledgers.key_at(lidx)),
             None => None,
         };
         match owner {
@@ -3673,8 +3776,8 @@ impl BufferPool {
                     },
                 );
                 self.apply(effects);
-                let taken = match self.ledger_find(ledger) {
-                    Some(lidx) => self.ledgers.val_at(lidx).arena_bytes(region as u32),
+                let taken = match self.paging.ledger_find(ledger) {
+                    Some(lidx) => self.paging.ledgers.val_at(lidx).arena_bytes(region as u32),
                     None => None,
                 };
                 if taken == Some(kept_bytes) {
@@ -3699,8 +3802,8 @@ impl BufferPool {
     /// Spec predicate: paged block `id` has at least one page in `arena` reaching strictly past
     /// `bytes`.
     pub open(crate) spec fn block_reaches_past_spec(&self, id: BlockId, arena: u32, bytes: u64) -> bool {
-        (id as int) < self.blocks@.len()
-            && match self.blocks@[id as int] {
+        (id as int) < self.store.blocks@.len()
+            && match self.store.blocks@[id as int] {
                 Some(block) => match block.paged {
                     Some(paged) => exists|i: int| 0 <= i < paged.pages@.len()
                         && Self::page_reaches_past_spec(#[trigger] paged.pages@[i], arena, bytes),
@@ -3716,10 +3819,10 @@ impl BufferPool {
         ensures
             yes == self.block_reaches_past_spec(id, arena, bytes),
     {
-        if id >= self.blocks.len() {
+        if id >= self.store.blocks.len() {
             return false;
         }
-        let paged = match &self.blocks[id] {
+        let paged = match &self.store.blocks[id] {
             Some(block) => match &block.paged {
                 Some(paged) => paged,
                 None => return false,
@@ -3729,9 +3832,9 @@ impl BufferPool {
         let mut i: usize = 0;
         while i < paged.pages.len()
             invariant
-                (id as int) < self.blocks@.len(),
-                self.blocks@[id as int] is Some,
-                self.blocks@[id as int].unwrap().paged == Some(*paged),
+                (id as int) < self.store.blocks@.len(),
+                self.store.blocks@[id as int] is Some,
+                self.store.blocks@[id as int].unwrap().paged == Some(*paged),
                 0 <= i <= paged.pages@.len(),
                 forall|k: int| 0 <= k < i ==> !Self::page_reaches_past_spec(#[trigger] paged.pages@[k], arena, bytes),
             decreases paged.pages@.len() - i,
@@ -3740,8 +3843,8 @@ impl BufferPool {
                 Location::Page(page) => {
                     if page.arena == arena && (page.offset as u128) + (page.bytes as u128) > (bytes as u128) {
                         proof {
-                            assert(self.blocks@[id as int].unwrap().paged.unwrap().pages@[i as int] == paged.pages@[i as int]);
-                            assert(Self::page_reaches_past_spec(self.blocks@[id as int].unwrap().paged.unwrap().pages@[i as int], arena, bytes));
+                            assert(self.store.blocks@[id as int].unwrap().paged.unwrap().pages@[i as int] == paged.pages@[i as int]);
+                            assert(Self::page_reaches_past_spec(self.store.blocks@[id as int].unwrap().paged.unwrap().pages@[i as int], arena, bytes));
                         }
                         return true;
                     }
@@ -3755,10 +3858,10 @@ impl BufferPool {
 
     /// Whether paged block `id` currently holds a page in arena `arena`.
     pub(crate) fn block_has_page_in(&self, id: BlockId, arena: u32) -> bool {
-        if id >= self.blocks.len() {
+        if id >= self.store.blocks.len() {
             return false;
         }
-        let paged = match &self.blocks[id] {
+        let paged = match &self.store.blocks[id] {
             Some(block) => match &block.paged {
                 Some(paged) => paged,
                 None => return false,
@@ -3787,10 +3890,10 @@ impl BufferPool {
     /// published into still-open `kv_ro` is not treated as closed when its writer's `kv_rw` closes;
     /// for non-paged (or page-less) blocks, checks `block.region()`.
     pub(crate) fn block_in_closed_region(&self, id: BlockId) -> bool {
-        if id >= self.blocks.len() {
+        if id >= self.store.blocks.len() {
             return false;
         }
-        let block = match &self.blocks[id] {
+        let block = match &self.store.blocks[id] {
             Some(block) => block,
             None => return false,
         };
@@ -3802,8 +3905,8 @@ impl BufferPool {
             {
                 if let Location::Page(page) = paged.pages[i] {
                     any_page = true;
-                    if page.arena < self.regions.len() as u32
-                        && self.regions[page.arena as usize].is_closed()
+                    if page.arena < self.topology.regions.len() as u32
+                        && self.topology.regions[page.arena as usize].is_closed()
                     {
                         return true;
                     }
@@ -3815,17 +3918,17 @@ impl BufferPool {
             }
         }
         let region = block.region() as usize;
-        region < self.regions.len() && self.regions[region].is_closed()
+        region < self.topology.regions.len() && self.topology.regions[region].is_closed()
     }
 
     /// Whether paged block `id` holds at least one page in another arena than `arena` and zero
     /// pages in `arena` (for example, a block allocated in an epoch-private `kv_rw` and published
     /// into shared `kv_ro`, which must remain cached when its writer's `kv_rw` region closes).
     pub(crate) fn block_published_elsewhere(&self, id: BlockId, arena: u32) -> bool {
-        if id >= self.blocks.len() {
+        if id >= self.store.blocks.len() {
             return false;
         }
-        let paged = match &self.blocks[id] {
+        let paged = match &self.store.blocks[id] {
             Some(block) => match &block.paged {
                 Some(paged) => paged,
                 None => return false,
@@ -3860,14 +3963,14 @@ impl BufferPool {
             self.inv(),
     {
         let mut g: usize = 0;
-        while g < self.groups.len()
+        while g < self.workload.groups.len()
             invariant
                 self.inv(),
                 0 <= g,
-            decreases self.groups.keys_spec().len() - g,
+            decreases self.workload.groups.keys_spec().len() - g,
         {
-            if self.groups.key_at(g).0 == client {
-                let group = self.groups.val_at(g);
+            if self.workload.groups.key_at(g).0 == client {
+                let group = self.workload.groups.val_at(g);
                 let mut c: usize = 0;
                 while c < group.regions.len()
                     invariant
@@ -3898,11 +4001,11 @@ impl BufferPool {
         requires
             self.inv(),
         ensures
-            (rw_region as usize) < self.regions@.len()
-                ==> res == self.regions@[rw_region as int].immutable_partner,
+            (rw_region as usize) < self.topology.regions@.len()
+                ==> res == self.topology.regions@[rw_region as int].immutable_partner,
     {
-        if (rw_region as usize) < self.regions.len() {
-            self.regions[rw_region as usize].immutable_partner
+        if (rw_region as usize) < self.topology.regions.len() {
+            self.topology.regions[rw_region as usize].immutable_partner
         } else {
             None
         }
@@ -3914,19 +4017,19 @@ impl BufferPool {
             self.inv(),
     {
         let mut g: usize = 0;
-        while g < self.groups.len()
+        while g < self.workload.groups.len()
             invariant
                 self.inv(),
                 0 <= g,
-            decreases self.groups.keys_spec().len() - g,
+            decreases self.workload.groups.keys_spec().len() - g,
         {
-            let client = self.groups.key_at(g).0;
-            let group = self.groups.val_at(g);
+            let client = self.workload.groups.key_at(g).0;
+            let group = self.workload.groups.val_at(g);
             if (class as usize) < group.regions.len()
                 && contains_u8(group.regions[class as usize].as_slice(), region)
             {
-                if let Some(cidx) = self.classes_find(client) {
-                    let classes = &self.classes.val_at(cidx).0;
+                if let Some(cidx) = self.topology.classes_find(client) {
+                    let classes = &self.topology.classes.val_at(cidx).0;
                     if (class as usize) < classes.len() {
                         let pages = &classes[class as usize].pages;
                         let mut aligns: Vec<u64> = Vec::with_capacity(pages.len());
@@ -3963,23 +4066,23 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if bid >= self.blocks.len() {
+        if bid >= self.store.blocks.len() {
             return;
         }
         let (rw_ledger, rw_region, dst, set, writer, src_pages): (
@@ -3989,7 +4092,7 @@ impl BufferPool {
             usize,
             ClientId,
             Vec<(usize, Page)>,
-        ) = match &self.blocks[bid] {
+        ) = match &self.store.blocks[bid] {
             Some(block) => match &block.paged {
                 Some(paged) => {
                     let dst = match self.immutable_region_for(paged.arena) {
@@ -4023,16 +4126,16 @@ impl BufferPool {
             Some(i) => i,
             None => return,
         };
-        let ro_ledger = *self.ledgers.key_at(ro_lidx);
+        let ro_ledger = *self.paging.ledgers.key_at(ro_lidx);
         let cross = rw_ledger.0.0 != ro_ledger.0.0
             || rw_ledger.0.1 != ro_ledger.0.1
             || rw_ledger.1 != ro_ledger.1;
-        if cross && self.ledgers.val_at(ro_lidx).lessee().0 != writer {
+        if cross && self.paging.ledgers.val_at(ro_lidx).lessee().0 != writer {
             // The shared immutable ledger's lease has already moved to another session; that
             // session does not map this writer's private `kv_rw` and must not copy from it.
             return;
         }
-        let rw_lidx = self.ledger_find(rw_ledger);
+        let rw_lidx = self.paging.ledger_find(rw_ledger);
         let aligns = self.class_page_aligns(rw_region, class);
         let mut demands: Vec<arena::Demand> = Vec::with_capacity(src_pages.len());
         let mut pin_pages: Vec<Page> = Vec::with_capacity(src_pages.len());
@@ -4041,10 +4144,10 @@ impl BufferPool {
         while i < src_pages.len()
             invariant
                 self.inv(),
-                self.ledgers == old(self).ledgers,
-                ro_lidx < self.ledgers.keys_spec().len(),
+                self.paging.ledgers == old(self).paging.ledgers,
+                ro_lidx < self.paging.ledgers.keys_spec().len(),
                 match rw_lidx {
-                    Some(ri) => ri < self.ledgers.keys_spec().len(),
+                    Some(ri) => ri < self.paging.ledgers.keys_spec().len(),
                     None => true,
                 },
                 0 <= i <= src_pages@.len(),
@@ -4064,12 +4167,12 @@ impl BufferPool {
                 copy_of: Some(Location::Page(p)),
             };
             proof {
-                self.ledgers.lemma_map_view_at(ro_lidx as int);
+                self.paging.ledgers.lemma_map_view_at(ro_lidx as int);
             }
             let already_publishing = if cross {
-                self.ledgers.val_at(ro_lidx).has_external_publish_for_page(p)
+                self.paging.ledgers.val_at(ro_lidx).has_external_publish_for_page(p)
             } else {
-                self.ledgers.val_at(ro_lidx).has_publish_from_page(p)
+                self.paging.ledgers.val_at(ro_lidx).has_publish_from_page(p)
             };
             if already_publishing {
                 i = i + 1;
@@ -4077,7 +4180,7 @@ impl BufferPool {
             }
             let rw_moving = if cross {
                 match rw_lidx {
-                    Some(ri) => self.ledgers.val_at(ri).has_flight_from(p),
+                    Some(ri) => self.paging.ledgers.val_at(ri).has_flight_from(p),
                     None => false,
                 }
             } else {
@@ -4106,27 +4209,27 @@ impl BufferPool {
         while di < deferred.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.classes == old(self).classes,
-                self.trial == old(self).trial,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= di <= deferred@.len(),
             decreases deferred@.len() - di,
         {
             let item = deferred[di];
             let key: UnpublishedKey = (item.block, item.page_index, item.demand.arena);
-            let _ = self.unpublished.insert(key, item);
+            let _ = self.paging.unpublished.insert(key, item);
             di = di + 1;
         }
         if demands.len() == 0 {
@@ -4155,41 +4258,41 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut i: usize = 0;
         while i < demands.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.classes == old(self).classes,
-                self.trial == old(self).trial,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= i <= demands@.len(),
             decreases demands@.len() - i,
         {
@@ -4198,7 +4301,7 @@ impl BufferPool {
                 let mut is_cross = false;
                 if src.arena <= 255 {
                     if let Some(rw_lidx) = self.arena_ledger(src.arena as u8) {
-                        let rw_ledger = *self.ledgers.key_at(rw_lidx);
+                        let rw_ledger = *self.paging.ledgers.key_at(rw_lidx);
                         if rw_ledger.0.0 != ro_ledger.0.0
                             || rw_ledger.0.1 != ro_ledger.0.1
                             || rw_ledger.1 != ro_ledger.1
@@ -4210,10 +4313,10 @@ impl BufferPool {
                         }
                     }
                 }
-                if let Some(pidx) = self.places.find(&(src.arena, src.offset)) {
-                    let bid = *self.places.val_at(pidx) as BlockId;
-                    if bid < self.blocks.len() {
-                        let found_info: Option<(usize, ClientId)> = match &self.blocks[bid] {
+                if let Some(pidx) = self.paging.places.find(&(src.arena, src.offset)) {
+                    let bid = *self.paging.places.val_at(pidx) as BlockId;
+                    if bid < self.store.blocks.len() {
+                        let found_info: Option<(usize, ClientId)> = match &self.store.blocks[bid] {
                             Some(block) if block.cached.is_some() => match &block.paged {
                                 Some(paged) if paged.set == d.block => {
                                     let mut found: Option<usize> = None;
@@ -4239,8 +4342,8 @@ impl BufferPool {
                         };
                         if let Some((page_index, writer)) = found_info {
                             let lessee_ok = if is_cross {
-                                match self.ledger_find(ro_ledger) {
-                                    Some(lidx) => self.ledgers.val_at(lidx).lessee().0 == writer,
+                                match self.paging.ledger_find(ro_ledger) {
+                                    Some(lidx) => self.paging.ledgers.val_at(lidx).lessee().0 == writer,
                                     None => false,
                                 }
                             } else {
@@ -4248,8 +4351,8 @@ impl BufferPool {
                             };
                             if lessee_ok {
                                 let key: UnpublishedKey = (bid, page_index, d.arena);
-                                if self.unpublished.find(&key).is_none() {
-                                    let _ = self.unpublished.insert(
+                                if self.paging.unpublished.find(&key).is_none() {
+                                    let _ = self.paging.unpublished.insert(
                                         key,
                                         UnpublishedItem {
                                             ledger: ro_ledger,
@@ -4277,29 +4380,29 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if self.unpublished.len() == 0 {
+        if self.paging.unpublished.len() == 0 {
             return;
         }
         let target = dst_region as u32;
         let dst_lidx = self.arena_ledger(dst_region);
         let dst_ledger = match dst_lidx {
-            Some(lidx) => Some(*self.ledgers.key_at(lidx)),
+            Some(lidx) => Some(*self.paging.ledgers.key_at(lidx)),
             None => None,
         };
         let saved = self.take_unpublished();
@@ -4312,14 +4415,14 @@ impl BufferPool {
         while i < n
             invariant
                 self.inv(),
-                self.ledgers == old(self).ledgers,
+                self.paging.ledgers == old(self).paging.ledgers,
                 saved.wf(),
                 kept.wf(),
                 seen_src.wf(),
                 n == saved.keys_spec().len(),
                 0 <= i <= n,
                 match dst_lidx {
-                    Some(lidx) => lidx < self.ledgers.keys_spec().len(),
+                    Some(lidx) => lidx < self.paging.ledgers.keys_spec().len(),
                     None => true,
                 },
             decreases n - i,
@@ -4331,7 +4434,7 @@ impl BufferPool {
                 i = i + 1;
                 continue;
             }
-            if item.block >= self.blocks.len() {
+            if item.block >= self.store.blocks.len() {
                 i = i + 1;
                 continue;
             }
@@ -4348,7 +4451,7 @@ impl BufferPool {
                     continue;
                 }
             };
-            let cur_src: Option<(LedgerId, Page)> = match &self.blocks[item.block] {
+            let cur_src: Option<(LedgerId, Page)> = match &self.store.blocks[item.block] {
                 Some(block) if block.cached.is_some() => match &block.paged {
                     Some(paged)
                         if paged.set == item.demand.block
@@ -4370,15 +4473,15 @@ impl BufferPool {
                     || rw_ledger.0.1 != item.ledger.0.1
                     || rw_ledger.1 != item.ledger.1;
                 proof {
-                    self.ledgers.lemma_map_view_at(ro_lidx as int);
+                    self.paging.ledgers.lemma_map_view_at(ro_lidx as int);
                 }
                 if cross {
-                    if self.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {
+                    if self.paging.ledgers.val_at(ro_lidx).has_external_publish_for_page(src) {
                         i = i + 1;
                         continue;
                     }
-                    let rw_moving = match self.ledger_find(rw_ledger) {
-                        Some(rw_lidx) => self.ledgers.val_at(rw_lidx).has_flight_from(src),
+                    let rw_moving = match self.paging.ledger_find(rw_ledger) {
+                        Some(rw_lidx) => self.paging.ledgers.val_at(rw_lidx).has_flight_from(src),
                         None => false,
                     };
                     if rw_moving {
@@ -4392,14 +4495,14 @@ impl BufferPool {
                         continue;
                     }
                 } else {
-                    if self.ledgers.val_at(ro_lidx).has_flight_from(src) {
+                    if self.paging.ledgers.val_at(ro_lidx).has_flight_from(src) {
                         let mut deferred_item = item;
                         deferred_item.retry_pending = true;
                         let _ = kept.insert(key, deferred_item);
                         i = i + 1;
                         continue;
                     }
-                    if self.ledgers.val_at(ro_lidx).has_publish_from_page(src) {
+                    if self.paging.ledgers.val_at(ro_lidx).has_publish_from_page(src) {
                         i = i + 1;
                         continue;
                     }
@@ -4422,26 +4525,26 @@ impl BufferPool {
             }
             i = i + 1;
         }
-        self.unpublished = kept;
+        self.paging.unpublished = kept;
         let mut pi: usize = 0;
         while pi < pins.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.classes == old(self).classes,
-                self.trial == old(self).trial,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= pi <= pins@.len(),
             decreases pins@.len() - pi,
         {
@@ -4472,25 +4575,25 @@ impl BufferPool {
         ensures
             final(self).inv(),
             out.wf(),
-            final(self).ledgers == old(self).ledgers,
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         let mut out: DenseMap<UnpublishedKey, UnpublishedItem> = DenseMap::new();
-        core::mem::swap(&mut self.unpublished, &mut out);
+        core::mem::swap(&mut self.paging.unpublished, &mut out);
         out
     }
 
@@ -4501,24 +4604,24 @@ impl BufferPool {
             items.wf(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).classes == old(self).classes,
-            final(self).trial == old(self).trial,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.trial == old(self).topology.trial,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
-        if self.unpublished.len() == 0 {
-            self.unpublished = items;
+        if self.paging.unpublished.len() == 0 {
+            self.paging.unpublished = items;
             return;
         }
         let n = items.len();
@@ -4528,27 +4631,27 @@ impl BufferPool {
                 self.inv(),
                 items.wf(),
                 n == items.keys_spec().len(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.classes == old(self).classes,
-                self.trial == old(self).trial,
-                self.blocks@ == old(self).blocks@,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.trial == old(self).topology.trial,
+                self.store.blocks@ == old(self).store.blocks@,
                 0 <= i <= n,
             decreases n - i,
         {
             let key = *items.key_at(i);
             let item = *items.val_at(i);
-            let _ = self.unpublished.insert(key, item);
+            let _ = self.paging.unpublished.insert(key, item);
             i = i + 1;
         }
     }
@@ -4569,45 +4672,45 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            super::regions_units_le(old(self).regions@, final(self).regions@),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
     {
         let _ = self.evict_region_slice(region, bytes, false, false, 0, usize::MAX, false);
     }
 
     /// Evicts all unheld cached blocks residing in any epoch-private [`LEDGER_MUTABLE`] arena
     /// leased by closing session `client`, releasing their pages so the private ledger drains and
-    /// retires cleanly at `Close` instead of stranding unusable entries in `self.cache`.
+    /// retires cleanly at `Close` instead of stranding unusable entries in `self.store.cache`.
     pub(crate) fn evict_dual_mutable_for_client(&mut self, client: ClientId)
         requires
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            super::regions_units_le(old(self).regions@, final(self).regions@),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
     {
         let mut regions: Vec<u8> = Vec::new();
         let mut i: usize = 0;
-        while i < self.ledgers.len()
+        while i < self.paging.ledgers.len()
             invariant
                 self.inv(),
                 0 <= i,
-            decreases self.ledgers.keys_spec().len() - i,
+            decreases self.paging.ledgers.keys_spec().len() - i,
         {
-            if self.ledgers.key_at(i).1 == LEDGER_MUTABLE
-                && self.ledgers.val_at(i).lessee().0 == client
+            if self.paging.ledgers.key_at(i).1 == LEDGER_MUTABLE
+                && self.paging.ledgers.val_at(i).lessee().0 == client
             {
-                let arenas = self.ledgers.val_at(i).arenas();
+                let arenas = self.paging.ledgers.val_at(i).arenas();
                 let mut a: usize = 0;
                 while a < arenas.len()
                     invariant
@@ -4627,13 +4730,13 @@ impl BufferPool {
         while r < regions.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                super::regions_units_le(old(self).regions@, self.regions@),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 0 <= r <= regions@.len(),
             decreases regions@.len() - r,
         {
@@ -4657,39 +4760,39 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
             arena <= 255
-                && (arena as int) < old(self).regions@.len()
+                && (arena as int) < old(self).topology.regions@.len()
                 && old(self).region_segmented_spec(arena as u8)
                 ==> forall|peer: ClientId|
-                    #[trigger] old(self).mapped.dom_spec().contains((peer, arena as u8))
+                    #[trigger] old(self).topology.mapped.dom_spec().contains((peer, arena as u8))
                     && old(self).peer_active_writer_spec(queue.0, peer)
                     ==> (
-                        final(self).regions@[arena as int].units_spec()
-                            <= old(self).regions@[arena as int].units_spec()
-                        || final(self).regions@[arena as int].units_spec()
+                        final(self).topology.regions@[arena as int].units_spec()
+                            <= old(self).topology.regions@[arena as int].units_spec()
+                        || final(self).topology.regions@[arena as int].units_spec()
                             <= old(self).peer_effective_mapped_spec(peer, arena as u8)
                     ),
             // On a growing resize, `Completion::Resized` is queued on `completions` before
             // `retry_unpublished` enqueues any `Output::Allocate` on `asked`, so `Machine::next`
             // delivers `Resized` strictly ahead of publish retry upcalls (`ResizeBeforeUpcall`).
             res == Ok(None) ==> exists|k: int|
-                old(self).completions.view().len() <= k
-                    && k < final(self).completions.view().len()
-                    && (#[trigger] final(self).completions.view()[k]).0 == queue
-                    && final(self).completions.view()[k].1 == id
-                    && final(self).completions.view()[k].2 is Resized,
+                old(self).outbox.completions.view().len() <= k
+                    && k < final(self).outbox.completions.view().len()
+                    && (#[trigger] final(self).outbox.completions.view()[k]).0 == queue
+                    && final(self).outbox.completions.view()[k].1 == id
+                    && final(self).outbox.completions.view()[k].2 is Resized,
     {
-        if arena > 255 || (arena as usize) >= self.regions.len() {
+        if arena > 255 || (arena as usize) >= self.topology.regions.len() {
             return Err(Cause::Class);
         }
         let region = arena as u8;
-        let part = self.regions[region as usize].part_bytes;
+        let part = self.topology.regions[region as usize].part_bytes;
         if part == 0 || bytes % part != 0 || bytes / part > u32::MAX as u64 {
             return Err(Cause::Size);
         }
@@ -4697,13 +4800,13 @@ impl BufferPool {
         let owner = self.arena_ledger(region);
         let mut ledger: LedgerId = (queue, 0);
         if let Some(lidx) = owner {
-            let lessee = self.ledgers.val_at(lidx).lessee();
+            let lessee = self.paging.ledgers.val_at(lidx).lessee();
             if lessee.0 != queue.0 || lessee.1 != queue.1 {
                 return Err(Cause::Class);
             }
-            ledger = *self.ledgers.key_at(lidx);
+            ledger = *self.paging.ledgers.key_at(lidx);
         }
-        let now = self.regions[region as usize].units();
+        let now = self.topology.regions[region as usize].units();
         if wanted > now {
             let peer_cap = self.active_peer_cap(queue.0, region);
             let mut eff_wanted = match peer_cap {
@@ -4716,16 +4819,16 @@ impl BufferPool {
             if let Some(peer) = self.dual_peer_for(queue.0, region) {
                 let r_idx = region as usize;
                 let p_idx = peer as usize;
-                if p_idx < self.regions.len() {
-                    let r_span = self.regions[r_idx].span();
-                    let p_span = self.regions[p_idx].span();
+                if p_idx < self.topology.regions.len() {
+                    let r_span = self.topology.regions[r_idx].span();
+                    let p_span = self.topology.regions[p_idx].span();
                     if r_span.0 == p_span.0
                         && r_span.1 == p_span.1
-                        && self.regions[r_idx].unit_bytes == self.regions[p_idx].unit_bytes
+                        && self.topology.regions[r_idx].unit_bytes == self.topology.regions[p_idx].unit_bytes
                     {
                         let total_cap = super::util::sat_sub_u32(r_span.1, r_span.0);
                         let dual_cap =
-                            super::util::sat_sub_u32(total_cap, self.regions[p_idx].units());
+                            super::util::sat_sub_u32(total_cap, self.topology.regions[p_idx].units());
                         if dual_cap < eff_wanted {
                             eff_wanted = dual_cap;
                         }
@@ -4750,18 +4853,18 @@ impl BufferPool {
             }
             // Queue `Completion::Resized` strictly before `retry_unpublished` emits any
             // `Output::Allocate` upcall so allocators always observe grown capacity first.
-            let ghost before_resized = self.completions.view().len();
+            let ghost before_resized = self.outbox.completions.view().len();
             self.complete(queue, id, Completion::Resized { bytes: bytes_now });
-            let ghost after_resized = self.completions.view();
+            let ghost after_resized = self.outbox.completions.view();
             if grown > 0 {
                 self.retry_unpublished(region);
             }
             proof {
-                assert(old(self).completions.view().len() <= before_resized);
+                assert(old(self).outbox.completions.view().len() <= before_resized);
                 assert(before_resized < after_resized.len());
                 assert(after_resized[before_resized as int]
                     == (queue, id, Completion::Resized { bytes: bytes_now }));
-                assert(self.completions.view()[before_resized as int]
+                assert(self.outbox.completions.view()[before_resized as int]
                     == after_resized[before_resized as int]);
             }
             return Ok(None);
@@ -4774,13 +4877,13 @@ impl BufferPool {
                 self.return_due();
                 self.restore_unpublished(saved);
             }
-            let end = self.regions[region as usize].tail_of(wanted);
+            let end = self.topology.regions[region as usize].tail_of(wanted);
             match owner {
                 Some(_) => {
                     let effects = self.ledger_take(ledger, arena::Input::Resize { arena, bytes });
                     self.apply(effects);
-                    let taken = match self.ledger_find(ledger) {
-                        Some(lidx) => self.ledgers.val_at(lidx).arena_bytes(arena),
+                    let taken = match self.paging.ledger_find(ledger) {
+                        Some(lidx) => self.paging.ledgers.val_at(lidx).arena_bytes(arena),
                         None => None,
                     };
                     if taken == Some(bytes) {
@@ -4814,40 +4917,40 @@ impl BufferPool {
             final(self).inv(),
             match res {
                 Some((blocks, _)) => {
-                    &&& final(self).groups.dom_spec().contains((queue.0, group))
+                    &&& final(self).workload.groups.dom_spec().contains((queue.0, group))
                     &&& blocks@.len() == sources@.len()
-                    &&& forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
-                        == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b)
-                    &&& forall|b: BlockId| #[trigger] held_at(final(self).ghost_priv@, b)
-                        == held_at(old(self).ghost_priv@, b) + bid_seq_count(blocks@, b)
+                    &&& forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b)
+                        == held_at(old(self)._ghost_held@, b) + bid_seq_count(blocks@, b)
+                    &&& forall|b: BlockId| #[trigger] held_at(final(self)._ghost_priv@, b)
+                        == held_at(old(self)._ghost_priv@, b) + bid_seq_count(blocks@, b)
                     &&& forall|j: int| 0 <= j < blocks@.len() ==> {
                         let bid = #[trigger] blocks@[j];
-                        &&& (bid as int) < final(self).blocks@.len()
-                        &&& final(self).blocks@[bid as int].is_some()
-                        &&& final(self).blocks@[bid as int].unwrap().valid.nonempty_spec()
-                        &&& final(self).blocks@[bid as int].unwrap().has_storage_spec()
+                        &&& (bid as int) < final(self).store.blocks@.len()
+                        &&& final(self).store.blocks@[bid as int].is_some()
+                        &&& final(self).store.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                        &&& final(self).store.blocks@[bid as int].unwrap().has_storage_spec()
                     }
                 }
-                None => final(self).ghost_held@ == old(self).ghost_held@
-                    && final(self).ghost_priv@ == old(self).ghost_priv@,
+                None => final(self)._ghost_held@ == old(self)._ghost_held@
+                    && final(self)._ghost_priv@ == old(self)._ghost_priv@,
             },
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).copies == old(self).copies,
-            final(self).classes == old(self).classes,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).blocks@.len() >= old(self).blocks@.len(),
-            forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
-                ==> final(self).blocks@[b].is_some()
-                    && final(self).blocks@[b].unwrap().valid == old(self).blocks@[b].unwrap().valid
-                    && final(self).blocks@[b].unwrap().runs@ == old(self).blocks@[b].unwrap().runs@
-                    && final(self).blocks@[b].unwrap().paged == old(self).blocks@[b].unwrap().paged,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.classes == old(self).topology.classes,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).store.blocks@.len() >= old(self).store.blocks@.len(),
+            forall|b: int| 0 <= b < old(self).store.blocks@.len() && old(self).store.blocks@[b].is_some()
+                ==> final(self).store.blocks@[b].is_some()
+                    && final(self).store.blocks@[b].unwrap().valid == old(self).store.blocks@[b].unwrap().valid
+                    && final(self).store.blocks@[b].unwrap().runs@ == old(self).store.blocks@[b].unwrap().runs@
+                    && final(self).store.blocks@[b].unwrap().paged == old(self).store.blocks@[b].unwrap().paged,
     {
         let client = queue.0;
         let shapes = match self.shapes(queue, group) {
@@ -4874,91 +4977,91 @@ impl BufferPool {
             Some(s) => &shapes[s],
             None => return None,
         };
-        let set = self.next_set;
-        if self.placing.find(&(set as u64)).is_some() {
+        let set = self.paging.next_set;
+        if self.paging.placing.find(&(set as u64)).is_some() {
             return None;
         }
-        self.next_set = if self.next_set < usize::MAX { self.next_set + 1 } else { 0 };
+        self.paging.next_set = if self.paging.next_set < usize::MAX { self.paging.next_set + 1 } else { 0 };
         let valid = Validity::In(self.lies_in(shape.region, self.memory(client, group)));
         let mut blocks: Vec<BlockId> = Vec::new();
         let mut listed: Vec<(BlockId, u8, u32, u32)> = Vec::new();
         let mut demands: Vec<arena::Demand> = Vec::new();
         let mut b: usize = 0;
         proof {
-            assert forall|x: BlockId| #[trigger] held_at(old(self).ghost_priv@, x)
-                <= held_at(old(self).ghost_held@, x)
+            assert forall|x: BlockId| #[trigger] held_at(old(self)._ghost_priv@, x)
+                <= held_at(old(self)._ghost_held@, x)
             by {
                 assert(block_roles_ok_fields(
-                    old(self).cache.vals_spec(),
-                    old(self).owners.vals_spec(),
-                    old(self).groups.vals_spec(),
-                    old(self).holds.vals_spec(),
-                    old(self).copies.vals_spec(),
-                    old(self).imported_sources.vals_spec(),
-                    old(self).ghost_held@,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
                     x,
                 ));
             };
-            assert forall|x: BlockId| #[trigger] held_at(old(self).ghost_commit@, x)
-                <= held_at(old(self).ghost_held@, x)
+            assert forall|x: BlockId| #[trigger] held_at(old(self)._ghost_commit@, x)
+                <= held_at(old(self)._ghost_held@, x)
             by {
                 assert(block_roles_ok_fields(
-                    old(self).cache.vals_spec(),
-                    old(self).owners.vals_spec(),
-                    old(self).groups.vals_spec(),
-                    old(self).holds.vals_spec(),
-                    old(self).copies.vals_spec(),
-                    old(self).imported_sources.vals_spec(),
-                    old(self).ghost_held@,
-                    old(self).ghost_priv@,
-                    old(self).ghost_commit@,
+                    old(self).store.cache.vals_spec(),
+                    old(self).workload.owners.vals_spec(),
+                    old(self).workload.groups.vals_spec(),
+                    old(self).store.holds.vals_spec(),
+                    old(self).workload.copies.vals_spec(),
+                    old(self).handoffs.imported_sources.vals_spec(),
+                    old(self)._ghost_held@,
+                    old(self)._ghost_priv@,
+                    old(self)._ghost_commit@,
                     x,
                 ));
             };
         }
         // Every new block holds the class's representation: a load converts into it.
-        let encoding = self.representation(client, class);
+        let encoding = self.topology.representation(client, class);
         while b < sources.len()
             invariant
                 self.inv(),
-                !self.placing.dom_spec().contains(set as u64),
+                !self.paging.placing.dom_spec().contains(set as u64),
                 valid.nonempty_spec(),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.cache == old(self).cache,
-                self.copies == old(self).copies,
-                self.classes == old(self).classes,
-                self.sessions == old(self).sessions,
-                self.imports == old(self).imports,
-                self.ghost_commit@ == old(self).ghost_commit@,
-                self.blocks@.len() >= old(self).blocks@.len(),
-                forall|x: int| 0 <= x < old(self).blocks@.len() && old(self).blocks@[x].is_some()
-                    ==> self.blocks@[x].is_some()
-                        && self.blocks@[x].unwrap().valid == old(self).blocks@[x].unwrap().valid
-                        && self.blocks@[x].unwrap().runs@ == old(self).blocks@[x].unwrap().runs@
-                        && self.blocks@[x].unwrap().paged == old(self).blocks@[x].unwrap().paged,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.store.cache == old(self).store.cache,
+                self.workload.copies == old(self).workload.copies,
+                self.topology.classes == old(self).topology.classes,
+                self.topology.sessions == old(self).topology.sessions,
+                self.handoffs.imports == old(self).handoffs.imports,
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                self.store.blocks@.len() >= old(self).store.blocks@.len(),
+                forall|x: int| 0 <= x < old(self).store.blocks@.len() && old(self).store.blocks@[x].is_some()
+                    ==> self.store.blocks@[x].is_some()
+                        && self.store.blocks@[x].unwrap().valid == old(self).store.blocks@[x].unwrap().valid
+                        && self.store.blocks@[x].unwrap().runs@ == old(self).store.blocks@[x].unwrap().runs@
+                        && self.store.blocks@[x].unwrap().paged == old(self).store.blocks@[x].unwrap().paged,
                 0 <= b <= sources@.len(),
                 blocks@.len() == b,
                 forall|j: int| 0 <= j < blocks@.len() ==> {
                     let bid = #[trigger] blocks@[j];
-                    &&& (bid as int) < self.blocks@.len()
-                    &&& self.blocks@[bid as int].is_some()
-                    &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
-                    &&& self.blocks@[bid as int].unwrap().has_storage_spec()
+                    &&& (bid as int) < self.store.blocks@.len()
+                    &&& self.store.blocks@[bid as int].is_some()
+                    &&& self.store.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                    &&& self.store.blocks@[bid as int].unwrap().has_storage_spec()
                 },
-                forall|x: BlockId| #[trigger] held_at(old(self).ghost_priv@, x) <= held_at(old(self).ghost_held@, x),
-                forall|x: BlockId| #[trigger] held_at(old(self).ghost_commit@, x) <= held_at(old(self).ghost_held@, x),
-                forall|x: BlockId| #[trigger] held_at(self.ghost_held@, x)
-                    == held_at(old(self).ghost_held@, x)
+                forall|x: BlockId| #[trigger] held_at(old(self)._ghost_priv@, x) <= held_at(old(self)._ghost_held@, x),
+                forall|x: BlockId| #[trigger] held_at(old(self)._ghost_commit@, x) <= held_at(old(self)._ghost_held@, x),
+                forall|x: BlockId| #[trigger] held_at(self._ghost_held@, x)
+                    == held_at(old(self)._ghost_held@, x)
                         + bid_seq_count(blocks@, x)
                         + seq_sum(listed@, f_placing_block_refs(x)),
-                forall|x: BlockId| #[trigger] held_at(self.ghost_priv@, x)
-                    == held_at(old(self).ghost_priv@, x) + bid_seq_count(blocks@, x),
+                forall|x: BlockId| #[trigger] held_at(self._ghost_priv@, x)
+                    == held_at(old(self)._ghost_priv@, x) + bid_seq_count(blocks@, x),
             decreases sources@.len() - b,
         {
             let ghost pre_blocks = blocks@;
@@ -5002,16 +5105,16 @@ impl BufferPool {
             let item = (bid, class, at, shape.pages.len() as u32);
             listed.push(item);
             proof {
-                assert forall|x: BlockId| #[trigger] held_at(self.ghost_held@, x)
-                    == held_at(old(self).ghost_held@, x)
+                assert forall|x: BlockId| #[trigger] held_at(self._ghost_held@, x)
+                    == held_at(old(self)._ghost_held@, x)
                         + bid_seq_count(blocks@, x)
                         + seq_sum(listed@, f_placing_block_refs(x))
                 by {
                     lemma_seq_sum_push(pre_blocks, bid, f_bid_count(x));
                     lemma_seq_sum_push(pre_listed, item, f_placing_block_refs(x));
                 };
-                assert forall|x: BlockId| #[trigger] held_at(self.ghost_priv@, x)
-                    == held_at(old(self).ghost_priv@, x) + bid_seq_count(blocks@, x)
+                assert forall|x: BlockId| #[trigger] held_at(self._ghost_priv@, x)
+                    == held_at(old(self)._ghost_priv@, x) + bid_seq_count(blocks@, x)
                 by {
                     lemma_seq_sum_push(pre_blocks, bid, f_bid_count(x));
                 };
@@ -5026,9 +5129,9 @@ impl BufferPool {
 
     /// Spec predicate for whether `class` of `client` is a paged context class.
     pub(crate) open spec fn paged_class_spec(&self, client: ClientId, class: u8) -> bool {
-        self.classes.dom_spec().contains(client)
-            && (class as usize) < self.classes.map_view()[client].0@.len()
-            && self.classes.map_view()[client].0@[class as int].context.is_some()
+        self.topology.classes.dom_spec().contains(client)
+            && (class as usize) < self.topology.classes.map_view()[client].0@.len()
+            && self.topology.classes.map_view()[client].0@[class as int].context.is_some()
     }
 
     /// Whether class `class` of session `client` holds its blocks as pages: a class of a context
@@ -5039,12 +5142,12 @@ impl BufferPool {
         ensures
             res == self.paged_class_spec(client, class),
     {
-        match self.classes_find(client) {
+        match self.topology.classes_find(client) {
             Some(idx) => {
                 proof {
-                    self.classes.lemma_map_view_at(idx as int);
+                    self.topology.classes.lemma_map_view_at(idx as int);
                 }
-                let list = &self.classes.val_at(idx).0;
+                let list = &self.topology.classes.val_at(idx).0;
                 if (class as usize) < list.len() {
                     list[class as usize].context.is_some()
                 } else {
@@ -5059,34 +5162,34 @@ impl BufferPool {
     pub(crate) fn reclaim_all(&mut self, lists: Vec<Vec<BlockId>>)
         requires
             old(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_held@, b) >= seq_sum(lists@, f_vec_bid_refs(b)),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) >= seq_sum(lists@, f_vec_bid_refs(b)),
-            forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) + seq_sum(lists@, f_vec_bid_refs(b))
-                <= held_at(old(self).ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_held@, b) >= seq_sum(lists@, f_vec_bid_refs(b)),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_priv@, b) >= seq_sum(lists@, f_vec_bid_refs(b)),
+            forall|b: BlockId| #[trigger] held_at(old(self)._ghost_commit@, b) + seq_sum(lists@, f_vec_bid_refs(b))
+                <= held_at(old(self)._ghost_held@, b),
         ensures
             final(self).inv(),
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b) + seq_sum(lists@, f_vec_bid_refs(b))
-                == held_at(old(self).ghost_held@, b),
-            forall|b: BlockId| #[trigger] held_at(final(self).ghost_priv@, b) + seq_sum(lists@, f_vec_bid_refs(b))
-                == held_at(old(self).ghost_priv@, b),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_held@, b) + seq_sum(lists@, f_vec_bid_refs(b))
+                == held_at(old(self)._ghost_held@, b),
+            forall|b: BlockId| #[trigger] held_at(final(self)._ghost_priv@, b) + seq_sum(lists@, f_vec_bid_refs(b))
+                == held_at(old(self)._ghost_priv@, b),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
-        let ghost pre_gh = self.ghost_held@;
-        let ghost pre_gp = self.ghost_priv@;
-        let ghost pre_gc = self.ghost_commit@;
+        let ghost pre_gh = self._ghost_held@;
+        let ghost pre_gp = self._ghost_priv@;
+        let ghost pre_gc = self._ghost_commit@;
         proof {
             assert forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(pre_gh, b)
             by {
                 assert(block_roles_ok_fields(
-                    self.cache.vals_spec(),
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.copies.vals_spec(),
-                    self.imported_sources.vals_spec(),
+                    self.store.cache.vals_spec(),
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    self.handoffs.imported_sources.vals_spec(),
                     pre_gh,
                     pre_gp,
                     pre_gc,
@@ -5099,22 +5202,22 @@ impl BufferPool {
             invariant
                 self.inv(),
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= i <= lists@.len(),
-                pre_gh == old(self).ghost_held@,
-                pre_gp == old(self).ghost_priv@,
-                pre_gc == old(self).ghost_commit@,
-                self.ghost_commit@ == pre_gc,
+                pre_gh == old(self)._ghost_held@,
+                pre_gp == old(self)._ghost_priv@,
+                pre_gc == old(self)._ghost_commit@,
+                self._ghost_commit@ == pre_gc,
                 forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(pre_gh, b),
                 forall|b: BlockId| #[trigger] held_at(pre_gh, b) >= seq_sum(lists@, f_vec_bid_refs(b)),
                 forall|b: BlockId| #[trigger] held_at(pre_gp, b) >= seq_sum(lists@, f_vec_bid_refs(b)),
                 forall|b: BlockId| #[trigger] held_at(pre_gc, b) + seq_sum(lists@, f_vec_bid_refs(b))
                     <= held_at(pre_gh, b),
-                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     + seq_sum(lists@.subrange(0, i as int), f_vec_bid_refs(b))
                     == held_at(pre_gh, b),
-                forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b)
                     + seq_sum(lists@.subrange(0, i as int), f_vec_bid_refs(b))
                     == held_at(pre_gp, b),
             decreases lists@.len() - i,
@@ -5124,24 +5227,24 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@.len() == old(self).regions@.len(),
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@.len() == old(self).topology.regions@.len(),
                     0 <= i < lists@.len(),
                     0 <= k <= lists@[i as int]@.len(),
-                    pre_gh == old(self).ghost_held@,
-                    pre_gp == old(self).ghost_priv@,
-                    pre_gc == old(self).ghost_commit@,
-                    self.ghost_commit@ == pre_gc,
+                    pre_gh == old(self)._ghost_held@,
+                    pre_gp == old(self)._ghost_priv@,
+                    pre_gc == old(self)._ghost_commit@,
+                    self._ghost_commit@ == pre_gc,
                     forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(pre_gh, b),
                     forall|b: BlockId| #[trigger] held_at(pre_gh, b) >= seq_sum(lists@, f_vec_bid_refs(b)),
                     forall|b: BlockId| #[trigger] held_at(pre_gp, b) >= seq_sum(lists@, f_vec_bid_refs(b)),
                     forall|b: BlockId| #[trigger] held_at(pre_gc, b) + seq_sum(lists@, f_vec_bid_refs(b))
                         <= held_at(pre_gh, b),
-                    forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                         + seq_sum(lists@.subrange(0, i as int), f_vec_bid_refs(b))
                         + bid_seq_count(lists@[i as int]@.subrange(0, k as int), b)
                         == held_at(pre_gh, b),
-                    forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                    forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b)
                         + seq_sum(lists@.subrange(0, i as int), f_vec_bid_refs(b))
                         + bid_seq_count(lists@[i as int]@.subrange(0, k as int), b)
                         == held_at(pre_gp, b),
@@ -5168,20 +5271,20 @@ impl BufferPool {
                     lemma_bid_seq_count_suffix_step(row, k as int);
                     assert(held_at(pre_gh, bid) >= seq_sum(lists@, f_vec_bid_refs(bid)));
                     assert(held_at(pre_gp, bid) >= seq_sum(lists@, f_vec_bid_refs(bid)));
-                    assert(held_at(self.ghost_held@, bid) >= 1);
-                    assert(held_at(self.ghost_priv@, bid) >= 1);
-                    let ghost step_gp = self.ghost_priv@;
-                    self.ghost_priv = Ghost(held_dec(step_gp, bid, 1));
+                    assert(held_at(self._ghost_held@, bid) >= 1);
+                    assert(held_at(self._ghost_priv@, bid) >= 1);
+                    let ghost step_gp = self._ghost_priv@;
+                    self._ghost_priv = Ghost(held_dec(step_gp, bid, 1));
                     lemma_roles_ok_drop_ghost_priv(
-                        self.cache.vals_spec(),
-                        self.owners.vals_spec(),
-                        self.groups.vals_spec(),
-                        self.holds.vals_spec(),
-                        self.copies.vals_spec(),
-                        self.imported_sources.vals_spec(),
-                        self.ghost_held@,
+                        self.store.cache.vals_spec(),
+                        self.workload.owners.vals_spec(),
+                        self.workload.groups.vals_spec(),
+                        self.store.holds.vals_spec(),
+                        self.workload.copies.vals_spec(),
+                        self.handoffs.imported_sources.vals_spec(),
+                        self._ghost_held@,
                         step_gp,
-                        self.ghost_commit@,
+                        self._ghost_commit@,
                         bid,
                     );
                 }
@@ -5189,14 +5292,14 @@ impl BufferPool {
                 proof {
                     let row = lists@[i as int]@;
                     assert(row.subrange(0, k as int).push(bid) =~= row.subrange(0, k + 1));
-                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                         + seq_sum(lists@.subrange(0, i as int), f_vec_bid_refs(b))
                         + bid_seq_count(row.subrange(0, k + 1), b)
                         == held_at(pre_gh, b)
                     by {
                         lemma_seq_sum_push(row.subrange(0, k as int), bid, f_bid_count(b));
                     };
-                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                    assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b)
                         + seq_sum(lists@.subrange(0, i as int), f_vec_bid_refs(b))
                         + bid_seq_count(row.subrange(0, k + 1), b)
                         == held_at(pre_gp, b)
@@ -5209,13 +5312,13 @@ impl BufferPool {
             proof {
                 assert(lists@[i as int]@.subrange(0, lists@[i as int]@.len() as int) =~= lists@[i as int]@);
                 assert(lists@.subrange(0, i as int).push(lists@[i as int]) =~= lists@.subrange(0, i + 1));
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_held@, b)
                     + seq_sum(lists@.subrange(0, i + 1), f_vec_bid_refs(b))
                     == held_at(pre_gh, b)
                 by {
                     lemma_seq_sum_push(lists@.subrange(0, i as int), lists@[i as int], f_vec_bid_refs(b));
                 };
-                assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                assert forall|b: BlockId| #[trigger] held_at(self._ghost_priv@, b)
                     + seq_sum(lists@.subrange(0, i + 1), f_vec_bid_refs(b))
                     == held_at(pre_gp, b)
                 by {
@@ -5240,7 +5343,7 @@ impl BufferPool {
             return None;
         }
         let whole = places[0];
-        let found = match self.class(client, class) {
+        let found = match self.topology.class(client, class) {
             Ok(c) => c,
             Err(_) => return None,
         };
@@ -5293,24 +5396,24 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         let mut leased: Vec<LedgerId> = Vec::new();
         let mut i: usize = 0;
-        while i < self.ledgers.len()
+        while i < self.paging.ledgers.len()
             invariant
                 self.inv(),
                 0 <= i,
-            decreases self.ledgers.keys_spec().len() - i,
+            decreases self.paging.ledgers.keys_spec().len() - i,
         {
-            let lessee = self.ledgers.val_at(i).lessee();
+            let lessee = self.paging.ledgers.val_at(i).lessee();
             if lessee.0 == queue.0 && lessee.1 == queue.1 {
-                leased.push(*self.ledgers.key_at(i));
+                leased.push(*self.paging.ledgers.key_at(i));
             }
             i = i + 1;
         }
@@ -5321,12 +5424,12 @@ impl BufferPool {
         while k < leased.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
                 0 <= k <= leased@.len(),
             decreases leased@.len() - k,
         {
@@ -5350,20 +5453,20 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).copies == old(self).copies,
-            final(self).sessions == old(self).sessions,
-            final(self).imports == old(self).imports,
-            final(self).imported_sources == old(self).imported_sources,
-            final(self).owners == old(self).owners,
-            final(self).cache == old(self).cache,
-            final(self).blocks@ == old(self).blocks@,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.copies == old(self).workload.copies,
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).handoffs.imports == old(self).handoffs.imports,
+            final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.blocks@ == old(self).store.blocks@,
     {
         if let Some(paged) = paged {
             let fallback: LedgerId = (paged.ledger, paged.tag);
@@ -5372,28 +5475,28 @@ impl BufferPool {
             while i < paged.pages.len()
                 invariant
                     self.inv(),
-                    self.ghost_held@ == old(self).ghost_held@,
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
                     keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@ == old(self).regions@,
-                    self.groups == old(self).groups,
-                    self.copies == old(self).copies,
-                    self.sessions == old(self).sessions,
-                    self.imports == old(self).imports,
-                    self.owners == old(self).owners,
-                    self.cache == old(self).cache,
-                    self.imported_sources == old(self).imported_sources,
-                    self.blocks@ == old(self).blocks@,
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@ == old(self).topology.regions@,
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.copies == old(self).workload.copies,
+                    self.topology.sessions == old(self).topology.sessions,
+                    self.handoffs.imports == old(self).handoffs.imports,
+                    self.workload.owners == old(self).workload.owners,
+                    self.store.cache == old(self).store.cache,
+                    self.handoffs.imported_sources == old(self).handoffs.imported_sources,
+                    self.store.blocks@ == old(self).store.blocks@,
                     0 <= i <= paged.pages@.len(),
                 decreases paged.pages@.len() - i,
             {
                 if let Location::Page(p) = paged.pages[i] {
-                    let _ = self.places.remove(&(p.arena, p.offset));
+                    let _ = self.paging.places.remove(&(p.arena, p.offset));
                     let owner_ledger: LedgerId = if p.arena <= 255 {
                         match self.arena_ledger(p.arena as u8) {
-                            Some(lidx) => *self.ledgers.key_at(lidx),
+                            Some(lidx) => *self.paging.ledgers.key_at(lidx),
                             None => fallback,
                         }
                     } else {
@@ -5403,7 +5506,7 @@ impl BufferPool {
                         match self.immutable_region_for(p.arena as u8) {
                             Some(ro) => match self.arena_ledger(ro) {
                                 Some(ro_lidx) => {
-                                    let rl = *self.ledgers.key_at(ro_lidx);
+                                    let rl = *self.paging.ledgers.key_at(ro_lidx);
                                     if rl.0.0 != owner_ledger.0.0
                                         || rl.0.1 != owner_ledger.0.1
                                         || rl.1 != owner_ledger.1
@@ -5422,8 +5525,8 @@ impl BufferPool {
                     };
                     if let Some(ro_ledger) = ro_partner {
                         self.cancel_external_publish_in(ro_ledger, p);
-                        let in_flight = match self.ledger_find(ro_ledger) {
-                            Some(ro_lidx) => self.ledgers.val_at(ro_lidx).has_flight_from(p),
+                        let in_flight = match self.paging.ledger_find(ro_ledger) {
+                            Some(ro_lidx) => self.paging.ledgers.val_at(ro_lidx).has_flight_from(p),
                             None => false,
                         };
                         if in_flight {
@@ -5464,50 +5567,50 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            super::regions_units_le(old(self).regions@, final(self).regions@),
-            final(self).groups == old(self).groups,
-            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
-            forall|t: (QueueId, RequestId)| #[trigger] final(self).copies.dom_spec().contains(t) ==> (
-                old(self).copies.dom_spec().contains(t)
-                && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+            forall|t: (QueueId, RequestId)| #[trigger] final(self).workload.copies.dom_spec().contains(t) ==> (
+                old(self).workload.copies.dom_spec().contains(t)
+                && final(self).workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
             ),
     {
         let mut queues: Vec<LedgerId> = Vec::new();
         let mut i: usize = 0;
-        while i < self.ledgers.len()
+        while i < self.paging.ledgers.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 0 <= i,
-            decreases self.ledgers.keys_spec().len() - i,
+            decreases self.paging.ledgers.keys_spec().len() - i,
         {
-            queues.push(*self.ledgers.key_at(i));
+            queues.push(*self.paging.ledgers.key_at(i));
             i = i + 1;
         }
         let mut k: usize = 0;
         while k < queues.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                super::regions_units_le(old(self).regions@, self.regions@),
-                self.groups == old(self).groups,
-                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
-                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
-                    old(self).copies.dom_spec().contains(t)
-                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners.dom_spec() =~= old(self).workload.owners.dom_spec(),
+                forall|t: (QueueId, RequestId)| #[trigger] self.workload.copies.dom_spec().contains(t) ==> (
+                    old(self).workload.copies.dom_spec().contains(t)
+                    && self.workload.copies.map_view()[t] == old(self).workload.copies.map_view()[t]
                 ),
                 0 <= k <= queues@.len(),
             decreases queues@.len() - k,
@@ -5532,61 +5635,61 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            held_eq(final(self).ghost_held@, old(self).ghost_held@),
-            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
-            super::regions_units_le(old(self).regions@, final(self).regions@),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
     {
         proof {
             reveal(super::dirty_ledgers_wf);
         }
-        if self.dirty_ledgers.len() == 0 {
+        if self.paging.dirty_ledgers.len() == 0 {
             return;
         }
-        let mut dirty: Vec<LedgerId> = Vec::with_capacity(self.dirty_ledgers.len());
+        let mut dirty: Vec<LedgerId> = Vec::with_capacity(self.paging.dirty_ledgers.len());
         let mut i: usize = 0;
-        while i < self.dirty_ledgers.len()
+        while i < self.paging.dirty_ledgers.len()
             invariant
                 self.inv(),
-                self.dirty_ledgers.wf(),
-                0 <= i <= self.dirty_ledgers.keys_spec().len(),
-            decreases self.dirty_ledgers.keys_spec().len() - i,
+                self.paging.dirty_ledgers.wf(),
+                0 <= i <= self.paging.dirty_ledgers.keys_spec().len(),
+            decreases self.paging.dirty_ledgers.keys_spec().len() - i,
         {
-            dirty.push(*self.dirty_ledgers.key_at(i));
+            dirty.push(*self.paging.dirty_ledgers.key_at(i));
             i = i + 1;
         }
-        self.dirty_ledgers = DenseMap::new();
+        self.paging.dirty_ledgers = DenseMap::new();
         let mut k: usize = 0;
         while k < dirty.len()
             invariant
                 self.inv(),
-                held_eq(self.ghost_held@, old(self).ghost_held@),
-                held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                self.ghost_commit@ == old(self).ghost_commit@,
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                super::regions_units_le(old(self).regions@, self.regions@),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
                 0 <= k <= dirty@.len(),
             decreases dirty@.len() - k,
         {
             let queue = dirty[k];
             let effects = self.ledger_flush_retired(queue);
             self.apply(effects);
-            if let Some(lidx) = self.ledger_find(queue) {
-                let lessee = self.ledgers.val_at(lidx).lessee();
-                if self.sessions_find(lessee.0).is_none()
-                    && self.ledgers.val_at(lidx).holds_nothing()
+            if let Some(lidx) = self.paging.ledger_find(queue) {
+                let lessee = self.paging.ledgers.val_at(lidx).lessee();
+                if self.topology.sessions_find(lessee.0).is_none()
+                    && self.paging.ledgers.val_at(lidx).holds_nothing()
                     && !self.mapped_by_open(lidx, None)
                 {
-                    let _ = self.ledgers.remove(&queue);
+                    let _ = self.paging.ledgers.remove(&queue);
                     proof {
                         reveal(super::dirty_ledgers_wf);
                     }
-                    let _ = self.dirty_ledgers.remove(&queue);
+                    let _ = self.paging.dirty_ledgers.remove(&queue);
                 }
             }
             k = k + 1;
@@ -5598,17 +5701,17 @@ impl BufferPool {
     fn mapped_by_open(&self, lidx: usize, closing: Option<ClientId>) -> bool
         requires
             self.inv(),
-            lidx < self.ledgers.keys_spec().len(),
+            lidx < self.paging.ledgers.keys_spec().len(),
     {
-        let arenas = self.ledgers.val_at(lidx).arenas();
+        let arenas = self.paging.ledgers.val_at(lidx).arenas();
         let mut s: usize = 0;
-        while s < self.sessions.len()
+        while s < self.topology.sessions.len()
             invariant
                 self.inv(),
                 0 <= s,
-            decreases self.sessions.keys_spec().len() - s,
+            decreases self.topology.sessions.keys_spec().len() - s,
         {
-            let client = *self.sessions.key_at(s);
+            let client = *self.topology.sessions.key_at(s);
             let other = match closing {
                 Some(c) => c != client,
                 None => true,
@@ -5643,43 +5746,43 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
-            final(self).ghost_held@ == old(self).ghost_held@,
-            final(self).ghost_priv@ == old(self).ghost_priv@,
-            final(self).ghost_commit@ == old(self).ghost_commit@,
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
             keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@ == old(self).regions@,
-            final(self).groups == old(self).groups,
-            final(self).owners == old(self).owners,
-            final(self).copies == old(self).copies,
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).workload.copies == old(self).workload.copies,
     {
         // The closing session's queue pairs name no page set any more: every ledger hears it
         // first, and states the sets only they fixed movable again to its lessee's allocator.
         if let Some(c) = client {
             let mut every: Vec<LedgerId> = Vec::new();
             let mut q: usize = 0;
-            while q < self.ledgers.len()
+            while q < self.paging.ledgers.len()
                 invariant
                     self.inv(),
                     0 <= q,
-                decreases self.ledgers.keys_spec().len() - q,
+                decreases self.paging.ledgers.keys_spec().len() - q,
             {
-                every.push(*self.ledgers.key_at(q));
+                every.push(*self.paging.ledgers.key_at(q));
                 q = q + 1;
             }
             let mut e: usize = 0;
             while e < every.len()
                 invariant
                     self.inv(),
-                    self.ghost_held@ == old(self).ghost_held@,
-                    self.ghost_priv@ == old(self).ghost_priv@,
-                    self.ghost_commit@ == old(self).ghost_commit@,
+                    self._ghost_held@ == old(self)._ghost_held@,
+                    self._ghost_priv@ == old(self)._ghost_priv@,
+                    self._ghost_commit@ == old(self)._ghost_commit@,
                     keeps_outputs(*old(self), *self),
-                    self.now == old(self).now,
-                    self.regions@ == old(self).regions@,
-                    self.groups == old(self).groups,
-                    self.owners == old(self).owners,
-                    self.copies == old(self).copies,
+                    self.workload.now == old(self).workload.now,
+                    self.topology.regions@ == old(self).topology.regions@,
+                    self.workload.groups == old(self).workload.groups,
+                    self.workload.owners == old(self).workload.owners,
+                    self.workload.copies == old(self).workload.copies,
                     0 <= e <= every@.len(),
                 decreases every@.len() - e,
             {
@@ -5690,31 +5793,31 @@ impl BufferPool {
         }
         let mut queues: Vec<LedgerId> = Vec::new();
         let mut q: usize = 0;
-        while q < self.ledgers.len()
+        while q < self.paging.ledgers.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.copies == old(self).copies,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
                 0 <= q,
-            decreases self.ledgers.keys_spec().len() - q,
+            decreases self.paging.ledgers.keys_spec().len() - q,
         {
-            let queue = *self.ledgers.key_at(q);
+            let queue = *self.paging.ledgers.key_at(q);
             // A ledger goes with its lessee's session, whichever session's admission made it.
-            let lessee = self.ledgers.val_at(q).lessee();
+            let lessee = self.paging.ledgers.val_at(q).lessee();
             let closed = match client {
                 Some(c) => lessee.0 == c,
-                None => self.sessions_find(lessee.0).is_none(),
+                None => self.topology.sessions_find(lessee.0).is_none(),
             };
             // It stays while a session that maps its arenas is open: that session takes its
             // lease (`Lease`).
-            if closed && self.ledgers.val_at(q).holds_nothing() && !self.mapped_by_open(q, client) {
+            if closed && self.paging.ledgers.val_at(q).holds_nothing() && !self.mapped_by_open(q, client) {
                 queues.push(queue);
             }
             q = q + 1;
@@ -5723,23 +5826,23 @@ impl BufferPool {
         while r < queues.len()
             invariant
                 self.inv(),
-                self.ghost_held@ == old(self).ghost_held@,
-                self.ghost_priv@ == old(self).ghost_priv@,
-                self.ghost_commit@ == old(self).ghost_commit@,
+                self._ghost_held@ == old(self)._ghost_held@,
+                self._ghost_priv@ == old(self)._ghost_priv@,
+                self._ghost_commit@ == old(self)._ghost_commit@,
                 keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@ == old(self).regions@,
-                self.groups == old(self).groups,
-                self.owners == old(self).owners,
-                self.copies == old(self).copies,
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@ == old(self).topology.regions@,
+                self.workload.groups == old(self).workload.groups,
+                self.workload.owners == old(self).workload.owners,
+                self.workload.copies == old(self).workload.copies,
                 0 <= r <= queues@.len(),
             decreases queues@.len() - r,
         {
-            let _ = self.ledgers.remove(&queues[r]);
+            let _ = self.paging.ledgers.remove(&queues[r]);
             proof {
                 reveal(super::dirty_ledgers_wf);
             }
-            let _ = self.dirty_ledgers.remove(&queues[r]);
+            let _ = self.paging.dirty_ledgers.remove(&queues[r]);
             r = r + 1;
         }
     }
@@ -6115,7 +6218,7 @@ impl BufferPool {
     /// ([`BufferPool::resume`]).
     pub(crate) fn outstanding(&self) -> Vec<Output> {
         let mut outstanding = Vec::new();
-        for (name, ledger) in self.ledgers.iter() {
+        for (name, ledger) in self.paging.ledgers.iter() {
             let tag_arena = self.upcall_arena(*name, ledger.lessee(), ledger.first_arena());
             for output in ledger.outstanding() {
                 match output {
