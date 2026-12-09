@@ -142,6 +142,7 @@ mod tests {
         shared::<Lease<ReadOnly>>();
         shared::<Lease<ReadWrite>>();
         shared::<Nvml>();
+        shared::<driver_gate::StepBarrier>();
         shared::<runtime::PhysicalSlab>();
         shared::<runtime::SlabPool>();
         shared::<runtime::SlabLease>();

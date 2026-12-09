@@ -19,9 +19,9 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hlse_core::graph_lease::{BipartiteGate, ThreadLockState};
 
@@ -779,6 +779,77 @@ pub fn exit_collective_submit() {
     GATE.exit_a(None);
 }
 
+/// Lock-free intra-process pre-launch step barrier aligning local TP ranks right before
+/// `cuGraphLaunch` to eliminate host-dispatch stagger at the first collective of each step.
+///
+/// Packs monotonic `(step + 1)` in the upper 32 bits and the arrived rank count (saturating
+/// `u32`, never carrying into the step tag) in the lower 32 bits, with a bounded 2 ms spin
+/// timeout so a diverging rank can never deadlock peers.
+#[derive(Debug)]
+pub struct StepBarrier {
+    ranks: u32,
+    state: AtomicU64,
+}
+
+impl StepBarrier {
+    /// Creates a barrier expecting `ranks` local participants per step.
+    #[must_use]
+    pub fn new(ranks: usize) -> Self {
+        Self {
+            ranks: u32::try_from(ranks).unwrap_or(u32::MAX),
+            state: AtomicU64::new(0),
+        }
+    }
+
+    /// Waits briefly until all local ranks reach `step` (or a newer step supersedes it).
+    pub fn arrive(&self, step: u64) {
+        if self.ranks <= 1 {
+            return;
+        }
+        let target = self.ranks;
+        let tag_step = u64::from(step.wrapping_add(1) as u32);
+        let tag = tag_step << 32;
+
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            let cur_step = cur >> 32;
+            let next = if cur_step == tag_step {
+                let count = (cur as u32).saturating_add(1);
+                tag | u64::from(count)
+            } else if cur_step < tag_step {
+                tag | 1
+            } else {
+                return;
+            };
+            if self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if (next as u32) >= target {
+                    return;
+                }
+                break;
+            }
+        }
+
+        // Spin tightly for up to 2 ms; throttle clock reads so the spin loop stays light.
+        let deadline = Instant::now() + Duration::from_millis(2);
+        let mut spins: u32 = 0;
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if (cur >> 32) != tag_step || (cur as u32) >= target {
+                return;
+            }
+            spins = spins.wrapping_add(1);
+            if spins.is_multiple_of(64) && Instant::now() >= deadline {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::panic::Location;
@@ -1359,5 +1430,57 @@ mod tests {
         reclaim.join().unwrap();
         assert!(unmap_done.load(Ordering::Acquire));
         lane.release();
+    }
+
+    /// Repeated arrivals on the same step saturate the low 32-bit arrival count and never carry
+    /// into the upper 32-bit monotonic step tag.
+    #[test]
+    fn step_barrier_over_255_arrivals_never_corrupts_step_tag() {
+        let barrier = super::StepBarrier::new(2);
+        // Simulate 300 arrivals on step 1: after reaching target 2 each returns immediately, and
+        // the step tag stays pinned at (1 + 1) == 2.
+        barrier.state.store((2_u64 << 32) | 2, Ordering::Release);
+        for _ in 0..300 {
+            barrier.arrive(1);
+        }
+        let packed = barrier.state.load(Ordering::Acquire);
+        assert_eq!(packed >> 32, 2);
+        assert_eq!(packed as u32, 302);
+    }
+
+    #[test]
+    fn step_barrier_aligns_two_local_ranks_and_advances_across_steps() {
+        let barrier = Arc::new(super::StepBarrier::new(2));
+        let step1_entered = Arc::new(AtomicUsize::new(0));
+        let step1_released = Arc::new(AtomicUsize::new(0));
+
+        let b1 = Arc::clone(&barrier);
+        let e1 = Arc::clone(&step1_entered);
+        let r1 = Arc::clone(&step1_released);
+        let peer = thread::spawn(move || {
+            e1.fetch_add(1, Ordering::AcqRel);
+            b1.arrive(1);
+            r1.fetch_add(1, Ordering::AcqRel);
+            b1.arrive(2);
+        });
+
+        // Wait until peer is entering step 1, then release both ranks together across steps 1 and 2.
+        while step1_entered.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        barrier.arrive(1);
+        step1_released.fetch_add(1, Ordering::AcqRel);
+        barrier.arrive(2);
+        peer.join().unwrap();
+
+        assert_eq!(step1_released.load(Ordering::Acquire), 2);
+        let packed = barrier.state.load(Ordering::Acquire);
+        assert_eq!(packed >> 32, 3);
+        assert_eq!(packed as u32, 2);
+
+        // Single-rank barriers return immediately without modifying state.
+        let single = super::StepBarrier::new(1);
+        single.arrive(10);
+        assert_eq!(single.state.load(Ordering::Acquire), 0);
     }
 }
