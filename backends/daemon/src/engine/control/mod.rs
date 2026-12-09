@@ -374,13 +374,12 @@ impl EngineControl {
 
         let mut clients = Vec::with_capacity(launches.len());
         let mut sinks = std::iter::once(stats);
-        for (((((reader, writer), control), version), abi_identity), (launch, (info, state))) in
-            links
-                .into_iter()
-                .zip(controls)
-                .zip(versions)
-                .zip(abis)
-                .zip(launches.iter().zip(started))
+        for (((((reader, writer), control), version), abi_identity), (launch, ready)) in links
+            .into_iter()
+            .zip(controls)
+            .zip(versions)
+            .zip(abis)
+            .zip(launches.iter().zip(started))
         {
             // A peer holds no scheduler, so it reports no statistics.
             let sink = sinks.next().unwrap_or_else(|| Box::new(|_| {}));
@@ -390,7 +389,7 @@ impl EngineControl {
                 control: Some(control),
             };
             clients.push(
-                EngineClient::new(reader, writer, epoch, info, state, sink, process)?
+                EngineClient::with_initial(reader, writer, epoch, ready, sink, process)?
                     .on_host(&launch.host)
                     .speaking(version)
                     .with_abi_identity(&abi_identity),
@@ -585,7 +584,7 @@ impl EngineControl {
 
         let mut clients = Vec::with_capacity(processes.len());
         let mut sinks = std::iter::once(stats);
-        for (((reader, writer, hello, version), (info, known)), (host, engine)) in
+        for (((reader, writer, hello, version), ready), (host, engine)) in
             links.into_iter().zip(started).zip(processes)
         {
             tracing::info!(engine, host, build = %hello.build, version, "the update's target joined this daemon");
@@ -599,7 +598,7 @@ impl EngineControl {
                 control: None,
             };
             clients.push(
-                EngineClient::new(reader, writer, epoch, info, known, sink, process)?
+                EngineClient::with_initial(reader, writer, epoch, ready, sink, process)?
                     .speaking(version)
                     .on_host(host)
                     .with_abi_identity(&hello.abi_identity),
@@ -640,14 +639,16 @@ impl EngineControl {
         let (mut reader, mut writer, hello) = self.accept(engine, exits, abandoned)?;
         let version = welcome(&mut writer, &hello, engine, self.window.current())?;
         loop {
-            // An attaching engine states its state right after the welcome.
-            let message: wire::FromEngine = reader.recv_next()?;
+            // An attaching engine states its state right after the welcome, carrying any local
+            // scheduler `AtomicPage` descriptors beside the frame.
+            let (message, descriptors) = reader.recv_next_with::<wire::FromEngine>()?;
             if let Some(wire::from_engine::Kind::State(state)) = message.kind {
                 anyhow::ensure!(
                     state.state == wire::EngineState::Serving as i32,
                     "engine {engine} attached while it does not serve: {}",
                     state.error
                 );
+                let live_pages = super::client::open_live_pages(&state, &descriptors);
                 let info = state.info.context("the engine reported no info")?;
                 tracing::info!(engine, build = %hello.build, version, "the engine attached");
                 // A daemon adopts the engine of its own node, which runs on this host: the
@@ -658,12 +659,15 @@ impl EngineControl {
                     processes: self.processes.clone(),
                     control,
                 };
-                return EngineClient::new(
+                return EngineClient::with_initial(
                     reader,
                     writer,
                     epoch,
-                    info.try_into()?,
-                    EngineState::Serving,
+                    super::client::ReadyEngine {
+                        info: info.try_into()?,
+                        state: EngineState::Serving,
+                        live_pages,
+                    },
                     stats,
                     process,
                 )
@@ -1451,22 +1455,30 @@ pub(crate) fn start_state(state: wire::State) -> anyhow::Result<Option<(EngineIn
 fn await_starts(
     readers: &mut [&mut Connection],
     engines: &[(String, u64)],
-) -> anyhow::Result<Vec<(EngineInfo, EngineState)>> {
-    let mut started: Vec<Option<(EngineInfo, EngineState)>> =
+) -> anyhow::Result<Vec<super::client::ReadyEngine>> {
+    let mut started: Vec<Option<super::client::ReadyEngine>> =
         (0..readers.len()).map(|_| None).collect();
     loop {
         for (index, reader) in readers.iter_mut().enumerate() {
             let (host, engine) = &engines[index];
             while started[index].is_none() {
-                let message = reader
-                    .try_recv::<wire::FromEngine>()
+                let frame = reader
+                    .try_recv_with::<wire::FromEngine>()
                     .with_context(|| format!("engine {engine} on {host} as it started"))?;
-                let Some(message) = message else {
+                let Some((message, descriptors)) = frame else {
                     break;
                 };
                 if let Some(wire::from_engine::Kind::State(state)) = message.kind {
-                    started[index] =
-                        start_state(state).with_context(|| format!("engine {engine} on {host}"))?;
+                    let live_pages = super::client::open_live_pages(&state, &descriptors);
+                    if let Some((info, ended)) =
+                        start_state(state).with_context(|| format!("engine {engine} on {host}"))?
+                    {
+                        started[index] = Some(super::client::ReadyEngine {
+                            info,
+                            state: ended,
+                            live_pages,
+                        });
+                    }
                 }
             }
         }
@@ -1494,8 +1506,8 @@ fn await_started(
     controls: &mut [Connection],
     launches: &[EngineArgs],
     parked: bool,
-) -> anyhow::Result<Vec<(EngineInfo, EngineState)>> {
-    let mut started: Vec<Option<(EngineInfo, EngineState)>> =
+) -> anyhow::Result<Vec<super::client::ReadyEngine>> {
+    let mut started: Vec<Option<super::client::ReadyEngine>> =
         (0..links.len()).map(|_| None).collect();
     loop {
         for (index, (reader, _)) in links.iter_mut().enumerate() {
@@ -1504,7 +1516,7 @@ fn await_started(
             }
             let engine = launches[index].engine;
             let host = &launches[index].host;
-            while let Some(message) = reader.try_recv::<wire::FromEngine>()? {
+            while let Some((message, descriptors)) = reader.try_recv_with::<wire::FromEngine>()? {
                 let Some(wire::from_engine::Kind::State(state)) = message.kind else {
                     continue;
                 };
@@ -1512,6 +1524,7 @@ fn await_started(
                     Ok(reported @ (wire::EngineState::Serving | wire::EngineState::Parked))
                         if (reported == wire::EngineState::Parked) == parked =>
                     {
+                        let live_pages = super::client::open_live_pages(&state, &descriptors);
                         let info = state.info.context("the engine reported no info")?;
                         let state = if parked {
                             tracing::info!(
@@ -1529,7 +1542,11 @@ fn await_started(
                             );
                             EngineState::Serving
                         };
-                        started[index] = Some((info.try_into()?, state));
+                        started[index] = Some(super::client::ReadyEngine {
+                            info: info.try_into()?,
+                            state,
+                            live_pages,
+                        });
                         break;
                     }
                     Ok(wire::EngineState::Failed) => {
