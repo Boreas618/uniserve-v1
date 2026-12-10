@@ -76,8 +76,8 @@ const fn background_green_ctx_sm_count(
     }
 }
 
-/// Cached per-device background `8-SM` Green Context (`Some(None)` caches graceful fallback when
-/// the driver or GPU does not support Green Context SM partitioning).
+/// Cached per-device background Green Context (`Some(None)` caches graceful fallback when the
+/// driver or GPU does not support Green Context SM partitioning).
 static BACKGROUND_GREEN_CTX: std::sync::LazyLock<
     Mutex<std::collections::HashMap<DeviceId, Option<Arc<GreenContext>>>>,
 > = std::sync::LazyLock::new(|| {
@@ -94,8 +94,8 @@ fn clear_background_green_ctxs() {
     drop(drained);
 }
 
-/// Resolves or creates the cached `8-SM` background Green Context for `device`, returning
-/// `Ok(None)` when the driver or GPU does not support Green Context SM partitioning.
+/// Resolves or creates the cached minimum-partition background Green Context for `device`,
+/// returning `Ok(None)` when the driver or GPU does not support Green Context SM partitioning.
 fn background_green_context(device: DeviceId) -> Result<Option<Arc<GreenContext>>> {
     if let Some(cached) = lock(&BACKGROUND_GREEN_CTX).get(&device) {
         return Ok(cached.clone());
@@ -247,9 +247,13 @@ struct OwnedStream {
     reuse: Option<(DeviceId, i32)>,
 }
 
-/// Default per-(device, priority) ceiling on retained idle streams when
-/// [`Stream::reserve`] has not requested a higher floor.
-const DEFAULT_IDLE_LIMIT: usize = 64;
+/// Default per-(device, priority) ceiling on retained idle streams when [`Stream::reserve`] has
+/// not requested a higher floor: one cached stream per concurrent host thread.
+fn default_idle_limit() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+}
 
 /// Idle streams cached for a single `(DeviceId, priority)` key together with
 /// that key's retention ceiling.
@@ -258,11 +262,11 @@ struct IdleBucket<T> {
     limit: usize,
 }
 
-impl<T> Default for IdleBucket<T> {
-    fn default() -> Self {
+impl<T> IdleBucket<T> {
+    fn with_limit(limit: usize) -> Self {
         Self {
             streams: Vec::new(),
-            limit: DEFAULT_IDLE_LIMIT,
+            limit,
         }
     }
 }
@@ -270,17 +274,29 @@ impl<T> Default for IdleBucket<T> {
 /// Bounded per-(device, priority) idle pool for reusable driver streams.
 struct IdlePool<T> {
     buckets: std::collections::HashMap<(DeviceId, i32), IdleBucket<T>>,
+    default_limit: usize,
 }
 
 impl<T> Default for IdlePool<T> {
     fn default() -> Self {
-        Self {
-            buckets: std::collections::HashMap::new(),
-        }
+        Self::with_default_limit(default_idle_limit())
     }
 }
 
 impl<T> IdlePool<T> {
+    fn with_default_limit(default_limit: usize) -> Self {
+        Self {
+            buckets: std::collections::HashMap::new(),
+            default_limit: default_limit.max(1),
+        }
+    }
+
+    fn bucket(&mut self, key: (DeviceId, i32)) -> &mut IdleBucket<T> {
+        let limit = self.default_limit;
+        self.buckets
+            .entry(key)
+            .or_insert_with(|| IdleBucket::with_limit(limit))
+    }
     fn pop(&mut self, key: (DeviceId, i32)) -> Option<T> {
         self.buckets
             .get_mut(&key)
@@ -290,7 +306,7 @@ impl<T> IdlePool<T> {
     /// Retains `value` when `key`'s bucket has room below its limit; returns `Err(value)` when
     /// full so the caller can drop the excess stream outside the pool lock.
     fn try_push(&mut self, key: (DeviceId, i32), value: T) -> std::result::Result<(), T> {
-        let bucket = self.buckets.entry(key).or_default();
+        let bucket = self.bucket(key);
         if bucket.streams.len() < bucket.limit {
             bucket.streams.push(value);
             Ok(())
@@ -302,7 +318,7 @@ impl<T> IdlePool<T> {
     /// Ensures `key`'s bucket can hold at least `floor` idle streams so
     /// streams created by [`Stream::reserve`] are never dropped on return.
     fn raise_limit(&mut self, key: (DeviceId, i32), floor: usize) {
-        let bucket = self.buckets.entry(key).or_default();
+        let bucket = self.bucket(key);
         bucket.limit = bucket.limit.max(floor);
     }
 
@@ -434,28 +450,30 @@ fn clear_idle() {
 
 #[cfg(test)]
 mod idle_pool_tests {
-    use super::{DEFAULT_IDLE_LIMIT, IdlePool};
+    use super::IdlePool;
     use crate::DeviceId;
 
     #[test]
     fn idle_pool_enforces_default_limit_and_reuses_entries() {
-        let mut pool = IdlePool::<usize>::default();
+        let limit = 8;
+        let mut pool = IdlePool::<usize>::with_default_limit(limit);
         let key = (DeviceId(0), 0);
 
-        for i in 0..(DEFAULT_IDLE_LIMIT + 5) {
+        for i in 0..(limit + 5) {
             let kept = pool.try_push(key, i).is_ok();
-            assert_eq!(kept, i < DEFAULT_IDLE_LIMIT);
+            assert_eq!(kept, i < limit);
         }
-        assert_eq!(pool.pop(key), Some(DEFAULT_IDLE_LIMIT - 1));
+        assert_eq!(pool.pop(key), Some(limit - 1));
         assert!(pool.try_push(key, 999).is_ok());
         assert_eq!(pool.try_push(key, 1000), Err(1000));
     }
 
     #[test]
     fn idle_pool_raise_limit_honors_higher_reservation_monotonically() {
-        let mut pool = IdlePool::<usize>::default();
+        let limit = 8;
+        let mut pool = IdlePool::<usize>::with_default_limit(limit);
         let key = (DeviceId(1), -1);
-        let reserved = DEFAULT_IDLE_LIMIT + 16;
+        let reserved = limit + 16;
 
         pool.raise_limit(key, reserved);
         pool.raise_limit(key, 4);

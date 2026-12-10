@@ -10,19 +10,95 @@ use std::io;
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use service::ReadFile;
 
 use crate::error::{Error, Result};
 
-/// Minimum coalescing window (64 KiB) so small row-strided slices still coalesce on filesystems
-/// reporting a 4 KiB block size.
-const MIN_COALESCE_BYTES: u64 = 64 << 10;
+/// Fallback filesystem block size queried from `/` when a shard's metadata cannot be read.
+fn root_blksize() -> u64 {
+    static ROOT_BLKSIZE: OnceLock<u64> = OnceLock::new();
+    *ROOT_BLKSIZE.get_or_init(|| {
+        std::fs::metadata("/")
+            .map(|meta| meta.blksize())
+            .ok()
+            .filter(|&size| size > 0)
+            .unwrap_or(1)
+    })
+}
 
-/// Read planning parameters derived dynamically from shard filesystem metadata and host
-/// parallelism.
+/// Process-wide bounded checkpoint I/O worker budget sized once to host CPU parallelism so
+/// concurrent multi-rank weight loads share one global concurrency limit (preventing per-rank
+/// thread multiplication) while keeping chunk planning aligned 1:1 with the actual worker count.
+struct SharedIoBudget {
+    capacity: usize,
+    in_use: Mutex<usize>,
+}
+
+struct IoPermits {
+    /// Total worker count granted to this gather (`>= 1`); `reserved` of those are held against
+    /// `IO_BUDGET.in_use` (`workers - 1` helper threads when `workers > 1`, or `0` when running
+    /// single-threaded on the caller).
+    workers: usize,
+    reserved: usize,
+}
+
+impl Drop for IoPermits {
+    fn drop(&mut self) {
+        if self.reserved == 0 {
+            return;
+        }
+        let mut in_use = IO_BUDGET
+            .in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *in_use = in_use.saturating_sub(self.reserved);
+    }
+}
+
+impl SharedIoBudget {
+    fn new() -> Self {
+        let capacity = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1)
+            .max(1);
+        Self {
+            capacity,
+            in_use: Mutex::new(0),
+        }
+    }
+
+    /// Acquires a bounded worker count (`1..=service::FORK_JOIN_THREADS`) from the process-wide
+    /// host CPU budget without blocking, so concurrent multi-rank loads share one global thread
+    /// ceiling and `even_share` matches `service::fork_join`'s actual worker count 1:1.
+    fn acquire(&self) -> IoPermits {
+        let max_per_gather = service::FORK_JOIN_THREADS.min(self.capacity).max(1);
+        if max_per_gather <= 1 {
+            return IoPermits {
+                workers: 1,
+                reserved: 0,
+            };
+        }
+        let mut in_use = self
+            .in_use
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let free = self.capacity.saturating_sub(1).saturating_sub(*in_use);
+        let helpers = (max_per_gather - 1).min(free);
+        *in_use += helpers;
+        IoPermits {
+            workers: 1 + helpers,
+            reserved: helpers,
+        }
+    }
+}
+
+static IO_BUDGET: LazyLock<SharedIoBudget> = LazyLock::new(SharedIoBudget::new);
+
+/// Read planning parameters derived directly from shard filesystem `st_blksize` and the exact
+/// concurrency allocated for this gather from the process-wide I/O budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadPolicy {
     /// Maximum hole between two ranges of one shard read through rather than skipped.
@@ -31,32 +107,28 @@ struct ReadPolicy {
     direct_chunk: u64,
     /// Maximum span of a hole-spanning read (which stages into a temporary host buffer).
     coalesced_span: u64,
-    /// Maximum concurrent reader workers for one gather.
+    /// Exact worker count (calling thread + scoped helpers) executing this gather.
     readers: usize,
 }
 
 impl ReadPolicy {
-    /// Derives a read policy from `shards`' filesystem `st_blksize`, host CPU parallelism, and
-    /// the gather's `total_bytes`.
-    fn for_gather(shards: &[Shard<'_>], total_bytes: usize) -> Self {
+    /// Derives a read policy from `shards`' filesystem `st_blksize`, the gather's `total_bytes`,
+    /// and the exact `readers` budget granted to this gather.
+    fn for_gather(shards: &[Shard<'_>], total_bytes: usize, readers: usize) -> Self {
         let blksize = shards
             .iter()
             .filter_map(|shard| std::fs::metadata(shard.path).ok())
             .map(|meta| meta.blksize())
+            .filter(|&size| size > 0)
             .max()
-            .unwrap_or(MIN_COALESCE_BYTES)
-            .max(MIN_COALESCE_BYTES);
-        let readers = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .max(1);
-        let coalesced_span = blksize.saturating_mul(16).max(blksize);
+            .unwrap_or_else(root_blksize);
+        let readers = readers.max(1);
         let even_share = (total_bytes as u64).div_ceil(readers as u64);
-        let direct_chunk = even_share.max(coalesced_span);
+        let direct_chunk = even_share.max(blksize);
         Self {
             gap: blksize,
             direct_chunk,
-            coalesced_span,
+            coalesced_span: blksize,
             readers,
         }
     }
@@ -101,8 +173,11 @@ struct Read {
 /// changed after it was opened.
 pub(crate) fn read(shards: &[Shard<'_>], pieces: &[Piece], into: &mut [u8]) -> Result<()> {
     let total_bytes: usize = pieces.iter().map(|piece| piece.length).sum();
-    let policy = ReadPolicy::for_gather(shards, total_bytes);
-    read_with_policy(shards, pieces, into, policy)
+    let permits = IO_BUDGET.acquire();
+    let policy = ReadPolicy::for_gather(shards, total_bytes, permits.workers);
+    let outcome = read_with_policy(shards, pieces, into, policy);
+    drop(permits);
+    outcome
 }
 
 fn read_with_policy(
@@ -185,8 +260,9 @@ fn read_with_policy(
             .try_for_each(|(read, part, at)| perform(shards, pieces, read, part, at));
     }
 
-    // Readers pull planned reads from one queue through `service::fork_join` without spawning
-    // ad-hoc threads directly in `weights`.
+    // Readers pull planned reads from one queue through `service::fork_join` with `readers <=
+    // service::FORK_JOIN_THREADS` granted from the process-wide `IO_BUDGET`, so `even_share`
+    // matches actual worker concurrency 1:1 and multi-rank loads share one host CPU budget.
     let queue = Mutex::new(parts.into_iter());
     let failed = AtomicBool::new(false);
     let first_error = Mutex::new(None);

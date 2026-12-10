@@ -49,23 +49,31 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
-
-/// How long the base keeps reading a child's output once its reaper ended: every writer of the
-/// output ended before the reaper did, so the output's end is already there unless the reaper
-/// itself was killed from outside.
-const DRAIN: Duration = Duration::from_secs(2);
 
 /// Interval between `/proc/<pid>/status` RSS samples when a memory limit is active (Linux
 /// `/proc` VmRSS provides no fd notification without a delegated cgroup).
 const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Write end of the forked reaper's `SIGCHLD` self-pipe when `pidfd_open` is unavailable.
+/// Used exclusively inside the forked single-threaded reaper process via async-signal-safe `write`.
+static REAPER_SIGCHLD_PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn reaper_sigchld_handler(_sig: libc::c_int) {
+    let fd = REAPER_SIGCHLD_PIPE_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1_u8;
+        // SAFETY: `write(2)` is async-signal-safe and `fd` is a non-blocking self-pipe write end.
+        let _ = unsafe { libc::write(fd, (&raw const byte).cast(), 1) };
+    }
+}
 
 /// Opens a Linux `pidfd` for `pid` (`O_CLOEXEC` is applied automatically by the kernel) so
 /// `poll(2)` wakes immediately when `pid` exits without periodic sleeps.
@@ -142,6 +150,15 @@ impl Finished {
     }
 }
 
+/// Wrapper adding `Debug` around [`service::Cancellation`] for [`Child`].
+struct CancelSignal(service::Cancellation);
+
+impl std::fmt::Debug for CancelSignal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Cancellation(..)")
+    }
+}
+
 /// A toolchain child: a program, what it may write, and its limits.
 #[derive(Debug)]
 pub struct Child {
@@ -159,6 +176,7 @@ pub struct Child {
     timeout: Duration,
     memory: u64,
     cancel: Option<Arc<AtomicBool>>,
+    cancel_signal: Option<CancelSignal>,
 }
 
 impl Child {
@@ -180,6 +198,7 @@ impl Child {
             timeout,
             memory,
             cancel: None,
+            cancel_signal: None,
         }
     }
 
@@ -187,6 +206,14 @@ impl Child {
     #[must_use]
     pub fn cancel_on(mut self, flag: Arc<AtomicBool>) -> Self {
         self.cancel = Some(flag);
+        self
+    }
+
+    /// Cancels the child and kills its process tree immediately when `cancel` signals, without
+    /// periodic polling (`poll(2)` watches the cancellation descriptor directly).
+    #[must_use]
+    pub fn cancel_with(mut self, cancel: service::Cancellation) -> Self {
+        self.cancel_signal = Some(CancelSignal(cancel));
         self
     }
 
@@ -286,6 +313,10 @@ impl Child {
             .cancel
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || self
+                .cancel_signal
+                .as_ref()
+                .is_some_and(|signal| signal.0.is_cancelled())
         {
             return Ok(Finished {
                 outcome: Outcome::Cancelled,
@@ -415,6 +446,10 @@ impl Child {
                     .cancel
                     .as_ref()
                     .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    || self
+                        .cancel_signal
+                        .as_ref()
+                        .is_some_and(|signal| signal.0.is_cancelled())
                 {
                     limited = Some(Outcome::Cancelled);
                 } else if now >= deadline {
@@ -446,11 +481,15 @@ impl Child {
             }
 
             // Compute exact event-driven `poll(2)` wait duration: infinite once cancelled/timed-out
-            // and waiting solely on `reaper_pidfd`, otherwise the exact wall-clock deadline (or
-            // next RSS sample / cancellation check if configured).
-            let mut watch = Vec::with_capacity(2);
+            // and waiting solely on `reaper_pidfd`, otherwise the exact wall-clock deadline (plus
+            // descriptor wakeups for `cancel_signal` and `exec_read`, zero polling when no RSS cap
+            // or legacy AtomicBool flag is active).
+            let mut watch = Vec::with_capacity(3);
             if let Some(pidfd) = &reaper_pidfd {
                 watch.push(pidfd.as_raw_fd());
+            }
+            if let Some(cancel_signal) = &self.cancel_signal {
+                watch.push(cancel_signal.0.as_fd().as_raw_fd());
             }
             if self.memory > 0 && !executed {
                 watch.push(exec_read.as_raw_fd());
@@ -476,9 +515,12 @@ impl Child {
         drop(lifeline);
 
         let records = read_all(status_read);
-        let drain_deadline = Instant::now() + DRAIN;
+        // Every process in the reaper's tree ended before the reaper exited, so stdout/stderr
+        // pipes already hold their final bytes and EOF. Drain until EOF within the child's own
+        // remaining wall-clock budget (plus one final non-blocking sweep if already at deadline).
+        streams.pump(&[], Some(Duration::ZERO));
         while !streams.ended() {
-            let remaining = drain_deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
@@ -712,8 +754,23 @@ unsafe fn reap(prepared: &Prepared) -> ! {
             libc::close(fd);
         }
 
-        let program_pidfd =
+        // Event-driven child-exit descriptor: prefer `pidfd_open(program)` on Linux >= 5.3, and
+        // fall back to a `SIGCHLD` self-pipe (zero periodic polling in either mode).
+        let mut sigchld_fds: [RawFd; 2] = [-1, -1];
+        let mut program_pidfd =
             libc::syscall(libc::SYS_pidfd_open, program, 0 as libc::c_uint) as RawFd;
+        if program_pidfd < 0
+            && libc::pipe2(sigchld_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) == 0
+        {
+            REAPER_SIGCHLD_PIPE_WRITE.store(sigchld_fds[1], Ordering::Release);
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = reaper_sigchld_handler as *const () as usize;
+            action.sa_flags = libc::SA_RESTART | libc::SA_NOCLDSTOP;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut());
+            program_pidfd = sigchld_fds[0];
+        }
+
         let mut status: Option<libc::c_int> = None;
         loop {
             loop {
@@ -748,18 +805,27 @@ unsafe fn reap(prepared: &Prepared) -> ! {
                 if ready > 0 && fds[0].revents != 0 {
                     break;
                 }
+                if sigchld_fds[0] >= 0 && ready > 0 && fds[1].revents != 0 {
+                    let mut drain = [0_u8; 64];
+                    while libc::read(sigchld_fds[0], drain.as_mut_ptr().cast(), drain.len()) > 0 {}
+                }
             } else {
+                // Neither `pidfd_open` nor `pipe2` succeeded: block on `lifeline` closure directly.
                 let mut lifeline = libc::pollfd {
                     fd: prepared.lifeline,
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                if libc::poll(&mut lifeline, 1, 100) > 0 && lifeline.revents != 0 {
+                if libc::poll(&mut lifeline, 1, -1) > 0 && lifeline.revents != 0 {
                     break;
                 }
             }
         }
-        if program_pidfd >= 0 {
+        REAPER_SIGCHLD_PIPE_WRITE.store(-1, Ordering::Release);
+        if sigchld_fds[0] >= 0 {
+            libc::close(sigchld_fds[0]);
+            libc::close(sigchld_fds[1]);
+        } else if program_pidfd >= 0 {
             libc::close(program_pidfd);
         }
 

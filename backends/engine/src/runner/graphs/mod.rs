@@ -507,7 +507,7 @@ pub struct Graphs {
     /// In-flight page-locked buffers eager forwards stage host values through
     /// ([`Graphs::run_eager`]), each paired with the stream-ordered [`Event<Pending>`] of the
     /// eager run that read from it. Completed buffers are recycled or dropped directly back to
-    /// `PinnedSlabArena` in O(1) without blocking or calling `cuMemFreeHost`.
+    /// the pinned slab pool in O(1) without blocking or calling `cuMemFreeHost`.
     eager_staging: RefCell<VecDeque<(Arc<platform::PinnedBuffer>, Event<Pending>)>>,
     /// The device arena the forwards address by index, whose held extent each launch leases
     /// until the device ran it ([`Graphs::launch_leases`]); `None` for graphs lent no arena.
@@ -1710,7 +1710,7 @@ impl Graphs {
     /// (falling back to direct execution when these graphs hold no device), with `packages`, the
     /// modules of the model the runner computes with, entered ([`computing`]). Every eager run is
     /// lent a page-locked staging buffer sized to at least `staging_bytes` and [`Graphs::input_peak`]
-    /// (aligned to [`ALIGNMENT`]), sub-allocated from `PinnedSlabArena` in O(1) and protected by a
+    /// (aligned to [`ALIGNMENT`]), sub-allocated from the pinned slab pool in O(1) and protected by a
     /// stream-ordered event so this call returns asynchronously without synchronizing the stream.
     pub fn run_eager<T, E>(
         &self,
@@ -1725,9 +1725,9 @@ impl Graphs {
             return computing(None, packages, f).map_err(Error::from);
         };
         // Reclaim completed staging buffers in O(1) (returning unneeded slices straight back to
-        // `PinnedSlabArena` without `cuMemFreeHost`) and reuse a completed buffer that fits; when
-        // every retained buffer is still in flight on `cuda.stream`, allocate a fresh slab slice
-        // without blocking the worker thread.
+        // the pinned slab pool without `cuMemFreeHost`) and reuse a completed buffer that fits;
+        // when every retained buffer is still in flight on `cuda.stream`, allocate a fresh pinned
+        // buffer without blocking the worker thread.
         let profiled_floor = usize::try_from(self.input_peak()).unwrap_or(usize::MAX);
         let staging_bytes = staging_bytes
             .max(profiled_floor)
@@ -2311,10 +2311,11 @@ impl Graphs {
             cuda.stream.synchronize()?;
         }
         // Drain observed stream items in `GraphLifecycle` so `stream_queue` stays bounded and
-        // every dropped launched graph transitions to observed.
+        // every dropped launched graph transitions to observed and returns its leases.
         let mut state = self.state.borrow_mut();
-        state.commit_point = None;
-        while state.lifecycle.pass_stream().is_ok() {}
+        state.pending_stream_drains.clear();
+        state.tracked_stream_entries = 0;
+        while state.pass_one_stream_item() {}
         Ok(())
     }
 

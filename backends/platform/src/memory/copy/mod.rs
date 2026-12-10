@@ -22,7 +22,7 @@ use crate::sys::cuda as sys;
 use crate::{CaptureStatus, Error, Point, Result, Stream};
 
 pub use pitched::{Pitched, PitchedBatch};
-pub use sm::{DEFAULT_SM_COPY_RING_BYTES, SmCopier, SmCopyBatch, SmCopyDesc};
+pub use sm::{SmCopier, SmCopyBatch, SmCopyDesc};
 
 /// Rejects streams on which the batch APIs are not used: the legacy NULL
 /// stream (not allowed by the API) and capturing streams (capture of batch
@@ -147,13 +147,13 @@ pub fn copy<A: Access>(to: &Lease<A>, from: &Lease, stream: &Stream) -> Result<E
 
 /// Maximum pageable host-to-device copy length CUDA stages asynchronously into its internal
 /// pinned buffer (`64 KiB`); larger pageable transfers stage through [`crate::PinnedBuffer`]
-/// carved from [`crate::PinnedSlabArena`] so the copy remains truly asynchronous on the stream
-/// without synchronous userspace spinning inside the driver.
+/// so the copy remains truly asynchronous on the stream without synchronous userspace spinning
+/// inside the driver.
 const PAGEABLE_ASYNC_STAGE_BYTES: usize = 64 * 1024;
 
 /// Copies the pageable host bytes `from` into the bytes `to` lends (whether kernel-facing
 /// [`Lease`] or base-private [`Lease<crate::ReadWrite>`]), behind the work `stream` holds
-/// (`cuMemcpyAsync`): the driver or [`crate::PinnedSlabArena`] stages the bytes before the call
+/// (`cuMemcpyAsync`): the driver or [`crate::PinnedBuffer`] stages the bytes before the call
 /// returns, so `from` may be reused at once; the device writes `to` in stream order.
 ///
 /// `from` is pageable memory: page-locked memory is reached through its lease, whose owner never
@@ -181,7 +181,7 @@ pub fn copy_from_host<A: Access>(
         // (`<= 64 KiB`) before `cuMemcpyAsync` returns, within the borrow of `from`.
         unsafe { memcpy_async(to.raw_address(), from.as_ptr() as u64, from.len(), stream) }?;
     } else {
-        // Stage through a pinned slice from `PinnedSlabArena` (O(1) alloc/free, zero runtime
+        // Stage through a pinned buffer from the pinned slab pool (O(1) alloc/free, zero runtime
         // `cuMemHostAlloc`/`cuMemFreeHost`) so the H2D transfer stays purely asynchronous on
         // `stream` without synchronizing or busy-spinning inside `cuMemcpyAsync`.
         let mut staged = crate::PinnedBuffer::new(stream.device(), from.len())?;
@@ -213,7 +213,7 @@ pub fn copy_to_host(to: &mut [u8], from: &Lease, stream: &Stream) -> Result<()> 
     }
 
     trace_read(stream, from)?;
-    // Bounce through a pinned slice from `PinnedSlabArena` and wait via an OS-blocking stream
+    // Bounce through a pinned buffer from the pinned slab pool and wait via an OS-blocking stream
     // point (`CU_EVENT_BLOCKING_SYNC`) so D2H readback never busy-spins inside synchronous
     // pageable `cuMemcpyAsync`.
     let staged = crate::PinnedBuffer::new(stream.device(), to.len())?;

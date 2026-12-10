@@ -541,9 +541,9 @@ pub(crate) mod readback {
                 .as_ref()
                 .map_or(0, |memory| memory.len());
             if bytes > held {
-                // `PinnedBuffer` sub-allocates from the process-lifetime `PinnedSlabArena`;
-                // replacing the previous buffer returns its slice to the arena in O(1) without
-                // invoking `cuMemFreeHost`.
+                // `PinnedBuffer` sub-allocates from the process-lifetime pinned slab pool;
+                // replacing the previous buffer returns its range in O(1) without calling
+                // `cuMemFreeHost`.
                 let grown = Arc::new(PinnedBuffer::new(self.device, bytes.next_power_of_two())?);
                 self.turns[turn].memory = Some(grown);
             }

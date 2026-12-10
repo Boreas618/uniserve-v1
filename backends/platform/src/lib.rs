@@ -78,18 +78,17 @@ pub use graph::{
 pub use kernel::launch::{Cluster, ClusterScheduling, FunctionAttribute, LaunchConfig};
 pub use kernel::library::{Function, Library};
 pub use kernel::native::NativeLibrary;
-pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, PinnedBuffer};
+pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping};
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
-    COPY_BATCH_CAPACITY, CopyBatch, CopyRecorder, DEFAULT_SM_COPY_RING_BYTES, Pitched,
-    PitchedBatch, SmCopier, SmCopyBatch, SmCopyDesc, copy, copy_from_host, copy_to_host,
-    fill_rows_u32, fill_u8, fill_u32,
+    COPY_BATCH_CAPACITY, CopyBatch, CopyRecorder, Pitched, PitchedBatch, SmCopier, SmCopyBatch,
+    SmCopyDesc, copy, copy_from_host, copy_to_host, fill_rows_u32, fill_u8, fill_u32,
 };
 pub use memory::lease::{
     Access, Completed, Drained, Event, EventState, Keeper, Lease, Lender, Memory, Pending,
     ReadOnly, ReadWrite, Recording, WeakLease,
 };
-pub use memory::pinned::PinnedSlabArena;
+pub use memory::pinned::{PinnedBuffer, warm_pinned};
 pub use memory::pool::{Budget, PoolKind};
 pub use memory::private;
 pub use memory::vmm::{

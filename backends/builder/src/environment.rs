@@ -137,11 +137,10 @@ impl Environment {
             return Ok(environment);
         }
 
-        // Default concurrency scales with available host parallelism while keeping background
-        // environment sync restrained beside serving workloads.
-        let concurrency = default_sync_concurrency();
-        let limits = EnvironmentLimits::default();
-        let sync_timeout = limits.sync_timeout;
+        // Sync concurrency and timeout come from the canonical `BuilderConfig` schema.
+        let defaults = proto::config::BuilderConfig::default();
+        let concurrency = defaults.max_jobs.get();
+        let sync_timeout = defaults.timeout;
         let sync = |reinstall: &[String]| -> Result<()> {
             let mut command = Command::new(uv);
             command
@@ -291,31 +290,22 @@ impl Environment {
     /// [`Error::Toolchain`] naming why the environment cannot describe itself: its program
     /// cannot be run, fails, runs past its limits, or prints no description.
     pub fn describe(&self) -> Result<Toolchain> {
-        let limits = EnvironmentLimits::default();
-        self.describe_with_limits(limits)
-    }
-
-    /// As [`Self::describe`], using explicit wall-clock and memory limits.
-    pub fn describe_with_limits(&self, limits: EnvironmentLimits) -> Result<Toolchain> {
+        let defaults = proto::config::BuilderConfig::default();
         let missing = |message: String| Error::Toolchain {
             kind: None,
             message,
         };
-        let described = Child::new(
-            &self.program,
-            limits.describe_timeout,
-            limits.describe_memory,
-        )
-        .args(["toolchain", "--json"])
-        .stdout(Sink::Capture)
-        .stderr(Sink::Capture)
-        .run()
-        .map_err(|error| {
-            missing(format!(
-                "the compile environment cannot be run ({}: {error})",
-                self.program.display()
-            ))
-        })?;
+        let described = Child::new(&self.program, defaults.timeout, defaults.peak_memory.triton)
+            .args(["toolchain", "--json"])
+            .stdout(Sink::Capture)
+            .stderr(Sink::Capture)
+            .run()
+            .map_err(|error| {
+                missing(format!(
+                    "the compile environment cannot be run ({}: {error})",
+                    self.program.display()
+                ))
+            })?;
         if !described.success() {
             return Err(missing(format!(
                 "{PROGRAM} toolchain --json ended with {:?}: {}",
@@ -363,37 +353,6 @@ impl Environment {
             .current_dir(workspace)
             .args(["-m", "hlse_compile", "compile"])
     }
-}
-
-/// Resource bounds for environment synchronization and toolchain discovery, derived from host
-/// resources by default and overridable by callers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EnvironmentLimits {
-    pub sync_timeout: Duration,
-    pub describe_timeout: Duration,
-    pub describe_memory: u64,
-}
-
-impl Default for EnvironmentLimits {
-    fn default() -> Self {
-        // Reserve at most half of currently available host RAM for describing the Python
-        // toolchain so small hosts never get an impossible ceiling and large hosts are bounded.
-        let describe_memory =
-            crate::child::available_memory().map_or(0, |avail| (avail / 2).max(1));
-        Self {
-            sync_timeout: Duration::from_secs(600),
-            describe_timeout: Duration::from_secs(300),
-            describe_memory,
-        }
-    }
-}
-
-/// Derives background `uv sync` parallelism from available host CPUs without saturating a host.
-fn default_sync_concurrency() -> usize {
-    let cpus = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(1);
-    (cpus / 4).max(1)
 }
 
 /// A toolchain entry of the environment's description: what the host has, or why it has none.

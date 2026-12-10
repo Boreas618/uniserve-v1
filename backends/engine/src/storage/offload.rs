@@ -29,10 +29,11 @@
 //! ## The slots
 //!
 //! The rank reserves one device address range per layer, back to back, and maps the range of
-//! layer `i` to slot `i mod SLOTS`, a device allocation of the extent's bytes the rank creates; the
-//! slots are the only device storage the stack takes. Each weight's tensor lies at its offset in
-//! its layer's range, so the address a kernel reads names the layer it needs, and the launches
-//! that read the stack copy each layer into its slot ahead of its use ([`ops::offload`]).
+//! layer `i` to slot `i mod plan.slots()`, a device allocation of the extent's bytes the rank
+//! creates; the slots are the only device storage the stack takes. Each weight's tensor lies at
+//! its offset in its layer's range, so the address a kernel reads names the layer it needs, and
+//! the launches that read the stack copy each layer into its slot ahead of its use
+//! ([`ops::offload`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -109,18 +110,12 @@ pub(crate) struct Plan {
     order: Vec<WeightKey>,
 }
 
-/// Computes the default streaming slot count for a stack of `layer_count` layers (`>= 2`):
-/// keeps strictly fewer device slots than layers so offloading saves device memory, up to
-/// 2 live + 2 prefetch-ahead slots (4) for overlapped double-buffered H2D streaming.
-const fn default_slots(layer_count: usize) -> usize {
-    let available = layer_count.saturating_sub(1);
-    if available == 0 {
-        1
-    } else if available > 4 {
-        4
-    } else {
-        available
-    }
+/// Double-buffered streaming slot count for a stack of `layer_count` layers (`>= 2`): uses 2
+/// physical device slots (1 executing + 1 prefetching) when `layer_count >= 3`, or 1 slot for a
+/// 2-layer stack so device storage is strictly smaller than keeping all layers resident.
+const fn double_buffered_slots(layer_count: usize) -> usize {
+    let strictly_fewer = layer_count.saturating_sub(1);
+    if strictly_fewer >= 2 { 2 } else { 1 }
 }
 
 /// The stack path and layer number of the checkpoint tensor `name`: its path up to its first
@@ -152,17 +147,7 @@ impl Plan {
         scope: &Scope,
         granularity: u64,
     ) -> Result<Self> {
-        Self::of_with_slots(loads, scope, granularity, None)
-    }
-
-    /// As [`Self::of`], with an optional explicit device slot depth (`slots >= 1`).
-    pub(crate) fn of_with_slots(
-        loads: &[(WeightKey, bool, u64)],
-        scope: &Scope,
-        granularity: u64,
-        requested_slots: Option<usize>,
-    ) -> Result<Self> {
-        let min_layers = requested_slots.map_or(2, |s| s.max(1));
+        let min_layers = 2;
         // Each candidate's stack and layer: a matrix the model only reads, every tensor of which
         // lies in the scope and in one layer of one stack.
         let mut candidates: Vec<(&WeightKey, String, usize, u64)> = Vec::new();
@@ -209,10 +194,7 @@ impl Plan {
             )));
         };
         let layers: Vec<usize> = layers;
-        let slots = match requested_slots {
-            Some(slots) => slots.clamp(1, layers.len()),
-            None => default_slots(layers.len()),
-        };
+        let slots = double_buffered_slots(layers.len());
 
         // Each layer's matrices back to back in the load's order.
         let position: HashMap<usize, usize> = layers
@@ -922,7 +904,7 @@ mod tests {
         let layer = (768 + 256 + 1024 + 1024) * 256 * 2;
         assert_eq!(plan.bytes(), 8 * layer);
         assert_eq!(plan.extent, layer.next_multiple_of(2 * MIB));
-        assert_eq!(plan.slot_bytes(), 4 * plan.extent);
+        assert_eq!(plan.slot_bytes(), 2 * plan.extent);
     }
 
     /// Each layer's matrices lie at 256-byte aligned offsets of its range, in the load's order,

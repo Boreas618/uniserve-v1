@@ -440,7 +440,7 @@ pub struct Capture {
     _context: DeviceGuard,
     // Keeps active stream captures mutually exclusive with native planning and
     // library loads until `cuStreamEndCapture` finishes in `end()` or `Drop`.
-    _capture_gate: crate::driver_gate::CaptureGuard,
+    _capture_gate: crate::driver_gate::GateGuard,
 }
 
 /// `CUstreamCaptureMode`: how a capture interacts with CUDA calls from other

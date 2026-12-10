@@ -1227,6 +1227,7 @@ enum HeapBackend {
     Local(Arc<Team>),
     Fabric {
         team: Arc<super::fabric::FabricTeam>,
+        device: DeviceId,
         local_idx: usize,
     },
 }
@@ -1258,14 +1259,53 @@ impl fmt::Debug for SymmetricHeap {
 impl SymmetricHeap {
     pub(super) fn from_fabric(
         team: Arc<super::fabric::FabricTeam>,
+        device: DeviceId,
         rank: usize,
         local_idx: usize,
         lender: Arc<Lender>,
     ) -> Self {
         Self {
-            backend: HeapBackend::Fabric { team, local_idx },
+            backend: HeapBackend::Fabric {
+                team,
+                device,
+                local_idx,
+            },
             rank,
             lender,
+        }
+    }
+
+    /// Whether this heap represents a multi-host MNNVL fabric team whose multicast arena has been
+    /// probed for capability/granularity but not yet materialized for declared symmetric demand.
+    pub fn is_fabric_pending(&self) -> bool {
+        match &self.backend {
+            HeapBackend::Local(_) => false,
+            HeapBackend::Fabric { team, .. } => team.is_pending(),
+        }
+    }
+
+    /// Materializes a pending multi-host MNNVL fabric multicast arena sized to
+    /// `requested_arena_bytes` (aligned to multicast granularity across all participating ranks via
+    /// `exchange`). Returns `true` if materialized, or `false` when declared demand is zero or
+    /// fabric setup failed.
+    pub fn materialize_fabric(
+        &self,
+        exchange: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        requested_arena_bytes: usize,
+    ) -> bool {
+        match &self.backend {
+            HeapBackend::Local(_) => true,
+            HeapBackend::Fabric {
+                team,
+                device,
+                local_idx,
+            } => team.materialize_with_exchange(
+                *device,
+                self.rank,
+                *local_idx,
+                exchange,
+                requested_arena_bytes,
+            ),
         }
     }
 
@@ -1326,7 +1366,7 @@ impl SymmetricHeap {
     pub fn layout_digest(&self) -> Option<u64> {
         match &self.backend {
             HeapBackend::Local(_) => None,
-            HeapBackend::Fabric { team, .. } => Some(team.layout_digest()),
+            HeapBackend::Fabric { team, .. } => team.layout_digest(),
         }
     }
 
@@ -1363,9 +1403,9 @@ impl SymmetricHeap {
                     .pop()
                     .ok_or_else(|| Error::invalid("reserve_local_batch returned no window"))
             }
-            HeapBackend::Fabric { team, local_idx } => {
-                team.reserve(name, reservation, self.rank, *local_idx, &self.lender)
-            }
+            HeapBackend::Fabric {
+                team, local_idx, ..
+            } => team.reserve(name, reservation, self.rank, *local_idx, &self.lender),
         }
     }
 
@@ -1387,7 +1427,9 @@ impl SymmetricHeap {
         }
         match &self.backend {
             HeapBackend::Local(team) => self.reserve_local_batch(team, requests),
-            HeapBackend::Fabric { team, local_idx } => requests
+            HeapBackend::Fabric {
+                team, local_idx, ..
+            } => requests
                 .iter()
                 .map(|&(name, reservation)| {
                     team.reserve(name, reservation, self.rank, *local_idx, &self.lender)
@@ -1603,9 +1645,9 @@ impl SymmetricHeap {
                 let made = buffers.find(name, &reservation)?;
                 Some(self.window(made))
             }
-            HeapBackend::Fabric { team, local_idx } => {
-                team.reserved(name, reservation, self.rank, *local_idx, &self.lender)
-            }
+            HeapBackend::Fabric {
+                team, local_idx, ..
+            } => team.reserved(name, reservation, self.rank, *local_idx, &self.lender),
         }
     }
 

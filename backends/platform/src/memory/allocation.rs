@@ -4,7 +4,6 @@ use std::ffi::c_void;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::ptr::NonNull;
 
-use super::pinned::{PinnedSlabArena, PinnedSlice};
 use super::vmm::{Protection, VirtualRange, import_descriptor};
 use crate::driver::{driver, in_context};
 use crate::regions::Region;
@@ -335,78 +334,6 @@ impl DeviceAllocation {
                 range.rebind_access(quiet, access, protection)
             }
         }
-    }
-}
-
-/// Page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across contexts).
-///
-/// The buffer is addressable both by DMA copies and directly by device kernels via
-/// [`Self::device_address`]. Its owner drains every copy or kernel that reads or writes it before
-/// reading it on the host, resizing or dropping it. Dropping queues `cuMemFreeHost` to the
-/// [`crate::reclaim`]er.
-/// Device-mapped page-locked host storage carved from [`PinnedSlabArena`].
-///
-/// Dropping returns the slice to the arena's coalescing free list in O(1) without calling
-/// `cuMemFreeHost` or queuing deferred CUDA work, eliminating runtime host-pinning driver stalls.
-pub struct PinnedBuffer {
-    slice: PinnedSlice,
-}
-
-// SAFETY: `PinnedSlice` owns an exclusive sub-range of a portable pinned host slab.
-unsafe impl Send for PinnedBuffer {}
-// SAFETY: shared references expose only immutable address/length metadata; host views require
-// caller exclusion of concurrent DMA races.
-unsafe impl Sync for PinnedBuffer {}
-
-impl PinnedBuffer {
-    /// Carves `bytes` of device-mapped page-locked host storage from `device`'s NUMA-local
-    /// [`PinnedSlabArena`].
-    pub fn new(device: DeviceId, bytes: usize) -> Result<Self> {
-        require_bytes(bytes)?;
-        let slice = PinnedSlabArena::alloc(device, bytes)?;
-        Ok(Self { slice })
-    }
-
-    pub fn as_ptr(&self) -> *mut u8 {
-        self.slice.as_ptr()
-    }
-
-    /// The host-side address as DMA copy operands take it.
-    pub fn address(&self) -> u64 {
-        self.slice.as_ptr() as u64
-    }
-
-    /// The device-mapped address (`cuMemHostGetDevicePointer_v2`) directly readable by GPU
-    /// kernels without an intermediate host-to-device copy.
-    pub fn device_address(&self) -> u64 {
-        self.slice.device_address()
-    }
-
-    pub fn len(&self) -> usize {
-        self.slice.len()
-    }
-
-    /// Whether the region holds no bytes.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Views the buffer on the host.
-    ///
-    /// # Safety
-    /// No device copy that writes the buffer may be pending.
-    pub unsafe fn as_slice(&self) -> &[u8] {
-        // SAFETY: the allocation spans `bytes` bytes; the caller excludes DMA.
-        unsafe { std::slice::from_raw_parts(self.slice.as_ptr(), self.slice.len()) }
-    }
-
-    /// Views the buffer mutably on the host.
-    ///
-    /// # Safety
-    /// No device copy that reads or writes the buffer may be pending.
-    pub unsafe fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: the allocation spans `bytes` bytes; the caller excludes DMA.
-        unsafe { std::slice::from_raw_parts_mut(self.slice.as_ptr(), self.slice.len()) }
     }
 }
 
@@ -823,9 +750,9 @@ impl From<&DeviceAllocation> for DeviceRange {
     }
 }
 
-impl From<&PinnedBuffer> for DeviceRange {
+impl From<&crate::PinnedBuffer> for DeviceRange {
     /// The buffer at its unified address, which copies on a stream take.
-    fn from(buffer: &PinnedBuffer) -> Self {
+    fn from(buffer: &crate::PinnedBuffer) -> Self {
         Self::new(DevicePtr::from_address(buffer.address()), buffer.len())
     }
 }

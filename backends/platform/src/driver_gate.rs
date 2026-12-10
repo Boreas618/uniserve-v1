@@ -23,7 +23,12 @@ pub use crate::observability::{
     SlowOpSink, SlowOpThresholds, set_slow_op_sink, set_slow_op_thresholds,
 };
 
-/// Snapshot of one thread currently holding a gate side.
+#[derive(Clone, Copy)]
+enum Side {
+    A,
+    B,
+}
+
 #[derive(Clone, Copy)]
 struct HolderInfo {
     tag: &'static str,
@@ -31,7 +36,6 @@ struct HolderInfo {
     since: Instant,
 }
 
-/// Verified [`BipartiteGate`] state paired with active-holder attribution entries.
 struct GateState {
     gate: BipartiteGate,
     holders_a: Vec<(u64, HolderInfo)>,
@@ -55,17 +59,18 @@ impl GateState {
         token
     }
 
-    fn insert_holder(slots: &mut Vec<(u64, HolderInfo)>, token: u64, info: HolderInfo) {
-        slots.push((token, info));
-    }
-
-    fn remove_holder(slots: &mut Vec<(u64, HolderInfo)>, token: u64) {
-        if let Some(pos) = slots.iter().position(|&(t, _)| t == token) {
-            slots.swap_remove(pos);
+    fn holders_mut(&mut self, side: Side) -> &mut Vec<(u64, HolderInfo)> {
+        match side {
+            Side::A => &mut self.holders_a,
+            Side::B => &mut self.holders_b,
         }
     }
 
-    fn oldest_holder(slots: &[(u64, HolderInfo)]) -> Option<HolderInfo> {
+    fn oldest_opposite(&self, side: Side) -> Option<HolderInfo> {
+        let slots = match side {
+            Side::A => &self.holders_b,
+            Side::B => &self.holders_a,
+        };
         slots.iter().map(|&(_, info)| info).min_by_key(|i| i.since)
     }
 }
@@ -77,8 +82,7 @@ struct Gate {
     state: Mutex<GateState>,
     wake: Condvar,
     /// Side-B callers deferring on `wake` without registering `waiters_b` so Side A retains
-    /// strict priority (`enter_b_prefer_a` and `wait_serving_idle`). Checked on `exit_a` to avoid
-    /// syscalls when zero.
+    /// strict priority. Checked on Side-A exit to avoid syscalls when zero.
     deferred_b: AtomicUsize,
 }
 
@@ -93,202 +97,117 @@ impl Gate {
         }
     }
 
-    fn enter_a_with(
+    fn wait_side_a_idle<'a>(
         &self,
-        tag: &'static str,
-        caller: &'static Location<'static>,
-        sink: Option<SlowOpSink>,
-        threshold_us: u64,
-    ) -> u64 {
-        let mut state = crate::lock(&self.state);
-        if !state.gate.can_enter_a() {
-            let wait_start = Instant::now();
-            let blocker = GateState::oldest_holder(&state.holders_b);
-            let waited = state.gate.begin_wait_a();
-            while !state.gate.can_enter_a() {
-                state = self
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            let _ = state.gate.finish_enter_a(waited);
-            let acquired = Instant::now();
-            let token = state.alloc_token();
-            GateState::insert_holder(
-                &mut state.holders_a,
-                token,
-                HolderInfo {
-                    tag,
-                    loc: caller,
-                    since: acquired,
-                },
-            );
-            drop(state);
-
-            let wait_us =
-                u64::try_from(acquired.duration_since(wait_start).as_micros()).unwrap_or(u64::MAX);
-            if wait_us >= threshold_us {
-                record_gate_wait(sink, self.op_a, acquired, wait_us, blocker, caller);
-            }
-            token
-        } else {
-            let _ = state.gate.finish_enter_a(false);
-            let token = state.alloc_token();
-            GateState::insert_holder(
-                &mut state.holders_a,
-                token,
-                HolderInfo {
-                    tag,
-                    loc: caller,
-                    since: Instant::now(),
-                },
-            );
-            token
-        }
-    }
-
-    fn exit_a(&self, token: Option<u64>) {
-        let mut state = crate::lock(&self.state);
-        debug_assert!(state.gate.active_a > 0);
-        if let Some(tok) = token {
-            GateState::remove_holder(&mut state.holders_a, tok);
-        } else if state.gate.active_a == 1 {
-            state.holders_a.clear();
-        }
-        if state.gate.exit_a()
-            || (state.gate.active_a == 0
-                && state.gate.waiters_a == 0
-                && self.deferred_b.load(Ordering::Acquire) > 0)
-        {
-            self.wake.notify_all();
-        }
-    }
-
-    fn enter_b_with(
-        &self,
-        tag: &'static str,
-        caller: &'static Location<'static>,
-        sink: Option<SlowOpSink>,
-        threshold_us: u64,
-    ) -> u64 {
-        let mut state = crate::lock(&self.state);
-        if !state.gate.can_enter_b() {
-            let wait_start = Instant::now();
-            let blocker = GateState::oldest_holder(&state.holders_a);
-            let waited = state.gate.begin_wait_b();
-            while !state.gate.can_enter_b() {
-                state = self
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            let _ = state.gate.finish_enter_b(waited);
-            let acquired = Instant::now();
-            let token = state.alloc_token();
-            GateState::insert_holder(
-                &mut state.holders_b,
-                token,
-                HolderInfo {
-                    tag,
-                    loc: caller,
-                    since: acquired,
-                },
-            );
-            drop(state);
-
-            let wait_us =
-                u64::try_from(acquired.duration_since(wait_start).as_micros()).unwrap_or(u64::MAX);
-            if wait_us >= threshold_us {
-                record_gate_wait(sink, self.op_b, acquired, wait_us, blocker, caller);
-            }
-            token
-        } else {
-            let _ = state.gate.finish_enter_b(false);
-            let token = state.alloc_token();
-            GateState::insert_holder(
-                &mut state.holders_b,
-                token,
-                HolderInfo {
-                    tag,
-                    loc: caller,
-                    since: Instant::now(),
-                },
-            );
-            token
-        }
-    }
-
-    /// Side-B entry that strictly defers to active or waiting Side-A callers (live collective
-    /// graph launches) without registering `waiters_b` or flipping `prefer_a = false`.
-    fn enter_b_prefer_a(&self, tag: &'static str, caller: &'static Location<'static>) -> u64 {
-        let mut state = crate::lock(&self.state);
+        mut state: std::sync::MutexGuard<'a, GateState>,
+    ) -> std::sync::MutexGuard<'a, GateState> {
         if state.gate.active_a > 0 || state.gate.waiters_a > 0 {
             self.deferred_b.fetch_add(1, Ordering::AcqRel);
-            let _deferred = DeferredDrop(&self.deferred_b);
             while state.gate.active_a > 0 || state.gate.waiters_a > 0 {
                 state = self
                     .wake
                     .wait(state)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            self.deferred_b.fetch_sub(1, Ordering::Release);
         }
-        if !state.gate.can_enter_b() {
-            let waited = state.gate.begin_wait_b();
-            while !state.gate.can_enter_b() {
+        state
+    }
+
+    fn enter(
+        &self,
+        side: Side,
+        prefer_a: bool,
+        tag: &'static str,
+        caller: &'static Location<'static>,
+        sink: Option<SlowOpSink>,
+        threshold_us: u64,
+    ) -> u64 {
+        let mut state = crate::lock(&self.state);
+        if matches!(side, Side::B) && prefer_a {
+            state = self.wait_side_a_idle(state);
+        }
+        let can_enter = |g: &BipartiteGate| match side {
+            Side::A => g.can_enter_a(),
+            Side::B => g.can_enter_b(),
+        };
+        let (wait_start, blocker) = if !can_enter(&state.gate) {
+            let start = Instant::now();
+            let blocker = state.oldest_opposite(side);
+            let waited = match side {
+                Side::A => state.gate.begin_wait_a(),
+                Side::B => state.gate.begin_wait_b(),
+            };
+            while !can_enter(&state.gate) {
                 state = self
                     .wake
                     .wait(state)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            let _ = state.gate.finish_enter_b(waited);
+            match side {
+                Side::A => state.gate.finish_enter_a(waited),
+                Side::B => state.gate.finish_enter_b(waited),
+            };
+            (Some(start), blocker)
         } else {
-            let _ = state.gate.finish_enter_b(false);
-        }
+            match side {
+                Side::A => state.gate.finish_enter_a(false),
+                Side::B => state.gate.finish_enter_b(false),
+            };
+            (None, None)
+        };
+        let acquired = Instant::now();
         let token = state.alloc_token();
-        GateState::insert_holder(
-            &mut state.holders_b,
+        state.holders_mut(side).push((
             token,
             HolderInfo {
                 tag,
                 loc: caller,
-                since: Instant::now(),
+                since: acquired,
             },
-        );
+        ));
+        drop(state);
+
+        if let Some(start) = wait_start {
+            let wait_us =
+                u64::try_from(acquired.duration_since(start).as_micros()).unwrap_or(u64::MAX);
+            if wait_us >= threshold_us {
+                let op = match side {
+                    Side::A => self.op_a,
+                    Side::B => self.op_b,
+                };
+                record_gate_wait(sink, op, acquired, wait_us, blocker, caller);
+            }
+        }
         token
     }
 
-    fn exit_b(&self, token: u64) {
+    fn exit(&self, side: Side, token: Option<u64>) {
         let mut state = crate::lock(&self.state);
-        debug_assert!(state.gate.active_b > 0);
-        GateState::remove_holder(&mut state.holders_b, token);
-        if state.gate.exit_b() {
+        if let Some(tok) = token {
+            let slots = state.holders_mut(side);
+            if let Some(pos) = slots.iter().position(|&(t, _)| t == tok) {
+                slots.swap_remove(pos);
+            }
+        } else if matches!(side, Side::A) && state.gate.active_a == 1 {
+            state.holders_mut(side).clear();
+        }
+        let notify = match side {
+            Side::A => {
+                debug_assert!(state.gate.active_a > 0);
+                state.gate.exit_a()
+                    || (state.gate.active_a == 0
+                        && state.gate.waiters_a == 0
+                        && self.deferred_b.load(Ordering::Acquire) > 0)
+            }
+            Side::B => {
+                debug_assert!(state.gate.active_b > 0);
+                state.gate.exit_b()
+            }
+        };
+        if notify {
             self.wake.notify_all();
         }
-    }
-
-    /// Defers cleanly on `self.wake` while any Side-A collective submission is active or waiting,
-    /// without incrementing `active_b` or `waiters_b` so Side A retains strict priority.
-    fn wait_serving_idle(&self) {
-        let mut state = crate::lock(&self.state);
-        if state.gate.active_a > 0 || state.gate.waiters_a > 0 {
-            self.deferred_b.fetch_add(1, Ordering::AcqRel);
-            let _deferred = DeferredDrop(&self.deferred_b);
-            while state.gate.active_a > 0 || state.gate.waiters_a > 0 {
-                state = self
-                    .wake
-                    .wait(state)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-        }
-    }
-}
-
-/// RAII guard balancing `Gate::deferred_b` across condvar waits and unwinds.
-struct DeferredDrop<'a>(&'a AtomicUsize);
-
-impl Drop for DeferredDrop<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -332,7 +251,7 @@ pub(crate) fn snapshot_active_driver_holder() -> String {
         .state
         .try_lock()
         .ok()
-        .and_then(|state| GateState::oldest_holder(&state.holders_b));
+        .and_then(|state| state.oldest_opposite(Side::A));
     match blocker {
         Some(info) => {
             let held_us = u64::try_from(now.saturating_duration_since(info.since).as_micros())
@@ -352,213 +271,169 @@ static GATE: Gate = Gate::new("collective_submit", "driver_op");
 static CAPTURE_PLAN_GATE: Gate = Gate::new("capture", "plan");
 
 thread_local! {
-    /// Per-thread verified lock-order and re-entrancy state (`core::graph_lease::ThreadLockState`).
     static LOCK_STATE: Cell<ThreadLockState> = const { Cell::new(ThreadLockState::new()) };
 }
 
-/// RAII guard for an active CUDA stream capture obtained via [`enter_capture`].
-///
-/// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it.
-pub struct CaptureGuard {
+#[derive(Clone, Copy)]
+enum GuardKind {
+    Capture,
+    Plan,
+    DriverOp,
+    GraphLaunch,
+}
+
+/// `!Send` / `!Sync` RAII guard returned by [`enter_capture`] and [`enter_driver_op`].
+pub struct GateGuard {
+    kind: GuardKind,
     token: Option<u64>,
     _not_send: PhantomData<*const ()>,
 }
 
-impl Drop for CaptureGuard {
+impl Drop for GateGuard {
     fn drop(&mut self) {
-        let mut ts = LOCK_STATE.get();
-        let release = ts.exit_capture();
-        debug_assert!(release.is_ok());
-        LOCK_STATE.set(ts);
-        if release == Ok(true) {
-            CAPTURE_PLAN_GATE.exit_a(self.token);
+        match self.kind {
+            GuardKind::Capture => {
+                let mut ts = LOCK_STATE.get();
+                let release = ts.exit_capture();
+                debug_assert!(release.is_ok());
+                LOCK_STATE.set(ts);
+                if release == Ok(true) {
+                    CAPTURE_PLAN_GATE.exit(Side::A, self.token);
+                }
+            }
+            GuardKind::Plan => {
+                let mut ts = LOCK_STATE.get();
+                let release = ts.exit_plan();
+                debug_assert!(release.is_ok());
+                LOCK_STATE.set(ts);
+                if release == Ok(true) {
+                    CAPTURE_PLAN_GATE.exit(Side::B, self.token);
+                }
+            }
+            GuardKind::DriverOp => {
+                let mut ts = LOCK_STATE.get();
+                let release = ts.exit_driver_op();
+                debug_assert!(release.is_ok());
+                LOCK_STATE.set(ts);
+                if release == Ok(true) {
+                    GATE.exit(Side::B, self.token);
+                }
+            }
+            GuardKind::GraphLaunch => {
+                if let Some(tok) = self.token.take() {
+                    GATE.exit(Side::A, Some(tok));
+                }
+            }
         }
     }
 }
 
-/// RAII guard for a native planning or library-load entry obtained via [`enter_plan`].
-///
-/// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it.
-pub(crate) struct PlanGuard {
-    token: Option<u64>,
-    _not_send: PhantomData<*const ()>,
-}
-
-impl Drop for PlanGuard {
-    fn drop(&mut self) {
-        let mut ts = LOCK_STATE.get();
-        let release = ts.exit_plan();
-        debug_assert!(release.is_ok());
-        LOCK_STATE.set(ts);
-        if release == Ok(true)
-            && let Some(token) = self.token
-        {
-            CAPTURE_PLAN_GATE.exit_b(token);
-        }
-    }
-}
-
-/// Enters the stream-capture side of the capture/plan gate until the returned guard drops.
-///
-/// Re-entrant on the same thread; concurrent with other threads capturing streams; mutually
-/// exclusive with native planning and library loads (`enter_plan`). Must be acquired outside
-/// [`enter_driver_op`].
+/// Enters stream capture (re-entrant on the same thread; mutually exclusive with planning).
 #[track_caller]
-pub fn enter_capture() -> CaptureGuard {
+pub fn enter_capture() -> GateGuard {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = ts
         .try_enter_capture()
         .unwrap_or_else(|err| panic!("stream capture violated lock order: {err:?}"));
-    let token = if outer {
-        Some(CAPTURE_PLAN_GATE.enter_a_with(
+    let token = outer.then(|| {
+        CAPTURE_PLAN_GATE.enter(
+            Side::A,
+            false,
             "capture",
             caller,
             None,
             crate::observability::gate_wait_threshold_us(),
-        ))
-    } else {
-        None
-    };
+        )
+    });
     LOCK_STATE.set(ts);
-    CaptureGuard {
+    GateGuard {
+        kind: GuardKind::Capture,
         token,
         _not_send: PhantomData,
     }
 }
 
-/// Enters the planning / library-load side of the capture/plan gate until the returned guard
-/// drops, attributing the hold to static `tag` and caller location (`"tag@file:line"`).
 #[track_caller]
-pub(crate) fn enter_plan(tag: &'static str) -> PlanGuard {
+pub(crate) fn enter_plan(tag: &'static str) -> GateGuard {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = ts
         .try_enter_plan()
         .unwrap_or_else(|err| panic!("planning/library load violated lock order: {err:?}"));
-    let token = if outer {
-        Some(CAPTURE_PLAN_GATE.enter_b_with(
+    let token = outer.then(|| {
+        CAPTURE_PLAN_GATE.enter(
+            Side::B,
+            false,
             tag,
             caller,
             None,
             crate::observability::gate_wait_threshold_us(),
-        ))
-    } else {
-        None
-    };
+        )
+    });
     LOCK_STATE.set(ts);
-    PlanGuard {
+    GateGuard {
+        kind: GuardKind::Plan,
         token,
         _not_send: PhantomData,
     }
 }
 
-/// Returns whether the current thread holds an active stream-capture guard from [`enter_capture`].
 pub(crate) fn in_capture() -> bool {
     LOCK_STATE.get().in_capture()
 }
 
-/// Runs a native host-side planning callback (`hlse_plan`) under capture/plan mutual exclusion
-/// (skipped for scratchless read-only workspace queries already inside stream capture), deferring
-/// once to any active foreground [`enter_collective_submit`] before entry without holding
-/// [`enter_driver_op`] across the callback.
+/// Runs a native host-side planning callback under capture/plan mutual exclusion, deferring once
+/// to active collective submissions without holding `enter_driver_op` across the callback.
 #[track_caller]
 pub(crate) fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
     let needs_plan_gate = has_scratch || !in_capture();
     let _plan_gate = needs_plan_gate.then(|| enter_plan("ops_plan"));
     if needs_plan_gate {
-        GATE.wait_serving_idle();
+        let state = crate::lock(&GATE.state);
+        drop(GATE.wait_side_a_idle(state));
     }
     call()
 }
 
-/// RAII guard for a driver-syncing CUDA call obtained via [`enter_driver_op`].
-///
-/// Strictly `!Send` and `!Sync`: must drop on the thread that acquired it.
-pub struct DriverOpGuard {
-    token: Option<u64>,
-    _not_send: PhantomData<*const ()>,
-}
-
-impl Drop for DriverOpGuard {
-    fn drop(&mut self) {
-        let mut ts = LOCK_STATE.get();
-        let release = ts.exit_driver_op();
-        debug_assert!(release.is_ok());
-        LOCK_STATE.set(ts);
-        if release == Ok(true)
-            && let Some(token) = self.token
-        {
-            GATE.exit_b(token);
-        }
-    }
-}
-
-/// Enters the driver-operation side of the process-wide gate until the returned guard drops,
-/// attributing the hold to static `tag` and caller location (`"tag@file:line"`).
-///
-/// Re-entrant on the same thread; concurrent with other threads calling `enter_driver_op`;
-/// strictly yields priority to collective submission epochs.
+/// Enters a driver-syncing CUDA call (re-entrant; yields priority to collective submission).
 #[track_caller]
-pub fn enter_driver_op(tag: &'static str) -> DriverOpGuard {
+pub fn enter_driver_op(tag: &'static str) -> GateGuard {
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = ts
         .try_enter_driver_op()
         .unwrap_or_else(|err| panic!("driver-op entry violated lock order: {err:?}"));
-    let token = if outer {
-        Some(GATE.enter_b_prefer_a(tag, caller))
-    } else {
-        None
-    };
+    let token = outer.then(|| GATE.enter(Side::B, true, tag, caller, None, u64::MAX));
     LOCK_STATE.set(ts);
-    DriverOpGuard {
+    GateGuard {
+        kind: GuardKind::DriverOp,
         token,
         _not_send: PhantomData,
     }
 }
 
-/// RAII guard holding `driver_gate` Side A across one `GraphExec::launch` (`cuGraphLaunch`).
-pub(crate) struct GraphLaunchGuard {
-    token: Option<u64>,
-    _not_send: PhantomData<*const ()>,
-}
-
-impl Drop for GraphLaunchGuard {
-    fn drop(&mut self) {
-        if let Some(token) = self.token.take() {
-            GATE.exit_a(Some(token));
-        }
-    }
-}
-
-/// Enters `driver_gate` Side A for a `GraphExec::launch` call unless the thread already holds
-/// `driver_op` or `capture`.
 #[track_caller]
-pub(crate) fn enter_graph_launch() -> GraphLaunchGuard {
+pub(crate) fn enter_graph_launch() -> GateGuard {
     let ts = LOCK_STATE.get();
-    if ts.driver_op_depth > 0 || ts.in_capture() {
-        return GraphLaunchGuard {
-            token: None,
-            _not_send: PhantomData,
-        };
-    }
-    let token = GATE.enter_a_with(
-        "graph_launch",
-        Location::caller(),
-        None,
-        crate::observability::gate_wait_threshold_us(),
-    );
-    GraphLaunchGuard {
-        token: Some(token),
+    let token = (ts.driver_op_depth == 0 && !ts.in_capture()).then(|| {
+        GATE.enter(
+            Side::A,
+            false,
+            "graph_launch",
+            Location::caller(),
+            None,
+            crate::observability::gate_wait_threshold_us(),
+        )
+    });
+    GateGuard {
+        kind: GuardKind::GraphLaunch,
+        token,
         _not_send: PhantomData,
     }
 }
 
-/// Enters one collective submission epoch on the process-wide gate.
-///
-/// Must be paired with exactly one matching [`exit_collective_submit`] once every local rank of
-/// the submitting TP group has returned from `cuGraphLaunch`.
+/// Enters one collective submission epoch (must pair 1:1 with [`exit_collective_submit`]).
 #[track_caller]
 pub fn enter_collective_submit() {
     let caller = Location::caller();
@@ -567,7 +442,9 @@ pub fn enter_collective_submit() {
             "collective submission must not be entered while holding a driver-op guard: {err:?}"
         );
     }
-    let _ = GATE.enter_a_with(
+    let _ = GATE.enter(
+        Side::A,
+        false,
         "collective_submit",
         caller,
         None,
@@ -575,9 +452,9 @@ pub fn enter_collective_submit() {
     );
 }
 
-/// Exits one collective submission epoch on the process-wide gate, waking any waiting driver ops.
+/// Exits one collective submission epoch, waking any waiting driver ops.
 pub fn exit_collective_submit() {
-    GATE.exit_a(None);
+    GATE.exit(Side::A, None);
 }
 
 #[cfg(test)]
@@ -588,7 +465,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::Gate;
+    use super::{Gate, Side};
 
     fn test_gate() -> Gate {
         Gate::new("collective_submit", "driver_op")
@@ -609,13 +486,13 @@ mod tests {
             let overlap_detected = Arc::clone(&overlap_detected);
             handles.push(thread::spawn(move || {
                 for _ in 0..300 {
-                    let tok = gate.enter_a_with("a", Location::caller(), None, u64::MAX);
+                    let tok = gate.enter(Side::A, false, "a", Location::caller(), None, u64::MAX);
                     active_submits.fetch_add(1, Ordering::AcqRel);
                     if active_drivers.load(Ordering::Acquire) > 0 {
                         overlap_detected.store(true, Ordering::Release);
                     }
                     active_submits.fetch_sub(1, Ordering::AcqRel);
-                    gate.exit_a(Some(tok));
+                    gate.exit(Side::A, Some(tok));
                 }
             }));
         }
@@ -627,13 +504,13 @@ mod tests {
             let overlap_detected = Arc::clone(&overlap_detected);
             handles.push(thread::spawn(move || {
                 for _ in 0..300 {
-                    let tok = gate.enter_b_prefer_a("b", Location::caller());
+                    let tok = gate.enter(Side::B, true, "b", Location::caller(), None, u64::MAX);
                     active_drivers.fetch_add(1, Ordering::AcqRel);
                     if active_submits.load(Ordering::Acquire) > 0 {
                         overlap_detected.store(true, Ordering::Release);
                     }
                     active_drivers.fetch_sub(1, Ordering::AcqRel);
-                    gate.exit_b(tok);
+                    gate.exit(Side::B, Some(tok));
                 }
             }));
         }
@@ -655,10 +532,10 @@ mod tests {
 
         let g1 = Arc::clone(&gate);
         let t1 = thread::spawn(move || {
-            let tok = g1.enter_b_prefer_a("first", Location::caller());
+            let tok = g1.enter(Side::B, true, "first", Location::caller(), None, u64::MAX);
             b_entered_tx.send(()).unwrap();
             b_release_rx.recv().unwrap();
-            g1.exit_b(tok);
+            g1.exit(Side::B, Some(tok));
         });
         b_entered_rx.recv().unwrap();
 
@@ -666,9 +543,9 @@ mod tests {
         let a_ran_c = Arc::clone(&a_ran);
         let g2 = Arc::clone(&gate);
         let t2 = thread::spawn(move || {
-            let tok = g2.enter_a_with("submit", Location::caller(), None, u64::MAX);
+            let tok = g2.enter(Side::A, false, "submit", Location::caller(), None, u64::MAX);
             a_ran_c.store(true, Ordering::Release);
-            g2.exit_a(Some(tok));
+            g2.exit(Side::A, Some(tok));
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -682,11 +559,11 @@ mod tests {
         let a_obs = Arc::clone(&a_ran);
         let g3 = Arc::clone(&gate);
         let t3 = thread::spawn(move || {
-            let tok = g3.enter_b_prefer_a("late", Location::caller());
+            let tok = g3.enter(Side::B, true, "late", Location::caller(), None, u64::MAX);
             if !a_obs.load(Ordering::Acquire) {
                 b2_jumped_c.store(true, Ordering::Release);
             }
-            g3.exit_b(tok);
+            g3.exit(Side::B, Some(tok));
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -752,22 +629,31 @@ mod tests {
 
         let g1 = Arc::clone(&gate);
         let holder = thread::spawn(move || {
-            let tok = g1.enter_b_prefer_a("cuMemHostAlloc", Location::caller());
+            let tok = g1.enter(
+                Side::B,
+                true,
+                "cuMemHostAlloc",
+                Location::caller(),
+                None,
+                u64::MAX,
+            );
             entered_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-            g1.exit_b(tok);
+            g1.exit(Side::B, Some(tok));
         });
         entered_rx.recv().unwrap();
 
         let g2 = Arc::clone(&gate);
         let waiter = thread::spawn(move || {
-            let tok = g2.enter_a_with(
+            let tok = g2.enter(
+                Side::A,
+                false,
                 "collective_submit",
                 Location::caller(),
                 Some(capture_sink),
                 0,
             );
-            g2.exit_a(Some(tok));
+            g2.exit(Side::A, Some(tok));
         });
 
         let deadline = Instant::now() + Duration::from_secs(2);

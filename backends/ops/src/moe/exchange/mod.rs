@@ -481,11 +481,9 @@ pub(super) fn resolve_source(
                 ("multiprocessors".to_owned(), args.multiprocessors.into()),
                 (
                     "exchange_multiprocessors".to_owned(),
-                    deepep_exchange_multiprocessors(args.multiprocessors).into(),
+                    exchange_multiprocessors_for_topology(args.ranks, args.multiprocessors).into(),
                 ),
-                // NVLink-only domain uses direct peer-mapped windows without RDMA queue pairs;
-                // pass the minimal non-zero template parameter (1) to satisfy C++ array sizing.
-                ("queue_pairs".to_owned(), 1_u32.into()),
+                ("queue_pairs".to_owned(), args.ranks.max(1).into()),
             ],
         ),
     };
@@ -512,22 +510,23 @@ pub(super) fn resolve_source(
     ))
 }
 
-/// Derives the multiprocessor budget for DeepEP's dispatch and combine kernels proportionally
-/// from the device's SM count (leaving the majority of SMs for concurrent work while staying an
-/// even count on multi-SM devices so 2-CTA clusters overlap cleanly).
-const fn deepep_exchange_multiprocessors(device_sms: u32) -> u32 {
-    if device_sms <= 2 {
-        return if device_sms == 0 { 1 } else { device_sms };
+/// Derives DeepEP's dispatch/combine multiprocessor count directly from expert-group topology:
+/// allocates one send + one receive multiprocessor per rank in the group (`2 * ranks`), capped by
+/// the device's available `multiprocessors` and kept even on multi-SM devices so 2-CTA send/recv
+/// pairs schedule symmetrically.
+const fn exchange_multiprocessors_for_topology(ranks: u32, device_sms: u32) -> u32 {
+    if device_sms <= 1 {
+        return 1;
     }
-    let proportional = device_sms / 6;
-    let clamped = if proportional < 2 {
-        2
-    } else if proportional > device_sms {
+    let effective_ranks = if ranks == 0 { 1 } else { ranks };
+    let desired = effective_ranks.saturating_mul(2);
+    let capped = if desired > device_sms {
         device_sms
     } else {
-        proportional
+        desired
     };
-    clamped & !1
+    let even = capped & !1;
+    if even < 2 { 2 } else { even }
 }
 
 /// The name the exchange's refusals carry.
@@ -791,12 +790,13 @@ mod tests {
     }
 
     #[test]
-    fn deepep_exchange_multiprocessors_scales_with_device_sms() {
-        assert_eq!(deepep_exchange_multiprocessors(148), 24);
-        assert_eq!(deepep_exchange_multiprocessors(132), 22);
-        assert_eq!(deepep_exchange_multiprocessors(108), 18);
-        assert_eq!(deepep_exchange_multiprocessors(16), 2);
-        assert_eq!(deepep_exchange_multiprocessors(2), 2);
-        assert_eq!(deepep_exchange_multiprocessors(1), 1);
+    fn exchange_multiprocessors_derives_from_group_topology_and_device_cap() {
+        // 1 send + 1 recv SM per rank in the expert group, capped by the device's SM count.
+        assert_eq!(exchange_multiprocessors_for_topology(4, 128), 8);
+        assert_eq!(exchange_multiprocessors_for_topology(8, 128), 16);
+        assert_eq!(exchange_multiprocessors_for_topology(32, 48), 48);
+        assert_eq!(exchange_multiprocessors_for_topology(32, 15), 14);
+        assert_eq!(exchange_multiprocessors_for_topology(1, 2), 2);
+        assert_eq!(exchange_multiprocessors_for_topology(4, 1), 1);
     }
 }

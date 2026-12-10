@@ -219,17 +219,25 @@ impl Communicator {
     /// Joins communicator `id` as `rank` of `size` on `device`. Every rank
     /// calls this once with the same id; the call blocks until all joined.
     ///
-    /// The communicator takes NCCL's default configuration, which `NCCL_*`
-    /// environment variables tune, except its graph usage mode
-    /// ([`GRAPH_USAGE_ONE_GRAPH`]). When `size >= 2` and every participating
-    /// device supports NVSwitch multicast with MNNVL fabric handles
+    /// When `size >= 2`, `fabric_arena_bytes` is `Some(bytes)` (`bytes > 0`), and every
+    /// participating device supports NVSwitch multicast with MNNVL fabric handles
     /// (`CU_MEM_HANDLE_TYPE_FABRIC`), also establishes a cross-process/multi-host
-    /// [`SymmetricHeap`]; otherwise falls back transparently to standard NCCL.
-    pub fn init(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
+    /// [`SymmetricHeap`] sized to `bytes` (rounded up to allocation granularity); otherwise falls
+    /// back transparently to standard NCCL.
+    pub fn init(
+        device: DeviceId,
+        size: i32,
+        rank: i32,
+        fabric_arena_bytes: Option<usize>,
+        id: &UniqueId,
+    ) -> Result<Self> {
         let mut comm = Self::init_nccl(device, size, rank, id)?;
-        if size >= 2 {
+        if size >= 2
+            && let Some(arena_bytes) = fabric_arena_bytes.filter(|&b| b > 0)
+        {
             let began = std::time::Instant::now();
-            comm.symmetric = fabric::rendezvous_fabric_over_nccl(&comm, device, size, rank, id);
+            comm.symmetric =
+                fabric::rendezvous_fabric_over_nccl(&comm, device, size, rank, arena_bytes, id);
             comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
         }
         Ok(comm)
@@ -237,22 +245,31 @@ impl Communicator {
 
     /// Joins communicator `id` as `rank` of `size` on `device`, conducting multi-host MNNVL
     /// fabric multicast setup over `exchange` (CPU-socket all-gather gathering `send` in rank
-    /// order `0..size`, returning `size * send.len()` bytes) instead of GPU NCCL collectives.
+    /// order `0..size`, returning `size * send.len()` bytes).
     ///
-    /// Avoiding GPU collective launches during fabric setup eliminates cross-node AB-BA deadlocks
-    /// when a co-resident epoch is simultaneously running multi-node collectives on the same GPUs.
+    /// When `fabric_arena_bytes` is `Some(bytes)` (`bytes > 0`), materializes a `bytes`-byte
+    /// fabric arena immediately; when `None`, probes fabric capability and granularity only (zero
+    /// HBM allocated) so the caller can materialize the arena to exact profiled symmetric buffer
+    /// demand via [`SymmetricHeap::materialize_fabric`]; when `Some(0)`, disables fabric multicast.
     pub fn init_with_exchange(
         device: DeviceId,
         size: i32,
         rank: i32,
         exchange: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        fabric_arena_bytes: Option<usize>,
         id: &UniqueId,
     ) -> Result<Self> {
         let mut comm = Self::init_nccl(device, size, rank, id)?;
-        if size >= 2 {
+        if size >= 2 && fabric_arena_bytes != Some(0) {
             let began = std::time::Instant::now();
-            comm.symmetric =
-                fabric::rendezvous_fabric_with_exchange(device, size, rank, exchange, id);
+            comm.symmetric = fabric::rendezvous_fabric_with_exchange(
+                device,
+                size,
+                rank,
+                exchange,
+                fabric_arena_bytes,
+                id,
+            );
             comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
         }
         Ok(comm)
