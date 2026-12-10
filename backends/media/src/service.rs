@@ -110,7 +110,7 @@ impl Service {
             }
             Request::RequireCodecs => {
                 ensure_no_descriptors(&descriptors)?;
-                codec::require_codecs()?;
+                codec::require_codecs_with_limits(&self.limits)?;
                 Ok((Response::Ok, Vec::new()))
             }
             Request::ProbeContainer {
@@ -128,7 +128,7 @@ impl Service {
             Request::DecodedTrack { bytes } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let track = probe::decoded_track(slice)?;
+                let track = probe::decoded_track_with_limits(slice, &self.limits)?;
                 Ok((Response::AudioTrack(track), Vec::new()))
             }
             Request::EncodeVideoUnit {
@@ -139,13 +139,14 @@ impl Service {
             } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let pixels = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let unit = codec::encode_video_unit(
+                let unit = codec::encode_video_unit_with_limits(
                     Rgb24Frames {
                         pixels,
                         width,
                         height,
                     },
                     frame_rate,
+                    &self.limits,
                 )?;
                 media_reply(&unit)
             }
@@ -180,7 +181,8 @@ impl Service {
                 for (slot, chunk) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
                     *slot = i16::from_le_bytes(*chunk);
                 }
-                let track = codec::encode_audio_track(&pcm, samples, rate)?;
+                let track =
+                    codec::encode_audio_track_with_limits(&pcm, samples, rate, &self.limits)?;
                 media_reply(&track)
             }
             Request::OpenContainer {
@@ -201,7 +203,8 @@ impl Service {
                         return Err(Error::invalid(format!("container {id} is already open")));
                     }
                 }
-                let container = Mp4Muxer::open(slice, frame_rate, audio_rate)?;
+                let container =
+                    Mp4Muxer::open_with_limits(slice, frame_rate, audio_rate, &self.limits)?;
                 let mut containers = self
                     .containers
                     .lock()
@@ -226,7 +229,7 @@ impl Service {
                 let container = containers
                     .get_mut(&id)
                     .ok_or_else(|| Error::invalid(format!("container {id} is not open")))?;
-                let next = container.append(slice, offset)?;
+                let next = container.append_with_limits(slice, offset, &self.limits)?;
                 Ok((Response::Offset { next }, Vec::new()))
             }
             Request::FinishContainer { id, audio_bytes } => {
@@ -238,7 +241,7 @@ impl Service {
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&id)
                     .ok_or_else(|| Error::invalid(format!("container {id} is not open")))?;
-                let mp4 = container.finish(slice)?;
+                let mp4 = container.finish_with_limits(slice, &self.limits)?;
                 media_reply(&mp4)
             }
             Request::CloseContainer { id } => {
@@ -272,7 +275,7 @@ impl Service {
                     self.limits.output_bytes,
                 )?;
                 let mut pcm = vec![0.0_f32; out_samples];
-                read::read_audio(slice, &transform, &mut pcm)?;
+                read::read_audio_with_limits(slice, &transform, &mut pcm, &self.limits)?;
                 f32_media_reply(&pcm)
             }
             Request::ReadVideo {
@@ -306,7 +309,7 @@ impl Service {
                     self.limits.output_bytes,
                 )?;
                 let mut pixels = vec![0_u8; out_bytes];
-                read::read_video(&file, &clip, &mut pixels)?;
+                read::read_video_with_limits(&file, &clip, &mut pixels, &self.limits)?;
                 media_reply(&pixels)
             }
         }

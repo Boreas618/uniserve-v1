@@ -80,10 +80,6 @@
 /* The buffer of every custom I/O context: FFmpeg's own default I/O block. */
 #define IO_BLOCK 32768
 
-/* The maximum byte size one shim output/decode buffer may grow to, matching
- * `limits::OUTPUT_BYTES` (4 GiB) on the Rust side. */
-#define USV_MAX_OUTPUT_BYTES ((size_t)4ULL << 30)
-
 /* Stereo interleaved int16 PCM channels, matching `codec::PCM_CHANNELS`. */
 #define USV_PCM_CHANNELS 2
 
@@ -175,6 +171,8 @@ typedef struct {
     /* Where the next write lands. The MP4 muxer seeks back to rewrite box
      * sizes, so an output buffer is written at this position, not appended. */
     size_t position;
+    /* Caller-configured upper bound in bytes (`ChildLimits::output_bytes`). */
+    size_t max_bytes;
 } Buffer;
 
 static void buffer_free(Buffer *buffer) {
@@ -185,18 +183,21 @@ static void buffer_free(Buffer *buffer) {
 }
 
 static int buffer_reserve(Buffer *buffer, size_t extra) {
+    size_t max_bytes = buffer->max_bytes;
     size_t wanted = 0;
-    if (!checked_add_size(buffer->size, extra, &wanted) || wanted > USV_MAX_OUTPUT_BYTES) {
-        return fail("media buffer would exceed the %zu-byte output limit",
-                    (size_t)USV_MAX_OUTPUT_BYTES);
+    if (max_bytes == 0 || !checked_add_size(buffer->size, extra, &wanted) || wanted > max_bytes) {
+        return fail("media buffer would exceed the %zu-byte output limit", max_bytes);
     }
     if (wanted <= buffer->capacity) {
         return USV_OK;
     }
     size_t capacity = buffer->capacity ? buffer->capacity : 65536;
+    if (capacity > max_bytes) {
+        capacity = max_bytes;
+    }
     while (capacity < wanted) {
-        if (capacity > USV_MAX_OUTPUT_BYTES / 2) {
-            capacity = USV_MAX_OUTPUT_BYTES;
+        if (capacity > max_bytes / 2) {
+            capacity = max_bytes;
             break;
         }
         capacity *= 2;
@@ -231,7 +232,8 @@ static int write_packet(void *opaque, const uint8_t *data, int size) {
         return 0;
     }
     size_t end = 0;
-    if (!checked_add_size(buffer->position, (size_t)size, &end) || end > USV_MAX_OUTPUT_BYTES) {
+    if (buffer->max_bytes == 0 ||
+        !checked_add_size(buffer->position, (size_t)size, &end) || end > buffer->max_bytes) {
         return AVERROR(ENOMEM);
     }
     if (end > buffer->size) {
@@ -269,8 +271,8 @@ static int64_t seek_output(void *opaque, int64_t offset, int whence) {
             return AVERROR(EINVAL);
     }
     int64_t wanted = 0;
-    if (!checked_add_i64(base, offset, &wanted) || wanted < 0 ||
-        (uint64_t)wanted > USV_MAX_OUTPUT_BYTES) {
+    if (buffer->max_bytes == 0 || !checked_add_i64(base, offset, &wanted) || wanted < 0 ||
+        (uint64_t)wanted > buffer->max_bytes) {
         return AVERROR(EINVAL);
     }
     buffer->position = (size_t)wanted;
@@ -846,11 +848,12 @@ static int video_encoder_send(VideoEncoder *encoder, const uint8_t *rgb24,
 
 int usv_encode_video_unit(const UsvEncoder *settings, const uint8_t *rgb24,
                           int frames, int width, int height, int frame_rate,
-                          int64_t timeout_ms, uint8_t **data, size_t *size) {
+                          size_t max_output_bytes, int64_t timeout_ms, uint8_t **data,
+                          size_t *size) {
     *data = NULL;
     *size = 0;
     if (!rgb24 || frames < 1 || width <= 0 || height <= 0 || frame_rate <= 0 ||
-        width > INT_MAX / 3) {
+        width > INT_MAX / 3 || max_output_bytes == 0) {
         return fail_invalid("video capture has invalid RGB24 dimensions");
     }
     size_t row_bytes = 0;
@@ -862,6 +865,7 @@ int usv_encode_video_unit(const UsvEncoder *settings, const uint8_t *rgb24,
     int64_t deadline = deadline_after(timeout_ms);
     VideoEncoder encoder;
     memset(&encoder, 0, sizeof(encoder));
+    encoder.buffer.max_bytes = max_output_bytes;
     int code = video_encoder_open(&encoder, settings, width, height, frame_rate);
     if (code != USV_OK) {
         video_encoder_free(&encoder);
@@ -1034,16 +1038,17 @@ static int audio_encoder_send(AudioEncoder *encoder, const int16_t *pcm,
 }
 
 int usv_encode_audio_track(const UsvEncoder *settings, const int16_t *pcm,
-                           int samples, int rate, int64_t timeout_ms,
+                           int samples, int rate, size_t max_output_bytes, int64_t timeout_ms,
                            uint8_t **data, size_t *size) {
     *data = NULL;
     *size = 0;
-    if (samples < 1 || !pcm) {
+    if (samples < 1 || !pcm || max_output_bytes == 0) {
         return fail_invalid("an audio track needs at least one sample");
     }
     int64_t deadline = deadline_after(timeout_ms);
     AudioEncoder encoder;
     memset(&encoder, 0, sizeof(encoder));
+    encoder.buffer.max_bytes = max_output_bytes;
     int code = audio_encoder_open(&encoder, settings, rate);
     if (code != USV_OK) {
         audio_encoder_free(&encoder);
@@ -1165,12 +1170,16 @@ static int first_video_stream(AVFormatContext *input) {
 
 int usv_mux_open(const uint8_t *first_unit, size_t first_size,
                  const uint8_t *audio_template, size_t audio_size, const char *formats,
-                 int64_t timeout_ms, UsvMuxer **muxer_out) {
+                 size_t max_output_bytes, int64_t timeout_ms, UsvMuxer **muxer_out) {
+    if (max_output_bytes == 0) {
+        return fail_invalid("media mux output limit must be positive");
+    }
     int64_t deadline = deadline_after(timeout_ms);
     UsvMuxer *muxer = calloc(1, sizeof(UsvMuxer));
     if (!muxer) {
         return fail("out of memory allocating an MP4 assembly");
     }
+    muxer->buffer.max_bytes = max_output_bytes;
     MemoryReader reader;
     AVFormatContext *unit = NULL;
     AVFormatContext *track = NULL;
@@ -1514,13 +1523,20 @@ static int convert_audio_frame(const AVFrame *frame, SwrContext **resampler,
 /* Shared implementation for `usv_decode_audio` (when `planar != NULL`) and
  * `usv_count_audio_samples` (when `planar == NULL`, skipping PCM accumulation). */
 static int decode_audio_inner(const uint8_t *data, size_t size, const char *formats,
-                              int64_t max_samples, int64_t timeout_ms, int *rate,
-                              int *channels, float **planar, int64_t *samples) {
+                              int64_t max_samples, int decoder_threads, size_t max_output_bytes,
+                              int64_t timeout_ms, int *rate, int *channels, float **planar,
+                              int64_t *samples) {
     *rate = 0;
     *channels = 0;
     *samples = 0;
     if (planar) {
         *planar = NULL;
+        if (max_output_bytes == 0) {
+            return fail_invalid("audio decode output limit must be positive");
+        }
+    }
+    if (decoder_threads < 1) {
+        decoder_threads = 1;
     }
     MemoryReader reader;
     AVFormatContext *input = NULL;
@@ -1545,6 +1561,10 @@ static int decode_audio_inner(const uint8_t *data, size_t size, const char *form
     Buffer concatenated;
     memset(channel_planes, 0, sizeof(channel_planes));
     memset(&concatenated, 0, sizeof(concatenated));
+    for (int channel = 0; channel < USV_PCM_CHANNELS; channel++) {
+        channel_planes[channel].max_bytes = max_output_bytes;
+    }
+    concatenated.max_bytes = max_output_bytes;
     Buffer *target_planes = planar ? channel_planes : NULL;
     AVChannelLayout out_layout;
     memset(&out_layout, 0, sizeof(out_layout));
@@ -1566,6 +1586,7 @@ static int decode_audio_inner(const uint8_t *data, size_t size, const char *form
         code = fail_averror("reading the audio stream's parameters", code);
         goto done;
     }
+    context->thread_count = decoder_threads;
     code = avcodec_open2(context, decoder, NULL);
     if (code < 0) {
         code = fail_averror("opening the audio decoder", code);
@@ -1738,16 +1759,17 @@ done:
 }
 
 int usv_decode_audio(const uint8_t *data, size_t size, const char *formats,
-                     int64_t max_samples, int64_t timeout_ms, int *rate, int *channels,
-                     float **planar, int64_t *samples) {
-    return decode_audio_inner(data, size, formats, max_samples, timeout_ms,
-                              rate, channels, planar, samples);
+                     int64_t max_samples, int decoder_threads, size_t max_output_bytes,
+                     int64_t timeout_ms, int *rate, int *channels, float **planar,
+                     int64_t *samples) {
+    return decode_audio_inner(data, size, formats, max_samples, decoder_threads, max_output_bytes,
+                              timeout_ms, rate, channels, planar, samples);
 }
 
 int usv_count_audio_samples(const uint8_t *data, size_t size, const char *formats,
-                            int64_t max_samples, int64_t timeout_ms, int *rate,
-                            int *channels, int64_t *samples) {
-    return decode_audio_inner(data, size, formats, max_samples, timeout_ms,
+                            int64_t max_samples, int decoder_threads, int64_t timeout_ms,
+                            int *rate, int *channels, int64_t *samples) {
+    return decode_audio_inner(data, size, formats, max_samples, decoder_threads, 0, timeout_ms,
                               rate, channels, NULL, samples);
 }
 
@@ -2229,11 +2251,14 @@ static int video_reader_decode(VideoReader *reader, AVPacket *packet) {
  * the clip. `decoded` receives the clip frames the video produced, fewer than
  * `frames` when it ends first. The descriptor's offset is not moved. */
 int usv_decode_video(int fd, const char *formats, int frame_rate, int start_frame, int frames,
-                     int width, int height, int64_t timeout_ms, uint8_t *rgb24, size_t size,
-                     int *decoded) {
+                     int width, int height, int decoder_threads, int64_t timeout_ms,
+                     uint8_t *rgb24, size_t size, int *decoded) {
     *decoded = 0;
     if (frame_rate <= 0 || start_frame < 0 || frames <= 0 || width <= 0 || height <= 0) {
         return fail_invalid("a reference video's clip needs a positive rate, extent and frames");
+    }
+    if (decoder_threads < 1) {
+        decoder_threads = 1;
     }
     if (size / 3 / (size_t)width / (size_t)height != (size_t)frames ||
         size != (size_t)frames * (size_t)width * (size_t)height * 3) {
@@ -2280,9 +2305,9 @@ int usv_decode_video(int fd, const char *formats, int frame_rate, int start_fram
         return fail_averror("reading a reference video's stream parameters", code);
     }
     reader.decoder->pkt_timebase = stream->time_base;
-    /* The decoder's own choice of threads, as the command-line tool leaves
-     * it; the decoded frames are the same for any thread count. */
-    reader.decoder->thread_count = 0;
+    /* Honor the supervisor's configured thread budget (`ChildLimits::decoder_threads`) rather
+     * than FFmpeg's unbounded `thread_count = 0` auto-detection. */
+    reader.decoder->thread_count = decoder_threads;
     code = avcodec_open2(reader.decoder, codec, NULL);
     if (code < 0) {
         video_reader_free(&reader);

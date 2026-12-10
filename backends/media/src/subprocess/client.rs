@@ -18,9 +18,9 @@ use proto::media::ArtifactMedia as _;
 use service::{Connection, Lifeline};
 
 use super::protocol::{
-    CHANNEL_OPTION, CPU_LIMIT_OPTION, LIFELINE_OPTION, OUTPUT_BYTES_OPTION, Request, Response,
-    ensure_no_descriptors, map_optional_payload, optional_fd, response_error, seal_from_writer,
-    seal_to_memfd,
+    CALL_DEADLINE_OPTION, CHANNEL_OPTION, CPU_LIMIT_OPTION, DECODER_THREADS_OPTION,
+    LIFELINE_OPTION, OUTPUT_BYTES_OPTION, Request, Response, ensure_no_descriptors,
+    map_optional_payload, optional_fd, response_error, seal_from_writer, seal_to_memfd,
 };
 use crate::limits::{ChildLimits, STREAM_CHUNK_BYTES};
 use crate::types::{AudioTransform, ContainerFormat, DecodedTrack, Rgb24Frames, VideoClip};
@@ -117,8 +117,12 @@ impl Client {
             .arg(lifeline_fd.to_string())
             .arg(CPU_LIMIT_OPTION)
             .arg(limits.cpu_limit().as_secs().to_string())
+            .arg(CALL_DEADLINE_OPTION)
+            .arg(limits.call_deadline.as_millis().to_string())
             .arg(OUTPUT_BYTES_OPTION)
             .arg(limits.output_bytes.to_string())
+            .arg(DECODER_THREADS_OPTION)
+            .arg(limits.effective_threads().to_string())
             .args(service::logging::arguments())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -608,19 +612,26 @@ impl Client {
             let deadline = Instant::now() + timeout;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+                if remaining.is_zero() {
+                    return matches!(self.child.try_wait(), Ok(Some(_)));
+                }
+                let ts = libc::timespec {
+                    tv_sec: libc::time_t::try_from(remaining.as_secs())
+                        .unwrap_or(libc::time_t::MAX),
+                    tv_nsec: From::from(remaining.subsec_nanos()),
+                };
                 let mut fds = libc::pollfd {
                     fd: self.pidfd.as_raw_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                // SAFETY: `fds` points to a single initialized `pollfd` holding our open `pidfd`.
-                let rc = unsafe { libc::poll(&mut fds, 1, timeout_ms) };
+                // SAFETY: `fds` and `ts` are valid initialized structs for the duration of `ppoll`.
+                let rc = unsafe { libc::ppoll(&mut fds, 1, &ts, std::ptr::null()) };
                 if rc > 0 {
                     return (fds.revents & libc::POLLIN) != 0;
                 }
                 if rc == 0 {
-                    return false;
+                    return matches!(self.child.try_wait(), Ok(Some(_)));
                 }
                 if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                     return false;
@@ -629,28 +640,37 @@ impl Client {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            // Wait event-driven in the kernel for the child to close its channel peer on exit.
+            // Poll the parent's write end of the lifeline pipe with `events = 0`: the kernel
+            // reports `POLLERR` only once the child's read end closes at process exit, avoiding
+            // unread-byte `POLLIN` or hung-up socket `POLLHUP` spin loops.
+            let Some(lifeline) = self.lifeline.as_ref() else {
+                return matches!(self.child.try_wait(), Ok(Some(_)));
+            };
             let deadline = Instant::now() + timeout;
             loop {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    return true;
-                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return false;
+                    return matches!(self.child.try_wait(), Ok(Some(_)));
                 }
-                let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+                // Round sub-millisecond remainders up to 1 ms so `poll(2)` never degenerates into
+                // a zero-timeout spin loop during the final millisecond.
+                let timeout_ms = i32::try_from(remaining.as_nanos().div_ceil(1_000_000).max(1))
+                    .unwrap_or(i32::MAX);
                 let mut fds = libc::pollfd {
-                    fd: self.connection.as_raw_fd(),
-                    events: libc::POLLIN | libc::POLLHUP,
+                    fd: lifeline.as_raw_fd(),
+                    events: 0,
                     revents: 0,
                 };
-                // SAFETY: `fds` points to one initialized `pollfd` referencing our open socketpair.
+                // SAFETY: `fds` points to one initialized `pollfd` referencing our open lifeline.
                 let rc = unsafe { libc::poll(&mut fds, 1, timeout_ms) };
-                if rc == 0 {
-                    return false;
+                if rc > 0 {
+                    // Never re-poll a hung-up/broken pipe descriptor.
+                    return matches!(self.child.try_wait(), Ok(Some(_)));
                 }
-                if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                if rc == 0 {
+                    return matches!(self.child.try_wait(), Ok(Some(_)));
+                }
+                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
                     return false;
                 }
             }
@@ -966,12 +986,26 @@ impl SupervisedClient {
     }
 }
 
+#[cfg(not(feature = "ffmpeg"))]
+static SHARED: OnceLock<SupervisedClient> = OnceLock::new();
+
+/// Configures the process-wide [`SupervisedClient`] limits used by free media functions when the
+/// crate is built without the `ffmpeg` feature.
+///
+/// Must be called before the first FFmpeg subprocess call; returns `true` if `limits` were
+/// installed, or `false` if the shared supervisor was already initialized.
+#[cfg(not(feature = "ffmpeg"))]
+pub fn configure_shared_limits(limits: ChildLimits) -> bool {
+    SHARED
+        .set(SupervisedClient::new().with_limits(limits))
+        .is_ok()
+}
+
 /// Process-wide lazily spawned resident `hlse-media` client used by free functions when the
 /// crate is built without the `ffmpeg` feature.
 #[cfg(not(feature = "ffmpeg"))]
 pub(crate) fn shared_client() -> &'static SupervisedClient {
-    static SHARED: OnceLock<SupervisedClient> = OnceLock::new();
-    SHARED.get_or_init(SupervisedClient::new)
+    SHARED.get_or_init(|| SupervisedClient::new().with_limits(ChildLimits::for_host()))
 }
 
 /// The resource limits a `hlse-media` child starts with: `limits.address_space` of address

@@ -11,13 +11,17 @@ use std::os::fd::AsRawFd as _;
 use std::ptr::{self, NonNull};
 use std::time::Duration;
 
-use crate::limits::CALL_DEADLINE;
+use crate::limits::ChildLimits;
 use crate::types::{AudioStream, ContainerFormat, DecodedTrack, VideoStream, readable};
 use crate::{Error, Result};
 
-/// The deadline, in milliseconds, of every shim call that reads media but states none of its
-/// own: [`CALL_DEADLINE`], after which the shim stops reading and decoding and fails the call.
-const CALL_TIMEOUT_MS: i64 = CALL_DEADLINE.as_millis() as i64;
+fn timeout_ms(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn decoder_threads(limits: &ChildLimits) -> c_int {
+    c_int::try_from(limits.effective_threads()).unwrap_or(c_int::MAX)
+}
 
 /// The demuxer the crate's own encoded units and tracks are read back through when they are
 /// assembled: they are MP4, which FFmpeg's ISO-BMFF demuxer reads.
@@ -171,6 +175,7 @@ unsafe extern "C" {
         width: c_int,
         height: c_int,
         frame_rate: c_int,
+        max_output_bytes: usize,
         timeout_ms: i64,
         data: *mut *mut u8,
         size: *mut usize,
@@ -180,6 +185,7 @@ unsafe extern "C" {
         pcm: *const i16,
         samples: c_int,
         rate: c_int,
+        max_output_bytes: usize,
         timeout_ms: i64,
         data: *mut *mut u8,
         size: *mut usize,
@@ -190,6 +196,7 @@ unsafe extern "C" {
         audio_template: *const u8,
         audio_size: usize,
         formats: *const c_char,
+        max_output_bytes: usize,
         timeout_ms: i64,
         muxer: *mut *mut Muxer,
     ) -> c_int;
@@ -217,6 +224,8 @@ unsafe extern "C" {
         size: usize,
         formats: *const c_char,
         max_samples: i64,
+        decoder_threads: c_int,
+        max_output_bytes: usize,
         timeout_ms: i64,
         rate: *mut c_int,
         channels: *mut c_int,
@@ -228,6 +237,7 @@ unsafe extern "C" {
         size: usize,
         formats: *const c_char,
         max_samples: i64,
+        decoder_threads: c_int,
         timeout_ms: i64,
         rate: *mut c_int,
         channels: *mut c_int,
@@ -241,6 +251,7 @@ unsafe extern "C" {
         frames: c_int,
         width: c_int,
         height: c_int,
+        decoder_threads: c_int,
         timeout_ms: i64,
         rgb24: *mut u8,
         size: usize,
@@ -389,6 +400,7 @@ pub(crate) fn encode_video_unit(
     height: u32,
     width: u32,
     frame_rate: u32,
+    limits: &ChildLimits,
 ) -> Result<Vec<u8>> {
     let c_frames = checked_positive_c_int(frames, "frame count")?;
     let c_width = checked_positive_c_int(width, "width")?;
@@ -416,7 +428,8 @@ pub(crate) fn encode_video_unit(
             c_width,
             c_height,
             c_frame_rate,
-            CALL_TIMEOUT_MS,
+            limits.output_bytes,
+            timeout_ms(limits.call_deadline),
             &mut data,
             &mut size,
         )
@@ -433,6 +446,7 @@ pub(crate) fn encode_audio_track(
     pcm: &[i16],
     samples: u32,
     rate: u32,
+    limits: &ChildLimits,
 ) -> Result<Vec<u8>> {
     let c_samples = checked_positive_c_int(samples, "audio sample count")?;
     let c_rate = checked_positive_c_int(rate, "audio sample rate")?;
@@ -458,7 +472,8 @@ pub(crate) fn encode_audio_track(
             pcm.as_ptr(),
             c_samples,
             c_rate,
-            CALL_TIMEOUT_MS,
+            limits.output_bytes,
+            timeout_ms(limits.call_deadline),
             &mut data,
             &mut size,
         )
@@ -484,7 +499,11 @@ unsafe impl Send for OpenMuxer {}
 impl OpenMuxer {
     /// Opens an assembly whose streams match `first_unit`'s video stream and
     /// `audio_template`'s audio stream.
-    pub(crate) fn open(first_unit: &[u8], audio_template: &[u8]) -> Result<Self> {
+    pub(crate) fn open(
+        first_unit: &[u8],
+        audio_template: &[u8],
+        limits: &ChildLimits,
+    ) -> Result<Self> {
         let mut pointer: *mut Muxer = ptr::null_mut();
         // SAFETY: both slices outlive the call; the shim copies the stream
         // parameters it needs and writes its own non-null handle into `pointer` on success.
@@ -495,7 +514,8 @@ impl OpenMuxer {
                 audio_template.as_ptr(),
                 audio_template.len(),
                 UNIT_DEMUXERS.as_ptr(),
-                CALL_TIMEOUT_MS,
+                limits.output_bytes,
+                timeout_ms(limits.call_deadline),
                 &mut pointer,
             )
         };
@@ -508,7 +528,7 @@ impl OpenMuxer {
 
     /// Muxes one unit's video packets at decode time `offset`, returning the
     /// decode time where the next unit starts.
-    pub(crate) fn append(&mut self, unit: &[u8], offset: i64) -> Result<i64> {
+    pub(crate) fn append(&mut self, unit: &[u8], offset: i64, limits: &ChildLimits) -> Result<i64> {
         let mut next = offset;
         // SAFETY: `self.pointer` is a live open assembly and `unit` outlives the
         // call; the shim writes the next decode time into `next`.
@@ -519,7 +539,7 @@ impl OpenMuxer {
                 unit.len(),
                 offset,
                 UNIT_DEMUXERS.as_ptr(),
-                CALL_TIMEOUT_MS,
+                timeout_ms(limits.call_deadline),
                 &mut next,
             )
         };
@@ -529,7 +549,7 @@ impl OpenMuxer {
 
     /// Muxes the encoded audio track and finalizes the container; `self` drops
     /// and closes the shim assembly on both success and failure.
-    pub(crate) fn finish(self, audio: &[u8]) -> Result<Vec<u8>> {
+    pub(crate) fn finish(self, audio: &[u8], limits: &ChildLimits) -> Result<Vec<u8>> {
         let mut data: *mut u8 = ptr::null_mut();
         let mut size: usize = 0;
         // SAFETY: `self.pointer` is a live open assembly and `audio` outlives the
@@ -541,7 +561,7 @@ impl OpenMuxer {
                 audio.as_ptr(),
                 audio.len(),
                 UNIT_DEMUXERS.as_ptr(),
-                CALL_TIMEOUT_MS,
+                timeout_ms(limits.call_deadline),
                 &mut data,
                 &mut size,
             )
@@ -565,7 +585,7 @@ impl Drop for OpenMuxer {
 /// The track is read through the demuxers of audio conditions and of reference videos, whose
 /// soundtracks are read too ([`readable::AUDIO_DEMUXERS`], [`readable::VIDEO_DEMUXERS`]), and is
 /// refused as invalid past [`readable::AUDIO_SAMPLES`] samples per channel.
-pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
+pub(crate) fn decode_audio(data: &[u8], limits: &ChildLimits) -> Result<DecodedAudio> {
     let formats =
         demuxers(&[&readable::AUDIO_DEMUXERS[..], &readable::VIDEO_DEMUXERS[..]].concat())?;
     let max_samples = i64::try_from(readable::AUDIO_SAMPLES).unwrap_or(i64::MAX);
@@ -581,7 +601,9 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
             data.len(),
             formats.as_ptr(),
             max_samples,
-            CALL_TIMEOUT_MS,
+            decoder_threads(limits),
+            limits.output_bytes,
+            timeout_ms(limits.call_deadline),
             &mut rate,
             &mut channels,
             &mut planar,
@@ -614,7 +636,7 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
 }
 
 /// Counts the decoded samples of the first audio stream of `data` without retaining PCM planes.
-pub(crate) fn count_audio_samples(data: &[u8]) -> Result<DecodedTrack> {
+pub(crate) fn count_audio_samples(data: &[u8], limits: &ChildLimits) -> Result<DecodedTrack> {
     let formats =
         demuxers(&[&readable::AUDIO_DEMUXERS[..], &readable::VIDEO_DEMUXERS[..]].concat())?;
     let max_samples = i64::try_from(readable::AUDIO_SAMPLES).unwrap_or(i64::MAX);
@@ -628,7 +650,8 @@ pub(crate) fn count_audio_samples(data: &[u8]) -> Result<DecodedTrack> {
             data.len(),
             formats.as_ptr(),
             max_samples,
-            CALL_TIMEOUT_MS,
+            decoder_threads(limits),
+            timeout_ms(limits.call_deadline),
             &mut rate,
             &mut channels,
             &mut samples,
@@ -722,6 +745,7 @@ pub(crate) fn decode_video(
     frames: u32,
     resolution: (u32, u32),
     rgb24: &mut [u8],
+    limits: &ChildLimits,
 ) -> Result<u32> {
     let c_frame_rate = checked_positive_c_int(frame_rate, "frame rate")?;
     let c_start_frame = checked_c_int(start_frame, "start frame")?;
@@ -749,7 +773,8 @@ pub(crate) fn decode_video(
             c_frames,
             c_width,
             c_height,
-            CALL_TIMEOUT_MS,
+            decoder_threads(limits),
+            timeout_ms(limits.call_deadline),
             rgb24.as_mut_ptr(),
             rgb24.len(),
             &mut decoded,
@@ -775,30 +800,32 @@ mod tests {
 
     #[test]
     fn encode_video_unit_rejects_short_buffer_and_overflow_before_c() {
-        let err = encode_video_unit(DUMMY_ENCODER, &[0u8; 5], 1, 2, 2, 24)
+        let limits = ChildLimits::for_host();
+        let err = encode_video_unit(DUMMY_ENCODER, &[0u8; 5], 1, 2, 2, 24, &limits)
             .expect_err("short RGB24 slice must be rejected before FFI");
         assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
 
-        let err = encode_video_unit(DUMMY_ENCODER, &[], 0, 2, 2, 24)
+        let err = encode_video_unit(DUMMY_ENCODER, &[], 0, 2, 2, 24, &limits)
             .expect_err("zero frames must be rejected before FFI");
         assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
 
-        let err = encode_video_unit(DUMMY_ENCODER, &[], u32::MAX, 2, 2, 24)
+        let err = encode_video_unit(DUMMY_ENCODER, &[], u32::MAX, 2, 2, 24, &limits)
             .expect_err("frames exceeding c_int::MAX must be rejected before FFI");
         assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
     }
 
     #[test]
     fn encode_audio_track_rejects_mismatched_pcm_and_invalid_extents_before_c() {
-        let err = encode_audio_track(DUMMY_ENCODER, &[0i16; 3], 2, 48_000)
+        let limits = ChildLimits::for_host();
+        let err = encode_audio_track(DUMMY_ENCODER, &[0i16; 3], 2, 48_000, &limits)
             .expect_err("short stereo PCM buffer must be rejected before FFI");
         assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
 
-        let err = encode_audio_track(DUMMY_ENCODER, &[], 0, 48_000)
+        let err = encode_audio_track(DUMMY_ENCODER, &[], 0, 48_000, &limits)
             .expect_err("zero samples must be rejected before FFI");
         assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
 
-        let err = encode_audio_track(DUMMY_ENCODER, &[0i16; 2], 1, u32::MAX)
+        let err = encode_audio_track(DUMMY_ENCODER, &[0i16; 2], 1, u32::MAX, &limits)
             .expect_err("rate exceeding c_int::MAX must be rejected before FFI");
         assert!(matches!(err, Error::Invalid(_)), "got {err:?}");
     }

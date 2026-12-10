@@ -22,6 +22,8 @@
 mod client;
 mod protocol;
 
+#[cfg(not(feature = "ffmpeg"))]
+pub use self::client::configure_shared_limits;
 #[cfg(all(test, feature = "ffmpeg"))]
 pub(crate) use self::client::expect_media;
 #[cfg(not(feature = "ffmpeg"))]

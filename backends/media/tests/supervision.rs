@@ -13,14 +13,16 @@ use media::limits::{CALL_GRACE, ChildLimits};
 use media::subprocess::SupervisedClient;
 
 /// Writes an executable stand-in for `hlse-media` that takes its channel and never answers (a
-/// decode that does not end), recording its pid and its resource limits at each spawn.
+/// decode that does not end), recording its pid, command-line args, and resource limits at each
+/// spawn.
 fn hung_child(directory: &Path) -> PathBuf {
     let script = directory.join("hlse-media");
     std::fs::write(
         &script,
         format!(
-            "#!/bin/sh\necho $$ >> '{pids}'\ncat /proc/$$/limits > '{limits}'\nexec sleep 60\n",
+            "#!/bin/sh\necho $$ >> '{pids}'\nprintf '%s\\n' \"$@\" > '{args}'\ncat /proc/$$/limits > '{limits}'\nexec sleep 60\n",
             pids = directory.join("pids").display(),
+            args = directory.join("args").display(),
             limits = directory.join("limits").display(),
         ),
     )
@@ -148,10 +150,11 @@ fn the_child_runs_within_its_resource_limits() {
     let cpu = limit("Max cpu time");
     assert_eq!(cpu[0], expected_cpu.to_string());
 
-    // Custom `ChildLimits` configured via `SupervisedClient::with_limits` propagate to `setrlimit`
-    // and child CLI flags.
+    // Custom `ChildLimits` configured via `SupervisedClient::with_limits` propagate end-to-end to
+    // both `setrlimit` and every `hlse-media` child CLI option.
     let custom_dir = tempfile::tempdir().unwrap();
     let custom = ChildLimits {
+        output_bytes: 512 << 20,
         address_space: 4 << 30,
         call_deadline: Duration::from_secs(12),
         decoder_threads: 2,
@@ -187,5 +190,37 @@ fn the_child_runs_within_its_resource_limits() {
     assert_eq!(
         custom_limit("Max cpu time")[0],
         expected_custom_cpu.to_string()
+    );
+
+    let child_args: Vec<String> = std::fs::read_to_string(custom_dir.path().join("args"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let arg_value = |flag: &str| -> Option<String> {
+        child_args
+            .windows(2)
+            .find(|pair| pair[0] == flag)
+            .map(|pair| pair[1].clone())
+    };
+    assert_eq!(
+        arg_value("--cpu-limit-secs").as_deref(),
+        Some("24"),
+        "args={child_args:?}"
+    );
+    assert_eq!(
+        arg_value("--call-deadline-ms").as_deref(),
+        Some("12000"),
+        "args={child_args:?}"
+    );
+    assert_eq!(
+        arg_value("--output-bytes").as_deref(),
+        Some((512usize << 20).to_string().as_str()),
+        "args={child_args:?}"
+    );
+    assert_eq!(
+        arg_value("--decoder-threads").as_deref(),
+        Some("2"),
+        "args={child_args:?}"
     );
 }
