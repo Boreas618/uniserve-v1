@@ -325,9 +325,10 @@ fn cross_layout_seed_units(units: u32, least: u32, first: u32, unit_bytes: u64, 
         .div_ceil(per_segment)
         .max(1)
         .saturating_mul(per_segment);
-    // In dual-arena mode `initial_dual_seed` splits capacity 1:1 (`ro` / `rw`), so seeding
-    // `2 * min_rw` ensures `MutableArena` (`rw`) still receives at least `min_rw` writable units
-    // alongside an equal `ImmutableArena` (`ro`) prefix (e.g., `1 ro + 1 rw = 2` when `least = 1`).
+    // In dual-arena mode `initial_dual_targets` caps `rw` by `balanced_dual_rw(target_total)`, so
+    // seeding `2 * min_rw` ensures `MutableArena` (`rw`) still receives at least `min_rw` writable
+    // units alongside an equal `ImmutableArena` (`ro`) prefix (e.g., `1 ro + 1 rw = 2` when
+    // `least = 1`).
     let seed = if dual {
         min_rw.saturating_mul(2)
     } else {
@@ -336,17 +337,27 @@ fn cross_layout_seed_units(units: u32, least: u32, first: u32, unit_bytes: u64, 
     seed.min(first).min(units)
 }
 
-/// Computes initial `(target_ro, target_rw)` segment counts for a dual-arena (`ro_spec.is_some()`)
-/// rank in [`open_rank`].
+/// Computes initial `(target_ro, target_rw)` unit counts for a dual-arena (`ro_spec.is_some()`)
+/// rank in [`open_rank`], using the layout-derived working-set `warm_rw` units for
+/// `MutableArena` (`kv_rw`).
 fn initial_dual_targets(
     units: u32,
     least: u32,
     first: u32,
+    warm_rw: u32,
     unit_bytes: u64,
     existing_ro: u32,
     (standing_by, replaces, coexisting): (bool, bool, bool),
 ) -> (u32, u32) {
-    let warm_rw = crate::storage::pool::balanced_dual_rw(units);
+    let per_segment = crate::storage::pool::segments::segment_units(unit_bytes, unit_bytes)
+        .unwrap_or(1)
+        .max(1);
+    let balanced_cap = crate::storage::pool::balanced_dual_rw(units);
+    let warm_rw = warm_rw.min(balanced_cap).max(u32::from(units > 0));
+    let min_rw = least
+        .div_ceil(per_segment)
+        .max(1)
+        .saturating_mul(per_segment);
     let ro_empty = existing_ro == 0;
     let creates = !standing_by && (!replaces || ro_empty);
     if ro_empty {
@@ -357,40 +368,33 @@ fn initial_dual_targets(
         } else {
             first.min(units)
         };
-        let (ro, rw) = crate::storage::pool::initial_dual_seed(units, (0, 0), target_total);
-        let per_segment = crate::storage::pool::segments::segment_units(unit_bytes, unit_bytes)
-            .unwrap_or(1)
-            .max(1);
-        let min_rw = least
-            .div_ceil(per_segment)
-            .max(1)
-            .saturating_mul(per_segment)
-            .min(target_total);
-        if rw < min_rw {
-            (target_total.saturating_sub(min_rw), min_rw)
-        } else {
-            (ro, rw)
+        if target_total == 0 {
+            return (0, 0);
         }
+        let rw = warm_rw
+            .min(crate::storage::pool::balanced_dual_rw(target_total))
+            .max(min_rw.min(target_total))
+            .min(target_total);
+        (target_total.saturating_sub(rw), rw)
     } else {
         // `ImmutableArena` (`ro_table`) is shared across same-layout epochs via
         // `BufferPool::segments`; `MutableArena` (`kv_rw`, `column = 3`) is always epoch-private
-        // and never enters `BufferPool::segments`. Import every existing `ro_table` segment,
-        // create additional `ro` segments only when `!standing_by && !replaces` and `first` asks
-        // beyond `existing_ro + warm_rw`, and seed this epoch's own `MutableArena` for warm-up
-        // (grown to `warm_rw` in `epoch::settle_warm`).
-        let target_total = if creates {
-            first.min(units).max(existing_ro)
+        // and never enters `BufferPool::segments`. Size this epoch's initial `MutableArena` from
+        // its layout-derived working set `warm_rw` (pre-reclaimed before `ro_table` import while
+        // `defer_shared_prefix` maps only segment 0) so cutover starts with full live state and
+        // mutable block headroom even while the predecessor still shares `kv_ro` during `trial`,
+        // without over-allocating idle `kv_rw` when abundant free quota exists.
+        if !creates {
+            return (existing_ro.min(units), 0);
+        }
+        let max_rw = if units > per_segment {
+            units.saturating_sub(per_segment)
         } else {
-            existing_ro
+            units
         };
-        let ideal_ro = target_total.saturating_sub(warm_rw.min(target_total));
-        let target_ro = ideal_ro.max(existing_ro).min(units);
-        let room_rw = units.saturating_sub(target_ro);
-        let seed_rw = if !creates || room_rw == 0 {
-            0
-        } else {
-            first.max(1).min(warm_rw).min(room_rw)
-        };
+        let seed_rw = warm_rw.max(min_rw).min(max_rw);
+        let ideal_ro = first.min(units).saturating_sub(seed_rw);
+        let target_ro = ideal_ro.max(existing_ro).min(units.saturating_sub(seed_rw));
         (target_ro, seed_rw)
     }
 }
@@ -500,10 +504,26 @@ fn open_rank(
             // physical budget (`ro + rw == total`, 0 extra HBM).
             if let Some((_, ro_table)) = ro_spec {
                 let existing_ro: u32 = ro_table.iter().map(|&(_, _, u)| u).sum();
+                let per_segment =
+                    crate::storage::pool::segments::segment_units(rank.unit, rank.unit)
+                        .unwrap_or(1)
+                        .max(1);
+                let total_segs = units / per_segment;
+                let seg_bytes = u64::from(per_segment).saturating_mul(rank.unit);
+                let queue_depth = model_runner.queue_depth().unwrap_or(2);
+                let warm_rw_units = crate::storage::pool::dual_rw_working_segments(
+                    &layout,
+                    slots,
+                    queue_depth,
+                    seg_bytes,
+                    total_segs,
+                )
+                .saturating_mul(per_segment);
                 let (target_ro, target_rw) = initial_dual_targets(
                     units,
                     least,
                     rank.first,
+                    warm_rw_units,
                     rank.unit,
                     existing_ro,
                     (standing_by, rank.replaces, coexisting),
@@ -1784,53 +1804,87 @@ mod tests {
         const SLAB_128M: u64 = 128 << 20;
         const SLAB_16M: u64 = 16 << 20;
 
-        // Cold start (`coexisting = false`, `replaces = false`, `existing_ro = 0`): splits
-        // `first = 63` symmetrically 1:1 (`ro = 32, rw = 31`).
+        // Cold start (`coexisting = false`, `replaces = false`, `existing_ro = 0`): allocates
+        // `warm_rw` up to `balanced_dual_rw(first)` into `rw` and the rest into `ro`.
         assert_eq!(
-            initial_dual_targets(805, 1, 63, SLAB_128M, 0, (false, false, false)),
+            initial_dual_targets(805, 1, 63, 31, SLAB_128M, 0, (false, false, false)),
             (32, 31)
+        );
+        // Cold start with a lean layout working set (`warm_rw = 17 < first / 2 = 31`): avoids
+        // over-allocating idle `kv_rw` segments and routes remaining initial units into `kv_ro`.
+        assert_eq!(
+            initial_dual_targets(805, 1, 63, 17, SLAB_128M, 0, (false, false, false)),
+            (46, 17)
         );
 
         // Cross-layout switch beside live predecessor (`DP4 -> DEP4`, `coexisting = true`,
         // `existing_ro = 0`): seeds only minimal `1 ro + 1 rw = 2` segments (saving 61 x 128 MiB
         // = 8.19 GiB/GPU before `settle_warm` / `create_fitting` expands into free room).
         assert_eq!(
-            initial_dual_targets(805, 1, 63, SLAB_128M, 0, (false, false, true)),
+            initial_dual_targets(805, 1, 63, 17, SLAB_128M, 0, (false, false, true)),
             (1, 1)
         );
 
         // Smaller slab granularity where `least = 4` units: seeds `4 ro + 4 rw = 8` segments so
         // warm-up and initial live state keep `rw >= least` under the 1:1 bisection invariant.
         assert_eq!(
-            initial_dual_targets(400, 4, 63, SLAB_16M, 0, (false, false, true)),
+            initial_dual_targets(400, 4, 63, 17, SLAB_16M, 0, (false, false, true)),
             (4, 4)
         );
 
         // Tiny 1-unit arena stays within `units` (`ro = 0, rw = 1`).
         assert_eq!(
-            initial_dual_targets(1, 1, 1, SLAB_128M, 0, (false, false, true)),
+            initial_dual_targets(1, 1, 1, 1, SLAB_128M, 0, (false, false, true)),
             (0, 1)
         );
 
-        // Same-layout switch (`existing_ro > 0`): preserves shared `ImmutableArena` segments and
-        // caps `seed_rw` by `warm_rw = balanced_dual_rw(units)`.
+        // Same-layout switch (`existing_ro > 0`, e.g. `TP4 -> TEP4` `W1`): sizes `seed_rw` from
+        // `warm_rw` (17) even when `first` (9) is smaller, preventing cutover `arena=3` shortages
+        // while preserving all shared `kv_ro` segments that fit beside `seed_rw`.
         assert_eq!(
-            initial_dual_targets(494, 1, 63, SLAB_128M, 100, (false, false, true)),
-            (100, 63)
+            initial_dual_targets(533, 1, 9, 17, SLAB_128M, 182, (false, false, true)),
+            (182, 17)
+        );
+        // When predecessor filled `kv_ro` close to `units`, `target_ro` leaves exact room for
+        // `warm_rw` so `ro + rw <= units` holds after `pre_reclaim` + `settle_warm`.
+        assert_eq!(
+            initial_dual_targets(533, 1, 9, 17, SLAB_128M, 525, (false, false, true)),
+            (516, 17)
+        );
+        // Same-layout switch with larger `first` keeps `seed_rw` at layout working set `warm_rw`
+        // (`29`) rather than hoarding `first` or 50% of the GPU in idle `kv_rw`, routing excess
+        // free room into shareable `kv_ro`.
+        assert_eq!(
+            initial_dual_targets(494, 1, 63, 29, SLAB_128M, 100, (false, false, true)),
+            (100, 29)
         );
         assert_eq!(
-            initial_dual_targets(511, 1, 511, SLAB_128M, 256, (false, false, false)),
+            initial_dual_targets(494, 1, 300, 29, SLAB_128M, 100, (false, false, false)),
+            (271, 29)
+        );
+        assert_eq!(
+            initial_dual_targets(511, 1, 511, 255, SLAB_128M, 256, (false, false, false)),
             (256, 255)
+        );
+        // Cold-start -> same-layout successor idempotency: when `first == units`, successor maps
+        // the exact same `(ro, rw)` split without minting surplus `kv_ro` segments, even when
+        // `least` exceeds `warm_rw`.
+        let (cold_ro, cold_rw) =
+            initial_dual_targets(16, 4, 16, 2, SLAB_128M, 0, (false, false, false));
+        assert_eq!((cold_ro, cold_rw), (12, 4));
+        assert_eq!(
+            initial_dual_targets(16, 4, 16, 2, SLAB_128M, cold_ro, (false, false, false)),
+            (cold_ro, cold_rw)
         );
 
         // Standby (`standing_by = true`): allocates zero new segments on both fresh and shared
         // regions.
         assert_eq!(
-            initial_dual_targets(805, 1, 63, SLAB_128M, 0, (true, false, true)),
+            initial_dual_targets(805, 1, 63, 17, SLAB_128M, 0, (true, false, true)),
             (0, 0)
         );
         assert_eq!(
-            initial_dual_targets(494, 1, 63, SLAB_128M, 100, (true, false, false)),
+            initial_dual_targets(494, 1, 63, 17, SLAB_128M, 100, (true, false, false)),
             (100, 0)
         );
 

@@ -442,7 +442,10 @@ impl Scheduler {
                 let free_pool = self.free_pool_bytes(rw, ro);
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
-                if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) {
+                if free_pool > 0
+                    || (ro_size > 0 && ro_reclaimable > 0)
+                    || self.can_grow_mutable_under_shared_ro(rw)
+                {
                     self.request_arena_expansion(rw, bytes, false, 0);
                 }
             }
@@ -1603,7 +1606,7 @@ impl Scheduler {
     /// Whether an arena of group `index` holds fewer bytes now than it reaches through growth
     /// outstanding ([`Scheduler::reach`]) or an active dual-arena expansion: a request it cannot
     /// hold now waits for the room.
-    pub(super) fn below_reach(&self, index: usize) -> bool {
+    pub(in crate::scheduler) fn below_reach(&self, index: usize) -> bool {
         let Some(group) = self.groups.get(index) else {
             return false;
         };
@@ -1615,7 +1618,7 @@ impl Scheduler {
                         .allocator
                         .bytes(rw)
                         .saturating_add(self.allocator.bytes(ro));
-                    mapped < self.reach(rw) || self.arenas.expand.is_expanding(rw)
+                    mapped < self.reach(rw) || self.arenas.is_expanding(rw)
                 } else {
                     self.allocator.bytes(arena) < self.reach(arena)
                 }

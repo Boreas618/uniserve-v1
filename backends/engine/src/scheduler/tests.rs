@@ -824,6 +824,154 @@ fn cancel_expand_with_donor_pinned_marks_donor_pinned_without_lease() {
     );
 }
 
+/// Regression for Topo `W1 (TP4 -> TEP4)` 17.4s `arena=3 shortage` cliff during 30s `trial`:
+/// while `ro_sessions == 2` (shared `kv_ro`) and `free_units == 0`:
+///   1. `kv_ro` expansion (`target = 1`) remains strictly refused by `SharedSession`;
+///   2. Epoch-private `kv_rw` (`target = 0`, `rw_sessions == 1`) with unallocated numbering below
+///      its ceiling emits one non-spinning `Output::ExpandArena` (handled as epoch-private
+///      `create_segments` without touching shared `kv_ro`);
+///   3. In-flight and quota-exhausted (`CancelExpand`) guards prevent spinning;
+///   4. Deterministic capacity/session events (`PoolCapacity` / `RegionSessions(1, 1)`) clear
+///      exhaustion and unlock subsequent expansion.
+#[test]
+fn shared_ro_allows_non_spinning_mutable_quota_grow_and_clears_on_session_drop() {
+    let (mut sched, mut pool, out_rx) = make_dual_scheduler(665, 6170);
+    finish_initial_listing(&mut sched, &mut pool, Vec::new());
+
+    // Raise `numbered_bytes[0]` above current mapped sum `(665 + 6170) * PAGE` so unallocated
+    // numbering headroom exists for epoch-private `kv_rw` creation during `trial`.
+    sched.arenas.numbered_bytes.insert(0, 10_000 * PAGE);
+    sched.apply(Message::RegionSessions(0, 1));
+    sched.apply(Message::RegionSessions(1, 2));
+    assert_eq!(sched.arenas.expand.free_units(0), 0);
+
+    // 1. Shared `kv_ro` expansion remains strictly forbidden (`SharedSession`).
+    assert!(
+        !sched.request_arena_expansion(1, PAGE, false, 0),
+        "kv_ro must never expand while ro_sessions == 2 and free_units == 0"
+    );
+    assert!(out_rx.try_recv().is_err());
+
+    // Admit a lent import into `Serving` before launching expansion (once expansion starts,
+    // `below_reach(0)` holds back new admissions), then park it in `shortage_wait` so we can
+    // assert that `CancelExpand` on an in-flight private `kv_rw` grow calls `wake_short_imports()`.
+    sched
+        .handoff
+        .transports
+        .push(storage::runtime::TransportCode(1));
+    sched.groups[0].capacity.kv_cache = Some(proto::config::KvCacheConfig::default());
+    sched.policy.limits.features = proto::request::GenerationFeatures::UNDERSTANDING;
+    let parked_id = proto::request::RequestId(42);
+    let parked_req = proto::request::GenerationRequest {
+        request_id: parked_id,
+        trace: 0,
+        prompt_token_ids: vec![1; 32],
+        multimodal_inputs: proto::request::MultimodalInputs::default(),
+        sampling: proto::request::SamplingParams::default(),
+        max_und_tokens: 8,
+        priority: 0,
+        cache: proto::request::CachePolicy::default(),
+        generated_token_ids: Vec::new(),
+        adapter: 0,
+        transfer: false,
+        lend: Some(proto::request::Lend {
+            endpoint: None,
+            session: 2,
+            owner: 99,
+            tokens: 32,
+            stored: 0,
+            root: None,
+        }),
+        extras: Default::default(),
+    };
+    sched.apply(Message::AddRequest(
+        proto::request::Request::Generation(Box::new(parked_req)),
+        std::num::NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    sched.step();
+    for (id, req) in drain_requests(&mut pool) {
+        if matches!(req, Request::Attach { .. }) {
+            push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+        }
+    }
+    sched.step();
+    sched.take(hlse_core::serving::Input::DeferShortage {
+        request: parked_id.0,
+    });
+    assert!(sched.serving.is_shortage_waiting(parked_id.0));
+    while out_rx.try_recv().is_ok() {}
+
+    // 2. Epoch-private `kv_rw` emits ONE quota-backed `ExpandArena` while `ro_sessions == 2`.
+    assert!(!sched.below_reach(0));
+    assert!(sched.can_grow_mutable_under_shared_ro(0));
+    assert!(
+        sched.request_arena_expansion(0, PAGE, false, 0),
+        "epoch-private kv_rw with unallocated numbering must emit one ExpandArena under shared kv_ro"
+    );
+    assert!(matches!(
+        out_rx.try_recv(),
+        Ok(Output::ExpandArena {
+            target: 0,
+            donor: 1,
+            units,
+        }) if units > 0
+    ));
+    // Combined `is_expanding` + `below_reach` must reflect the in-flight private `kv_rw` grow so
+    // the scheduler does not preempt running requests on the same tick it launched expansion.
+    assert!(
+        sched.arenas.is_expanding(0),
+        "in-flight private kv_rw grow must register in ArenaState::is_expanding"
+    );
+    assert!(
+        sched.below_reach(0),
+        "below_reach must stay true while epoch-private kv_rw expansion is in flight"
+    );
+
+    // 3. In-flight guard blocks duplicate emission while the first grow is running.
+    assert!(
+        !sched.request_arena_expansion(0, PAGE, false, 0),
+        "in-flight mutable quota grow must not spin duplicate ExpandArena"
+    );
+    assert!(out_rx.try_recv().is_err());
+
+    // Quota exhaustion settles via `CancelExpand`, clears `is_expanding` / `below_reach`, wakes
+    // shortage-parked entries, and suppresses spinning until a deterministic capacity/session
+    // event arrives.
+    sched.apply(Message::CancelExpand {
+        target: 0,
+        free_units: 0,
+        donor_pinned: false,
+    });
+    assert!(!sched.arenas.is_expanding(0));
+    assert!(!sched.below_reach(0));
+    assert!(
+        !sched.serving.is_shortage_waiting(parked_id.0),
+        "CancelExpand settling an in-flight private kv_rw grow must call wake_short_imports()"
+    );
+    sched.step();
+    assert!(
+        !sched.request_arena_expansion(0, PAGE, false, 0),
+        "quota-exhausted mutable grow must not spin while ro_sessions == 2"
+    );
+    assert!(out_rx.try_recv().is_err());
+
+    // 4. Deterministic capacity update (`PoolCapacity`) clears exhaustion and unlocks growth.
+    sched.apply(Message::PoolCapacity(0, 665 + 6170));
+    assert!(
+        sched.request_arena_expansion(0, PAGE, false, 0),
+        "PoolCapacity event must clear mutable quota-grow exhaustion"
+    );
+    assert!(matches!(
+        out_rx.try_recv(),
+        Ok(Output::ExpandArena {
+            target: 0,
+            donor: 1,
+            ..
+        })
+    ));
+}
+
 /// Regression for `#716`: when `Request::SetTarget` (e.g., during `Promote` -> `ask_resizes`)
 /// is refused with `Completion::Refused { cause: Cause::Class }` due to transient lease
 /// contention on a shared region, the scheduler must re-acquire the lease (`Request::Lease` +

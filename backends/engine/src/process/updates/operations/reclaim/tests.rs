@@ -630,11 +630,13 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     };
 
     // Helper that runs one reclaim pass against a mock peer + scheduler and returns
-    // `(reported_exhausted_flags, rw_bound_calls, ro_bound_calls, final_rw_segs)`.
+    // `(reported_exhausted_flags, rw_bound_kepts, ro_bound_calls, final_rw_segs, elapsed)`.
     let run_case = |rw_segs: u32,
                     ro_segs: u32,
                     rw_running_reach: u32,
+                    rw_reach: u32,
                     ro_running_reach: u32,
+                    request_segs: u32,
                     wait_budget: Duration| {
         let server = StorageServer::start();
         let head = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
@@ -734,24 +736,24 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             vec![(vec![GROUP], Arc::clone(&remote))],
         );
 
-        let rw_bounds = Arc::new(AtomicUsize::new(0));
+        let rw_bound_kepts = Arc::new(Mutex::new(Vec::<u32>::new()));
         let ro_bounds = Arc::new(AtomicUsize::new(0));
-        let rw_bounds_bg = Arc::clone(&rw_bounds);
+        let rw_bound_kepts_bg = Arc::clone(&rw_bound_kepts);
         let ro_bounds_bg = Arc::clone(&ro_bounds);
         let (tx, rx) = crossbeam_channel::unbounded::<Message>();
         let sched_thread = std::thread::spawn(move || {
             while let Ok(msg) = rx.recv() {
                 match msg {
                     Message::InspectTail(region, kept, reply) => {
-                        let reach = if region == rw_num {
-                            rw_running_reach
+                        let (reach, running_reach) = if region == rw_num {
+                            (rw_reach, rw_running_reach)
                         } else {
-                            ro_running_reach
+                            (ro_running_reach, ro_running_reach)
                         };
-                        let past_running = usize::from(reach > kept);
+                        let past_running = usize::from(running_reach > kept);
                         let _ = reply.send(crate::scheduler::TailState {
                             reach,
-                            running_reach: reach,
+                            running_reach,
                             past_unowned: 0,
                             past_running,
                             tail_by_class: Vec::new(),
@@ -762,8 +764,9 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                     }
                     Message::Bound(region, kept, deadline, _, reply) => {
                         if region == rw_num {
-                            rw_bounds_bg.fetch_add(1, Ordering::AcqRel);
-                            // Empty-tail bound strictly above `running_reach` succeeds immediately.
+                            lock(&rw_bound_kepts_bg).push(kept);
+                            // Empty/unpinned-tail bound strictly above `running_reach` succeeds
+                            // immediately.
                             if kept > rw_running_reach {
                                 let _ = reply.send(crate::scheduler::Bounded::Reached(kept));
                             } else {
@@ -801,7 +804,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             &binding,
             &switch_host,
             gpu,
-            u64::from(2 * SEG_UNITS) * UNIT_BYTES,
+            u64::from(request_segs * SEG_UNITS) * UNIT_BYTES,
             Some(wait_budget),
         )
         .expect("reclaim succeeds");
@@ -814,9 +817,10 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         peer_thread.join().expect("peer thread joined");
 
         let flags = lock(&reported).clone();
+        let rw_kepts = lock(&rw_bound_kepts).clone();
         (
             flags,
-            rw_bounds.load(Ordering::Acquire),
+            rw_kepts,
             ro_bounds.load(Ordering::Acquire),
             rw_owned.load(Ordering::Acquire),
             elapsed,
@@ -827,11 +831,18 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // segments with active decode pinning up to the top segment (`running_reach = 63`, 0 empty
     // tail above `running_reach`). MUST issue 0 `Message::Bound` to `kv_rw` and immediately
     // report `exhausted = true` (zero 50 ms pace sleep / zero Pass 2 wait).
-    let (flags1, rw_b1, ro_b1, rw_rem1, elapsed1) =
-        run_case(4, 1, 4 * SEG_UNITS - 1, 0, Duration::from_millis(400));
+    let (flags1, rw_k1, ro_b1, rw_rem1, elapsed1) = run_case(
+        4,
+        1,
+        4 * SEG_UNITS - 1,
+        4 * SEG_UNITS - 1,
+        0,
+        2,
+        Duration::from_millis(400),
+    );
     assert_eq!(flags1, vec![true], "must report exhausted=true immediately");
-    assert_eq!(
-        rw_b1, 0,
+    assert!(
+        rw_k1.is_empty(),
         "must never bound writable kv_rw below running_reach"
     );
     assert_eq!(ro_b1, 0, "kv_ro at floor has no releasable tail");
@@ -845,15 +856,23 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // (strictly below segment 2's addressable start `31 = 2 * SEG_UNITS - reserved`), leaving 2
     // empty tail segments above `running_reach`. Fast harvest releases both (`rw_rem == 2`) and
     // reports `exhausted = false`.
-    let (flags2a, rw_b2a, ro_b2a, rw_rem2a, _) =
-        run_case(4, 1, 2 * SEG_UNITS - 2, 0, Duration::from_millis(400));
+    let (flags2a, rw_k2a, ro_b2a, rw_rem2a, _) = run_case(
+        4,
+        1,
+        2 * SEG_UNITS - 2,
+        2 * SEG_UNITS - 2,
+        0,
+        2,
+        Duration::from_millis(400),
+    );
     assert_eq!(
         flags2a,
         vec![false],
         "empty tail release strictly above running_reach must report exhausted=false"
     );
     assert_eq!(
-        rw_b2a, 1,
+        rw_k2a.len(),
+        1,
         "bound strictly above running_reach on kv_rw is allowed"
     );
     assert_eq!(ro_b2a, 0);
@@ -866,15 +885,23 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // (landing right on segment 2's addressable start `kept = 31`), leaving segment 3 (addressable
     // `[47..63)`) empty strictly above `running_reach`. Step 1a (`empty_tail`) must still harvest
     // segment 3 (`rw_rem == 3`) and report `exhausted = false`.
-    let (flags2b, rw_b2b, ro_b2b, rw_rem2b, _) =
-        run_case(4, 1, 2 * SEG_UNITS - 1, 0, Duration::from_millis(400));
+    let (flags2b, rw_k2b, ro_b2b, rw_rem2b, _) = run_case(
+        4,
+        1,
+        2 * SEG_UNITS - 1,
+        2 * SEG_UNITS - 1,
+        0,
+        2,
+        Duration::from_millis(400),
+    );
     assert_eq!(
         flags2b,
         vec![false],
         "boundary-aligned running_reach with an empty segment above must report exhausted=false"
     );
     assert_eq!(
-        rw_b2b, 1,
+        rw_k2b.len(),
+        1,
         "Step 1a empty_tail bound strictly above boundary running_reach is allowed"
     );
     assert_eq!(ro_b2b, 0);
@@ -886,11 +913,13 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     // Case 3: `kv_ro` STILL has 2 segments (`from = 2`, 1 releasable segment) pinned by running
     // requests (`ro_running_reach = 31`). Pass 2 MUST run on `kv_ro` (never `kv_rw`) and report
     // `exhausted = false` so Storage Server keeps waiting for Pass 2 compaction.
-    let (flags3, rw_b3, ro_b3, _, elapsed3) = run_case(
+    let (flags3, rw_k3, ro_b3, _, elapsed3) = run_case(
         4,
         2,
         4 * SEG_UNITS - 1,
+        4 * SEG_UNITS - 1,
         2 * SEG_UNITS - 1,
+        2,
         Duration::from_millis(200),
     );
     assert_eq!(
@@ -898,8 +927,8 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         vec![false],
         "pinned retained kv_ro with releasable segment must stay non-exhausted"
     );
-    assert_eq!(
-        rw_b3, 0,
+    assert!(
+        rw_k3.is_empty(),
         "must never bound kv_rw while kv_ro still has releasable segments"
     );
     assert!(
@@ -909,6 +938,75 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
     assert!(
         elapsed3 >= Duration::from_millis(150),
         "Pass 2 must actually wait its budget on retained kv_ro (took {elapsed3:?})"
+    );
+
+    // Case 4 (W3/W5/W8 DEP4 regression): retained `kv_ro` still has pinned segments (`ro_segs = 2`,
+    // `ro_running_reach = 31` — zero unpinned tail left in `kv_ro`), while writable `kv_rw` holds
+    // a large idle tail strictly above `rw_running_reach` (`rw_segs = 10`, `rw_running_reach = 30`,
+    // leaving 8 empty segments above `running_reach`). Stage 1 MUST immediately harvest the
+    // requested 2 idle `kv_rw` segments strictly above `running_reach` (`rw_rem == 8`,
+    // `flags == [false]`) without starving `kv_rw` and without stalling 30s on pinned `kv_ro`.
+    let (flags4, rw_k4, ro_b4, rw_rem4, elapsed4) = run_case(
+        10,
+        2,
+        2 * SEG_UNITS - 2,
+        2 * SEG_UNITS - 2,
+        2 * SEG_UNITS - 1,
+        2,
+        Duration::from_millis(400),
+    );
+    assert_eq!(
+        flags4,
+        vec![false],
+        "idle kv_rw tail harvest must report progress (exhausted=false)"
+    );
+    assert_eq!(
+        rw_k4.len(),
+        1,
+        "Stage 1 must bound idle kv_rw tail strictly above running_reach once kv_ro has no unpinned tail"
+    );
+    assert_eq!(
+        ro_b4, 0,
+        "Stage 2 must not stall waiting on pinned kv_ro once Stage 1 kv_rw harvest met the target"
+    );
+    assert_eq!(
+        rw_rem4, 8,
+        "exactly the 2 requested idle kv_rw tail segments must be released without touching active decode"
+    );
+    assert!(
+        elapsed4 < Duration::from_millis(200),
+        "Stage 1 idle kv_rw harvest must return immediately instead of waiting on pinned kv_ro (took {elapsed4:?})"
+    );
+
+    // Case 5 (`!candidate.retained && past_running > 0` `unpinned_tail` + boundary headroom):
+    // retained `kv_ro` is pinned (`ro_segs = 2, ro_running_reach = 31`), while `kv_rw` has 6
+    // segments with `rw_running_reach = 31` (exact segment-2 boundary) and unheld tail pages up to
+    // `rw_reach = 95` (so Step 1a `empty_tail` finds nothing). Asking for 5 segments forces
+    // `kept = 15 < 31` (`past_running > 0`), so Step 1b `unpinned_tail` must harvest `[3..6)`
+    // with `unpinned_kept = 47 > 31` while preserving segment 2 as boundary headroom
+    // (`NoStarveWriteArena`: `rw_rem == 3`, NOT `2`).
+    let (flags5, rw_k5, _ro_b5, rw_rem5, _) = run_case(
+        6,
+        2,
+        2 * SEG_UNITS - 1,
+        6 * SEG_UNITS - 1,
+        2 * SEG_UNITS - 1,
+        5,
+        Duration::from_millis(100),
+    );
+    assert_eq!(
+        flags5,
+        vec![false],
+        "unpinned kv_rw tail harvest above boundary running_reach must report progress"
+    );
+    assert_eq!(
+        rw_k5,
+        vec![3 * SEG_UNITS - 1],
+        "unpinned_tail bound must preserve one headroom segment strictly above boundary running_reach"
+    );
+    assert_eq!(
+        rw_rem5, 3,
+        "segments [3..6) must be harvested via past_running > 0 unpinned_tail while segment 2 stays intact"
     );
 }
 

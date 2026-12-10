@@ -133,6 +133,20 @@ impl Extent {
         self.0.step_end.store(step_end, Ordering::Release);
     }
 
+    /// Atomically hides mapped step-page backing (`step_end = hidden_end`) under the `ledger`
+    /// mutex (the same lock serialized with [`Self::lease`]) iff zero live launch leases currently
+    /// exist. Returns `false` without modifying `step_end` whenever any launch lease is still
+    /// active, so concurrent readers of [`Self::step_end`] never observe a transient zero bound.
+    pub(crate) fn try_clear_step_end_if_idle(&self, hidden_end: u64) -> bool {
+        let ledger = self.ledger();
+        let live: usize = ledger.live.values().sum();
+        if live != 0 {
+            return false;
+        }
+        self.0.step_end.store(hidden_end, Ordering::SeqCst);
+        true
+    }
+
     /// A launch's lease of the region's held extent as it is now, `[0, bytes)` of the arena:
     /// what a replay or an eager forward that addresses the region by index holds until the
     /// device ran it ([`platform::Issued`]). An arena of no device has no memory to name, so its
