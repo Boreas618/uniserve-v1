@@ -58,6 +58,190 @@ spec fn count_none_fills(s: Seq<(Key, BlockId, Option<BlockId>)>) -> nat {
     seq_sum(s, f_is_none_fill())
 }
 
+/// Per-copy cache/storage readiness invariant maintained across [`BufferPool::finished`]'s drain
+/// loop so `finish_one_copy` preconditions remain available at default Verus rlimit.
+#[cfg(verus_keep_ghost)]
+spec fn finished_copy_ready(
+    c: Copy,
+    cache_vals: Seq<super::Entry>,
+    blocks: Seq<Option<super::Block>>,
+) -> bool {
+    &&& (c.fill ==> match c.to {
+        Target::Owner { key: Some(_), .. } =>
+            seq_sum(cache_vals, f_entry_device_refs(c.write)) == 1,
+        Target::Entry { remote: false, .. } =>
+            seq_sum(cache_vals, f_entry_host_refs(c.write)) == 1,
+        Target::Memory { .. } => true,
+        _ => false,
+    })
+    &&& match c.to {
+        Target::Owner { key, .. } => c.memory.0 != 0
+            && (key.is_some() && !c.fill ==> (c.write as int) < blocks.len()
+                && blocks[c.write as int].is_some()
+                && blocks[c.write as int].unwrap().has_storage_spec()),
+        _ => true,
+    }
+}
+
+/// Preserves the remaining copies' P5 visibility and [`finished_copy_ready`] invariants across one
+/// `finish_one_copy` + `drop_copy` iteration of [`BufferPool::finished`]. Isolated in a standalone
+/// lemma so `finished` verifies at default Verus rlimit.
+#[cfg(verus_keep_ghost)]
+proof fn lemma_finished_preserve_remaining(
+    pre_copies: Seq<Copy>,
+    copies: Seq<Copy>,
+    cp: Copy,
+    client: ClientId,
+    pre_iter_cache: Seq<super::Entry>,
+    pre_drop_cache: Seq<super::Entry>,
+    post_cache: Seq<super::Entry>,
+    pre_iter_blocks: Seq<Option<super::Block>>,
+    pre_drop_blocks: Seq<Option<super::Block>>,
+    post_blocks: Seq<Option<super::Block>>,
+    pre_iter_map: Map<Key, super::Entry>,
+    pre_drop_map: Map<Key, super::Entry>,
+    post_map: Map<Key, super::Entry>,
+    sessions_map: Map<ClientId, u64>,
+    pre_iter_gh: spec_fn(BlockId) -> nat,
+    pre_drop_gh: spec_fn(BlockId) -> nat,
+    post_gh: spec_fn(BlockId) -> nat,
+    pre_iter_gp: spec_fn(BlockId) -> nat,
+    pre_iter_gc: spec_fn(BlockId) -> nat,
+    pre_iter_owners: Seq<super::Owner>,
+    pre_iter_groups: Seq<super::Group>,
+    pre_iter_holds: Seq<Vec<BlockId>>,
+    pre_iter_copies: Seq<Vec<Copy>>,
+    pre_iter_imported: Seq<BlockId>,
+    orig_gh: spec_fn(BlockId) -> nat,
+)
+    requires
+        pre_copies.len() == copies.len() + 1,
+        pre_copies.drop_last() == copies,
+        pre_copies.last() == cp,
+        forall|b: BlockId| #[trigger] held_at(pre_iter_gh, b) == held_at(orig_gh, b) + copy_list_refs(pre_copies, b),
+        forall|b: BlockId| #[trigger] held_at(pre_drop_gh, b) == held_at(pre_iter_gh, b),
+        forall|b: BlockId| #[trigger] held_at(post_gh, b) == held_at(orig_gh, b) + copy_list_refs(copies, b),
+        forall|b: BlockId| #[trigger] block_roles_ok_fields(
+            pre_iter_cache,
+            pre_iter_owners,
+            pre_iter_groups,
+            pre_iter_holds,
+            pre_iter_copies,
+            pre_iter_imported,
+            pre_iter_gh,
+            pre_iter_gp,
+            pre_iter_gc,
+            b,
+        ),
+        copy_is_priv_write(cp) ==> held_at(pre_iter_gp, cp.write) == 1,
+        forall|b: BlockId| (b != cp.write || !copy_is_priv_write(cp)) ==> #[trigger] super::device_copies_kept(
+            pre_iter_map,
+            pre_drop_map,
+            b,
+        ),
+        forall|b: BlockId| #[trigger] super::device_copies_kept(pre_drop_map, post_map, b),
+        forall|b: BlockId| #[trigger] held_at(pre_drop_gh, b) >= 1 ==> {
+            &&& (b as int) < pre_drop_blocks.len()
+            &&& pre_drop_blocks[b as int].is_some()
+            &&& pre_iter_blocks[b as int].is_some()
+            &&& pre_drop_blocks[b as int].unwrap().runs@ == pre_iter_blocks[b as int].unwrap().runs@
+            &&& pre_drop_blocks[b as int].unwrap().paged == pre_iter_blocks[b as int].unwrap().paged
+            &&& ((b != cp.write || cp.fill || !copy_is_priv_write(cp)) ==> {
+                &&& seq_sum(pre_drop_cache, f_entry_device_refs(b)) == seq_sum(pre_iter_cache, f_entry_device_refs(b))
+                &&& seq_sum(pre_drop_cache, f_entry_host_refs(b)) == seq_sum(pre_iter_cache, f_entry_host_refs(b))
+            })
+        },
+        forall|b: BlockId| #[trigger] held_at(post_gh, b) >= 1 ==> {
+            &&& (b as int) < post_blocks.len()
+            &&& post_blocks[b as int].is_some()
+            &&& pre_drop_blocks[b as int].is_some()
+            &&& post_blocks[b as int].unwrap().runs@ == pre_drop_blocks[b as int].unwrap().runs@
+            &&& post_blocks[b as int].unwrap().paged == pre_drop_blocks[b as int].unwrap().paged
+            &&& seq_sum(post_cache, f_entry_device_refs(b)) == seq_sum(pre_drop_cache, f_entry_device_refs(b))
+            &&& seq_sum(post_cache, f_entry_host_refs(b)) == seq_sum(pre_drop_cache, f_entry_host_refs(b))
+        },
+        forall|k: int| 0 <= k < pre_copies.len() && super::is_load_fill(#[trigger] pre_copies[k])
+            ==> super::block_seen_map(pre_iter_map, sessions_map, pre_copies[k].write, client),
+        forall|k: int| 0 <= k < pre_copies.len() ==> finished_copy_ready(
+            #[trigger] pre_copies[k],
+            pre_iter_cache,
+            pre_iter_blocks,
+        ),
+    ensures
+        forall|k: int| 0 <= k < copies.len() && super::is_load_fill(#[trigger] copies[k])
+            ==> super::block_seen_map(post_map, sessions_map, copies[k].write, client),
+        forall|k: int| 0 <= k < copies.len() ==> finished_copy_ready(
+            #[trigger] copies[k],
+            post_cache,
+            post_blocks,
+        ),
+{
+    assert forall|k: int| 0 <= k < copies.len() && super::is_load_fill(#[trigger] copies[k])
+    implies super::block_seen_map(post_map, sessions_map, copies[k].write, client)
+    by {
+        let c = copies[k];
+        assert(pre_copies[k] == c);
+        if c.write == cp.write && copy_is_priv_write(cp) {
+            assert(block_roles_ok_fields(
+                pre_iter_cache,
+                pre_iter_owners,
+                pre_iter_groups,
+                pre_iter_holds,
+                pre_iter_copies,
+                pre_iter_imported,
+                pre_iter_gh,
+                pre_iter_gp,
+                pre_iter_gc,
+                cp.write,
+            ));
+        }
+        super::lemma_kept_trans(pre_iter_map, pre_drop_map, post_map, c.write);
+        super::lemma_seen_kept(pre_iter_map, post_map, sessions_map, c.write, client);
+    };
+    assert forall|k: int| 0 <= k < copies.len() implies finished_copy_ready(
+        #[trigger] copies[k],
+        post_cache,
+        post_blocks,
+    ) by {
+        let c = copies[k];
+        assert(pre_copies[k] == c);
+        lemma_seq_sum_at(copies, k, f_copy_refs(c.write));
+        lemma_seq_sum_push(copies, cp, f_copy_refs(c.write));
+        assert(held_at(post_gh, c.write) >= 1);
+        assert(held_at(pre_drop_gh, c.write) >= 1);
+        assert(held_at(pre_iter_gh, c.write) >= 1);
+        assert(seq_sum(post_cache, f_entry_device_refs(c.write))
+            == seq_sum(pre_drop_cache, f_entry_device_refs(c.write)));
+        assert(seq_sum(post_cache, f_entry_host_refs(c.write))
+            == seq_sum(pre_drop_cache, f_entry_host_refs(c.write)));
+        assert(post_blocks[c.write as int].is_some());
+        assert(post_blocks[c.write as int].unwrap().runs@
+            == pre_drop_blocks[c.write as int].unwrap().runs@);
+        assert(post_blocks[c.write as int].unwrap().paged
+            == pre_drop_blocks[c.write as int].unwrap().paged);
+        assert(pre_drop_blocks[c.write as int].unwrap().runs@
+            == pre_iter_blocks[c.write as int].unwrap().runs@);
+        assert(pre_drop_blocks[c.write as int].unwrap().paged
+            == pre_iter_blocks[c.write as int].unwrap().paged);
+        if c.fill && c.write == cp.write {
+            if !cp.fill && copy_is_priv_write(cp) {
+                assert(block_roles_ok_fields(
+                    pre_iter_cache,
+                    pre_iter_owners,
+                    pre_iter_groups,
+                    pre_iter_holds,
+                    pre_iter_copies,
+                    pre_iter_imported,
+                    pre_iter_gh,
+                    pre_iter_gp,
+                    pre_iter_gc,
+                    cp.write,
+                ));
+            }
+        }
+    };
+}
+
 /// A block the cache names has no private or deferred-commit role, so each worker copy that
 /// reads only cached blocks meets `hold_copies`'s condition on the blocks worker copies read.
 #[cfg(verus_keep_ghost)]
@@ -3262,7 +3446,6 @@ impl BufferPool {
     /// it ran with). When it failed the destinations retire, nothing is
     /// cached and the positions are free.
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(25)]
     pub(crate) fn finished(&mut self, queue: QueueId, copy: RequestId, ok: bool) -> (res: Completion)
         requires
             old(self).inv(),
@@ -3285,56 +3468,23 @@ impl BufferPool {
         };
         let ghost orig_copies = copies@;
         proof {
-            if old(self).workload.copies.dom_spec().contains((queue, copy)) {
-                old(self).workload.copies.lemma_wf_lens();
-                let cidx = choose|idx: int|
-                    0 <= idx < old(self).workload.copies.keys_spec().len()
-                        && old(self).workload.copies.keys_spec()[idx] == (queue, copy);
-                old(self).workload.copies.lemma_map_view_at(cidx);
-                assert(old(self).workload.copies.vals_spec()[cidx] == copies);
-                assert(fill_copies_cache_wf(old(self).workload.copies.vals_spec(), old(self).store.cache.vals_spec()));
-                assert(copies_valid_mem_wf(old(self).workload.copies.vals_spec(), old(self).store.blocks@));
-                assert forall|j: int| 0 <= j < orig_copies.len() implies {
-                    let c = #[trigger] orig_copies[j];
-                    &&& (c.fill ==> match c.to {
-                        Target::Owner { key: Some(_), .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(c.write)) == 1,
-                        Target::Entry { remote: false, .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(c.write)) == 1,
-                        Target::Memory { .. } => true,
-                        _ => false,
-                    })
-                    &&& match c.to {
-                        Target::Owner { key, .. } => c.memory.0 != 0
-                            && (key.is_some() && !c.fill ==> (c.write as int) < self.store.blocks@.len()
-                                && self.store.blocks@[c.write as int].is_some()
-                                && self.store.blocks@[c.write as int].unwrap().has_storage_spec()),
-                        _ => true,
-                    }
-                } by {
+            assert forall|j: int| 0 <= j < orig_copies.len() implies
+                finished_copy_ready(#[trigger] orig_copies[j], self.store.cache.vals_spec(), self.store.blocks@)
+            by {
+                if old(self).workload.copies.dom_spec().contains((queue, copy)) {
+                    old(self).workload.copies.lemma_wf_lens();
+                    let cidx = choose|idx: int|
+                        0 <= idx < old(self).workload.copies.keys_spec().len()
+                            && old(self).workload.copies.keys_spec()[idx] == (queue, copy);
+                    old(self).workload.copies.lemma_map_view_at(cidx);
+                    assert(old(self).workload.copies.vals_spec()[cidx] == copies);
+                    assert(fill_copies_cache_wf(old(self).workload.copies.vals_spec(), old(self).store.cache.vals_spec()));
+                    assert(copies_valid_mem_wf(old(self).workload.copies.vals_spec(), old(self).store.blocks@));
                     assert(old(self).workload.copies.vals_spec()[cidx]@[j] == orig_copies[j]);
-                };
-            } else {
-                assert(orig_copies.len() == 0);
-            }
-            assert forall|j: int| 0 <= j < orig_copies.len() implies {
-                let c = #[trigger] orig_copies[j];
-                &&& (c.fill ==> match c.to {
-                    Target::Owner { key: Some(_), .. } =>
-                        seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(c.write)) == 1,
-                    Target::Entry { remote: false, .. } =>
-                        seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(c.write)) == 1,
-                    Target::Memory { .. } => true,
-                    _ => false,
-                })
-                &&& match c.to {
-                    Target::Owner { key, .. } => c.memory.0 != 0
-                        && (key.is_some() && !c.fill ==> (c.write as int) < self.store.blocks@.len()
-                            && self.store.blocks@[c.write as int].is_some()
-                            && self.store.blocks@[c.write as int].unwrap().has_storage_spec()),
-                    _ => true,
+                } else {
+                    assert(orig_copies.len() == 0);
                 }
-            } by {};
+            };
             assert forall|b: BlockId| copy_list_priv_write_refs(orig_copies, b) >= 1 implies
                 held_at(old(self)._ghost_priv@, b) == 0 && copy_list_priv_write_refs(orig_copies, b) == 1
             by {
@@ -3390,29 +3540,12 @@ impl BufferPool {
                     b,
                 ));
             };
-            assert forall|k: int| 0 <= k < copies@.len() implies {
-                let c = #[trigger] copies@[k];
-                &&& (c.fill ==> match c.to {
-                    Target::Owner { key: Some(_), .. } =>
-                        seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(c.write)) == 1,
-                    Target::Entry { remote: false, .. } =>
-                        seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(c.write)) == 1,
-                    Target::Memory { .. } => true,
-                    _ => false,
-                })
-                &&& match c.to {
-                    Target::Owner { key, .. } => c.memory.0 != 0
-                        && (key.is_some() && !c.fill ==> (c.write as int) < self.store.blocks@.len()
-                            && self.store.blocks@[c.write as int].is_some()
-                            && self.store.blocks@[c.write as int].unwrap().has_storage_spec()),
-                    _ => true,
-                }
-            } by {
+            assert forall|k: int| 0 <= k < copies@.len() implies
+                finished_copy_ready(#[trigger] copies@[k], self.store.cache.vals_spec(), self.store.blocks@)
+            by {
                 let j = orig_copies.len() - 1 - k;
                 assert(copies@[k] == orig_copies[j]);
             };
-        }
-        proof {
             // Every load fill of the task's copies writes a device block the task's session sees
             // (P5): the copies were in flight, and only the copies changed since.
             assert forall|k: int| 0 <= k < copies@.len() && super::is_load_fill(#[trigger] copies@[k])
@@ -3447,24 +3580,11 @@ impl BufferPool {
                     == held_at(old(self)._ghost_priv@, b) + copy_list_priv_write_refs(copies@, b),
                 forall|k: int| 0 <= k < copies@.len() && super::is_load_fill(#[trigger] copies@[k])
                     ==> super::block_seen_map(self.store.cache.map_view(), self.topology.sessions.map_view(), copies@[k].write, client),
-                forall|k: int| 0 <= k < copies@.len() ==> {
-                    let c = #[trigger] copies@[k];
-                    &&& (c.fill ==> match c.to {
-                        Target::Owner { key: Some(_), .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(c.write)) == 1,
-                        Target::Entry { remote: false, .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(c.write)) == 1,
-                        Target::Memory { .. } => true,
-                        _ => false,
-                    })
-                    &&& match c.to {
-                        Target::Owner { key, .. } => c.memory.0 != 0
-                            && (key.is_some() && !c.fill ==> (c.write as int) < self.store.blocks@.len()
-                                && self.store.blocks@[c.write as int].is_some()
-                                && self.store.blocks@[c.write as int].unwrap().has_storage_spec()),
-                        _ => true,
-                    }
-                },
+                forall|k: int| 0 <= k < copies@.len() ==> finished_copy_ready(
+                    #[trigger] copies@[k],
+                    self.store.cache.vals_spec(),
+                    self.store.blocks@,
+                ),
             ensures
                 copies@.len() == 0,
             decreases copies@.len(),
@@ -3534,6 +3654,15 @@ impl BufferPool {
             let ghost pre_drop_gh = self._ghost_held@;
             let ghost pre_drop_map = self.store.cache.map_view();
             proof {
+                if !ok {
+                    assert forall|b: BlockId| #[trigger] held_at(pre_drop_gh, b) >= 1 implies {
+                        &&& (b as int) < pre_drop_blocks.len()
+                        &&& pre_drop_blocks[b as int].is_some()
+                        &&& pre_iter_blocks[b as int].is_some()
+                    } by {
+                        self.lemma_held_is_live(b);
+                    };
+                }
                 assert forall|b: BlockId|
                     (if copy_is_priv_write(cp) && b == cp.write {
                         if held_at(self._ghost_priv@, b) >= 1 {
@@ -3553,83 +3682,33 @@ impl BufferPool {
             }
             self.drop_copy(client, cp);
             proof {
-                // The remaining load fills' blocks keep their device copies (P5).
-                assert forall|k: int| 0 <= k < copies@.len() && super::is_load_fill(#[trigger] copies@[k])
-                implies super::block_seen_map(self.store.cache.map_view(), self.topology.sessions.map_view(), copies@[k].write, client)
-                by {
-                    let c = copies@[k];
-                    assert(pre_copies[k] == c);
-                    if c.write == cp.write && copy_is_priv_write(cp) {
-                        assert(block_roles_ok_fields(
-                            pre_iter_cache,
-                            pre_iter_owners,
-                            pre_iter_groups,
-                            pre_iter_holds,
-                            pre_iter_copies,
-                            pre_iter_imported,
-                            pre_iter_gh,
-                            pre_iter_gp,
-                            pre_iter_gc,
-                            cp.write,
-                        ));
-                    }
-                    super::lemma_kept_trans(pre_iter_map, pre_drop_map, self.store.cache.map_view(), c.write);
-                    super::lemma_seen_kept(pre_iter_map, self.store.cache.map_view(), self.topology.sessions.map_view(), c.write, client);
-                };
-                assert forall|k: int| 0 <= k < copies@.len() implies {
-                    let c = #[trigger] copies@[k];
-                    &&& (c.fill ==> match c.to {
-                        Target::Owner { key: Some(_), .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(c.write)) == 1,
-                        Target::Entry { remote: false, .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(c.write)) == 1,
-                        Target::Memory { .. } => true,
-                        _ => false,
-                    })
-                    &&& match c.to {
-                        Target::Owner { key, .. } => c.memory.0 != 0
-                            && (key.is_some() && !c.fill ==> (c.write as int) < self.store.blocks@.len()
-                                && self.store.blocks@[c.write as int].is_some()
-                                && self.store.blocks@[c.write as int].unwrap().has_storage_spec()),
-                        _ => true,
-                    }
-                } by {
-                    let c = copies@[k];
-                    assert(pre_copies[k] == c);
-                    lemma_seq_sum_at(copies@, k, f_copy_refs(c.write));
-                    assert(held_at(self._ghost_held@, c.write) >= 1);
-                    assert(held_at(pre_drop_gh, c.write) >= 1);
-                    assert(held_at(pre_iter_gh, c.write) >= 1);
-                    assert(seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(c.write))
-                        == seq_sum(pre_drop_cache, f_entry_device_refs(c.write)));
-                    assert(seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(c.write))
-                        == seq_sum(pre_drop_cache, f_entry_host_refs(c.write)));
-                    assert(self.store.blocks@[c.write as int].is_some());
-                    assert(self.store.blocks@[c.write as int].unwrap().runs@
-                        == pre_drop_blocks[c.write as int].unwrap().runs@);
-                    assert(self.store.blocks@[c.write as int].unwrap().paged
-                        == pre_drop_blocks[c.write as int].unwrap().paged);
-                    assert(pre_drop_blocks[c.write as int].unwrap().runs@
-                        == pre_iter_blocks[c.write as int].unwrap().runs@);
-                    assert(pre_drop_blocks[c.write as int].unwrap().paged
-                        == pre_iter_blocks[c.write as int].unwrap().paged);
-                    if c.fill && c.write == cp.write {
-                        if !cp.fill && copy_is_priv_write(cp) {
-                            assert(block_roles_ok_fields(
-                                pre_iter_cache,
-                                pre_iter_owners,
-                                pre_iter_groups,
-                                pre_iter_holds,
-                                pre_iter_copies,
-                                pre_iter_imported,
-                                pre_iter_gh,
-                                pre_iter_gp,
-                                pre_iter_gc,
-                                cp.write,
-                            ));
-                        }
-                    }
-                };
+                lemma_finished_preserve_remaining(
+                    pre_copies,
+                    copies@,
+                    cp,
+                    client,
+                    pre_iter_cache,
+                    pre_drop_cache,
+                    self.store.cache.vals_spec(),
+                    pre_iter_blocks,
+                    pre_drop_blocks,
+                    self.store.blocks@,
+                    pre_iter_map,
+                    pre_drop_map,
+                    self.store.cache.map_view(),
+                    self.topology.sessions.map_view(),
+                    pre_iter_gh,
+                    pre_drop_gh,
+                    self._ghost_held@,
+                    pre_iter_gp,
+                    pre_iter_gc,
+                    pre_iter_owners,
+                    pre_iter_groups,
+                    pre_iter_holds,
+                    pre_iter_copies,
+                    pre_iter_imported,
+                    old(self)._ghost_held@,
+                );
             }
         }
         proof {

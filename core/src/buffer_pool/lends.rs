@@ -230,6 +230,322 @@ pub(crate) open spec fn reads_index_live(
     )
 }
 
+/// Proves exact refcount balance, role exclusivity, and `fill_copies_cache_wf` across
+/// [`BufferPool::promote_imported_swap`]'s atomic transfer of `block` from `imported_sources`
+/// into `cache[cidx].device`. Isolated from `BufferPool::inv` so `promote_imported_swap`
+/// verifies at default Verus rlimit.
+proof fn lemma_promote_imported_refs_and_roles(
+    pre_imp_vals: Seq<BlockId>,
+    post_imp_vals: Seq<BlockId>,
+    rm_idx: int,
+    pre_cache_vals: Seq<Entry>,
+    post_cache_vals: Seq<Entry>,
+    cidx: int,
+    new_entry: Entry,
+    block: BlockId,
+    maker: Option<u64>,
+    blocks: Seq<Option<super::Block>>,
+    owners: Seq<super::Owner>,
+    groups: Seq<super::Group>,
+    holds: Seq<Vec<BlockId>>,
+    borrows: Seq<Vec<BlockId>>,
+    placing: Seq<super::pages::Placing>,
+    copies: Seq<Vec<super::Copy>>,
+    gh: spec_fn(BlockId) -> nat,
+    gp: spec_fn(BlockId) -> nat,
+    gc: spec_fn(BlockId) -> nat,
+)
+    requires
+        0 <= rm_idx < pre_imp_vals.len(),
+        pre_imp_vals[rm_idx] == block,
+        post_imp_vals == if rm_idx == pre_imp_vals.len() - 1 {
+            pre_imp_vals.drop_last()
+        } else {
+            pre_imp_vals.update(rm_idx, pre_imp_vals.last()).drop_last()
+        },
+        0 <= cidx < pre_cache_vals.len(),
+        post_cache_vals == pre_cache_vals.update(cidx, new_entry),
+        new_entry.device@ == pre_cache_vals[cidx].device@.push((block, maker)),
+        new_entry.host == pre_cache_vals[cidx].host,
+        forall|b: BlockId| #[trigger] block_refs_ok_fields(
+            blocks,
+            gh,
+            pre_cache_vals,
+            owners,
+            groups,
+            holds,
+            borrows,
+            placing,
+            copies,
+            pre_imp_vals,
+            b,
+        ),
+        forall|b: BlockId| #[trigger] block_roles_ok_fields(
+            pre_cache_vals,
+            owners,
+            groups,
+            holds,
+            copies,
+            pre_imp_vals,
+            gh,
+            gp,
+            gc,
+            b,
+        ),
+        fill_copies_cache_wf(copies, pre_cache_vals),
+    ensures
+        forall|b: BlockId| #[trigger] block_refs_ok_fields(
+            blocks,
+            gh,
+            post_cache_vals,
+            owners,
+            groups,
+            holds,
+            borrows,
+            placing,
+            copies,
+            post_imp_vals,
+            b,
+        ),
+        forall|b: BlockId| #[trigger] block_roles_ok_fields(
+            post_cache_vals,
+            owners,
+            groups,
+            holds,
+            copies,
+            post_imp_vals,
+            gh,
+            gp,
+            gc,
+            b,
+        ),
+        fill_copies_cache_wf(copies, post_cache_vals),
+{
+    let pre_entry = pre_cache_vals[cidx];
+    lemma_seq_sum_at(pre_imp_vals, rm_idx, f_bid_count(block));
+    assert(block_roles_ok_fields(
+        pre_cache_vals,
+        owners,
+        groups,
+        holds,
+        copies,
+        pre_imp_vals,
+        gh,
+        gp,
+        gc,
+        block,
+    ));
+
+    assert forall|b: BlockId| #[trigger] seq_sum(post_imp_vals, f_bid_count(b))
+        + (if b == block { 1nat } else { 0nat })
+        == seq_sum(pre_imp_vals, f_bid_count(b))
+    by {
+        lemma_seq_sum_swap_remove(pre_imp_vals, rm_idx, f_bid_count(b));
+    };
+    assert forall|b: BlockId| #[trigger] seq_sum(post_cache_vals, f_entry_refs(b))
+        == seq_sum(pre_cache_vals, f_entry_refs(b)) + (if b == block { 1nat } else { 0nat })
+    by {
+        lemma_seq_sum_push(pre_entry.device@, (block, maker), super::f_device_refs(b));
+        lemma_seq_sum_update(pre_cache_vals, cidx, new_entry, f_entry_refs(b));
+    };
+    assert forall|b: BlockId| #[trigger] seq_sum(post_cache_vals, f_entry_device_refs(b))
+        == seq_sum(pre_cache_vals, f_entry_device_refs(b))
+            + (if b == block { 1nat } else { 0nat })
+    by {
+        lemma_seq_sum_push(pre_entry.device@, (block, maker), super::f_device_refs(b));
+        lemma_seq_sum_update(pre_cache_vals, cidx, new_entry, f_entry_device_refs(b));
+    };
+    assert forall|b: BlockId| #[trigger] seq_sum(post_cache_vals, f_entry_host_refs(b))
+        == seq_sum(pre_cache_vals, f_entry_host_refs(b))
+    by {
+        lemma_seq_sum_update(pre_cache_vals, cidx, new_entry, f_entry_host_refs(b));
+    };
+
+    assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+        blocks,
+        gh,
+        post_cache_vals,
+        owners,
+        groups,
+        holds,
+        borrows,
+        placing,
+        copies,
+        post_imp_vals,
+        b,
+    ) by {
+        assert(block_refs_ok_fields(
+            blocks,
+            gh,
+            pre_cache_vals,
+            owners,
+            groups,
+            holds,
+            borrows,
+            placing,
+            copies,
+            pre_imp_vals,
+            b,
+        ));
+    };
+
+    assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
+        post_cache_vals,
+        owners,
+        groups,
+        holds,
+        copies,
+        post_imp_vals,
+        gh,
+        gp,
+        gc,
+        b,
+    ) by {
+        assert(block_roles_ok_fields(
+            pre_cache_vals,
+            owners,
+            groups,
+            holds,
+            copies,
+            pre_imp_vals,
+            gh,
+            gp,
+            gc,
+            b,
+        ));
+    };
+
+    assert forall|ti: int, ci: int|
+        0 <= ti < copies.len()
+            && 0 <= ci < (#[trigger] copies[ti])@.len()
+    implies {
+        let cp = (#[trigger] copies[ti]@[ci]);
+        cp.fill ==> match cp.to {
+            Target::Owner { key: Some(_), .. } =>
+                seq_sum(post_cache_vals, f_entry_device_refs(cp.write)) == 1,
+            Target::Entry { remote: false, .. } =>
+                seq_sum(post_cache_vals, f_entry_host_refs(cp.write)) == 1
+                    && forall|k: int| 0 <= k < copies[ti]@.len()
+                        ==> (#[trigger] copies[ti]@[k]).deadline.is_none(),
+            Target::Memory { .. } => true,
+            _ => false,
+        }
+    } by {
+        let cp = copies[ti]@[ci];
+        if cp.fill {
+            match cp.to {
+                Target::Owner { key: Some(_), .. } => {
+                    assert(seq_sum(pre_cache_vals, f_entry_device_refs(cp.write)) == 1);
+                    assert(cp.write != block);
+                }
+                Target::Entry { remote: false, .. } => {
+                    assert(seq_sum(pre_cache_vals, f_entry_host_refs(cp.write)) == 1);
+                }
+                _ => {}
+            }
+        }
+    };
+}
+
+/// Proves [`imported_sources_wf`] and [`super::imported_by_block_wf`] after removing `(imp_key,
+/// block)` from `imported_sources` and `imported_by_block`. Isolated so `promote_imported_swap`
+/// keeps its SMT context compact at default Verus rlimit.
+proof fn lemma_promote_imported_maps_wf(
+    pre_imp: crate::collections::DenseMap<ImportSourceKey, BlockId>,
+    post_imp: crate::collections::DenseMap<ImportSourceKey, BlockId>,
+    pre_rev: crate::collections::DenseMap<BlockId, ImportSourceKey>,
+    post_rev: crate::collections::DenseMap<BlockId, ImportSourceKey>,
+    imp_key: ImportSourceKey,
+    block: BlockId,
+    blocks: Seq<Option<super::Block>>,
+    owners_map: Map<(ClientId, OwnerId), super::Owner>,
+    sessions_map: Map<ClientId, u64>,
+)
+    requires
+        pre_imp.wf(),
+        post_imp.wf(),
+        pre_rev.wf(),
+        post_rev.wf(),
+        pre_imp.dom_spec().contains(imp_key),
+        pre_imp.map_view()[imp_key] == block,
+        post_imp.map_view() == pre_imp.map_view().remove(imp_key),
+        post_rev.map_view() == pre_rev.map_view().remove(block),
+        imported_sources_wf(
+            pre_imp.keys_spec(),
+            pre_imp.vals_spec(),
+            blocks,
+            owners_map,
+            sessions_map,
+        ),
+        super::imported_by_block_wf(pre_imp.map_view(), pre_rev),
+    ensures
+        imported_sources_wf(
+            post_imp.keys_spec(),
+            post_imp.vals_spec(),
+            blocks,
+            owners_map,
+            sessions_map,
+        ),
+        super::imported_by_block_wf(post_imp.map_view(), post_rev),
+{
+    reveal(super::imported_by_block_wf);
+    reveal(imported_sources_wf);
+    pre_imp.lemma_wf_lens();
+    post_imp.lemma_wf_lens();
+    let pre_fwd = pre_imp.map_view();
+    let pre_rev_m = pre_rev.map_view();
+    assert forall|k2: ImportSourceKey|
+        #[trigger] post_imp.map_view().dom().contains(k2)
+    implies (
+        post_rev.map_view().dom().contains(post_imp.map_view()[k2])
+        && post_rev.map_view()[post_imp.map_view()[k2]] == k2
+    ) by {
+        assert(k2 != imp_key);
+        assert(pre_fwd.dom().contains(k2));
+        assert(pre_rev_m.dom().contains(pre_fwd[k2]));
+        assert(pre_rev_m[pre_fwd[k2]] == k2);
+        assert(pre_fwd.dom().contains(imp_key));
+        assert(pre_fwd[imp_key] == block);
+        assert(pre_rev_m[block] == imp_key);
+        assert(pre_fwd[k2] != block);
+    };
+    assert forall|b2: BlockId|
+        #[trigger] post_rev.map_view().dom().contains(b2)
+    implies (
+        post_imp.map_view().dom().contains(post_rev.map_view()[b2])
+        && post_imp.map_view()[post_rev.map_view()[b2]] == b2
+    ) by {
+        assert(b2 != block);
+        assert(pre_rev_m.dom().contains(b2));
+        assert(pre_fwd.dom().contains(pre_rev_m[b2]));
+        assert(pre_fwd[pre_rev_m[b2]] == b2);
+        assert(pre_rev_m[b2] != imp_key);
+    };
+    assert forall|i: int| 0 <= i < post_imp.keys_spec().len() implies
+        imported_entry_wf(
+            #[trigger] post_imp.keys_spec()[i],
+            post_imp.vals_spec()[i],
+            blocks,
+            owners_map,
+            sessions_map,
+        )
+    by {
+        post_imp.lemma_map_view_at(i);
+        let k2 = post_imp.keys_spec()[i];
+        assert(pre_imp.dom_spec().contains(k2));
+        let src = choose|j: int| 0 <= j < pre_imp.keys_spec().len() && pre_imp.keys_spec()[j] == k2;
+        pre_imp.lemma_map_view_at(src);
+        assert(imported_entry_wf(
+            pre_imp.keys_spec()[src],
+            pre_imp.vals_spec()[src],
+            blocks,
+            owners_map,
+            sessions_map,
+        ));
+        assert(post_imp.vals_spec()[i] == pre_imp.vals_spec()[src]);
+    };
+}
+
 /// Pushing `(block, maker)` onto `pre_cache_vals[cidx].device` preserves [`cache_entries_wf`]
 /// when `block` has valid storage and a region distinct from every existing device copy in that
 /// entry. Isolated in a standalone lemma so [`BufferPool::promote_imported_swap`] keeps low SMT
@@ -3462,7 +3778,6 @@ impl BufferPool {
     /// shared and visible under P5 (`pins_visible_wf`), while `imp: 1 -> 0` and `cd: 0 -> 1`
     /// preserves `block_roles_ok_fields` and `refs_balanced_fields`.
     #[verifier::spinoff_prover]
-    #[verifier::rlimit(25)]
     fn promote_imported_swap(
         &mut self,
         client: ClientId,
@@ -3496,6 +3811,8 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.blocks@ == old(self).store.blocks@,
     {
+        let ghost pre_imp = self.handoffs.imported_sources;
+        let ghost pre_rev = self.handoffs.imported_by_block;
         let ghost pre_imp_keys = self.handoffs.imported_sources.keys_spec();
         let ghost pre_imp_vals = self.handoffs.imported_sources.vals_spec();
         let ghost pre_cache_vals = self.store.cache.vals_spec();
@@ -3504,41 +3821,27 @@ impl BufferPool {
         let ghost cache_key = self.store.cache.keys_spec()[cidx as int];
 
         proof {
-            self.handoffs.imported_sources.lemma_wf_lens();
-            self.store.cache.lemma_wf_lens();
-            self.store.cache.lemma_map_view_at(cidx as int);
-            let idx0 = choose|i: int|
-                0 <= i < pre_imp_keys.len() && pre_imp_keys[i] == imp_key;
-            self.handoffs.imported_sources.lemma_map_view_at(idx0);
-            assert(pre_imp_vals[idx0] == block);
-            reveal(imported_sources_wf);
             assert(imported_entry_wf(
-                pre_imp_keys[idx0],
-                pre_imp_vals[idx0],
+                imp_key,
+                block,
                 self.store.blocks@,
                 self.workload.owners.map_view(),
                 self.topology.sessions.map_view(),
-            ));
-            lemma_seq_sum_at(pre_imp_vals, idx0, f_bid_count(block));
-            assert(block_roles_ok_fields(
-                pre_cache_vals,
-                self.workload.owners.vals_spec(),
-                self.workload.groups.vals_spec(),
-                self.store.holds.vals_spec(),
-                self.workload.copies.vals_spec(),
-                pre_imp_vals,
-                self._ghost_held@,
-                self._ghost_priv@,
-                self._ghost_commit@,
-                block,
-            ));
+            )) by {
+                self.handoffs.imported_sources.lemma_wf_lens();
+                let idx0 = choose|i: int|
+                    0 <= i < pre_imp_keys.len() && pre_imp_keys[i] == imp_key;
+                self.handoffs.imported_sources.lemma_map_view_at(idx0);
+                reveal(imported_sources_wf);
+                assert(pre_imp_vals[idx0] == block);
+            };
+            self.store.cache.lemma_wf_lens();
+            self.store.cache.lemma_map_view_at(cidx as int);
+            assert(self.handoffs.imported_by_block.wf()) by {
+                reveal(super::imported_by_block_wf);
+            };
         }
 
-        proof {
-            reveal(super::imported_by_block_wf);
-        }
-        let ghost pre_imp_fwd = self.handoffs.imported_sources.map_view();
-        let ghost pre_imp_rev = self.handoffs.imported_by_block.map_view();
         let removed = self.handoffs.imported_sources.remove(&imp_key);
         let _ = self.handoffs.imported_by_block.remove(&block);
         let imp_region = self.store.region(block);
@@ -3592,24 +3895,46 @@ impl BufferPool {
 
         proof {
             assert(removed == Some(block));
-            reveal(super::trial_keys_wf);
-            if super::entry_has_trial(new_entry) && maker is None {
-                if exists|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some {
-                    let d = choose|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some;
-                    assert(d < pre_entry.device@.len());
-                    assert(pre_entry.device@[d] == new_entry.device@[d]);
+            assert(self.store.cache.vals_spec() =~= pre_cache_vals.update(cidx as int, new_entry));
+            assert(new_entry.device@ =~= pre_entry.device@.push((block, maker)));
+            assert(new_entry.host == pre_entry.host);
+            assert(self.store.cache.map_view() =~= pre_cache_map.insert(cache_key, new_entry));
+            assert(self.handoffs.imported_sources.map_view() =~= pre_imp.map_view().remove(imp_key));
+            assert(self.handoffs.imported_by_block.map_view() =~= pre_rev.map_view().remove(block));
+
+            // 1. `trial_keys_wf` and `extents_unheld_sound`.
+            assert(super::trial_keys_wf(self.store.cache.map_view(), self.store.trial_keys)) by {
+                reveal(super::trial_keys_wf);
+                if super::entry_has_trial(new_entry) && maker is None {
+                    if exists|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some {
+                        let d = choose|d: int| 0 <= d < new_entry.device@.len() && (#[trigger] new_entry.device@[d]).1 is Some;
+                        assert(d < pre_entry.device@.len());
+                        assert(pre_entry.device@[d] == new_entry.device@[d]);
+                    }
+                    assert(super::entry_has_trial(pre_entry));
                 }
-                assert(super::entry_has_trial(pre_entry));
-            }
-            super::lemma_trial_keys_wf_update_key(
-                pre_cache_map,
-                self.store.cache.map_view(),
-                pre_tk,
-                self.store.trial_keys,
-                cache_key,
-                new_entry,
+                super::lemma_trial_keys_wf_update_key(
+                    pre_cache_map,
+                    self.store.cache.map_view(),
+                    pre_tk,
+                    self.store.trial_keys,
+                    cache_key,
+                    new_entry,
+                );
+            };
+            super::lemma_extents_unheld_sound_promote_imported(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache_vals,
+                self.store.cache.vals_spec(),
+                pre_rev.dom_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
+                cidx as int,
+                block,
             );
-            reveal(crate::collections::dense_remove_vals_spec);
+
+            // 2. Exact refcount balance, role exclusivity, and `fill_copies_cache_wf`.
             let rm_idx = choose|idx: int|
                 0 <= idx < pre_imp_vals.len()
                     && pre_imp_keys[idx] == imp_key
@@ -3619,105 +3944,38 @@ impl BufferPool {
                     } else {
                         pre_imp_vals.update(idx, pre_imp_vals.last()).drop_last()
                     };
-            assert(self.store.cache.vals_spec() =~= pre_cache_vals.update(cidx as int, new_entry));
-            assert(new_entry.device@ =~= pre_entry.device@.push((block, maker)));
-            assert(new_entry.host == pre_entry.host);
-            assert(self.handoffs.imported_by_block.map_view() =~= pre_imp_rev.remove(block));
-            super::lemma_extents_unheld_sound_promote_imported(
-                self.paging.ledgers.map_view(),
-                self.paging.places.map_view(),
-                self.store.blocks@,
+            assert(0 <= rm_idx < pre_imp_vals.len()
+                && pre_imp_vals[rm_idx] == block
+                && self.handoffs.imported_sources.vals_spec() == if rm_idx == pre_imp_vals.len() - 1 {
+                    pre_imp_vals.drop_last()
+                } else {
+                    pre_imp_vals.update(rm_idx, pre_imp_vals.last()).drop_last()
+                }) by {
+                reveal(crate::collections::dense_remove_vals_spec);
+            };
+            lemma_promote_imported_refs_and_roles(
+                pre_imp_vals,
+                self.handoffs.imported_sources.vals_spec(),
+                rm_idx,
                 pre_cache_vals,
                 self.store.cache.vals_spec(),
-                pre_imp_rev.dom(),
-                self.handoffs.imported_by_block.dom_spec(),
                 cidx as int,
+                new_entry,
                 block,
-            );
-            assert(self.store.cache.map_view() =~= pre_cache_map.insert(cache_key, new_entry));
-
-            assert forall|b: BlockId| #[trigger] seq_sum(self.handoffs.imported_sources.vals_spec(), f_bid_count(b))
-                + (if b == block { 1nat } else { 0nat })
-                == seq_sum(pre_imp_vals, f_bid_count(b))
-            by {
-                lemma_seq_sum_swap_remove(pre_imp_vals, rm_idx, f_bid_count(b));
-            };
-            assert forall|b: BlockId| #[trigger] seq_sum(self.store.cache.vals_spec(), f_entry_refs(b))
-                == seq_sum(pre_cache_vals, f_entry_refs(b)) + (if b == block { 1nat } else { 0nat })
-            by {
-                lemma_seq_sum_push(pre_entry.device@, (block, maker), super::f_device_refs(b));
-                lemma_seq_sum_update(pre_cache_vals, cidx as int, new_entry, f_entry_refs(b));
-            };
-            assert forall|b: BlockId| #[trigger] seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(b))
-                == seq_sum(pre_cache_vals, f_entry_device_refs(b))
-                    + (if b == block { 1nat } else { 0nat })
-            by {
-                lemma_seq_sum_push(pre_entry.device@, (block, maker), super::f_device_refs(b));
-                lemma_seq_sum_update(pre_cache_vals, cidx as int, new_entry, f_entry_device_refs(b));
-            };
-            assert forall|b: BlockId| #[trigger] seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(b))
-                == seq_sum(pre_cache_vals, f_entry_host_refs(b))
-            by {
-                lemma_seq_sum_update(pre_cache_vals, cidx as int, new_entry, f_entry_host_refs(b));
-            };
-
-            // 1. Exact refcount balance (`imported_sources` -1, `cache.device` +1 => net 0).
-            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                maker,
                 self.store.blocks@,
-                self._ghost_held@,
-                self.store.cache.vals_spec(),
                 self.workload.owners.vals_spec(),
                 self.workload.groups.vals_spec(),
                 self.store.holds.vals_spec(),
                 self.handoffs.borrows.vals_spec(),
                 self.paging.placing.vals_spec(),
                 self.workload.copies.vals_spec(),
-                self.handoffs.imported_sources.vals_spec(),
-                b,
-            ) by {
-                assert(block_refs_ok_fields(
-                    self.store.blocks@,
-                    self._ghost_held@,
-                    pre_cache_vals,
-                    self.workload.owners.vals_spec(),
-                    self.workload.groups.vals_spec(),
-                    self.store.holds.vals_spec(),
-                    self.handoffs.borrows.vals_spec(),
-                    self.paging.placing.vals_spec(),
-                    self.workload.copies.vals_spec(),
-                    pre_imp_vals,
-                    b,
-                ));
-            };
-
-            // 2. Role exclusivity (`imp: 1 -> 0`, `cd: 0 -> 1`, `cr: 0 -> 1`).
-            assert forall|b: BlockId| #[trigger] block_roles_ok_fields(
-                self.store.cache.vals_spec(),
-                self.workload.owners.vals_spec(),
-                self.workload.groups.vals_spec(),
-                self.store.holds.vals_spec(),
-                self.workload.copies.vals_spec(),
-                self.handoffs.imported_sources.vals_spec(),
                 self._ghost_held@,
                 self._ghost_priv@,
                 self._ghost_commit@,
-                b,
-            ) by {
-                assert(block_roles_ok_fields(
-                    pre_cache_vals,
-                    self.workload.owners.vals_spec(),
-                    self.workload.groups.vals_spec(),
-                    self.store.holds.vals_spec(),
-                    self.workload.copies.vals_spec(),
-                    pre_imp_vals,
-                    self._ghost_held@,
-                    self._ghost_priv@,
-                    self._ghost_commit@,
-                    b,
-                ));
-            };
+            );
 
-            // 3. `cache_entries_wf` and `fill_copies_cache_wf`.
+            // 3. `cache_entries_wf`.
             lemma_cache_entries_wf_push_device(
                 pre_cache_vals,
                 self.store.cache.vals_spec(),
@@ -3727,43 +3985,13 @@ impl BufferPool {
                 block,
                 maker,
             );
-            assert(fill_copies_cache_wf(self.workload.copies.vals_spec(), self.store.cache.vals_spec())) by {
-                assert(fill_copies_cache_wf(self.workload.copies.vals_spec(), pre_cache_vals));
-                assert forall|ti: int, ci: int|
-                    0 <= ti < self.workload.copies.vals_spec().len()
-                        && 0 <= ci < (#[trigger] self.workload.copies.vals_spec()[ti])@.len()
-                implies {
-                    let cp = (#[trigger] self.workload.copies.vals_spec()[ti]@[ci]);
-                    cp.fill ==> match cp.to {
-                        Target::Owner { key: Some(_), .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_device_refs(cp.write)) == 1,
-                        Target::Entry { remote: false, .. } =>
-                            seq_sum(self.store.cache.vals_spec(), f_entry_host_refs(cp.write)) == 1
-                                && forall|k: int| 0 <= k < self.workload.copies.vals_spec()[ti]@.len()
-                                    ==> (#[trigger] self.workload.copies.vals_spec()[ti]@[k]).deadline.is_none(),
-                        Target::Memory { .. } => true,
-                        _ => false,
-                    }
-                } by {
-                    let cp = self.workload.copies.vals_spec()[ti]@[ci];
-                    if cp.fill {
-                        match cp.to {
-                            Target::Owner { key: Some(_), .. } => {
-                                assert(seq_sum(pre_cache_vals, f_entry_device_refs(cp.write)) == 1);
-                                assert(cp.write != block);
-                            }
-                            Target::Entry { remote: false, .. } => {
-                                assert(seq_sum(pre_cache_vals, f_entry_host_refs(cp.write)) == 1);
-                            }
-                            _ => {}
-                        }
-                    }
-                };
-            };
 
-            // 4. P5 (`pins_visible_wf`): every owner pinning `block` belongs to `client`, and
-            //    `client` sees `(block, maker)`.
-            assert(device_pins_visible(self.workload.owners.map_view(), self.topology.sessions.map_view(), (block, maker))) by {
+            // 4. P5 (`pins_visible_wf` and `fills_visible_wf`).
+            assert(device_pins_visible(
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
+                (block, maker),
+            )) by {
                 assert forall|o: (ClientId, OwnerId)|
                     #[trigger] owner_pins(self.workload.owners.map_view(), o, block)
                 implies spec_visible_client(self.topology.sessions.map_view(), maker, o.0) by {
@@ -3779,9 +4007,22 @@ impl BufferPool {
                 block,
                 maker,
             );
-
-            // 5. P5 (`fills_visible_wf`): `block` had `cd == 0`, so no load fill writes `block`.
             lemma_cache_push_kept(pre_cache_map, cache_key, new_entry, block, maker);
+            assert(seq_sum(pre_cache_vals, f_entry_device_refs(block)) == 0) by {
+                lemma_seq_sum_at(pre_imp_vals, rm_idx, f_bid_count(block));
+                assert(block_roles_ok_fields(
+                    pre_cache_vals,
+                    self.workload.owners.vals_spec(),
+                    self.workload.groups.vals_spec(),
+                    self.store.holds.vals_spec(),
+                    self.workload.copies.vals_spec(),
+                    pre_imp_vals,
+                    self._ghost_held@,
+                    self._ghost_priv@,
+                    self._ghost_commit@,
+                    block,
+                ));
+            };
             assert forall|t: (QueueId, RequestId), j: int|
                 self.workload.copies.map_view().dom().contains(t)
                     && 0 <= j < self.workload.copies.map_view()[t]@.len()
@@ -3797,67 +4038,18 @@ impl BufferPool {
                 Some(block),
             );
 
-            // 6. `imported_sources_wf` and `imported_by_block_wf`: strict subsequence of valid entries.
-            reveal(super::imported_by_block_wf);
-            assert(self.handoffs.imported_sources.map_view() =~= pre_imp_fwd.remove(imp_key));
-            assert(self.handoffs.imported_by_block.map_view() =~= pre_imp_rev.remove(block));
-            assert(super::imported_by_block_wf(
-                self.handoffs.imported_sources.map_view(),
+            // 5. `imported_sources_wf` and `imported_by_block_wf`.
+            lemma_promote_imported_maps_wf(
+                pre_imp,
+                self.handoffs.imported_sources,
+                pre_rev,
                 self.handoffs.imported_by_block,
-            )) by {
-                assert forall|k2: ImportSourceKey|
-                    #[trigger] self.handoffs.imported_sources.map_view().dom().contains(k2)
-                implies (
-                    self.handoffs.imported_by_block.map_view().dom().contains(self.handoffs.imported_sources.map_view()[k2])
-                    && self.handoffs.imported_by_block.map_view()[self.handoffs.imported_sources.map_view()[k2]] == k2
-                ) by {
-                    assert(k2 != imp_key);
-                    assert(pre_imp_fwd.dom().contains(k2));
-                    assert(pre_imp_rev.dom().contains(pre_imp_fwd[k2]));
-                    assert(pre_imp_rev[pre_imp_fwd[k2]] == k2);
-                    assert(pre_imp_fwd.dom().contains(imp_key));
-                    assert(pre_imp_fwd[imp_key] == block);
-                    assert(pre_imp_rev[block] == imp_key);
-                    assert(pre_imp_fwd[k2] != block);
-                };
-                assert forall|b2: BlockId|
-                    #[trigger] self.handoffs.imported_by_block.map_view().dom().contains(b2)
-                implies (
-                    self.handoffs.imported_sources.map_view().dom().contains(self.handoffs.imported_by_block.map_view()[b2])
-                    && self.handoffs.imported_sources.map_view()[self.handoffs.imported_by_block.map_view()[b2]] == b2
-                ) by {
-                    assert(b2 != block);
-                    assert(pre_imp_rev.dom().contains(b2));
-                    assert(pre_imp_fwd.dom().contains(pre_imp_rev[b2]));
-                    assert(pre_imp_fwd[pre_imp_rev[b2]] == b2);
-                    assert(pre_imp_rev[b2] != imp_key);
-                };
-            };
-            self.handoffs.imported_sources.lemma_wf_lens();
-            reveal(imported_sources_wf);
-            assert forall|i: int| 0 <= i < self.handoffs.imported_sources.keys_spec().len() implies
-                imported_entry_wf(
-                    #[trigger] self.handoffs.imported_sources.keys_spec()[i],
-                    self.handoffs.imported_sources.vals_spec()[i],
-                    self.store.blocks@,
-                    self.workload.owners.map_view(),
-                    self.topology.sessions.map_view(),
-                )
-            by {
-                self.handoffs.imported_sources.lemma_map_view_at(i);
-                let k2 = self.handoffs.imported_sources.keys_spec()[i];
-                assert(old(self).handoffs.imported_sources.dom_spec().contains(k2));
-                let src = choose|j: int| 0 <= j < pre_imp_keys.len() && pre_imp_keys[j] == k2;
-                old(self).handoffs.imported_sources.lemma_map_view_at(src);
-                assert(imported_entry_wf(
-                    pre_imp_keys[src],
-                    pre_imp_vals[src],
-                    self.store.blocks@,
-                    self.workload.owners.map_view(),
-                    self.topology.sessions.map_view(),
-                ));
-                assert(self.handoffs.imported_sources.vals_spec()[i] == pre_imp_vals[src]);
-            };
+                imp_key,
+                block,
+                self.store.blocks@,
+                self.workload.owners.map_view(),
+                self.topology.sessions.map_view(),
+            );
         }
         self.mark_block_unheld(block);
     }

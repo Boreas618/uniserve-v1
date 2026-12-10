@@ -557,9 +557,242 @@ impl BufferPool {
         (!has_more, next_upper, batch.len())
     }
 
+    /// Whether `region`'s arena extent tree currently contains any unheld extent reaching strictly
+    /// past `target_bytes`, in `O(log N)`.
+    pub(crate) fn region_has_unheld_past(&self, region: u8, target_bytes: u64) -> bool
+        requires
+            self.inv(),
+    {
+        match self.arena_ledger(region) {
+            Some(lidx) => {
+                proof {
+                    self.paging.ledgers.lemma_map_view_at(lidx as int);
+                }
+                match self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
+                    Some(ext) => ext.has_unheld_past(target_bytes),
+                    None => false,
+                }
+            }
+            None => false,
+        }
+    }
+
+    /// Computes the higher (closer to the tail) of two exclusive upper scan cursors, treating
+    /// `None` as the tail end (unbounded maximum).
+    fn max_upper_cursor(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+        match (a, b) {
+            (None, _) | (_, None) => None,
+            (Some(x), Some(y)) => Some(if x >= y { x } else { y }),
+        }
+    }
+
+    /// Coalesces a system-level (`queue: None`) [`Maintenance::ConvergeTarget`] for `region` into
+    /// `(active, pending)`:
+    /// - Raises `upper_cursor` on any active or queued request-bound (`queue: Some(_)`)
+    ///   `ConvergeTarget` for `region` so newly-unheld tail blocks above its cursor are never
+    ///   skipped, without altering its request identity/target or letting it suppress system-level
+    ///   convergence.
+    /// - Merges `(target_bytes, target_units, upper_cursor)` into any existing active or queued
+    ///   system-level (`queue: None`) `ConvergeTarget` for `region` via `min(target_bytes)`,
+    ///   `min(target_units)`, and `max_upper_cursor(old_cursor, upper_cursor)`.
+    /// - Appends a new system-level `ConvergeTarget` when none exists yet.
+    fn coalesce_system_converge(
+        active: &mut Option<Maintenance>,
+        pending: &mut FifoQueue<Maintenance>,
+        region: u8,
+        target_bytes: u64,
+        target_units: u32,
+        upper_cursor: Option<u64>,
+    )
+        requires
+            old(pending).wf(),
+        ensures
+            final(pending).wf(),
+    {
+        let mut merged_bytes = target_bytes;
+        let mut merged_units = target_units;
+        let mut merged_cursor = upper_cursor;
+        let mut merged_into_active = false;
+
+        if let Some(cur_active) = active.take() {
+            let updated = match cur_active {
+                Maintenance::ConvergeTarget {
+                    queue: None,
+                    id,
+                    arena,
+                    region: r,
+                    target_bytes: tb,
+                    target_units: tu,
+                    upper_cursor: cur,
+                } if r == region => {
+                    merged_into_active = true;
+                    if tb < merged_bytes {
+                        merged_bytes = tb;
+                    }
+                    if tu < merged_units {
+                        merged_units = tu;
+                    }
+                    merged_cursor = Self::max_upper_cursor(cur, merged_cursor);
+                    Maintenance::ConvergeTarget {
+                        queue: None,
+                        id,
+                        arena,
+                        region: r,
+                        target_bytes: merged_bytes,
+                        target_units: merged_units,
+                        upper_cursor: merged_cursor,
+                    }
+                }
+                Maintenance::ConvergeTarget {
+                    queue: Some(q),
+                    id,
+                    arena,
+                    region: r,
+                    target_bytes: tb,
+                    target_units: tu,
+                    upper_cursor: cur,
+                } if r == region => Maintenance::ConvergeTarget {
+                    queue: Some(q),
+                    id,
+                    arena,
+                    region: r,
+                    target_bytes: tb,
+                    target_units: tu,
+                    upper_cursor: Self::max_upper_cursor(cur, upper_cursor),
+                },
+                other => other,
+            };
+            *active = Some(updated);
+        }
+
+        let mut coalesced = merged_into_active;
+        let mut kept: FifoQueue<Maintenance> = FifoQueue::new();
+        while !pending.is_empty()
+            invariant
+                pending.wf(),
+                kept.wf(),
+            decreases pending.view().len(),
+        {
+            if let Some(item) = pending.pop_front() {
+                match item {
+                    Maintenance::ConvergeTarget {
+                        queue: None,
+                        id,
+                        arena,
+                        region: r,
+                        target_bytes: tb,
+                        target_units: tu,
+                        upper_cursor: cur,
+                    } if r == region => {
+                        if tb < merged_bytes {
+                            merged_bytes = tb;
+                        }
+                        if tu < merged_units {
+                            merged_units = tu;
+                        }
+                        merged_cursor = Self::max_upper_cursor(cur, merged_cursor);
+                        if merged_into_active {
+                            *active = Some(Maintenance::ConvergeTarget {
+                                queue: None,
+                                id: RequestId(0),
+                                arena: region as u32,
+                                region,
+                                target_bytes: merged_bytes,
+                                target_units: merged_units,
+                                upper_cursor: merged_cursor,
+                            });
+                        } else if !coalesced {
+                            coalesced = true;
+                            kept.push_back(Maintenance::ConvergeTarget {
+                                queue: None,
+                                id,
+                                arena,
+                                region: r,
+                                target_bytes: merged_bytes,
+                                target_units: merged_units,
+                                upper_cursor: merged_cursor,
+                            });
+                        }
+                    }
+                    Maintenance::ConvergeTarget {
+                        queue: Some(q),
+                        id,
+                        arena,
+                        region: r,
+                        target_bytes: tb,
+                        target_units: tu,
+                        upper_cursor: cur,
+                    } if r == region => {
+                        kept.push_back(Maintenance::ConvergeTarget {
+                            queue: Some(q),
+                            id,
+                            arena,
+                            region: r,
+                            target_bytes: tb,
+                            target_units: tu,
+                            upper_cursor: Self::max_upper_cursor(cur, upper_cursor),
+                        });
+                    }
+                    other => {
+                        kept.push_back(other);
+                    }
+                }
+            }
+        }
+        if !coalesced {
+            kept.push_back(Maintenance::ConvergeTarget {
+                queue: None,
+                id: RequestId(0),
+                arena: region as u32,
+                region,
+                target_bytes: merged_bytes,
+                target_units: merged_units,
+                upper_cursor: merged_cursor,
+            });
+        }
+        *pending = kept;
+    }
+
+    /// Enqueues `item` onto `(active, pending)`, coalescing system-level (`queue: None`)
+    /// [`Maintenance::ConvergeTarget`] entries per region so neither target tightening nor
+    /// newly-unheld tail ranges are ever lost or duplicated.
+    fn push_or_coalesce_maintenance(
+        active: &mut Option<Maintenance>,
+        pending: &mut FifoQueue<Maintenance>,
+        item: Maintenance,
+    )
+        requires
+            old(pending).wf(),
+        ensures
+            final(pending).wf(),
+    {
+        match item {
+            Maintenance::ConvergeTarget {
+                queue: None,
+                region,
+                target_bytes,
+                target_units,
+                upper_cursor,
+                ..
+            } => {
+                Self::coalesce_system_converge(
+                    active,
+                    pending,
+                    region,
+                    target_bytes,
+                    target_units,
+                    upper_cursor,
+                );
+            }
+            other => {
+                pending.push_back(other);
+            }
+        }
+    }
+
     /// Runs up to `budget` reverse tail-leaf convergence entries for `region` toward
-    /// `(target_bytes, target_units)` inline and queues any remainder as
-    /// [`Maintenance::ConvergeTarget`] without blocking on unbounded scans.
+    /// `(target_bytes, target_units)` inline and coalesces any remainder into active/pending
+    /// [`Maintenance::ConvergeTarget`] state without blocking on unbounded scans.
     pub(crate) fn converge_target_budgeted(
         &mut self,
         region: u8,
@@ -585,48 +818,19 @@ impl BufferPool {
         }
         let (done, next_upper, _) =
             self.converge_target_slice(region, target_bytes, None, budget);
-        if !done && !self.has_pending_converge_for(region) {
+        if !done {
             proof {
                 reveal(super::pending_maintenance_wf);
             }
-            self.workload.pending_maintenance.push_back(Maintenance::ConvergeTarget {
-                queue: None,
-                id: RequestId(0),
-                arena: region as u32,
+            Self::coalesce_system_converge(
+                &mut self.workload.active_maintenance,
+                &mut self.workload.pending_maintenance,
                 region,
                 target_bytes,
                 target_units,
-                upper_cursor: next_upper,
-            });
+                next_upper,
+            );
         }
-    }
-
-    /// Whether `self.workload.pending_maintenance` already queues a `ConvergeTarget` continuation
-    /// for `region`.
-    fn has_pending_converge_for(&self, region: u8) -> bool
-        requires
-            self.inv(),
-    {
-        proof {
-            reveal(super::pending_maintenance_wf);
-        }
-        let mut i: usize = 0;
-        while i < self.workload.pending_maintenance.len()
-            invariant
-                self.workload.pending_maintenance.wf(),
-                0 <= i <= self.workload.pending_maintenance.view().len(),
-            decreases self.workload.pending_maintenance.view().len() - i,
-        {
-            if let Some(Maintenance::ConvergeTarget { region: r, .. }) =
-                self.workload.pending_maintenance.get(i)
-            {
-                if *r == region {
-                    return true;
-                }
-            }
-            i = i + 1;
-        }
-        false
     }
 
     /// Cursor-based bounded eviction slice for a closed region: scans at most `budget` entries
@@ -1127,19 +1331,113 @@ impl BufferPool {
                 if done {
                     match queue {
                         Some(q) => {
-                            let result = self.set_target_inner(q, id, arena, target_bytes);
+                            if upper_cursor.is_some()
+                                && self.region_has_unheld_past(region, target_bytes)
+                            {
+                                return (
+                                    Some(Maintenance::ConvergeTarget {
+                                        queue: Some(q),
+                                        id,
+                                        arena,
+                                        region,
+                                        target_bytes,
+                                        target_units,
+                                        upper_cursor: None,
+                                    }),
+                                    consumed,
+                                );
+                            }
+                            let result = self.finish_set_target_shrink(
+                                q,
+                                arena,
+                                region,
+                                target_bytes,
+                                target_units,
+                            );
                             match result {
                                 Ok(Some(completion)) => self.complete(q, id, completion),
                                 Ok(None) => {}
                                 Err(cause) => self.complete(q, id, Completion::Refused { cause }),
                             }
                             self.settle();
+                            (None, consumed)
                         }
                         None => {
-                            let _ = self.try_finish_target_shrink(region, target_bytes, target_units);
+                            let r_idx = region as usize;
+                            let mut eff_bytes = target_bytes;
+                            let mut eff_units = target_units;
+                            let mut part_bytes: u64 = 0;
+                            if r_idx < self.topology.regions.len() {
+                                part_bytes = self.topology.regions[r_idx].part_bytes;
+                                if let Some(cur_tu) = self.topology.regions[r_idx].target_units() {
+                                    let cur_tb =
+                                        super::util::sat_mul_u64(cur_tu as u64, part_bytes);
+                                    if cur_tu < eff_units {
+                                        eff_units = cur_tu;
+                                    }
+                                    if cur_tb < eff_bytes {
+                                        eff_bytes = cur_tb;
+                                    }
+                                }
+                            }
+                            if eff_bytes < target_bytes {
+                                let cur_shrink_bytes =
+                                    super::util::sat_mul_u64(target_units as u64, part_bytes);
+                                let _ = self.try_finish_target_shrink(
+                                    region,
+                                    cur_shrink_bytes,
+                                    target_units,
+                                );
+                                if self.region_has_unheld_past(region, eff_bytes) {
+                                    return (
+                                        Some(Maintenance::ConvergeTarget {
+                                            queue: None,
+                                            id,
+                                            arena,
+                                            region,
+                                            target_bytes: eff_bytes,
+                                            target_units: eff_units,
+                                            upper_cursor: None,
+                                        }),
+                                        consumed,
+                                    );
+                                }
+                                let eff_shrink_bytes =
+                                    super::util::sat_mul_u64(eff_units as u64, part_bytes);
+                                let _ = self.try_finish_target_shrink(
+                                    region,
+                                    eff_shrink_bytes,
+                                    eff_units,
+                                );
+                                (None, consumed)
+                            } else {
+                                let eff_shrink_bytes =
+                                    super::util::sat_mul_u64(eff_units as u64, part_bytes);
+                                let _ = self.try_finish_target_shrink(
+                                    region,
+                                    eff_shrink_bytes,
+                                    eff_units,
+                                );
+                                if upper_cursor.is_some()
+                                    && self.region_has_unheld_past(region, eff_bytes)
+                                {
+                                    return (
+                                        Some(Maintenance::ConvergeTarget {
+                                            queue: None,
+                                            id,
+                                            arena,
+                                            region,
+                                            target_bytes: eff_bytes,
+                                            target_units: eff_units,
+                                            upper_cursor: None,
+                                        }),
+                                        consumed,
+                                    );
+                                }
+                                (None, consumed)
+                            }
                         }
                     }
-                    (None, consumed)
                 } else {
                     (
                         Some(Maintenance::ConvergeTarget {
@@ -1316,12 +1614,23 @@ impl BufferPool {
             reveal(super::pending_maintenance_wf);
         }
         if budget == 0 {
-            self.workload.pending_maintenance.push_back(item);
+            Self::push_or_coalesce_maintenance(
+                &mut self.workload.active_maintenance,
+                &mut self.workload.pending_maintenance,
+                item,
+            );
             return 0;
         }
         let (rem, consumed) = self.step_one_maintenance(item, budget);
         if let Some(pending) = rem {
-            self.workload.pending_maintenance.push_back(pending);
+            proof {
+                reveal(super::pending_maintenance_wf);
+            }
+            Self::push_or_coalesce_maintenance(
+                &mut self.workload.active_maintenance,
+                &mut self.workload.pending_maintenance,
+                pending,
+            );
         }
         consumed
     }
@@ -1471,7 +1780,7 @@ impl BufferPool {
                 }
             }
         }
-        // Append any items queued during stepping after the remaining previously-queued items.
+        // Append/coalesce any items queued during stepping into `(active, pending)`.
         proof {
             reveal(super::pending_maintenance_wf);
         }
@@ -1487,17 +1796,67 @@ impl BufferPool {
             decreases self.workload.pending_maintenance.view().len(),
         {
             if let Some(extra) = self.workload.pending_maintenance.pop_front() {
-                pending.push_back(extra);
+                proof {
+                    reveal(super::pending_maintenance_wf);
+                }
+                let skip = match &extra {
+                    Maintenance::ConvergeTarget {
+                        queue: None,
+                        region,
+                        target_bytes,
+                        target_units,
+                        ..
+                    } => {
+                        let r_idx = *region as usize;
+                        if r_idx < self.topology.regions.len() {
+                            let units = self.topology.regions[r_idx].units();
+                            let target_ok = match self.topology.regions[r_idx].target_units() {
+                                Some(cur) => units <= cur,
+                                None => true,
+                            };
+                            units <= *target_units
+                                && target_ok
+                                && !self.region_has_unheld_past(*region, *target_bytes)
+                        } else {
+                            true
+                        }
+                    }
+                    _ => false,
+                };
+                if !skip {
+                    Self::push_or_coalesce_maintenance(&mut active, &mut pending, extra);
+                }
             }
             proof {
                 reveal(super::pending_maintenance_wf);
             }
         }
         if let Some(new_active) = self.workload.active_maintenance.take() {
-            if active.is_none() {
-                active = Some(new_active);
-            } else {
-                pending.push_back(new_active);
+            match new_active {
+                Maintenance::ConvergeTarget {
+                    queue: None,
+                    region,
+                    target_bytes,
+                    target_units,
+                    upper_cursor,
+                    ..
+                } => {
+                    Self::coalesce_system_converge(
+                        &mut active,
+                        &mut pending,
+                        region,
+                        target_bytes,
+                        target_units,
+                        upper_cursor,
+                    );
+                }
+                other => {
+                    if active.is_none() {
+                        active = Some(other);
+                    } else {
+                        pending.push_back(other);
+                    }
+                }
             }
         }
         self.workload.active_maintenance = active;
