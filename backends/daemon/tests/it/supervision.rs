@@ -743,8 +743,8 @@ fn shared_host_sticky_fault_fans_out_exits_to_every_connection_and_relaunches_fr
     assert_eq!((exit_c.group.as_str(), exit_c.generation), ("replica-c", 3));
     for exit in [&exit_a, &exit_b, &exit_c] {
         assert!(
-            daemon::wal::is_hard_gpu_fault(&exit.reason),
-            "expected hard GPU fault reason on fanned-out exit: {exit:?}"
+            exit.reason.contains("CUDA_ERROR_ILLEGAL_ADDRESS"),
+            "expected sticky CUDA fault reason on fanned-out exit: {exit:?}"
         );
     }
     dead_host.wait();

@@ -719,13 +719,14 @@ impl Deployment {
             reply_kind: None,
         };
         // Drive online queue-pair inputs first: when no deterministic trace/switchover log is
-        // recording, route O(N) `Lane::Cold` maintenance requests (`Request::List`, batch
+        // recording, route `Lane::Cold` background maintenance requests (`Request::List`, batch
         // `Request::Evict`) through `take_budgeted(..., 0)` so they enqueue in O(1) and advance in
-        // time-bounded, hot-preemptive slices below. `Request::SetTarget` travels on `Lane::Hot`
-        // and runs synchronously via `Machine::take` so `Completion::Resized` always precedes any
-        // subsequent `Completion::Upcall` (`ResizeBeforeUpcall`). When `watch` is active, run
-        // synchronously so recorded completions match `log::replay` / `replay::replay` order
-        // exactly.
+        // time-bounded, hot-preemptive slices below. Any `Request::List`, `Request::Evict`, or
+        // `Request::SetTarget` arriving on `Lane::Hot` has a waiting online request or causal
+        // ordering dependency and runs synchronously via `Machine::take` so it is never starved
+        // behind cold background maintenance and `Completion::Resized` always precedes subsequent
+        // `Completion::Upcall`s (`ResizeBeforeUpcall`). When `watch` is active, run synchronously
+        // so recorded completions match `log::replay` / `replay::replay` order exactly.
         while let Some(input) = turn.wait() {
             // An empty `Request::Grow` either refuses synchronously (`Cause::Group`/`Cause::Class`)
             // or succeeds synchronously with zero completions; remove any remaining `in_flight`
@@ -738,12 +739,21 @@ impl Deployment {
                 } if items.is_empty() => Some((*queue, *id)),
                 _ => None,
             };
+            let is_cold_maintenance = match &input {
+                PoolInput::Request { queue, id, .. } => turn
+                    .to
+                    .queues
+                    .get(queue)
+                    .and_then(|served| served.in_flight.get(&id.0))
+                    .is_some_and(|entry| entry.lane == Lane::Cold),
+                _ => false,
+            };
             match input {
                 PoolInput::Request {
                     queue,
                     id,
                     request: request @ (Request::List | Request::Evict { .. }),
-                } if !turn.watch.watching() => {
+                } if is_cold_maintenance && !turn.watch.watching() => {
                     self.pool.take_budgeted(queue, id, request, 0);
                 }
                 other => Machine::take(&mut self.pool, other),
