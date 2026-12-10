@@ -22,6 +22,7 @@
 //! It rejects no request: a waiting request waits until a step admits it.
 
 use std::cmp::Reverse;
+use std::num::NonZeroU32;
 
 use hlse::decision::Candidates;
 use hlse::register;
@@ -220,8 +221,35 @@ impl Schedule for DemandSplit {
             step.run(pick, &request, chunk.get());
         }
 
-        // New prompts go to the prefill group with the most room, first come, first served.
-        step.admit_waiting(waiting.split(), 0..split, chunk);
+        // New prompts go to the prefill group with the most room and waiting continuations
+        // (already-generated migrations) go directly to the least-loaded decode group with room,
+        // first come, first served.
+        for (pick, request) in waiting.split() {
+            let Some(pending) = NonZeroU32::new(request.pending()) else {
+                continue;
+            };
+            if step.room().is_none() {
+                break;
+            }
+            let (index, wanted) = if request.generated() > 0 {
+                let Some(index) = decoders
+                    .clone()
+                    .filter(|&index| step.free(index) >= pending.get())
+                    .min_by_key(|&index| (step.load(index), Reverse(step.free(index)), index))
+                else {
+                    break;
+                };
+                (index, 1)
+            } else {
+                let Some(index) = step.worst_fit(0..split, pending.get()) else {
+                    break;
+                };
+                (index, pending.min(chunk).get())
+            };
+            if step.admit(index, pick, wanted, pending.get()).is_none() {
+                break;
+            }
+        }
 
         step.finish()
     }
@@ -300,6 +328,29 @@ mod tests {
         *base.record_mut(1) = decoding(1, 0);
         let second = base.pick(&mut schedule, &[4096, 4096], budget(8192, 256));
         assert_eq!(second, [(1, 1, 1)]);
+    }
+
+    #[test]
+    fn waiting_continuations_admit_directly_to_decode_groups() {
+        let mut base = Base::default();
+        // Equal prefill and decode pending demand splits 4 groups into 2P2D (`0..2` / `2..4`).
+        base.record(1, decoding(1, 2));
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                pending: 2048,
+                generated: 8,
+                ..Record::default()
+            },
+        );
+        base.record(3, waiting(3, 2049));
+
+        let work = base.pick(&mut split(), &[8192; 4], budget(8192, 256));
+
+        // Waiting continuation 2 lands directly on idle decode group 3 (not prefill 0..2) with
+        // 1 budget token; waiting new prompt 3 lands on prefill group 0.
+        assert_eq!(work, [(0, 3, 2049), (2, 1, 1), (3, 2, 1)]);
     }
 
     #[test]
