@@ -234,15 +234,15 @@ impl Cuda {
 }
 
 /// Bidirectional interner mapping concrete [`Bucket`] values to dense [`BucketId`] keys for
-/// [`GraphLifecycle`].
+/// [`GraphLifecycle`] and [`hlse_core::graph_lease::CaptureCoordinator`].
 #[derive(Default)]
-pub(super) struct BucketIds {
+pub(crate) struct BucketIds {
     to_id: HashMap<Bucket, BucketId>,
     by_id: Vec<Bucket>,
 }
 
 impl BucketIds {
-    pub(super) fn intern(&mut self, bucket: &Bucket) -> BucketId {
+    pub(crate) fn intern(&mut self, bucket: &Bucket) -> BucketId {
         if let Some(&id) = self.to_id.get(bucket) {
             return id;
         }
@@ -252,11 +252,11 @@ impl BucketIds {
         id
     }
 
-    pub(super) fn lookup(&self, bucket: &Bucket) -> Option<BucketId> {
+    pub(crate) fn lookup(&self, bucket: &Bucket) -> Option<BucketId> {
         self.to_id.get(bucket).copied()
     }
 
-    pub(super) fn get(&self, id: BucketId) -> Option<&Bucket> {
+    pub(crate) fn get(&self, id: BucketId) -> Option<&Bucket> {
         self.by_id.get(id as usize)
     }
 }

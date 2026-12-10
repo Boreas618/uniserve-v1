@@ -88,6 +88,8 @@ VARIABLES
     pendingDrains,
     drained,
     renewPending,
+    coldPausedBelow,
+    coldCommittedGen,
     staleInstallViolation,
     renewBlockedViolation,
     \* 4. Production gate, GroupHold & five-rank wait state (`gateVars`)
@@ -123,7 +125,7 @@ VARIABLES
 leaseVars == <<mapped, epoch, owned, gstate, names, leases, launched, observed, queue, replays, retargeted>>
 lcVars == <<serving, phase, nextGen, keptGen, role, active, evictedUnexamined>>
 capVars == <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
-             renewPending, staleInstallViolation, renewBlockedViolation>>
+             renewPending, coldPausedBelow, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
 gateVars == <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
               drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
               devWinHolder, graphDrvHolder,
@@ -153,6 +155,13 @@ CapGenLeaseHeld(g) ==
     \/ g \in queuedWork
     \/ \E x \in stash : x[1] = g
     \/ \E r \in Runners : defaultInst[r] = g
+
+\* Whether asynchronous cold capture for generation `g` is currently blocked (permanently
+\* superseded below `coldCommittedGen`, retired, or reversibly paused below `coldPausedBelow`).
+CapIsColdBlocked(g) ==
+    \/ g < coldCommittedGen
+    \/ g \in retired
+    \/ (coldPausedBelow # 0 /\ g < coldPausedBelow)
 
 \* Dual-generation lifecycle `computes_at(b, stamp)`.
 LcComputesAt(b, stamp) ==
@@ -300,6 +309,8 @@ TypeOK ==
     /\ pendingDrains \in SUBSET CaptureGens
     /\ drained \in SUBSET CaptureGens
     /\ renewPending \in SUBSET (Runners \X CaptureGens)
+    /\ coldPausedBelow \in CaptureGens \cup {0}
+    /\ coldCommittedGen \in CaptureGens \cup {0}
     /\ staleInstallViolation \in BOOLEAN
     /\ renewBlockedViolation \in BOOLEAN
     \* 4. Production gate, GroupHold & five-rank wait state
@@ -359,6 +370,8 @@ Init ==
     /\ pendingDrains = {}
     /\ drained = {}
     /\ renewPending = {}
+    /\ coldPausedBelow = 0
+    /\ coldCommittedGen = 0
     /\ staleInstallViolation = FALSE
     /\ renewBlockedViolation = FALSE
     \* 4. Production gate, GroupHold & five-rank wait state
@@ -602,7 +615,7 @@ CapSubmitWork(g) ==
     /\ g \notin queuedWork /\ activeWork # g
     /\ queuedWork' = queuedWork \cup {g}
     /\ UNCHANGED <<activeWork, defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
-                   renewPending, staleInstallViolation, renewBlockedViolation>>
+                   renewPending, coldPausedBelow, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 CapCancelBgOlder(next) ==
@@ -613,7 +626,7 @@ CapCancelBgOlder(next) ==
           /\ queuedWork' = queuedWork \ older
           /\ stash' = {x \in stash : x[1] \notin older}
     /\ UNCHANGED <<activeWork, defaultInst, retired, pendingDrains, drained,
-                   renewPending, staleInstallViolation, renewBlockedViolation>>
+                   renewPending, coldPausedBelow, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 CapCancelAndDrain(g) ==
@@ -626,7 +639,8 @@ CapCancelAndDrain(g) ==
     /\ stash' = {x \in stash : x[1] # g}
     /\ renewPending' = {p \in renewPending : p[2] # g}
     /\ pendingDrains' = pendingDrains \cup {g}
-    /\ UNCHANGED <<activeWork, defaultInst, drained, staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<activeWork, defaultInst, drained, coldPausedBelow, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 CapEnqueueRenew(r, g) ==
@@ -636,7 +650,8 @@ CapEnqueueRenew(r, g) ==
     /\ <<r, g>> \notin renewPending
     /\ renewPending' = renewPending \cup {<<r, g>>}
     /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired,
-                   pendingDrains, drained, staleInstallViolation, renewBlockedViolation>>
+                   pendingDrains, drained, coldPausedBelow, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 \* High-priority `Renew` executes immediately, preempting cold background captures.
@@ -646,7 +661,7 @@ CapRunRenew(r, g) ==
     /\ renewPending' = renewPending \ {<<r, g>>}
     /\ defaultInst' = [defaultInst EXCEPT ![r] = g]
     /\ UNCHANGED <<activeWork, queuedWork, stash, bgCancelled, retired, pendingDrains, drained,
-                   staleInstallViolation, renewBlockedViolation>>
+                   coldPausedBelow, coldCommittedGen, staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 \* Complete a pending `DrainGeneration(g)` once all capture-thread leases of `g` are zero.
@@ -658,7 +673,8 @@ CapCompleteDrain(g) ==
     /\ pendingDrains' = pendingDrains \ {g}
     /\ drained' = drained \cup {g}
     /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired,
-                   renewPending, staleInstallViolation, renewBlockedViolation>>
+                   renewPending, coldPausedBelow, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 \* Start queued background work. Guard: never runs when `renewPending # {}`.
@@ -672,7 +688,7 @@ CapStartBgWork(g) ==
     /\ queuedWork' = queuedWork \ {g}
     /\ renewBlockedViolation' = (renewBlockedViolation \/ renewPending # {})
     /\ UNCHANGED <<defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
-                   renewPending, staleInstallViolation>>
+                   renewPending, coldPausedBelow, coldCommittedGen, staleInstallViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 \* Advance one background bucket of `activeWork`, stashing it unless cancelled.
@@ -692,7 +708,7 @@ CapFinishBgBucket(k) ==
        ELSE /\ stash' = stash \cup {<<activeWork, k>>}
             /\ UNCHANGED staleInstallViolation
     /\ UNCHANGED <<activeWork, queuedWork, defaultInst, bgCancelled, retired,
-                   pendingDrains, drained, renewPending>>
+                   pendingDrains, drained, renewPending, coldPausedBelow, coldCommittedGen>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 CapFinishActiveWork ==
@@ -700,7 +716,8 @@ CapFinishActiveWork ==
     /\ activeWork # 0
     /\ activeWork' = 0
     /\ UNCHANGED <<queuedWork, defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
-                   renewPending, staleInstallViolation, renewBlockedViolation>>
+                   renewPending, coldPausedBelow, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 CapTakeForInstall(g, k) ==
@@ -709,7 +726,38 @@ CapTakeForInstall(g, k) ==
     /\ stash' = stash \ {<<g, k>>}
     /\ staleInstallViolation' = (staleInstallViolation \/ (g \in bgCancelled))
     /\ UNCHANGED <<activeWork, queuedWork, defaultInst, bgCancelled, retired,
-                   pendingDrains, drained, renewPending, renewBlockedViolation>>
+                   pendingDrains, drained, renewPending, coldPausedBelow, coldCommittedGen,
+                   renewBlockedViolation>>
+    /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
+
+\* Reversibly pause asynchronous cold captures below `below` (on `Prepare(below)`).
+CapPauseCold(below) ==
+    /\ EnableCapture
+    /\ below \in CaptureGens
+    /\ below > coldPausedBelow
+    /\ coldPausedBelow' = below
+    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired,
+                   pendingDrains, drained, renewPending, coldCommittedGen,
+                   staleInstallViolation, renewBlockedViolation>>
+    /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
+
+\* Resume asynchronous cold captures on rollback (`commit = FALSE`) or commit (`commit = TRUE`).
+CapResumeCold(g, commit) ==
+    /\ EnableCapture
+    /\ g \in CaptureGens
+    /\ commit \in BOOLEAN
+    /\ IF commit
+       THEN /\ (g > coldCommittedGen \/ (coldPausedBelow # 0 /\ coldPausedBelow <= g))
+            /\ coldCommittedGen' = IF g > coldCommittedGen THEN g ELSE coldCommittedGen
+            /\ coldPausedBelow' = IF coldPausedBelow # 0 /\ coldPausedBelow <= g
+                                  THEN 0
+                                  ELSE coldPausedBelow
+       ELSE /\ coldPausedBelow = g
+            /\ coldPausedBelow' = 0
+            /\ UNCHANGED coldCommittedGen
+    /\ UNCHANGED <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired,
+                   pendingDrains, drained, renewPending,
+                   staleInstallViolation, renewBlockedViolation>>
     /\ UNCHANGED <<leaseVars, lcVars, gateVars>>
 
 \* ===========================================================================
@@ -795,6 +843,7 @@ GateEnterCapture(t) ==
           /\ cpWaitA > 0
           /\ cpWaitA' = cpWaitA - 1
           /\ cpActiveA' = cpActiveA + 1
+          /\ cpPreferA' = IF cpWaitA = 1 /\ cpWaitB > 0 THEN FALSE ELSE cpPreferA
           /\ tCapDepth' = [tCapDepth EXCEPT ![t] = 1]
           /\ tWait' = [tWait EXCEPT ![t] = "none"]
        \/ /\ tWait[t] = "none"
@@ -802,9 +851,10 @@ GateEnterCapture(t) ==
           /\ (tCapDepth[t] > 0 \/ CpCanEnterA)
           /\ cpWaitA' = cpWaitA
           /\ cpActiveA' = IF tCapDepth[t] = 0 THEN cpActiveA + 1 ELSE cpActiveA
+          /\ cpPreferA' = IF tCapDepth[t] = 0 /\ cpWaitA = 0 /\ cpWaitB > 0 THEN FALSE ELSE cpPreferA
           /\ tCapDepth' = [tCapDepth EXCEPT ![t] = @ + 1]
           /\ tWait' = tWait
-    /\ UNCHANGED <<cpActiveB, cpWaitB, cpDeferB, cpPreferA,
+    /\ UNCHANGED <<cpActiveB, cpWaitB, cpDeferB,
                    drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
@@ -841,8 +891,9 @@ GateBeginWaitPlan(t) ==
     /\ CanTryPlan(t)
     /\ ~CpCanEnterB
     /\ cpWaitB' = cpWaitB + 1
+    /\ cpPreferA' = IF cpActiveA > 0 THEN FALSE ELSE cpPreferA
     /\ tWait' = [tWait EXCEPT ![t] = "tier1B"]
-    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpDeferB, cpPreferA,
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpDeferB,
                    drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
@@ -860,6 +911,7 @@ GateEnterPlan(t) ==
           /\ cpWaitB > 0
           /\ cpWaitB' = cpWaitB - 1
           /\ cpActiveB' = cpActiveB + 1
+          /\ cpPreferA' = IF cpWaitB = 1 /\ cpWaitA > 0 THEN TRUE ELSE cpPreferA
           /\ tPlanDepth' = [tPlanDepth EXCEPT ![t] = 1]
           /\ tWait' = [tWait EXCEPT ![t] = "none"]
        \/ /\ tWait[t] = "none"
@@ -867,9 +919,10 @@ GateEnterPlan(t) ==
           /\ (tPlanDepth[t] > 0 \/ CpCanEnterB)
           /\ cpWaitB' = cpWaitB
           /\ cpActiveB' = IF tPlanDepth[t] = 0 THEN cpActiveB + 1 ELSE cpActiveB
+          /\ cpPreferA' = IF tPlanDepth[t] = 0 /\ cpWaitB = 0 /\ cpWaitA > 0 THEN TRUE ELSE cpPreferA
           /\ tPlanDepth' = [tPlanDepth EXCEPT ![t] = @ + 1]
           /\ tWait' = tWait
-    /\ UNCHANGED <<cpActiveA, cpWaitA, cpDeferB, cpPreferA,
+    /\ UNCHANGED <<cpActiveA, cpWaitA, cpDeferB,
                    drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
@@ -970,6 +1023,7 @@ GateEnterGraphLaunch(t) ==
           /\ drWaitA > 0
           /\ drWaitA' = drWaitA - 1
           /\ drActiveA' = drActiveA + 1
+          /\ drPreferA' = IF drWaitA = 1 /\ drWaitB > 0 THEN FALSE ELSE drPreferA
           /\ tGraphLaunch' = [tGraphLaunch EXCEPT ![t] = TRUE]
           /\ tWait' = [tWait EXCEPT ![t] = "none"]
        \/ /\ tWait[t] = "none"
@@ -977,10 +1031,11 @@ GateEnterGraphLaunch(t) ==
           /\ DrCanEnterA
           /\ drWaitA' = drWaitA
           /\ drActiveA' = drActiveA + 1
+          /\ drPreferA' = IF drWaitA = 0 /\ drWaitB > 0 THEN FALSE ELSE drPreferA
           /\ tGraphLaunch' = [tGraphLaunch EXCEPT ![t] = TRUE]
           /\ tWait' = tWait
     /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
-                   drActiveB, drWaitB, drDeferB, drPreferA,
+                   drActiveB, drWaitB, drDeferB,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
                    tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv,
@@ -1049,9 +1104,10 @@ GateBeginWaitDriverOp(t) ==
     /\ ~DrShouldDeferB
     /\ ~DrCanEnterB
     /\ drWaitB' = drWaitB + 1
+    /\ drPreferA' = IF drActiveA > 0 THEN FALSE ELSE drPreferA
     /\ tWait' = [tWait EXCEPT ![t] = "tier2B"]
     /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
-                   drActiveA, drActiveB, drWaitA, drDeferB, drPreferA,
+                   drActiveA, drActiveB, drWaitA, drDeferB,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
                    tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
@@ -1068,6 +1124,7 @@ GateEnterDriverOp(t) ==
           /\ drWaitB > 0
           /\ drWaitB' = drWaitB - 1
           /\ drActiveB' = drActiveB + 1
+          /\ drPreferA' = IF drWaitB = 1 /\ drWaitA > 0 THEN TRUE ELSE drPreferA
           /\ tDrvDepth' = [tDrvDepth EXCEPT ![t] = 1]
           /\ tWait' = [tWait EXCEPT ![t] = "none"]
        \/ /\ tWait[t] = "none"
@@ -1075,10 +1132,11 @@ GateEnterDriverOp(t) ==
           /\ (tDrvDepth[t] > 0 \/ (~DrShouldDeferB /\ DrCanEnterB))
           /\ drWaitB' = drWaitB
           /\ drActiveB' = IF tDrvDepth[t] = 0 THEN drActiveB + 1 ELSE drActiveB
+          /\ drPreferA' = IF tDrvDepth[t] = 0 /\ drWaitB = 0 /\ drWaitA > 0 THEN TRUE ELSE drPreferA
           /\ tDrvDepth' = [tDrvDepth EXCEPT ![t] = @ + 1]
           /\ tWait' = tWait
     /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
-                   drActiveA, drWaitA, drDeferB, drPreferA,
+                   drActiveA, drWaitA, drDeferB,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
                    tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
@@ -1129,6 +1187,7 @@ GateAcquireGroupGraph(t) ==
           /\ drWaitA > 0
           /\ drWaitA' = drWaitA - 1
           /\ drActiveA' = drActiveA + 1
+          /\ drPreferA' = IF drWaitA = 1 /\ drWaitB > 0 THEN FALSE ELSE drPreferA
           /\ grpGraphHeld' = TRUE
           /\ tWait' = [tWait EXCEPT ![t] = "none"]
        \/ /\ tWait[t] = "none"
@@ -1136,10 +1195,11 @@ GateAcquireGroupGraph(t) ==
           /\ DrCanEnterA
           /\ drWaitA' = drWaitA
           /\ drActiveA' = drActiveA + 1
+          /\ drPreferA' = IF drWaitA = 0 /\ drWaitB > 0 THEN FALSE ELSE drPreferA
           /\ grpGraphHeld' = TRUE
           /\ tWait' = tWait
     /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
-                   drActiveB, drWaitB, drDeferB, drPreferA,
+                   drActiveB, drWaitB, drDeferB,
                    devWinHolder, graphDrvHolder,
                    grpGraphMembers, grpEagerHeld, grpEagerMembers,
                    tEagerAcq, tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
@@ -1210,8 +1270,9 @@ GateBeginWaitGroupEagerT1(t) ==
     /\ CanAcquireGroupEager(t)
     /\ ~CpCanEnterB
     /\ cpWaitB' = cpWaitB + 1
+    /\ cpPreferA' = IF cpActiveA > 0 THEN FALSE ELSE cpPreferA
     /\ tWait' = [tWait EXCEPT ![t] = "eagerTier1B"]
-    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpDeferB, cpPreferA,
+    /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpDeferB,
                    drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
@@ -1229,6 +1290,7 @@ GateAcquireGroupEagerT1(t) ==
           /\ cpWaitB > 0
           /\ cpWaitB' = cpWaitB - 1
           /\ cpActiveB' = cpActiveB + 1
+          /\ cpPreferA' = IF cpWaitB = 1 /\ cpWaitA > 0 THEN TRUE ELSE cpPreferA
           /\ tEagerAcq' = [tEagerAcq EXCEPT ![t] = TRUE]
           /\ tWait' = [tWait EXCEPT ![t] = "none"]
        \/ /\ tWait[t] = "none"
@@ -1236,9 +1298,10 @@ GateAcquireGroupEagerT1(t) ==
           /\ CpCanEnterB
           /\ cpWaitB' = cpWaitB
           /\ cpActiveB' = cpActiveB + 1
+          /\ cpPreferA' = IF cpWaitB = 0 /\ cpWaitA > 0 THEN TRUE ELSE cpPreferA
           /\ tEagerAcq' = [tEagerAcq EXCEPT ![t] = TRUE]
           /\ tWait' = tWait
-    /\ UNCHANGED <<cpActiveA, cpWaitA, cpDeferB, cpPreferA,
+    /\ UNCHANGED <<cpActiveA, cpWaitA, cpDeferB,
                    drActiveA, drActiveB, drWaitA, drWaitB, drDeferB, drPreferA,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerHeld, grpEagerMembers,
@@ -1272,6 +1335,7 @@ GateAcquireGroupEagerT2(t) ==
           /\ drWaitA > 0
           /\ drWaitA' = drWaitA - 1
           /\ drActiveA' = drActiveA + 1
+          /\ drPreferA' = IF drWaitA = 1 /\ drWaitB > 0 THEN FALSE ELSE drPreferA
           /\ tEagerAcq' = [tEagerAcq EXCEPT ![t] = FALSE]
           /\ grpEagerHeld' = TRUE
           /\ tWait' = [tWait EXCEPT ![t] = "none"]
@@ -1279,11 +1343,12 @@ GateAcquireGroupEagerT2(t) ==
           /\ DrCanEnterA
           /\ drWaitA' = drWaitA
           /\ drActiveA' = drActiveA + 1
+          /\ drPreferA' = IF drWaitA = 0 /\ drWaitB > 0 THEN FALSE ELSE drPreferA
           /\ tEagerAcq' = [tEagerAcq EXCEPT ![t] = FALSE]
           /\ grpEagerHeld' = TRUE
           /\ tWait' = tWait
     /\ UNCHANGED <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
-                   drActiveB, drWaitB, drDeferB, drPreferA,
+                   drActiveB, drWaitB, drDeferB,
                    devWinHolder, graphDrvHolder,
                    grpGraphHeld, grpGraphMembers, grpEagerMembers,
                    tDevWin, tCapDepth, tPlanDepth, tGraphDrv, tGraphLaunch,
@@ -1362,7 +1427,8 @@ Next ==
     \/ LcSwitch \/ LcCommit \/ LcRollback
     \* Part 3: Capture coordinator
     \/ \E g \in CaptureGens : CapSubmitWork(g) \/ CapCancelBgOlder(g) \/ CapCancelAndDrain(g)
-                              \/ CapCompleteDrain(g) \/ CapStartBgWork(g)
+                              \/ CapCompleteDrain(g) \/ CapStartBgWork(g) \/ CapPauseCold(g)
+    \/ \E g \in CaptureGens, commit \in BOOLEAN : CapResumeCold(g, commit)
     \/ \E r \in Runners, g \in CaptureGens : CapEnqueueRenew(r, g) \/ CapRunRenew(r, g)
     \/ \E k \in WorkerKeys : CapFinishBgBucket(k)
     \/ CapFinishActiveWork
