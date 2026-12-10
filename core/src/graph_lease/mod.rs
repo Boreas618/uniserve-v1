@@ -11,9 +11,10 @@
 //!   cancellation, idempotent background vs. on-demand handoff, readiness tracking, and priority
 //!   `Renew` preemption (`NoStaleInstallAfterCancel`, `NoUnmapWhileCaptureHoldsLease`,
 //!   `RenewPreemptsColdCapture`).
-//! - [`gate::TwoTierGate`]: two-tier phase-alternating bipartite mutual exclusion
-//!   (`capture_plan` + `driver`) and per-thread acyclic lock ordering (`GateMutualExclusion`,
-//!   `LockOrderAcyclic`).
+//! - [`gate::BipartiteGate`] & [`gate::ThreadLockState`]: verified bipartite mutual exclusion
+//!   with strict-priority Side-B deferral, five-rank total lock ordering (`LaunchBarrier <
+//!   DeviceWindow < CapturePlan < GraphDriver < DriverGate`), `GroupMode` collective participation,
+//!   and proof-only composed deadlock freedom (`GateSystem`).
 
 pub mod capture;
 pub mod gate;
@@ -23,7 +24,7 @@ pub use capture::{
     BucketId, CaptureAction, CaptureCoordinator, CaptureInput, CaptureOutput, GenId,
     InstallDecision, OnDemandDecision, RunnerId, StashOutcome, WorkerKey,
 };
-pub use gate::{BipartiteGate, GateError, GateInput, GateOutput, ThreadLockState, TwoTierGate};
+pub use gate::{BipartiteGate, GateError, GroupMode, LockRank, ThreadLockState};
 pub use lifecycle::{
     CommitPlan, GraphId, GraphLifecycle, GraphRecord, GraphState, InstallOutcome, LifecycleError,
     LifecycleInput, LifecycleOutput, Phase, RangeId, RangeRecord, RollbackPlan, StreamItem,
@@ -146,136 +147,143 @@ mod tests {
     }
 
     #[test]
-    fn two_tier_gate_enforces_mutual_exclusion_and_lock_order() {
-        let mut gate = TwoTierGate::new();
-        // Thread 1 enters Capture (Tier 1 A).
-        assert_eq!(
-            gate.step(GateInput::EnterCapture {
-                thread: 1,
-                waited: false,
-            }),
-            GateOutput::Entered { reentrant: false }
-        );
-        // Thread 2 cannot enter Plan (Tier 1 B) while Capture is active.
-        assert_eq!(
-            gate.step(GateInput::EnterPlan {
-                thread: 2,
-                waited: false,
-            }),
-            GateOutput::Refused(GateError::Blocked)
-        );
-        // Thread 1 can re-enter Capture and enter DriverOp (Tier 1 < Tier 2).
-        assert_eq!(
-            gate.step(GateInput::EnterCapture {
-                thread: 1,
-                waited: false,
-            }),
-            GateOutput::Entered { reentrant: true }
-        );
-        assert_eq!(
-            gate.step(GateInput::EnterDriverOp {
-                thread: 1,
-                waited: false,
-            }),
-            GateOutput::Entered { reentrant: false }
-        );
-        // Thread 3 enters DriverOp, then tries to acquire Tier 1 Plan -> LockOrderInversion!
-        assert_eq!(
-            gate.step(GateInput::EnterDriverOp {
-                thread: 3,
-                waited: false,
-            }),
-            GateOutput::Entered { reentrant: false }
-        );
-        assert_eq!(
-            gate.step(GateInput::EnterPlan {
-                thread: 3,
-                waited: false,
-            }),
-            GateOutput::Refused(GateError::TierOrderInversion)
-        );
-        // Exiting thread 3's DriverOp prunes its zero-depth entry from `gate.threads`.
-        assert!(gate.threads.contains_key(&3));
-        assert_eq!(
-            gate.step(GateInput::ExitDriverOp { thread: 3 }),
-            GateOutput::Exited { notify: false }
-        );
-        assert!(!gate.threads.contains_key(&3));
+    fn bipartite_gate_enforces_mutual_exclusion_and_strict_priority_deferral() {
+        let mut gate = BipartiteGate::new();
+        assert!(gate.can_enter_a());
+        assert!(gate.can_enter_b());
+        assert!(!gate.should_defer_b());
+
+        // Side A enters: Side B cannot enter and must defer.
+        assert!(gate.finish_enter_a(false));
+        assert_eq!(gate.active_a, 1);
+        assert!(!gate.can_enter_b());
+        assert!(gate.should_defer_b());
+
+        // Strict-priority Side B defers without registering in `waiters_b` or flipping `prefer_a`.
+        assert!(gate.begin_defer_b());
+        assert_eq!(gate.deferred_b, 1);
+        assert_eq!(gate.waiters_b, 0);
+        assert!(gate.prefer_a);
+        // Second Side A still enters freely while Side B defers.
+        assert!(gate.can_enter_a());
+        assert!(gate.finish_enter_a(false));
+        assert_eq!(gate.active_a, 2);
+
+        // First Side A exits: another Side A remains active -> no wake yet.
+        assert!(!gate.exit_a());
+        assert_eq!(gate.active_a, 1);
+        // Final Side A exits with `deferred_b == 1` -> must wake deferred Side B!
+        assert!(gate.exit_a());
+        assert_eq!(gate.active_a, 0);
+        assert!(!gate.should_defer_b());
+        assert!(gate.end_defer_b());
+        assert_eq!(gate.deferred_b, 0);
+
+        // Side B enters, Side A queues a waiter -> Side B must defer and exit_b wakes Side A.
+        assert!(gate.finish_enter_b(false));
+        assert!(gate.begin_wait_a());
+        assert!(gate.should_defer_b());
+        assert!(gate.prefer_a);
+        assert!(gate.exit_b());
+        assert!(gate.can_enter_a());
+        assert!(gate.finish_enter_a(true));
+        assert!(!gate.exit_a());
     }
 
     #[test]
-    fn two_tier_gate_rejects_same_thread_collective_submit_driver_op_reentrancy() {
-        let mut gate = TwoTierGate::new();
+    fn thread_lock_state_enforces_five_rank_total_order_and_group_participation() {
+        let mut ts = ThreadLockState::new();
 
-        // Thread 1 enters CollectiveSubmit, then tries DriverOp or Tier 1 -> fail-fast errors.
+        // Valid ascending order: DeviceWindow (1) -> CapturePlan::Plan (2) -> GraphDriver (3) -> DriverOp (4).
+        assert!(ts.check_enter_launch_barrier().is_ok());
+        assert!(ts.try_enter_device_window().is_ok());
         assert_eq!(
-            gate.step(GateInput::EnterCollectiveSubmit {
-                thread: 1,
-                waited: false,
-            }),
-            GateOutput::Entered { reentrant: false }
+            ts.check_enter_launch_barrier(),
+            Err(GateError::LockOrderViolation)
         );
-        assert_eq!(gate.thread_state(1).collective_submit_depth, 1);
+        // Second DeviceWindow on the same thread is refused immediately.
         assert_eq!(
-            gate.step(GateInput::EnterDriverOp {
-                thread: 1,
-                waited: false,
-            }),
-            GateOutput::Refused(GateError::DriverOpWhileSubmit)
+            ts.try_enter_device_window(),
+            Err(GateError::LockOrderViolation)
         );
+        assert_eq!(ts.try_enter_plan(), Ok(true));
+        assert_eq!(ts.try_enter_plan(), Ok(false));
+        assert_eq!(ts.try_enter_capture(), Err(GateError::CaptureWhilePlan));
+        assert!(ts.try_enter_graph_driver().is_ok());
         assert_eq!(
-            gate.step(GateInput::EnterCapture {
-                thread: 1,
-                waited: false,
-            }),
-            GateOutput::Refused(GateError::TierOrderInversion)
+            ts.try_enter_graph_driver(),
+            Err(GateError::LockOrderViolation)
         );
+        assert_eq!(ts.try_enter_driver_op(), Ok(true));
+        assert_eq!(ts.try_enter_driver_op(), Ok(false));
+        // Entering any lower rank while holding DriverOp is refused immediately.
+        assert_eq!(ts.try_enter_plan(), Err(GateError::LockOrderViolation));
         assert_eq!(
-            gate.step(GateInput::EnterPlan {
-                thread: 1,
-                waited: false,
-            }),
-            GateOutput::Refused(GateError::TierOrderInversion)
-        );
-        // Re-entrant CollectiveSubmit succeeds and exit prunes zero-depth thread entry.
-        assert_eq!(
-            gate.step(GateInput::EnterCollectiveSubmit {
-                thread: 1,
-                waited: false,
-            }),
-            GateOutput::Entered { reentrant: true }
+            ts.try_enter_device_window(),
+            Err(GateError::LockOrderViolation)
         );
         assert_eq!(
-            gate.step(GateInput::ExitCollectiveSubmit { thread: 1 }),
-            GateOutput::Exited { notify: false }
+            ts.check_acquire_group(GroupMode::GraphSubmit),
+            Err(GateError::SubmitWhileDriverOp)
         );
-        assert!(gate.threads.contains_key(&1));
         assert_eq!(
-            gate.step(GateInput::ExitCollectiveSubmit { thread: 1 }),
-            GateOutput::Exited { notify: false }
+            ts.check_acquire_group(GroupMode::Eager),
+            Err(GateError::SubmitWhileDriverOp)
         );
-        assert!(!gate.threads.contains_key(&1));
+        // Unwind cleanly in reverse order.
+        assert_eq!(ts.exit_driver_op(), Ok(false));
+        assert_eq!(ts.exit_driver_op(), Ok(true));
+        assert!(ts.exit_graph_driver().is_ok());
+        assert_eq!(ts.exit_plan(), Ok(false));
+        assert_eq!(ts.exit_plan(), Ok(true));
+        assert!(ts.exit_device_window().is_ok());
+        assert!(ts.check_enter_launch_barrier().is_ok());
 
-        // Reverse direction: DriverOp -> CollectiveSubmit fails fast with SubmitWhileDriverOp.
+        // GroupHold(GraphSubmit) participation: skips graph-launch lock, rejects DriverOp and lower ranks.
+        assert!(ts.check_acquire_group(GroupMode::GraphSubmit).is_ok());
+        assert_eq!(ts.try_join_group(GroupMode::GraphSubmit), Ok(true));
+        assert!(!ts.needs_graph_launch_lock());
+        assert!(!ts.try_enter_graph_launch());
         assert_eq!(
-            gate.step(GateInput::EnterDriverOp {
-                thread: 2,
-                waited: false,
-            }),
-            GateOutput::Entered { reentrant: false }
+            ts.try_enter_driver_op(),
+            Err(GateError::DriverOpWhileSubmit)
+        );
+        assert_eq!(ts.try_enter_plan(), Err(GateError::LockOrderViolation));
+        assert_eq!(ts.try_enter_capture(), Err(GateError::LockOrderViolation));
+        assert_eq!(
+            ts.try_enter_device_window(),
+            Err(GateError::LockOrderViolation)
         );
         assert_eq!(
-            gate.step(GateInput::EnterCollectiveSubmit {
-                thread: 2,
-                waited: false,
-            }),
-            GateOutput::Refused(GateError::SubmitWhileDriverOp)
+            ts.try_join_group(GroupMode::Eager),
+            Err(GateError::IncompatibleGroupMode)
         );
+        assert_eq!(ts.leave_group(GroupMode::GraphSubmit), Ok(true));
+
+        // GroupHold(Eager) participation: skips graph-launch lock AND run_plan_gated, rejects DriverOp/Capture.
+        assert!(ts.check_acquire_group(GroupMode::Eager).is_ok());
+        assert_eq!(ts.try_join_group(GroupMode::Eager), Ok(true));
+        assert!(!ts.needs_graph_launch_lock());
+        assert!(!ts.needs_plan_gate_for_run_plan(false));
+        assert!(!ts.needs_plan_gate_for_run_plan(true));
         assert_eq!(
-            gate.step(GateInput::ExitDriverOp { thread: 2 }),
-            GateOutput::Exited { notify: false }
+            ts.try_enter_driver_op(),
+            Err(GateError::DriverOpWhileSubmit)
         );
-        assert!(!gate.threads.contains_key(&2));
+        assert_eq!(ts.try_enter_capture(), Err(GateError::CaptureWhilePlan));
+        assert_eq!(ts.try_join_group(GroupMode::Eager), Ok(false));
+        assert_eq!(ts.leave_group(GroupMode::Eager), Ok(false));
+        assert_eq!(ts.leave_group(GroupMode::Eager), Ok(true));
+
+        // Solo graph launch acquires Tier 2 Side A and blocks DriverOp until exited.
+        assert!(ts.needs_graph_launch_lock());
+        assert!(ts.try_enter_graph_launch());
+        assert_eq!(
+            ts.try_enter_driver_op(),
+            Err(GateError::DriverOpWhileSubmit)
+        );
+        assert!(ts.exit_graph_launch().is_ok());
+        assert!(ts.needs_graph_launch_lock());
     }
 
     #[test]

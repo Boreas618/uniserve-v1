@@ -4069,9 +4069,9 @@ mod tests {
                 *ready = true;
                 s_bg.1.notify_all();
             }
-            crate::driver_gate::enter_collective_submit();
+            let _hold =
+                crate::driver_gate::GroupHold::enter(crate::driver_gate::GroupMode::GraphSubmit);
             a_bg.store(true, Ordering::Release);
-            crate::driver_gate::exit_collective_submit();
         });
         {
             let mut ready = started.0.lock().unwrap();
@@ -4110,8 +4110,8 @@ mod tests {
         });
         start.wait();
         for _ in 0..32 {
-            crate::driver_gate::enter_collective_submit();
-            crate::driver_gate::exit_collective_submit();
+            let _hold =
+                crate::driver_gate::GroupHold::enter(crate::driver_gate::GroupMode::GraphSubmit);
         }
         stress_bg
             .join()

@@ -4,7 +4,6 @@ live_properties = ["RetiredReleased"]
 [tlc.live_properties_by_config]
 MC_GraphLease = ["RetiredReleased"]
 MC_Capture = ["RenewEventually", "DrainedEventually"]
-MC_Gate = ["GateProgress"]
 
 [proof]
 modules = ["GraphLeaseProof"]
@@ -18,7 +17,7 @@ default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "bidirec
 
 [suite.parts.design]
 parallel = false
-configs = ["MC_GraphLease", "MC_Lifecycle", "MC_Capture", "MC_Gate"]
+configs = ["MC_GraphLease", "MC_Lifecycle", "MC_Capture", "MC_Gate", "MC_GateLive"]
 
 [suite.parts.hazards]
 hazards = [
@@ -32,7 +31,8 @@ hazards = [
   { module = "MC_Capture", hazards = "DrainBeforeWorkDropped", expected = "NoUnmapWhileCaptureHoldsLease", only = "NoUnmapWhileCaptureHoldsLease" },
   { module = "MC_Capture", hazards = "ColdCaptureBlocksRenew", expected = "RenewPreemptsColdCapture", only = "RenewPreemptsColdCapture" },
   { module = "MC_Gate", hazards = "GateMutualExclusionBroken", expected = "GateMutualExclusion", only = "GateMutualExclusion" },
-  { module = "MC_Gate", hazards = "LockOrderInversion", expected = "LockOrderAcyclic", only = "LockOrderAcyclic" },
+  { module = "MC_Gate", hazards = "OmitGroupParticipation", expected = "NoSelfWait|WaitGraphAcyclic", only = "NoSelfWait WaitGraphAcyclic" },
+  { module = "MC_Gate", hazards = "ReverseTierOrder", expected = "NoTwoCycle|WaitGraphAcyclic", only = "NoTwoCycle WaitGraphAcyclic" },
 ]
 
 [suite.parts.witnesses]
@@ -40,13 +40,13 @@ witnesses = [
   { module = "MC_GraphLease", names = ["NoRetiringWhileLeased", "NoDropBeforeLastReplay", "NoRemapAfterGraph", "NoRetargetWitness"] },
   { module = "MC_Lifecycle", names = ["NoUnexaminedCommitWitness", "NoUnexaminedTrialWitness"] },
   { module = "MC_Capture", names = ["NoDrainedWitness", "NoRenewWitness"] },
-  { module = "MC_Gate", names = ["NoValidNestingWitness"] },
+  { module = "MC_Gate", names = ["NoValidNestingWitness", "NoGroupHoldWitness", "NoWaitDeferWitness"] },
 ]
 
 [suite.parts.liveness]
 parallel = false
 live = true
-configs = ["MC_GraphLease", "MC_Capture", "MC_Gate"]
+configs = ["MC_GraphLease", "MC_Capture"]
 
 [suite.parts.verus]
 checks = [{ kind = "verus", label = "verus" }]
