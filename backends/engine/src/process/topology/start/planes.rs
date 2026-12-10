@@ -129,26 +129,37 @@ pub(crate) struct StorageTeardown {
     session: Box<dyn FnOnce() -> Result<()> + Send>,
 }
 
-/// Summary returned by [`ExecutionPlane::close_queues`] so shutdown detects asymmetric batch
+/// Summary returned by [`ExecutionPlane::begin_close_queues`] so shutdown detects asymmetric batch
 /// cancellation when a sibling rank is still in flight inside a collective.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CloseQueuesReport {
-    /// Whether any local worker still has an active in-flight turn when queues closed.
+    /// Whether any local worker still had an active in-flight turn when queue closure began.
     pub(crate) any_in_flight: bool,
-    /// Whether closing queues cancelled at least one pending or parked batch execution turn.
+    /// Whether beginning closure cancelled at least one pending or parked batch execution turn.
     pub(crate) cancelled_execute: bool,
 }
 
 impl ExecutionPlane {
-    /// Closes every worker queue without joining so queued jobs cancel immediately and all worker
-    /// threads (across leader and peers) enter retirement concurrently.
-    pub(crate) fn close_queues(&self) -> CloseQueuesReport {
+    /// Phase 1 of local queue shutdown: rejects new submissions, cancels pending/parked jobs, and
+    /// atomically snapshots each worker's in-flight state while keeping idle worker threads parked
+    /// inside `Queue::next()` so none can enter `Thread::retire()` / `ncclCommDestroy` before
+    /// [`Self::abort_communicators`] runs.
+    pub(crate) fn begin_close_queues(&self) -> CloseQueuesReport {
         let mut report = CloseQueuesReport::default();
         for worker in &self.workers {
-            report.any_in_flight |= worker.in_flight().is_some();
-            report.cancelled_execute |= worker.close_queue();
+            let closed = worker.begin_close_queue();
+            report.any_in_flight |= closed.in_flight;
+            report.cancelled_execute |= closed.cancelled_execute;
         }
         report
+    }
+
+    /// Phase 2 of local queue shutdown: wakes all worker threads out of `Queue::next()` so they
+    /// enter `Thread::retire()` concurrently (after any required communicator aborts have run).
+    pub(crate) fn finish_close_queues(&self) {
+        for worker in &self.workers {
+            worker.finish_close_queue();
+        }
     }
 
     /// Aborts every NCCL communicator owned by this epoch's workers locally (`ncclCommAbort`)
@@ -304,6 +315,11 @@ impl PeerLinks {
             sanitizer_member: None,
             liveness: None,
         }
+    }
+
+    /// Whether this engine has no cross-host peer links (neither leader remotes nor peer upstream).
+    pub(crate) fn is_standalone(&self) -> bool {
+        self.remotes.is_empty() && self.upstream.is_none()
     }
 
     /// Ends and reaps any peer sanitizer member process before local workers close.

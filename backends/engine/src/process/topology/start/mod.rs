@@ -521,24 +521,30 @@ impl Engine {
         //    concurrently instead of deadlocking leader workers behind unnotified peers.
         let peer_lost = peers.begin_close();
 
-        // 5. Phase 2: close local worker queues and stop the peer upstream link thread first; if
-        //    any peer or upstream link was lost or unresponsive, or an in-flight batch is
-        //    asymmetrically stranded (a peer closed early without leader `Close` or queue close
-        //    cancelled a sibling rank's batch), abort this epoch's NCCL communicators BEFORE
-        //    joining upstream responders or worker threads so stuck collectives unblock
-        //    immediately; then join upstream responders (releasing every `Arc<Route>` and
-        //    `Operate` closure while keeping the held connection open until Step 9) so
-        //    `ExecutionPlane` has unique ownership of every `Worker` and joins every worker thread
-        //    cleanly.
-        let queues = execution.close_queues();
+        // 5. Phase 2: stop the peer upstream link thread first (halting new peer submissions and
+        //    sending `Closing` on peer-initiated shutdown), then begin closing local worker queues
+        //    (rejecting new jobs, cancelling pending/parked jobs, and atomically snapshotting
+        //    in-flight state while keeping idle worker threads parked in `Queue::next()` so none
+        //    can race into `Thread::retire()` -> `ncclCommDestroy` ahead of
+        //    `abort_communicators`). If any peer or upstream link was lost or unresponsive, or a
+        //    batch may be stranded across ranks (locally in flight alongside a cancelled sibling
+        //    batch, or on any multi-host engine with active in-flight or cancelled batch traffic),
+        //    abort this epoch's NCCL communicators BEFORE releasing worker threads into retirement;
+        //    then finish closing queues, join upstream responders (releasing every `Arc<Route>` and
+        //    `Operate` closure while keeping the held connection open until Step 9), and join every
+        //    worker thread with unique ownership.
         let upstream_lost = peers.stop_upstream_link();
+        let queues = execution.begin_close_queues();
         let peer_closed_early = peers.peer_closed_early();
         let unrequested_peer_close = peers.unrequested_peer_close();
-        let asymmetric_in_flight = queues.any_in_flight
+        let multi_host_active =
+            !peers.is_standalone() && (queues.any_in_flight || queues.cancelled_execute);
+        let local_asymmetric = queues.any_in_flight
             && (queues.cancelled_execute || peer_closed_early || unrequested_peer_close);
-        if peer_lost || upstream_lost || asymmetric_in_flight {
+        if peer_lost || upstream_lost || multi_host_active || local_asymmetric {
             execution.abort_communicators();
         }
+        execution.finish_close_queues();
         peers.join_upstream_responders();
         let (workers_closed, storage_teardown) = execution.join_workers();
         result = result.and(workers_closed);

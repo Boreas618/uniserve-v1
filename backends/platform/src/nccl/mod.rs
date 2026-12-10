@@ -174,6 +174,41 @@ impl CommLifecycle {
         !matches!(*lock(&self.teardown), TeardownState::Live(_))
     }
 
+    /// Checks an NCCL status returned by a collective without dereferencing `raw` after an
+    /// asynchronous [`Self::abort`] or [`Communicator::try_destroy`] has freed the handle.
+    ///
+    /// Fast path (`ncclSuccess`) acquires no lock. On error, holds `self.teardown` across `check`
+    /// so `ncclGetLastError(raw)` runs only while `TeardownState::Live(_)` still owns `raw` and
+    /// cannot race with `ncclCommAbort(raw)`; once `Aborted` or `Destroyed`, passes a null handle.
+    fn check_status_with<F>(&self, status: sys::ncclResult_t, raw: Handle, check: F) -> Result<()>
+    where
+        F: FnOnce(Handle) -> Result<()>,
+    {
+        if status == sys::ncclSuccess {
+            return Ok(());
+        }
+        let state = lock(&self.teardown);
+        let handle = if matches!(*state, TeardownState::Live(_))
+            && self.raw.load(Ordering::Acquire) as Handle == raw
+        {
+            raw
+        } else {
+            std::ptr::null_mut()
+        };
+        check(handle)
+    }
+
+    /// Checks an NCCL collective status safely against concurrent asynchronous [`Self::abort`].
+    fn check_status(
+        &self,
+        api: &ffi::Api,
+        status: sys::ncclResult_t,
+        call: &'static str,
+        raw: Handle,
+    ) -> Result<()> {
+        self.check_status_with(status, raw, |handle| api.check_comm(status, call, handle))
+    }
+
     fn abort(&self) -> Result<()> {
         let (released_context, device_for_settle, res) = {
             let mut state = lock(&self.teardown);
@@ -542,7 +577,8 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclAllReduce", raw)
+        self.lifecycle
+            .check_status(api, status, "ncclAllReduce", raw)
     }
 
     /// The heap of symmetric buffers this communicator's ranks share, which the kernels that
@@ -591,7 +627,8 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclAllGather", raw)
+        self.lifecycle
+            .check_status(api, status, "ncclAllGather", raw)
     }
 
     /// Sends block `j` (`count` elements) of `send` to rank `j` and receives
@@ -629,7 +666,8 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclAlltoAll", raw)
+        self.lifecycle
+            .check_status(api, status, "ncclAlltoAll", raw)
     }
 
     /// Copies `count` elements of `root`'s `send` into every rank's `recv`.
@@ -670,7 +708,8 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclBroadcast", raw)
+        self.lifecycle
+            .check_status(api, status, "ncclBroadcast", raw)
     }
 
     /// Sends `count` elements to `peer`, which posts a matching
@@ -707,7 +746,7 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclSend", raw)
+        self.lifecycle.check_status(api, status, "ncclSend", raw)
     }
 
     /// Receives `count` elements from `peer`.
@@ -743,7 +782,7 @@ impl Communicator {
                 stream.handle(),
             )
         };
-        api.check_comm(status, "ncclRecv", raw)
+        self.lifecycle.check_status(api, status, "ncclRecv", raw)
     }
 
     /// Fails unless `stream` belongs to this communicator's device.
@@ -806,7 +845,7 @@ impl Communicator {
             }
             // SAFETY: all preconditions hold; `teardown` guarantees the communicator is owned and
             // destroyed once and never concurrently with `ncclCommAbort`.
-            let res = api.check_comm(unsafe { (api.comm_destroy)(raw) }, "ncclCommDestroy", raw);
+            let res = api.check(unsafe { (api.comm_destroy)(raw) }, "ncclCommDestroy");
             (prev, res)
         };
         drop(released_context);
@@ -1086,5 +1125,94 @@ mod tests {
         assert!(!handle.is_aborted());
         assert!(handle.is_closed());
         assert_eq!(abort_calls.load(Ordering::Acquire), 0);
+    }
+
+    /// `CommLifecycle::check_status_with` must:
+    /// 1. take no lock and skip `check` on `ncclSuccess`;
+    /// 2. serialize `ncclGetLastError(raw)` under `teardown` while `Live` so concurrent
+    ///    `AbortHandle::abort` cannot free `raw` mid-inspection;
+    /// 3. pass a null handle (never dereferencing `raw`) once `Aborted` or `Destroyed`.
+    #[test]
+    fn check_status_skips_raw_handle_after_abort_and_serializes_with_abort() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use super::{AbortHandle, CommLifecycle, Handle, TeardownState, sys};
+
+        let raw = 0x1234_usize as Handle;
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_hook = Arc::clone(&aborted);
+        let lifecycle = Arc::new(CommLifecycle {
+            raw: std::sync::atomic::AtomicUsize::new(raw as usize),
+            teardown: Mutex::new(TeardownState::Live(None)),
+            on_abort: Some(Box::new(move || {
+                aborted_hook.store(true, Ordering::Release);
+                Ok(())
+            })),
+        });
+
+        // 1. Fast path (`ncclSuccess`) does not acquire `teardown` and never invokes `check`.
+        {
+            let _held = crate::lock(&lifecycle.teardown);
+            let called = AtomicBool::new(false);
+            lifecycle
+                .check_status_with(sys::ncclSuccess, raw, |_| {
+                    called.store(true, Ordering::Release);
+                    Ok(())
+                })
+                .expect("ncclSuccess succeeds without locking");
+            assert!(!called.load(Ordering::Acquire));
+        }
+
+        // 2. While `Live`, error inspection receives `raw` while holding `teardown`, preventing a
+        //    concurrent `AbortHandle::abort()` from freeing `raw` until inspection returns.
+        let mut observed_live_handle: Option<usize> = None;
+        lifecycle
+            .check_status_with(sys::ncclSystemError, raw, |handle| {
+                observed_live_handle = Some(handle as usize);
+                assert!(
+                    lifecycle.teardown.try_lock().is_err(),
+                    "check_status must hold teardown lock across ncclGetLastError(raw) to prevent \
+                     concurrent ncclCommAbort(raw)"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(observed_live_handle, Some(raw as usize));
+
+        let abort_handle = AbortHandle {
+            lifecycle: Arc::clone(&lifecycle),
+        };
+        abort_handle.abort().unwrap();
+        assert!(aborted.load(Ordering::Acquire));
+
+        // 3. After `Aborted`, error inspection must receive NULL instead of the freed `raw`.
+        let mut observed_after_abort: Option<usize> = None;
+        lifecycle
+            .check_status_with(sys::ncclSystemError, raw, |handle| {
+                observed_after_abort = Some(handle as usize);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            observed_after_abort,
+            Some(0),
+            "check_status must pass null handle after abort instead of dereferencing freed raw"
+        );
+
+        // 4. After `Destroyed`, error inspection must likewise receive NULL.
+        let destroyed = CommLifecycle {
+            raw: std::sync::atomic::AtomicUsize::new(0),
+            teardown: Mutex::new(TeardownState::Destroyed),
+            on_abort: None,
+        };
+        let mut observed_after_destroy: Option<usize> = None;
+        destroyed
+            .check_status_with(sys::ncclSystemError, raw, |handle| {
+                observed_after_destroy = Some(handle as usize);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(observed_after_destroy, Some(0));
     }
 }
