@@ -20,9 +20,8 @@
 //!   through this process's own copy, within the ranges the server checked, and never after the
 //!   exposure ended.
 //! - **Release.** A place returns to its staging when its exposure ends. A peer's staging grows
-//!   by whole chunks as its live exposures need, which the server bounds to
-//!   [`STAGING_BYTES`](::storage::protocol::STAGING_BYTES) unless one exposure needs more, and
-//!   ends when its connection ends and no exposure holds it: its registrations are undone, then
+//!   by whole chunks as its live exposures need, bounded by `peer_staging_bytes` when configured
+//!   unless one exposure needs more, and ends when its connection ends and no exposure holds it: its registrations are undone, then
 //!   its storage released.
 //!
 //! The bytes a place holds before a copy into it are whatever the staging held: a peer reads

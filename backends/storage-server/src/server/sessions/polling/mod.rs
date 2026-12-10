@@ -153,12 +153,13 @@ pub(super) struct Thread {
 impl Thread {
     /// Starts the thread with no pool; a handover's successor gives it the predecessor's pools
     /// ([`Pools::restore`], [`Pools::take_over`]). `limits` is how long a transfer and a put to
-    /// the remote store may take, in nanoseconds.
+    /// the remote store may take, in nanoseconds, and `maintenance_slice` bounds each turn's
+    /// background maintenance and hot-flood sweep (`ServerSettings::transfer_chunk()`).
     ///
     /// # Errors
     ///
     /// Fails when the pipe or the thread cannot be made.
-    pub(super) fn start(limits: (u64, u64)) -> io::Result<Self> {
+    pub(super) fn start(limits: (u64, u64), maintenance_slice: Duration) -> io::Result<Self> {
         use rustix::pipe::{PipeFlags, pipe_with};
 
         let (reader, writer) = pipe_with(PipeFlags::CLOEXEC | PipeFlags::NONBLOCK)?;
@@ -180,6 +181,7 @@ impl Thread {
                     outbox: None,
                     restoring: BTreeMap::new(),
                     limits,
+                    maintenance_slice,
                     notifier: thread_notifier,
                     trace: None,
                     quiet_watch: None,
@@ -322,6 +324,9 @@ pub(super) struct Pools {
     restoring: BTreeMap<String, (BufferPool, Held)>,
     /// How long a transfer and a put to the remote store may take.
     limits: (u64, u64),
+    /// Configured sub-step time budget (`ServerSettings::transfer_chunk()`) bounding each
+    /// deployment turn's maintenance sweep.
+    maintenance_slice: Duration,
     notifier: Notifier,
     /// The directory of the pools' traces, while the server records them.
     trace: Option<PathBuf>,
@@ -373,15 +378,16 @@ impl Pools {
     }
 
     /// Bounds the tasks every pool starts from now on by `limits` (`BufferPool::set_deadlines`),
-    /// asked while no trace records, which would hold the pools' limits only from an image.
-    pub(super) fn limit(&mut self, limits: (u64, u64)) {
+    /// and updates the per-turn maintenance time slice (`ServerSettings::transfer_chunk()`).
+    pub(super) fn limit(&mut self, limits: (u64, u64), maintenance_slice: Duration) {
         self.limits = limits;
+        self.maintenance_slice = maintenance_slice;
         let (transfer, put) = (
             Duration::from_nanos(limits.0),
             Duration::from_nanos(limits.1),
         );
         for hosted in self.deployments.values_mut() {
-            hosted.set_deadlines(transfer, put);
+            hosted.set_deadlines(transfer, put, maintenance_slice);
         }
     }
 
@@ -486,20 +492,6 @@ impl Pools {
         hosted.segments(deployment, region, caller, caller_epoch)
     }
 
-    /// See [`Deployment::tail`], for the region `region` of the pool of `deployment`.
-    pub(super) fn tail(
-        &self,
-        deployment: &str,
-        region: &str,
-        bound_bytes: u64,
-    ) -> Result<(u64, u64, Vec<::storage::Key>), String> {
-        let hosted = self
-            .deployments
-            .get(deployment)
-            .ok_or_else(|| format!("{deployment} has no buffer pool"))?;
-        hosted.tail(deployment, region, bound_bytes)
-    }
-
     /// See [`Deployment::reclaim`], for the pool of `deployment`.
     pub(super) fn reclaim(&mut self, deployment: &str, holders: &Holders<'_>) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
@@ -524,12 +516,12 @@ impl Pools {
         deployment: &str,
         open: &Open,
     ) -> Result<(ClientId, Opened, Vec<OwnedFd>), String> {
-        let (limits, trace) = (self.limits, self.trace.as_deref());
+        let (limits, slice, trace) = (self.limits, self.maintenance_slice, self.trace.as_deref());
         let created = !self.deployments.contains_key(deployment);
         let hosted = self
             .deployments
             .entry(deployment.to_owned())
-            .or_insert_with(|| Deployment::new(deployment, limits, trace));
+            .or_insert_with(|| Deployment::new(deployment, limits, slice, trace));
         let opened = hosted.open(deployment, open)?;
         // A pool made while a handover carries the pools leaves as a snapshot of its own, from
         // which its log goes on.
@@ -905,6 +897,7 @@ impl Pools {
                 boundary,
                 &mut descriptors,
                 self.limits,
+                self.maintenance_slice,
             )?;
             deployments.insert(deployment, hosted);
         }

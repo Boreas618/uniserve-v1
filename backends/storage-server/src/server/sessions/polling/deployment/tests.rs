@@ -5,6 +5,7 @@
 use std::sync::atomic::Ordering;
 
 use storage::protocol::Key;
+use storage::queue::Lane;
 use storage::runtime::{
     Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Page, Region, Request,
     RequestId, VERSIONS,
@@ -85,7 +86,7 @@ fn layout(newest: u32) -> Open {
 /// A deployment with one session opened by an engine of versions 16 to `newest`, and the
 /// session's queue pair; the session agreed on `newest`.
 fn opened(newest: u32) -> (Deployment, QueueId) {
-    let mut hosted = Deployment::new(DEPLOYMENT, (1_000, 1_000), None);
+    let mut hosted = Deployment::new(DEPLOYMENT, (1_000, 1_000), Duration::ZERO, None);
     let (client, opened, _descriptors) = hosted
         .open(DEPLOYMENT, &layout(newest))
         .expect("the pool admits the layout");
@@ -107,10 +108,10 @@ fn carry(hosted: &mut Deployment, output: Output) {
     assert!(to.carry(output).is_none());
 }
 
-/// The completions written to queue pair `queue` and not yet read by its engine, in order.
+/// The hot-lane completions written to queue pair `queue` and not yet read by its engine, in order.
 fn written(hosted: &Deployment, queue: QueueId) -> Vec<Completion> {
     hosted.queues[&queue]
-        .pending
+        .pending_hot
         .iter()
         .map(|record| {
             Completion::decode(record)
@@ -236,19 +237,33 @@ struct Engine {
 
 impl Engine {
     fn submit(&mut self, number: u64, request: Request) {
-        let mut record = Vec::new();
-        request.encode(RequestId(number), &mut record);
-        assert!(self.pair.submit(&record).unwrap());
+        let lane = match request {
+            Request::List | Request::Evict { .. } | Request::SetTarget { .. } => Lane::Cold,
+            _ => Lane::Hot,
+        };
+        self.submit_on(lane, number, request);
     }
 
-    /// The next completion the pool wrote; the pool's turns ran before it is read.
-    fn completion(&mut self) -> (RequestId, Completion) {
+    fn submit_on(&mut self, lane: Lane, number: u64, request: Request) {
         let mut record = Vec::new();
-        assert!(
-            self.pair.next_completion(&mut record).unwrap(),
-            "no completion was written"
-        );
-        Completion::decode(&record).unwrap()
+        request.encode(RequestId(number), &mut record);
+        assert!(self.pair.submit_on(lane, &record).unwrap());
+    }
+
+    /// The next completion the pool wrote (strictly prioritizing `Lane::Hot` over `Lane::Cold`);
+    /// the pool's turns ran before it is read.
+    fn completion(&mut self) -> (RequestId, Completion) {
+        self.completion_with_lane().1
+    }
+
+    fn completion_with_lane(&mut self) -> (Lane, (RequestId, Completion)) {
+        let mut record = Vec::new();
+        let lane = self
+            .pair
+            .next_completion_prioritized(&mut record)
+            .unwrap()
+            .expect("no completion was written");
+        (lane, Completion::decode(&record).unwrap())
     }
 
     /// The question the pool asked the allocator, under request number 0.
@@ -299,7 +314,7 @@ fn image(pool: &crate::buffer_pool::BufferPool) -> Vec<u8> {
 /// that waited for its batch, and the clock of a tick no input followed.
 #[test]
 fn a_snapshot_and_its_log_reach_the_pool_at_the_boundary() {
-    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
     let mut engine = open(&mut hosted);
     engine.submit(
         1,
@@ -398,7 +413,7 @@ fn a_snapshot_and_its_log_reach_the_pool_at_the_boundary() {
 /// No boundary is placed on a pool no snapshot started a log of.
 #[test]
 fn a_log_closes_only_after_a_snapshot() {
-    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
     assert!(hosted.close_log(DEPLOYMENT).is_err());
     hosted.snapshot(DEPLOYMENT).unwrap();
     hosted.close_log(DEPLOYMENT).unwrap();
@@ -418,22 +433,19 @@ fn keys(count: usize, seed: u8) -> Vec<Key> {
         .collect()
 }
 
-/// A large maintenance request (`Request::Evict` exceeding `MAINTENANCE_BUDGET_PER_TURN`) spans
-/// multiple turns, keeps the polling loop busy (`busy == true`, `arm_queues() == false`,
-/// `is_quiet() == false`), and lets interleaved online requests (`Attach`, `Detach`) complete in
-/// O(1) on earlier turns before the maintenance sweep finishes.
+/// A cold-lane maintenance request (`Request::Evict`) spans multiple turns under a zero-slice
+/// budget (`step_maintenance(1)` per turn), keeps the polling loop busy (`busy == true`,
+/// `arm_queues() == false`, `is_quiet() == false`), lets interleaved `Lane::Hot` online requests
+/// (`Attach`, `Detach`) complete in O(1) on `Lane::Hot` ahead of maintenance, and delivers
+/// `Completion::Evicted` on `Lane::Cold`.
 #[test]
 fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
-    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
     let mut engine = open(&mut hosted);
 
-    // Submit a batch Evict requiring 3 budgeted maintenance slices, followed by an online Attach.
-    engine.submit(
-        1,
-        Request::Evict {
-            keys: keys(MAINTENANCE_BUDGET_PER_TURN * 2 + 17, 1),
-        },
-    );
+    // Submit a 3-key cold Evict (takes 3 single-entry turns under `Duration::ZERO`) alongside a
+    // hot Attach.
+    engine.submit(1, Request::Evict { keys: keys(3, 1) });
     engine.submit(
         2,
         Request::Attach {
@@ -442,23 +454,27 @@ fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
         },
     );
 
-    // Turn 1: online Attach finishes immediately; Evict advances one slice and yields.
+    // Turn 1: hot Attach completes immediately on `Lane::Hot`; cold Evict advances 1 key & yields.
     let (busy, _) = hosted.turn(DEPLOYMENT, 10);
     assert!(busy, "pending maintenance must keep polling thread awake");
     assert!(hosted.pool.has_pending_maintenance());
     assert!(!hosted.arm_queues());
     assert!(!hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
     assert_eq!(
-        engine.completion(),
-        (RequestId(2), Completion::Attached { slot: 1 })
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Attached { slot: 1 }))
     );
     let mut probe = Vec::new();
     assert!(
-        !engine.pair.next_completion(&mut probe).unwrap(),
+        engine
+            .pair
+            .next_completion_prioritized(&mut probe)
+            .unwrap()
+            .is_none(),
         "Evict must not finish in a single bounded slice"
     );
 
-    // Turn 2: a newly arriving online Detach still interleaves ahead of Evict's final slice.
+    // Turn 2: a newly arriving hot Detach still interleaves ahead of Evict's final slice.
     engine.submit(
         3,
         Request::Detach {
@@ -469,16 +485,22 @@ fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
     let (busy, _) = hosted.turn(DEPLOYMENT, 20);
     assert!(busy);
     assert!(hosted.pool.has_pending_maintenance());
-    assert_eq!(engine.completion(), (RequestId(3), Completion::Done));
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Done))
+    );
 
-    // Turn 3: final 17 keys complete Evict, quiesce maintenance, and emit Completion::Evicted.
+    // Turn 3: final key completes Evict, quiesces maintenance, and emits Evicted on `Lane::Cold`.
     let (busy, _) = hosted.turn(DEPLOYMENT, 30);
     assert!(!busy);
     assert!(!hosted.pool.has_pending_maintenance());
     assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
     assert_eq!(
-        engine.completion(),
-        (RequestId(1), Completion::Evicted { keys: Vec::new() })
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(1), Completion::Evicted { keys: Vec::new() })
+        )
     );
 }
 
@@ -487,37 +509,31 @@ fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
 /// maintenance executes synchronously so `log::replay` reaches the exact predecessor image.
 #[test]
 fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
-    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
     let mut engine = open(&mut hosted);
 
-    engine.submit(
-        1,
-        Request::Evict {
-            keys: keys(MAINTENANCE_BUDGET_PER_TURN + 32, 2),
-        },
-    );
+    engine.submit(1, Request::Evict { keys: keys(3, 2) });
     let (busy, _) = hosted.turn(DEPLOYMENT, 10);
     assert!(busy);
     assert!(hosted.pool.has_pending_maintenance());
 
-    // Snapshot drains the remaining slice before serializing and starting the switchover log.
+    // Snapshot drains the remaining slices before serializing and starting the switchover log.
     let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
     assert!(!hosted.pool.has_pending_maintenance());
     let (busy, _) = hosted.turn(DEPLOYMENT, 15);
     assert!(!busy);
     assert_eq!(
-        engine.completion(),
-        (RequestId(1), Completion::Evicted { keys: Vec::new() })
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(1), Completion::Evicted { keys: Vec::new() })
+        )
     );
 
-    // While the switchover log is recording, a large Evict executes synchronously so replay
-    // reproduces the exact same state and completion order.
-    engine.submit(
-        2,
-        Request::Evict {
-            keys: keys(MAINTENANCE_BUDGET_PER_TURN + 48, 3),
-        },
-    );
+    // While the switchover log is recording, a cold Evict and hot Attach both execute
+    // synchronously; strict hot-before-cold routing executes Attach on `Lane::Hot` before Evict
+    // on `Lane::Cold`, and `log::replay` reproduces the exact predecessor pool image.
+    engine.submit(2, Request::Evict { keys: keys(3, 3) });
     engine.submit(
         3,
         Request::Attach {
@@ -528,12 +544,15 @@ fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
     settle(&mut hosted, 25);
     assert!(!hosted.pool.has_pending_maintenance());
     assert_eq!(
-        engine.completion(),
-        (RequestId(2), Completion::Evicted { keys: Vec::new() })
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Attached { slot: 1 }))
     );
     assert_eq!(
-        engine.completion(),
-        (RequestId(3), Completion::Attached { slot: 1 })
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(2), Completion::Evicted { keys: Vec::new() })
+        )
     );
 
     let rest = hosted.close_log(DEPLOYMENT).unwrap();
@@ -545,11 +564,10 @@ fn snapshot_drains_pending_maintenance_and_keeps_log_replay_identical() {
     );
 }
 
-/// Closing a session with more cached blocks than `MAINTENANCE_BUDGET_PER_TURN` returns in one
-/// bounded slice, keeps the polling thread awake (`has_pending_maintenance()`, `!arm_queues()`,
-/// `!is_quiet()`), serves sibling sessions' online requests immediately on subsequent turns while
-/// hiding closed-region blocks, and runs synchronously under `watching() == true` so switchover
-/// log replay reproduces the exact predecessor image.
+/// Closing a session with cached blocks enqueues maintenance in O(1) (`budget = 0`), drains across
+/// turns under `Duration::ZERO`, serves sibling sessions' `Lane::Hot` online requests immediately
+/// on subsequent turns while hiding closed-region blocks, and runs synchronously under
+/// `watching() == true` so switchover log replay reproduces the exact predecessor image.
 #[test]
 fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_replay_identical() {
     let custom_layout = |epoch: u64, kv_name: &str, rows_name: &str, units: u32| -> Open {
@@ -644,8 +662,8 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
             while engine.pair.next_completion(&mut record).unwrap() {}
         };
 
-    let block_count = (MAINTENANCE_BUDGET_PER_TURN * 2 + 40) as u32;
-    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, None);
+    let block_count = 3u32;
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
     let (client1, mut engine1) = open_with(
         &mut hosted,
         &custom_layout(1, "kv-e1", "rows-e1", block_count),
@@ -654,8 +672,8 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
 
     let (_client2, mut engine2) = open_with(&mut hosted, &custom_layout(2, "kv-e2", "rows-e2", 16));
 
-    // Close session 1 while not watching: runs one bounded slice inline and leaves remainder in
-    // pending maintenance so polling thread stays awake and serves sibling session 2 immediately.
+    // Close session 1 while not watching: enqueues region drain in O(1) (`budget = 0`) so the
+    // polling thread stays awake and serves sibling session 2 immediately.
     let (closed, _) = hosted.close(DEPLOYMENT, client1);
     assert!(closed);
     assert!(hosted.pool.has_pending_maintenance());
@@ -688,7 +706,7 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
         },
     );
 
-    // Turn 1 serves all 3 online sibling requests immediately and advances one maintenance wave.
+    // Turn 1 serves all 3 hot online sibling requests immediately and advances 1 block of close.
     let (busy, _) = hosted.turn(DEPLOYMENT, 60);
     assert!(busy);
     assert!(hosted.pool.has_pending_maintenance());
@@ -707,16 +725,15 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
     }
     assert_eq!(engine2.completion(), (RequestId(3), Completion::Done));
 
-    // Final turn finishes draining the remaining 40 blocks cleanly.
-    let (busy, _) = hosted.turn(DEPLOYMENT, 70);
-    assert!(!busy);
+    // Subsequent turns finish draining the remaining blocks cleanly.
+    settle(&mut hosted, 70);
     assert!(!hosted.pool.has_pending_maintenance());
     assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
 
-    // Take a snapshot (enters `watching() == true`) and verify closing a >budget session executes
+    // Take a snapshot (enters `watching() == true`) and verify closing a session executes
     // synchronously so `log::replay` reproduces the exact predecessor pool image.
     let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
-    let watch_blocks = (MAINTENANCE_BUDGET_PER_TURN + 32) as u32;
+    let watch_blocks = 4u32;
     let (client3, mut engine3) = open_with(
         &mut hosted,
         &custom_layout(3, "kv-e3", "rows-e3", watch_blocks),
@@ -736,4 +753,123 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
         image(&pool) == image(&hosted.pool),
         "replayed pool after synchronous watching close differs from predecessor"
     );
+}
+
+/// Bulk cold maintenance submissions (`List`, `Evict`) on `Lane::Cold` never block `Lane::Hot`
+/// step requests: hot requests drain strictly before cold ones, `Lane::Cold` serves at most one
+/// request per turn, and completions route to their respective rings (`HotComp` vs `ColdComp`).
+#[test]
+fn dual_lane_isolates_cold_maintenance_from_hot_requests_and_completions() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(10), None);
+    let mut engine = open(&mut hosted);
+
+    // Enqueue 3 cold maintenance requests first, then 2 hot step requests.
+    engine.submit(1, Request::List);
+    engine.submit(2, Request::Evict { keys: keys(2, 9) });
+    engine.submit(3, Request::List);
+    engine.submit(
+        4,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        5,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+
+    // Turn 1: drains BOTH hot requests ahead of all 3 cold requests, plus takes at most 1 cold
+    // request (`List` #1).
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(4), Completion::Attached { slot: 1 }))
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(5), Completion::Done))
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(1), Completion::Listing { keys: Vec::new() })
+        )
+    );
+    let mut probe = Vec::new();
+    assert!(
+        engine
+            .pair
+            .next_completion_prioritized(&mut probe)
+            .unwrap()
+            .is_none(),
+        "only one cold request should be admitted per turn"
+    );
+
+    // Subsequent turns drain remaining cold requests #2 and #3 on `Lane::Cold`.
+    settle(&mut hosted, 20);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(2), Completion::Evicted { keys: Vec::new() })
+        )
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(3), Completion::Listing { keys: Vec::new() })
+        )
+    );
+
+    // Non-monotonic RequestId on `Lane::Cold` is refused on `Lane::Cold` (R1 per-lane check)
+    // without disturbing `Lane::Hot`.
+    engine.submit(2, Request::List);
+    settle(&mut hosted, 30);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (
+                RequestId(2),
+                Completion::Refused {
+                    cause: Cause::Request,
+                }
+            )
+        )
+    );
+}
+
+/// Host region block token counts are derived from each class's `Context::Appended { positions }`
+/// (never hardcoded to 64) and survive a handover `Boundary` / `take_over`.
+#[test]
+fn host_region_tokens_derive_from_class_context_and_survive_boundary() {
+    let mut open_spec = layout(VERSIONS.newest());
+    open_spec.classes[0].context = Some(Context::Appended { positions: 16 });
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(1), None);
+    let (_, _, _) = hosted.open(DEPLOYMENT, &open_spec).unwrap();
+    assert_eq!(hosted.host_region_tokens.get("host"), Some(&16));
+    assert_eq!(hosted.host_region_tokens.get("latents"), Some(&0));
+
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let mut descriptors = Vec::new();
+    let boundary = hosted.boundary(DEPLOYMENT, &mut descriptors).unwrap();
+    let restored = log::restore(&snapshot, LIMITS).unwrap();
+    let successor = Deployment::take_over(
+        DEPLOYMENT,
+        restored,
+        boundary,
+        &mut descriptors.into_iter(),
+        LIMITS,
+        Duration::from_millis(1),
+    )
+    .unwrap();
+    assert_eq!(successor.host_region_tokens.get("host"), Some(&16));
+    assert_eq!(successor.host_region_tokens.get("latents"), Some(&0));
 }

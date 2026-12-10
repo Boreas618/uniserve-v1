@@ -1152,7 +1152,7 @@ impl Driver {
                 } else {
                     8
                 };
-                Request::Resize {
+                Request::SetTarget {
                     arena: u32::from(region),
                     bytes: u64::from(units) * part,
                 }

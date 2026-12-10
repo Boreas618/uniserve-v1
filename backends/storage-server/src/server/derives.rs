@@ -25,7 +25,7 @@ use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
     Allocation, ErrorKind, Event, FabricHandle, Location, Priority, Region, Response, Role, Rounds,
-    STAGING_BYTES, Span, StorageRecord, TaskStatus, TensorRecord,
+    Span, StorageRecord, TaskStatus, TensorRecord,
 };
 use hlse_core::device_storage::{Derive, Done, Refusal, TensorId};
 
@@ -36,13 +36,15 @@ use crate::ClientId;
 /// Page alignment of each exposed range inside a peer's staging (`transfer::staging::ALIGNMENT`).
 const STAGING_ALIGNMENT: u64 = 4096;
 
-/// Derives the per-wave remote staging byte budget by dividing the peer staging cap
-/// ([`STAGING_BYTES`]) equally across `concurrent` simultaneous derivations/workers on this host,
-/// rounded down to [`STAGING_ALIGNMENT`].
-fn remote_wave_bytes(concurrent: usize) -> u64 {
+/// Derives the per-wave remote staging byte budget by dividing the configured `peer_staging_bytes`
+/// cap equally across `concurrent` simultaneous derivations/workers on this host, rounded down to
+/// [`STAGING_ALIGNMENT`]. Returns `None` when `peer_staging_bytes` is unset (no artificial wave
+/// cap; bounded only by host/device quota).
+fn remote_wave_bytes(peer_staging_bytes: Option<u64>, concurrent: usize) -> Option<u64> {
+    let cap = peer_staging_bytes?;
     let shares = u64::try_from(concurrent.max(1)).unwrap_or(u64::MAX);
-    let raw = STAGING_BYTES / shares;
-    (raw / STAGING_ALIGNMENT).max(1) * STAGING_ALIGNMENT
+    let raw = cap / shares;
+    Some((raw / STAGING_ALIGNMENT).max(1) * STAGING_ALIGNMENT)
 }
 
 /// The derivations under way.
@@ -493,8 +495,9 @@ impl Server {
             self.end_derive(tag, Some(failure));
             return;
         }
-        // Share the remote peer's `STAGING_BYTES` cap dynamically across all concurrent workers /
-        // active derivations on this host so no fixed topology assumption (e.g. TP4) is baked in.
+        // Share the configured `peer_staging_bytes` cap dynamically across all concurrent workers /
+        // active derivations on this host; when unset, submit all spans in one wave bounded only
+        // by host/device quota.
         let deployment_workers = self
             .connections
             .clients
@@ -507,14 +510,17 @@ impl Server {
             })
             .count();
         let concurrent = self.derives.active.len().max(deployment_workers).max(1);
-        let wave_bytes = remote_wave_bytes(concurrent);
+        let wave_bytes = remote_wave_bytes(self.settings.server.peer_staging_bytes, concurrent);
         let Some(deriving) = self.derives.active.get_mut(&tag) else {
             return;
         };
         deriving.allocated = Some(std::time::Instant::now());
-        // The spans split into waves that each expose a bounded range of another host's tensors.
+        // Split remote spans into waves only when an explicit `peer_staging_bytes` cap is set.
         let spans = deriving.waves.pop_front().unwrap_or_default();
-        deriving.waves = VecDeque::from(remote_waves(&spans, wave_bytes));
+        deriving.waves = match wave_bytes {
+            Some(limit) => VecDeque::from(remote_waves(&spans, limit)),
+            None => VecDeque::from([spans]),
+        };
         let (waves, bytes) = (
             deriving.waves.len(),
             deriving.observed.values().sum::<u64>(),
@@ -974,10 +980,12 @@ mod tests {
 
     #[test]
     fn local_and_small_remote_spans_stay_in_one_wave() {
-        let wave_bytes = remote_wave_bytes(4);
-        assert_eq!(wave_bytes, STAGING_BYTES / 4);
-        assert_eq!(remote_wave_bytes(1), STAGING_BYTES);
-        assert_eq!(remote_wave_bytes(8), STAGING_BYTES / 8);
+        const CAP: u64 = 128 << 20;
+        assert_eq!(remote_wave_bytes(None, 4), None);
+        let wave_bytes = remote_wave_bytes(Some(CAP), 4).unwrap();
+        assert_eq!(wave_bytes, CAP / 4);
+        assert_eq!(remote_wave_bytes(Some(CAP), 1), Some(CAP));
+        assert_eq!(remote_wave_bytes(Some(CAP), 8), Some(CAP / 8));
 
         let local = Span {
             source: local_region(),

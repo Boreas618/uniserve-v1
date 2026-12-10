@@ -5,11 +5,19 @@ use std::io;
 use std::net::TcpListener;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use ::storage::protocol::{ErrorKind, Scope};
 use service::{Endpoint, Endpoints, State};
+
+/// Readiness state waited on by [`Control::wait_transfer_ready`].
+#[derive(Default)]
+struct TransferReadyState {
+    ready: bool,
+    stopped: bool,
+}
 
 /// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
 /// read the ask: to stop, to switch the server over to a successor process, or, in a successor,
@@ -28,6 +36,9 @@ pub struct Control {
     /// Whether the server completed switchover and released everything: set before the outcome
     /// is sent so the owner observes it immediately.
     switched: AtomicBool,
+    /// Event-driven notification signaled once the connected Transfer Server reports at least one
+    /// GPU context (`Request::Measured`), or when the server stops/exits before that happens.
+    transfer_ready: (Mutex<TransferReadyState>, Condvar),
 }
 
 impl Control {
@@ -48,6 +59,7 @@ impl Control {
             switchover: Mutex::new(None),
             rebind: Mutex::new(None),
             switched: AtomicBool::new(false),
+            transfer_ready: (Mutex::new(TransferReadyState::default()), Condvar::new()),
         })
     }
 
@@ -87,9 +99,54 @@ impl Control {
         self.switched.load(Ordering::Acquire)
     }
 
+    /// Updates whether the connected Transfer Server has reported non-empty GPU contexts, waking
+    /// every thread blocked in [`Self::wait_transfer_ready`] on transition to `true`.
+    pub(crate) fn set_transfer_ready(&self, ready: bool) {
+        let (lock, cv) = &self.transfer_ready;
+        let mut state = service::lock(lock);
+        let became_ready = !state.ready && ready;
+        state.ready = ready;
+        drop(state);
+        if became_ready {
+            cv.notify_all();
+        }
+    }
+
+    /// Marks the server loop as stopped so any thread blocked in [`Self::wait_transfer_ready`]
+    /// returns immediately without waiting for its timeout.
+    pub(crate) fn note_stopped(&self) {
+        let (lock, cv) = &self.transfer_ready;
+        service::lock(lock).stopped = true;
+        cv.notify_all();
+    }
+
+    /// Whether the connected Transfer Server has already reported at least one GPU context.
+    pub fn is_transfer_ready(&self) -> bool {
+        service::lock(&self.transfer_ready.0).ready
+    }
+
+    /// Blocks without polling until the server's Transfer Server has connected and reported at
+    /// least one GPU context (`Request::Measured`), or returns `false` if the server stopped or
+    /// `timeout` elapsed first.
+    pub fn wait_transfer_ready(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &self.transfer_ready;
+        let mut state = service::lock(lock);
+        while !state.ready && !state.stopped {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, _) = service::wait_timeout(cv, state, remaining);
+            state = next;
+        }
+        state.ready
+    }
+
     /// Asks the server to stop.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        self.note_stopped();
         self.notify();
     }
 
