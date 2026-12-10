@@ -3,7 +3,7 @@
 //!
 //! When a peer process or incoming epoch hits a whole-GPU or deployment-quota limit, the Storage
 //! Server emits `Event::Reclaim { gpu, bytes }` on the serving head's connection without blocking
-//! the server's main loop. [`ReclaimWatch`] delivers each event to `MainProcess`, which dispatches
+//! the server's main loop. [`ReclaimWatch`] delivers each event to `EpochLoop`, which dispatches
 //! [`reclaim_queued_gpu`]:
 //!
 //! 1. **Immediate unpinned harvest**: returns peer-borrowed dual-arena handles, releases already
@@ -24,7 +24,7 @@ mod peer_return;
 mod state;
 mod watch;
 
-pub(crate) use state::SwitchHostState;
+pub(crate) use state::ReclaimState;
 pub(crate) use watch::{ReclaimSignal, ReclaimWatch};
 
 use std::collections::BTreeSet;
@@ -53,7 +53,7 @@ pub(crate) fn reclaim_queued_gpu(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<SwitchHostState>,
+    switch_host: &Mutex<ReclaimState>,
     config: &EngineConfig,
     gpu: [u8; 16],
 ) -> Result<()> {
@@ -78,7 +78,7 @@ pub(crate) fn lift_reclaim(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<SwitchHostState>,
+    switch_host: &Mutex<ReclaimState>,
     gpu: [u8; 16],
     lift_gen: u64,
 ) -> Result<()> {
@@ -130,36 +130,12 @@ pub(crate) fn lift_reclaim(
     Ok(())
 }
 
-/// Retired dynamic temporary switch-host adoption (no-op stub retained across Wave 1 for
-/// sibling-owned control/job modules; removed once Wave 1 merges).
-pub(crate) fn adopt_existing_switch_host(
-    _schedulers: &[Sender<Message>],
-    _head: &StorageClient,
-    _binding: &WeightBinding,
-    _switch_host: &Mutex<SwitchHostState>,
-    _config: &EngineConfig,
-) -> Result<u32> {
-    Ok(0)
-}
-
-/// Retired dynamic temporary switch-host detachment (no-op stub retained across Wave 1 for
-/// sibling-owned control/job modules; removed once Wave 1 merges).
-pub(crate) fn detach_switch_host(
-    _schedulers: &[Sender<Message>],
-    _head: &StorageClient,
-    _binding: &WeightBinding,
-    _switch_host: &Mutex<SwitchHostState>,
-    _force: bool,
-) -> Result<()> {
-    Ok(())
-}
-
 /// Parameters shared by every region-tail withdrawal/release inside one reclaim run.
 pub(super) struct ReleaseContext<'a> {
     pub(super) schedulers: &'a [Sender<Message>],
     pub(super) head: &'a StorageClient,
     pub(super) binding: &'a WeightBinding,
-    pub(super) switch_host: &'a Mutex<SwitchHostState>,
+    pub(super) switch_host: &'a Mutex<ReclaimState>,
     pub(super) gpu: [u8; 16],
     pub(super) start_lift_epoch: u64,
     pub(super) active_group: Option<u64>,
@@ -181,7 +157,7 @@ impl ReleaseContext<'_> {
 
     /// Sends a non-preempting `Message::Bound` to `inbox` and blocks via
     /// `crossbeam_channel::select!` on both the scheduler reply and the event-driven cancellation
-    /// channel registered in [`SwitchHostState`], sending `Message::LiftBound` immediately if
+    /// channel registered in [`ReclaimState`], sending `Message::LiftBound` immediately if
     /// cancelled.
     pub(super) fn ask_bound(
         &self,
@@ -206,7 +182,7 @@ impl ReleaseContext<'_> {
 pub(super) fn ask_bound_with_state(
     inbox: &Sender<Message>,
     (scheduler, region, kept, deadline): (usize, u8, u32, Option<Instant>),
-    switch_host: &Mutex<SwitchHostState>,
+    switch_host: &Mutex<ReclaimState>,
     (gpu, start_lift_epoch): ([u8; 16], u64),
 ) -> Result<Option<Bounded>> {
     ask_bound_event_driven(
@@ -220,7 +196,7 @@ pub(super) fn ask_bound_with_state(
 fn ask_bound_event_driven(
     inbox: &Sender<Message>,
     (scheduler, region, kept, deadline): (usize, u8, u32, Option<Instant>),
-    switch_host: &Mutex<SwitchHostState>,
+    switch_host: &Mutex<ReclaimState>,
     (gpu, start_lift_epoch, active_group): ([u8; 16], u64, Option<u64>),
 ) -> Result<Option<Bounded>> {
     let Some((waiter_id, cancel_rx)) =
@@ -362,7 +338,7 @@ pub(crate) fn reclaim_gpu(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<SwitchHostState>,
+    switch_host: &Mutex<ReclaimState>,
     config: &EngineConfig,
     gpu: [u8; 16],
     bytes: u64,
@@ -383,7 +359,7 @@ pub(super) fn reclaim_gpu_with_deadline(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<SwitchHostState>,
+    switch_host: &Mutex<ReclaimState>,
     gpu: [u8; 16],
     bytes: u64,
     wait: Option<Duration>,
@@ -403,7 +379,7 @@ fn reclaim_gpu_inner(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<SwitchHostState>,
+    switch_host: &Mutex<ReclaimState>,
     (gpu, mut bytes, start_lift_epoch): ([u8; 16], u64, u64),
     (wait, coalesce_shared_regions): (Option<Duration>, bool),
 ) -> Result<()> {
@@ -554,7 +530,7 @@ fn reclaim_claimed_regions(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
-    switch_host: &Mutex<SwitchHostState>,
+    switch_host: &Mutex<ReclaimState>,
     (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
     wait: Option<Duration>,
     matching_regions: Vec<MatchingRegion>,
@@ -1212,10 +1188,10 @@ fn reclaim_claimed_regions(
             }
         }
 
-        /// RAII guard unregistering a Stage-2 `SwitchHostState::cancel_waiters` entry on every
+        /// RAII guard unregistering a Stage-2 `ReclaimState::cancel_waiters` entry on every
         /// exit path, including `?` errors and disconnected scheduler channels.
         struct CancelRegistration<'a> {
-            switch_host: &'a Mutex<SwitchHostState>,
+            switch_host: &'a Mutex<ReclaimState>,
             waiter_id: u64,
         }
 

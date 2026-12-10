@@ -33,7 +33,7 @@ impl KvStorage {
 
     /// Authoritative [`hlse_core::dual_pool::DualPool`] layout snapshot for `region`, or `None`
     /// outside `"always"` dual-arena mode.
-    pub(crate) fn dual_reclaim_info(&self, region: u8) -> Option<info::DualReclaimInfo> {
+    pub(crate) fn dual_layout(&self, region: u8) -> Option<info::DualLayout> {
         let regions = self.regions.as_ref()?;
         let arena_ro = regions.arena_ro?;
         let (subregion, peer_region) = if region == regions.arena {
@@ -43,7 +43,7 @@ impl KvStorage {
         } else {
             return None;
         };
-        self.arena.dual_reclaim_info(subregion, peer_region)
+        self.arena.dual_layout(subregion, peer_region)
     }
 
     /// Phase 1 (non-blocking) of a two-phase dual-arena park driven by [`hlse_core::DualPool`].

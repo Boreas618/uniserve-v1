@@ -344,7 +344,7 @@ fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
     let node = Node::start();
     let gpu = [0x42_u8; 16];
     let config = testkit::serving::launch().engine_config;
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
 
     // Initially the KV region has 4 segments (64 units of 4096 bytes each).
     assert_eq!(node.segments_seen(2).len(), 4);
@@ -569,7 +569,7 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
         pair
     });
 
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     let started = Instant::now();
     super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
@@ -785,7 +785,7 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
         pair
     });
 
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     let started = Instant::now();
     super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
@@ -847,7 +847,7 @@ fn lift_reclaim_reissues_region_resizes_for_mapped_shared_kv() {
         }
     });
 
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     let lift_gen = lock(&switch_host).clear_pending(gpu);
     super::reclaim::lift_reclaim(
         std::slice::from_ref(&tx),
@@ -962,7 +962,7 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
     .expect("peer reclaim watch");
 
     // On the scheduler node, attach `remote.on_reclaim` with a `Weak` handle into a
-    // `WeightBinding` holding `remote` (matching production `MainProcess::install`), so closing
+    // `WeightBinding` holding `remote` (matching production `EpochLoop::install`), so closing
     // `remote` leaves zero reference cycle and `Arc::into_inner(binding)` succeeds cleanly.
     let binding = Arc::new(WeightBinding::new(
         Vec::new(),
@@ -1097,7 +1097,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
     };
     use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::storage::pool::info::DualReclaimInfo;
+    use crate::storage::pool::info::DualLayout;
 
     let server = StorageServer::start();
     let client = head(&server, 1);
@@ -1205,7 +1205,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                                 (p.free_held() as u32) * SEGMENT_UNITS,
                                 SEGMENT_UNITS,
                             ))),
-                            DataOperation::DualReclaimInfo { region, .. } => {
+                            DataOperation::DualLayout { region, .. } => {
                                 let (sub, peer_sub, peer_region, mapped, peer_mapped) =
                                     if *region == ro_num {
                                         (
@@ -1224,7 +1224,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
                                             p.ro_held() as u32,
                                         )
                                     };
-                                OperatedReply::DualReclaim(Some(DualReclaimInfo {
+                                OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
@@ -1420,7 +1420,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
         pair
     });
 
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
 
     // Reclaim #1 (1 segment = 16 units): must return `kv_rw`'s 2 borrowed RO handles via
     // `Bound(kv_rw)` + `ParkDualSegments(kv_rw, 2)`, then release 1 parked handle (segment 3) with
@@ -1539,7 +1539,7 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
 
 /// Regression test (Defect U, engine side): an engine whose KV region ranks live exclusively on
 /// `gpu_owned` must ignore an `Event::Reclaim` for foreign `gpu_foreign` without touching
-/// `SwitchHostState::active_gpus` or reporting `exhausted = true` to the Storage Server, while
+/// `ReclaimState::active_gpus` or reporting `exhausted = true` to the Storage Server, while
 /// still reporting `exhausted = true` for `gpu_owned` when no releasable segments past segment 0
 /// remain.
 #[test]
@@ -1691,7 +1691,7 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
         Target::of(&config, BTreeMap::new()),
         vec![(vec![GROUP], Arc::clone(&remote))],
     );
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
 
     // Queue an epoch-2 admission on `gpu_foreign` so any erroneous `reclaimed(gpu_foreign, true)`
     // would be observable both via `active_gpus` and via `target_foreign` failing.
@@ -1843,7 +1843,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
     };
     use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::storage::pool::info::DualReclaimInfo;
+    use crate::storage::pool::info::DualLayout;
 
     let server = StorageServer::start();
     let client = head(&server, 1);
@@ -1963,7 +1963,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                                     },
                                 )])
                             }
-                            DataOperation::DualReclaimInfo { region, .. } => {
+                            DataOperation::DualLayout { region, .. } => {
                                 let (sub, peer_sub, peer_region, mapped, peer_mapped) =
                                     if *region == ro_num {
                                         (
@@ -1982,7 +1982,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
                                             p.ro_held() as u32,
                                         )
                                     };
-                                OperatedReply::DualReclaim(Some(DualReclaimInfo {
+                                OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
@@ -2068,7 +2068,7 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
         }
     });
 
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     let started = Instant::now();
     super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
@@ -2136,7 +2136,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
     };
     use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::storage::pool::info::DualReclaimInfo;
+    use crate::storage::pool::info::DualLayout;
 
     let server = StorageServer::start();
     let client = head(&server, 1);
@@ -2255,7 +2255,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                                 (p.free_held() as u32) * SEGMENT_UNITS,
                                 SEGMENT_UNITS,
                             ))),
-                            DataOperation::DualReclaimInfo { region, .. } => {
+                            DataOperation::DualLayout { region, .. } => {
                                 let (sub, peer_sub, peer_region, mapped, peer_mapped) =
                                     if *region == ro_num {
                                         (
@@ -2274,7 +2274,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
                                             p.ro_held() as u32,
                                         )
                                     };
-                                OperatedReply::DualReclaim(Some(DualReclaimInfo {
+                                OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
@@ -2523,7 +2523,7 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
         pair
     });
 
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,
@@ -2631,7 +2631,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
         DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
     };
     use crate::executor::peers::{Liveness, Remote, accept, register};
-    use crate::storage::pool::info::DualReclaimInfo;
+    use crate::storage::pool::info::DualLayout;
 
     let server = StorageServer::start();
     let client = head(&server, 1);
@@ -2733,7 +2733,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                                     },
                                 )])
                             }
-                            DataOperation::DualReclaimInfo { region, .. } => {
+                            DataOperation::DualLayout { region, .. } => {
                                 let (sub, peer_sub, peer_region, mapped, peer_mapped) =
                                     if *region == ro_num {
                                         (
@@ -2752,7 +2752,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
                                             p.ro_held() as u32,
                                         )
                                     };
-                                OperatedReply::DualReclaim(Some(DualReclaimInfo {
+                                OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
@@ -2980,7 +2980,7 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
         pair
     });
 
-    let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
+    let switch_host = Mutex::new(super::reclaim::ReclaimState::default());
     super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,

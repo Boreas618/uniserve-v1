@@ -81,13 +81,13 @@ pub(super) fn load_golden_modules(
     // Compile and host-stage all missing cubins/native libraries once on CPU (coalesced across
     // ranks by `StageCache`) before loading onto devices.
     compiler
-        .prepare_load(devices[0], &all_keys)
+        .prepare_load(devices[0], &all_keys, None)
         .context("staging the sanitizer ranks' golden kernels on host")?;
 
     let mut gpu_loads = 0_usize;
     for ((rank, &device), keys) in loaded.iter_mut().zip(&devices).zip(&per_rank_keys) {
         let prepared = compiler
-            .prepare_load(device, keys)
+            .prepare_load(device, keys, None)
             .with_context(|| format!("preparing sanitizer golden modules on {device}"))?;
         if prepared.needs_load() {
             gpu_loads += keys.len();
@@ -146,7 +146,7 @@ pub(super) fn preload_open_key_modules(
     if module_keys.is_empty() {
         return;
     }
-    if let Err(error) = compiler.prepare_load(devices[0], &module_keys) {
+    if let Err(error) = compiler.prepare_load(devices[0], &module_keys, None) {
         tracing::info!(
             %error,
             "sanitizer open-key host staging fell back to rank-local loading"
@@ -157,7 +157,7 @@ pub(super) fn preload_open_key_modules(
     let mut loaded_count = 0_usize;
     let mut hit_oom = false;
     for &device in devices {
-        let Ok(prepared) = compiler.prepare_load(device, &module_keys) else {
+        let Ok(prepared) = compiler.prepare_load(device, &module_keys, None) else {
             break;
         };
         if !prepared.needs_load() {
@@ -206,7 +206,7 @@ pub(super) fn compile_and_load(
         return Ok(Vec::new());
     }
     let prepared = compiler
-        .prepare_load(device, missing)
+        .prepare_load(device, missing, None)
         .map_err(|error| Failure::clean(format!("compiling candidate kernels: {error:#}")))?;
     compiler
         .finish_load(prepared)

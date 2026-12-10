@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::{Result, bail};
 use proto::request::{ArtifactMedia, RequestId, wire};
 
-use super::control::MainProcess;
+use super::control::EpochLoop;
 use super::control::jobs::{FnJob, Lane, OperatedJob};
 
 /// The daemon's answer to an ask a request's handler made while it handles the request.
@@ -651,7 +651,7 @@ fn format_video(
     )))
 }
 
-impl MainProcess {
+impl EpochLoop {
     /// `HandleBytes`: runs raw connection bytes from the daemon's shared-memory buffer through
     /// the engine-hosted wasm `Handler` (`hlse-builtins` + optional deployment module), lowers
     /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,

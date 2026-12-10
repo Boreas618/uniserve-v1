@@ -41,7 +41,7 @@ pub(crate) fn grow_round(
     // region"` overlap while another session drains or shrinks never freezes `BufferPool::mapped`
     // for the rest of the engine's lifetime.
     blocked_grants.clear();
-    let step_mapped = binding.grow_step_pages(false)? as usize;
+    let step_mapped = binding.grow_step_pages()? as usize;
     sync_dual_rw_demand(schedulers, head, binding)?;
     let created = create_fitting_with_blocked(head, binding, None, Some(round), blocked_grants)?;
     if created > 0 {
@@ -540,7 +540,7 @@ pub(crate) fn settle_warm(
         .context("importing deferred shared predecessor KV segments")?;
     sync_mapped_tables(head, binding)?;
     binding
-        .grow_step_pages(true)
+        .grow_step_pages()
         .context("expanding chunked VMM step pages for warm serving")?;
     create_fitting(head, binding, arena, None)?;
     if arena.is_none() {

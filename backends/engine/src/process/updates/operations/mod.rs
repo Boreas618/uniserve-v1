@@ -229,7 +229,7 @@ pub(crate) fn shrink_for_limits(
             .get(scheduler)
             .ok_or_else(|| stopped(scheduler))?;
 
-        let mut dual_info = binding.dual_reclaim_info(&groups, number)?;
+        let mut dual_info = binding.dual_layout(&groups, number)?;
         if let Some(info) = dual_info
             && info.peer_borrowed > 0
             && info.seg_units > 0
@@ -275,7 +275,7 @@ pub(crate) fn shrink_for_limits(
                         binding.park_dual_segments(&groups, info.peer_region, park_count)?;
                     }
                     binding.place_peers(head, Some(&groups))?;
-                    dual_info = binding.dual_reclaim_info(&groups, number)?;
+                    dual_info = binding.dual_layout(&groups, number)?;
                 }
                 Some(Bounded::Held {
                     units,
@@ -455,7 +455,7 @@ pub(crate) fn on_ranks(
     // Every process runs the operation at once, the peers' share on a thread of its own while
     // this process's ranks run theirs: an operation that lasts, as an expert redistribution's
     // copies do, takes as long as its slowest process.
-    let slot_ctx = crate::process::control::host::SlotContext::current();
+    let slot_ctx = crate::process::control::host::EpochContext::current();
     let (here, peers) = std::thread::scope(|scope| {
         let peers = slot_ctx.spawn_scoped(scope, || binding.on_peers(operation));
         (here(binding, operation), peers.join())
@@ -588,7 +588,7 @@ fn operate(
         }
         // A peer runs the operation on its own ranks alone: the scheduler node asks every peer.
         // The scheduler node's step values become this peer's snapshot, which its control
-        // thread takes at its next turn (`MainProcess::retune`).
+        // thread takes at its next turn (`EpochLoop::retune`).
         Operation::Rank(RankOperation::Tune(values)) => {
             nvtx_ranges.store(values.nvtx_ranges, std::sync::atomic::Ordering::Release);
             kernel_records.set(values.kernel_records.as_deref());
@@ -608,13 +608,6 @@ fn operate(
                 probing.serve(&builtins, package.as_ref());
             }
             OperatedReply::Rank(RankReports::None)
-        }
-        // Dynamic temporary switch-time host attachment/detachment has been retired; variants
-        // remain in `executor/messages.rs` until Wave 1 merges.
-        Operation::AttachHost { .. } => OperatedReply::Unit,
-        Operation::DetachHost { .. } => {
-            binding.clear_retired_temporary_host_bridge();
-            OperatedReply::Unit
         }
         Operation::ReclaimGpuInfo { gpu } => {
             OperatedReply::ReclaimGpuInfo(hosts.reclaim_gpu_info(gpu))

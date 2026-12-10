@@ -1,6 +1,6 @@
 //! A node's main process for one epoch, organized into five subdomains:
 //!
-//! - [`control`]: event loop (`MainProcess`), typed background job lanes, lifecycle rules, daemon
+//! - [`control`]: event loop (`EpochLoop`), typed background job lanes, lifecycle rules, daemon
 //!   connections, and reports/metrics.
 //! - [`ingress`]: request streams, wasm protocol handlers, replica routing, outbound egress relay,
 //!   and chat/video formatting.
@@ -19,7 +19,7 @@ pub(crate) mod updates;
 
 pub use control::daemon::connect;
 pub(crate) use control::state_shared_memory;
-pub use control::{Failed, Start, run, run_host, serve};
+pub use control::{Failed, Start, run, serve};
 pub(crate) use sanitizer::run_sanitizer_worker;
 pub use topology::describe::describe;
 pub use topology::start::Engine;

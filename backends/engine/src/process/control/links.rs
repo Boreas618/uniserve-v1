@@ -1,5 +1,5 @@
 //! Daemon connection transport, front windowing, egress relay, pending handler fetches, and reader
-//! thread lifecycle owned by [`MainProcess`](super::MainProcess).
+//! thread lifecycle owned by [`EpochLoop`](super::EpochLoop).
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;

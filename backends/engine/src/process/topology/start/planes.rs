@@ -43,9 +43,6 @@ pub(crate) struct SchedulerThread {
     pub(crate) outputs: Receiver<Output>,
     /// The thread the scheduler runs on until it stops.
     pub(crate) thread: JoinHandle<()>,
-    /// Whether the scheduler holds no request, as its last `Output::Idle` stated: a new
-    /// scheduler holds none.
-    pub(crate) idle: bool,
 }
 
 /// Scheduler threads, generation bounds, live tuning snapshot, and serving numerics.
@@ -74,18 +71,6 @@ impl SchedulerPlane {
             .iter()
             .map(|scheduler| scheduler.inbox.clone())
             .collect()
-    }
-
-    /// Whether every scheduler holds no request (none waiting or running).
-    pub(crate) fn all_idle(&self) -> bool {
-        self.threads.iter().all(|scheduler| scheduler.idle)
-    }
-
-    /// Records the latest `Output::Idle` state for scheduler `index`.
-    pub(crate) fn set_idle(&mut self, index: usize, idle: bool) {
-        if let Some(thread) = self.threads.get_mut(index) {
-            thread.idle = idle;
-        }
     }
 
     /// Populates `buf` with each scheduler's output receiver in order, reusing `buf`'s allocation.

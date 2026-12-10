@@ -445,7 +445,7 @@ fn device_accounting_pairs_window_owner_across_slot_registration() {
     slot2.charge(device, 1 << 30).unwrap();
 }
 
-/// Retiring an earlier co-resident `EpochSlot` must zero `StorageTag::Process` on its
+/// Retiring an earlier co-resident epoch must zero `StorageTag::Process` on its
 /// dedicated window connection (not just its main rank connection) so `DisconnectProc` leaves
 /// `0` `lost` bytes, and syncing the surviving slot must keep `StorageTag::Process` exclusively
 /// on the surviving window connection so subsequent `WindowEnd` reductions actually lower the
@@ -545,8 +545,8 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
     let w = platform::private::MeasuredWindow::enter(device, StorageTag::Process, 6 << 30).unwrap();
     w.settle_total(6 << 30).unwrap();
 
-    // Drop epoch 1's SlotAccountingGuard while epoch 2 survives.
-    drop(SlotAccountingGuard::serving(Arc::clone(&hub), 1));
+    // Drop epoch 1's AccountingGuard while epoch 2 survives.
+    drop(AccountingGuard::serving(Arc::clone(&hub), 1));
     drop(slot1);
 
     // Verify epoch 1 left ZERO bytes (no leaked Process/Private in `lost`), even before
@@ -595,11 +595,11 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
     );
 
     // Clean up the final slot on `device`.
-    drop(SlotAccountingGuard::serving(hub, 2));
+    drop(AccountingGuard::serving(hub, 2));
     drop(slot2);
 }
 
-/// Co-resident epoch slots sharing one `EngineHost` OS PID on the same GPU must transfer
+/// Co-resident epoch slots sharing one `hlse engine` host OS PID on the same GPU must transfer
 /// `StorageTag::Process` and `StorageTag::Private` ownership cleanly on registration and
 /// retirement without ever double- or triple-counting the same process's HBM in Storage Server.
 #[test]

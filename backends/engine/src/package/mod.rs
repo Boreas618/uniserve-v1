@@ -313,7 +313,7 @@ enum CheckpointSlot {
 /// Ownership-driven single-flight checkpoint deduplication table.
 ///
 /// Holds only [`Weak`] references to opened [`weights::Checkpoint`] handles (strong ownership
-/// lives in active epochs' [`crate::process::control::host::SlotContext`]): concurrent opens
+/// lives in active epochs' [`crate::process::control::host::EpochContext`]): concurrent opens
 /// share one mmap/header parse, co-resident epochs reuse live shards, and shard handles release
 /// automatically as soon as the last active owner drops — with zero FD caps or `/proc/self/fd`
 /// polling.
@@ -493,7 +493,7 @@ pub(crate) fn open_checkpoint(
     let key = CheckpointCacheKey::of(root, base, drafter);
     let cached =
         checkpoint_registry().resolve(key, || open_checkpoint_uncached(root, base, drafter))?;
-    crate::process::control::host::SlotContext::retain_checkpoint(&cached);
+    crate::process::control::host::EpochContext::retain_checkpoint(&cached);
     cached.fresh().ok_or_else(|| weights::Error::Checkpoint {
         path: root.to_path_buf(),
         problem: "cached checkpoint cannot produce an unadapted view".to_owned(),
@@ -1911,7 +1911,7 @@ mod tests {
             .unwrap();
 
         let key = super::CheckpointCacheKey::of(dir.path(), None, None);
-        let scope = crate::process::control::host::SlotContext::default().with_checkpoint_scope();
+        let scope = crate::process::control::host::EpochContext::default().with_checkpoint_scope();
         {
             let _entered = scope.enter();
             let first = open_checkpoint(dir.path(), None, None).unwrap();
@@ -1922,7 +1922,7 @@ mod tests {
             // Still retained by the active epoch scope while the epoch lives.
             assert!(super::checkpoint_registry().contains_live(&key));
         }
-        // Dropping the epoch's `SlotContext` drops its retained checkpoint handles, allowing the
+        // Dropping the epoch's `EpochContext` drops its retained checkpoint handles, allowing the
         // weak registry entry to reclaim its mmaps and file descriptors automatically.
         drop(scope);
         assert!(!super::checkpoint_registry().contains_live(&key));

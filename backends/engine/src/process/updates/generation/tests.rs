@@ -495,7 +495,7 @@ fn generation_scoped_threads_inherit_non_meta_source_scope() {
     }
 
     // Named scoped helper threads (`rank-profile-*`) inherit the same slot scope too.
-    let slot_ctx = crate::process::control::host::SlotContext::current();
+    let slot_ctx = crate::process::control::host::EpochContext::current();
     let named_build = std::thread::scope(|s| {
         slot_ctx
             .spawn_scoped_named(s, "gen-scope-test".to_owned(), || {

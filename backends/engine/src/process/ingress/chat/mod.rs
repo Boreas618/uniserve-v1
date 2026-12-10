@@ -46,7 +46,7 @@ const FALLBACK_MAX_MODEL_LEN: u32 = 4096;
 /// Monotonic counter used for request seeds and OpenAI tool-call identifiers (`call_...`).
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// Checkpoint-bound chat preprocessor and output decoder cached on `MainProcess`.
+/// Checkpoint-bound chat preprocessor and output decoder cached on `EpochLoop`.
 pub(in crate::process) struct ChatEngine {
     tokenizer: Option<LoadedTokenizer>,
     tokenizer_error: Option<String>,

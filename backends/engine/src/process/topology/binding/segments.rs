@@ -4,7 +4,7 @@ use super::*;
 use crate::process::topology::ranks::Place;
 use crate::storage::capacity::CapacityPlanner;
 use crate::storage::client::unit_runs;
-use crate::storage::pool::info::{DualReclaimInfo, SegmentReach};
+use crate::storage::pool::info::{DualLayout, SegmentReach};
 
 impl WeightBinding {
     /// The ranks' side of a release from segment `first` on (module documentation): every rank
@@ -104,9 +104,7 @@ impl WeightBinding {
                 // `free_slots` before the peer detaches (`NoBorrowedPeerDetach`).
                 if region.is_none() && released.len() > 1 {
                     released.sort_by_key(|&r| {
-                        cache
-                            .dual_reclaim_info(r)
-                            .map_or(0, |info| info.peer_borrowed)
+                        cache.dual_layout(r).map_or(0, |info| info.peer_borrowed)
                     });
                 }
 
@@ -147,7 +145,7 @@ impl WeightBinding {
         // the Storage Server in parallel across ranks under relaxed capture mode so concurrent
         // graph capture on worker threads is unaffected.
         let mut failure = None;
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = pending
                 .into_iter()
@@ -399,7 +397,7 @@ impl WeightBinding {
         // Phase 1: run Storage Server allocation and CUDA VMM mapping across all ranks without
         // committing `DualPool` state yet, so a mid-round `Quota` deferral on any rank can
         // atomically roll back every peer rank without introducing cross-rank ownership skew.
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = selected
                 .into_iter()
@@ -559,7 +557,7 @@ impl WeightBinding {
 
         let mut tables = Vec::with_capacity(selected.len());
         let mut failure = None;
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = selected
                 .into_iter()
@@ -919,19 +917,6 @@ impl WeightBinding {
         Ok(tables)
     }
 
-    /// Wave-1 compile bridge touching retired temporary-host fields/methods in forbidden
-    /// `binding/mod.rs` and `worker/mod.rs`; deleted together with `binding/mod.rs::ArenaState`,
-    /// `worker/mod.rs::Worker::{attach_host_regions, detach_host_regions}`, and
-    /// `DataOperation::{AttachHost, DetachHost}` once Wave 1 merges.
-    pub(crate) fn clear_retired_temporary_host_bridge(&self) {
-        let _ = &self.arenas.host_parts;
-        self.arenas.retain_on_failed_detach(Vec::new());
-        let _ = (
-            crate::worker::Worker::attach_host_regions,
-            crate::worker::Worker::detach_host_regions,
-        );
-    }
-
     /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across every
     /// rank of `groups` (here and on peers), or `None` outside `"always"` dual-arena mode.
     pub(crate) fn dual_pool_units(
@@ -1191,30 +1176,22 @@ impl WeightBinding {
 
     /// Authoritative dual-arena ownership/mapping snapshot for `region` across every rank of
     /// `groups` (here and on peers), or `None` outside `"always"` dual-arena mode.
-    pub(crate) fn dual_reclaim_info(
-        &self,
-        groups: &[GroupId],
-        region: u8,
-    ) -> Result<Option<DualReclaimInfo>> {
-        let responses = self.ask_peers(Some(groups), || DataOperation::DualReclaimInfo {
+    pub(crate) fn dual_layout(&self, groups: &[GroupId], region: u8) -> Result<Option<DualLayout>> {
+        let responses = self.ask_peers(Some(groups), || DataOperation::DualLayout {
             groups: groups.to_vec(),
             region,
         })?;
         let here = self.dual_reclaim_info_here(groups, region);
         let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::DualReclaim(info) => Ok(info),
+            OperatedReply::DualLayout(info) => Ok(info),
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
         mesh::agree_on("dual-arena reclaim state", here, peers)
     }
 
-    fn dual_reclaim_info_here(
-        &self,
-        groups: &[GroupId],
-        region: u8,
-    ) -> Result<Option<DualReclaimInfo>> {
-        let mut expected: Option<DualReclaimInfo> = None;
+    fn dual_reclaim_info_here(&self, groups: &[GroupId], region: u8) -> Result<Option<DualLayout>> {
+        let mut expected: Option<DualLayout> = None;
         for rank in &self.ranks {
             if !rank.of(groups) {
                 continue;
@@ -1223,7 +1200,7 @@ impl WeightBinding {
                 continue;
             };
             let cache = lock(cache);
-            let Some(info) = cache.dual_reclaim_info(region) else {
+            let Some(info) = cache.dual_layout(region) else {
                 continue;
             };
             if let Some(prev) = expected {
@@ -1374,12 +1351,11 @@ impl WeightBinding {
     }
 
     /// Expands trailing unmapped chunked VMM step-page chunks (`column = 1`) across every local
-    /// and peer rank off worker threads, honoring GPU room and `coexisting_warm` headroom policy.
+    /// and peer rank off worker threads, honoring live GPU room.
     /// Returns the total number of chunks newly mapped across all ranks.
-    pub(crate) fn grow_step_pages(&self, coexisting_warm: bool) -> Result<u32> {
-        let responses =
-            self.ask_peers(None, || DataOperation::GrowStepPages { coexisting_warm })?;
-        let here = self.grow_step_pages_here(coexisting_warm);
+    pub(crate) fn grow_step_pages(&self) -> Result<u32> {
+        let responses = self.ask_peers(None, || DataOperation::GrowStepPages)?;
+        let here = self.grow_step_pages_here();
         let peers = collect_replies(responses, |reply| match reply {
             OperatedReply::Count(mapped) => Ok(mapped),
             other => Err(other),
@@ -1392,7 +1368,7 @@ impl WeightBinding {
     /// [`crate::storage::pool::StepGrowHandle`], queries device room outside all cache mutexes
     /// (coalesced per `DeviceId`), and maps all trailing chunks that fit in live room in parallel
     /// off worker threads.
-    pub(super) fn grow_step_pages_here(&self, _coexisting_warm: bool) -> Result<u32> {
+    pub(super) fn grow_step_pages_here(&self) -> Result<u32> {
         let mut candidates = Vec::new();
         for (index, rank) in self.ranks.iter().enumerate() {
             let Some(cache) = rank.cache.as_ref() else {
@@ -1455,7 +1431,7 @@ impl WeightBinding {
 
         let mut total_mapped = 0u32;
         let mut failure = None;
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = tasks
                 .into_iter()
@@ -1546,7 +1522,7 @@ impl WeightBinding {
     {
         let mut results = Vec::with_capacity(selected.len());
         let mut failure = None;
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         std::thread::scope(|scope| {
             let handles: Vec<_> = selected
                 .into_iter()

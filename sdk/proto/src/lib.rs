@@ -550,9 +550,9 @@ pub const LIFELINE_OPTION: &str = "--lifeline";
 /// process's [`config::EngineArgs`] (JSON). The process reads it whole as it starts.
 pub const LAUNCH_OPTION: &str = "--launch";
 
-/// The command-line option that names a resident engine host's local Unix socketpair with its
+/// The command-line option that names a resident engine process's local Unix socketpair with its
 /// supervising daemon (`process::ToHost` / `process::FromHost`), used to multiplex same-build
-/// `EpochSlot`s inside one `hlse engine` OS process via `SpawnEpoch` and `StopEpoch`.
+/// epochs inside one `hlse engine` OS process via `SpawnEpoch` and `StopEpoch`.
 pub const HOST_CONTROL_OPTION: &str = "--host-control";
 
 /// The worker group of the Storage Server scope under which an engine's shadow sandbox publishes

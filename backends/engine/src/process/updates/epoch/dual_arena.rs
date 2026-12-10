@@ -71,7 +71,7 @@ pub(super) fn sync_dual_rw_demand(
 
 /// Maps any owner-matched handles parked in `DualPool::free_slots` back into their owning
 /// subregion after a grow round (`kv_rw` unconditionally; `kv_ro` only under single-session
-/// ownership per `ExpandSingleSession`), preventing `GrowRoundJob` from accumulating unmapped
+/// ownership per `ExpandSingleSession`), preventing grow rounds from accumulating unmapped
 /// parked handles across rounds when `mapped != owned`. Also re-grants any newly mapped
 /// `Immutable`-owned segments to `BufferPool::segments[kv_ro]` so `BufferPool::mapped` stays
 /// strictly in lockstep with `ro_mapped` before `grow_regions` resizes `kv_ro`.
@@ -94,13 +94,13 @@ pub(super) fn map_parked_owned_after_grow(
     for (ro_idx, rw_num, ro_num, ro_name, groups) in pairs {
         let mut mapped_any = false;
         let mut mapped_ro = false;
-        if let Some(rw_info) = binding.dual_reclaim_info(&groups, rw_num)?
+        if let Some(rw_info) = binding.dual_layout(&groups, rw_num)?
             && rw_info.parked_owned > 0
         {
             let _ = binding.map_free_segments(&groups, rw_num, rw_info.parked_owned)?;
             mapped_any = true;
         }
-        if let Some(ro_info) = binding.dual_reclaim_info(&groups, ro_num)?
+        if let Some(ro_info) = binding.dual_layout(&groups, ro_num)?
             && ro_info.parked_owned > 0
         {
             let single_session = head
@@ -161,7 +161,7 @@ pub(crate) fn release_parked_dual_segments(
 
     let mut freed = Vec::new();
     for (index, region, unsegmented, name, part_bytes, groups) in regions {
-        let Some(info) = binding.dual_reclaim_info(&groups, region)? else {
+        let Some(info) = binding.dual_layout(&groups, region)? else {
             continue;
         };
         if info.parked_owned == 0 || info.seg_units == 0 {
@@ -204,7 +204,7 @@ pub(crate) fn release_parked_dual_segments(
         let devices =
             binding.release_segments_bounded(&groups, region, actual_keep, info.mapped)?;
         let released_segs = binding
-            .dual_reclaim_info(&groups, region)?
+            .dual_layout(&groups, region)?
             .map_or(0, |after| info.owned.saturating_sub(after.owned));
         binding.place_peers(head, Some(&groups))?;
         let released_bytes = u64::from(released_segs)
@@ -489,7 +489,7 @@ pub(crate) fn expand_arena(
         // handles so it never pulls parked `Mutable` handles back into `kv_ro`.
         let map_segs = if target_is_ro {
             let ro_parked = binding
-                .dual_reclaim_info(&groups, ro_num)?
+                .dual_layout(&groups, ro_num)?
                 .map_or(free_segs, |info| info.parked_owned);
             want_segs.min(free_segs).min(ro_parked)
         } else {
@@ -516,7 +516,7 @@ pub(crate) fn expand_arena(
         if !target_is_ro
             && ro_sessions <= 1
             && let Some(ro_index) = ro_idx
-            && let Some(ro_info) = binding.dual_reclaim_info(&groups, ro_num)?
+            && let Some(ro_info) = binding.dual_layout(&groups, ro_num)?
             && ro_info.peer_borrowed > 0
         {
             let _ = send_resize(ro_num, new_ro.saturating_sub(ro_reserved))?;
@@ -611,14 +611,14 @@ pub(crate) fn expand_arena(
     // For `RwToRo` when `free_slots` is empty:
     // 1. If `kv_rw` still holds borrowed `Immutable`-owned handles (`ro_info.peer_borrowed > 0`),
     //    reclaim at most `peer_borrowed` of them back to `kv_ro` and re-grant before `Resize`.
-    // 2. Otherwise, if the dual-arena pool is still below `max_dual` (post-switch `GrowRoundJob`
+    // 2. Otherwise, if the dual-arena pool is still below `max_dual` (post-switch grow rounds
     //    still creating real `column = 0` segments), defer without touching `kv_rw` so `Grow`
     //    creates and grants every `kv_ro` segment cleanly.
     // 3. Otherwise (full steady-state pool), bound `kv_rw` non-preemptively, release idle tail
     //    `Mutable` segments to Storage Server, and create/grant real `column = 0` segments for
     //    `kv_ro` in the freed quota.
     let ro_reclaim_info = if target_is_ro {
-        binding.dual_reclaim_info(&groups, ro_num)?
+        binding.dual_layout(&groups, ro_num)?
     } else {
         None
     };
@@ -635,7 +635,7 @@ pub(crate) fn expand_arena(
             rw_units,
             free_units,
             max_dual,
-            "deferred RwToRo expansion while GrowRoundJob still creates real Immutable segments"
+            "deferred RwToRo expansion while grow rounds still create real Immutable segments"
         );
         return Ok(());
     }
@@ -688,7 +688,7 @@ pub(crate) fn expand_arena(
                 .saturating_mul(seg_units)
                 .saturating_sub(donor_reserved),
         )?;
-        if let Some(rw_info) = binding.dual_reclaim_info(&groups, rw_num)? {
+        if let Some(rw_info) = binding.dual_layout(&groups, rw_num)? {
             let keep_rw_owned = rw_info.safe_keep_owned(keep_donor_segs, keep_donor_segs);
             if keep_rw_owned < rw_info.owned {
                 let _ = binding.release_segments_bounded(
@@ -707,7 +707,7 @@ pub(crate) fn expand_arena(
                 let _ = grant_held_with_blocked(head, ro_index, &tables, &mut blocked)?;
             }
         }
-        if let Some(after_ro) = binding.dual_reclaim_info(&groups, ro_num)?
+        if let Some(after_ro) = binding.dual_layout(&groups, ro_num)?
             && after_ro.parked_owned > 0
         {
             let _ = binding.map_free_segments(&groups, ro_num, after_ro.parked_owned)?;
@@ -847,8 +847,8 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
     ro_name: &str,
     (ro_index, ro_region, ro_reserved): (usize, u8, u32),
     groups: &[GroupId],
-    info: &crate::storage::pool::info::DualReclaimInfo,
-) -> Result<Option<(usize, crate::storage::pool::info::DualReclaimInfo)>> {
+    info: &crate::storage::pool::info::DualLayout,
+) -> Result<Option<(usize, crate::storage::pool::info::DualLayout)>> {
     let single_session = head
         .server_region_state(ro_name)
         .ok()
@@ -875,8 +875,6 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
 
     let _ = binding.rehome_dual_segments(groups, info.peer_region)?;
     binding.place_peers(head, Some(groups))?;
-    let updated = binding
-        .dual_reclaim_info(groups, ro_region)?
-        .unwrap_or(*info);
+    let updated = binding.dual_layout(groups, ro_region)?.unwrap_or(*info);
     Ok(Some((from, updated)))
 }

@@ -688,7 +688,7 @@ impl Harness {
     /// Detaches temporary switch-time host region `name` from the scheduler
     /// (`Message::DetachHost`, stepping the event-driven host-to-device reload state machine to
     /// completion) and from the in-process buffer pool (`detach_host`).
-    pub(crate) fn detach_switch_host(&mut self, name: &str) -> bool {
+    pub(crate) fn detach_host_region(&mut self, name: &str) -> bool {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.apply(Message::DetachHost(vec![0], tx));
         self.run_until(80, |_| !rx.is_empty());

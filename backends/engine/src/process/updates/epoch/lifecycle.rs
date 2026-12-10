@@ -116,9 +116,9 @@ pub(crate) fn release(
 
     let bounded_mapped = bounded_mapped_segments(&table, reserved, units);
 
-    let mut dual_info: Option<crate::storage::pool::info::DualReclaimInfo> = None;
+    let mut dual_info: Option<crate::storage::pool::info::DualLayout> = None;
     let mut owned_before_dual: Option<(u32, u32)> = None;
-    if let Some(mut info) = binding.dual_reclaim_info(&groups, region)? {
+    if let Some(mut info) = binding.dual_layout(&groups, region)? {
         if info.peer_borrowed > 0 && info.seg_units > 0 {
             if !unsegmented {
                 // Segmented `Immutable` (`kv_ro`): under `ExpandSingleSession`, withdraw already-
@@ -209,7 +209,7 @@ pub(crate) fn release(
                                 parkable_peer,
                             )?;
                             binding.place_peers(head, Some(&groups))?;
-                            if let Some(updated) = binding.dual_reclaim_info(&groups, region)? {
+                            if let Some(updated) = binding.dual_layout(&groups, region)? {
                                 info = updated;
                             }
                         }
@@ -232,7 +232,7 @@ pub(crate) fn release(
                 if !unsegmented && (bounded_mapped as usize) >= table.len() {
                     return Ok((Vec::new(), 0));
                 }
-                if let Some(updated) = binding.dual_reclaim_info(&groups, region)? {
+                if let Some(updated) = binding.dual_layout(&groups, region)? {
                     info = updated;
                 }
             }
@@ -286,7 +286,7 @@ pub(crate) fn release(
 
     let devices = binding.release_segments_bounded(&groups, region, keep_owned, bounded_mapped)?;
     if let Some((owned_before, seg_units)) = owned_before_dual
-        && let Some(after) = binding.dual_reclaim_info(&groups, region)?
+        && let Some(after) = binding.dual_layout(&groups, region)?
     {
         released = u64::from(owned_before.saturating_sub(after.owned))
             .saturating_mul(u64::from(seg_units));
@@ -560,7 +560,7 @@ fn precopy_beside(
             let Some(&deficit_bytes) = deficits.get(&(scheduler, rw_num)) else {
                 continue;
             };
-            let Some(info) = binding.dual_reclaim_info(&groups, rw_num)? else {
+            let Some(info) = binding.dual_layout(&groups, rw_num)? else {
                 continue;
             };
             let seg_bytes = u64::from(info.seg_units).saturating_mul(part_bytes);
@@ -592,7 +592,7 @@ fn precopy_beside(
                 let next_to = cur_owned.saturating_add(batch_segs).min(target_owned);
                 match binding.create_segments(&groups, rw_num, Some(next_to)) {
                     Ok(_) => {
-                        if let Some(updated) = binding.dual_reclaim_info(&groups, rw_num)? {
+                        if let Some(updated) = binding.dual_layout(&groups, rw_num)? {
                             if updated.owned <= cur_owned {
                                 break;
                             }
@@ -631,7 +631,7 @@ fn precopy_beside(
                 }
             }
             if cur_owned > initial_owned {
-                if let Some(updated) = binding.dual_reclaim_info(&groups, rw_num)?
+                if let Some(updated) = binding.dual_layout(&groups, rw_num)?
                     && updated.parked_owned > 0
                 {
                     let _ = binding.map_free_segments(&groups, rw_num, updated.parked_owned)?;

@@ -2,10 +2,10 @@
 //!
 //! The daemon starts one main process per node and epoch from the epoch's launch file, and
 //! [`run`] serves it until the daemon commands it down, it loses its daemon, or the epoch fails.
-//! The control thread is [`MainProcess`]: it holds where the engine is ([`lifecycle`]), the
+//! The control thread is [`EpochLoop`]: it holds where the engine is ([`lifecycle`]), the
 //! requests and their streams ([`requests`]), and the started epoch ([`Engine`]), and it blocks
 //! in one place: a `Select` over its inbox and every scheduler's outputs, until the earliest of
-//! the watchdog's deadline and the next metrics second ([`MainProcess::serve`]). Nothing reaches
+//! the watchdog's deadline and the next metrics second ([`EpochLoop::serve`]). Nothing reaches
 //! it but messages, and nothing it does waits:
 //!
 //! | Thread | One per | Blocks on | Sends |
@@ -19,7 +19,7 @@
 //! | Scheduler | DP rank | its inbox | `Output`s; batches to its executor |
 //!
 //! A job implements [`jobs::Job`]: it runs on its declared [`jobs::Lane`] off the control thread
-//! and applies its typed [`jobs::Job::Output`] on [`MainProcess`] when it ends. The operations
+//! and applies its typed [`jobs::Job::Output`] on [`EpochLoop`] when it ends. The operations
 //! thread (`Lane::Serial`) runs, one at a time and in order, every job that pauses the schedulers
 //! or changes the ranks' device memory (a switch, a commit, a rollback, sleep and wake, a flush,
 //! an expert commit, making room, growing, the release after a `Shrunk`, the start and the end of
@@ -43,8 +43,6 @@ pub(in crate::process) mod links;
 pub(in crate::process) mod program;
 pub(in crate::process) mod reports;
 pub(in crate::process) mod telemetry;
-
-pub use host::run_host;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -106,19 +104,33 @@ pub(crate) enum Input {
 /// claim. A process whose epoch fails or loses a peer exits with status 1 without its orderly
 /// close: a device or a collective may hold every rank.
 pub fn run(launch: EngineArgs) -> Result<()> {
-    host::run_host(launch, None)
+    match host::Process::run_session(launch, None) {
+        Ok(()) => Ok(()),
+        Err((reason, true, wedged_engine)) => {
+            tracing::error!(
+                error = %reason,
+                "engine process encountered a sticky device or epoch fault"
+            );
+            service::exit_reason::state(&reason);
+            state_shared_memory();
+            // Do not drop potentially wedged worker handles on sticky device faults.
+            let _ = wedged_engine.map(std::mem::ManuallyDrop::new);
+            Err(anyhow::anyhow!(reason))
+        }
+        Err((reason, false, _)) => Err(anyhow::anyhow!(reason)),
+    }
 }
 
 /// Runs one logical epoch inside a resident [`host::Process`], returning its terminal
 /// [`host::EpochExit`] outcome to the process supervisor loop.
 ///
 /// Connects (or reuses pre-connected) daemon request and process interfaces, runs the claim
-/// handshake, enters an isolated [`host::SlotContext`] binding `source_scope`, `cancel`, and
-/// `runtime`, and drives [`MainProcess::serve`] to completion.
+/// handshake, enters an isolated [`host::EpochContext`] binding `source_scope`, `cancel`, and
+/// `runtime`, and drives [`EpochLoop::serve`] to completion.
 pub(super) fn run_epoch(
     launch: EngineArgs,
     preconnected: (Option<Connection>, Option<Connection>),
-    mut ctx: host::SlotContext,
+    mut ctx: host::EpochContext,
     inbox: (Sender<Input>, Receiver<Input>),
     cancel: Arc<CancelSignal>,
 ) -> host::EpochExit {
@@ -214,28 +226,28 @@ pub(super) fn run_epoch(
         }
     };
 
-    let mut main =
-        match MainProcess::new_with_inbox(requests, window, agreed, process, launch, inbox) {
-            Ok(main) => main,
-            Err(error) => {
-                return host::EpochExit {
-                    deployment,
-                    engine: engine_id,
-                    epoch,
-                    code: 1,
-                    reason: format!("{error:#}"),
-                    sticky_fault: false,
-                    wedged_engine: None,
-                };
-            }
-        };
+    let mut main = match EpochLoop::new_with_inbox(requests, window, agreed, process, launch, inbox)
+    {
+        Ok(main) => main,
+        Err(error) => {
+            return host::EpochExit {
+                deployment,
+                engine: engine_id,
+                epoch,
+                code: 1,
+                reason: format!("{error:#}"),
+                sticky_fault: false,
+                wedged_engine: None,
+            };
+        }
+    };
     main.storage.launch = Some(storage.clone());
     let lost = main.link_closed();
     let start_store = Arc::clone(&main.telemetry.store);
     let start_egress: Arc<dyn registry::Egress> =
         Arc::clone(&main.links.egress_relay) as Arc<dyn registry::Egress>;
     let start: Start = Box::new(move |launch| {
-        let ctx = host::SlotContext::current();
+        let ctx = host::EpochContext::current();
         // Load the schedule wasm module on a background thread while the ranks initialize their
         // communicators, profile models, and warm up graphs so schedule instantiation adds zero
         // wall-clock startup latency.
@@ -345,7 +357,7 @@ pub(crate) fn state_shared_memory() {
 /// back to the caller instead of being dropped: dropping a wedged worker joins its thread, which
 /// would hang process termination, and its storage could still be addressed by GPU work or a peer
 /// rank. On a non-sticky failure (such as a candidate sanitizer numerical refusal or start/quota
-/// error), `MainProcess::end` closes the epoch cleanly and leaves `engine` as `None` so sibling
+/// error), `EpochLoop::end` closes the epoch cleanly and leaves `engine` as `None` so sibling
 /// epochs inside the resident process continue serving uninterrupted.
 pub struct Failed {
     /// Why the epoch failed: the start, a sanitizer refusal, a scheduler, a device, a stall, or a
@@ -435,15 +447,15 @@ pub fn serve(
     launch: EngineArgs,
     start: Start,
 ) -> std::result::Result<(), Failed> {
-    MainProcess::new(requests, window, agreed, process, launch)?.serve(start, Vec::new())
+    EpochLoop::new(requests, window, agreed, process, launch)?.serve(start, Vec::new())
 }
 
 /// The control thread's state, touched on that thread only.
-pub(crate) struct MainProcess {
+pub(crate) struct EpochLoop {
     /// The control thread's inbox, and the sender every reader, job and callback is given.
     pub(in crate::process) inbox: (Sender<Input>, Receiver<Input>),
     /// Background job dispatcher owning the serialized operations lane, persistent RPC/admin/query
-    /// pools, and completion channel watched by `MainProcess::serve`.
+    /// pools, and completion channel watched by `EpochLoop::serve`.
     pub(in crate::process) jobs: JobQueue,
     pub(in crate::process) launch: EngineArgs,
     pub(in crate::process) lifecycle: Lifecycle,
@@ -474,7 +486,7 @@ pub(crate) struct MainProcess {
     /// Whether this epoch observed a sticky fault requiring immediate process termination without
     /// in-process teardown.
     pub(in crate::process) sticky_fault: bool,
-    /// Shared event-driven cancellation primitive propagated into `SlotContext` and `Liveness` so
+    /// Shared event-driven cancellation primitive propagated into `EpochContext` and `Liveness` so
     /// in-flight rank startup and `HostGroup` collectives unwind immediately when `StopEpoch`,
     /// `SIGTERM`, or `Shutdown` arrives.
     pub(in crate::process) cancel: Arc<CancelSignal>,
@@ -482,11 +494,11 @@ pub(crate) struct MainProcess {
     /// orderly shutdown so a cancelled startup releases communicators and accounting guards before
     /// this epoch reports `EpochExited`.
     start_handle: Option<std::thread::JoinHandle<()>>,
-    /// One-shot handoff slot carrying the rank-start `Result<Engine>` back to `MainProcess`.
+    /// One-shot handoff slot carrying the rank-start `Result<Engine>` back to `EpochLoop`.
     start_result: Arc<Mutex<Option<Result<Engine>>>>,
 }
 
-impl MainProcess {
+impl EpochLoop {
     /// The control thread over `requests` and `process`, its readers and its operations thread
     /// started.
     pub(in crate::process) fn new(
@@ -511,7 +523,7 @@ impl MainProcess {
         inbox: (Sender<Input>, Receiver<Input>),
     ) -> Result<Self> {
         let links = links::ControlLinks::new(requests, window, agreed, process, inbox.0.clone())?;
-        let mut ctx = host::SlotContext::current();
+        let mut ctx = host::EpochContext::current();
         let cancel = match ctx.cancel.clone() {
             Some(cancel) => cancel,
             None => Arc::new(CancelSignal::new().context("creating epoch cancel signal")?),
@@ -635,7 +647,7 @@ impl MainProcess {
                 FnJob::new(
                     Lane::Detached("start"),
                     move || {
-                        let ctx = host::SlotContext::current();
+                        let ctx = host::EpochContext::current();
                         let outcome = std::thread::scope(|scope| {
                             if let Some(modules) = &predecessor {
                                 ctx.spawn_scoped(scope, || {
@@ -868,7 +880,7 @@ impl MainProcess {
                 donor,
                 units,
             } => self.expand_arena(scheduler, target, donor, units),
-            Output::Idle(idle) => self.scheduler_idle(scheduler, idle),
+            Output::Idle(_) => {}
             Output::Failed(error) => {
                 let reason = format!("scheduler {scheduler} failed: {error}");
                 self.fail(
@@ -880,51 +892,6 @@ impl MainProcess {
                     ),
                 );
             }
-        }
-    }
-
-    /// Scheduler `scheduler` holds no request (`idle`) or holds one again: syncs background
-    /// unplanned cold bucket planning ([`Self::sync_cold_capture_idle`]).
-    fn scheduler_idle(&mut self, scheduler: usize, idle: bool) {
-        if let Some(engine) = self.engine.as_mut() {
-            engine.schedulers.set_idle(scheduler, idle);
-        }
-        self.sync_cold_capture_idle();
-    }
-
-    /// Whether every scheduler of the engine holds no request: none waits or runs.
-    pub(in crate::process) fn serving_idle(&self) -> bool {
-        self.engine
-            .as_ref()
-            .is_some_and(|engine| engine.schedulers.all_idle())
-    }
-
-    /// Whether background unplanned cold bucket planning (`ops::plan`) may run on this engine's
-    /// capture threads: only while actively [`Lifecycle::Serving`] and idle across all schedulers.
-    /// Once the engine enters `Draining`, `Parked`, `Failed`, or `Stopped`, cold capture stays
-    /// gated off even after the last draining request leaves so a retiring predecessor never wakes
-    /// up to contend for GPUs with its newly promoted successor.
-    pub(in crate::process) fn cold_capture_idle(&self) -> bool {
-        cold_capture_allowed(self.lifecycle, self.serving_idle())
-    }
-
-    /// Pushes [`Self::cold_capture_idle`] to local workers and peers whenever the allowed state
-    /// changes after the engine is installed.
-    pub(in crate::process) fn sync_cold_capture_idle(&mut self) {
-        let Some(engine) = self.engine.as_ref() else {
-            return;
-        };
-        let allowed = self.cold_capture_idle();
-        if self.storage.cold_capture_allowed == Some(allowed) {
-            return;
-        }
-        self.storage.cold_capture_allowed = Some(allowed);
-        engine.execution.binding.set_serving_idle_local(allowed);
-        if !engine.peers.remotes.is_empty() {
-            let binding = Arc::clone(&engine.execution.binding);
-            self.dispatch(SilentJob::serial(move || {
-                binding.set_serving_idle_peers(allowed);
-            }));
         }
     }
 
@@ -1047,9 +1014,6 @@ impl MainProcess {
         {
             liveness.begin_shutdown();
         }
-        if let Some(engine) = self.engine.as_ref() {
-            self.storage.detach_switch_host_orderly(engine);
-        }
         // The shadow sandbox ends with the engine, whatever way it ends, and before the engine
         // reports `Stopped` or exits: closed explicitly, as a starting sandbox's thread still
         // holds the handle, the sandbox is reaped and its NCCL files removed here.
@@ -1066,7 +1030,6 @@ impl MainProcess {
         let orderly = ending.is_ok();
         if orderly {
             self.lifecycle = Lifecycle::Stopped;
-            self.sync_cold_capture_idle();
         }
         // If shutdown or a non-sticky failure arrived while rank startup was still running, wait
         // for the cancelled start thread to unwind its communicators, weights, and accounting
@@ -1095,7 +1058,7 @@ impl MainProcess {
         self.generations.stop_switching();
         // Every scheduler ends the requests it holds as aborted and stops; on orderly shutdown
         // their events are written before the engine states that it stopped (on a non-sticky
-        // failure `MainProcess::fail` already broadcast `EngineState::Failed` and `self.lose()`).
+        // failure `EpochLoop::fail` already broadcast `EngineState::Failed` and `self.lose()`).
         let closed = self.engine.take().map_or(Ok(()), |engine| {
             engine.close(|_, output| {
                 if orderly && let Output::Events(events) = output {
@@ -1434,12 +1397,6 @@ impl MainProcess {
     }
 }
 
-/// Pure gate deciding whether background unplanned cold bucket planning (`ops::plan`) may run
-/// given the process lifecycle and scheduler idle state.
-fn cold_capture_allowed(lifecycle: Lifecycle, serving_idle: bool) -> bool {
-    lifecycle == Lifecycle::Serving && serving_idle
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1447,30 +1404,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cold_capture_is_only_allowed_while_actively_serving_and_idle() {
-        assert!(cold_capture_allowed(Lifecycle::Serving, true));
-        assert!(!cold_capture_allowed(Lifecycle::Serving, false));
-        assert!(!cold_capture_allowed(Lifecycle::Starting, true));
-        assert!(!cold_capture_allowed(Lifecycle::Parked, true));
-        assert!(!cold_capture_allowed(
-            Lifecycle::Draining {
-                serves_again: false,
-            },
-            true
-        ));
-        assert!(!cold_capture_allowed(
-            Lifecycle::Draining { serves_again: true },
-            true
-        ));
-        assert!(!cold_capture_allowed(Lifecycle::Failed, true));
-        assert!(!cold_capture_allowed(Lifecycle::Stopped, true));
-    }
-
-    #[test]
     fn end_cleanly_joins_readers_and_shuts_down_links() {
         let (engine_requests, daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
         let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let main = MainProcess::new(
+        let main = EpochLoop::new(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
             proto::Version(proto::ENGINE_INTERFACE.newest()),
@@ -1497,7 +1434,7 @@ mod tests {
     fn end_on_sticky_fault_returns_failed_without_blocking() {
         let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
         let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut main = MainProcess::new(
+        let mut main = EpochLoop::new(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
             proto::Version(proto::ENGINE_INTERFACE.newest()),
@@ -1519,9 +1456,9 @@ mod tests {
     }
 
     /// Receiving `Input::Terminate` (`StopEpoch` / `SIGTERM`) while rank startup is still running
-    /// and blocked inside a `HostGroup` collective must propagate `slot_shutting_down()`, abort
+    /// and blocked inside a `HostGroup` collective must propagate `epoch_shutting_down()`, abort
     /// the collective promptly, and join the start thread so every RAII resource guard
-    /// (communicators, accounting guards) drops strictly before `MainProcess::serve` returns
+    /// (communicators, accounting guards) drops strictly before `EpochLoop::serve` returns
     /// `Ok(())` and announces `Stopped`.
     #[test]
     fn terminate_mid_start_cancels_host_collective_and_joins_start_before_returning() {
@@ -1529,7 +1466,7 @@ mod tests {
         let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
         let inbox = crossbeam_channel::unbounded();
         let inbox_tx = inbox.0.clone();
-        let main = MainProcess::new_with_inbox(
+        let main = EpochLoop::new_with_inbox(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
             proto::Version(proto::ENGINE_INTERFACE.newest()),
@@ -1567,8 +1504,8 @@ mod tests {
                 "unexpected HostGroup error: {err}"
             );
             assert!(
-                host::slot_shutting_down(),
-                "slot_shutting_down() must be true inside cancelled startup"
+                host::epoch_shutting_down(),
+                "epoch_shutting_down() must be true inside cancelled startup"
             );
             Err(anyhow::anyhow!("{err}"))
         });
@@ -1586,7 +1523,7 @@ mod tests {
         );
         assert!(
             unwound.load(Ordering::Acquire),
-            "startup RAII guards must drop strictly before MainProcess::serve returns"
+            "startup RAII guards must drop strictly before EpochLoop::serve returns"
         );
 
         let mut daemon = Connection::new(daemon_requests).unwrap();
@@ -1701,7 +1638,7 @@ mod tests {
             epoch: 3,
             ..Default::default()
         });
-        let mut main = MainProcess::new(
+        let mut main = EpochLoop::new(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
             proto::Version(proto::ENGINE_INTERFACE.newest()),
@@ -1777,7 +1714,7 @@ mod tests {
             epoch: 3,
             ..Default::default()
         });
-        let mut main = MainProcess::new(
+        let mut main = EpochLoop::new(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
             proto::Version(proto::ENGINE_INTERFACE.newest()),
@@ -1809,7 +1746,7 @@ mod tests {
     }
 
     /// When orderly `Engine::close` fails while tearing down a non-sticky candidate failure,
-    /// `MainProcess::end` must escalate to `sticky_fault = true` because epoch handles could not
+    /// `EpochLoop::end` must escalate to `sticky_fault = true` because epoch handles could not
     /// be reclaimed cleanly.
     #[test]
     fn failed_teardown_of_non_sticky_candidate_escalates_to_sticky_fault() {
@@ -1821,7 +1758,7 @@ mod tests {
             epoch: 3,
             ..Default::default()
         });
-        let mut main = MainProcess::new(
+        let mut main = EpochLoop::new(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
             proto::Version(proto::ENGINE_INTERFACE.newest()),

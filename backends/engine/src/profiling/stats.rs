@@ -74,7 +74,7 @@ impl SampleQueue {
 
 /// Per-slot lock-free store of deployment time series (`ArcSwap` wait-free reads / RCU updates),
 /// bounded MPMC sample rings (`crossbeam_channel::bounded`), and atomic drop counters owned
-/// explicitly by each `MainProcess` / epoch slot.
+/// explicitly by each `EpochLoop` / epoch slot.
 pub(crate) struct Store {
     metrics: ArcSwap<HashMap<String, Metric>>,
     written: SampleQueue,
@@ -188,8 +188,6 @@ impl Store {
         queue_delay_s: f64,
         gpu_exec_s: f64,
         inter_step_gap_s: Option<f64>,
-        _is_progress: bool,
-        _batch_id: u64,
     ) {
         let samples = gpu_step_samples(queue_delay_s, gpu_exec_s, inter_step_gap_s);
         if !samples.is_empty() {
@@ -508,12 +506,12 @@ mod tests {
         // Both non-progress (prefill) and progress (decode) steps preserve finite non-negative
         // inter-step gap observations without silently dropping observations behind a heuristic
         // cutoff.
-        store.record_gpu_step(0.001, 0.008, Some(0.02), false, 1);
-        store.record_gpu_step(0.002, 0.010, Some(6.0), false, 2);
-        store.record_gpu_step(0.003, 0.012, Some(0.035), true, 3);
-        store.record_gpu_step(0.004, 0.014, None, false, 4);
+        store.record_gpu_step(0.001, 0.008, Some(0.02));
+        store.record_gpu_step(0.002, 0.010, Some(6.0));
+        store.record_gpu_step(0.003, 0.012, Some(0.035));
+        store.record_gpu_step(0.004, 0.014, None);
         // Invalid (negative / non-finite) values are filtered out without polluting histograms.
-        store.record_gpu_step(-0.1, f64::NAN, Some(f64::INFINITY), true, 5);
+        store.record_gpu_step(-0.1, f64::NAN, Some(f64::INFINITY));
 
         let taken = store.take();
         let gaps: Vec<f64> = taken

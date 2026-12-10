@@ -471,7 +471,7 @@ struct InFlight {
 }
 
 /// Delivery state for unsolicited reclaim notifications arriving from a peer host: buffers
-/// early signals until the control thread attaches its handler in `MainProcess::started`.
+/// early signals until the control thread attaches its handler in `EpochLoop::started`.
 enum ReclaimSink {
     Pending(Vec<PeerReclaim>),
     Attached(Arc<dyn Fn(PeerReclaim) + Send + Sync>),

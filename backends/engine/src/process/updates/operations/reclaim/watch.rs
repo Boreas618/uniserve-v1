@@ -199,7 +199,7 @@ pub(super) fn run_local_copy_pipeline<R, F>(
 {
     let (wait_tx, wait_rx) =
         crossbeam_channel::bounded::<InFlightLocalCopy>(MAX_INFLIGHT_LOCAL_COPIES);
-    let wait_ctx = crate::process::control::host::SlotContext::current();
+    let wait_ctx = crate::process::control::host::EpochContext::current();
     let on_done_ref = &on_done;
 
     std::thread::scope(|scope| {
@@ -261,7 +261,7 @@ impl ReclaimWatch {
         deliver: impl Fn(ReclaimSignal) + Send + 'static,
     ) -> Result<Self> {
         head.enable_events();
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
 
         let (local_copy_tx, local_copy_rx) =
             crossbeam_channel::unbounded::<(u64, Vec<storage::protocol::Span>)>();

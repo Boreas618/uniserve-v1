@@ -506,7 +506,7 @@ impl Switching {
     ) -> Result<Self> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         let thread = std::thread::Builder::new()
             .name(format!("switch-{generation}"))
             .spawn(move || {
@@ -894,7 +894,7 @@ fn reclaim_inside_boundary(workers: &[Arc<Worker>], binding: &WeightBinding) -> 
     if !binding.has_peers() {
         return reclaim_local(workers, binding);
     }
-    let slot_ctx = crate::process::control::host::SlotContext::current();
+    let slot_ctx = crate::process::control::host::EpochContext::current();
     std::thread::scope(|scope| {
         let peers = slot_ctx.spawn_scoped(scope, || {
             binding.reclaim_peers().map_err(anyhow::Error::from)
@@ -940,7 +940,7 @@ pub(crate) fn reclaim_at_boundary(
             if !binding.has_peers() {
                 reclaim_quiescent_local(&devices_to_trim, exceeded, released_modules).map(|_| ())
             } else {
-                let slot_ctx = crate::process::control::host::SlotContext::current();
+                let slot_ctx = crate::process::control::host::EpochContext::current();
                 std::thread::scope(|scope| {
                     let peers = slot_ctx.spawn_scoped(scope, || {
                         binding.reclaim_peers().map_err(anyhow::Error::from)

@@ -318,7 +318,7 @@ pub(crate) struct LoadedRank {
     /// RAII guard keeping this rank's device private-VMM budget callback and exclusive
     /// measurement window hook registered while the rank lives; `None` for a meta start or a
     /// secondary rank sharing an already-registered device.
-    pub(crate) private: Option<Arc<crate::storage::client::SlotAccountingGuard>>,
+    pub(crate) private: Option<Arc<crate::storage::client::AccountingGuard>>,
     /// Primary CUDA context retained during Step 1 when startup preload deferred on OOM; kept
     /// alive through `open_ranks` until streams and pools take over retention.
     pub(crate) _context: Option<platform::PrimaryContext>,
@@ -348,7 +348,7 @@ impl Drop for LoadedRank {
         abort_unshared_groups(group, block_axes);
 
         // Release weights and retained primary context before dropping `private`
-        // (`SlotAccountingGuard`) so weight/communicator releases settle while this slot's
+        // (`AccountingGuard`) so weight/communicator releases settle while this slot's
         // accounting hook is still live, and detach `private` before `client` disconnects.
         drop(self.store.take());
         drop(self._context.take());
@@ -394,9 +394,9 @@ type BlockAxes = Vec<(String, hlse::mesh::Axis, Arc<ops::Group>)>;
 /// RAII unwind guard holding a rank's freshly created communicators during [`load_rank`] until
 /// ownership transfers into [`LoadedRank`].
 ///
-/// Declared after `client` and `private` (`SlotAccountingGuard`) so any early `?` return inside
+/// Declared after `client` and `private` (`AccountingGuard`) so any early `?` return inside
 /// `load_rank` drops later locals (runners, partitionings, weights), aborts every communicator via
-/// `ncclCommAbort` while `SlotAccountingGuard` is still live, and settles `StorageTag::Process`
+/// `ncclCommAbort` while `AccountingGuard` is still live, and settles `StorageTag::Process`
 /// down before the slot retires.
 struct RankGroupsGuard {
     group: Option<Arc<ops::Group>>,
@@ -745,7 +745,7 @@ pub(crate) fn load_ranks_with_hook(
                 .context("a rank of this process has no share of the host's manifest")?;
             let weights_loaded = weights_loaded.clone();
             let rank = model_runner.rank();
-            let slot_ctx = crate::process::control::host::SlotContext::current();
+            let slot_ctx = crate::process::control::host::EpochContext::current();
             let handle = std::thread::Builder::new()
                 .name(format!("rank-load-{index}"))
                 .spawn_scoped(scope, move || {
@@ -1126,11 +1126,11 @@ pub(super) fn check_fabric_layout_digests(
     Ok(())
 }
 
-/// Aborts rank startup cleanly when the owning `EpochSlot` has entered orderly shutdown
+/// Aborts rank startup cleanly when the owning epoch has entered orderly shutdown
 /// (`StopEpoch` / `SIGTERM`), allowing [`RankGroupsGuard`] and [`LoadedRank::drop`] to unwind
-/// communicators and `SlotAccountingGuard`s promptly instead of continuing startup work.
+/// communicators and `AccountingGuard`s promptly instead of continuing startup work.
 fn check_slot_alive() -> Result<()> {
-    if crate::process::control::host::slot_shutting_down() {
+    if crate::process::control::host::epoch_shutting_down() {
         bail!("epoch slot shutting down");
     }
     Ok(())
@@ -1240,7 +1240,7 @@ fn load_rank(
     // Step 3 + 4 overlapped: open the worker group's communicator (primary context + NCCL +
     // multicast) concurrently with loading the rank's meta model from checkpoint headers.
     // Guard every created communicator immediately so any later failure or cancellation in
-    // `load_rank` aborts NCCL communicators while `private` (`SlotAccountingGuard`) is still live.
+    // `load_rank` aborts NCCL communicators while `private` (`AccountingGuard`) is still live.
     let mut groups_guard = RankGroupsGuard::new();
     let meet = meets.into_iter().next().flatten();
     let experts = model_runner.experts();
@@ -1248,7 +1248,7 @@ fn load_rank(
         std::thread::scope(|scope| -> Result<_> {
             let model_runner_ref = &model_runner;
             let experts_ref = &experts;
-            let meta_ctx = crate::process::control::host::SlotContext::current();
+            let meta_ctx = crate::process::control::host::EpochContext::current();
             let meta_thread = std::thread::Builder::new()
                 .name(format!("rank-meta-{}", model_runner_ref.rank()))
                 .spawn_scoped(scope, move || {
@@ -1729,7 +1729,7 @@ fn load_rank(
             let prepared = match (compiler, !module_keys.is_empty()) {
                 (Some(compiler), true) => Some(
                     compiler
-                        .prepare_load(device, &module_keys)
+                        .prepare_load(device, &module_keys, None)
                         .context("staging the sanitizer rank's kernels")?,
                 ),
                 _ => None,
@@ -1947,14 +1947,14 @@ fn load_rank(
     let (prepared_modules, compile_ms, store) = match (static_compiler, !module_keys.is_empty()) {
         (Some(global_compiler), true) => {
             let rank_num = model_runner.rank();
-            let compile_ctx = crate::process::control::host::SlotContext::current();
+            let compile_ctx = crate::process::control::host::EpochContext::current();
             let compile_thread = std::thread::Builder::new()
                 .name(format!("rank-compile-{rank_num}"))
                 .spawn(move || {
                     builder::child::lower_thread_priority();
                     let _ctx = compile_ctx.enter();
                     let staged = global_compiler
-                        .prepare_load(device, &module_keys)
+                        .prepare_load(device, &module_keys, None)
                         .context("staging the rank's kernels")?;
                     Ok::<_, anyhow::Error>((staged, compile_began.elapsed().as_millis() as u64))
                 })
@@ -1972,7 +1972,7 @@ fn load_rank(
                 (Some(compiler), true) => {
                     let rank_num = model_runner.rank();
                     let module_keys_ref = &module_keys;
-                    let compile_ctx = crate::process::control::host::SlotContext::current();
+                    let compile_ctx = crate::process::control::host::EpochContext::current();
                     Some(
                         std::thread::Builder::new()
                             .name(format!("rank-compile-{rank_num}"))
@@ -1980,7 +1980,7 @@ fn load_rank(
                                 builder::child::lower_thread_priority();
                                 let _ctx = compile_ctx.enter();
                                 let staged = compiler
-                                    .prepare_load(device, module_keys_ref)
+                                    .prepare_load(device, module_keys_ref, None)
                                     .context("staging the rank's kernels")?;
                                 Ok::<_, anyhow::Error>((
                                     staged,
@@ -2523,7 +2523,7 @@ fn profile_media(
             .collect()
     };
 
-    let media_ctx = crate::process::control::host::SlotContext::current();
+    let media_ctx = crate::process::control::host::EpochContext::current();
     let found = std::thread::scope(|scope| -> Result<Vec<_>> {
         let mut threads = Vec::with_capacity(count.saturating_sub(1));
         for index in 1..count {
@@ -2676,7 +2676,7 @@ fn profile_instances(
         Ok(runner)
     };
 
-    let instance_ctx = crate::process::control::host::SlotContext::current();
+    let instance_ctx = crate::process::control::host::EpochContext::current();
     std::thread::scope(|scope| {
         let mut threads = Vec::with_capacity(count);
         for index in 0..count {

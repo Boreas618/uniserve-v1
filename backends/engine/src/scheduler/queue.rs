@@ -401,13 +401,13 @@ impl Pair {
         deadline: Option<Instant>,
     ) -> Result<WaitOutcome, Error> {
         loop {
-            if crate::process::control::host::slot_shutting_down() {
+            if crate::process::control::host::epoch_shutting_down() {
                 return Ok(WaitOutcome::Cancelled);
             }
             if !self.queue.arm(Interest::RECORDS, seen) {
                 return Ok(WaitOutcome::Ready);
             }
-            if crate::process::control::host::slot_shutting_down() {
+            if crate::process::control::host::epoch_shutting_down() {
                 self.queue.disarm();
                 return Ok(WaitOutcome::Cancelled);
             }

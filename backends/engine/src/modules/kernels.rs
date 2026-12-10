@@ -21,7 +21,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context as _, Result, bail};
@@ -31,41 +30,6 @@ use ops::Image;
 use ops::compute::StagedModule;
 use platform::DeviceId;
 use proto::config::EngineArgs;
-
-/// Number of co-resident engine epochs in this process currently serving live requests (non-idle).
-/// While positive, background kernel compilation caps its concurrency so compiling for a hot-update
-/// or successor epoch never starves live serving worker or scheduler threads.
-static ACTIVE_SERVING_SLOTS: AtomicUsize = AtomicUsize::new(0);
-
-/// RAII token held by a `WeightBinding` while its epoch is actively serving requests.
-pub(crate) struct ServingTrafficGuard;
-
-impl ServingTrafficGuard {
-    /// Marks one epoch as actively serving live requests until the returned guard is dropped.
-    pub(crate) fn enter() -> Self {
-        ACTIVE_SERVING_SLOTS.fetch_add(1, Ordering::AcqRel);
-        Self
-    }
-}
-
-impl Drop for ServingTrafficGuard {
-    fn drop(&mut self) {
-        ACTIVE_SERVING_SLOTS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-/// Optional compile concurrency ceiling applied when at least one epoch in this process is
-/// actively serving requests (`None` during cold start or idle windows so cold compiles use the
-/// full configured `max_jobs`).
-fn live_compile_concurrency() -> Option<usize> {
-    if ACTIVE_SERVING_SLOTS.load(Ordering::Acquire) == 0 {
-        return None;
-    }
-    let cpus = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(8);
-    Some((cpus / 8).clamp(2, 4))
-}
 
 /// The launch table keys recorded by a profile run: `(operator, entry)` pairs naming the path,
 /// kernel identity, and module keys reached by each launch.
@@ -343,7 +307,7 @@ fn prune_unused_entries<T>(
 pub(crate) struct Compiler {
     jobs: Jobs,
     /// The keys the revision(s) hosted in this process record: each is looked up in the cache's
-    /// roots by the key alone. Guarded by a mutex so subsequent co-resident `EpochSlot`s can merge
+    /// roots by the key alone. Guarded by a mutex so subsequent co-resident co-resident epochs can merge
     /// their revision records without reinitializing the compiler or re-running `uv sync`.
     recorded: Mutex<BTreeSet<Key>>,
     /// The key of every module the process loaded on any of its devices, which its reports state.
@@ -863,6 +827,7 @@ impl Compiler {
         &self,
         device: DeviceId,
         keys: &BTreeSet<Key>,
+        max_jobs: Option<usize>,
     ) -> Result<PreparedModules> {
         let mut cached = Vec::with_capacity(keys.len());
         let mut missing = Vec::new();
@@ -888,7 +853,7 @@ impl Compiler {
         }
 
         let entries = self
-            .stage_keys(device, &missing, |key| {
+            .stage_keys(device, &missing, max_jobs, |key| {
                 ops::compute::request(key).with_context(|| {
                     format!("module {key} was named by no profile run of this process")
                 })
@@ -1045,7 +1010,7 @@ impl Compiler {
             })
             .collect::<Result<Vec<_>>>()?;
         let keys: Vec<Key> = requests.iter().map(|request| request.key.clone()).collect();
-        let staged = self.stage_keys(device, &keys, |key| {
+        let staged = self.stage_keys(device, &keys, None, |key| {
             requests
                 .iter()
                 .find(|request| request.key == *key)
@@ -1074,10 +1039,11 @@ impl Compiler {
         &self,
         device: DeviceId,
         keys: &[Key],
+        max_jobs: Option<usize>,
         request: impl Fn(&Key) -> Result<builder::Request> + Sync,
     ) -> Result<Vec<Arc<StagedEntry>>> {
         self.staged.resolve_batch(keys, |owned| {
-            let directories = self.directories(device, owned, &request)?;
+            let directories = self.directories(device, owned, max_jobs, &request)?;
             let pairs: Vec<(&Key, PathBuf)> = owned.iter().zip(directories).collect();
             service::fork_join(&pairs, |(key, directory)| {
                 let module = ops::compute::stage(directory).with_context(|| {
@@ -1102,6 +1068,7 @@ impl Compiler {
         &self,
         device: DeviceId,
         keys: &[Key],
+        max_jobs: Option<usize>,
         request: impl Fn(&Key) -> Result<builder::Request>,
     ) -> Result<Vec<PathBuf>> {
         let cache = self.jobs.cache();
@@ -1162,8 +1129,7 @@ impl Compiler {
 
         let compiled = missing_requests.len();
         if !missing_requests.is_empty() {
-            let live_cap = live_compile_concurrency();
-            let built = self.jobs.ensure_bounded(&missing_requests, live_cap)?;
+            let built = self.jobs.ensure_bounded(&missing_requests, max_jobs)?;
             for (index, directory) in missing_indices.into_iter().zip(built) {
                 directories[index] = Some(directory);
             }
@@ -1685,22 +1651,5 @@ mod tests {
             super::require_generation(7).is_err(),
             "leaving SourceScope must restore fail-fast behavior"
         );
-    }
-
-    #[test]
-    fn serving_traffic_guard_caps_live_compile_concurrency_and_restores_on_drop() {
-        let g1 = super::ServingTrafficGuard::enter();
-        let cap = super::live_compile_concurrency()
-            .expect("active serving traffic must cap background compile concurrency");
-        assert!((2..=4).contains(&cap));
-
-        let g2 = super::ServingTrafficGuard::enter();
-        drop(g1);
-        assert_eq!(
-            super::live_compile_concurrency(),
-            Some(cap),
-            "remaining co-resident serving guard must keep live compile cap active"
-        );
-        drop(g2);
     }
 }

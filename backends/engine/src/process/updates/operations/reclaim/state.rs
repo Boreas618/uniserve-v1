@@ -40,10 +40,7 @@ struct CancelWaiter {
 }
 
 /// Active Storage Server GPU-reclaim coordination state for one engine process.
-///
-/// Name retained temporarily across Wave 1 for sibling-owned control/job modules; no dynamic
-/// temporary switch host regions are created (`host_tier = false` keeps zero host mappings).
-pub(crate) struct SwitchHostState {
+pub(crate) struct ReclaimState {
     /// GPUs currently under an active Storage Server reclaim request.
     pub(super) active_gpus: BTreeSet<[u8; 16]>,
     /// Latest coalesced reclaim byte demand per GPU awaiting execution.
@@ -71,7 +68,7 @@ pub(crate) struct SwitchHostState {
     next_waiter: u64,
 }
 
-impl Default for SwitchHostState {
+impl Default for ReclaimState {
     fn default() -> Self {
         Self {
             active_gpus: BTreeSet::new(),
@@ -89,7 +86,7 @@ impl Default for SwitchHostState {
     }
 }
 
-/// RAII guard tracking one live detached reclaim worker in `SwitchHostState::workers`.
+/// RAII guard tracking one live detached reclaim worker in `ReclaimState::workers`.
 pub(super) struct ReclaimWorkerGuard {
     workers: Arc<(Mutex<usize>, Condvar)>,
 }
@@ -105,7 +102,7 @@ impl Drop for ReclaimWorkerGuard {
     }
 }
 
-impl SwitchHostState {
+impl ReclaimState {
     /// Registers one live reclaim worker thread and returns an RAII guard that decrements the
     /// count and wakes any waiting `lift_reclaim` when the worker exits.
     pub(super) fn enter_worker(&self) -> ReclaimWorkerGuard {
@@ -116,7 +113,7 @@ impl SwitchHostState {
     }
 
     /// Clones the worker-tracking handle so callers can wait for active reclaim workers to finish
-    /// unwinding without holding `SwitchHostState`'s lock.
+    /// unwinding without holding `ReclaimState`'s lock.
     pub(super) fn worker_tracker(&self) -> Arc<(Mutex<usize>, Condvar)> {
         Arc::clone(&self.workers)
     }
@@ -451,12 +448,6 @@ impl SwitchHostState {
             }
         }
         cleared
-    }
-
-    /// Always `false`: dynamic temporary switch host regions have been retired. Retained across
-    /// Wave 1 for sibling-owned control/job call sites.
-    pub(crate) const fn ready_to_detach(&self) -> bool {
-        false
     }
 }
 

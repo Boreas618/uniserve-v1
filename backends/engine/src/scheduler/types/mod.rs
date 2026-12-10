@@ -241,7 +241,7 @@ pub struct DemotedUnheld {
     pub blocks: u32,
     /// Total device bytes stored to the host tier in this pass.
     pub bytes: u64,
-    /// Per-context-class count of blocks stored in this pass, so `SwitchHostState` tracks exact
+    /// Per-context-class count of blocks stored in this pass, so `ReclaimState` tracks exact
     /// cumulative host occupancy across multi-step switch reclaims.
     pub by_class: Vec<u32>,
 }

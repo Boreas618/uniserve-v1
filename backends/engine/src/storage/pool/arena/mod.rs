@@ -72,7 +72,6 @@ use storage::runtime::Page;
 pub(crate) use extent::Extent;
 pub(crate) use split::{
     SplitRelease, SplitRestore, StepChunkState, StepGrowHandle, StepLayout, initial_dual_seed,
-    warm_rw_segments,
 };
 pub(crate) use view::Spare;
 pub use view::View;

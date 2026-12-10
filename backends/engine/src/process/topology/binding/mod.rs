@@ -106,7 +106,6 @@ use crate::executor::peers::{PendingResponse, Remote, operated};
 use crate::storage::client::{ReclaimGpuInfo, StorageClient, quota_limit};
 use crate::storage::graph_pool::GraphPool;
 use crate::storage::pool::KvStorage;
-use crate::storage::pool::host_pages::{HostPart, HostParts};
 use crate::storage::pool::info::CacheTable;
 use crate::storage::reload::{MetaWeights, Reload, paired};
 use crate::storage::weights::WeightStore;
@@ -254,8 +253,8 @@ pub(crate) struct Rank {
     /// resets of the units of segments created again.
     pub stream: Stream,
     /// Keeps this rank's private VMM and measurement-window accounting hook registered until the
-    /// rank closes (multiplexed across co-resident `EpochSlot`s on the same GPU).
-    pub _private: Option<Arc<crate::storage::client::SlotAccountingGuard>>,
+    /// rank closes (multiplexed across co-resident co-resident epochs on the same GPU).
+    pub _private: Option<Arc<crate::storage::client::AccountingGuard>>,
     /// How the rank loads its model.
     pub model: Arc<dyn ModelLoad>,
     /// The weights the rank serves, in its load's order, each with whether the model writes it
@@ -283,7 +282,7 @@ pub(super) struct BoundRank {
     pub(super) cache: Option<Arc<Mutex<KvStorage>>>,
     pub(super) graphs: Arc<Mutex<GraphPool>>,
     pub(super) stream: Stream,
-    pub(super) _private: Option<Arc<crate::storage::client::SlotAccountingGuard>>,
+    pub(super) _private: Option<Arc<crate::storage::client::AccountingGuard>>,
     pub(super) model: Arc<dyn ModelLoad>,
     pub(super) serving: Mutex<Vec<(WeightKey, bool)>>,
     pub(super) encodes: bool,
@@ -377,31 +376,6 @@ pub(crate) struct Replacement {
 
 pub(crate) use crate::storage::capacity::Room;
 
-/// Process-shared temporary switch-time host mappings owned by [`WeightBinding`].
-struct ArenaState {
-    /// Active temporary switch-time host parts attached during reclaim.
-    host_parts: Arc<HostParts>,
-    /// Temporary host parts whose worker-side `detach_host_regions` failed or cancelled: kept
-    /// registered until `WeightBinding` drops after all workers exit so `cuMemHostUnregister`
-    /// never races with in-flight GPU DMA.
-    retained_host_parts: Mutex<Vec<Arc<HostPart>>>,
-}
-
-impl ArenaState {
-    fn new() -> Self {
-        Self {
-            host_parts: Arc::new(HostParts::default()),
-            retained_host_parts: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn retain_on_failed_detach(&self, parts: Vec<Arc<HostPart>>) {
-        if !parts.is_empty() {
-            lock(&self.retained_host_parts).extend(parts);
-        }
-    }
-}
-
 /// Model target, candidate draft loads, expert redistribution, LoRA adapters, and poisoning
 /// state owned by [`WeightBinding`].
 struct ModelStore {
@@ -457,16 +431,13 @@ impl GraphLifecycle {
 }
 
 /// The weight binding of one process: composes per-rank state with orthogonal sub-domains
-/// (`PeerMesh`, `ArenaState`, `ModelStore`, `GraphLifecycle`, `QuotaLedger`) so each lock domain
-/// stays isolated.
+/// (`PeerMesh`, `ModelStore`, `GraphLifecycle`, `QuotaLedger`) so each lock domain stays isolated.
 pub(crate) struct WeightBinding {
     ranks: Vec<BoundRank>,
     mesh: PeerMesh,
-    arenas: ArenaState,
     models: ModelStore,
     graphs: GraphLifecycle,
     ledger: QuotaLedger,
-    serving_guard: Mutex<Option<crate::modules::kernels::ServingTrafficGuard>>,
 }
 
 /// An expert redistribution between its pairing and its commit.
@@ -656,19 +627,10 @@ impl WeightBinding {
         Self {
             ranks: ranks.into_iter().map(BoundRank::from_rank).collect(),
             mesh: PeerMesh::new(remotes),
-            arenas: ArenaState::new(),
             models: ModelStore::new(target),
             graphs: GraphLifecycle::new(),
             ledger,
-            serving_guard: Mutex::new(None),
         }
-    }
-
-    /// Reuses `host_parts` populated during startup rank binding so temporary switch-time host
-    /// attachments share the same per-`(region, part)` page-locked mapping registry.
-    pub(crate) fn with_host_parts(mut self, host_parts: Arc<HostParts>) -> Self {
-        self.arenas.host_parts = host_parts;
-        self
     }
 
     /// How many times a rank's model was opened for a kernel generation since the binding was
@@ -909,33 +871,6 @@ impl WeightBinding {
             .ledger
             .reserve_here(&self.ranks, |label, work| self.each(label, work))?;
         Ok(())
-    }
-
-    /// Updates the process-wide live-serving compile concurrency guard without blocking.
-    pub(crate) fn set_serving_idle_local(&self, idle: bool) {
-        let mut guard = lock(&self.serving_guard);
-        if idle {
-            *guard = None;
-        } else if guard.is_none() {
-            *guard = Some(crate::modules::kernels::ServingTrafficGuard::enter());
-        }
-    }
-
-    /// Relays the head's serving-idle transition to every peer's live-serving compile guard.
-    pub(crate) fn set_serving_idle_peers(&self, idle: bool) {
-        if self.mesh.is_empty() {
-            return;
-        }
-        if let Err(error) = self
-            .ask_peers(None, || DataOperation::ServingIdle { idle })
-            .and_then(expect_unit)
-        {
-            tracing::warn!(
-                idle,
-                %error,
-                "a peer did not apply serving-idle state for live compile concurrency"
-            );
-        }
     }
 
     /// What each of this process's ranks reserved as its warm process in its GPU's quota
@@ -1359,8 +1294,8 @@ impl WeightBinding {
                 target_region,
                 count,
             )?),
-            Op::DualReclaimInfo { groups, region } => {
-                OperatedReply::DualReclaim(self.dual_reclaim_info(&groups, region)?)
+            Op::DualLayout { groups, region } => {
+                OperatedReply::DualLayout(self.dual_layout(&groups, region)?)
             }
             Op::ParkDualSegments {
                 groups,
@@ -1378,9 +1313,7 @@ impl WeightBinding {
                 self.set_dual_rw_demand(&groups, region, demand_segments)?;
                 OperatedReply::Unit
             }
-            Op::GrowStepPages { coexisting_warm } => {
-                OperatedReply::Count(self.grow_step_pages_here(coexisting_warm)?)
-            }
+            Op::GrowStepPages => OperatedReply::Count(self.grow_step_pages_here()?),
             Op::LoweredLimits { fractions } => {
                 OperatedReply::LoweredLimits(self.lowered_here(&fractions)?)
             }
@@ -1403,10 +1336,6 @@ impl WeightBinding {
             }
             Op::SettleProcess => {
                 self.settle_process()?;
-                OperatedReply::Unit
-            }
-            Op::ServingIdle { idle } => {
-                self.set_serving_idle_local(idle);
                 OperatedReply::Unit
             }
             Op::InstantiateGraphs => {

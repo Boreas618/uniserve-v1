@@ -502,11 +502,11 @@ impl Arena {
 
     /// Authoritative [`DualPool`] ownership/mapping snapshot for `subregion` (`peer_region` filled
     /// by the caller), or `None` outside `"always"` dual-arena mode.
-    pub(crate) fn dual_reclaim_info(
+    pub(crate) fn dual_layout(
         &self,
         subregion: ArenaSubregion,
         peer_region: u8,
-    ) -> Option<super::super::info::DualReclaimInfo> {
+    ) -> Option<super::super::info::DualLayout> {
         let sub = DualShell::subregion_of(subregion)?;
         let segments = self.device.as_ref()?.segments.as_ref()?;
         let dual = segments.dual.as_ref()?;
@@ -523,7 +523,7 @@ impl Arena {
                 Subregion::Immutable,
             ),
         };
-        Some(super::super::info::DualReclaimInfo {
+        Some(super::super::info::DualLayout {
             peer_region,
             mapped,
             peer_mapped,

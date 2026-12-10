@@ -32,9 +32,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use storage::runtime::{
-    Completion, GroupId, HostAttachment, Open, Opened, Request, RequestId, Segments,
-};
+use storage::runtime::{Completion, GroupId, Open, Opened, Request, RequestId, Segments};
 
 use crate::batch::{BatchOutput, Capacity, ErrorCode, ScheduleOutput};
 use crate::storage::capacity::Room;
@@ -281,9 +279,9 @@ pub(crate) enum DataOperation {
         target_region: u8,
         count: u32,
     },
-    /// Responds with authoritative [`crate::storage::pool::info::DualReclaimInfo`] for `region`
+    /// Responds with authoritative [`crate::storage::pool::info::DualLayout`] for `region`
     /// across `groups`, or `None` outside `"always"` dual-arena mode.
-    DualReclaimInfo { groups: Vec<GroupId>, region: u8 },
+    DualLayout { groups: Vec<GroupId>, region: u8 },
     /// Parks `count` tail physical segments of `region` into the dual-arena free pool across every
     /// rank of `groups` off the worker step loop (non-blocking lease drain + one batched
     /// `park_range`), returning borrowed handles before the peer detaches.
@@ -305,7 +303,7 @@ pub(crate) enum DataOperation {
     },
     /// Maps trailing unmapped chunked VMM step-page chunks (`column = 1`) into available GPU room
     /// off worker threads (`WeightBinding::grow_step_pages`). Returns total chunks newly mapped.
-    GrowStepPages { coexisting_warm: bool },
+    GrowStepPages,
     /// Suspends the graph pools and releases every segment. Returns every rank's segment table.
     Sleep,
     /// Suspends the graph pools.
@@ -317,9 +315,6 @@ pub(crate) enum DataOperation {
     /// Re-settles exact `Item::Process` bytes on each device of the peer's ranks after a
     /// co-resident predecessor epoch retires.
     SettleProcess,
-    /// Updates whether the head's serving schedulers are currently idle, updating the live-serving
-    /// compilation concurrency guard on the peer.
-    ServingIdle { idle: bool },
     /// Instantiates every graph of the ranks' warm-up the probe left (`WeightBinding::instantiate_graphs`).
     InstantiateGraphs,
     /// Puts the redistribution of the routed experts made for `order` in place. Responds to each
@@ -362,15 +357,6 @@ pub(crate) enum DataOperation {
     /// Ends the member of the scheduler node's sanitizer `instance` on the peer's host, when
     /// the peer holds it (`crate::process::sanitizer::SanitizerMember::end`).
     EndSanitizerMember { instance: u64 },
-    /// Attaches temporary switch-time host regions on a peer's Storage Server and maps each local
-    /// rank's parts (`WeightBinding::attach_temporary_host_parts`).
-    AttachHost {
-        attachments: Vec<HostAttachment>,
-        entries: Vec<(u8, String, u64, u8)>,
-    },
-    /// Detaches temporary switch-time host regions from a peer's ranks and Storage Server
-    /// (`WeightBinding::detach_temporary_host_parts`).
-    DetachHost { names: Vec<String> },
     /// Queries reclaim context (`host_link_bytes_per_second`, `shared_cache_segments`,
     /// `has_other_epoch`) for `gpu` from the peer's local Storage Server head connection.
     ReclaimGpuInfo { gpu: [u8; 16] },
@@ -477,10 +463,9 @@ pub(crate) struct AdapterReport {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SetDualRwDemand`,
-    /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`, `ServingIdle`,
+    /// `SuspendGraphs`, `RestoreGraphs`, `ReserveServing`, `SettleProcess`,
     /// `InstantiateGraphs`, `LoadModules`, `PrepareWorkers`, `Reclaim`,
-    /// `StartSanitizerMember`, `EndSanitizerMember`, `AttachHost`, `DetachHost`,
-    /// `ReportReclaimed`).
+    /// `StartSanitizerMember`, `EndSanitizerMember`, `ReportReclaimed`).
     Unit,
     /// Boolean reply (`AwaitModules`, `AwaitPrepare`).
     Bool(bool),
@@ -507,8 +492,8 @@ pub(crate) enum OperatedReply {
     DualPool(Option<(u32, u32, u32, u32)>),
     /// Per-GPU reclaim context from a peer host's Storage Server (`DataOperation::ReclaimGpuInfo`).
     ReclaimGpuInfo(ReclaimGpuInfo),
-    /// Authoritative dual-arena ownership/mapping snapshot for reclaim (`DualReclaimInfo`).
-    DualReclaim(Option<crate::storage::pool::info::DualReclaimInfo>),
+    /// Authoritative dual-arena ownership/mapping snapshot for reclaim (`DualLayout`).
+    DualLayout(Option<crate::storage::pool::info::DualLayout>),
     /// Reports from a [`RankOperation`] (`DataOperation::Rank`).
     Rank(RankReports),
 }
@@ -530,7 +515,7 @@ impl OperatedReply {
             Self::ServingOrder(_) => "serving_order",
             Self::DualPool(_) => "dual_pool",
             Self::ReclaimGpuInfo(_) => "reclaim_gpu_info",
-            Self::DualReclaim(_) => "dual_reclaim",
+            Self::DualLayout(_) => "dual_layout",
             Self::Rank(_) => "rank",
         }
     }
@@ -1016,7 +1001,7 @@ mod link_tests {
                 target_region: 6,
                 count: 2,
             },
-            DataOperation::DualReclaimInfo {
+            DataOperation::DualLayout {
                 groups: groups.clone(),
                 region: 5,
             },
@@ -1034,15 +1019,12 @@ mod link_tests {
                 region: 6,
                 demand_segments: 4096,
             },
-            DataOperation::GrowStepPages {
-                coexisting_warm: true,
-            },
+            DataOperation::GrowStepPages,
             DataOperation::Sleep,
             DataOperation::SuspendGraphs,
             DataOperation::RestoreGraphs,
             DataOperation::ReserveServing,
             DataOperation::SettleProcess,
-            DataOperation::ServingIdle { idle: false },
             DataOperation::InstantiateGraphs,
             DataOperation::CommitExperts { order },
             DataOperation::ServingOrder,
@@ -1173,20 +1155,18 @@ mod link_tests {
                 }),
             },
             MainProcessResponse::Operated {
-                reply: OperatedReply::DualReclaim(Some(
-                    crate::storage::pool::info::DualReclaimInfo {
-                        peer_region: 0,
-                        mapped: 4,
-                        peer_mapped: 2,
-                        peer_borrowed: 1,
-                        peer_borrowed_floor: 1,
-                        parked_owned: 0,
-                        peer_parked_owned: 0,
-                        borrowed_tail: 0,
-                        owned: 5,
-                        seg_units: 16,
-                    },
-                )),
+                reply: OperatedReply::DualLayout(Some(crate::storage::pool::info::DualLayout {
+                    peer_region: 0,
+                    mapped: 4,
+                    peer_mapped: 2,
+                    peer_borrowed: 1,
+                    peer_borrowed_floor: 1,
+                    parked_owned: 0,
+                    peer_parked_owned: 0,
+                    borrowed_tail: 0,
+                    owned: 5,
+                    seg_units: 16,
+                })),
             },
             MainProcessResponse::Operated {
                 reply: OperatedReply::Rank(RankReports::None),

@@ -231,7 +231,7 @@ pub(crate) struct Capturer {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Monotonic per-`Capturer` slot identifier so multiple coexisting `EpochSlot`s inside one
+/// Monotonic per-`Capturer` slot identifier so multiple coexisting co-resident epochs inside one
 /// resident `hlse engine` process spawn uniquely named capture and retarget threads with zero
 /// cross-slot static interference.
 static NEXT_CAPTURER_SLOT: AtomicUsize = AtomicUsize::new(1);
