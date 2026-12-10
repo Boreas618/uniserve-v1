@@ -1339,8 +1339,10 @@ pub(crate) struct Region {
     /// Paired immutable (`kv_ro`) region when this region is the mutable (`kv_rw`) half of an
     /// open group's `[rw, ro]` dual-arena pair; derived from open groups and maintained in `inv()`.
     pub(crate) immutable_partner: Option<u8>,
-    /// Declarative monotonic target quota (in units) persisted by `Request::SetTarget`; `None`
-    /// when converged or no target watermark is active.
+    /// Persisted background withdrawal ceiling (in units) for an unnamed or closed-session
+    /// retained device region (`shrink_unnamed_for_withdraw`); cleared on region close/reopen or
+    /// whenever an open session acquires a lease. Active-lessee arenas synchronize shrinks
+    /// strictly via explicit `Request::SetTarget -> Completion::Resized` handshakes.
     pub(crate) target_units: Option<u32>,
 }
 
@@ -1646,7 +1648,7 @@ impl Region {
         self.closed
     }
 
-    /// Persisted declarative monotonic target capacity (in units), if active.
+    /// Persisted background withdrawal ceiling (in units) for an unnamed retained region, if any.
     pub(crate) fn target_units(&self) -> (res: Option<u32>)
         ensures
             res == self.target_units,
@@ -1654,8 +1656,8 @@ impl Region {
         self.target_units
     }
 
-    /// Updates the declarative monotonic target capacity (in units) without changing region runs
-    /// or unit conservation.
+    /// Updates the background withdrawal ceiling (in units) without changing region runs or unit
+    /// conservation.
     pub(crate) fn set_target_units(&mut self, target: Option<u32>)
         requires
             old(self).wf(old(self).id),
@@ -1708,8 +1710,10 @@ impl Region {
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
             final(self).immutable_partner == old(self).immutable_partner,
+            final(self).target_units == None,
     {
         self.closed = false;
+        self.target_units = None;
     }
 
     /// Shrinks all free units out of the region and marks it closed, returning the freed byte ranges.
@@ -1728,10 +1732,12 @@ impl Region {
             final(self).span == old(self).span,
             final(self).memory == old(self).memory,
             final(self).immutable_partner == old(self).immutable_partner,
+            final(self).target_units == None,
             forall|k: int| 0 <= k < left@.len() ==> left@[k].0 as int + left@[k].1 as int <= u64::MAX as int,
     {
         let left = self.shrink_from(0);
         self.closed = true;
+        self.target_units = None;
         left
     }
 
