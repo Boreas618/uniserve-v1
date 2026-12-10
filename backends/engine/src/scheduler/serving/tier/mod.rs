@@ -44,7 +44,10 @@ pub(in crate::scheduler) enum Listing {
 /// stores finish.
 pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) reply: Sender<DemotedUnheld>,
-    pub(super) pending: HashSet<Key>,
+    /// Pending host-store keys awaited by this region's `DemoteUnheld`, mapped to the exact
+    /// `Contexts` block identity on this region to demote or reclaim once the shared host store
+    /// settles.
+    pub(super) pending: HashMap<Key, usize>,
     pub(super) blocks: u32,
     pub(super) bytes: u64,
     pub(super) by_class: Vec<u32>,
