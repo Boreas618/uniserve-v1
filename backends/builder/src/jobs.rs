@@ -922,6 +922,34 @@ fn log_tail(log_path: &Path) -> String {
         .join("\n")
 }
 
+/// Opens `path` read-only for non-intrusive `flock` probing, creating it once with `create_new`
+/// only when missing. Because failed probes close an `O_RDONLY` descriptor (`IN_CLOSE_NOWRITE`),
+/// they never emit `IN_CLOSE_WRITE` to self or sibling `inotify` waiters.
+fn open_slot_readonly(path: &Path) -> std::io::Result<File> {
+    match File::open(path) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            match OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => return Err(create_err),
+            }
+            File::open(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Ensures lock files `0..count` exist before attaching an `inotify` watch so initial slot file
+/// creation does not deliver spurious `IN_CLOSE_WRITE` wakeups to the wait loop.
+fn ensure_slot_files(slots: &Path, count: usize) -> Result<()> {
+    for index in 0..count {
+        let path = slots.join(format!("{index}.lock"));
+        let _ = open_slot_readonly(&path).map_err(|error| Error::io(&path, error))?;
+    }
+    Ok(())
+}
+
 /// Acquires a bounded host compile slot from `slots`, runs `body` while holding the `flock` file
 /// lock, and unlocks + notifies waiters via `wake` (intra-process self-pipe) and kernel file close
 /// (`inotify` `IN_CLOSE_WRITE` for cross-process waiters) before returning (including on unwind).
@@ -934,9 +962,14 @@ fn with_slot<T>(
     mut read_memory: impl FnMut() -> Option<u64>,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    let max_slots = max_jobs.max(1);
+    ensure_slot_files(slots, max_slots)?;
+
     let (pipe_read, pipe_write) = wakeup_pipe().map_err(|error| Error::io(slots, error))?;
     let inotify = watch_slots_dir(slots);
-    let file = loop {
+    let mut fallback_slot: usize = 0;
+
+    let (lock_file, write_sentinel) = loop {
         let seen = wake.generation();
         drain_nonblocking(pipe_read.as_raw_fd());
         if let Some(ref inotify_fd) = inotify {
@@ -948,7 +981,7 @@ fn with_slot<T>(
         // Fail closed when host memory cannot be measured: serialize all compilations through
         // slot 0 rather than admitting parallel jobs with an unknown memory floor.
         let limit = match available {
-            Some(_) => max_jobs.max(1),
+            Some(_) => max_slots,
             None => 1,
         };
 
@@ -956,16 +989,45 @@ fn with_slot<T>(
         if !low_memory {
             for index in 0..limit {
                 let path = slots.join(format!("{index}.lock"));
-                let file = File::create(&path).map_err(|error| Error::io(&path, error))?;
+                // Probe with `O_RDONLY` so failed `try_lock` drops emit only `IN_CLOSE_NOWRITE`
+                // and never self-trigger `IN_CLOSE_WRITE` on `inotify`.
+                let file = open_slot_readonly(&path).map_err(|error| Error::io(&path, error))?;
                 if file.try_lock().is_err() {
                     continue;
                 }
-                acquired = Some(file);
+                // Only the lock winner opens a write-mode sentinel descriptor held for the job's
+                // lifetime: dropping `lock_file` then `write_sentinel` (or kernel cleanup on
+                // `SIGKILL`) emits exactly one `IN_CLOSE_WRITE` event to cross-process waiters.
+                let sentinel = OpenOptions::new()
+                    .write(true)
+                    .open(&path)
+                    .map_err(|error| Error::io(&path, error))?;
+                acquired = Some((file, sentinel));
                 break;
             }
         }
-        if let Some(file) = acquired {
-            break file;
+        if let Some(pair) = acquired {
+            break pair;
+        }
+
+        if !low_memory && inotify.is_none() {
+            // Without `inotify`, cross-process slot releases cannot write our intra-process
+            // self-pipe: block directly in the kernel via `flock` on one slot instead of hanging
+            // forever on `pipe_read`, then re-check host memory before proceeding.
+            let index = fallback_slot % limit;
+            fallback_slot = fallback_slot.wrapping_add(1);
+            let path = slots.join(format!("{index}.lock"));
+            let file = open_slot_readonly(&path).map_err(|error| Error::io(&path, error))?;
+            file.lock().map_err(|error| Error::io(&path, error))?;
+            if read_memory().is_some_and(|bytes| bytes < needed) {
+                drop(file);
+                continue;
+            }
+            let sentinel = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .map_err(|error| Error::io(&path, error))?;
+            break (file, sentinel);
         }
 
         if !wake.register_if_unchanged(seen, pipe_write.as_raw_fd()) {
@@ -1006,9 +1068,10 @@ fn with_slot<T>(
     drop((pipe_read, pipe_write, inotify));
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-    // Release the OS file lock before notifying waiters so the next thread acquires it
-    // immediately without an extra round-trip.
-    drop(file);
+    // Release the OS `flock` BEFORE closing `write_sentinel` so woken cross-process waiters see
+    // the unlocked slot immediately upon receiving `IN_CLOSE_WRITE`.
+    drop(lock_file);
+    drop(write_sentinel);
     wake.notify_all();
     match outcome {
         Ok(result) => result,
@@ -1106,7 +1169,6 @@ mod tests {
         let wake = Arc::new(SlotWake::new());
         let (held_tx, held_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let (probed_tx, probed_rx) = std::sync::mpsc::sync_channel::<()>(1);
 
         let holder_path = dir.path().to_path_buf();
         let holder_wake = Arc::clone(&wake);
@@ -1128,35 +1190,85 @@ mod tests {
         });
         held_rx.recv().unwrap();
 
-        let waiter_path = dir.path().to_path_buf();
-        let waiter_wake = Arc::clone(&wake);
-        let waiter = std::thread::spawn(move || {
-            let began = Instant::now();
-            with_slot(
-                &waiter_path,
-                1,
-                1024,
-                &waiter_wake,
-                Duration::from_secs(5),
-                || {
-                    let _ = probed_tx.try_send(());
-                    Some(1024 * 1024)
-                },
-                || Ok(began.elapsed()),
-            )
-            .unwrap()
-        });
+        let waiter_probes = Arc::new(AtomicUsize::new(0));
+        let mut waiters = Vec::new();
+        let (probed_tx, probed_rx) = std::sync::mpsc::sync_channel::<()>(2);
 
+        // Attach an independent `inotify` observer before launching two concurrent waiters so we
+        // can verify that failed `flock` probes emit ZERO `IN_CLOSE_WRITE` events (no self-spin
+        // and no multi-waiter ping-pong storm).
+        let observer = super::watch_slots_dir(dir.path()).expect("inotify watch");
+
+        for _ in 0..2 {
+            let waiter_path = dir.path().to_path_buf();
+            let waiter_wake = Arc::clone(&wake);
+            let probes = Arc::clone(&waiter_probes);
+            let tx = probed_tx.clone();
+            waiters.push(std::thread::spawn(move || {
+                let began = Instant::now();
+                with_slot(
+                    &waiter_path,
+                    1,
+                    1024,
+                    &waiter_wake,
+                    Duration::from_secs(5),
+                    || {
+                        probes.fetch_add(1, Ordering::SeqCst);
+                        let _ = tx.try_send(());
+                        Some(1024 * 1024)
+                    },
+                    || Ok(began.elapsed()),
+                )
+                .unwrap()
+            }));
+        }
+
+        // Wait deterministically until both waiters have probed once and blocked in `poll(2)`.
         probed_rx.recv().unwrap();
+        probed_rx.recv().unwrap();
+        // Yield once so any spurious self-triggered `IN_CLOSE_WRITE` event would be queued.
+        let mut obs_pfd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&observer),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `obs_pfd` points to a valid `pollfd` for the open `observer` descriptor.
+        let spurious = unsafe { libc::poll(&mut obs_pfd, 1, 0) };
+        assert_eq!(
+            spurious, 0,
+            "failed O_RDONLY slot probes must never emit IN_CLOSE_WRITE"
+        );
+        assert_eq!(
+            waiter_probes.load(Ordering::SeqCst),
+            2,
+            "waiters must park after 1 probe each without spinning while slot is held"
+        );
+
         let released_at = Instant::now();
         release_tx.send(()).unwrap();
         holder.join().unwrap();
 
-        let total = waiter.join().unwrap();
-        let wake_delay = released_at.elapsed();
+        for waiter in waiters {
+            let total = waiter.join().unwrap();
+            let wake_delay = released_at.elapsed();
+            assert!(
+                total < Duration::from_secs(1) && wake_delay < Duration::from_secs(1),
+                "expected immediate event-driven wake, waited {total:?} (wake delay {wake_delay:?})"
+            );
+        }
+        // Each waiter probed once while blocked and once (or twice when racing with sibling) on
+        // release: strictly bounded, never spinning.
         assert!(
-            total < Duration::from_secs(1) && wake_delay < Duration::from_secs(1),
-            "expected immediate event-driven wake, waited {total:?} (wake delay {wake_delay:?})"
+            waiter_probes.load(Ordering::SeqCst) <= 6,
+            "excessive waiter probes indicate spinning: {}",
+            waiter_probes.load(Ordering::SeqCst)
+        );
+        // Holder's `write_sentinel` close emitted `IN_CLOSE_WRITE` for cross-process watchers.
+        // SAFETY: `obs_pfd` points to the live `observer` descriptor.
+        let release_events = unsafe { libc::poll(&mut obs_pfd, 1, 1000) };
+        assert!(
+            release_events > 0,
+            "releasing a held slot must emit IN_CLOSE_WRITE for cross-process waiters"
         );
     }
 

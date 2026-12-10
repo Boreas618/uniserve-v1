@@ -354,7 +354,9 @@ pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
     let store = Store::host()?;
     let key = (digest.to_owned(), directory.to_owned());
     let verified = VERIFIED.get_or_init(|| {
-        std::sync::Mutex::new(super::BoundedLruSet::new(super::os_nofile_capacity()))
+        std::sync::Mutex::new(super::BoundedLruSet::with_byte_budget(
+            super::verified_cache_byte_budget(),
+        ))
     });
     if service::lock(verified).contains_and_touch(&key) {
         if store.tree_path(digest).is_file() {
@@ -364,7 +366,9 @@ pub fn held(digest: &str, directory: &Path) -> anyhow::Result<bool> {
     }
     let holds = store.held(digest, directory)?;
     if holds {
-        service::lock(verified).insert(key);
+        let entry_bytes =
+            std::mem::size_of::<(String, PathBuf)>() + key.0.capacity() + key.1.as_os_str().len();
+        service::lock(verified).insert(key, entry_bytes);
     }
     Ok(holds)
 }

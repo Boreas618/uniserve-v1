@@ -831,6 +831,9 @@ struct SharedProfile {
     /// Deduplicated declared symmetric buffer demand bytes per communicator `team_id` so peer
     /// ranks on the same host materialize pending multi-host fabric arenas with identical budgets.
     symmetric_demands: std::collections::BTreeMap<usize, usize>,
+    /// Signaled by rank 0 strictly after `ops::collective::commit_symmetric` completes on this
+    /// host so follower ranks never sample `layout_digest()` while rank 0 is still carving.
+    commit_ready: Arc<ProfileShare<()>>,
     profiles: Profiles,
     keys: Keys,
     peaks: Peaks,
@@ -1362,214 +1365,251 @@ fn load_rank(
         ProfileRole::Follower(_) | ProfileRole::Solo => None,
     };
 
-    let (profiles, keys, peaks, has_content, deferred_symmetric, symmetric_demands) =
-        if let Some(shared) = adopted {
-            let mut keys = shared.keys;
-            keys.extend(meta.open_keys().iter().cloned());
-            tracing::info!(
-                rank = model_runner.rank(),
-                elapsed_ms = elapsed_ms(),
-                "the rank adopted its symmetric group's profile"
-            );
-            (
-                shared.profiles,
-                keys,
-                shared.peaks,
-                shared.has_content,
-                Vec::new(),
-                shared.symmetric_demands,
-            )
-        } else if !super::model::computes_tokens(meta.as_ref()) {
-            // A model of no token step: its calls are profiled once each over the deployment's
-            // largest requests, which states the kernels they launch and the media region one call's
-            // activations take beside every slot's buffers.
-            let (_, functions) = model_runner.media_functions()?;
-            let (processors, modules) = model_runner.processors();
-            let records = model_runner
-                .media_records(&processors, &modules)
-                .context("lowering the deployment's largest requests for the rank's profile run")?;
-            let partitionings = model_runner.partitionings(&groups_guard.block_axes);
-            let (mut keys, measured, deferred) = profile_media(
-                &model_runner,
-                (meta.as_ref(), &experts),
-                &functions,
-                &partitionings,
-                &records,
-                profilers,
-            )
-            .context("profiling the rank's media calls")?;
-            keys.extend(meta.open_keys().iter().cloned());
-            let peaks = super::media::media_peaks(measured);
-            let profiles = Profiles::default();
-            let demands = ops::collective::symmetric_demand_bytes(&deferred)
-                .context("computing declared media symmetric buffer demand")?;
-            if let Some(guard) = lead_guard {
-                guard.complete(SharedProfile {
-                    symmetric: has_symmetric,
-                    symmetric_demands: demands.clone(),
-                    profiles: profiles.clone(),
-                    keys: keys.clone(),
-                    peaks,
-                    has_content: false,
-                });
-            }
-            (profiles, keys, peaks, false, deferred, demands)
+    let (
+        profiles,
+        keys,
+        peaks,
+        has_content,
+        deferred_symmetric,
+        symmetric_demands,
+        symmetric_commit_guard,
+        adopted_commit_ready,
+    ) = if let Some(shared) = adopted {
+        let mut keys = shared.keys;
+        keys.extend(meta.open_keys().iter().cloned());
+        tracing::info!(
+            rank = model_runner.rank(),
+            elapsed_ms = elapsed_ms(),
+            "the rank adopted its symmetric group's profile"
+        );
+        (
+            shared.profiles,
+            keys,
+            shared.peaks,
+            shared.has_content,
+            Vec::new(),
+            shared.symmetric_demands,
+            None,
+            Some(shared.commit_ready),
+        )
+    } else if !super::model::computes_tokens(meta.as_ref()) {
+        // A model of no token step: its calls are profiled once each over the deployment's
+        // largest requests, which states the kernels they launch and the media region one call's
+        // activations take beside every slot's buffers.
+        let (_, functions) = model_runner.media_functions()?;
+        let (processors, modules) = model_runner.processors();
+        let records = model_runner
+            .media_records(&processors, &modules)
+            .context("lowering the deployment's largest requests for the rank's profile run")?;
+        let partitionings = model_runner.partitionings(&groups_guard.block_axes);
+        let (mut keys, measured, deferred) = profile_media(
+            &model_runner,
+            (meta.as_ref(), &experts),
+            &functions,
+            &partitionings,
+            &records,
+            profilers,
+        )
+        .context("profiling the rank's media calls")?;
+        keys.extend(meta.open_keys().iter().cloned());
+        let peaks = super::media::media_peaks(measured);
+        let profiles = Profiles::default();
+        let demands = ops::collective::symmetric_demand_bytes(&deferred)
+            .context("computing declared media symmetric buffer demand")?;
+        let commit_guard = if let Some(guard) = lead_guard {
+            let commit_ready = Arc::new(ProfileShare::new());
+            let commit_guard = LeadGuard::new(Arc::clone(&commit_ready));
+            guard.complete(SharedProfile {
+                symmetric: has_symmetric,
+                symmetric_demands: demands.clone(),
+                commit_ready,
+                profiles: profiles.clone(),
+                keys: keys.clone(),
+                peaks,
+                has_content: false,
+            });
+            Some(commit_guard)
         } else {
-            let meta_member = match &union {
-                Some((group, targets, place, multiprocessors)) => model_runner.union_member(
-                    (device, *multiprocessors),
-                    meta.as_ref(),
-                    Arc::clone(group),
-                    join_hook(Arc::clone(group), Arc::clone(targets), *place),
-                )?,
-                None => None,
-            };
-            let inputs = step::ModelRunner::input_bytes(&meta_config, meta.as_ref())?;
-            crate::modules::kernels::ensure_base();
-            let unserved = Arc::new(crate::modules::kernels::generation(0));
-            let mut profiled = model_runner.runner(
-                Arc::clone(&meta),
-                meta_config.clone(),
-                Graphs::meta(Arc::clone(&unserved), inputs),
-                None,
-                &meta_cache,
-                groups_guard.group.clone(),
-                meta_member,
-                &unserved,
-            )?;
-
-            // A rank that encodes content profiles its step runner lent its content staging and
-            // records its content-encoding kernel keys on the meta device.
-            let has_content = model_runner.encodes_images(meta.as_ref())?;
-            if has_content {
-                profiled.set_content()?;
-            }
-            let (profiles, mut deferred) = match backing {
-                // A shadow rank's buckets are probe steps, each of which projects its logits rows'
-                // logits beside the step (`step::ModelRunner::shadow_forward`). Defer symmetric buffer
-                // carving across all probe buckets so `commit_symmetric` packs every buffer of this
-                // communicator into one batched `cuMulticastCreate` / `cuMulticastBindMem` instead of
-                // one multicast object per symmetric buffer.
-                Backing::Sanitizer { .. } => {
-                    let graphs = crate::runner::Forward::graphs(&profiled);
-                    let buckets: Vec<_> = crate::runner::Forward::buckets(&profiled)
-                        .into_iter()
-                        .chain(crate::runner::Forward::eager_buckets(&profiled))
-                        .collect();
-                    graphs.set_defer_profile_symmetric(true);
-                    let profiled_result = buckets.iter().try_for_each(|bucket| {
-                        graphs
-                            .profile_with(
-                                bucket,
-                                crate::runner::Forward::packages(&profiled),
-                                || profiled.shadow_forward(bucket).map(drop),
-                            )
-                            .map(|_| ())
-                    });
-                    graphs.set_defer_profile_symmetric(false);
-                    let deferred = graphs.take_deferred_profile_symmetric();
-                    profiled_result?;
-                    (graphs.profiles(), deferred)
-                }
-                Backing::Serving { .. } | Backing::Meta { .. } => {
-                    // The instances beside the profiled runner, each over a meta model and owners of
-                    // its own; a member of an expert union profiles alone, its exchange recorded by
-                    // its one member.
-                    let beside = match &union {
-                        Some(_) => Vec::new(),
-                        None => profile_instances(
-                            &model_runner,
-                            profilers.saturating_sub(1),
-                            (&layout, &experts),
-                            (&unserved, inputs),
-                            groups_guard.group.as_ref(),
-                            has_content,
-                        )?,
-                    };
-                    profile(&profiled, beside)?
-                }
-            };
-            tracing::info!(
-                rank = model_runner.rank(),
-                elapsed_ms = elapsed_ms(),
-                instances = profilers,
-                "the rank's step runner was profiled"
-            );
-            let mut keys = keys(&profiled);
-            keys.extend(meta.open_keys().iter().cloned());
-            let graphs = crate::runner::Forward::graphs(&profiled);
-            let serving = Peaks {
-                graph: graphs.peak(),
-                widest: 0,
-                inputs: graphs.input_peak(),
-                buffers: 0,
-                state: 0,
-            };
-            drop(profiled);
-
-            // The region is sized for the widest shape the deployment's options allow, so that a
-            // generation of other buckets computes in it rather than in a region of its own beside
-            // serving. A shadow rank computes its own probe steps alone.
-            let widest = match backing {
-                Backing::Sanitizer { .. } => None,
-                Backing::Serving { .. } | Backing::Meta { .. } => {
-                    let member = match &union {
-                        Some((group, targets, place, multiprocessors)) => model_runner
-                            .union_member(
-                                (device, *multiprocessors),
-                                meta.as_ref(),
-                                Arc::clone(group),
-                                join_hook(Arc::clone(group), Arc::clone(targets), *place),
-                            )?,
-                        None => None,
-                    };
-                    widest_peaks(
-                        &model_runner,
-                        (&meta, &layout),
-                        &unserved,
-                        (groups_guard.group.as_ref(), member),
-                        has_content,
-                    )
-                    .context("profiling the widest buckets the deployment's options allow")?
-                }
-            };
-            let peaks = match widest {
-                Some((widest, widest_deferred)) => {
-                    deferred.extend(widest_deferred);
-                    tracing::info!(
-                        rank = model_runner.rank(),
-                        serving = serving.graph,
-                        widest = widest.graph,
-                        "the rank's region holds the widest buckets the deployment's options allow"
-                    );
-                    Peaks {
-                        graph: serving.graph.max(widest.graph),
-                        widest: widest.graph,
-                        inputs: serving.inputs.max(widest.inputs),
-                        ..serving
-                    }
-                }
-                None => serving,
-            };
-
-            if has_content && !matches!(backing, Backing::Sanitizer { .. }) {
-                let (encode_keys, _) = ContentState::profile_encode(meta.as_ref(), &unserved)?;
-                keys.extend(encode_keys);
-            }
-            let demands = ops::collective::symmetric_demand_bytes(&deferred)
-                .context("computing declared symmetric buffer demand")?;
-            if let Some(guard) = lead_guard {
-                guard.complete(SharedProfile {
-                    symmetric: has_symmetric,
-                    symmetric_demands: demands.clone(),
-                    profiles: profiles.clone(),
-                    keys: keys.clone(),
-                    peaks,
-                    has_content,
-                });
-            }
-            (profiles, keys, peaks, has_content, deferred, demands)
+            None
         };
+        (
+            profiles,
+            keys,
+            peaks,
+            false,
+            deferred,
+            demands,
+            commit_guard,
+            None,
+        )
+    } else {
+        let meta_member = match &union {
+            Some((group, targets, place, multiprocessors)) => model_runner.union_member(
+                (device, *multiprocessors),
+                meta.as_ref(),
+                Arc::clone(group),
+                join_hook(Arc::clone(group), Arc::clone(targets), *place),
+            )?,
+            None => None,
+        };
+        let inputs = step::ModelRunner::input_bytes(&meta_config, meta.as_ref())?;
+        crate::modules::kernels::ensure_base();
+        let unserved = Arc::new(crate::modules::kernels::generation(0));
+        let mut profiled = model_runner.runner(
+            Arc::clone(&meta),
+            meta_config.clone(),
+            Graphs::meta(Arc::clone(&unserved), inputs),
+            None,
+            &meta_cache,
+            groups_guard.group.clone(),
+            meta_member,
+            &unserved,
+        )?;
+
+        // A rank that encodes content profiles its step runner lent its content staging and
+        // records its content-encoding kernel keys on the meta device.
+        let has_content = model_runner.encodes_images(meta.as_ref())?;
+        if has_content {
+            profiled.set_content()?;
+        }
+        let (profiles, mut deferred) = match backing {
+            // A shadow rank's buckets are probe steps, each of which projects its logits rows'
+            // logits beside the step (`step::ModelRunner::shadow_forward`). Defer symmetric buffer
+            // carving across all probe buckets so `commit_symmetric` packs every buffer of this
+            // communicator into one batched `cuMulticastCreate` / `cuMulticastBindMem` instead of
+            // one multicast object per symmetric buffer.
+            Backing::Sanitizer { .. } => {
+                let graphs = crate::runner::Forward::graphs(&profiled);
+                let buckets: Vec<_> = crate::runner::Forward::buckets(&profiled)
+                    .into_iter()
+                    .chain(crate::runner::Forward::eager_buckets(&profiled))
+                    .collect();
+                graphs.set_defer_profile_symmetric(true);
+                let profiled_result = buckets.iter().try_for_each(|bucket| {
+                    graphs
+                        .profile_with(bucket, crate::runner::Forward::packages(&profiled), || {
+                            profiled.shadow_forward(bucket).map(drop)
+                        })
+                        .map(|_| ())
+                });
+                graphs.set_defer_profile_symmetric(false);
+                let deferred = graphs.take_deferred_profile_symmetric();
+                profiled_result?;
+                (graphs.profiles(), deferred)
+            }
+            Backing::Serving { .. } | Backing::Meta { .. } => {
+                // The instances beside the profiled runner, each over a meta model and owners of
+                // its own; a member of an expert union profiles alone, its exchange recorded by
+                // its one member.
+                let beside = match &union {
+                    Some(_) => Vec::new(),
+                    None => profile_instances(
+                        &model_runner,
+                        profilers.saturating_sub(1),
+                        (&layout, &experts),
+                        (&unserved, inputs),
+                        groups_guard.group.as_ref(),
+                        has_content,
+                    )?,
+                };
+                profile(&profiled, beside)?
+            }
+        };
+        tracing::info!(
+            rank = model_runner.rank(),
+            elapsed_ms = elapsed_ms(),
+            instances = profilers,
+            "the rank's step runner was profiled"
+        );
+        let mut keys = keys(&profiled);
+        keys.extend(meta.open_keys().iter().cloned());
+        let graphs = crate::runner::Forward::graphs(&profiled);
+        let serving = Peaks {
+            graph: graphs.peak(),
+            widest: 0,
+            inputs: graphs.input_peak(),
+            buffers: 0,
+            state: 0,
+        };
+        drop(profiled);
+
+        // The region is sized for the widest shape the deployment's options allow, so that a
+        // generation of other buckets computes in it rather than in a region of its own beside
+        // serving. A shadow rank computes its own probe steps alone.
+        let widest = match backing {
+            Backing::Sanitizer { .. } => None,
+            Backing::Serving { .. } | Backing::Meta { .. } => {
+                let member = match &union {
+                    Some((group, targets, place, multiprocessors)) => model_runner.union_member(
+                        (device, *multiprocessors),
+                        meta.as_ref(),
+                        Arc::clone(group),
+                        join_hook(Arc::clone(group), Arc::clone(targets), *place),
+                    )?,
+                    None => None,
+                };
+                widest_peaks(
+                    &model_runner,
+                    (&meta, &layout),
+                    &unserved,
+                    (groups_guard.group.as_ref(), member),
+                    has_content,
+                )
+                .context("profiling the widest buckets the deployment's options allow")?
+            }
+        };
+        let peaks = match widest {
+            Some((widest, widest_deferred)) => {
+                deferred.extend(widest_deferred);
+                tracing::info!(
+                    rank = model_runner.rank(),
+                    serving = serving.graph,
+                    widest = widest.graph,
+                    "the rank's region holds the widest buckets the deployment's options allow"
+                );
+                Peaks {
+                    graph: serving.graph.max(widest.graph),
+                    widest: widest.graph,
+                    inputs: serving.inputs.max(widest.inputs),
+                    ..serving
+                }
+            }
+            None => serving,
+        };
+
+        if has_content && !matches!(backing, Backing::Sanitizer { .. }) {
+            let (encode_keys, _) = ContentState::profile_encode(meta.as_ref(), &unserved)?;
+            keys.extend(encode_keys);
+        }
+        let demands = ops::collective::symmetric_demand_bytes(&deferred)
+            .context("computing declared symmetric buffer demand")?;
+        let commit_guard = if let Some(guard) = lead_guard {
+            let commit_ready = Arc::new(ProfileShare::new());
+            let commit_guard = LeadGuard::new(Arc::clone(&commit_ready));
+            guard.complete(SharedProfile {
+                symmetric: has_symmetric,
+                symmetric_demands: demands.clone(),
+                commit_ready,
+                profiles: profiles.clone(),
+                keys: keys.clone(),
+                peaks,
+                has_content,
+            });
+            Some(commit_guard)
+        } else {
+            None
+        };
+        (
+            profiles,
+            keys,
+            peaks,
+            has_content,
+            deferred,
+            demands,
+            commit_guard,
+            None,
+        )
+    };
     tracing::info!(
         rank = model_runner.rank(),
         elapsed_ms = elapsed_ms(),
@@ -1584,37 +1624,57 @@ fn load_rank(
     // demand declared during profiling (double-buffered for concurrent serving + trial hot
     // updates; zero bytes allocated if no symmetric buffers were declared on that axis), then
     // commit all deferred buffers in strict canonical order.
-    let materialize_pending = |group: Option<&Arc<ops::Group>>, members: Option<&[usize]>| {
-        if let (Some(group), Some(members)) = (group, members)
-            && let Some(heap) = group.communicator().symmetric()
-            && heap.is_fabric_pending()
-        {
-            let demand = symmetric_demands.get(&heap.team_id()).copied().unwrap_or(0);
-            let arena_bytes = demand.saturating_mul(2);
-            let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
-                let total = send.len().checked_mul(members.len()).ok_or_else(|| {
-                    platform::Error::InvalidArgument(
-                        "host exchange buffer length overflow".to_owned(),
-                    )
-                })?;
-                let mut records = vec![0u8; total];
-                host.all_gather_subgroup(members, send, &mut records)
-                    .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
-                Ok(records)
-            };
-            let _ = heap.materialize_fabric(&exchange, arena_bytes);
-        }
-    };
-    materialize_pending(groups_guard.group.as_ref(), group_members.as_deref());
+    let materialize_pending =
+        |label: &str, group: Option<&Arc<ops::Group>>, members: Option<&[usize]>| -> Result<()> {
+            if let (Some(group), Some(members)) = (group, members)
+                && let Some(heap) = group.communicator().symmetric()
+                && heap.is_fabric_pending()
+            {
+                let demand = symmetric_demands.get(&heap.team_id()).copied().unwrap_or(0);
+                let arena_bytes = demand.saturating_mul(2);
+                let exchange = |send: &[u8]| -> platform::Result<Vec<u8>> {
+                    let total = send.len().checked_mul(members.len()).ok_or_else(|| {
+                        platform::Error::InvalidArgument(
+                            "host exchange buffer length overflow".to_owned(),
+                        )
+                    })?;
+                    let mut records = vec![0u8; total];
+                    host.all_gather_subgroup(members, send, &mut records)
+                        .map_err(|err| platform::Error::InvalidArgument(err.to_string()))?;
+                    Ok(records)
+                };
+                heap.materialize_fabric(&exchange, arena_bytes)
+                    .with_context(|| {
+                        format!(
+                            "materializing fabric multicast arena for {label} \
+                             (requested {arena_bytes} bytes)"
+                        )
+                    })?;
+            }
+            Ok(())
+        };
+    materialize_pending(
+        "worker group",
+        groups_guard.group.as_ref(),
+        group_members.as_deref(),
+    )?;
     for check in &block_checks {
         let axis_group = check
             .axis_slot
             .and_then(|slot| groups_guard.block_axes.get(slot))
             .map(|(_, _, g)| g);
-        materialize_pending(axis_group, check.members.as_deref());
+        materialize_pending(&check.label, axis_group, check.members.as_deref())?;
     }
     ops::collective::commit_symmetric(deferred_symmetric)
         .context("reserving the rank's symmetric buffers in canonical order")?;
+    if let Some(guard) = symmetric_commit_guard {
+        guard.complete(());
+    }
+    if let Some(commit_ready) = adopted_commit_ready {
+        commit_ready
+            .wait()
+            .map_err(|msg| anyhow::anyhow!("rank 0 symmetric buffer commit failed: {msg}"))?;
+    }
 
     if matches!(backing, Backing::Serving { .. }) {
         if peaks.inputs > 0 {

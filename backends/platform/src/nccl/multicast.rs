@@ -1286,15 +1286,23 @@ impl SymmetricHeap {
 
     /// Materializes a pending multi-host MNNVL fabric multicast arena sized to
     /// `requested_arena_bytes` (aligned to multicast granularity across all participating ranks via
-    /// `exchange`). Returns `true` if materialized, or `false` when declared demand is zero or
-    /// fabric setup failed.
+    /// `exchange`).
+    ///
+    /// Returns `Ok(true)` when materialized (or already materialized), `Ok(false)` when declared
+    /// demand across all ranks is zero so no HBM was allocated, and `Err(...)` if non-zero demand
+    /// materialization failed on any rank or host.
+    ///
+    /// # Errors
+    ///
+    /// Fails if fabric handle exchange, multicast allocation/binding, or cross-host materialization
+    /// consensus fails when declared demand is non-zero.
     pub fn materialize_fabric(
         &self,
         exchange: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
         requested_arena_bytes: usize,
-    ) -> bool {
+    ) -> Result<bool> {
         match &self.backend {
-            HeapBackend::Local(_) => true,
+            HeapBackend::Local(_) => Ok(true),
             HeapBackend::Fabric {
                 team,
                 device,

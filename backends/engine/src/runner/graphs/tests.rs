@@ -1765,3 +1765,80 @@ fn on_demand_install_enforces_deterministic_lru_bound_and_allows_reinstall() {
         state.lifecycle.graphs.len()
     );
 }
+
+#[test]
+fn faulted_front_stream_point_freezes_queue_without_returning_faulted_graph_leases() {
+    use hlse_core::graph_lease::lifecycle::{GraphLifecycle, StreamItemKind};
+
+    use super::update::{StreamDrainQueue, StreamPoll};
+
+    let mut lifecycle = GraphLifecycle::new(1);
+    lifecycle.map_range(1).unwrap();
+    lifecycle.map_range(2).unwrap();
+    lifecycle.install_on_demand(0, 1, &[1]).unwrap();
+    let g1 = *lifecycle.active.get(&(0, 1)).unwrap();
+    lifecycle.launch_graph(g1).unwrap();
+    lifecycle.drop_graph(g1).unwrap();
+
+    let mut drains = StreamDrainQueue::new();
+    // Point 1 covers `g1`'s launch + drop point (2 entries) and will fault when polled.
+    drains.record(lifecycle.stream_queue.len(), false);
+    assert_eq!(drains.untracked(lifecycle.stream_queue.len()), 0);
+
+    lifecycle.install_on_demand(1, 1, &[2]).unwrap();
+    let g2 = *lifecycle.active.get(&(1, 1)).unwrap();
+    lifecycle.launch_graph(g2).unwrap();
+    lifecycle.drop_graph(g2).unwrap();
+
+    // Point 2 covers `g2`'s entries and reports Ready, sitting strictly behind faulted Point 1.
+    drains.record(lifecycle.stream_queue.len(), true);
+    let queue_len_before = lifecycle.stream_queue.len();
+    assert_eq!(queue_len_before, 4);
+
+    let mut passed = 0usize;
+    drains.drain(
+        |ready| {
+            if ready {
+                StreamPoll::Ready
+            } else {
+                StreamPoll::Faulted
+            }
+        },
+        || match lifecycle.pass_stream() {
+            Ok(item) => {
+                passed += 1;
+                if matches!(item.kind, StreamItemKind::Point) {
+                    let _ = lifecycle.return_leases(item.graph);
+                }
+                true
+            }
+            Err(_) => false,
+        },
+    );
+
+    assert!(drains.is_faulted());
+    assert_eq!(passed, 0, "must not advance past a faulted front point");
+    assert_eq!(
+        lifecycle.stream_queue.len(),
+        queue_len_before,
+        "stream_queue head must remain intact when the front drain point faults"
+    );
+    assert!(
+        lifecycle.is_range_leased(1) && lifecycle.graphs.contains_key(&g1),
+        "faulted graph g1 must retain its leases rather than being released prematurely"
+    );
+    assert!(
+        lifecycle.is_range_leased(2) && lifecycle.graphs.contains_key(&g2),
+        "graph g2 behind a faulted front must not be released out of FIFO order"
+    );
+    // Subsequent ready points recorded after a fault stay quarantined without shifting `tracked`.
+    drains.record(lifecycle.stream_queue.len(), true);
+    drains.drain(
+        |_| StreamPoll::Ready,
+        || {
+            passed += 1;
+            true
+        },
+    );
+    assert_eq!(passed, 0);
+}
