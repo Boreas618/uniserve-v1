@@ -514,8 +514,9 @@ impl Wal {
     /// Updates `WalEntry.request.transfer` and `evaluated_epoch` if `wal_id` is still placed on
     /// `(hold, engine_request)`, keeping subsequent `MigrationCause::Drain`/`Transfer`
     /// continuations and daemon `exec` checkpoints in sync with the engine scheduler's
-    /// `SetTransfer` policy while ignoring entries that already migrated or ended. Preserves
-    /// `Wal::state -> WalEntry` lock order.
+    /// `SetTransfer` policy while ignoring entries that already migrated or ended. Returns the
+    /// prior `(transfer, evaluated_epoch)` so callers can restore WAL state cleanly if the
+    /// `SetTransfer` RPC fails. Preserves `Wal::state -> WalEntry` lock order.
     pub(crate) fn set_transfer_if_placed(
         &self,
         wal_id: RequestId,
@@ -523,25 +524,39 @@ impl Wal {
         engine_request: RequestId,
         transfer: bool,
         evaluated_epoch: u64,
-    ) -> bool {
+    ) -> Option<(bool, u64)> {
         let state = self.lock();
-        let Some(entry) = state.entries.get(&wal_id) else {
-            return false;
-        };
+        let entry = state.entries.get(&wal_id)?;
         let mut guard = lock_entry(entry);
         let matches_placement = guard.placement.as_ref().is_some_and(|placement| {
             Arc::ptr_eq(&placement.hold, hold) && placement.engine_request == engine_request
         });
         if !matches_placement {
-            return false;
+            return None;
         }
+        let prev_epoch = guard.evaluated_epoch;
         if let Some(Request::Generation(generation)) = &mut guard.request {
+            let prev = (generation.transfer, prev_epoch);
             generation.transfer = transfer;
             guard.evaluated_epoch = evaluated_epoch;
-            true
+            Some(prev)
         } else {
-            false
+            None
         }
+    }
+
+    /// Restores `(prev_transfer, prev_epoch)` recorded by [`Self::set_transfer_if_placed`] if
+    /// `wal_id` is still placed at `(hold, engine_request)` after a failed `SetTransfer` RPC.
+    pub(crate) fn restore_transfer_if_placed(
+        &self,
+        wal_id: RequestId,
+        hold: &Arc<RequestHold>,
+        engine_request: RequestId,
+        prev_transfer: bool,
+        prev_epoch: u64,
+    ) {
+        let _ =
+            self.set_transfer_if_placed(wal_id, hold, engine_request, prev_transfer, prev_epoch);
     }
 
     /// Attaches an existing [`WalEntry`] (shared with [`RequestEvents`]) into the leader's index,
