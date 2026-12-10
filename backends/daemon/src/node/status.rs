@@ -148,67 +148,59 @@ pub(crate) fn watch(leader: &Arc<Leader>, recorder: Recorder, stop: &Cancellatio
     let mut previous = states(leader);
     let weak = Arc::downgrade(leader);
     let stopped = stop.clone();
-    let transitions = recorder.clone();
     tokio::spawn(async move {
+        // Initial gauge snapshot on startup before entering the event/refresh loop.
+        if let Some(leader) = weak.upgrade() {
+            sample_deployment(&leader, &recorder);
+        }
+        let mut ticks = tokio::time::interval(PERIOD);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so storage sampling runs after startup settles.
+        ticks.tick().await;
+        let mut storage_in_flight = false;
+        let (storage_tx, mut storage_rx) =
+            tokio::sync::mpsc::channel::<anyhow::Result<Vec<NodeUsage>>>(1);
+
         loop {
             tokio::select! {
                 () = stopped.cancelled() => return,
-                () = changes.changed() => {}
-            }
-            let Some(leader) = weak.upgrade() else {
-                return;
-            };
-            let current = states(&leader);
-            for (replica, (state, reason)) in current.iter().enumerate() {
-                let before = previous.get(replica).map(|(state, _)| *state);
-                if before != Some(*state) {
-                    let from = before.unwrap_or(ServingState::Starting);
-                    engine(&transitions, replica, from, *state, reason.as_deref());
+                () = changes.changed() => {
+                    let Some(leader) = weak.upgrade() else {
+                        return;
+                    };
+                    let current = states(&leader);
+                    for (replica, (state, reason)) in current.iter().enumerate() {
+                        let before = previous.get(replica).map(|(state, _)| *state);
+                        if before != Some(*state) {
+                            let from = before.unwrap_or(ServingState::Starting);
+                            engine(&recorder, replica, from, *state, reason.as_deref());
+                        }
+                    }
+                    previous = current;
+                    sample_deployment(&leader, &recorder);
+                }
+                _ = ticks.tick() => {
+                    let Some(leader) = weak.upgrade() else {
+                        return;
+                    };
+                    sample_deployment(&leader, &recorder);
+                    if !storage_in_flight {
+                        storage_in_flight = true;
+                        let tx = storage_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            if let Some(reports) = leader.storage_reports() {
+                                let _ = tx.blocking_send(reports);
+                            }
+                        });
+                    }
+                }
+                Some(reports) = storage_rx.recv() => {
+                    storage_in_flight = false;
+                    record_storage_reports(&recorder, reports);
                 }
             }
-            previous = current;
         }
     });
-
-    let weak = Arc::downgrade(leader);
-    let wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    {
-        let stopped = stop.clone();
-        let wake = Arc::clone(&wake);
-        tokio::spawn(async move {
-            stopped.cancelled().await;
-            let (lock, condvar) = &*wake;
-            *service::lock(lock) = true;
-            condvar.notify_all();
-        });
-    }
-    let sampling = std::thread::Builder::new()
-        .name("status".to_owned())
-        .spawn(move || {
-            loop {
-                let (lock, condvar) = &*wake;
-                if *service::lock(lock) {
-                    return;
-                }
-                let Some(leader) = weak.upgrade() else {
-                    return;
-                };
-                sample(&leader, &recorder);
-                drop(leader);
-
-                // Wait for the next sample period, waking immediately when `stop` is cancelled.
-                let guard = service::lock(lock);
-                let (guard, _) = condvar
-                    .wait_timeout_while(guard, PERIOD, |done| !*done)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                if *guard {
-                    return;
-                }
-            }
-        });
-    if let Err(error) = sampling {
-        warn!("the status gauges are not sampled: no thread started: {error}");
-    }
 }
 
 /// Each replica's serving state, and why when it states a reason.
@@ -244,23 +236,20 @@ const STORAGE_GAUGES: [&str; 6] = [
     "hlse_host_unallocated_bytes",
 ];
 
-/// Writes one reading of every gauge of `leader` into `recorder`.
-///
-/// A sample states each gauge it reads whole, as a Prometheus collector does at a scrape: every
-/// series that stands now, and none that ended. A series of such a gauge the sample did not write
-/// (a state a replica left, a generation no engine serves under, a released reservation) is
-/// marked stale, so that a state-set gauge such as `hlse_replica_state` has exactly one state
-/// at `1` per replica.
+/// Writes one reading of every gauge of `leader` (deployment + storage) into `recorder`.
+#[cfg(test)]
 fn sample(leader: &Leader, recorder: &Recorder) {
+    sample_deployment(leader, recorder);
+    if let Some(reports) = leader.storage_reports() {
+        record_storage_reports(recorder, reports);
+    }
+}
+
+/// Writes one reading of every deployment/replica/epoch gauge of `leader` into `recorder`.
+fn sample_deployment(leader: &Leader, recorder: &Recorder) {
     let revision = recorder.revision();
     let store = recorder.store();
-    // Every series this sample writes is written at or after `began`.
     let began = store.now();
-    let ended = |gauges: &[&str]| {
-        for gauge in gauges {
-            store.mark_stale(gauge, began, |_| true);
-        }
-    };
     let set = |name: &str, labels: &Labels, value: f64| {
         if let Err(error) = store.set(name, labels, revision, value) {
             warn!(metric = name, "a status gauge was not recorded: {error}");
@@ -297,19 +286,29 @@ fn sample(leader: &Leader, recorder: &Recorder) {
         .into();
         set("hlse_epoch_state", &labels, 1.0);
     }
-    ended(&DEPLOYMENT_GAUGES);
+    for gauge in DEPLOYMENT_GAUGES {
+        store.mark_stale(gauge, began, |_| true);
+    }
+}
 
-    let Some(reports) = leader.storage_reports() else {
-        return;
+fn record_storage_reports(recorder: &Recorder, reports: anyhow::Result<Vec<NodeUsage>>) {
+    let revision = recorder.revision();
+    let store = recorder.store();
+    let began = store.now();
+    let set = |name: &str, labels: &Labels, value: f64| {
+        if let Err(error) = store.set(name, labels, revision, value) {
+            warn!(metric = name, "a status gauge was not recorded: {error}");
+        }
     };
     match reports {
         Ok(nodes) => {
             for node in &nodes {
                 storage(node, &set);
             }
-            ended(&STORAGE_GAUGES);
+            for gauge in STORAGE_GAUGES {
+                store.mark_stale(gauge, began, |_| true);
+            }
         }
-        // Storage the nodes did not report is not known to have ended.
         Err(error) => warn!("the nodes' storage was not read: {error:#}"),
     }
 }

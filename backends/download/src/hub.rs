@@ -32,12 +32,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE};
+use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, RANGE, RETRY_AFTER};
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror_ext::AsReport as _;
 
+use crate::Progress;
 use crate::error::{Error, Result};
 
 /// The Hub's endpoint when `HF_ENDPOINT` names none.
@@ -58,13 +59,10 @@ const DEFAULT_LISTING_TIMEOUT: Duration = Duration::from_secs(10);
 /// this one stops waiting for it: a downloader that writes nothing for this long is stuck.
 const LOCK_SILENCE: Duration = Duration::from_secs(120);
 
-/// How often a wait for another process's download looks at it again.
-const LOCK_POLL: Duration = Duration::from_millis(200);
-
 /// Maximum attempts for transient HTTP 429/5xx or connection errors (initial try + 2 retries).
 const MAX_HTTP_ATTEMPTS: usize = 3;
 
-/// Base backoff between transient HTTP retries.
+/// Base backoff between transient HTTP retries when the server specifies no `Retry-After`.
 const RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
 
 /// Buffer threshold before flushing downloaded bytes to the blocking I/O pool, keeping Tokio's
@@ -373,6 +371,7 @@ pub struct Hub {
     cache: CacheDir,
     fallback_caches: Vec<CacheDir>,
     offline: bool,
+    timeout: Duration,
     listing_timeout: Duration,
 }
 
@@ -515,6 +514,7 @@ impl Hub {
             cache,
             fallback_caches,
             offline: settings.offline,
+            timeout: settings.timeout,
             listing_timeout: settings.listing_timeout,
         })
     }
@@ -596,6 +596,19 @@ impl Hub {
         asset: &HubAsset,
         selection: Option<&[String]>,
     ) -> Result<Snapshot> {
+        let progress = Progress::new();
+        self.snapshot_with_progress(asset, selection, &progress)
+            .await
+    }
+
+    /// Like [`Self::snapshot`], reporting monotonic byte/stage progress into `progress` so
+    /// [`crate::protocol::Service`] emits heartbeats only while the transfer advances.
+    pub(crate) async fn snapshot_with_progress(
+        &self,
+        asset: &HubAsset,
+        selection: Option<&[String]>,
+        progress: &Progress,
+    ) -> Result<Snapshot> {
         if let Some(selection) = selection {
             for name in selection {
                 if !plain_path(name) {
@@ -630,7 +643,7 @@ impl Hub {
             }
         }
 
-        let (commit, scope) = self.listing(asset).await?;
+        let (commit, scope) = self.listing(asset, progress).await?;
         let wanted = wanted(asset, &scope, selection)?;
         let whole = selection.is_none();
         let files = relative(asset, &wanted);
@@ -646,7 +659,9 @@ impl Hub {
             {
                 let mut all_valid = true;
                 for file in &wanted {
-                    if !verify_file_digest(root.join(&file.path), file.clone()).await? {
+                    if !verify_file_digest(root.join(&file.path), file.clone(), progress.clone())
+                        .await?
+                    {
                         all_valid = false;
                         break;
                     }
@@ -678,7 +693,7 @@ impl Hub {
             )?;
         }
         for file in &wanted {
-            self.place(asset, &commit, file).await?;
+            self.place(asset, &commit, file, progress).await?;
         }
         if whole {
             self.finish(asset, &commit, scope)?;
@@ -709,7 +724,11 @@ impl Hub {
 
     /// The commit `asset`'s revision names and the files of `asset`'s scope, as the Hub lists
     /// them, every name checked before it becomes a path.
-    async fn listing(&self, asset: &HubAsset) -> Result<(String, Vec<Listed>)> {
+    async fn listing(
+        &self,
+        asset: &HubAsset,
+        progress: &Progress,
+    ) -> Result<(String, Vec<Listed>)> {
         let remote = |message: String| Error::Remote {
             model: asset.to_string(),
             message,
@@ -746,6 +765,7 @@ impl Hub {
                 error.as_report()
             ))
         })?;
+        progress.advance(body.len() as u64);
         let listing: Listing = serde_json::from_slice(&body)
             .map_err(|error| remote(format!("the revision's listing does not parse: {error}")))?;
 
@@ -783,17 +803,25 @@ impl Hub {
 
     /// Makes `file` of `asset` at `commit` present in the primary cache's snapshot: a link to its
     /// blob, which is fetched first when the cache does not hold a verified copy of it.
-    async fn place(&self, asset: &HubAsset, commit: &str, file: &Listed) -> Result<()> {
+    async fn place(
+        &self,
+        asset: &HubAsset,
+        commit: &str,
+        file: &Listed,
+        progress: &Progress,
+    ) -> Result<()> {
         let pointer = asset.snapshot_root(&self.cache, commit).join(&file.path);
-        if sized(&pointer, file.size) && verify_file_digest(pointer.clone(), file.clone()).await? {
+        if sized(&pointer, file.size)
+            && verify_file_digest(pointer.clone(), file.clone(), progress.clone()).await?
+        {
             return Ok(());
         }
         let blobs = asset.folder(&self.cache).join("blobs");
         let blob = blobs.join(&file.blob);
-        let blob_valid =
-            sized(&blob, file.size) && verify_file_digest(blob.clone(), file.clone()).await?;
+        let blob_valid = sized(&blob, file.size)
+            && verify_file_digest(blob.clone(), file.clone(), progress.clone()).await?;
         if !blob_valid {
-            self.download(asset, commit, file, &blobs).await?;
+            self.download(asset, commit, file, &blobs, progress).await?;
         }
         link(&pointer, file)
     }
@@ -809,6 +837,7 @@ impl Hub {
         commit: &str,
         file: &Listed,
         blobs: &Path,
+        progress: &Progress,
     ) -> Result<()> {
         let remote = |message: String| Error::Remote {
             model: asset.at_commit(commit),
@@ -818,14 +847,24 @@ impl Hub {
             let path = path.to_path_buf();
             move |source| Error::Io { path, source }
         };
-        std::fs::create_dir_all(blobs).map_err(io(blobs))?;
+        let blobs_dir = blobs.to_path_buf();
+        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&blobs_dir))
+            .await
+            .map_err(|error| remote(format!("creating blobs directory: {error}")))?
+            .map_err(io(blobs))?;
         let blob = blobs.join(&file.blob);
         let partial = blobs.join(format!("{}.incomplete", file.blob));
-        let _lock = lock_blob(&blobs.join(format!("{}.lock", file.blob)), &partial)
-            .await
-            .map_err(remote)?;
+        let _lock = lock_blob(
+            blobs.join(format!("{}.lock", file.blob)),
+            partial.clone(),
+            progress.clone(),
+        )
+        .await
+        .map_err(remote)?;
         // Another process may have finished the blob while this one waited for its lock.
-        if sized(&blob, file.size) && verify_file_digest(blob.clone(), file.clone()).await? {
+        if sized(&blob, file.size)
+            && verify_file_digest(blob.clone(), file.clone(), progress.clone()).await?
+        {
             return Ok(());
         }
 
@@ -834,6 +873,7 @@ impl Hub {
         let file_meta = file.clone();
         let partial_path = partial.clone();
         let blob_path = blob.clone();
+        let prep_progress = progress.clone();
         let prepared = tokio::task::spawn_blocking(move || -> std::io::Result<PreparedPartial> {
             let mut target = std::fs::OpenOptions::new()
                 .create(true)
@@ -848,7 +888,7 @@ impl Hub {
             }
             let mut hasher = FileHasher::for_file(&file_meta);
             if have > 0 {
-                hash_prefix(&mut target, have, &mut hasher)?;
+                hash_prefix(&mut target, have, &mut hasher, &prep_progress)?;
             }
             // If a previous crash happened after writing the last byte but before `rename`,
             // `have == file.size`: verify and promote directly instead of sending an invalid
@@ -979,6 +1019,7 @@ impl Hub {
                     }
                     pending.extend_from_slice(&chunk);
                     have = after;
+                    progress.advance(chunk.len() as u64);
                     if pending.len() >= WRITE_FLUSH_BYTES {
                         let batch =
                             std::mem::replace(&mut pending, Vec::with_capacity(WRITE_FLUSH_BYTES));
@@ -1042,9 +1083,9 @@ impl Hub {
         Ok(())
     }
 
-    /// Executes an HTTP request with bounded exponential backoff on transient failures (`429`,
-    /// `5xx`, or non-timeout connection errors). Timeouts fail immediately without multiplying
-    /// the configured timeout budget.
+    /// Executes an HTTP request with bounded jittered backoff on transient failures (`429`,
+    /// `5xx`, or non-timeout connection errors), honoring HTTP `Retry-After` when present.
+    /// Timeouts fail immediately without multiplying the configured timeout budget.
     async fn send_with_retry(
         &self,
         mut build: impl FnMut() -> reqwest::RequestBuilder,
@@ -1058,7 +1099,8 @@ impl Hub {
                     let retryable =
                         status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
                     if retryable && attempt < MAX_HTTP_ATTEMPTS {
-                        let delay = RETRY_BASE_DELAY * (1u32 << (attempt - 1));
+                        let delay = retry_after(&response, self.timeout)
+                            .unwrap_or_else(|| jittered_backoff(attempt));
                         tokio::time::sleep(delay).await;
                         continue;
                     }
@@ -1068,8 +1110,7 @@ impl Hub {
                     let retryable =
                         !error.is_timeout() && (error.is_connect() || error.is_request());
                     if retryable && attempt < MAX_HTTP_ATTEMPTS {
-                        let delay = RETRY_BASE_DELAY * (1u32 << (attempt - 1));
-                        tokio::time::sleep(delay).await;
+                        tokio::time::sleep(jittered_backoff(attempt)).await;
                         continue;
                     }
                     return Err(error);
@@ -1109,9 +1150,29 @@ async fn flush_batch(
     .await
 }
 
+/// Parses a delay-seconds `Retry-After` header (RFC 9110 §10.2.3), clamped to `max_wait`.
+fn retry_after(response: &reqwest::Response, max_wait: Duration) -> Option<Duration> {
+    let raw = response.headers().get(RETRY_AFTER)?.to_str().ok()?.trim();
+    let seconds: u64 = raw.parse().ok()?;
+    Some(Duration::from_secs(seconds).min(max_wait))
+}
+
+/// Computes exponential backoff with sub-millisecond wall-clock jitter to avoid synchronized retry
+/// herds across concurrent workers.
+fn jittered_backoff(attempt: usize) -> Duration {
+    let shift = u32::try_from(attempt.saturating_sub(1)).unwrap_or(0).min(8);
+    let base = RETRY_BASE_DELAY.saturating_mul(1u32 << shift);
+    let base_ns = u64::try_from(base.as_nanos()).unwrap_or(u64::MAX).max(1);
+    let salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos() as u64)
+        ^ u64::from(std::process::id()).wrapping_mul(0x9e37_79b9);
+    base + Duration::from_nanos(salt % base_ns)
+}
+
 /// Verifies that `path` exists as a regular file of `file.size` bytes whose digest matches
 /// `file.expected_digest()` (LFS SHA-256 or Git blob SHA-1), running on the blocking pool.
-async fn verify_file_digest(path: PathBuf, file: Listed) -> Result<bool> {
+async fn verify_file_digest(path: PathBuf, file: Listed, progress: Progress) -> Result<bool> {
     let error_path = path.clone();
     tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
         let mut opened = match std::fs::File::open(&path) {
@@ -1124,7 +1185,7 @@ async fn verify_file_digest(path: PathBuf, file: Listed) -> Result<bool> {
             return Ok(false);
         }
         let mut hasher = FileHasher::for_file(&file);
-        hash_prefix(&mut opened, file.size, &mut hasher)?;
+        hash_prefix(&mut opened, file.size, &mut hasher, &progress)?;
         Ok(hasher.finalize_hex() == file.expected_digest())
     })
     .await
@@ -1342,42 +1403,68 @@ fn link(pointer: &Path, file: &Listed) -> Result<()> {
     Ok(())
 }
 
-/// Takes the lock serializing `partial`'s download among processes, waiting while another
-/// holder's partial file keeps changing and giving up once it stays unchanged for
-/// [`LOCK_SILENCE`]. Lock files are intentionally left in place to preserve `flock(2)` inode
-/// identity across concurrent contenders.
-async fn lock_blob(path: &Path, partial: &Path) -> std::result::Result<std::fs::File, String> {
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .map_err(|error| format!("opening the lock {}: {error}", path.display()))?;
-    let written = || {
-        std::fs::metadata(partial)
-            .ok()
-            .map(|facts| (facts.len(), facts.modified().ok()))
+/// Takes the `flock(2)` serializing `partial`'s download among processes via blocking kernel wait
+/// on Tokio's blocking pool (waking immediately when the peer releases or exits, with zero polling
+/// sleep). While contended, observes `partial`'s size/mtime on [`service::download::HEARTBEAT`]
+/// ticks, advancing `progress` whenever the peer writes bytes and failing after [`LOCK_SILENCE`]
+/// with no writes. Lock files stay in place to preserve `flock(2)` inode identity across contenders.
+async fn lock_blob(
+    path: PathBuf,
+    partial: PathBuf,
+    progress: Progress,
+) -> std::result::Result<std::fs::File, String> {
+    let lock_path = path.clone();
+    let mut locking =
+        tokio::task::spawn_blocking(move || -> std::result::Result<std::fs::File, String> {
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .map_err(|error| format!("opening the lock {}: {error}", lock_path.display()))?;
+            lock.lock()
+                .map_err(|error| format!("locking {}: {error}", lock_path.display()))?;
+            Ok(lock)
+        });
+
+    let read_state = |partial: PathBuf| async move {
+        tokio::task::spawn_blocking(move || {
+            std::fs::metadata(&partial)
+                .ok()
+                .map(|facts| (facts.len(), facts.modified().ok()))
+        })
+        .await
+        .ok()
+        .flatten()
     };
-    let mut seen = written();
+
+    let mut seen = read_state(partial.clone()).await;
     let mut changed = Instant::now();
+    let start = tokio::time::Instant::now() + service::download::HEARTBEAT;
+    let mut watch = tokio::time::interval_at(start, service::download::HEARTBEAT);
     loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(lock),
-            Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(format!("locking {}: {error}", path.display()));
+        tokio::select! {
+            locked = &mut locking => {
+                return locked.map_err(|error| format!("locking {}: {error}", path.display()))?;
+            }
+            _ = watch.tick() => {
+                let now = read_state(partial.clone()).await;
+                if now != seen {
+                    if let Some((len, _)) = now {
+                        let prev = seen.map_or(0, |(prev_len, _)| prev_len);
+                        progress.advance(len.saturating_sub(prev));
+                    } else {
+                        progress.advance(1);
+                    }
+                    seen = now;
+                    changed = Instant::now();
+                } else if changed.elapsed() >= LOCK_SILENCE {
+                    return Err(format!(
+                        "another process holds its download and wrote nothing for {LOCK_SILENCE:?}"
+                    ));
+                }
             }
         }
-        let now = written();
-        if now != seen {
-            seen = now;
-            changed = Instant::now();
-        } else if changed.elapsed() >= LOCK_SILENCE {
-            return Err(format!(
-                "another process holds its download and wrote nothing for {LOCK_SILENCE:?}"
-            ));
-        }
-        tokio::time::sleep(LOCK_POLL).await;
     }
 }
 
@@ -1532,11 +1619,12 @@ impl Sha1 {
     }
 }
 
-/// Feeds the first `length` bytes of `file` to `hasher`.
+/// Feeds the first `length` bytes of `file` to `hasher`, advancing `progress` per read chunk.
 fn hash_prefix(
     file: &mut std::fs::File,
     length: u64,
     hasher: &mut FileHasher,
+    progress: &Progress,
 ) -> std::io::Result<()> {
     file.seek(SeekFrom::Start(0))?;
     let mut prefix = file.take(length);
@@ -1547,6 +1635,7 @@ fn hash_prefix(
             return Ok(());
         }
         hasher.update(&buffer[..read]);
+        progress.advance(read as u64);
     }
 }
 

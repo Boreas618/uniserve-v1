@@ -31,21 +31,16 @@ thread_local! {
     static REMAINING: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
-/// RAII guard restoring the thread-local remaining deadline on scope exit (including unwinds).
-pub(crate) struct RemainingGuard {
-    previous: Option<Duration>,
-}
-
-impl Drop for RemainingGuard {
-    fn drop(&mut self) {
-        REMAINING.set(self.previous);
-    }
-}
-
-/// Sets what the running call's deadline leaves for the duration of the returned guard.
-pub(crate) fn with_remaining(remaining: Option<Duration>) -> RemainingGuard {
+/// Runs `f` with the calling instance's remaining deadline set in thread-local storage, always
+/// restoring the previous value even if `f` unwinds.
+pub(crate) fn with_remaining<R>(remaining: Option<Duration>, f: impl FnOnce() -> R) -> R {
     let previous = REMAINING.replace(remaining);
-    RemainingGuard { previous }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    REMAINING.set(previous);
+    match outcome {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 /// How long a call of the running instance may wait: what its deadline leaves, or

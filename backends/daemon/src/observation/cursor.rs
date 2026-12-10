@@ -160,11 +160,11 @@ impl Cursor {
                     return false;
                 };
                 self.core
-                    .read_series((&name, &labels, revision), |instrument, bucket| {
+                    .read_series((&name, &labels, revision), |instrument, bucket, end_ns| {
                         // Each row is written alone; the batch places the separators.
                         let mut alone = true;
                         write_stat_row_json(
-                            rest, &mut alone, &name, instrument, &labels, revision, bucket,
+                            rest, &mut alone, &name, instrument, &labels, revision, bucket, end_ns,
                         );
                         ends.push_back(rest.len());
                     });
@@ -174,14 +174,15 @@ impl Cursor {
                 if std::mem::replace(read, true) {
                     return false;
                 }
-                self.core
-                    .visit_prometheus_rows(|name, instrument, labels, revision, bucket| {
+                self.core.visit_prometheus_rows(
+                    |name, instrument, labels, revision, bucket, end_ns| {
                         let mut alone = true;
                         write_stat_row_json(
-                            rest, &mut alone, name, instrument, labels, revision, bucket,
+                            rest, &mut alone, name, instrument, labels, revision, bucket, end_ns,
                         );
                         ends.push_back(rest.len());
-                    });
+                    },
+                );
                 true
             }
             Source::Events {

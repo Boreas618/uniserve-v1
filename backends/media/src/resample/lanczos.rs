@@ -9,6 +9,12 @@
 //! module keeps that structure: the same coefficient grid, the same
 //! quantization of the weights, the same accumulation bias and the same clip.
 
+use std::any::Any;
+use std::collections::VecDeque;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
 use super::elements;
 use crate::{Error, Result};
 
@@ -181,37 +187,290 @@ fn pass(
     }
 }
 
-/// Minimum RGB24 output bytes before spawning worker threads (65,536 pixels * 3 bytes).
-/// Small images run inline to avoid OS thread spawn overhead and oversubscription under
-/// concurrent worker load.
+/// Minimum RGB24 output bytes before dispatching bands onto the global resample worker pool
+/// (65,536 pixels * 3 bytes). Small images run inline to avoid synchronization overhead.
 const PARALLEL_BYTES_THRESHOLD: usize = 65_536 * 3;
 
-/// Runs `work` over every row of `out`, sharing large images across host threads.
+/// Maximum parallelism (persistent workers + calling thread) used for a single image pass so
+/// high-core hosts bound total resample threads instead of spawning threads per resize.
+const MAX_RESAMPLE_WORKERS: usize = 16;
+
+/// Shared synchronization state for one synchronous [`over_rows`] scatter/gather batch.
+struct BatchState {
+    remaining: AtomicUsize,
+    done_lock: Mutex<()>,
+    done_cvar: Condvar,
+    panicked: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+impl BatchState {
+    fn new(pending_jobs: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(pending_jobs),
+            done_lock: Mutex::new(()),
+            done_cvar: Condvar::new(),
+            panicked: Mutex::new(None),
+        }
+    }
+
+    fn record_panic(&self, payload: Box<dyn Any + Send>) {
+        let mut slot = self
+            .panicked
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if slot.is_none() {
+            *slot = Some(payload);
+        }
+    }
+
+    fn complete_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Acquire `done_lock` before notifying so a waiter that checked `remaining` under
+            // `done_lock` cannot miss this wakeup.
+            let _guard = self
+                .done_lock
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            self.done_cvar.notify_all();
+        }
+    }
+
+    fn wait_done(&self) {
+        let mut guard = self
+            .done_lock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while self.remaining.load(Ordering::Acquire) != 0 {
+            guard = self
+                .done_cvar
+                .wait(guard)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
+    }
+}
+
+/// One row-band task queued onto the global bounded [`ResamplePool`].
+///
+/// The raw pointers (`env`, `out_ptr`) borrow stack data owned by the calling [`over_rows`]
+/// frame; [`BatchGuard`] guarantees that [`over_rows`] does not return or unwind until every
+/// queued `RowJob` for its batch has finished executing and released those pointers.
+struct RowJob {
+    run: fn(*const (), usize, *mut u8, usize, usize),
+    env: *const (),
+    first_row: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+    row_bytes: usize,
+    batch: Arc<BatchState>,
+}
+
+// SAFETY: `RowJob` is only constructed for `F: Fn(usize, &mut [u8]) + Sync` (so sharing `env`
+// across threads is sound) and each job owns a strictly disjoint `&mut [u8]` slice (`out_ptr`,
+// `out_len`) partitioned by `chunks_mut`. `BatchGuard` keeps both borrows alive until all jobs
+// complete.
+unsafe impl Send for RowJob {}
+
+impl RowJob {
+    fn execute(self) {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            (self.run)(
+                self.env,
+                self.first_row,
+                self.out_ptr,
+                self.out_len,
+                self.row_bytes,
+            );
+        }));
+        if let Err(payload) = result {
+            self.batch.record_panic(payload);
+        }
+        self.batch.complete_one();
+    }
+}
+
+/// Bounded process-wide worker thread pool for LANCZOS row passes.
+///
+/// Concurrent requests share these fixed worker threads rather than spawning a fresh OS thread
+/// per resize pass, preventing thread-creation storms and host oversubscription.
+struct ResamplePool {
+    /// Total parallelism (persistent background workers + the calling thread).
+    parallelism: usize,
+    queue: Mutex<VecDeque<RowJob>>,
+    wake: Condvar,
+}
+
+impl ResamplePool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ResamplePool> = OnceLock::new();
+        POOL.get_or_init(Self::new)
+    }
+
+    fn new() -> Self {
+        let parallelism = std::thread::available_parallelism()
+            .map_or(1, |count| count.get().clamp(1, MAX_RESAMPLE_WORKERS));
+        Self {
+            parallelism,
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn ensure_workers(&'static self) {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let background = self.parallelism.saturating_sub(1);
+            for index in 0..background {
+                let _ = std::thread::Builder::new()
+                    .name(format!("hlse-media-resample-{index}"))
+                    .spawn(move || self.worker_loop());
+            }
+        });
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let job = {
+                let mut queue = self
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                loop {
+                    if let Some(job) = queue.pop_front() {
+                        break job;
+                    }
+                    queue = self
+                        .wake
+                        .wait(queue)
+                        .unwrap_or_else(|poison| poison.into_inner());
+                }
+            };
+            job.execute();
+        }
+    }
+
+    fn try_pop(&self) -> Option<RowJob> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .pop_front()
+    }
+}
+
+/// Ensures every queued job referencing the caller's stack frame completes before [`over_rows`]
+/// returns or unwinds.
+struct BatchGuard {
+    batch: Arc<BatchState>,
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        self.batch.wait_done();
+    }
+}
+
+fn run_band<F: Fn(usize, &mut [u8]) + Sync>(
+    env: *const (),
+    first_row: usize,
+    out_ptr: *mut u8,
+    out_len: usize,
+    row_bytes: usize,
+) {
+    // SAFETY: `env` points to the live `F` owned by `over_rows`, which stays pinned on the
+    // caller's stack until `BatchGuard::drop` observes `remaining == 0`. `out_ptr..out_ptr+out_len`
+    // is a unique disjoint band split from `out` via `chunks_mut`.
+    let (work, band) = unsafe {
+        (
+            &*env.cast::<F>(),
+            std::slice::from_raw_parts_mut(out_ptr, out_len),
+        )
+    };
+    for (offset, bytes) in band.chunks_exact_mut(row_bytes).enumerate() {
+        work(first_row + offset, bytes);
+    }
+}
+
+/// Runs `work` over every row of `out`, sharing large images across the global bounded
+/// [`ResamplePool`].
 ///
 /// A reference image is enlarged on a request's critical path, and a row of a pass reads the source
 /// and writes its own bytes alone, so the rows run side by side and change no byte.
-fn over_rows(out: &mut [u8], row_bytes: usize, work: impl Fn(usize, &mut [u8]) + Sync) {
+fn over_rows<F: Fn(usize, &mut [u8]) + Sync>(out: &mut [u8], row_bytes: usize, work: F) {
     let rows = out.len() / row_bytes.max(1);
-    if rows <= 1 || out.len() < PARALLEL_BYTES_THRESHOLD {
+    let pool = ResamplePool::global();
+    if rows <= 1 || out.len() < PARALLEL_BYTES_THRESHOLD || pool.parallelism <= 1 {
         for (row, bytes) in out.chunks_exact_mut(row_bytes).enumerate() {
             work(row, bytes);
         }
         return;
     }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |count| count.get().min(16))
-        .min(rows);
+
+    pool.ensure_workers();
+    let workers = pool.parallelism.min(rows);
     let run = rows.div_ceil(workers).max(1);
-    let work = &work;
-    std::thread::scope(|scope| {
-        for (band, rows) in out.chunks_mut(run * row_bytes).enumerate() {
-            scope.spawn(move || {
-                for (row, bytes) in rows.chunks_exact_mut(row_bytes).enumerate() {
-                    work(band * run + row, bytes);
-                }
+
+    let mut bands = out.chunks_mut(run * row_bytes);
+    let Some(first_band) = bands.next() else {
+        return;
+    };
+    let tail_bands: Vec<(usize, *mut u8, usize)> = bands
+        .enumerate()
+        .map(|(index, slice)| ((index + 1) * run, slice.as_mut_ptr(), slice.len()))
+        .collect();
+
+    if tail_bands.is_empty() {
+        for (row, bytes) in first_band.chunks_exact_mut(row_bytes).enumerate() {
+            work(row, bytes);
+        }
+        return;
+    }
+
+    let batch = Arc::new(BatchState::new(tail_bands.len()));
+    let guard = BatchGuard {
+        batch: Arc::clone(&batch),
+    };
+    let env: *const () = (&raw const work).cast::<()>();
+    {
+        let mut queue = pool
+            .queue
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for (first_row, out_ptr, out_len) in tail_bands {
+            queue.push_back(RowJob {
+                run: run_band::<F>,
+                env,
+                first_row,
+                out_ptr,
+                out_len,
+                row_bytes,
+                batch: Arc::clone(&batch),
             });
         }
-    });
+        pool.wake.notify_all();
+    }
+
+    // Execute the first band inline on the calling thread, then help drain queued jobs while
+    // waiting for our remaining bands so concurrent callers never stall passively.
+    for (row, bytes) in first_band.chunks_exact_mut(row_bytes).enumerate() {
+        work(row, bytes);
+    }
+    while batch.remaining.load(Ordering::Acquire) != 0 {
+        if let Some(job) = pool.try_pop() {
+            job.execute();
+        } else {
+            batch.wait_done();
+            break;
+        }
+    }
+
+    drop(guard);
+    if let Some(payload) = batch
+        .panicked
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take()
+    {
+        panic::resume_unwind(payload);
+    }
 }
 
 /// Pillow's `clip8`: the fixed-point sum's integer part clamped to a byte.

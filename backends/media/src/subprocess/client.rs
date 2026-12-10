@@ -21,7 +21,7 @@ use super::protocol::{
     CHANNEL_OPTION, LIFELINE_OPTION, Request, Response, ensure_no_descriptors,
     map_optional_payload, optional_fd, response_error, seal_from_writer, seal_to_memfd,
 };
-use crate::limits::{CALL_CPU, CALL_GRACE, CHILD_ADDRESS_SPACE, CHILD_PROCESSES, OUTPUT_BYTES};
+use crate::limits::{ChildLimits, STREAM_CHUNK_BYTES};
 use crate::types::{AudioTransform, ContainerFormat, DecodedTrack, Rgb24Frames, VideoClip};
 use crate::{Error, Result};
 
@@ -76,18 +76,28 @@ pub struct Client {
     connection: Connection,
     lifeline: Option<OwnedFd>,
     reason: OwnedFd,
+    limits: ChildLimits,
 }
 
 impl Client {
-    /// Spawns `executable` (`hlse-media`) with a Unix socketpair, Linux `pidfd`, lifeline
-    /// pipe, and `service::exit_reason` memory file, limited to [`CHILD_ADDRESS_SPACE`] of address
-    /// space and [`CALL_CPU`] of CPU time until it arms its own per-call limit.
+    /// Spawns `executable` (`hlse-media`) using the default [`ChildLimits`].
     ///
     /// # Errors
     ///
     /// Returns [`Error::Codec`] if the socketpair, lifeline, exit-reason file, `pidfd`, or child
     /// process cannot be created.
     pub fn spawn(executable: &Path) -> Result<Self> {
+        Self::spawn_with_limits(executable, ChildLimits::default())
+    }
+
+    /// Spawns `executable` (`hlse-media`) with a Unix socketpair, Linux `pidfd`, lifeline
+    /// pipe, and `service::exit_reason` memory file, bounded by `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Codec`] if the socketpair, lifeline, exit-reason file, `pidfd`, or child
+    /// process cannot be created.
+    pub fn spawn_with_limits(executable: &Path, limits: ChildLimits) -> Result<Self> {
         let (ours, theirs) = UnixStream::pair()
             .map_err(|error| Error::Codec(format!("creating media socketpair: {error}")))?;
         let lifeline = Lifeline::new()
@@ -109,7 +119,7 @@ impl Client {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit());
         service::exit_reason::inherit(&mut command, &reason);
-        let limits = child_limits()
+        let rlimits = child_limits(&limits)
             .map_err(|error| Error::Codec(format!("reading this process's limits: {error}")))?;
 
         // SAFETY: runs between fork and exec and only calls async-signal-safe `fcntl` and
@@ -122,7 +132,7 @@ impl Client {
                         return Err(io::Error::last_os_error());
                     }
                 }
-                for (resource, limit) in &limits {
+                for (resource, limit) in &rlimits {
                     if libc::setrlimit(*resource, limit) != 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -150,20 +160,30 @@ impl Client {
             connection,
             lifeline: Some(lifeline.write),
             reason,
+            limits,
         })
     }
 
-    /// Spawns the installed media component, found by `service::program::MEDIA`: the path
-    /// `HLSE_MEDIA_BIN` names, else `hlse-media` beside the current executable, else on
-    /// `PATH`.
+    /// Spawns the installed media component with default [`ChildLimits`].
     ///
     /// # Errors
     ///
     /// [`Error::Missing`] when the media component is not installed there, and otherwise as
     /// [`Client::spawn`].
     pub fn spawn_installed() -> Result<Self> {
+        Self::spawn_installed_with_limits(ChildLimits::default())
+    }
+
+    /// Spawns the installed media component, found by `service::program::MEDIA`, bounded by
+    /// `limits`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Missing`] when the media component is not installed there, and otherwise as
+    /// [`Client::spawn_with_limits`].
+    pub fn spawn_installed_with_limits(limits: ChildLimits) -> Result<Self> {
         let executable = service::program::MEDIA.locate().map_err(Error::Missing)?;
-        Self::spawn(&executable)
+        Self::spawn_with_limits(&executable, limits)
     }
 
     /// Process ID of the running `hlse-media` child.
@@ -228,7 +248,7 @@ impl Client {
             self.end();
             return Err(detail);
         }
-        let deadline = request.deadline() + CALL_GRACE;
+        let deadline = request.deadline(self.limits.call_deadline) + self.limits.call_grace;
         let started = Instant::now();
         match self.connection.recv_with::<Response>(deadline) {
             Ok(Some(reply)) => Ok(reply),
@@ -334,7 +354,7 @@ impl Client {
         samples: usize,
         rate: u32,
     ) -> TransportOutcome<MappedMedia> {
-        let (bytes, fd) = match seal_i16_memfd(pcm) {
+        let (bytes, fd) = match seal_i16_memfd(pcm, self.limits.output_bytes) {
             Ok(pair) => pair,
             Err(error) => return Ok(Err(error)),
         };
@@ -445,7 +465,7 @@ impl Client {
         file: &File,
         clip: VideoClip,
     ) -> TransportOutcome<MappedMedia> {
-        let (bytes, owned_memfd) = match prepare_video_file(file) {
+        let (bytes, owned_memfd) = match prepare_video_file(file, self.limits.output_bytes) {
             Ok(pair) => pair,
             Err(error) => return Ok(Err(error)),
         };
@@ -562,7 +582,7 @@ impl Client {
     /// Returns [`Error::Codec`] if waiting on the child fails.
     pub fn close(mut self) -> Result<ExitStatus> {
         self.connection.shutdown();
-        let exited = self.wait_for_exit(CALL_GRACE);
+        let exited = self.wait_for_exit(self.limits.call_grace);
         if !exited {
             let _ = self.child.kill();
         }
@@ -605,13 +625,16 @@ impl Client {
         #[cfg(not(target_os = "linux"))]
         {
             let deadline = Instant::now() + timeout;
-            while Instant::now() < deadline {
+            loop {
                 if matches!(self.child.try_wait(), Ok(Some(_))) {
                     return true;
                 }
-                std::thread::yield_now();
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                std::thread::park_timeout(remaining.min(Duration::from_millis(5)));
             }
-            false
         }
     }
 
@@ -654,6 +677,7 @@ impl Drop for Client {
 #[derive(Default)]
 pub struct SupervisedClient {
     executable: Option<PathBuf>,
+    limits: ChildLimits,
     /// The children serving stateless calls.
     pool: Mutex<Pool>,
     /// Signalled whenever a pooled call ends, so a call waiting for a child can take one.
@@ -743,6 +767,13 @@ impl SupervisedClient {
         }
     }
 
+    /// Configures custom [`ChildLimits`] applied to children spawned by this supervisor.
+    #[must_use]
+    pub fn with_limits(mut self, limits: ChildLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Returns the PID of a live idle `hlse-media` child, if one has been spawned. A pooled child
     /// a call currently holds is not reported.
     pub fn pid(&self) -> Option<u32> {
@@ -754,8 +785,8 @@ impl SupervisedClient {
 
     fn spawn_child(&self) -> Result<Client> {
         match &self.executable {
-            Some(path) => Client::spawn(path),
-            None => Client::spawn_installed(),
+            Some(path) => Client::spawn_with_limits(path, self.limits),
+            None => Client::spawn_installed_with_limits(self.limits),
         }
     }
 
@@ -784,7 +815,7 @@ impl SupervisedClient {
             return;
         }
         let mut pool = self.pool.lock().unwrap_or_else(|error| error.into_inner());
-        if pool.idle.len() + pool.busy < CHILD_PROCESSES {
+        if pool.idle.len() + pool.busy < self.limits.pool_capacity() {
             pool.idle.push(client);
             drop(pool);
             self.returned.notify_one();
@@ -809,7 +840,7 @@ impl SupervisedClient {
                 let reason = client.exit_reason();
                 tracing::warn!(pid, %reason, "hlse-media exited; spawning a fresh child");
             }
-            if pool.busy < CHILD_PROCESSES {
+            if pool.busy < self.limits.pool_capacity() {
                 pool.busy += 1;
                 drop(pool);
                 let mut guard = CheckoutGuard::new(self, None);
@@ -924,11 +955,13 @@ pub(crate) fn shared_client() -> &'static SupervisedClient {
     SHARED.get_or_init(SupervisedClient::new)
 }
 
-/// The resource limits a `hlse-media` child starts with: [`CHILD_ADDRESS_SPACE`] of address
-/// space and [`CALL_CPU`] of CPU time, each within the hard limit this process holds (which an
-/// unprivileged child cannot exceed), the CPU limit's hard limit kept so the child can rearm it
-/// for each call.
-fn child_limits() -> io::Result<[(libc::__rlimit_resource_t, libc::rlimit); 2]> {
+/// The resource limits a `hlse-media` child starts with: `limits.address_space` of address
+/// space and `limits.cpu_limit()` of CPU time, each within the hard limit this process holds
+/// (which an unprivileged child cannot exceed), the CPU limit's hard limit kept so the child can
+/// rearm it for each call.
+fn child_limits(
+    limits: &ChildLimits,
+) -> io::Result<[(libc::__rlimit_resource_t, libc::rlimit); 2]> {
     let held = |resource| {
         let mut limit = libc::rlimit {
             rlim_cur: 0,
@@ -942,7 +975,7 @@ fn child_limits() -> io::Result<[(libc::__rlimit_resource_t, libc::rlimit); 2]> 
     };
     let address_space = held(libc::RLIMIT_AS)?;
     let cpu = held(libc::RLIMIT_CPU)?;
-    let space = CHILD_ADDRESS_SPACE.min(address_space);
+    let space = limits.address_space.min(address_space);
     Ok([
         (
             libc::RLIMIT_AS,
@@ -954,7 +987,7 @@ fn child_limits() -> io::Result<[(libc::__rlimit_resource_t, libc::rlimit); 2]> 
         (
             libc::RLIMIT_CPU,
             libc::rlimit {
-                rlim_cur: CALL_CPU.as_secs().min(cpu),
+                rlim_cur: limits.cpu_limit().as_secs().min(cpu),
                 rlim_max: cpu,
             },
         ),
@@ -963,22 +996,22 @@ fn child_limits() -> io::Result<[(libc::__rlimit_resource_t, libc::rlimit); 2]> 
 
 /// Streams little-endian `i16` PCM samples directly into a sealed `memfd` in fixed-size stack
 /// chunks without allocating an intermediate `Vec<u8>`.
-fn seal_i16_memfd(pcm: &[i16]) -> Result<(u64, Option<OwnedFd>)> {
+fn seal_i16_memfd(pcm: &[i16], max_bytes: usize) -> Result<(u64, Option<OwnedFd>)> {
     if pcm.is_empty() {
         return Ok((0, None));
     }
     let byte_len = pcm
         .len()
         .checked_mul(size_of::<i16>())
-        .filter(|&bytes| bytes <= OUTPUT_BYTES)
+        .filter(|&bytes| bytes <= max_bytes)
         .ok_or_else(|| {
             Error::invalid(format!(
-                "audio PCM payload exceeds the {OUTPUT_BYTES}-byte limit"
+                "audio PCM payload exceeds the {max_bytes}-byte limit"
             ))
         })?;
     let fd = seal_from_writer(byte_len, |file| {
-        const CHUNK_SAMPLES: usize = 32_768;
-        let mut scratch = [0_u8; CHUNK_SAMPLES * size_of::<i16>()];
+        const CHUNK_SAMPLES: usize = STREAM_CHUNK_BYTES / size_of::<i16>();
+        let mut scratch = [0_u8; STREAM_CHUNK_BYTES];
         for chunk in pcm.chunks(CHUNK_SAMPLES) {
             for (slot, &sample) in scratch
                 .as_chunks_mut::<{ size_of::<i16>() }>()
@@ -999,8 +1032,8 @@ fn seal_i16_memfd(pcm: &[i16]) -> Result<(u64, Option<OwnedFd>)> {
 ///
 /// Returns `(len, None)` when `file` is already a sealed `memfd` (the caller passes `file.as_fd()`
 /// directly), or `(len, Some(memfd))` after streaming from offset 0 into a new sealed `memfd`
-/// bounded by [`OUTPUT_BYTES`].
-fn prepare_video_file(file: &File) -> Result<(u64, Option<OwnedFd>)> {
+/// bounded by `max_bytes`.
+fn prepare_video_file(file: &File, max_bytes: usize) -> Result<(u64, Option<OwnedFd>)> {
     let length = file
         .metadata()
         .map_err(|error| Error::io("reading reference video metadata", error))?
@@ -1013,15 +1046,14 @@ fn prepare_video_file(file: &File) -> Result<(u64, Option<OwnedFd>)> {
     }
     let size = usize::try_from(length)
         .ok()
-        .filter(|&bytes| bytes <= OUTPUT_BYTES)
+        .filter(|&bytes| bytes <= max_bytes)
         .ok_or_else(|| {
             Error::invalid(format!(
-                "reference video of {length} bytes exceeds the {OUTPUT_BYTES}-byte limit"
+                "reference video of {length} bytes exceeds the {max_bytes}-byte limit"
             ))
         })?;
     let fd = seal_from_writer(size, |out| {
-        const CHUNK_BYTES: usize = 1 << 20;
-        let mut buf = vec![0_u8; size.min(CHUNK_BYTES)];
+        let mut buf = [0_u8; STREAM_CHUNK_BYTES];
         let mut offset = 0_u64;
         let mut remaining = size;
         while remaining > 0 {

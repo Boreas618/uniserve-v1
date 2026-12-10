@@ -30,7 +30,6 @@ use crate::engine::hold::{HoldChanges, HoldState, HoldTarget, RequestHold};
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
 use crate::updates::UpdateError;
-use crate::updates::interference::Throttle;
 use crate::updates::observe::Observer;
 
 /// One scheduler's live load slot used when selecting a replica for a request.
@@ -50,22 +49,6 @@ pub(super) struct Slot {
 pub struct AdapterSelection {
     pub slot: u32,
     pub identity: String,
-}
-
-/// Adapts [`EngineControl`] to the transfer throttling trait used during epoch preparation.
-pub(super) struct ControlThrottle(pub(super) Arc<EngineControl>);
-
-impl Throttle for ControlThrottle {
-    fn throttle(&self, halve: bool) -> Result<Vec<String>, String> {
-        match self
-            .0
-            .node_op(NodeOp::ThrottleTransfers { halve })
-            .map_err(|error| format!("{error:#}"))?
-        {
-            NodeReply::ThrottledHosts(hosts) => Ok(hosts),
-            _ => Err("unexpected reply throttling transfers".to_owned()),
-        }
-    }
 }
 
 /// A LoRA adapter the workers hold.
@@ -641,11 +624,12 @@ impl Replica {
             return Vec::new();
         };
         let replica = u32::try_from(self.ordinal).unwrap_or(u32::MAX);
+        let epoch = client.epoch();
         let running = client.in_flight_by_scheduler();
         let mut out = Vec::with_capacity(running.len());
         for (scheduler, running) in running.into_iter().enumerate() {
             let scheduler = u32::try_from(scheduler).unwrap_or(u32::MAX);
-            let free = self.observer.free_positions(scheduler);
+            let free = self.observer.free_positions_for(epoch, scheduler);
             out.push((
                 scheduler,
                 Slot {

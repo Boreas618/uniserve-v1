@@ -97,10 +97,10 @@ pub(crate) struct MetricsBackend {
     clock: Box<dyn Fn() -> u64 + Send>,
     spans: Option<Box<dyn Metrics>>,
     observation: Option<Box<dyn Metrics>>,
-    /// Previously lent handles per series name, validated against the calling instance's
-    /// `Handles` table on reuse so repeated `Metrics::series(name)` calls do not exhaust the
-    /// handle table.
-    series_handles: HashMap<String, Vec<Handle>>,
+    /// Previously lent handles scoped by module instance id and series name, reclaimed when the
+    /// instance exits so repeated `Metrics::series(name)` calls reuse their exact handle without
+    /// exhausting the handle table or evicting sibling instances.
+    series_handles: HashMap<usize, HashMap<String, Handle>>,
 }
 
 impl MetricsBackend {
@@ -126,21 +126,57 @@ impl MetricsBackend {
     pub(crate) fn set_observation(&mut self, observation: Box<dyn Metrics>) {
         self.observation = Some(observation);
     }
-}
 
-impl HostObject for MetricsBackend {
-    fn interface(&self) -> &'static str {
-        <dyn Metrics as Interface>::NAME
+    /// Drops all cached series handles owned by `instance` when that instance exits.
+    pub(crate) fn clear_instance(&mut self, instance: usize) {
+        self.series_handles.remove(&instance);
     }
 
-    fn access(&self, method: u32) -> Access {
-        <dyn Metrics as Interface>::ACCESS
-            .get(method as usize)
-            .copied()
-            .unwrap_or(Access::Write)
+    pub(crate) fn call_for_instance(
+        &mut self,
+        instance: usize,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> hlse::Result<Vec<u8>> {
+        if method == <dyn Metrics>::SERIES {
+            let (name,): (&str,) = decode_borrowed(input)?;
+            let iface = self.interface();
+            if let Some(&existing) = self
+                .series_handles
+                .get(&instance)
+                .and_then(|table| table.get(name))
+            {
+                let matches = handles
+                    .check(existing, iface, Access::Read)
+                    .ok()
+                    .and_then(ObjectEntry::downcast_ref::<SeriesName>)
+                    .is_some_and(|series| series.0 == name);
+                if matches {
+                    return ok_reply(&existing);
+                }
+            }
+            // The series handle is read-only and lives until the instance ends.
+            let lent = handles
+                .lend(
+                    iface,
+                    ObjectEntry::payload(SeriesName(name.to_owned())),
+                    Extent::whole(),
+                    Access::Read,
+                    Term::Mount,
+                )
+                .map_err(|fault| hlse::Error::new(fault.to_string()))?;
+            self.series_handles
+                .entry(instance)
+                .or_default()
+                .insert(name.to_owned(), lent);
+            return ok_reply(&lent);
+        }
+        self.call_non_series(handles, handle, method, input)
     }
 
-    fn call(
+    fn call_non_series(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         handle: Handle,
@@ -148,40 +184,6 @@ impl HostObject for MetricsBackend {
         input: &[u8],
     ) -> hlse::Result<Vec<u8>> {
         match method {
-            <dyn Metrics>::SERIES => {
-                let (name,): (&str,) = decode_borrowed(input)?;
-                let iface = self.interface();
-                if let Some(candidates) = self.series_handles.get(name) {
-                    for &existing in candidates {
-                        let matches = handles
-                            .check(existing, iface, Access::Read)
-                            .ok()
-                            .and_then(ObjectEntry::downcast_ref::<SeriesName>)
-                            .is_some_and(|series| series.0 == name);
-                        if matches {
-                            return ok_reply(&existing);
-                        }
-                    }
-                }
-                // The series handle is read-only and lives until the instance ends.
-                let lent = handles
-                    .lend(
-                        iface,
-                        ObjectEntry::payload(SeriesName(name.to_owned())),
-                        Extent::whole(),
-                        Access::Read,
-                        Term::Mount,
-                    )
-                    .map_err(|fault| hlse::Error::new(fault.to_string()))?;
-                let list = self.series_handles.entry(name.to_owned()).or_default();
-                if !list.contains(&lent) {
-                    if list.len() >= 8 {
-                        list.clear();
-                    }
-                    list.push(lent);
-                }
-                ok_reply(&lent)
-            }
             <dyn Metrics>::METRIC => {
                 let (kind, message, value): (u32, &[u8], f64) = decode_borrowed(input)?;
                 let kind = match kind {
@@ -271,5 +273,28 @@ impl HostObject for MetricsBackend {
             },
             other => Err(hlse::interface::unknown(self.interface(), other)),
         }
+    }
+}
+
+impl HostObject for MetricsBackend {
+    fn interface(&self) -> &'static str {
+        <dyn Metrics as Interface>::NAME
+    }
+
+    fn access(&self, method: u32) -> Access {
+        <dyn Metrics as Interface>::ACCESS
+            .get(method as usize)
+            .copied()
+            .unwrap_or(Access::Write)
+    }
+
+    fn call(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        handle: Handle,
+        method: u32,
+        input: &[u8],
+    ) -> hlse::Result<Vec<u8>> {
+        self.call_for_instance(0, handles, handle, method, input)
     }
 }

@@ -11,7 +11,6 @@ use proto::media::ArtifactMedia as _;
 use serde::{Deserialize, Serialize};
 use service::Message;
 
-use crate::limits::CALL_DEADLINE;
 use crate::types::{ContainerFormat, DecodedTrack};
 use crate::{Error, Result};
 
@@ -111,13 +110,13 @@ pub enum Response {
 
 impl Request {
     /// The longest the child works on this request: its own timeout for a container probe, at
-    /// most [`CALL_DEADLINE`].
-    pub(super) fn deadline(&self) -> Duration {
+    /// most `max_deadline`.
+    pub(super) fn deadline(&self, max_deadline: Duration) -> Duration {
         match self {
             Self::ProbeContainer { timeout_ms, .. } => {
-                Duration::from_millis(*timeout_ms).min(CALL_DEADLINE)
+                Duration::from_millis(*timeout_ms).min(max_deadline)
             }
-            _ => CALL_DEADLINE,
+            _ => max_deadline,
         }
     }
 }

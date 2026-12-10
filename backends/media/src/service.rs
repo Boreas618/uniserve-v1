@@ -11,7 +11,7 @@ use proto::media::ArtifactMedia as _;
 use service::Connection;
 
 use crate::codec;
-use crate::limits::{CALL_DEADLINE, elements};
+use crate::limits::{ChildLimits, STREAM_CHUNK_BYTES, elements_within};
 use crate::mux::Mp4Muxer;
 use crate::probe;
 use crate::read;
@@ -28,12 +28,20 @@ pub struct Service {
     containers: Mutex<BTreeMap<u64, Mp4Muxer>>,
     /// The CPU time each request may use, armed before it runs; `None` arms nothing.
     cpu_per_call: Option<Duration>,
+    limits: ChildLimits,
 }
 
 impl Service {
     /// Creates a new media subprocess service with no open containers.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the resource limits enforced by this service.
+    #[must_use]
+    pub fn with_limits(mut self, limits: ChildLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Before each request, limits this process's CPU time (`RLIMIT_CPU`) to what earlier
@@ -113,7 +121,7 @@ impl Service {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
                 let refs: Vec<&str> = formats.iter().map(String::as_str).collect();
-                let timeout = Duration::from_millis(timeout_ms).min(CALL_DEADLINE);
+                let timeout = Duration::from_millis(timeout_ms).min(self.limits.call_deadline);
                 let container = probe::probe_container(slice, &refs, timeout)?;
                 Ok((Response::Container(container), Vec::new()))
             }
@@ -163,7 +171,11 @@ impl Service {
                 }
                 // Decode directly into the exact target sample count (truncating or zero-padding
                 // in one allocation) so `codec::encode_audio_track` never makes a second padded copy.
-                let total_elements = elements::<i16>("an audio track", &[samples, channels])?;
+                let total_elements = elements_within::<i16>(
+                    "an audio track",
+                    &[samples, channels],
+                    self.limits.output_bytes,
+                )?;
                 let mut pcm = vec![0_i16; total_elements];
                 for (slot, chunk) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
                     *slot = i16::from_le_bytes(*chunk);
@@ -254,9 +266,10 @@ impl Service {
                     samples,
                     rate,
                 };
-                let out_samples = elements::<f32>(
+                let out_samples = elements_within::<f32>(
                     "a stereo audio track",
                     &[samples, codec::PCM_CHANNELS as usize],
+                    self.limits.output_bytes,
                 )?;
                 let mut pcm = vec![0.0_f32; out_samples];
                 read::read_audio(slice, &transform, &mut pcm)?;
@@ -282,7 +295,7 @@ impl Service {
                     vae_frames,
                     start_frame,
                 };
-                let out_bytes = elements::<u8>(
+                let out_bytes = elements_within::<u8>(
                     "a video clip",
                     &[
                         frames as usize,
@@ -290,6 +303,7 @@ impl Service {
                         resolution.1 as usize,
                         3,
                     ],
+                    self.limits.output_bytes,
                 )?;
                 let mut pixels = vec![0_u8; out_bytes];
                 read::read_video(&file, &clip, &mut pixels)?;
@@ -323,8 +337,8 @@ fn f32_media_reply(samples: &[f32]) -> Result<(Response, Vec<OwnedFd>)> {
         .checked_mul(size_of::<f32>())
         .ok_or_else(|| Error::invalid("audio reply byte count exceeds address space"))?;
     let fd = seal_from_writer(byte_len, |file| {
-        const CHUNK_FLOATS: usize = 16_384;
-        let mut scratch = [0_u8; CHUNK_FLOATS * size_of::<f32>()];
+        const CHUNK_FLOATS: usize = STREAM_CHUNK_BYTES / size_of::<f32>();
+        let mut scratch = [0_u8; STREAM_CHUNK_BYTES];
         for chunk in samples.chunks(CHUNK_FLOATS) {
             for (slot, &sample) in scratch
                 .as_chunks_mut::<{ size_of::<f32>() }>()
