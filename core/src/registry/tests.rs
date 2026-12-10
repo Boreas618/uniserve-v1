@@ -197,3 +197,128 @@ fn binding_lifecycle_refuses_prepare_while_on_trial() {
     assert_eq!(binding.kept(), None);
     assert_eq!(binding.prepared(), None);
 }
+
+#[test]
+fn mount_point_refuses_replacement_while_calls_are_active() {
+    let mut registry = Registry::new();
+    registry.register("Schedule", "schedule", "v1").unwrap();
+    registry.register("Schedule", "schedule", "v2").unwrap();
+    // Calls cannot enter an unsealed registry.
+    assert_eq!(registry.enter_call("Schedule", "schedule"), None);
+    assert_eq!(registry.active_calls("Schedule", "schedule"), 0);
+
+    registry.seal();
+    let (path, imp) = registry
+        .enter_call("Schedule", "schedule")
+        .expect("sealed mount point lends a call");
+    assert_eq!(path, "schedule");
+    assert_eq!(*imp, "v2");
+    assert_eq!(registry.active_calls("Schedule", "schedule"), 1);
+
+    // Replacement via register or unregister is refused while a call is active.
+    assert_eq!(
+        registry.register("Schedule", "schedule", "v3"),
+        Err(Fault::Sealed {
+            interface: "Schedule".to_owned(),
+            key: "schedule".to_owned(),
+        })
+    );
+    assert_eq!(registry.unregister("Schedule", "schedule"), None);
+    assert_eq!(registry.resolve("Schedule", "schedule"), Some(&"v2"));
+    assert_eq!(registry.active_calls("Schedule", "schedule"), 1);
+
+    // Once the call returns normally, replacement is accepted and reveals what was covered.
+    assert_eq!(registry.end_call("Schedule", "schedule", false), None);
+    assert_eq!(registry.active_calls("Schedule", "schedule"), 0);
+    assert_eq!(registry.unregister("Schedule", "schedule"), Some("v2"));
+    assert_eq!(registry.resolve("Schedule", "schedule"), Some(&"v1"));
+}
+
+#[test]
+fn nested_call_fault_defers_fallback_until_outer_call_returns() {
+    let mut registry = Registry::new();
+    registry
+        .register("Schedule", "schedule", "fallback")
+        .unwrap();
+    registry.register("Schedule", "schedule", "active").unwrap();
+    registry
+        .register("Schedule", "schedule/decode", "child")
+        .unwrap();
+    registry.seal();
+
+    assert_eq!(
+        registry.enter_call("Schedule", "schedule"),
+        Some(("schedule", &"active"))
+    );
+    assert_eq!(
+        registry.enter_call("Schedule", "schedule"),
+        Some(("schedule", &"active"))
+    );
+    assert_eq!(
+        registry.enter_call("Schedule", "schedule/decode"),
+        Some(("schedule/decode", &"child"))
+    );
+    assert_eq!(registry.active_calls("Schedule", "schedule"), 2);
+    assert_eq!(registry.active_calls("Schedule", "schedule/decode"), 1);
+
+    // The child's call ends without an answer: its sole active call returns, so it falls back
+    // immediately and the subkey resolves to the parent mount point.
+    assert_eq!(
+        registry.end_call("Schedule", "schedule/decode", true),
+        Some("child")
+    );
+    assert_eq!(
+        registry.resolve_with_path("Schedule", "schedule/decode"),
+        Some(("schedule", &"active"))
+    );
+
+    // The inner call on `schedule` faults while the outer call is still running: new calls are
+    // refused, replacement is still refused, and the outer implementation stays mounted.
+    assert_eq!(registry.end_call("Schedule", "schedule", true), None);
+    assert_eq!(registry.active_calls("Schedule", "schedule"), 1);
+    assert_eq!(registry.resolve("Schedule", "schedule"), Some(&"active"));
+    assert_eq!(registry.unregister("Schedule", "schedule"), None);
+    assert_eq!(registry.enter_call("Schedule", "schedule"), None);
+
+    // Once the outer call returns, the deferred fallback completes and reveals `fallback`,
+    // which immediately accepts new calls.
+    assert_eq!(
+        registry.end_call("Schedule", "schedule", false),
+        Some("active")
+    );
+    assert_eq!(registry.active_calls("Schedule", "schedule"), 0);
+    assert_eq!(registry.resolve("Schedule", "schedule"), Some(&"fallback"));
+    assert_eq!(
+        registry.enter_call("Schedule", "schedule"),
+        Some(("schedule", &"fallback"))
+    );
+    assert_eq!(registry.end_call("Schedule", "schedule", false), None);
+}
+
+#[test]
+fn uncovered_expiry_removes_path_and_empty_interface_and_has_covered_checks_fallbacks() {
+    let mut registry = Registry::new();
+    registry.register("Alpha", "solo", 1).unwrap();
+    registry.register("Kernel", "attn", 2).unwrap();
+    registry.register("Kernel", "attn/prefill", 3).unwrap();
+    registry.register("Kernel", "attn/prefill", 4).unwrap();
+    registry.seal();
+
+    assert!(!registry.has_covered("Alpha", "solo"));
+    assert!(!registry.has_covered("Kernel", "attn"));
+    assert!(registry.has_covered("Kernel", "attn/prefill"));
+    assert!(!registry.has_covered("Missing", "solo"));
+
+    // Expiring the only active call on an uncovered path removes both path and interface.
+    assert_eq!(registry.enter_call("Alpha", "solo"), Some(("solo", &1)));
+    assert_eq!(registry.end_call("Alpha", "solo", true), Some(1));
+    assert_eq!(registry.resolve("Alpha", "solo"), None);
+    let ifaces: Vec<&str> = registry.interfaces().collect();
+    assert_eq!(ifaces, vec!["Kernel"]);
+
+    // Popping one stacked entry on `attn/prefill` still leaves a covering parent (`attn`).
+    assert_eq!(registry.unregister("Kernel", "attn/prefill"), Some(4));
+    assert!(registry.has_covered("Kernel", "attn/prefill"));
+    assert_eq!(registry.unregister("Kernel", "attn/prefill"), Some(3));
+    assert!(!registry.has_covered("Kernel", "attn"));
+}
