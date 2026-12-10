@@ -9,13 +9,13 @@
 //! computes other keys for exactly the calls whose sources name a changed file, with every module,
 //! every launch table and every other key the same ([`crate::Generation::replaced`]).
 
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::marker::PhantomData;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use builder::{Build, Key, Value};
+use builder::{Build, Key, Kind};
+use hlse::compute::{Constant, File as KernelFile, Source};
 
 use crate::kernel::Image;
 use crate::{Error, Result};
@@ -202,39 +202,11 @@ mod tests {
     }
 }
 
-/// One file of a kernel's source as a package's kernel names it: where the compile job's
-/// workspace holds it, and the file of a package's kernel sources it is, by the package's name and
-/// the file's path in the package's `kernels` directory ([`crate::sources::Sources`]).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct NamedFile {
-    pub path: String,
-    pub package: String,
-    pub file: String,
-}
-
-/// A kernel's source as a package's kernel names it: the toolchain, the module the compilation
-/// enters (and, for Triton, its kernel), and each of its files by name, whose text the base reads
-/// from the kernel sources of the context's generation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Named {
-    pub kind: builder::Kind,
-    pub module: String,
-    pub kernel: Option<String>,
-    pub files: Vec<NamedFile>,
-}
-
-impl Named {
-    /// A name for the source in logs and refusals: its module and, for Triton, its kernel.
-    pub fn name(&self) -> String {
-        match &self.kernel {
-            Some(kernel) => format!("{}.{kernel}", self.module),
-            None => self.module.clone(),
-        }
-    }
-}
-
 /// A source a package names, by name, with the constants one call compiled it with.
-type NamedCall = (Named, Vec<(String, Value)>);
+pub(crate) type NamedCall = (
+    Source<String, Vec<KernelFile<String>>>,
+    Vec<Constant<String>>,
+);
 
 /// Single process-wide registry of remembered compile requests and named-source metadata.
 ///
@@ -264,8 +236,8 @@ fn remember_named(key: &Key, request: builder::Request, named: NamedCall) {
 pub(crate) fn remember_once(
     generation: &Generation,
     key: &Key,
-    source: &Named,
-    constants: &[(String, Value)],
+    source: &Source<String, Vec<KernelFile<String>>>,
+    constants: &[Constant<String>],
 ) -> Result<()> {
     let already_present = {
         let table = REMEMBERED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -546,8 +518,8 @@ struct MessageKeys(Mutex<HashMap<u64, Vec<Arc<MessageKey>>>>);
 pub(crate) struct MessageKey {
     message: Box<[u8]>,
     pub(crate) key: Key,
-    pub(crate) source: Named,
-    pub(crate) constants: Vec<(String, builder::Value)>,
+    pub(crate) source: Source<String, Vec<KernelFile<String>>>,
+    pub(crate) constants: Vec<Constant<String>>,
 }
 
 impl Generation {
@@ -612,8 +584,8 @@ impl Generation {
     /// kernel sources hold it, in place of the file's text.
     pub(crate) fn named_key(
         &self,
-        source: &Named,
-        constants: &[(String, builder::Value)],
+        source: &Source<String, Vec<KernelFile<String>>>,
+        constants: &[Constant<String>],
     ) -> Result<Key> {
         let build = self.build.as_ref().ok_or_else(|| {
             Error::Compile(format!(
@@ -621,13 +593,14 @@ impl Generation {
                 source.name()
             ))
         })?;
-        let mut files = Vec::with_capacity(source.files.len());
-        for file in &source.files {
+        let source_files = source.files();
+        let mut files = Vec::with_capacity(source_files.len());
+        for file in source_files {
             let text = self.sources.file(&file.package, &file.file)?;
             files.push((file.path.as_str(), text.digest.clone()));
         }
         Key::of(
-            (source.kind, &source.module, source.kernel.as_deref()),
+            (Kind::of(source), source.module(), source.kernel()),
             &files,
             constants,
             build,
@@ -640,39 +613,25 @@ impl Generation {
     pub(crate) fn named_request(
         &self,
         key: &Key,
-        source: &Named,
-        constants: &[(String, builder::Value)],
+        source: &Source<String, Vec<KernelFile<String>>>,
+        constants: &[Constant<String>],
     ) -> Result<builder::Request> {
-        let mut files = Vec::with_capacity(source.files.len());
-        for file in &source.files {
-            let text = self.sources.file(&file.package, &file.file)?;
-            files.push(builder::File {
-                path: Cow::Owned(file.path.clone()),
-                text: Cow::Owned(text.text.to_string()),
-            });
-        }
-        let module: Cow<'static, str> = Cow::Owned(source.module.clone());
-        let source = match (source.kind, &source.kernel) {
-            (builder::Kind::Triton, Some(kernel)) => builder::Source::Triton {
-                files,
-                module,
-                kernel: Cow::Owned(kernel.clone()),
-            },
-            (builder::Kind::Triton, None) => {
-                return Err(Error::Compile(format!(
-                    "the Triton program {module} names no kernel"
-                )));
-            }
-            (builder::Kind::CuteDsl, _) => builder::Source::CuteDsl { files, module },
-            (builder::Kind::Nvcc, _) => builder::Source::Cuda { files, module },
-        };
+        let source = source.try_map(Clone::clone, |files| {
+            files
+                .iter()
+                .map(|file| {
+                    let text = self.sources.file(&file.package, &file.file)?;
+                    Ok(builder::File {
+                        path: file.path.clone(),
+                        text: text.text.to_string(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
         Ok(builder::Request {
             key: key.clone(),
             source,
-            constants: constants
-                .iter()
-                .map(|(name, value)| (Cow::Owned(name.clone()), value.clone()))
-                .collect(),
+            constants: constants.to_vec(),
         })
     }
 
@@ -788,7 +747,12 @@ impl Generation {
     pub(crate) fn message_key(
         &self,
         message: &[u8],
-        decode: impl FnOnce(&[u8]) -> Result<(Named, Vec<(String, builder::Value)>)>,
+        decode: impl FnOnce(
+            &[u8],
+        ) -> Result<(
+            Source<String, Vec<KernelFile<String>>>,
+            Vec<Constant<String>>,
+        )>,
     ) -> Result<Arc<MessageKey>> {
         let digest = xxhash_rust::xxh3::xxh3_64(message);
         let found = self
@@ -845,8 +809,10 @@ impl std::fmt::Debug for Generation {
 mod generation_tests {
     use std::sync::Arc;
 
+    use hlse::compute::{File as KernelFile, Source, Value};
+
     use super::Generation;
-    use crate::compute::{Named, NamedFile, Sources};
+    use crate::compute::Sources;
 
     /// A generation of other kernel sources computes another key for exactly the calls whose
     /// source names a changed file, the same key for every other call, and remembers what each
@@ -862,11 +828,10 @@ mod generation_tests {
                     ("kernels", "b.py", "two"),
                 ]))),
         );
-        let named = |file: &str| Named {
-            kind: builder::Kind::Triton,
+        let named = |file: &str| Source::Triton {
             module: "m".to_owned(),
-            kernel: Some("k".to_owned()),
-            files: vec![NamedFile {
+            kernel: "k".to_owned(),
+            files: vec![KernelFile {
                 path: "m.py".to_owned(),
                 package: "kernels".to_owned(),
                 file: file.to_owned(),
@@ -906,17 +871,16 @@ mod generation_tests {
                 .with_build(Arc::clone(&build))
                 .with_sources(Arc::new(Sources::of([("kernels", "c.py", "three")]))),
         );
-        let named = Named {
-            kind: builder::Kind::Triton,
+        let named = Source::Triton {
             module: "m".to_owned(),
-            kernel: Some("k".to_owned()),
-            files: vec![NamedFile {
+            kernel: "k".to_owned(),
+            files: vec![KernelFile {
                 path: "m.py".to_owned(),
                 package: "kernels".to_owned(),
                 file: "c.py".to_owned(),
             }],
         };
-        let constants = vec![("BLOCK".to_owned(), builder::Value::Integer(64))];
+        let constants = vec![("BLOCK".to_owned(), Value::Integer(64))];
         // The message's bytes stand for the source and constants above, as a package's encoding
         // of them would.
         let message = b"m.k over kernels/c.py, BLOCK 64";
@@ -1014,11 +978,10 @@ mod generation_tests {
         slot_a.set_sources(Arc::new(Sources::of([("kernels", "k.py", "slot_a_v1")])));
         slot_b.set_sources(Arc::new(Sources::of([("kernels", "k.py", "slot_b_v1")])));
 
-        let named = Named {
-            kind: builder::Kind::Triton,
+        let named = Source::Triton {
             module: "m".to_owned(),
-            kernel: Some("k".to_owned()),
-            files: vec![NamedFile {
+            kernel: "k".to_owned(),
+            files: vec![KernelFile {
                 path: "m.py".to_owned(),
                 package: "kernels".to_owned(),
                 file: "k.py".to_owned(),

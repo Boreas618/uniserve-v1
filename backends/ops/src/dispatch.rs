@@ -5,14 +5,14 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use builder::Key;
-pub use builder::{Constant, File, Source, Value};
+use hlse::compute::{Constant, File as KernelFile, Source};
 use platform::Stream;
 
 use crate::base::Profiler;
 use crate::context::{self, Context};
 pub use crate::kernel::Arg;
 use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall, PACKAGE, hold_operand, join};
-pub use crate::sources::{Named, NamedFile, request};
+pub use crate::sources::request;
 use crate::sources::{forget_requests, remember_once};
 use crate::{Args, Error, Op, Result};
 
@@ -171,7 +171,10 @@ pub fn load(device: &platform::Device, directory: &std::path::Path) -> Result<Im
 /// no device to compile for, two constants share a name, or the generation's kernel sources hold
 /// no file the source names; [`Error::MissingModule`] when a launching context's generation did
 /// not load the module.
-pub(crate) fn module_named(source: &Named, constants: &[(String, Value)]) -> Result<Module> {
+pub(crate) fn module_named(
+    source: &Source<String, Vec<KernelFile<String>>>,
+    constants: &[Constant<String>],
+) -> Result<Module> {
     let context = context::current("a module")?;
     let generation = generation_of(&context, &source.name())?;
     let key = generation.named_key(source, constants)?;
@@ -191,7 +194,15 @@ pub(crate) fn module_named(source: &Named, constants: &[(String, Value)]) -> Res
 /// [`Error::MissingModule`].
 pub fn module_message(
     message: &[u8],
-    decode: impl FnOnce(&[u8]) -> std::result::Result<(Named, Vec<(String, Value)>), String>,
+    decode: impl FnOnce(
+        &[u8],
+    ) -> std::result::Result<
+        (
+            Source<String, Vec<KernelFile<String>>>,
+            Vec<Constant<String>>,
+        ),
+        String,
+    >,
 ) -> Result<Module> {
     let decode = |message: &[u8]| {
         decode(message).map_err(|error| Error::Compile(format!("a module message: {error}")))
@@ -1058,11 +1069,10 @@ pub(crate) mod dispatch_tests {
         ));
         let _guard = context.enter();
 
-        let source = Named {
-            kind: builder::Kind::Triton,
+        let source = Source::Triton {
             module: "ephemeral_op".to_owned(),
-            kernel: Some("ephemeral_k".to_owned()),
-            files: vec![NamedFile {
+            kernel: "ephemeral_k".to_owned(),
+            files: vec![KernelFile {
                 path: "ephemeral_op.py".to_owned(),
                 package: "ephemeral".to_owned(),
                 file: "ephemeral_op.py".to_owned(),
@@ -1148,7 +1158,8 @@ impl Range {
 
 #[cfg(test)]
 mod started_tests {
-    use builder::{Build, File, Key, Source};
+    use builder::{Build, File, Key};
+    use hlse::compute::Source;
 
     use super::{Arg, Module, finish, start};
     use crate::kernel::{LaunchGrid, Operand};
@@ -1160,7 +1171,7 @@ mod started_tests {
             path: "fill.py",
             text: "@triton.jit\ndef fill(out_ptr): pass\n",
         }];
-        let source: Source = Source::Triton {
+        let source: Source<&'static str, &'static [File]> = Source::Triton {
             files: FILES,
             module: "fill",
             kernel: "fill",

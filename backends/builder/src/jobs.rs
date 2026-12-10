@@ -35,7 +35,6 @@
 //! A key is compiled once whichever process asks first ([`crate::Cache::hold`]), and the module
 //! is sealed and published atomically into the writable root ([`crate::Cache::publish`]).
 
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -47,6 +46,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use hlse::compute::{Constant, Source, Value};
 use proto::config::{BuilderConfig, PeakMemory};
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +54,7 @@ use crate::cache::{Cache, Record};
 use crate::child::{Outcome, Sink};
 use crate::environment::{Environment, Toolchain};
 use crate::key::{Build, Key};
-use crate::source::{File as SourceFile, Kind, OwnedConstant, OwnedSource, Source, Value};
+use crate::source::{File as SourceFile, JsonValue, Kind};
 use crate::target::Target;
 use crate::{Error, Result};
 
@@ -310,24 +310,36 @@ fn write_file_nofollow(dest: &Path, display_path: &str, contents: &[u8]) -> Resu
 #[derive(Clone, Debug)]
 pub struct Request {
     pub key: Key,
-    pub source: OwnedSource,
-    pub constants: Vec<OwnedConstant>,
+    pub source: Source<String, Vec<SourceFile<String>>>,
+    pub constants: Vec<Constant<String>>,
 }
 
 impl Request {
     /// Builds a compile request from any borrowed or owned source and constant list without
     /// leaking `'static` memory.
-    pub fn new<S, F>(key: Key, source: &Source<S, F>, constants: &[(S, Value)]) -> Self
+    pub fn new<S, F>(key: Key, source: &Source<S, F>, constants: &[(S, Value<S>)]) -> Self
     where
-        S: Clone + Into<Cow<'static, str>>,
+        S: AsRef<str>,
         F: AsRef<[SourceFile<S>]>,
     {
         Self {
             key,
-            source: source.to_owned_source(),
+            source: source.map(
+                |text| text.as_ref().to_owned(),
+                |files| {
+                    files
+                        .as_ref()
+                        .iter()
+                        .map(|file| SourceFile {
+                            path: file.path.as_ref().to_owned(),
+                            text: file.text.as_ref().to_owned(),
+                        })
+                        .collect()
+                },
+            ),
             constants: constants
                 .iter()
-                .map(|(name, value)| (name.clone().into(), value.clone()))
+                .map(|(name, value)| (name.as_ref().to_owned(), value.to_owned_value()))
                 .collect(),
         }
     }
@@ -488,7 +500,7 @@ impl Jobs {
     pub fn key<S: AsRef<str>, F: AsRef<[SourceFile<S>]>>(
         &self,
         source: &Source<S, F>,
-        constants: &[(S, Value)],
+        constants: &[(S, Value<S>)],
     ) -> Result<Key> {
         Key::new(source, constants, &self.build)
     }
@@ -615,9 +627,10 @@ impl Jobs {
             return Ok(found);
         }
 
+        let kind = Kind::of(&request.source);
         let (environment, toolchain) = self.environment.as_ref().map_err(|error| {
             Error::Toolchain {
-                kind: Some(request.source.kind()),
+                kind: Some(kind),
                 message: format!(
                     "{} ({}) is in no root of the cache, and this host compiles nothing: {error}",
                     request.source.name(),
@@ -625,14 +638,14 @@ impl Jobs {
                 ),
             }
         })?;
-        toolchain.require(request.source.kind())?;
+        toolchain.require(kind)?;
 
         let _held = self.cache.hold(&request.key)?;
         if let Some(found) = self.cache.find(&request.key) {
             return Ok(found);
         }
 
-        self.with_slot(request.source.kind(), slot_budget, || {
+        self.with_slot(kind, slot_budget, || {
             let mut provisioned = BTreeSet::new();
             let staged = loop {
                 let staged = self.cache.stage(&request.key)?;
@@ -673,11 +686,11 @@ impl Jobs {
             // Every process of the job ended with it, so the output is the job's last word: the
             // cache seals exactly what is there now.
             let record = Record {
-                source: format!("{} {}", request.source.kind(), request.source.name()),
+                source: format!("{kind} {}", request.source.name()),
                 constants: constants(&request.constants),
                 target: self.build.target.clone(),
                 device: self.build.device.clone(),
-                toolchain: self.build.toolchain_for(request.source.kind()).to_owned(),
+                toolchain: self.build.toolchain_for(kind).to_owned(),
             };
             let published = self.cache.publish(&request.key, &staged, &record);
             if published.is_err() {
@@ -712,8 +725,9 @@ impl Jobs {
         if let serde_json::Value::Object(facts) = facts {
             target.extend(facts);
         }
+        let kind = Kind::of(&request.source);
         let job = Job {
-            kind: request.source.kind().name(),
+            kind: kind.name(),
             key: request.key.as_str(),
             module: request.source.module(),
             kernel: request.source.kernel(),
@@ -752,11 +766,7 @@ impl Jobs {
         // CUDA / Triton builds never spawn `workers * host_cpus` threads and starve live serving.
         let threads = per_job_jobs.max(1).to_string();
         let finished = environment
-            .compile(
-                workspace,
-                self.timeout,
-                self.job_memory(request.source.kind(), slot_budget),
-            )
+            .compile(workspace, self.timeout, self.job_memory(kind, slot_budget))
             .env("XDG_CACHE_HOME", workspace.join(".cache"))
             .env("OMP_NUM_THREADS", &threads)
             .env("OPENBLAS_NUM_THREADS", &threads)
@@ -793,7 +803,7 @@ impl Jobs {
                 "compile job exceeded memory limit ({observed} bytes > {limit} bytes) and was \
                  killed: a package whose module needs more states it as \
                  `builder_config.peak_memory.{}`",
-                request.source.kind().name()
+                kind.name()
             ))),
             Outcome::Cancelled => Err(failed("compile job was cancelled".to_owned())),
         }
@@ -821,7 +831,7 @@ impl Jobs {
                 &self.pins,
                 self.max_jobs,
                 self.timeout,
-                self.job_memory(request.source.kind(), slot_budget),
+                self.job_memory(Kind::of(&request.source), slot_budget),
             )
             .stdout(Sink::Null)
             .stderr(Sink::Capture)
@@ -903,7 +913,7 @@ fn schedule_weight(request: &Request) -> (u8, usize, usize) {
     let has_build_script = files
         .iter()
         .any(|file| file.path.ends_with("/build.py") || file.path == "build.py");
-    let tier = match request.source.kind() {
+    let tier = match Kind::of(&request.source) {
         Kind::Nvcc if has_build_script => 4,
         Kind::CuteDsl => 3,
         Kind::Nvcc => 2,
@@ -1118,12 +1128,12 @@ fn with_slot<T>(
 }
 
 /// The constants as the compile request states them: an object by name.
-fn constants(constants: &[OwnedConstant]) -> serde_json::Value {
+fn constants(constants: &[Constant<String>]) -> serde_json::Value {
     let mut fields = serde_json::Map::new();
     for (name, value) in constants {
         fields.insert(
-            name.as_ref().to_owned(),
-            serde_json::to_value(value).unwrap_or(serde_json::Value::Null),
+            name.clone(),
+            serde_json::to_value(JsonValue(value)).unwrap_or(serde_json::Value::Null),
         );
     }
     serde_json::Value::Object(fields)
@@ -1135,9 +1145,11 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::time::{Duration, Instant};
 
+    use hlse::compute::Source;
+
     use crate::Error;
     use crate::key::Key;
-    use crate::source::{File as SourceFile, Source};
+    use crate::source::File as SourceFile;
 
     use super::{
         Request, SlotWake, concurrency_budget, lpt_order, validate_workspace_path, with_slot,

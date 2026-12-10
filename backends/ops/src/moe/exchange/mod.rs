@@ -460,7 +460,7 @@ fn exchange_package(sources: &compute::Sources, files: [&str; 2]) -> Result<Stri
 pub(super) fn resolve_source(
     sources: &compute::Sources,
     args: &ExchangeArgs,
-) -> Result<(crate::dispatch::Named, Vec<(String, compute::Value)>)> {
+) -> Result<crate::sources::NamedCall> {
     let (files, constants) = match Kind::of(args.attention) {
         Kind::Alltoall => (
             [
@@ -489,17 +489,15 @@ pub(super) fn resolve_source(
     };
     let package = exchange_package(sources, files)?;
     Ok((
-        crate::dispatch::Named {
-            kind: builder::Kind::Nvcc,
+        hlse::compute::Source::Cuda {
             module: "build".to_owned(),
-            kernel: None,
             files: vec![
-                crate::dispatch::NamedFile {
+                hlse::compute::File {
                     path: "build.py".to_owned(),
                     package: package.clone(),
                     file: files[0].to_owned(),
                 },
-                crate::dispatch::NamedFile {
+                hlse::compute::File {
                     path: "exchange.cu".to_owned(),
                     package,
                     file: files[1].to_owned(),
@@ -763,17 +761,22 @@ mod tests {
         let (alltoall, constants) =
             resolve_source(&custom, &shape(0).args(Mode::Dispatch)).unwrap();
         assert!(constants.is_empty());
-        assert_eq!(alltoall.files.len(), 2);
+        assert_eq!(alltoall.files().len(), 2);
         assert!(
             alltoall
-                .files
+                .files()
                 .iter()
                 .all(|f| f.package == "custom-exchange")
         );
 
         let (deepep, constants) = resolve_source(&custom, &shape(1).args(Mode::Dispatch)).unwrap();
         assert!(!constants.is_empty());
-        assert!(deepep.files.iter().all(|f| f.package == "custom-exchange"));
+        assert!(
+            deepep
+                .files()
+                .iter()
+                .all(|f| f.package == "custom-exchange")
+        );
 
         let missing = resolve_source(&compute::Sources::default(), &shape(0).args(Mode::Dispatch))
             .unwrap_err();
