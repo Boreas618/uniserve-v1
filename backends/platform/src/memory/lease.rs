@@ -286,6 +286,52 @@ impl<A: Access> Lease<A> {
         })
     }
 
+    /// Merges two adjacent contiguous slices `[A, B)` and `[B, C)` sharing the exact same backing
+    /// owner and memory attributes into `[A, C)`, reusing `self`'s live trace lease at address `A`.
+    pub(crate) fn merge_contiguous(&self, next: &Self) -> Option<Self> {
+        if self.id() != next.id() || self.memory != next.memory || self.symmetric != next.symmetric
+        {
+            return None;
+        }
+        let end = self.raw_address().checked_add(self.bytes())?;
+        if end != next.raw_address() {
+            return None;
+        }
+        let combined = self.range.bytes().checked_add(next.range.bytes())?;
+        Some(Self {
+            traced: self.traced.clone(),
+            owner: Arc::clone(&self.owner),
+            range: DeviceRange::new(self.range.ptr(), combined),
+            memory: self.memory,
+            symmetric: self.symmetric,
+            _access: PhantomData,
+        })
+    }
+
+    /// Extends `self` to `total_bytes` when `next` shares the exact same backing owner and memory
+    /// attributes and `next`'s range ends at `self.raw_address() + total_bytes` (used to coalesce
+    /// adjacent identical-stride 2D pitched copies along `height`), reusing `self`'s live trace
+    /// lease at `self.raw_address()`.
+    pub(crate) fn extend_same_owner(&self, next: &Self, total_bytes: usize) -> Option<Self> {
+        if self.id() != next.id() || self.memory != next.memory || self.symmetric != next.symmetric
+        {
+            return None;
+        }
+        let merged_end = self.raw_address().checked_add(total_bytes as u64)?;
+        let next_end = next.raw_address().checked_add(next.bytes())?;
+        if next.raw_address() < self.raw_address() || next_end != merged_end {
+            return None;
+        }
+        Some(Self {
+            traced: self.traced.clone(),
+            owner: Arc::clone(&self.owner),
+            range: DeviceRange::new(self.range.ptr(), total_bytes),
+            memory: self.memory,
+            symmetric: self.symmetric,
+            _access: PhantomData,
+        })
+    }
+
     /// The identity of the owner: equal for every lease of one owner, whatever range or access
     /// mode it lends.
     pub fn id(&self) -> usize {
@@ -712,10 +758,20 @@ impl<T> Event<Pending, T> {
     /// been observed passed. Work with no points completes immediately on wait/poll.
     #[must_use = "unfinished pending work parks its leases until the device passes its points"]
     pub fn pending(value: T, leases: Vec<Lease>, points: Vec<Point>) -> Self {
+        Self::pending_erased(
+            value,
+            leases.into_iter().map(Lease::into_held).collect(),
+            points,
+        )
+    }
+
+    /// Pending work carrying `value` and already type-erased [`HeldLease`]s (supporting both
+    /// kernel-facing [`ReadOnly`] and base-private [`ReadWrite`] leases).
+    pub(crate) fn pending_erased(value: T, leases: Vec<HeldLease>, points: Vec<Point>) -> Self {
         Self {
             inner: EventInner {
                 state: Pending { points },
-                leases: leases.into_iter().map(Lease::into_held).collect(),
+                leases,
             },
             value,
         }

@@ -295,7 +295,7 @@ impl KvStorage {
         let subregion = self.arena_subregion(region)?;
         let (segments, held) = self.arena.subregion_segments(subregion)?;
         let table = crate::storage::pool::info::CacheTable {
-            segments: segments.to_vec(),
+            segments: segments.into_owned(),
             held,
         };
         Some((table, self.arena.unit_bytes()))

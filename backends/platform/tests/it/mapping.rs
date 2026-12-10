@@ -4,9 +4,9 @@
 //! A frame is one physical allocation of the driver's granularity (2 MiB on Hopper and
 //! Blackwell), created once and kept by its POSIX descriptor, as a Storage Server keeps the
 //! storage it retains. Mapping a frame into a reserved range is the driver's `cuMemImportFrom
-//! ShareableHandle`, `cuMemMap` and `cuMemSetAccess` behind [`SegmentedMapping::import`];
+//! ShareableHandle`, `cuMemMap` and `cuMemSetAccess` behind [`DualMapping::import_segments`];
 //! unmapping it is `cuMemUnmap` and `cuMemRelease` of the mapped reference behind
-//! [`SegmentedMapping::release`]. The figures print as JSON lines.
+//! [`DualMapping::release_segment`]. The figures print as JSON lines.
 
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use platform::{CudaEvent, DeviceAllocation, EventFlags, HandleType, SegmentedMapping, Stream};
+use platform::{
+    CudaEvent, DeviceAllocation, DualMapping, EventFlags, HandleType, SegmentKind, Stream,
+};
 
 use crate::at;
 
@@ -71,19 +73,19 @@ fn frame_mapping_costs_against_copies() {
     let stream = Stream::with_least_priority(DEVICE).unwrap();
     let granularity = HandleType::Descriptor.granularity(DEVICE).unwrap();
     assert!(granularity > 0, "VMM granularity must be positive");
-    let lengths = vec![granularity; FRAMES];
+    let segments = vec![(granularity, SegmentKind::ReadWrite); FRAMES];
     let all: Vec<usize> = (0..FRAMES).collect();
     let check_bytes = 4096usize.min(granularity);
     let last_offset = (FRAMES - 1) * granularity;
 
     // The frames, created in a range of their own and kept by their descriptors.
-    let mut origin = SegmentedMapping::reserve(DEVICE, &lengths, &[]).unwrap();
+    let mut origin = DualMapping::reserve(DEVICE, &segments, &[]).unwrap();
     let mut create = Vec::with_capacity(FRAMES);
     let descriptors: Vec<OwnedFd> = all
         .iter()
         .map(|&index| {
             let began = Instant::now();
-            let descriptor = origin.create(index).unwrap();
+            let descriptor = origin.create_segment(index).unwrap();
             create.push(began.elapsed());
 
             descriptor
@@ -105,23 +107,25 @@ fn frame_mapping_costs_against_copies() {
             .unwrap();
     }
     stream.synchronize().unwrap();
-    origin.release_many(&all).unwrap();
+    origin.release_segments(&all).unwrap();
     assert!(!origin.is_mapped(0));
     assert!(!origin.is_mapped(FRAMES - 1));
 
     // One frame at a time into another range, and out again.
-    let mut arena = SegmentedMapping::reserve(DEVICE, &lengths, &[]).unwrap();
+    let mut arena = DualMapping::reserve(DEVICE, &segments, &[]).unwrap();
     let (mut map, mut unmap) = (Vec::with_capacity(FRAMES), Vec::with_capacity(FRAMES));
     for &index in &all {
         let began = Instant::now();
-        arena.import(index, &descriptors[index]).unwrap();
+        arena
+            .import_segments(&[(index, &descriptors[index])])
+            .unwrap();
         map.push(began.elapsed());
     }
     assert!(arena.is_mapped(0));
     assert!(arena.is_mapped(FRAMES - 1));
     for &index in &all {
         let began = Instant::now();
-        arena.release(index).unwrap();
+        arena.release_segment(index).unwrap();
         unmap.push(began.elapsed());
     }
     assert!(!arena.is_mapped(0));
@@ -133,7 +137,7 @@ fn frame_mapping_costs_against_copies() {
         .map(|&index| (index, &descriptors[index]))
         .collect();
     let began = Instant::now();
-    arena.import_many(&imports).unwrap();
+    arena.import_segments(&imports).unwrap();
     let map_many = began.elapsed();
     assert!(arena.is_mapped(0));
     assert!(arena.is_mapped(FRAMES - 1));
@@ -164,7 +168,7 @@ fn frame_mapping_costs_against_copies() {
     );
 
     let began = Instant::now();
-    arena.release_many(&all).unwrap();
+    arena.release_segments(&all).unwrap();
     let unmap_many = began.elapsed();
     assert!(!arena.is_mapped(0));
     assert!(!arena.is_mapped(FRAMES - 1));
@@ -250,18 +254,18 @@ fn frame_mapping_costs_against_copies() {
     let mapper = {
         let (running, started) = (Arc::clone(&running), Arc::clone(&started));
         thread::spawn(move || {
-            let mut arena = SegmentedMapping::reserve(DEVICE, &lengths, &[]).unwrap();
+            let mut arena = DualMapping::reserve(DEVICE, &segments, &[]).unwrap();
             let (mut map, mut unmap) = (Vec::new(), Vec::new());
             started.wait();
             while running.load(Ordering::Acquire) {
                 for (index, descriptor) in descriptors.iter().enumerate() {
                     let began = Instant::now();
-                    arena.import(index, descriptor).unwrap();
+                    arena.import_segments(&[(index, descriptor)]).unwrap();
                     map.push(began.elapsed());
                 }
                 for index in 0..FRAMES {
                     let began = Instant::now();
-                    arena.release(index).unwrap();
+                    arena.release_segment(index).unwrap();
                     unmap.push(began.elapsed());
                 }
             }

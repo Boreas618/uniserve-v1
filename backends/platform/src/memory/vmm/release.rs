@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use super::dual::SegmentBacking;
-use super::handle::OwnedAllocationHandle;
 use super::physical::{PhysicalAllocation, count_created};
 use super::range::VirtualRange;
 use crate::driver::driver;
@@ -14,15 +13,9 @@ pub(super) enum ReleasedItem {
         backing: SegmentBacking,
         reservation: Option<crate::private::PrivateReservation>,
     },
-    Single {
-        handle: Arc<OwnedAllocationHandle>,
-        created: Option<Arc<PhysicalAllocation>>,
-        reservation: Option<crate::private::PrivateReservation>,
-    },
 }
 
-/// Already-unmapped physical handles detached from a [`super::SegmentedMapping`] or
-/// [`super::DualMapping`].
+/// Already-unmapped physical handles detached from a [`super::DualMapping`].
 ///
 /// Calling [`Self::release`] runs `cuMemRelease` outside the mapping mutex so concurrent decode
 /// and transfer threads are never blocked on physical handle release. Dropping a non-empty batch
@@ -119,24 +112,6 @@ fn extract_release_handles(
                 out_reservations.push(res);
             }
         }
-        ReleasedItem::Single {
-            handle,
-            created,
-            reservation,
-        } => {
-            if let Some(owned) = Arc::into_inner(handle) {
-                let raw = owned.into_raw();
-                if raw != 0 {
-                    out_handles.push((raw, 0));
-                }
-            }
-            if let Some(created) = created {
-                extract_physical_arc_handle(created, out_handles);
-            }
-            if let Some(res) = reservation {
-                out_reservations.push(res);
-            }
-        }
     }
 }
 
@@ -212,6 +187,7 @@ fn defer_physical_arc(range: &mut VirtualRange, created: Arc<PhysicalAllocation>
 
 #[cfg(test)]
 mod tests {
+    use super::super::handle::OwnedAllocationHandle;
     use super::*;
 
     #[test]
@@ -223,9 +199,8 @@ mod tests {
         let mut raw_handles = Vec::new();
         let mut reservations = Vec::new();
         extract_release_handles(
-            ReleasedItem::Single {
-                handle: shared_clone,
-                created: None,
+            ReleasedItem::Dual {
+                backing: SegmentBacking::Owned(shared_clone),
                 reservation: None,
             },
             &mut raw_handles,
@@ -234,9 +209,8 @@ mod tests {
         assert!(raw_handles.is_empty());
 
         extract_release_handles(
-            ReleasedItem::Single {
-                handle: shared,
-                created: None,
+            ReleasedItem::Dual {
+                backing: SegmentBacking::Owned(shared),
                 reservation: None,
             },
             &mut raw_handles,

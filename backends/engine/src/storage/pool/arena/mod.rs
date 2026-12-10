@@ -160,8 +160,6 @@ struct Segments {
     /// The reserved length of each recurrent spare segment, which lie after the parts in address
     /// order (module documentation, "Spare segments"); empty for an arena that reserves none.
     spares: Vec<usize>,
-    /// Whether the backing storage is a [`platform::DualMapping`].
-    dual_storage: bool,
     /// Stateless execution shell over [`DualPool`] when `write_protection == WriteProtection::Always`.
     dual: Option<DualShell>,
 }
@@ -290,7 +288,7 @@ impl Arena {
                 None,
                 (0, step_va_start, chunk_lengths),
                 (state, extent.clone()),
-                (0, protection.mode == WriteProtection::Always),
+                0,
             ))
         } else {
             None
@@ -472,7 +470,7 @@ impl Arena {
                     Some(Arc::clone(&storage)),
                     (step_part_start, step_va_start, chunk_lengths),
                     (state, extent.clone()),
-                    (epoch, protection.mode == WriteProtection::Always),
+                    epoch,
                 ))
             }
             _ => None,
@@ -668,22 +666,28 @@ impl Arena {
     /// Where the Storage Server retains every currently held unit's bytes of `subregion`, run by
     /// run: `[0, ro_held)` for [`ArenaSubregion::Immutable`], `[0, rw_held)` for
     /// [`ArenaSubregion::Mutable`], and `[0, released_from)` for [`ArenaSubregion::Main`].
-    pub(crate) fn runs_of(&self, subregion: ArenaSubregion) -> &[CachePlaneRun] {
+    pub(crate) fn runs_of(
+        &self,
+        subregion: ArenaSubregion,
+    ) -> std::borrow::Cow<'_, [CachePlaneRun]> {
+        use std::borrow::Cow;
+
         let Some(device) = &self.device else {
-            return &[];
+            return Cow::Borrowed(&[]);
         };
         match (&device.segments, subregion) {
-            (None, ArenaSubregion::Mutable) => &[],
-            (None, _) => &device.runs,
-            (Some(segments), ArenaSubregion::Mutable) => {
-                segments.dual.as_ref().map_or(&[], |dual| &dual.rw_runs)
-            }
+            (None, ArenaSubregion::Mutable) => Cow::Borrowed(&[]),
+            (None, _) => Cow::Borrowed(&device.runs),
+            (Some(segments), ArenaSubregion::Mutable) => match &segments.dual {
+                Some(dual) => Cow::Owned(dual.runs_for(Subregion::Mutable)),
+                None => Cow::Borrowed(&[]),
+            },
             (Some(segments), ArenaSubregion::Immutable | ArenaSubregion::Main) => {
                 if let Some(dual) = &segments.dual {
-                    &dual.ro_runs
+                    Cow::Owned(dual.runs_for(Subregion::Immutable))
                 } else {
                     let held = usize::try_from(segments.released_from).unwrap_or(usize::MAX);
-                    &device.runs[..held.min(device.runs.len())]
+                    Cow::Borrowed(&device.runs[..held.min(device.runs.len())])
                 }
             }
         }
@@ -702,23 +706,36 @@ impl Arena {
     pub(crate) fn subregion_segments(
         &self,
         subregion: ArenaSubregion,
-    ) -> Option<(&[CacheSegment], u32)> {
+    ) -> Option<(std::borrow::Cow<'_, [CacheSegment]>, u32)> {
+        use std::borrow::Cow;
+
         let segments = self.device.as_ref()?.segments.as_ref()?;
         match (&segments.dual, subregion) {
             (Some(dual), ArenaSubregion::Immutable) => {
-                let held = (dual.pool.owned_count(Subregion::Immutable) as u32)
-                    .min(dual.ro_table_segments.len() as u32);
-                Some((&dual.ro_table_segments, held))
+                let table = dual.table_segments_for(
+                    Subregion::Immutable,
+                    &segments.segments,
+                    segments.own_epoch,
+                );
+                let held =
+                    (dual.pool.owned_count(Subregion::Immutable) as u32).min(table.len() as u32);
+                Some((Cow::Owned(table), held))
             }
             (Some(dual), ArenaSubregion::Mutable) => {
-                let held = (dual.pool.owned_count(Subregion::Mutable) as u32)
-                    .min(dual.rw_table_segments.len() as u32);
-                Some((&dual.rw_table_segments, held))
+                let table = dual.table_segments_for(
+                    Subregion::Mutable,
+                    &segments.segments,
+                    segments.own_epoch,
+                );
+                let held =
+                    (dual.pool.owned_count(Subregion::Mutable) as u32).min(table.len() as u32);
+                Some((Cow::Owned(table), held))
             }
-            (Some(dual), ArenaSubregion::Main) => {
-                Some((&segments.segments, dual.pool.total_held() as u32))
-            }
-            (None, _) => Some((&segments.segments, segments.released_from)),
+            (Some(dual), ArenaSubregion::Main) => Some((
+                Cow::Borrowed(&segments.segments),
+                dual.pool.total_held() as u32,
+            )),
+            (None, _) => Some((Cow::Borrowed(&segments.segments), segments.released_from)),
         }
     }
 

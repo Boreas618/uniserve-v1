@@ -13,14 +13,14 @@
 
 use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use platform::private::{self, PrivateAllocation, PrivateReservation};
 use platform::runtime::{EpochId, SlabLease};
 use platform::{
     DeviceAllocation, DeviceId, DeviceRange, DualMapping, DualView, HostRegistration, Lease,
-    PeerMapping, Protection, Quiet, ReadWrite, SegmentKind, SegmentedMapping,
+    PeerMapping, Protection, Quiet, ReadWrite, SegmentKind,
 };
 use storage::Key;
 use tensor::{DType, Shape, Tensor};
@@ -32,15 +32,6 @@ use crate::storage::pool::local_copy::{
 };
 
 use service::lock;
-
-/// Immutable per-slot virtual-address layout computed once when a segmented [`Storage`] reserves
-/// its address space.
-#[derive(Clone, Copy, Debug)]
-struct SegmentLayout {
-    offset: u64,
-    length: u64,
-    dual_ro: bool,
-}
 
 /// Identity and active [`BufferRegistration`] attached to one physical segment handle inside a
 /// segmented [`Storage`].
@@ -61,7 +52,7 @@ struct SegmentBufferBinding {
 type PendingReregister = (usize, Arc<DeviceBufferRegistry>, Key, [u8; 16], u64);
 
 /// Per-segment and parked-pool [`SegmentBufferBinding`] table maintained in exact lockstep with
-/// `SegmentedMapping` / `DualMapping` slot vectors.
+/// `DualMapping` slot vectors.
 struct SegmentBufferTable {
     segment_buffers: Vec<Option<SegmentBufferBinding>>,
     parked_buffers: VecDeque<Option<SegmentBufferBinding>>,
@@ -408,39 +399,18 @@ enum Kind {
     /// Host storage the Storage Server keeps: a memfd mapped into this process and registered
     /// for device copies.
     HostMapped(HostMapping),
-    /// Device storage in segments mapped back to back in one reserved address range, each a
-    /// physical allocation of its own that the Storage Server retains by its descriptor,
-    /// released and mapped again at its place: a KV cache plane that gives part of its storage
-    /// back while every address stays valid.
+    /// Same-process single-handle VMM [`DualMapping`] partitioning one contiguous VA reservation
+    /// into [`SegmentKind::DualReadOnly`] (with a base-private `Lease<ReadWrite>` alias),
+    /// [`SegmentKind::Guard`], and [`SegmentKind::ReadWrite`] segments.
     Segmented {
         device: DeviceId,
-        /// The reserved range, mapped or not, as the mapping stated it at its reservation; the
-        /// reservation never moves, so it is read without the mapping's lock.
+        /// The reserved kernel-facing range (including any guard holes), as the mapping stated it
+        /// at its reservation; the reservation never moves, so it is read without the mapping's
+        /// lock.
         range: DeviceRange,
-        /// Immutable per-slot offsets and lengths in reservation order.
-        layout: Vec<SegmentLayout>,
-        /// Per-segment `DeviceBufferRegistry` registrations, decoupled from `mapping` so
-        /// `prepare_unmap_segments` and buffer registration never wait behind VMM metadata locks.
-        /// Declared BEFORE `mapping` so drop unregisters every entry before VMM unmap.
-        buffers: Mutex<SegmentBufferTable>,
-        /// Short-held VMM slot metadata mutex; every slow CUDA VMM driver call (`cuMemUnmap`,
-        /// `cuMemMap`, `cuMemSetAccess`, `cuMemCreate`, `cuMemImportFromShareableHandle`,
-        /// `cuMemRelease`) runs strictly outside this lock via split-phase plans.
-        mapping: Mutex<SegmentedMapping>,
-    },
-    /// Same-process single-handle VMM dual mapping with inline `Guard` holes and base-private
-    /// `Lease<ReadWrite>` alias for hardware read-only `ImmutableArena` segments (`"always"` mode)
-    /// and in-place `ReadWrite` <-> `ReadOnly` segment protection (`"trial"` mode).
-    DualSegmented {
-        device: DeviceId,
-        /// The reserved kernel-facing range (including guard holes), as the mapping stated it at
-        /// its reservation; the reservation never moves, so it is read without the mapping's lock.
-        range: DeviceRange,
-        /// Immutable per-slot offsets, lengths, and `DualReadOnly` flags in reservation order.
-        layout: Vec<SegmentLayout>,
         /// Lock-free read view of immutable VA layout and atomic per-segment residency so
-        /// foreground `write_lease_at` and `segment_mapped` never block behind background VMM
-        /// metadata transitions.
+        /// foreground `write_lease_at`, `segment_mapped`, and buffer registration never block
+        /// behind background VMM metadata transitions.
         view: DualView,
         /// Per-segment and parked `DeviceBufferRegistry` registrations, decoupled from `mapping`
         /// so `prepare_unmap_segments` and buffer registration never contend with VMM transitions.
@@ -449,7 +419,7 @@ enum Kind {
         buffers: Mutex<SegmentBufferTable>,
         /// Short-held VMM slot and slab metadata mutex; every slow CUDA VMM driver call runs
         /// strictly outside this lock via split-phase plans.
-        mapping: Mutex<DualMappingState>,
+        mapping: Box<Mutex<DualMappingState>>,
     },
 }
 
@@ -667,46 +637,10 @@ impl Storage {
         Ok(peers)
     }
 
-    /// Device storage of segments of `lengths` bytes back to back, each a multiple of the
-    /// allocation granularity, none mapped yet ([`Storage::create_segment`],
-    /// [`Storage::import_segments`]), addressed by `device` and every device in `access` once
-    /// mapped. Another process maps each segment by its own descriptor, never the storage as one
-    /// allocation.
-    pub(crate) fn segmented(
-        device: DeviceId,
-        lengths: &[usize],
-        access: &[DeviceId],
-    ) -> Result<Arc<Self>> {
-        let mapping = SegmentedMapping::reserve(device, lengths, access)?;
-        let range = DeviceRange::from(&mapping);
-        let mut offset = 0u64;
-        let layout = lengths
-            .iter()
-            .map(|&len| {
-                let slot = SegmentLayout {
-                    offset,
-                    length: len as u64,
-                    dual_ro: false,
-                };
-                offset = offset.saturating_add(len as u64);
-                slot
-            })
-            .collect();
-
-        Ok(Arc::new(Self {
-            kind: Kind::Segmented {
-                device,
-                range,
-                layout,
-                buffers: Mutex::new(SegmentBufferTable::new(lengths.len())),
-                mapping: Mutex::new(mapping),
-            },
-        }))
-    }
-
     /// Device storage partitioned into a single contiguous VMM [`DualMapping`] according to
-    /// `segments` (`DualReadOnly`, `Guard`, `ReadWrite`), none mapped yet.
-    pub(crate) fn dual_segmented(
+    /// `segments` (`DualReadOnly`, `Guard`, `ReadWrite`), none mapped yet, addressed by `device`
+    /// and every device in `access` once mapped.
+    pub(crate) fn segmented(
         device: DeviceId,
         segments: &[(usize, SegmentKind)],
         access: &[DeviceId],
@@ -714,88 +648,59 @@ impl Storage {
         let mapping = DualMapping::reserve(device, segments, access)?;
         let range = DeviceRange::from(&mapping);
         let view = mapping.view();
-        let mut offset = 0u64;
-        let layout = segments
-            .iter()
-            .map(|&(len, kind)| {
-                let slot = SegmentLayout {
-                    offset,
-                    length: len as u64,
-                    dual_ro: kind == SegmentKind::DualReadOnly,
-                };
-                offset = offset.saturating_add(len as u64);
-                slot
-            })
-            .collect();
 
         let mut segment_slabs = Vec::with_capacity(segments.len());
         segment_slabs.resize_with(segments.len(), || None);
         Ok(Arc::new(Self {
-            kind: Kind::DualSegmented {
+            kind: Kind::Segmented {
                 device,
                 range,
-                layout,
                 view,
                 buffers: Mutex::new(SegmentBufferTable::new(segments.len())),
-                mapping: Mutex::new(DualMappingState {
+                mapping: Box::new(Mutex::new(DualMappingState {
                     mapping,
                     segment_slabs,
                     parked_slabs: VecDeque::new(),
-                }),
+                })),
             },
         }))
     }
 
-    fn segment_slot_layout(&self, index: usize) -> Option<(DeviceId, SegmentLayout)> {
+    fn segment_slot_info(&self, index: usize) -> Option<(DeviceId, u64, u64, SegmentKind)> {
         match &self.kind {
-            Kind::Segmented { device, layout, .. } | Kind::DualSegmented { device, layout, .. } => {
-                layout.get(index).copied().map(|slot| (*device, slot))
-            }
+            Kind::Segmented { device, view, .. } => Some((
+                *device,
+                view.segment_offset(index)? as u64,
+                view.segment_reserved(index)? as u64,
+                view.segment_kind(index)?,
+            )),
             _ => None,
         }
-    }
-
-    fn write_alias_address(self: &Arc<Self>, offset: u64, bytes: u64) -> Option<u64> {
-        self.write_lease_at(offset, bytes).ok().map(|lease| {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "base-private CopyEngine destination for in-process LocalCopy; \
-                          never exposed to ops tensors or package handles"
-            )]
-            // SAFETY: `LiveDeviceBuffer` upgrades `Weak<Storage>` into an `Arc<Storage>` keepalive
-            // alongside an active `BufferLeaseGuard` before any copy submits, keeping both the VA
-            // reservation and this segment's mapping alive until `CopyTicket::wait()` completes.
-            unsafe {
-                lease.launch_address()
-            }
-        })
     }
 
     fn register_slot_in(
         self: &Arc<Self>,
         registry: &Arc<DeviceBufferRegistry>,
         device: DeviceId,
-        slot: SegmentLayout,
+        (offset, bytes): (u64, u64),
+        kind: SegmentKind,
         key: Key,
         gpu: [u8; 16],
-        bytes: u64,
     ) -> Option<BufferRegistration> {
-        if bytes == 0 {
+        if bytes == 0 || kind == SegmentKind::Guard {
             return None;
         }
-        let read_ptr = self.address().saturating_add(slot.offset);
-        // Never expose a hardware read-only (`DualReadOnly`) segment without its writable alias;
-        // if the alias cannot be resolved, omit the registration so `LocalCopy` falls back cleanly.
-        let write_ptr = if slot.dual_ro {
-            Some(self.write_alias_address(slot.offset, bytes)?)
-        } else {
-            None
-        };
-        let keepalive: Weak<dyn std::any::Any + Send + Sync> =
-            Arc::downgrade(self) as Weak<dyn std::any::Any + Send + Sync>;
         Some(registry.register(
             key,
-            LiveDeviceBuffer::new_weak(device, gpu, read_ptr, write_ptr, bytes, keepalive),
+            LiveDeviceBuffer::from_storage(
+                device,
+                gpu,
+                Arc::downgrade(self),
+                offset,
+                bytes,
+                kind == SegmentKind::DualReadOnly,
+                true,
+            ),
         ))
     }
 
@@ -816,11 +721,12 @@ impl Storage {
         if bytes == 0 {
             return;
         }
-        let Some((device, slot)) = self.segment_slot_layout(index) else {
+        let Some((device, offset, reserved, kind)) = self.segment_slot_info(index) else {
             return;
         };
-        let effective_len = bytes.min(slot.length);
-        let Some(reg) = self.register_slot_in(registry, device, slot, key, gpu, effective_len)
+        let effective_len = bytes.min(reserved);
+        let Some(reg) =
+            self.register_slot_in(registry, device, (offset, effective_len), kind, key, gpu)
         else {
             return;
         };
@@ -832,9 +738,7 @@ impl Storage {
             registration: Some(reg),
         };
         let replaced = match &self.kind {
-            Kind::Segmented { buffers, .. } | Kind::DualSegmented { buffers, .. } => {
-                lock(buffers).replace(index, binding)
-            }
+            Kind::Segmented { buffers, .. } => lock(buffers).replace(index, binding),
             _ => None,
         };
         drop(replaced);
@@ -844,9 +748,7 @@ impl Storage {
     /// `StorageClient` teardown, where any active copy still pins `Arc<Storage>` until finished).
     pub(crate) fn unregister_all_buffers(&self) {
         let regs = match &self.kind {
-            Kind::Segmented { buffers, .. } | Kind::DualSegmented { buffers, .. } => {
-                lock(buffers).take_all_registrations()
-            }
+            Kind::Segmented { buffers, .. } => lock(buffers).take_all_registrations(),
             _ => return,
         };
         drop(regs);
@@ -868,7 +770,7 @@ impl Storage {
             return Ok(());
         }
         let regs = match &self.kind {
-            Kind::Segmented { buffers, .. } | Kind::DualSegmented { buffers, .. } => {
+            Kind::Segmented { buffers, .. } => {
                 lock(buffers).take_registrations(indices, remove_bindings)
             }
             _ => return Ok(()),
@@ -892,8 +794,9 @@ impl Storage {
         }
         let mut created = Vec::with_capacity(pending.len());
         for (dst_idx, registry, key, gpu, bytes) in pending {
-            if let Some((device, slot)) = self.segment_slot_layout(dst_idx)
-                && let Some(reg) = self.register_slot_in(&registry, device, slot, key, gpu, bytes)
+            if let Some((device, offset, _reserved, kind)) = self.segment_slot_info(dst_idx)
+                && let Some(reg) =
+                    self.register_slot_in(&registry, device, (offset, bytes), kind, key, gpu)
             {
                 created.push((dst_idx, key, gpu, reg));
             }
@@ -902,7 +805,7 @@ impl Storage {
             return;
         }
         let rejected: Vec<BufferRegistration> = match &self.kind {
-            Kind::DualSegmented { buffers, .. } => {
+            Kind::Segmented { buffers, .. } => {
                 let mut table = lock(buffers);
                 created
                     .into_iter()
@@ -925,19 +828,6 @@ impl Storage {
     pub(crate) fn create_segment(&self, index: usize) -> Result<OwnedFd> {
         match &self.kind {
             Kind::Segmented { mapping, .. } => {
-                let plan = lock(mapping).prepare_create(index, None)?;
-                match plan.execute() {
-                    Ok((created, fd)) => {
-                        lock(mapping).commit_create(created);
-                        Ok(fd)
-                    }
-                    Err((error, abort)) => {
-                        lock(mapping).abort_in_flight(abort);
-                        Err(error.into())
-                    }
-                }
-            }
-            Kind::DualSegmented { mapping, .. } => {
                 let plan = lock(mapping).mapping.prepare_map_slots(&[(index, None)])?;
                 match plan.execute_create_exportable() {
                     Ok((batch, fd)) => {
@@ -954,14 +844,15 @@ impl Storage {
         }
     }
 
-    /// Creates process-local (non-exported) physical storage for segment `index` inside a dual
-    /// mapping (e.g., ephemeral `MutableArena` segments that are never retained at StorageServer).
+    /// Creates process-local (non-exported) physical storage for segment `index` inside a
+    /// segmented mapping (e.g., ephemeral `MutableArena` or step-page segments that are never
+    /// retained at StorageServer).
     ///
     /// Executes `private::reserve`, `cuMemCreate`, `cuMemMap`, and `cuMemSetAccess` completely
     /// outside `mapping` and `buffers` mutexes.
     pub(crate) fn create_segment_local(&self, index: usize) -> Result<()> {
         match &self.kind {
-            Kind::DualSegmented { mapping, .. } => {
+            Kind::Segmented { mapping, .. } => {
                 let plan = lock(mapping).mapping.prepare_map_slots(&[(index, None)])?;
                 match plan.execute_create_local() {
                     Ok(batch) => {
@@ -975,7 +866,7 @@ impl Storage {
                 }
             }
             _ => Err(Error::Invariant(
-                "local segment allocation requires a dual-segmented storage".into(),
+                "local segment allocation requires segmented storage".into(),
             )),
         }
     }
@@ -994,12 +885,12 @@ impl Storage {
         epoch: u64,
         bytes: usize,
     ) -> Result<()> {
-        let Kind::DualSegmented {
+        let Kind::Segmented {
             device, mapping, ..
         } = &self.kind
         else {
             return Err(Error::Invariant(
-                "local segment allocation requires a dual-segmented storage".into(),
+                "local segment allocation requires segmented storage".into(),
             ));
         };
         if bytes > 0
@@ -1048,29 +939,15 @@ impl Storage {
     }
 
     /// Creates `bytes` of storage of this process alone at the start of segment `index`, whose
-    /// reserved length holds them (`SegmentedMapping::create_within` /
-    /// `DualMapping::create_segment_within`): addresses a segmented storage reserves past its
-    /// retained parts, which its owner maps only while it needs them. Released by
-    /// [`Storage::release_segments`], as a retained segment is.
+    /// reserved length holds them (`DualMapping::create_segment_within`): addresses a segmented
+    /// storage reserves past its retained parts, which its owner maps only while it needs them.
+    /// Released by [`Storage::release_segments`], as a retained segment is.
     ///
     /// Executes `private::reserve`, `cuMemCreate`, `cuMemMap`, and `cuMemSetAccess` completely
     /// outside `mapping` and `buffers` mutexes.
     pub(crate) fn create_within(&self, index: usize, bytes: usize) -> Result<()> {
         match &self.kind {
             Kind::Segmented { mapping, .. } => {
-                let plan = lock(mapping).prepare_create(index, Some(bytes))?;
-                match plan.execute() {
-                    Ok((created, _fd)) => {
-                        lock(mapping).commit_create(created);
-                        Ok(())
-                    }
-                    Err((error, abort)) => {
-                        lock(mapping).abort_in_flight(abort);
-                        Err(map_private_reserve_error(error))
-                    }
-                }
-            }
-            Kind::DualSegmented { mapping, .. } => {
                 let plan = lock(mapping)
                     .mapping
                     .prepare_map_slots(&[(index, Some(bytes))])?;
@@ -1090,9 +967,8 @@ impl Storage {
     }
 
     /// Maps each segment of `imports`, an `(index, descriptor)` of storage another process created
-    /// and the Storage Server retains, under one entry of the device's context and with one access
-    /// grant per run of segments that lie back to back (`SegmentedMapping::import_many` /
-    /// `DualMapping::import_segments`), executing all driver calls completely outside `mapping`
+    /// and the Storage Server retains, under one entry of the device's context
+    /// (`DualMapping::import_segments`), executing all driver calls completely outside `mapping`
     /// and `buffers` mutexes.
     pub(crate) fn import_segments(&self, imports: &[(usize, &OwnedFd)]) -> Result<()> {
         if imports.is_empty() {
@@ -1101,20 +977,6 @@ impl Storage {
         let descriptors: Vec<&OwnedFd> = imports.iter().map(|&(_, fd)| fd).collect();
         match &self.kind {
             Kind::Segmented { mapping, .. } => {
-                let indices: Vec<usize> = imports.iter().map(|&(idx, _)| idx).collect();
-                let plan = lock(mapping).prepare_import_many(&indices)?;
-                match plan.execute(&descriptors) {
-                    Ok(imported) => {
-                        lock(mapping).commit_import_many(imported);
-                        Ok(())
-                    }
-                    Err((error, abort)) => {
-                        lock(mapping).abort_in_flight(abort);
-                        Err(error.into())
-                    }
-                }
-            }
-            Kind::DualSegmented { mapping, .. } => {
                 let slots: Vec<(usize, Option<usize>)> =
                     imports.iter().map(|&(idx, _)| (idx, None)).collect();
                 let plan = lock(mapping).mapping.prepare_map_slots(&slots)?;
@@ -1133,9 +995,8 @@ impl Storage {
         }
     }
 
-    /// Unmaps every segment in `indices` in one context entry using coalesced `cuMemUnmap` runs
-    /// OUTSIDE `mapping` and `buffers` mutexes, then releases their physical handles outside all
-    /// mutexes.
+    /// Unmaps every segment in `indices` in one context entry OUTSIDE `mapping` and `buffers`
+    /// mutexes, then releases their physical handles outside all mutexes.
     ///
     /// First detaches every matching `DeviceBufferRegistry` registration (locking only `buffers`)
     /// and drains all in-flight in-process `LocalCopy` leases OUTSIDE all locks so no concurrent
@@ -1144,12 +1005,6 @@ impl Storage {
         self.prepare_unmap_segments(indices, true)?;
         let (released, released_slabs) = match &self.kind {
             Kind::Segmented { mapping, .. } => {
-                let plan = lock(mapping).prepare_unmap_many(indices)?;
-                let outcome = plan.execute();
-                let batch = lock(mapping).commit_unmap_many(outcome);
-                (batch, Vec::new())
-            }
-            Kind::DualSegmented { mapping, .. } => {
                 let plan = lock(mapping).mapping.prepare_unmap_release(indices)?;
                 let outcome = plan.execute();
                 let mut state = lock(mapping);
@@ -1222,7 +1077,7 @@ impl Storage {
         let src_indices: Vec<usize> = (src_start..src_start.saturating_add(count)).collect();
         self.prepare_unmap_segments(&src_indices, false)?;
         let (result, cleared_slabs, dropped_bindings, pending) = match &self.kind {
-            Kind::DualSegmented {
+            Kind::Segmented {
                 buffers, mapping, ..
             } => {
                 let plan = match lock(mapping)
@@ -1292,7 +1147,7 @@ impl Storage {
         let indices: Vec<usize> = (start..start.saturating_add(count)).collect();
         self.prepare_unmap_segments(&indices, false)?;
         let (result, orphaned, detached_slabs, dropped_bindings, pending) = match &self.kind {
-            Kind::DualSegmented {
+            Kind::Segmented {
                 buffers, mapping, ..
             } => {
                 let plan = match lock(mapping).mapping.prepare_unmap_park(start, count) {
@@ -1363,7 +1218,7 @@ impl Storage {
             return Ok(());
         }
         let pending = match &self.kind {
-            Kind::DualSegmented {
+            Kind::Segmented {
                 buffers, mapping, ..
             } => {
                 // Phase 1 (brief lock): atomically extract matching parked handles, slabs, and
@@ -1424,10 +1279,10 @@ impl Storage {
     }
 
     /// Number of physical segments currently parked in `DualMapping::parked` (`0` outside
-    /// `DualSegmented` storage).
+    /// segmented storage).
     pub(crate) fn parked_count(&self) -> usize {
         match &self.kind {
-            Kind::DualSegmented { mapping, .. } => lock(mapping).mapping.parked_count(),
+            Kind::Segmented { mapping, .. } => lock(mapping).mapping.parked_count(),
             _ => 0,
         }
     }
@@ -1437,7 +1292,7 @@ impl Storage {
     /// handles were released.
     pub(crate) fn release_parked(&self, count: usize, front: bool) -> Result<usize> {
         let (released, batch, released_slabs, released_buffers) = match &self.kind {
-            Kind::DualSegmented {
+            Kind::Segmented {
                 buffers, mapping, ..
             } => {
                 let mut state = lock(mapping);
@@ -1473,7 +1328,7 @@ impl Storage {
     /// pool outside the mapping mutex and returns how many handles were released.
     pub(crate) fn release_parked_indices(&self, indices: &[usize]) -> Result<usize> {
         let (released, batch, released_slabs, released_buffers) = match &self.kind {
-            Kind::DualSegmented {
+            Kind::Segmented {
                 buffers, mapping, ..
             } => {
                 let mut state = lock(mapping);
@@ -1518,7 +1373,7 @@ impl Storage {
         bytes: u64,
     ) -> Result<Lease<ReadWrite>> {
         match &self.kind {
-            Kind::DualSegmented { view, .. } => {
+            Kind::Segmented { view, .. } => {
                 // SAFETY: `Arc<Self>` keeps `DualMapping` and both of its VA reservations alive
                 // until every write lease drops.
                 Ok(unsafe { view.write_lease_at_with(Arc::clone(self), kernel_offset, bytes) }?)
@@ -1532,8 +1387,7 @@ impl Storage {
     /// Whether segment `index` is mapped: one that is not was given back, or was never created.
     pub(crate) fn segment_mapped(&self, index: usize) -> Result<bool> {
         match &self.kind {
-            Kind::Segmented { mapping, .. } => Ok(lock(mapping).is_mapped(index)),
-            Kind::DualSegmented { view, .. } => Ok(view.is_mapped(index)),
+            Kind::Segmented { view, .. } => Ok(view.is_mapped(index)),
             _ => Err(Error::Invariant("the storage is not segmented".into())),
         }
     }
@@ -1665,7 +1519,7 @@ impl Storage {
             Kind::Private(allocation) => Some(allocation.device()),
             Kind::Device(allocation) => Some(allocation.device()),
             Kind::Mapped(mapping) => Some(lock(mapping).device()),
-            Kind::Segmented { device, .. } | Kind::DualSegmented { device, .. } => Some(*device),
+            Kind::Segmented { device, .. } => Some(*device),
             Kind::HostMapped(_) => None,
         }
     }
@@ -1677,9 +1531,7 @@ impl Storage {
             Kind::Private(allocation) => allocation.address(),
             Kind::Device(allocation) => allocation.address(),
             Kind::Mapped(mapping) => lock(mapping).address(),
-            Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => {
-                range.ptr().address()
-            }
+            Kind::Segmented { range, .. } => range.ptr().address(),
             Kind::HostMapped(mapping) => mapping.address,
         }
     }
@@ -1717,7 +1569,7 @@ impl Storage {
             Kind::Private(allocation) => allocation.range(),
             Kind::Device(allocation) => DeviceRange::from(allocation),
             Kind::Mapped(mapping) => DeviceRange::from(&*lock(mapping)),
-            Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => *range,
+            Kind::Segmented { range, .. } => *range,
             Kind::HostMapped(mapping) => mapping.primary_range(),
         }
     }
@@ -1728,7 +1580,7 @@ impl Storage {
             Kind::Private(allocation) => allocation.bytes(),
             Kind::Device(allocation) => allocation.len(),
             Kind::Mapped(mapping) => lock(mapping).len(),
-            Kind::Segmented { range, .. } | Kind::DualSegmented { range, .. } => range.bytes(),
+            Kind::Segmented { range, .. } => range.bytes(),
             Kind::HostMapped(mapping) => mapping.registered_bytes(),
         }
     }
@@ -1892,7 +1744,7 @@ mod tests {
         let active_plan = reg
             .resolve_spans(&[make_span(k1)])
             .expect("slot 1 resolves before park");
-        assert_eq!(active_plan.ops[0].src_ptr, slot_addr(1));
+        assert_eq!(active_plan.ops[0].2.source.address(), slot_addr(1));
 
         let park_regs = table.take_registrations(&[1, 2], false);
         assert_eq!(park_regs.len(), 2);
@@ -1953,10 +1805,10 @@ mod tests {
         }
 
         let plan_k1 = reg.resolve_spans(&[make_span(k1)]).expect("k1 at slot 4");
-        assert_eq!(plan_k1.ops[0].src_ptr, slot_addr(4));
+        assert_eq!(plan_k1.ops[0].2.source.address(), slot_addr(4));
         drop(plan_k1);
         let plan_k2 = reg.resolve_spans(&[make_span(k2)]).expect("k2 at slot 5");
-        assert_eq!(plan_k2.ops[0].src_ptr, slot_addr(5));
+        assert_eq!(plan_k2.ops[0].2.source.address(), slot_addr(5));
         drop(plan_k2);
 
         // Move [4, 5] back into ImmutableArena [1, 2] in LIFO order: 5 (`k2`) -> 1, 4 (`k1`) -> 2.
@@ -1988,10 +1840,10 @@ mod tests {
         }
 
         let moved_k2 = reg.resolve_spans(&[make_span(k2)]).expect("k2 at slot 1");
-        assert_eq!(moved_k2.ops[0].src_ptr, slot_addr(1));
+        assert_eq!(moved_k2.ops[0].2.source.address(), slot_addr(1));
         drop(moved_k2);
         let moved_k1 = reg.resolve_spans(&[make_span(k1)]).expect("k1 at slot 2");
-        assert_eq!(moved_k1.ops[0].src_ptr, slot_addr(2));
+        assert_eq!(moved_k1.ops[0].2.source.address(), slot_addr(2));
         drop(moved_k1);
 
         // Final release clears all three slots and leaves only `k_dst` registered.

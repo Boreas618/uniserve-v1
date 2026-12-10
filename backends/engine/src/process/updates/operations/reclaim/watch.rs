@@ -83,31 +83,46 @@ fn submit_local_copy_with(
             fallback: true,
         };
     };
-    let Some(plan) = registry.resolve_spans(spans) else {
+    let Some(mut plan) = registry.resolve_spans(spans) else {
         return LocalCopySubmission::Immediate {
             ok: false,
             fallback: true,
         };
     };
-    let ops = plan.ops.len();
+    let ops = plan.op_count();
     let bytes = plan.total_bytes;
     let started = Instant::now();
-    // SAFETY: `plan` pins every source and destination backing storage keepalive inside the
-    // returned `InFlightLocalCopy` until `ticket.wait()` finishes, and `resolve_spans` verified
-    // exact byte bounds.
-    match unsafe {
-        runtime
-            .copy_engine()
-            .submit_ops(&plan.ops, platform::runtime::CopyPriority::Critical)
-    } {
-        Ok(ticket) => LocalCopySubmission::InFlight(InFlightLocalCopy {
-            number,
-            ticket: Some(ticket),
-            _plan: plan,
-            ops,
-            bytes,
-            started,
-        }),
+    let submitted: platform::Result<platform::runtime::CopyTicket> = (|| {
+        let mut ticket = platform::runtime::CopyTicket::completed();
+        if !plan.ops.is_empty() {
+            ticket.join(
+                runtime
+                    .copy_engine()
+                    .submit(&plan.ops, platform::runtime::CopyPriority::Critical)?,
+            );
+        }
+        if !plan.write_alias_ops.is_empty() {
+            ticket.join(runtime.copy_engine().submit(
+                &plan.write_alias_ops,
+                platform::runtime::CopyPriority::Critical,
+            )?);
+        }
+        Ok(ticket)
+    })();
+    match submitted {
+        Ok(ticket) => {
+            // Transfer trace-lease lifetime solely to `ticket` so `CopyTicket::wait()` returns
+            // every `Lease` before `_plan` drops its `BufferLeaseGuard`s to unblock VMM unmap.
+            plan.release_submitted_ops();
+            LocalCopySubmission::InFlight(InFlightLocalCopy {
+                number,
+                ticket: Some(ticket),
+                _plan: plan,
+                ops,
+                bytes,
+                started,
+            })
+        }
         Err(error) => {
             drop(plan);
             tracing::warn!(

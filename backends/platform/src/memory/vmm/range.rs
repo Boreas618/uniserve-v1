@@ -184,12 +184,6 @@ impl VirtualRange {
         self.mapped.push((address, bytes));
     }
 
-    /// Records a mapped segment and its backing handle for deferred teardown when this range drops.
-    pub(crate) fn defer_segment(&mut self, address: u64, bytes: usize, handle: u64) {
-        self.mapped.push((address, bytes));
-        self.handles.push(handle);
-    }
-
     /// Authorizes an in-place permission or backing change over this range's [`Region`] under
     /// `quiet`, running `body` only after the permission map grants `Quiesce` + `Rebind` to
     /// `access`.

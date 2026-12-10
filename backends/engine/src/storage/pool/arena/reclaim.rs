@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use hlse_core::dual_pool::{DualPoolInput, DualPoolOutput, Subregion};
 use hlse_core::machine::Machine;
 
-use super::dual::{DetachSnapshot, DualShell};
+use super::dual::DualShell;
 use super::split::{
     ExtentWait, ReleaseMode, RestoreMode, SegmentTarget, SplitRelease, SplitRestore,
 };
@@ -39,7 +39,6 @@ impl Arena {
             )));
         };
 
-        let own_epoch = segments.own_epoch;
         let seg_list = &segments.segments;
         let (mapped_segments, parked_key_parts, mode, released, held, wait_ro) =
             match (&mut segments.dual, DualShell::subregion_of(subregion)) {
@@ -53,22 +52,26 @@ impl Arena {
                     if first >= owned_before {
                         return Ok(None);
                     }
-                    // Snapshot handle vectors and metadata before detach so we can both resolve every
-                    // released Storage Server `part_index` and faithfully reconcile surviving
-                    // `(ro_slots, rw_slots, free_slots, meta)` if `SplitRelease::run` fails mid-way.
-                    let pre_ro = dual.pool.ro_slots().to_vec();
-                    let pre_rw = dual.pool.rw_slots().to_vec();
-                    let pre_free = dual.pool.free_slots().to_vec();
+                    // Clone the whole `DualPool` and metadata before detach so we can both resolve
+                    // every released Storage Server `part_index` and faithfully reconcile surviving
+                    // slots if `SplitRelease::run` fails mid-way.
+                    let pre_pool = dual.pool.clone();
                     let pre_meta = dual.meta.clone();
-                    let pre_free_ids: Vec<u64> = pre_free.iter().map(|h| h.handle_id).collect();
+                    let pre_free_ids: Vec<u64> =
+                        pre_pool.free_slots().iter().map(|h| h.handle_id).collect();
                     let pre_mapped_ids: Vec<u64> = match sub {
-                        Subregion::Immutable => pre_ro.iter().map(|h| h.handle_id).collect(),
-                        Subregion::Mutable => pre_rw.iter().map(|h| h.handle_id).collect(),
+                        Subregion::Immutable => {
+                            pre_pool.ro_slots().iter().map(|h| h.handle_id).collect()
+                        }
+                        Subregion::Mutable => {
+                            pre_pool.rw_slots().iter().map(|h| h.handle_id).collect()
+                        }
                     };
-                    let prev_ids: Vec<u64> = pre_ro
+                    let prev_ids: Vec<u64> = pre_pool
+                        .ro_slots()
                         .iter()
-                        .chain(&pre_rw)
-                        .chain(&pre_free)
+                        .chain(pre_pool.rw_slots())
+                        .chain(pre_pool.free_slots())
                         .map(|h| h.handle_id)
                         .collect();
 
@@ -151,17 +154,7 @@ impl Arena {
                             dual.meta.remove(&id);
                         }
                     }
-                    dual.last_detach = Some(DetachSnapshot {
-                        subregion: sub,
-                        pre_ro,
-                        pre_rw,
-                        pre_free,
-                        post_step2_free: dual.pool.free_slots().to_vec(),
-                        pre_meta,
-                        release_parked_indices: release_parked_indices.clone(),
-                        park_tail_count,
-                    });
-                    dual.sync_views(seg_list, own_epoch);
+                    dual.pre_detach = Some((pre_pool, pre_meta));
                     let park_tail = (park_tail_count > 0).then_some((
                         park_tail_start,
                         park_tail_count,
@@ -233,7 +226,6 @@ impl Arena {
                 peers: device.peers.clone(),
                 parts: segments.parts.clone(),
                 storage: Arc::clone(&device.storage),
-                dual: segments.dual_storage,
             },
             mode,
             mapped_segments,
@@ -277,13 +269,7 @@ impl Arena {
                 rw_held = seg + 1;
             }
             let parked_count = device.storage.parked_count();
-            dual.reconcile_from_observed(
-                ro_held,
-                rw_held,
-                parked_count,
-                &segments.segments,
-                segments.own_epoch,
-            );
+            dual.reconcile_from_observed(ro_held, rw_held, parked_count);
             self.sync_extents();
             return Ok(());
         }
@@ -321,10 +307,7 @@ impl Arena {
             match (&segments.dual, DualShell::subregion_of(subregion)) {
                 (Some(dual), Some(sub)) => {
                     let owned = dual.pool.owned_count(sub) as u32;
-                    let table_len = match sub {
-                        Subregion::Immutable => dual.ro_table_segments.len() as u32,
-                        Subregion::Mutable => dual.rw_table_segments.len() as u32,
-                    };
+                    let table_len = dual.table_target_len(sub);
                     let room = (dual.pool.capacity() - dual.pool.total_held()) as u32;
                     let target = to.map_or(table_len, |t| t.min(owned.saturating_add(room)));
                     if target <= owned || room == 0 {
@@ -385,7 +368,6 @@ impl Arena {
                 peers: device.peers.clone(),
                 parts: segments.parts.clone(),
                 storage: Arc::clone(&device.storage),
-                dual: segments.dual_storage,
             },
             mode,
             indices,
@@ -481,8 +463,7 @@ impl Arena {
                             });
                             let _ = dual.pool.next();
                         }
-                        dual.last_detach = None;
-                        dual.sync_views(all_ro, own_epoch);
+                        dual.pre_detach = None;
                     }
                 }
                 _ => {

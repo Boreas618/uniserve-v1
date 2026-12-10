@@ -94,7 +94,7 @@ impl Buffer {
     /// The block stays mapped in this process and the pool keeps the handle it
     /// created the storage with, so **exporting does not move this process's
     /// NVML attribution**: storage whose attribution belongs elsewhere is
-    /// created and exported through [`crate::SegmentedMapping::create`], which
+    /// created and exported through [`crate::DualMapping::create_segment`], which
     /// maps its own import of the exported descriptor and drops the creating
     /// handle. Storage retained by the Storage Server is created that way (the
     /// retired worker's `retainable` allocation); a pool block passed on with

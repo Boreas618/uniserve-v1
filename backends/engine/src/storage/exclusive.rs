@@ -70,8 +70,7 @@ pub struct ExclusiveConfig<'a> {
     pub epoch: Option<u64>,
 }
 
-/// One exclusive device storage of segments, each part retained on its own
-/// ([`Storage::segmented`] or [`Storage::dual_segmented`]).
+/// One exclusive device storage of segments, each part retained on its own ([`Storage::segmented`]).
 #[derive(Debug, Clone, Copy)]
 pub struct SegmentedConfig<'a> {
     /// The storage's name within the rank's scope; the part of segment `s` that column `c`
@@ -87,25 +86,12 @@ pub struct SegmentedConfig<'a> {
     /// no part holds, which the owner maps storage of its own process into while it needs it
     /// (`Storage::create_within`). Nothing retains or keys them, and no other process maps them.
     pub spares: &'a [usize],
-    /// When true, reserves a [`platform::DualMapping`] honoring each part's [`SegmentPart::kind`]
-    /// (enabling `DualReadOnly` + `Guard` pages for `"always"` mode); when false, uses plain
-    /// [`platform::SegmentedMapping`].
-    pub dual: bool,
 }
 
 impl SegmentedConfig<'_> {
-    /// Each segment's length, in address order: the parts', then the spares'.
-    pub(crate) fn lengths(&self) -> Vec<usize> {
-        self.parts
-            .iter()
-            .map(|part| part.length)
-            .chain(self.spares.iter().copied())
-            .collect()
-    }
-
     /// Each segment's `(length, SegmentKind)`, in address order: the parts' declared kinds, then
     /// the spares as [`SegmentKind::ReadWrite`].
-    pub(crate) fn dual_segments(&self) -> Vec<(usize, SegmentKind)> {
+    pub(crate) fn segments(&self) -> Vec<(usize, SegmentKind)> {
         self.parts
             .iter()
             .map(|part| (part.length, part.kind))
@@ -130,7 +116,7 @@ pub struct SegmentPart {
     /// Whether the part is created when its storage does not exist; one that is not is left
     /// unmapped, as a segment given back.
     pub create: bool,
-    /// Access role of this segment when [`SegmentedConfig::dual`] is true.
+    /// Access role of this segment in the [`platform::DualMapping`].
     pub kind: SegmentKind,
     /// Whether this segment is process-local (never keyed or retained at a Storage Server), such
     /// as ephemeral `MutableArena` segments and `Guard` holes.
@@ -282,13 +268,8 @@ pub trait ExclusiveStorage {
 pub struct LocalStorage;
 
 impl LocalStorage {
-    fn create_part(
-        config: &SegmentedConfig<'_>,
-        storage: &Storage,
-        index: usize,
-        part: &SegmentPart,
-    ) -> Result<()> {
-        if part.local && config.dual {
+    fn create_part(storage: &Storage, index: usize, part: &SegmentPart) -> Result<()> {
+        if part.local {
             storage.create_segment_local(index)
         } else {
             storage.create_segment(index)?;
@@ -317,17 +298,13 @@ impl ExclusiveStorage for LocalStorage {
     }
 
     fn segmented(&self, config: &SegmentedConfig<'_>) -> Result<(Arc<Storage>, Vec<bool>)> {
-        let storage = if config.dual {
-            Storage::dual_segmented(config.device, &config.dual_segments(), config.access)?
-        } else {
-            Storage::segmented(config.device, &config.lengths(), config.access)?
-        };
+        let storage = Storage::segmented(config.device, &config.segments(), config.access)?;
         let mut created = vec![false; config.parts.len()];
         for (index, part) in config.parts.iter().enumerate() {
             if !part.create || part.kind == SegmentKind::Guard {
                 continue;
             }
-            Self::create_part(config, &storage, index, part)?;
+            Self::create_part(&storage, index, part)?;
             created[index] = true;
         }
 
@@ -371,7 +348,7 @@ impl ExclusiveStorage for LocalStorage {
             if part.kind == SegmentKind::Guard {
                 continue;
             }
-            Self::create_part(config, storage, index, part)?;
+            Self::create_part(storage, index, part)?;
         }
         Ok(())
     }
