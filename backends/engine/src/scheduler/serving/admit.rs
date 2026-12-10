@@ -557,9 +557,6 @@ impl Scheduler {
         {
             return;
         }
-        // Finish any wave-streamed unlisted-block forgets before a waiting arrival reads the
-        // prefix cache so new admissions never map a vanished block.
-        self.flush_pending_forgets_all();
         // The catalogue asked at the scheduler's construction is not answered yet: a request
         // admitted now would compute what the pool holds cached ([`Scheduler::new`]).
         if !self.tier.catalogue_known {
@@ -978,27 +975,26 @@ impl Scheduler {
 /// The step's decision.
 impl Scheduler {
     /// How long a row of the open answer may wait for the pool's placement before it is set
-    /// aside: one measured step (the longest the served shapes measured), at least a
-    /// millisecond.
-    fn withheld_bound(&self) -> Duration {
-        let micros = self
-            .exec
+    /// aside: one measured step (the longest the served shapes measured), or `None` before any
+    /// step has been measured.
+    fn withheld_bound(&self) -> Option<Duration> {
+        self.exec
             .step_times
             .values()
             .copied()
             .max()
-            .unwrap_or(0)
-            .max(1_000);
-        Duration::from_micros(micros)
+            .filter(|&micros| micros > 0)
+            .map(Duration::from_micros)
     }
 
     /// When the open answer's withheld rows are due to be set aside, on the wall clock the loop
-    /// waits on; `None` while no answer is open, the scheduler is paused, or no row of the open
-    /// answer is placed yet (since `defer_withheld` waits for the pool whenever zero rows are
-    /// placed, returning `Some(now)` would busy-spin the scheduler loop).
+    /// waits on; `None` while no answer is open, the scheduler is paused, no step time has been
+    /// measured yet, or no row of the open answer is placed yet (since `defer_withheld` waits for
+    /// the pool whenever zero rows are placed, returning `Some(now)` would busy-spin the
+    /// scheduler loop).
     pub(in crate::scheduler) fn withheld_due(&self) -> Option<Instant> {
         let asked_ns = self.exec.answer_asked.map(registry::clock::at);
-        let bound_ns = u64::try_from(self.withheld_bound().as_nanos()).unwrap_or(u64::MAX);
+        let bound_ns = u64::try_from(self.withheld_bound()?.as_nanos()).unwrap_or(u64::MAX);
         let due_ns = self
             .serving
             .withheld_due_at(self.lifecycle.paused, asked_ns, bound_ns)?;
@@ -1029,7 +1025,10 @@ impl Scheduler {
             self.exec.answer_asked = Some(now);
             return;
         };
-        if self.lifecycle.paused || now.duration_since(asked) < self.withheld_bound() {
+        let Some(bound) = self.withheld_bound() else {
+            return;
+        };
+        if self.lifecycle.paused || now.duration_since(asked) < bound {
             return;
         }
         if !self.serving.has_deferrable_withheld() {

@@ -128,9 +128,6 @@ impl Scheduler {
     /// the request finds cached independent of the device's occupancy. A block of a load that
     /// gives way is not loaded.
     pub(in crate::scheduler::serving) fn load_short(&mut self, owner: OwnerId, class: u8, at: u32) {
-        if self.switch_host_detach_short(owner, class, at) {
-            return;
-        }
         let Some(position) = self
             .tier
             .loading
@@ -207,7 +204,6 @@ impl Scheduler {
             self.pair.submit(load);
         }
         self.start_loads();
-        self.advance_switch_host_detach();
     }
 
     /// The pool's answer to a block's `Load` of `owner`, at `(class, at)`: loaded (`Some`), the
@@ -221,9 +217,6 @@ impl Scheduler {
         at: u32,
         loaded: Option<bool>,
     ) {
-        if self.switch_host_detach_loaded(owner, class, at, loaded) {
-            return;
-        }
         let ok = loaded.is_some();
         let Some(position) = self.tier.loading.iter().position(|loading| {
             loading.owner == owner

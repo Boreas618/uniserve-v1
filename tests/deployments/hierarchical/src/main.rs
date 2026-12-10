@@ -5,7 +5,7 @@
 //! The model is the engine's own family for the checkpoint the deployment serves.
 
 fn main() {
-    schedules::hierarchical::register(schedules::hierarchical::Division::role());
+    schedules::hierarchical::register(schedules::hierarchical::Division::role(0.5));
     schedules::hierarchical::register_child(
         schedules::hierarchical::PREFILL,
         schedules::shortest_first::ShortestFirst,

@@ -13,8 +13,8 @@
 //! Two divisions are offered:
 //!
 //! - **By role** ([`Division::Role`]): prompts compute on prefill groups and the tokens after
-//!   them on decode groups, each role scheduled by a child of its own. Of two groups or more, the
-//!   first half (at least one) prefill and the others decode; a request that has generated no
+//!   them on decode groups, each role scheduled by a child of its own. Of two groups or more,
+//!   `prefill_share` of the groups (clamped to `[1, groups - 1]`) prefill and the others decode; a request that has generated no
 //!   token is the prefill child's, a waiting continuation (which arrives with the tokens it
 //!   generated) the decode child's, and a running request the child of the group that holds it.
 //!   A request that generated its first token on a prefill group migrates to the decode child's
@@ -66,8 +66,14 @@ const FORMAT: u32 = 1;
 #[derive(Clone, Debug)]
 pub enum Division {
     /// Prompts on prefill groups, decided by the schedule mounted at `prefill`, and the tokens
-    /// after them on decode groups, decided by the one mounted at `decode`.
-    Role { prefill: String, decode: String },
+    /// after them on decode groups, decided by the one mounted at `decode`. `prefill_share`
+    /// controls the fraction of groups assigned to prefill when `groups >= 2`, clamped to
+    /// `[1, groups - 1]`.
+    Role {
+        prefill: String,
+        decode: String,
+        prefill_share: f64,
+    },
     /// The requests of each tenant (an isolation key, in decimal) decided by the schedule mounted
     /// at its path, every other request by the one mounted at `others`.
     Tenant {
@@ -77,18 +83,22 @@ pub enum Division {
 }
 
 impl Division {
-    /// By role, the children at [`PREFILL`] and [`DECODE`].
-    pub fn role() -> Self {
+    /// By role, the children at [`PREFILL`] and [`DECODE`], with explicit `prefill_share`
+    /// (`[0.0, 1.0]`).
+    pub fn role(prefill_share: f64) -> Self {
         Self::Role {
             prefill: PREFILL.to_owned(),
             decode: DECODE.to_owned(),
+            prefill_share,
         }
     }
 
     /// The child paths, in the order of their parts.
     fn paths(&self) -> Vec<&str> {
         match self {
-            Self::Role { prefill, decode } => vec![prefill, decode],
+            Self::Role {
+                prefill, decode, ..
+            } => vec![prefill, decode],
             Self::Tenant { tenants, others } => tenants
                 .iter()
                 .map(|(_, path)| path.as_str())
@@ -153,8 +163,9 @@ impl Hierarchical {
     /// The child that owns group `group` of `groups`, when the decision is divided in space.
     fn owner(&self, group: usize, groups: usize) -> usize {
         match self.division {
-            Division::Role { .. } => {
-                let prefill = (groups / 2).max(1);
+            Division::Role { prefill_share, .. } => {
+                let prefill = ((groups as f64 * prefill_share.clamp(0.0, 1.0)).round() as usize)
+                    .clamp(1, groups.saturating_sub(1).max(1));
                 usize::from(group >= prefill)
             }
             Division::Tenant { .. } => group % self.children(),
@@ -477,11 +488,15 @@ mod tests {
 
     #[test]
     fn groups_are_owned_by_role_or_in_turn_by_tenant() {
-        let role = Hierarchical::new(Division::role());
+        let role = Hierarchical::new(Division::role(0.5));
         let owners: Vec<usize> = (0..4).map(|group| role.owner(group, 4)).collect();
         assert_eq!(owners, [0, 0, 1, 1]);
         assert!(role.in_time(1));
         assert!(!role.in_time(2));
+
+        let skewed = Hierarchical::new(Division::role(0.25));
+        let skewed_owners: Vec<usize> = (0..4).map(|group| skewed.owner(group, 4)).collect();
+        assert_eq!(skewed_owners, [0, 1, 1, 1]);
 
         let tenants = Hierarchical::new(Division::Tenant {
             tenants: vec![("7".to_owned(), "schedule/a".to_owned())],
@@ -493,7 +508,7 @@ mod tests {
 
     #[test]
     fn a_step_of_one_group_goes_to_the_children_with_requests_in_turn() {
-        let mut role = Hierarchical::new(Division::role());
+        let mut role = Hierarchical::new(Division::role(0.5));
         assert_eq!(role.next_turn(&[0, 1]), Some(0));
         assert_eq!(role.next_turn(&[0, 1]), Some(1));
         assert_eq!(role.next_turn(&[0]), Some(0));

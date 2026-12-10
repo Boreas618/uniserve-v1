@@ -56,12 +56,13 @@ mod types;
 #[cfg(test)]
 pub(crate) use types::tests;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use hlse_core::Machine as _;
 use hlse_core::dual_pool::ExpandInput;
 use hlse_core::scheduler::Budget as CoreBudget;
 use hlse_core::serving::{Input, Serving, ServingConfig};
@@ -233,20 +234,6 @@ pub enum Message {
 /// `max_record()` bytes of record holds that many more.
 const LENGTH_WORD: usize = 8;
 
-/// How long a starting scheduler waits for the buffer pool's catalogue
-/// ([`Scheduler::learn_catalogue`]).
-const CATALOGUE_WAIT: Duration = Duration::from_secs(60);
-
-/// Maximum `hlse_core::serving::Serving` maintenance items (`Learned`, `Listed`, `Catalogued`,
-/// `ForgetTier`, `Migrated`) executed inline per scheduler step before yielding remaining work
-/// into `Serving::step_pending`, keeping live decode scheduling latency bounded.
-const SERVING_MAINTENANCE_BUDGET: usize = 256;
-
-/// Maximum unsolicited `Completion::Freed` pages applied per scheduler step before yielding so
-/// bulk `Resize(0)` / `evict_past` bursts (100K–500K+ pages) never stall one `scheduler:step`
-/// iteration while preserving strict FIFO completion ordering.
-pub(super) const FREED_WAVE_PAGES: usize = 2048;
-
 /// The scheduler state for one data-parallel rank, composed from nine domain owners and its
 /// core runtime handles.
 pub struct Scheduler {
@@ -278,12 +265,6 @@ pub struct Scheduler {
     chains: chains::Chains,
     /// This scheduler's end of its queue pair with the buffer pool.
     pair: Pair,
-    /// Unsolicited `Completion::Freed` pages deferred past [`FREED_WAVE_PAGES`] so bulk page
-    /// releases stream across bounded scheduler steps without reordering later completions.
-    pending_freed: VecDeque<runtime::Page>,
-    /// Set when the last [`Scheduler::step`] stopped draining the queue pair early at
-    /// [`FREED_WAVE_PAGES`] so the scheduler loop continues immediately without sleeping.
-    freed_capped: bool,
     /// What the buffer pool had published to this end when the last step began to read the pair.
     seen: Signals,
     /// The queue pair's allocator.
@@ -493,13 +474,16 @@ impl Scheduler {
             .map(|class| contexts.iter().position(|c| usize::from(*c) == class))
             .collect();
         let mut allocator = allocator::Allocator::new_partitioned(
-            (builtins, module),
+            module,
             records,
-            fuel,
+            (
+                fuel,
+                tuning.load().checkpoint_interval.get(),
+                budget.copy_budget,
+            ),
             partitions,
             class_contexts,
-            Arc::clone(&store),
-            egress,
+            (Arc::clone(&store), egress),
         )
         .map_err(Error::Schedule)?;
 
@@ -583,8 +567,6 @@ impl Scheduler {
             ledger: cost::Ledger::default(),
             chains: chains::Chains::new(),
             pair: Pair::new(queue, arena_groups, shapes),
-            pending_freed: VecDeque::new(),
-            freed_capped: false,
             seen: Signals::default(),
             allocator,
             schedule,
@@ -638,57 +620,40 @@ impl Scheduler {
 /// The step loop and the messages it applies.
 impl Scheduler {
     /// Waits for the buffer pool's catalogue the scheduler asked at its construction
-    /// ([`Scheduler::new`]), pumping the queue pair.
+    /// ([`Scheduler::new`]), pumping the queue pair until the pool answers or disconnects.
     ///
     /// # Errors
     ///
-    /// The queue pair's failure, or a pool that does not answer within [`CATALOGUE_WAIT`].
+    /// The queue pair's failure, or a pool that closes before answering.
     pub(crate) fn learn_catalogue(&mut self) -> Result<(), Error> {
         let asking = |listing: &Listing| matches!(listing, Listing::Catalogue { .. });
-        let known = self.pump(CATALOGUE_WAIT, |scheduler| {
-            !scheduler.tier.listing.iter().any(asking)
-        })?;
+        let known = self.pump(|scheduler| !scheduler.tier.listing.iter().any(asking))?;
         if !known {
             return Err(Error::Storage(format!(
-                "the buffer pool did not list its catalogue to scheduler {} within {:?}",
-                self.policy.index, CATALOGUE_WAIT
+                "the buffer pool stopped before listing its catalogue to scheduler {}",
+                self.policy.index
             )));
         }
-        self.flush_serving_pending();
         Ok(())
     }
 
     /// Pumps the queue pair on the starting thread, before [`Scheduler::run`], until `done`
-    /// holds or for at most `wait`.
+    /// holds or the scheduler stops.
     ///
     /// # Errors
     ///
     /// The queue pair's failure.
-    pub(super) fn pump(
-        &mut self,
-        wait: Duration,
-        done: impl Fn(&Self) -> bool,
-    ) -> Result<bool, Error> {
-        let deadline = Instant::now() + wait;
+    pub(super) fn pump(&mut self, done: impl Fn(&Self) -> bool) -> Result<bool, Error> {
         loop {
             let seen = self.pair.signals();
             self.pair.post()?;
             let mut handled = false;
-            if !self.pending_freed.is_empty() {
-                let pages: Vec<runtime::Page> = self.pending_freed.drain(..).collect();
-                handled = true;
-                self.handle_freed(&pages);
-                if self.lifecycle.stopped {
-                    return Ok(done(self));
-                }
-            }
             let mut coalesced = CoalescedCompletions::default();
             while let Some((number, request, completion)) =
                 self.pair.next_completion(self.executor.as_ref())?
             {
                 handled = true;
-                let _ =
-                    self.dispatch_or_coalesce(&mut coalesced, number, request, completion, None);
+                self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
                 if self.lifecycle.stopped {
                     return Ok(done(self));
                 }
@@ -700,11 +665,10 @@ impl Scheduler {
             if done(self) {
                 return Ok(true);
             }
-            if handled && Instant::now() < deadline {
+            if handled {
                 continue;
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || !self.pair.wait(seen, left)? {
+            if !self.pair.wait(seen)? {
                 return Ok(done(self));
             }
         }
@@ -805,16 +769,8 @@ impl Scheduler {
                         self.groups[index].in_flight == 0 && self.groups[index].queued.is_empty()
                     })
             });
-            let wave_work = !self.pending_freed.is_empty()
-                || self.freed_capped
-                || !self.blocks.evicts.pending_forgets.is_empty()
-                || self.tier.demote_unheld_ready()
-                || self.tier.has_pending_catalogue()
-                || self.serving.has_pending()
-                || self.drain_flush_ready();
             ready = formed
                 || idle_moves
-                || wave_work
                 || (!self.lifecycle.stopped && !self.pair.arm(self.interest(), self.seen));
         }
     }
@@ -888,8 +844,6 @@ impl Scheduler {
                 self.retune(&tuning);
             }
             Message::Flush(reply) => {
-                self.flush_pending_catalogue_all();
-                self.flush_serving_pending();
                 self.flush();
                 let _ = reply.send(());
             }
@@ -969,22 +923,9 @@ impl Scheduler {
                 self.start_seed_shared_prefixes(prefixes, reply);
             }
             Message::InspectTail(region, units, unheld_keys, reply) => {
-                // Only drain queued catalogue/forget maintenance when classifying concrete
-                // `unheld_keys`; empty `unheld_keys` probes (e.g. `sync_dual_rw_demand`) read
-                // allocator reach and import/shortage demand without blocking on a large `Relist`.
-                if !unheld_keys.is_empty() {
-                    self.flush_pending_catalogue_all();
-                    self.flush_serving_pending();
-                    self.flush_pending_forgets_all();
-                }
-                self.flush_superseded_reclaims(true);
                 self.inspect_tail(region, units, &unheld_keys, reply);
             }
             Message::DemoteUnheld(region, unheld_keys, reply) => {
-                self.flush_pending_catalogue_all();
-                self.flush_serving_pending();
-                self.flush_pending_forgets_all();
-                self.flush_superseded_reclaims(true);
                 self.demote_unheld(region, &unheld_keys, reply);
             }
             Message::AttachHost(classes, bps, reply) => {
@@ -1016,35 +957,22 @@ impl Scheduler {
     /// Coalesces runs of unsolicited `Completion::Freed` and `Release`/`Detach` `Completion::Done`
     /// records during a single queue-pair drain, flushing before any completion that observes or
     /// mutates allocator state (`Upcall`, `Move`, `Fixed`, `Resized`, `Evicted`, etc.).
-    ///
-    /// When `freed_limit` is `Some(cap)` and coalesced freed pages reach `cap`, excess pages are
-    /// buffered in [`Self::pending_freed`] and `true` is returned so the caller stops reading
-    /// later completions until the freed wave drains (strict FIFO ordering).
     fn dispatch_or_coalesce(
         &mut self,
         coalesced: &mut CoalescedCompletions,
         number: runtime::RequestId,
         request: Option<runtime::Request>,
         completion: storage::runtime::Completion,
-        freed_limit: Option<usize>,
-    ) -> bool {
+    ) {
         match (request, completion) {
             (None, runtime::Completion::Freed { pages }) => {
                 if pages.is_empty() {
                     coalesced.empty_freed = true;
                 } else {
                     coalesced.freed.extend(pages);
-                    if let Some(cap) = freed_limit
-                        && coalesced.freed.len() >= cap
-                    {
-                        let overflow = coalesced.freed.split_off(cap);
-                        self.pending_freed.extend(overflow);
-                        return true;
-                    }
                 }
             }
-            (Some(runtime::Request::Release { owner, .. }), runtime::Completion::Done) => {
-                self.switch_host_detach_released(owner);
+            (Some(runtime::Request::Release { .. }), runtime::Completion::Done) => {
                 coalesced.release_done = true;
             }
             (Some(runtime::Request::Detach { owner, after }), runtime::Completion::Done) => {
@@ -1054,12 +982,11 @@ impl Scheduler {
             (request, completion) => {
                 coalesced.flush(self);
                 if self.lifecycle.stopped {
-                    return false;
+                    return;
                 }
                 self.dispatch_completion(number, request, completion);
             }
         }
-        false
     }
 
     /// One step after the messages, which waits for nothing. Returns `true` when it formed a batch.
@@ -1073,8 +1000,6 @@ impl Scheduler {
         self.retune(&tuning);
         self.seen = self.pair.signals();
         self.expire_bounds();
-        self.expire_precopy();
-        self.expire_prefix_seed();
         self.poll_prefix_seeding();
 
         self.pair.set_bounds(
@@ -1082,51 +1007,28 @@ impl Scheduler {
             self.policy.config.prefetch_timeout_base,
             self.policy.config.prefetch_timeout_per_ki_token,
         );
-        self.freed_capped = false;
         let mut coalesced = CoalescedCompletions::default();
-        if !self.pending_freed.is_empty() {
-            let take = self.pending_freed.len().min(FREED_WAVE_PAGES);
-            let chunk: Vec<runtime::Page> = self.pending_freed.drain(..take).collect();
-            self.handle_freed(&chunk);
-            if self.lifecycle.stopped {
-                return false;
-            }
-            // Keep `freed_capped = true` so the next step immediately resumes draining any
-            // completion still waiting behind this burst in the queue pair.
-            self.freed_capped = true;
-        } else {
-            loop {
-                let read = service::span::now();
-                let response = match self.pair.next_completion(self.executor.as_ref()) {
-                    Ok(Some(response)) => response,
-                    Ok(None) => break,
-                    Err(error) => {
-                        self.fail(error);
-                        return false;
-                    }
-                };
-                let (number, request, completion) = response;
-                let applied = service::span::now();
-                let capped = self.dispatch_or_coalesce(
-                    &mut coalesced,
-                    number,
-                    request,
-                    completion,
-                    Some(FREED_WAVE_PAGES),
-                );
-                spans::completion(number.0, read, applied);
-                if self.lifecycle.stopped {
+        loop {
+            let read = service::span::now();
+            let response = match self.pair.next_completion(self.executor.as_ref()) {
+                Ok(Some(response)) => response,
+                Ok(None) => break,
+                Err(error) => {
+                    self.fail(error);
                     return false;
                 }
-                if capped {
-                    self.freed_capped = true;
-                    break;
-                }
-            }
-            coalesced.flush(self);
+            };
+            let (number, request, completion) = response;
+            let applied = service::span::now();
+            self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
+            spans::completion(number.0, read, applied);
             if self.lifecycle.stopped {
                 return false;
             }
+        }
+        coalesced.flush(self);
+        if self.lifecycle.stopped {
+            return false;
         }
 
         self.flush_evicts();
@@ -1217,23 +1119,6 @@ impl Scheduler {
         for group in carry_groups {
             self.carry(group);
         }
-        let drain_waves_before = self.lifecycle.draining.is_some()
-            && (!self.blocks.evicts.pending_forgets.is_empty()
-                || self.tier.has_pending_catalogue()
-                || self.serving.has_pending());
-        self.advance_pending_catalogue();
-        self.advance_serving_pending();
-        self.advance_pending_forgets();
-        if drain_waves_before
-            && self.pending_freed.is_empty()
-            && self.blocks.evicts.pending_forgets.is_empty()
-            && !self.tier.has_pending_catalogue()
-            && !self.serving.has_pending()
-        {
-            self.respond_to_drain();
-            self.give_back();
-        }
-        self.advance_demote_unheld();
         self.refill();
         self.flush_stores();
         self.flush_evicts();
@@ -1273,8 +1158,6 @@ impl Scheduler {
         for due in [
             self.bounds_due(),
             self.arenas.mapped_shrink_retry_at,
-            self.precopy_due(),
-            self.prefix_seed_due(),
             self.withheld_due(),
             self.pair.copy_due(),
         ]
@@ -1331,27 +1214,8 @@ impl Scheduler {
             Input::Imported(_) | Input::ImportSubmitted { .. } => cost::Operation::Import,
         };
         let started = Instant::now();
-        self.serving
-            .take_budgeted(input, SERVING_MAINTENANCE_BUDGET);
+        self.serving.take(input);
         self.ledger.add(operation, 1, started);
-    }
-
-    /// Advances queued `Serving` bounded maintenance by one step budget after live batch dispatch.
-    fn advance_serving_pending(&mut self) {
-        if !self.serving.has_pending() {
-            return;
-        }
-        let _ = self.serving.step_pending(SERVING_MAINTENANCE_BUDGET);
-        self.perform();
-    }
-
-    /// Drains all queued `Serving` bounded maintenance work synchronously before a control-plane
-    /// barrier.
-    pub(super) fn flush_serving_pending(&mut self) {
-        while self.serving.has_pending() {
-            let _ = self.serving.step_pending(usize::MAX);
-            self.perform();
-        }
     }
 
     /// The number of `function` in the function table, interned the first time it is named.

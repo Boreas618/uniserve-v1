@@ -8,10 +8,6 @@ use crate::arena::aligned_size;
 
 use super::{Mirror, SLAB};
 
-/// The most page sizes a window holds that [`Mirror::fits`] judges from its contents; a window
-/// of more is judged by a trial.
-pub(super) const FITS_SIZES: usize = 8;
-
 /// The units of `unit` bytes of the run of `size`-byte slots: the fewest, from those `size`
 /// needs, whose bytes it divides to within 1/64.
 pub(super) fn span_of(size: u64, unit: u64) -> usize {
@@ -181,6 +177,17 @@ impl Run {
         let slot = index as u32 * 64 + (!word).trailing_zeros();
 
         (slot < self.slots).then_some(slot)
+    }
+
+    /// The highest slot that holds a page, or `None` when the run is empty.
+    pub(super) fn last_slot(&self) -> Option<u32> {
+        let (index, &word) = self
+            .used
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, word)| **word != 0)?;
+        Some(index as u32 * 64 + (63 - word.leading_zeros()))
     }
 
     /// The slots that hold a page, lowest first.
@@ -470,6 +477,9 @@ pub(super) struct Class {
     /// The runs among those counted ([`Mirror::counted`]) that hold no fixed page
     /// ([`Run::fixed`]): the most a compaction may empty, whatever the vacant slots.
     pub(super) movable: u64,
+    /// Total live pages currently held across all runs of this class (including runs past `end`),
+    /// so querying the largest live page byte size in an arena is O(|classes|).
+    pub(super) live_pages: u64,
 }
 
 impl Class {

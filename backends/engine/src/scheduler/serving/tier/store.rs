@@ -7,7 +7,7 @@ use hlse_core::serving::{Input, Store};
 use storage::Key;
 use storage::runtime::{self, Completion};
 
-use super::{DEMOTE_UNHELD_WAVE_BLOCKS, DemoteUnheld};
+use super::DemoteUnheld;
 use crate::scheduler::serving::StoreEnd;
 use crate::scheduler::{Scheduler, types};
 
@@ -65,11 +65,8 @@ impl Scheduler {
             {
                 self.load_room();
             }
-            (Some(runtime::Request::Release { owner, .. }), completion) => {
-                self.switch_host_detach_released(*owner);
-                if matches!(completion, Completion::Done) {
-                    self.load_room();
-                }
+            (Some(runtime::Request::Release { .. }), Completion::Done) => {
+                self.load_room();
             }
             (Some(runtime::Request::Detach { .. }), Completion::Done) => {
                 self.load_room();
@@ -153,7 +150,9 @@ impl Scheduler {
     ) {
         let mut offload_drained = false;
         let mut completed_eviction_demotes: Vec<(usize, usize, u8)> = Vec::new();
-        for (key, end) in ended {
+        let mut failed_classes: HashSet<u8> = HashSet::new();
+        let mut queue: VecDeque<(Key, StoreEnd)> = ended.into_iter().collect();
+        while let Some((key, end)) = queue.pop_front() {
             let block_bytes = self
                 .tier
                 .store_key_bytes
@@ -221,24 +220,41 @@ impl Scheduler {
             {
                 *demoted += 1;
             }
-            if was_demote_unheld && let Some(demote) = self.tier.demoting_unheld.as_mut() {
-                match end {
-                    StoreEnd::Held => {
-                        demote.blocks += 1;
-                        demote.bytes = demote.bytes.saturating_add(measured_bytes);
-                        let idx = usize::from(class);
-                        if demote.by_class.len() <= idx {
-                            demote.by_class.resize(idx + 1, 0);
-                        }
-                        demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
-                    }
-                    StoreEnd::Failed => {
-                        demote.host_full_classes.insert(class);
-                    }
-                    StoreEnd::Skipped => {}
+            if was_demote_unheld
+                && end == StoreEnd::Held
+                && let Some(demote) = self.tier.demoting_unheld.as_mut()
+            {
+                demote.blocks += 1;
+                demote.bytes = demote.bytes.saturating_add(measured_bytes);
+                let idx = usize::from(class);
+                if demote.by_class.len() <= idx {
+                    demote.by_class.resize(idx + 1, 0);
                 }
+                demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
+            }
+            if end == StoreEnd::Failed && (was_demote_unheld || was_eviction_demote) {
+                failed_classes.insert(class);
             }
             offload_drained |= self.bounds_stored(&key, end == StoreEnd::Failed);
+
+            // Fast-circuit remaining queued stores for any host class that just failed (e.g.
+            // `Completion::Shortage` on a full host region) directly into `Input::Reclaim` so
+            // subsequent waves do not fire doomed `Request::Store` RPCs.
+            if queue.is_empty() && !failed_classes.is_empty() {
+                let classes = std::mem::take(&mut failed_classes);
+                let buckets: Vec<(runtime::GroupId, u8)> = self
+                    .tier
+                    .pending_stores
+                    .keys()
+                    .copied()
+                    .filter(|(_, c)| classes.contains(c))
+                    .collect();
+                for bucket in buckets {
+                    if let Some(pending) = self.tier.pending_stores.remove(&bucket) {
+                        queue.extend(pending.into_iter().map(|k| (k, StoreEnd::Failed)));
+                    }
+                }
+            }
         }
         // The reclaimed blocks whose stores ended give their device pages back now.
         if !self.tier.behind_stores.is_empty() {
@@ -268,11 +284,11 @@ impl Scheduler {
                 self.blocks.reserve.evicted(index, completed, &places);
             }
         }
+        self.flush_stores();
         self.flush_evicts();
         if offload_drained {
             self.approach_bounds(None);
         }
-        self.advance_demote_unheld();
         self.reply_to_demote();
         self.yield_kept();
         self.respond_to_drain();
@@ -289,9 +305,12 @@ impl Scheduler {
         {
             let _ = reply.send(demoted);
         }
-        if self.tier.demoting_unheld.as_ref().is_some_and(|demote| {
-            demote.reclaims.is_empty() && demote.demotes.is_empty() && demote.pending.is_empty()
-        }) && let Some(demote) = self.tier.demoting_unheld.take()
+        if self
+            .tier
+            .demoting_unheld
+            .as_ref()
+            .is_some_and(|demote| demote.pending.is_empty())
+            && let Some(demote) = self.tier.demoting_unheld.take()
         {
             let _ = demote.reply.send(types::DemotedUnheld {
                 blocks: demote.blocks,
@@ -320,14 +339,10 @@ impl Scheduler {
         Some(key)
     }
 
-    /// Submits batched `Request::Store` waves within each group's remaining `copy_budget` so
-    /// copies start immediately on the next batch instead of queueing thousands of individual
-    /// `Store` requests whose copy timeouts expire while waiting behind `copy_budget`.
+    /// Submits batched `Request::Store` requests within each group's remaining `copy_budget` and
+    /// queue-pair ring capacity so copies start immediately on the next batch without overflowing
+    /// the ring or expiring copy timeouts behind `copy_budget`.
     pub(in crate::scheduler) fn flush_stores(&mut self) {
-        /// Upper bound on keys per batched `Request::Store` wave so a near-full host tier only
-        /// rejects at most one modest wave on shortage.
-        const MAX_STORE_WAVE_KEYS: usize = 64;
-
         if self.tier.pending_stores.is_empty() {
             return;
         }
@@ -350,7 +365,7 @@ impl Scheduler {
             } else {
                 usize::try_from(remaining / block_bytes).unwrap_or(usize::MAX)
             };
-            let limit = by_budget.min(max_ring_keys).min(MAX_STORE_WAVE_KEYS);
+            let limit = by_budget.min(max_ring_keys);
             if limit == 0 {
                 continue;
             }
@@ -404,8 +419,7 @@ impl Scheduler {
     /// `DemoteUnheld`: reclaims superseded decode checkpoints and sub-block tails in `unheld_keys`
     /// directly via `Input::Reclaim`, and offloads remaining **unheld** published full blocks
     /// (`holder_count == 0`) of classes in `hosted ∪ switch_hosted` to the host tier via
-    /// `Input::Demote`, streaming in bounded [`DEMOTE_UNHELD_WAVE_BLOCKS`] waves and replying with
-    /// [`types::DemotedUnheld`] once all queued actions and host stores finish.
+    /// `Input::Demote`, replying with [`types::DemotedUnheld`] once all issued host stores finish.
     pub(in crate::scheduler) fn demote_unheld(
         &mut self,
         _region: u8,
@@ -423,8 +437,8 @@ impl Scheduler {
                 by_class: earlier.by_class,
             });
         }
-        let mut reclaims = VecDeque::new();
-        let mut demotes = VecDeque::new();
+        let mut reclaims = Vec::new();
+        let mut demotes = Vec::new();
         let mut pending = HashSet::new();
         let mut seen = HashSet::new();
         let contexts = self.serving.contexts();
@@ -446,7 +460,7 @@ impl Scheduler {
                 if self.blocks.catalogue.is_superseded(block)
                     || self.blocks.catalogue.is_tail(block)
                 {
-                    reclaims.push_back(block);
+                    reclaims.push(block);
                     continue;
                 }
                 if !self.tier.has_host_class(class) {
@@ -455,105 +469,29 @@ impl Scheduler {
                 if self.tier.storing.contains_key(&key) {
                     pending.insert(key);
                 } else {
-                    demotes.push_back((block, key));
+                    demotes.push((block, key));
                 }
             }
         }
+        let mut issued = HashSet::new();
+        for block in reclaims {
+            self.take(Input::Reclaim { block });
+        }
+        for (block, key) in demotes {
+            self.tier.offered.insert(key);
+            self.take(Input::Demote { block });
+        }
+        self.perform_into(Some(&mut issued));
+        pending.extend(issued);
         self.tier.demoting_unheld = Some(DemoteUnheld {
             reply,
-            reclaims,
-            demotes,
             pending,
-            host_full_classes: HashSet::new(),
             blocks: 0,
             bytes: 0,
             by_class: Vec::new(),
         });
-        self.advance_demote_unheld();
-    }
-
-    /// Advances an active [`DemoteUnheld`] by at most [`DEMOTE_UNHELD_WAVE_BLOCKS`] actions while
-    /// keeping queued host-tier stores bounded by [`DEMOTE_UNHELD_WAVE_BLOCKS`], then checks
-    /// completion via [`Scheduler::reply_to_demote`].
-    pub(in crate::scheduler) fn advance_demote_unheld(&mut self) {
-        if self.tier.demoting_unheld.is_none() {
-            return;
-        }
-        let store_budget = DEMOTE_UNHELD_WAVE_BLOCKS.saturating_sub(self.tier.queued_store_count());
-        let mut wave_reclaims = Vec::new();
-        let mut wave_demotes = Vec::new();
-        let mut host_full_classes = HashSet::new();
-        if let Some(demote) = self.tier.demoting_unheld.as_mut() {
-            host_full_classes = demote.host_full_classes.clone();
-            while wave_reclaims.len() < DEMOTE_UNHELD_WAVE_BLOCKS {
-                let Some(block) = demote.reclaims.pop_front() else {
-                    break;
-                };
-                wave_reclaims.push(block);
-            }
-            let wave_remaining = DEMOTE_UNHELD_WAVE_BLOCKS.saturating_sub(wave_reclaims.len());
-            let mut stores_queued = 0usize;
-            while wave_demotes.len() < wave_remaining {
-                let Some(&(block, _)) = demote.demotes.front() else {
-                    break;
-                };
-                let is_full = self
-                    .blocks
-                    .catalogue
-                    .class_of(block)
-                    .is_some_and(|class| host_full_classes.contains(&class));
-                if !is_full && stores_queued >= store_budget {
-                    break;
-                }
-                let Some(item) = demote.demotes.pop_front() else {
-                    break;
-                };
-                if !is_full {
-                    stores_queued += 1;
-                }
-                wave_demotes.push(item);
-            }
-        }
-        if !wave_reclaims.is_empty() || !wave_demotes.is_empty() {
-            let mut already_storing = Vec::new();
-            let mut issued = HashSet::new();
-            for block in wave_reclaims {
-                if self.blocks.catalogue.key_of(block).is_some() {
-                    self.take(Input::Reclaim { block });
-                }
-            }
-            for (block, key) in wave_demotes {
-                if self.blocks.catalogue.key_of(block).is_none() {
-                    continue;
-                }
-                if self.tier.storing.contains_key(&key) {
-                    already_storing.push(key);
-                    continue;
-                }
-                if (0..self.groups.len()).any(|group| self.effective_holder_count(group, &key) != 0)
-                {
-                    continue;
-                }
-                let host_full = self
-                    .blocks
-                    .catalogue
-                    .class_of(block)
-                    .is_some_and(|class| host_full_classes.contains(&class));
-                if host_full {
-                    self.take(Input::Reclaim { block });
-                } else {
-                    self.tier.offered.insert(key);
-                    self.take(Input::Demote { block });
-                }
-            }
-            self.perform_into(Some(&mut issued));
-            if let Some(demote) = self.tier.demoting_unheld.as_mut() {
-                demote.pending.extend(issued);
-                demote.pending.extend(already_storing);
-            }
-            self.flush_stores();
-            self.flush_evicts();
-        }
+        self.flush_stores();
+        self.flush_evicts();
         self.reply_to_demote();
     }
 

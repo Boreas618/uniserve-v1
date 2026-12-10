@@ -337,16 +337,15 @@ impl Pair {
         self.queue.arm(interest, seen)
     }
 
-    /// Blocks until the pool publishes a completion after `seen`, or `timeout` passes: the
-    /// wait of a scheduler that is not running its loop yet. True when a completion was
-    /// published, false when the time passed first.
+    /// Blocks until the pool publishes a completion after `seen` or closes the doorbell: the wait
+    /// of a scheduler that is not running its loop yet.
     ///
     /// # Errors
     ///
-    /// [`Error::Storage`] when the doorbell cannot be polled.
-    pub(super) fn wait(&self, seen: Signals, timeout: Duration) -> Result<bool, Error> {
+    /// [`Error::Storage`] when the doorbell cannot be polled or the peer closed it.
+    pub(super) fn wait(&self, seen: Signals) -> Result<bool, Error> {
         self.queue
-            .wait(Interest::RECORDS, seen, Some(timeout))
+            .wait(Interest::RECORDS, seen, None)
             .map_err(storage_error)
     }
 
@@ -387,6 +386,22 @@ impl Pair {
         // digest, source/destination pages, and written parts mask, plus record framing.
         let per_key = KEY + 2 * PAGE * pages + 8;
         let overhead = 8 + 1 + 2 + 4 * LIST + 8 + LENGTH_WORD;
+        let budget = self.ring() / 4;
+        budget
+            .saturating_sub(overhead)
+            .checked_div(per_key)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// Maximum keys per `Request::Pin` on `class` so both the request and its `Completion::Pinned`
+    /// response fit comfortably within a quarter of the queue ring.
+    pub(super) fn max_pin_keys(&self, class: u8) -> usize {
+        let pages = self
+            .shape(class)
+            .map_or_else(|| self.max_class_pages(), |shape| shape.pages.max(1));
+        let per_key = KEY.max(LIST + PAGE * pages);
+        let overhead = 8 + 1 + 8 + 1 + 4 + LIST + 4 + LENGTH_WORD;
         let budget = self.ring() / 4;
         budget
             .saturating_sub(overhead)

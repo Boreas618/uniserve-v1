@@ -184,29 +184,33 @@ impl Scheduler {
 
     /// The request of `owner` published checkpoint `block` at column `at` of an overwritten
     /// class. Past its prompt, the checkpoint is its decode's, and supersedes the checkpoint its
-    /// decode published before (`Blocks::supersede`); a prompt's checkpoints supersede nothing.
-    fn checkpoint_published(&mut self, owner: OwnerId, at: u32, block: usize) {
+    /// decode published before (`Blocks::supersede`), immediately reclaiming that superseded
+    /// checkpoint when no group holds it; a prompt's checkpoints supersede nothing.
+    fn checkpoint_published(&mut self, owner: OwnerId, at: u32, block: usize) -> bool {
         let block_size = self.arenas.block_size as u64;
         let Some(entry) = self
             .request_of(owner)
             .and_then(|id| self.requests.get_mut(&id))
         else {
-            return;
+            return false;
         };
         // Column `at` holds the state after `at` blocks of positions.
         if u64::from(at).saturating_mul(block_size) <= entry.prompt.len() as u64 {
-            return;
+            return false;
         }
         let previous = entry.binding.decode_checkpoint.replace(block);
         if let Some(previous) = previous
             && previous != block
         {
             self.blocks.catalogue.supersede(previous);
-            self.blocks
-                .evicts
-                .pending_superseded_reclaims
-                .push(previous);
+            if let Some(key) = self.blocks.catalogue.key_of(previous)
+                && (0..self.groups.len()).all(|group| self.effective_holder_count(group, &key) == 0)
+            {
+                self.take(Input::Reclaim { block: previous });
+                return true;
+            }
         }
+        false
     }
 
     /// The pool's answer to a block's `Commit`: `Committed` and `Duplicate` publish it under its
@@ -233,8 +237,11 @@ impl Scheduler {
             if usize::from(*tokens) < self.arenas.block_size {
                 self.blocks.catalogue.mark_tail(block);
             }
-            if self.arenas.overwritten.contains(class) {
-                self.checkpoint_published(*owner, *at, block);
+            if self.arenas.overwritten.contains(class)
+                && self.checkpoint_published(*owner, *at, block)
+            {
+                self.perform();
+                self.flush_evicts();
             }
         }
         // Every page a commit names was placed by the step's `Grow` (a checkpoint as the reach

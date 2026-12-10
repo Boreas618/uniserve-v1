@@ -1304,6 +1304,7 @@ dependencies = [
 name = "engine"
 version = "2.0.0"
 dependencies = [
+ "allocators",
  "anyhow",
  "arc-swap",
  "base64 0.22.1",

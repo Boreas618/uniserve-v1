@@ -129,6 +129,10 @@ impl Scheduler {
         let fuel = tuning.schedule_fuel.get();
         self.schedule.set_fuel(fuel);
         self.allocator.set_fuel(fuel);
+        self.allocator
+            .set_copy_budget(self.policy.budget.copy_budget);
+        self.allocator
+            .set_checkpoint_interval(tuning.checkpoint_interval.get());
     }
 
     /// A generation's switch, commit or rollback at a boundary of the scheduler: the batches

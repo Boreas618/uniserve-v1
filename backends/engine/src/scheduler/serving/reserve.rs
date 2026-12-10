@@ -645,28 +645,23 @@ impl Scheduler {
         has_free_seg || has_unheld
     }
 
-    /// Sliding per-size page window below a shrinking `Message::Bound` kept ready for periodic
-    /// `migrate(&[])` (`Slabs::evacuate_tail`): sized to `max(copy_budget / 8, part(arena))` bytes
-    /// (clamped to `[horizon, 1024]` pages) so large switch reclaims can free at least one whole
-    /// slab cell per wave (e.g. 99 Class-0 pages or 992 Class-2 pages in a 62 MiB cell) without
-    /// dumping tens of thousands of blocks into `pending_stores` in one step.
+    /// Per-size page window below a shrinking `Message::Bound` kept ready for periodic
+    /// `migrate(&[])` (`Slabs::evacuate_tail`): sized directly to `max(copy_budget, part(arena))`
+    /// bytes (at least `horizon` pages) so switch reclaims stay bounded by the live `copy_budget`
+    /// and slab cell size rather than hardcoded constants.
     fn bound_tail_evac_window(&self, arena: u32, page_bytes: u64, horizon: u64) -> u64 {
-        const MAX_BOUND_TAIL_WINDOW_PAGES: u64 = 1024;
-
         let page = page_bytes.max(1);
         let cell = self.part(arena);
-        let target_bytes = (self.policy.budget.copy_budget / 8).max(cell).max(page);
-        let by_bytes = target_bytes / page;
-        let min_pages = horizon.clamp(1, MAX_BOUND_TAIL_WINDOW_PAGES);
-        by_bytes.clamp(min_pages, MAX_BOUND_TAIL_WINDOW_PAGES)
+        let target_bytes = self.policy.budget.copy_budget.max(cell).max(page);
+        (target_bytes / page).max(horizon.max(1))
     }
 
     /// Computes whole-cell cross-class eviction demand on bounded immutable arena `ro` when one or
     /// more lacking page sizes in `ro_wanted` have zero same-class unheld cached blocks (e.g. live
     /// GDN snapshot pages stranded past `bound` while Class 0 holds gigabytes of cold prefix
-    /// cache). Evicts at least one full `part(ro)` cell's worth of blocks from the coarsest
-    /// unheld donor class(es) on `ro` (net of bytes already returning or demoting) so `Slabs` can
-    /// compact and convert a whole cell for the starved tail class.
+    /// cache). Evicts full `part(ro)` cells' worth of blocks from the coarsest unheld donor
+    /// class(es) on `ro` (net of bytes already returning or demoting) so `Slabs` can compact and
+    /// convert whole cells for the starved tail class.
     fn bounded_cross_class_cell_need(
         &self,
         index: usize,
@@ -675,8 +670,6 @@ impl Scheduler {
         ro_classes: &[ClassRoom],
         returning: &Places,
     ) -> Places {
-        const MAX_CROSS_CLASS_CELLS_PER_WAVE: u64 = 2;
-
         let cell_bytes = self.part(ro).max(1);
         let mut starved_bytes: u64 = 0;
         for (&size @ (arena, page_bytes, _), &pages) in ro_wanted.iter() {
@@ -694,9 +687,7 @@ impl Scheduler {
             return Places::default();
         }
 
-        let target_cells = starved_bytes
-            .div_ceil(cell_bytes)
-            .clamp(1, MAX_CROSS_CLASS_CELLS_PER_WAVE);
+        let target_cells = starved_bytes.div_ceil(cell_bytes).max(1);
         let target_bytes = target_cells.saturating_mul(cell_bytes);
         let returning_ro = returning.bytes().get(&ro).copied().unwrap_or(0);
         let demoting_ro = self
