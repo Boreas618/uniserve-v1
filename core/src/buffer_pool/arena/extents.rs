@@ -1974,6 +1974,62 @@ impl Extents {
         }
     }
 
+    /// Whether any live extent marked unheld reaches strictly past `bound_bytes`, in `O(log N)`
+    /// via `prev_unheld_leaf` (plus at most one leaf scan when `bound_bytes` falls inside the
+    /// highest unheld leaf).
+    pub(crate) fn has_unheld_past(&self, bound_bytes: u64) -> bool
+        requires
+            ordered(self@),
+    {
+        proof {
+            self.lemma_wf();
+        }
+        let n = self.leaves.len();
+        if n == 0 {
+            return false;
+        }
+        let li = match self.prev_unheld_leaf(n - 1) {
+            Some(li) => li,
+            None => return false,
+        };
+        let leaf = &self.leaves[li];
+        proof {
+            lemma_leaf_summary_wf_flags(
+                self.leaves@[li as int]@,
+                self.unheld@[li as int]@,
+                self.max_pinned_end@[li as int],
+                self.unheld_count@[li as int],
+            );
+        }
+        let mut j = leaf.len();
+        while j > 0
+            invariant
+                ordered(self@),
+                leaves_wf(
+                    self.leaves@,
+                    self.retired@,
+                    self.unheld@,
+                    self.max_pinned_end@,
+                    self.unheld_count@,
+                ),
+                li < self.leaves@.len(),
+                leaf == &self.leaves@[li as int],
+                self.unheld@[li as int]@.len() == leaf@.len(),
+                0 <= j <= leaf@.len(),
+            decreases j,
+        {
+            j = j - 1;
+            let e = leaf[j];
+            if (e.offset as u128) + (e.bytes as u128) <= (bound_bytes as u128) {
+                return false;
+            }
+            if self.unheld[li][j] {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Exposes the exact partition of `self@` into leaves `0..self.leaf_count_spec()` so callers
     /// can scan leaves forward or backward in place without copying `self@`.
     pub(crate) proof fn lemma_leaf_partition(&self)

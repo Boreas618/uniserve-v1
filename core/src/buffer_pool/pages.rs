@@ -4434,12 +4434,16 @@ impl BufferPool {
             decreases arenas@.len() - a,
         {
             let index = arenas[a];
-            if index <= 255 && self.immutable_region_for(index as u8).is_some() {
+            if index <= 255
+                && (index as usize) < self.topology.regions.len()
+                && self.immutable_region_for(index as u8).is_some()
+            {
                 any_evicted = true;
+                let cur_units = self.topology.regions[index as usize].units();
                 self.converge_target_budgeted(
                     index as u8,
                     0,
-                    0,
+                    cur_units,
                     super::arena::extents::LEAF,
                 );
             }
@@ -5794,7 +5798,11 @@ impl BufferPool {
                 0 <= r <= regions@.len(),
             decreases regions@.len() - r,
         {
-            self.converge_target_budgeted(regions[r], 0, 0, super::arena::extents::LEAF);
+            let reg = regions[r];
+            if (reg as usize) < self.topology.regions.len() {
+                let cur_units = self.topology.regions[reg as usize].units();
+                self.converge_target_budgeted(reg, 0, cur_units, super::arena::extents::LEAF);
+            }
             r = r + 1;
         }
     }
@@ -5869,10 +5877,46 @@ impl BufferPool {
         }
     }
 
+    /// Clears `target_units` on `region` only when the region's current capacity already satisfies
+    /// the recorded declarative target (`units <= target_units`), preserving any stricter pending
+    /// shrink target.
+    pub(crate) fn clear_satisfied_target_units(&mut self, region: u8)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self)._ghost_held@ == old(self)._ghost_held@,
+            final(self)._ghost_priv@ == old(self)._ghost_priv@,
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+            forall|r: int| 0 <= r < final(self).topology.regions@.len() ==>
+                final(self).topology.regions@[r].units_spec() == old(self).topology.regions@[r].units_spec(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            final(self).workload.groups == old(self).workload.groups,
+            final(self).workload.owners == old(self).workload.owners,
+            final(self).store.cache == old(self).store.cache,
+            final(self).store.blocks@ == old(self).store.blocks@,
+    {
+        let r_idx = region as usize;
+        if r_idx >= self.topology.regions.len() {
+            return;
+        }
+        if let Some(cur) = self.topology.regions[r_idx].target_units() {
+            if self.topology.regions[r_idx].units() <= cur {
+                self.set_region_target_units(region, None);
+            }
+        }
+    }
+
     /// Attempts to finalize a declarative shrink on `region` to `(target_bytes, target_units)`:
     /// contracts the ledger and region quota when no live extents remain past `target_bytes` and
-    /// clears `target_units`; leaves `target_units` recorded for automatic convergence on future
-    /// page returns if pinned blocks still sit past `target_bytes`.
+    /// clears `target_units` only when the region's current recorded target is already satisfied
+    /// (`units <= target_units`), preserving any stricter pending target; leaves `target_units`
+    /// recorded for automatic convergence on future page returns if pinned blocks still sit past
+    /// `target_bytes`.
     pub(crate) fn try_finish_target_shrink(
         &mut self,
         region: u8,
@@ -5898,7 +5942,7 @@ impl BufferPool {
         }
         let now = self.topology.regions[r_idx].units();
         if target_units >= now {
-            self.set_region_target_units(region, None);
+            self.clear_satisfied_target_units(region);
             return true;
         }
         let end = self.topology.regions[r_idx].tail_of(target_units);
@@ -5919,7 +5963,7 @@ impl BufferPool {
                 };
                 if taken == Some(target_bytes) {
                     self.shrink_region_to_quota(region, end);
-                    self.set_region_target_units(region, None);
+                    self.clear_satisfied_target_units(region);
                     true
                 } else {
                     false
@@ -5927,10 +5971,52 @@ impl BufferPool {
             }
             None => {
                 self.shrink_region_to_quota(region, end);
-                self.set_region_target_units(region, None);
+                self.clear_satisfied_target_units(region);
                 true
             }
         }
+    }
+
+    /// Finalizes a bounded shrinking `Request::SetTarget` after its reverse tail-leaf convergence
+    /// sweep completes, contracting to `(target_bytes, target_units)` without overwriting or
+    /// erasing any stricter concurrent `target_units` and without regrowing if the region already
+    /// shrank below `target_units`.
+    pub(crate) fn finish_set_target_shrink(
+        &mut self,
+        queue: QueueId,
+        arena: u32,
+        region: u8,
+        target_bytes: u64,
+        target_units: u32,
+    ) -> (res: Taken)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+    {
+        if arena > 255 || (region as usize) >= self.topology.regions.len() || arena as u8 != region {
+            return Err(Cause::Class);
+        }
+        if let Some(lidx) = self.arena_ledger(region) {
+            let lessee = self.paging.ledgers.val_at(lidx).lessee();
+            if lessee.0 != queue.0 || lessee.1 != queue.1 {
+                return Err(Cause::Class);
+            }
+        }
+        let now = self.topology.regions[region as usize].units();
+        if target_units < now {
+            let _ = self.try_finish_target_shrink(region, target_bytes, target_units);
+        } else {
+            self.clear_satisfied_target_units(region);
+        }
+        Ok(Some(Completion::Resized { bytes: self.arena_bytes(region) }))
     }
 
     /// `SetTarget`: updates the declarative capacity target of arena region `arena` to `bytes`
