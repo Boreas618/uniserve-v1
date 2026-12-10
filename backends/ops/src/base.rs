@@ -1392,6 +1392,19 @@ impl Group {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Returns a non-owning, thread-safe [`platform::nccl::AbortHandle`] for this group's
+    /// communicator so epoch shutdown can abort stuck collectives before joining worker threads
+    /// without retaining an extra strong reference to [`Group`].
+    pub fn abort_handle(&self) -> platform::nccl::AbortHandle {
+        self.communicator().abort_handle()
+    }
+
+    /// Whether this group's communicator has already been aborted via [`Self::abort`] or
+    /// [`platform::nccl::AbortHandle::abort`].
+    pub fn is_aborted(&self) -> bool {
+        self.communicator().is_aborted()
+    }
+
     /// Destroys the group's communicator once its side stream completed
     /// ([`Communicator::try_destroy`]), which releases what NCCL holds for it: its device buffers,
     /// its proxy threads and the host shared memory its ranks on this host exchange through.
@@ -1401,13 +1414,19 @@ impl Group {
     /// collectives was destroyed before, since NCCL's destroy waits for those graphs. Each
     /// member destroys without waiting for the others, which it need not meet.
     ///
+    /// If the communicator was already aborted asynchronously via
+    /// [`platform::nccl::AbortHandle::abort`], skips synchronizing `side` and lets
+    /// [`Communicator::try_destroy`] release remaining host/symmetric state idempotently.
+    ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
     /// which leaves the communicator to it; the side stream's or NCCL's failure, after which the
     /// communicator's remaining resources are leaked.
     pub fn destroy(self) -> Result<()> {
-        self.side.synchronize()?;
+        if !self.is_aborted() {
+            self.side.synchronize()?;
+        }
 
         let communicator =
             Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {

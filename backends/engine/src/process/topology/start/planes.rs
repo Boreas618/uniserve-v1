@@ -129,11 +129,46 @@ pub(crate) struct StorageTeardown {
     session: Box<dyn FnOnce() -> Result<()> + Send>,
 }
 
+/// Summary returned by [`ExecutionPlane::close_queues`] so shutdown detects asymmetric batch
+/// cancellation when a sibling rank is still in flight inside a collective.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CloseQueuesReport {
+    /// Whether any local worker still has an active in-flight turn when queues closed.
+    pub(crate) any_in_flight: bool,
+    /// Whether closing queues cancelled at least one pending or parked batch execution turn.
+    pub(crate) cancelled_execute: bool,
+}
+
 impl ExecutionPlane {
-    /// Closes every worker queue, drops the executor route, joins every worker thread, and returns
-    /// `(worker_result, storage_teardown)` so peer links and GPU markers can close before the
-    /// storage session and CUDA primary contexts are flushed or reset.
-    pub(crate) fn close_workers(self) -> (Result<()>, StorageTeardown) {
+    /// Closes every worker queue without joining so queued jobs cancel immediately and all worker
+    /// threads (across leader and peers) enter retirement concurrently.
+    pub(crate) fn close_queues(&self) -> CloseQueuesReport {
+        let mut report = CloseQueuesReport::default();
+        for worker in &self.workers {
+            report.any_in_flight |= worker.in_flight().is_some();
+            report.cancelled_execute |= worker.close_queue();
+        }
+        report
+    }
+
+    /// Aborts every NCCL communicator owned by this epoch's workers locally (`ncclCommAbort`)
+    /// before joining worker threads, unblocking any rank stuck inside a collective with a lost
+    /// or unresponsive peer.
+    pub(crate) fn abort_communicators(&self) {
+        for worker in &self.workers {
+            worker.abort_communicators();
+        }
+    }
+
+    /// Drops the executor route, takes unique ownership of every worker via [`Arc::into_inner`],
+    /// joins every worker thread, and returns `(worker_result, storage_teardown)` so peer links
+    /// and GPU markers can close before the storage session and CUDA primary contexts are flushed
+    /// or reset.
+    ///
+    /// Callers must stop all other [`Route`] holders (schedulers on the leader, [`Upstream`] on a
+    /// peer) before invoking this method so [`ExecutionPlane`] is the sole strong owner of every
+    /// [`Worker`].
+    pub(crate) fn join_workers(self) -> (Result<()>, StorageTeardown) {
         let Self {
             workers,
             groups,
@@ -150,16 +185,23 @@ impl ExecutionPlane {
         }
         drop(groups);
         for worker in workers {
+            let refs = Arc::strong_count(&worker);
             match Arc::into_inner(worker) {
                 Some(worker) => {
                     if let Err(error) = worker.close() {
                         result = result.and(Err(error.into()));
                     }
                 }
-                None => tracing::warn!(
-                    "a worker is still held after the engine closed; its thread ends when the \
-                     last holder drops it"
-                ),
+                None => {
+                    tracing::error!(
+                        strong_refs = refs,
+                        "a worker is still strongly held after upstream and schedulers stopped; \
+                         unique worker ownership invariant violated"
+                    );
+                    result = result.and(Err(anyhow::anyhow!(
+                        "a worker could not be joined because {refs} strong references remained"
+                    )));
+                }
             }
         }
         (
@@ -271,10 +313,84 @@ impl PeerLinks {
         }
     }
 
-    /// Notifies remotes of orderly close, stops peer staging and upstream handlers, drops
+    /// Phase 1 of two-phase orderly shutdown: notifies every peer in parallel to stop accepting
+    /// new batches (`MainProcessRequest::Close`) and waits for every peer's Phase-1
+    /// acknowledgement (`MainProcessResponse::CloseAck` or prior orderly `Closing`), bounded by
+    /// `worker_config.join_timeout`.
+    ///
+    /// Returns `true` when any peer was lost abruptly or failed to acknowledge Phase 1 within the
+    /// bound (signaling that local shutdown must abort communicators before joining workers).
+    pub(crate) fn begin_close(&self) -> bool {
+        let mut any_lost =
+            self.liveness.as_ref().is_some_and(|liveness| {
+                liveness.lost().is_some() && !liveness.peer_closed_in_order()
+            }) || self.upstream.as_ref().is_some_and(Upstream::link_lost);
+        if self.remotes.is_empty() {
+            return any_lost;
+        }
+        let close_timeout = self
+            .liveness
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |liveness| {
+                liveness.close_timeout()
+            });
+        // Send Phase-1 `Close` to every peer first so all peers stop accepting batches and start
+        // Phase-2 teardown concurrently.
+        for remote in &self.remotes {
+            remote.end_epoch(close_timeout);
+        }
+        for remote in &self.remotes {
+            if remote.wait_close_ack() == crate::executor::peers::PeerCloseAck::Lost {
+                any_lost = true;
+            }
+        }
+        any_lost
+    }
+
+    /// Whether a peer sent an early orderly [`MainProcessResponse::Closing`] before the scheduler
+    /// node closed its links (e.g. a lone peer `SIGTERM` while the leader was still serving).
+    pub(crate) fn peer_closed_early(&self) -> bool {
+        self.liveness
+            .as_ref()
+            .is_some_and(|liveness| liveness.peer_closed_in_order())
+    }
+
+    /// Whether this peer entered shutdown without receiving [`MainProcessRequest::Close`] from the
+    /// scheduler node (e.g. peer-side `StopEpoch` or `SIGTERM` while a batch may be in flight).
+    pub(crate) fn unrequested_peer_close(&self) -> bool {
+        self.upstream.is_some()
+            && !self
+                .liveness
+                .as_ref()
+                .is_some_and(|liveness| liveness.closed())
+    }
+
+    /// Stops peer-side module staging and the [`Upstream`] link thread (without yet joining
+    /// responder threads) and returns whether the upstream socket broke abruptly.
+    pub(crate) fn stop_upstream_link(&self) -> bool {
+        if let Some(peer_modules) = &self.peer_modules {
+            peer_modules.close();
+        }
+        if let Some(upstream) = &self.upstream {
+            upstream.stop_link();
+            return upstream.link_lost();
+        }
+        false
+    }
+
+    /// Joins [`Upstream`] responder and operations threads after any needed communicator abort so
+    /// `Upstream` releases every `Arc<Route>` and `Operate` closure while keeping the leader's
+    /// held TCP connection open until Step 9 (`drop(upstream)`).
+    pub(crate) fn join_upstream_responders(&self) {
+        if let Some(upstream) = &self.upstream {
+            upstream.join_responders();
+        }
+    }
+
+    /// Finishes waiting for every peer's Phase-2 socket close, drops
     /// `remotes`/`liveness`/`peer_modules`, and returns `(peer_hosts, upstream)` so `peer_hosts`
     /// drops with the storage session and `upstream` closes strictly last.
-    pub(crate) fn close_links(self) -> (Option<StorageClient>, Option<Upstream>) {
+    pub(crate) fn finish_close(self) -> (Option<StorageClient>, Option<Upstream>) {
         let Self {
             peer_hosts,
             remotes,
@@ -285,17 +401,6 @@ impl PeerLinks {
         } = self;
         if let Some(member) = sanitizer_member {
             member.close();
-        }
-        // Every peer is told first, so the peers' closes run together and the wait is for the
-        // slowest of them, bounded by the configured `worker_config.join_timeout` carried on
-        // `Liveness`.
-        let close_timeout = liveness
-            .as_ref()
-            .map_or(std::time::Duration::ZERO, |liveness| {
-                liveness.close_timeout()
-            });
-        for remote in &remotes {
-            remote.end_epoch(close_timeout);
         }
         for remote in &remotes {
             remote.close();

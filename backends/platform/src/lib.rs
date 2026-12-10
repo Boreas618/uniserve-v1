@@ -103,7 +103,8 @@ pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId}
 pub use nvml::{Nvml, NvmlMemory, Traffic, UtilizationSample};
 pub use observability::{SlowOpSink, SlowOpThresholds, set_slow_op_sink, set_slow_op_thresholds};
 pub use stream::{
-    CaptureStatus, CudaEvent, EventFlags, Observed, Point, Quiet, Stream, WaitValue, Watch, quiesce,
+    CaptureStatus, CudaEvent, EventFlags, Observed, Point, Quiet, Stream, StreamScope,
+    StreamScopeGuard, WaitValue, Watch, current_stream_scope, quiesce,
 };
 
 /// Lock `mutex`.

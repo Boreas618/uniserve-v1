@@ -282,6 +282,7 @@ thread_local! {
 #[derive(Clone, Default)]
 pub(crate) struct EpochContext {
     pub(crate) source_scope: Option<ops::SourceScope>,
+    pub(crate) stream_scope: Option<platform::StreamScope>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
     pub(crate) active_epochs: Option<Arc<ActiveEpochs>>,
@@ -294,11 +295,12 @@ pub(crate) struct EpochContext {
     checkpoints: Option<Arc<Mutex<Vec<Arc<weights::Checkpoint>>>>>,
 }
 
-/// RAII guard restoring the calling thread's previous [`EpochContext`] and [`ops::SourceScope`] on
-/// drop.
+/// RAII guard restoring the calling thread's previous [`EpochContext`], [`ops::SourceScope`],
+/// and [`platform::StreamScope`] on drop.
 pub(crate) struct ContextGuard {
     previous: EpochContext,
     _source: Option<ops::ScopeGuard>,
+    _stream: Option<platform::StreamScopeGuard>,
 }
 
 impl Drop for ContextGuard {
@@ -312,11 +314,14 @@ impl Drop for ContextGuard {
 
 impl EpochContext {
     /// Captures the calling thread's active execution context (inheriting `ops::current_scope()`
-    /// when unset on the context itself).
+    /// and `platform::current_stream_scope()` when unset on the context itself).
     pub(crate) fn current() -> Self {
         let mut ctx = CURRENT_CONTEXT.with(|cell| cell.borrow().clone());
         if ctx.source_scope.is_none() {
             ctx.source_scope = ops::current_scope();
+        }
+        if ctx.stream_scope.is_none() {
+            ctx.stream_scope = platform::current_stream_scope();
         }
         ctx
     }
@@ -349,10 +354,12 @@ impl EpochContext {
     /// Enters this context on the calling thread until the returned guard is dropped.
     pub(crate) fn enter(&self) -> ContextGuard {
         let source_guard = self.source_scope.as_ref().map(ops::SourceScope::enter);
+        let stream_guard = self.stream_scope.as_ref().map(platform::StreamScope::enter);
         let previous = CURRENT_CONTEXT.with(|cell| cell.replace(self.clone()));
         ContextGuard {
             previous,
             _source: source_guard,
+            _stream: stream_guard,
         }
     }
 
@@ -1267,6 +1274,7 @@ impl Process {
                 let epoch_cancel = Arc::clone(&cancel);
                 let mut ctx = EpochContext::current().with_checkpoint_scope();
                 ctx.source_scope = Some(source_scope);
+                ctx.stream_scope = Some(platform::StreamScope::new());
                 ctx.runtime = Some(runtime);
                 ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
                 ctx.cancel = Some(Arc::clone(&epoch_cancel));
