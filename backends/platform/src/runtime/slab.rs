@@ -703,6 +703,56 @@ impl SlabPool {
         lock(&self.pool).stats(device)
     }
 
+    /// Releases parked free slabs on `device` back to the CUDA VMM driver (`cuMemRelease`) until
+    /// at least `target_bytes` have been reclaimed or no free slabs remain on `device`, returning
+    /// the exact physical byte count released.
+    ///
+    /// Releases largest size buckets first to minimize driver calls, performs all physical handle
+    /// drops outside the pool mutex, and preserves `generation` so active [`SlabLease`]s owned by
+    /// live epochs continue working and recycling normally.
+    pub fn release_free(&self, device: DeviceId, target_bytes: u64) -> u64 {
+        if target_bytes == 0 {
+            return 0;
+        }
+        let (dropped_slabs, released_bytes) = {
+            let mut state = lock(&self.pool);
+            let mut slabs = Vec::new();
+            let mut released_slabs = 0u64;
+            let mut released_bytes = 0u64;
+            for (&(bucket_dev, _), bucket) in state
+                .buckets
+                .range_mut((device, 0)..=(device, usize::MAX))
+                .rev()
+            {
+                debug_assert_eq!(bucket_dev, device);
+                while released_bytes < target_bytes {
+                    let Some(slab) = bucket.free.pop() else {
+                        break;
+                    };
+                    bucket.total_slabs = bucket.total_slabs.saturating_sub(1);
+                    released_slabs += 1;
+                    released_bytes = released_bytes.saturating_add(slab.bytes() as u64);
+                    slabs.push(slab);
+                }
+                if released_bytes >= target_bytes {
+                    break;
+                }
+            }
+            if released_slabs > 0 {
+                state.counters.entry(device).or_default().1 += released_slabs;
+            }
+            (slabs, released_bytes)
+        };
+        drop(dropped_slabs);
+        released_bytes
+    }
+
+    /// Releases every parked free slab currently cached on `device` back to the CUDA VMM driver
+    /// without affecting active [`SlabLease`]s, returning the exact physical byte count released.
+    pub fn release_all_free(&self, device: DeviceId) -> u64 {
+        self.release_free(device, u64::MAX)
+    }
+
     /// Releases all free slabs on final runtime shutdown.
     pub fn clear(&self) {
         let dropped_slabs = {
@@ -722,5 +772,75 @@ impl SlabPool {
             slabs
         };
         drop(dropped_slabs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRAN: usize = 2 << 20;
+    const DEV0: DeviceId = DeviceId(0);
+    const DEV1: DeviceId = DeviceId(1);
+
+    #[test]
+    fn release_free_reclaims_largest_buckets_first_and_preserves_live_leases() {
+        let pool = SlabPool::simulated(GRAN, 64 << 30, Some(4 * GRAN));
+
+        // Populate two distinct size buckets on DEV0 and one bucket on DEV1.
+        let small = pool.acquire_sized(EpochId(1), DEV0, GRAN, 2).unwrap();
+        let large = pool.acquire_sized(EpochId(1), DEV0, 4 * GRAN, 2).unwrap();
+        let active = pool.acquire_sized(EpochId(2), DEV0, 4 * GRAN, 1).unwrap();
+        let other_dev = pool.acquire_sized(EpochId(1), DEV1, 4 * GRAN, 1).unwrap();
+
+        // Return epoch 1's slabs to the free lists while keeping epoch 2's lease active.
+        drop(small);
+        drop(large);
+        drop(other_dev);
+
+        let before = pool.stats(DEV0);
+        assert_eq!(before.total_slabs, 5);
+        assert_eq!(before.free_slabs, 4);
+        assert_eq!(before.leased_slabs, 1);
+        assert_eq!(before.free_bytes, (2 * GRAN + 8 * GRAN) as u64);
+        assert_eq!(before.driver_releases, 0);
+
+        // Zero target is a no-op.
+        assert_eq!(pool.release_free(DEV0, 0), 0);
+        assert_eq!(pool.stats(DEV0).driver_releases, 0);
+
+        // Request 5 * GRAN: must drain the two 4 * GRAN slabs first (8 * GRAN >= 5 * GRAN),
+        // leaving both 1 * GRAN slabs warm and DEV1 completely untouched.
+        let freed = pool.release_free(DEV0, (5 * GRAN) as u64);
+        assert_eq!(freed, (8 * GRAN) as u64);
+
+        let mid = pool.stats(DEV0);
+        assert_eq!(mid.total_slabs, 3);
+        assert_eq!(mid.free_slabs, 2);
+        assert_eq!(mid.leased_slabs, 1);
+        assert_eq!(mid.free_bytes, (2 * GRAN) as u64);
+        assert_eq!(mid.leased_bytes, (4 * GRAN) as u64);
+        assert_eq!(mid.driver_releases, 2);
+        assert_eq!(pool.stats(DEV1).free_slabs, 1);
+
+        // Because `generation` was preserved, dropping the active lease recycles its slab back
+        // into the free list rather than releasing it to the driver.
+        drop(active);
+        let after_return = pool.stats(DEV0);
+        assert_eq!(after_return.leased_slabs, 0);
+        assert_eq!(after_return.free_slabs, 3);
+        assert_eq!(after_return.free_bytes, (6 * GRAN) as u64);
+        assert_eq!(after_return.driver_releases, 2);
+
+        // `release_all_free` drains all remaining parked slabs on DEV0 without affecting DEV1.
+        let freed_rest = pool.release_all_free(DEV0);
+        assert_eq!(freed_rest, (6 * GRAN) as u64);
+        let final_dev0 = pool.stats(DEV0);
+        assert_eq!(final_dev0.total_slabs, 0);
+        assert_eq!(final_dev0.free_slabs, 0);
+        assert_eq!(final_dev0.total_physical_bytes, 0);
+        assert_eq!(final_dev0.driver_releases, 5);
+        assert_eq!(pool.stats(DEV1).free_slabs, 1);
+        assert_eq!(pool.stats(DEV1).driver_releases, 0);
     }
 }

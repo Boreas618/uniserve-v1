@@ -32,7 +32,10 @@ enum PendingAlloc {
         allocate: Allocate,
         segment: Option<Segment>,
     },
-    Batch(AllocateBatch),
+    Batch {
+        allocate: AllocateBatch,
+        segments: Vec<Option<Segment>>,
+    },
 }
 
 /// Result of settling a completed allocation (`Input::Allocated` / `Input::AllocatedBatch`)
@@ -262,9 +265,9 @@ impl Server {
             // admitted whole as it was created: what it has yet to allocate counts here.
             unallocated: self
                 .store
-                .storages
-                .values()
-                .filter(|storage| matches!(storage.record.location, Location::Host { .. }))
+                .host_storages
+                .iter()
+                .filter_map(|id| self.store.storages.get(id))
                 .map(|storage| {
                     let allocated = rustix::fs::fstat(&storage.descriptor)
                         .map_or(0, |stat| (stat.st_blocks as u64).saturating_mul(512));
@@ -336,7 +339,12 @@ impl Server {
         } else {
             0
         };
-        if (raises_bytes > 0 && self.must_queue_on(location, owner)) || shortfall > 0 {
+        let physical_shortfall = if raises_bytes > 0 || tightens_limit {
+            self.physical_shortfall(caller, location, raises_bytes, quota_in_scope, limit)
+        } else {
+            0
+        };
+        if (raises_bytes > 0 && self.must_queue_on(location, owner)) || physical_shortfall > 0 {
             if let Some(held) = self.try_enqueue_admission(
                 (id, request_id),
                 owner,
@@ -426,9 +434,8 @@ impl Server {
                 Reserver::Worker { .. } => self
                     .store
                     .ledger
-                    .list_procs()
-                    .find(|(pid, _)| *pid == id)
-                    .and_then(|(_, st)| {
+                    .proc(id)
+                    .and_then(|st| {
                         st.reservations
                             .iter()
                             .find(|((loc, it), _)| *loc == location && *it == iid)
@@ -733,6 +740,8 @@ impl Server {
             if segment.is_some() && !self.segment_can_reclaim(location_id, caller) {
                 let shortfall =
                     self.compute_shortfall(caller, location_id, physical_bytes, true, None);
+                let physical_shortfall =
+                    self.physical_shortfall(caller, location_id, physical_bytes, true, None);
                 if self.is_reclaim_target_on(location_id, caller)
                     || (self.pending_derive_rounding(location_id) > 0 && shortfall > 0)
                 {
@@ -746,11 +755,14 @@ impl Server {
                     ));
                 }
                 // Zero-shortfall single-epoch KV segment growth arriving behind a transient
-                // measurement window or queue falls through to `ReclaimQueue` FIFO wait (`#334`);
-                // any other non-reclaimable allocation runs immediately and returns the standard
-                // quota refusal if it exceeds the limit (while asking an idle Transfer Server to
-                // release its primary context so subsequent grows see the reclaimed headroom).
-                if shortfall > 0 || !self.must_queue_on(location_id, owner) {
+                // measurement window, queue, or in-flight Transfer Server release falls through to
+                // `ReclaimQueue` FIFO wait (`#334`); any other non-reclaimable allocation runs
+                // immediately and returns the standard quota refusal if it exceeds the limit (while
+                // asking an idle Transfer Server to release its primary context so subsequent grows
+                // see the reclaimed headroom).
+                if shortfall > 0
+                    || (!self.must_queue_on(location_id, owner) && physical_shortfall == 0)
+                {
                     if shortfall > 0 {
                         self.request_transfer_context_release(location_id, shortfall);
                     }
@@ -764,7 +776,7 @@ impl Server {
                 }
             }
             if self.must_queue_on(location_id, owner)
-                || self.compute_shortfall(caller, location_id, physical_bytes, true, None) > 0
+                || self.physical_shortfall(caller, location_id, physical_bytes, true, None) > 0
             {
                 if let Some(held) = self.try_enqueue_admission(
                     (id, request),
@@ -912,10 +924,24 @@ impl Server {
         (id, request): (ClientId, u64),
         location: Location,
         sizes: &[u64],
+        segments: &[Option<Segment>],
     ) -> Result<Handling, (ErrorKind, String)> {
         if sizes.is_empty() {
             return Err(invalid("allocating an empty storage batch"));
         }
+        if !segments.is_empty() && segments.len() != sizes.len() {
+            return Err(invalid(&format!(
+                "allocating storage batch: {} segments do not match {} sizes",
+                segments.len(),
+                sizes.len()
+            )));
+        }
+        let segments_vec: Vec<Option<Segment>> = if segments.is_empty() {
+            vec![None; sizes.len()]
+        } else {
+            segments.to_vec()
+        };
+        let has_segments = segments_vec.iter().any(Option::is_some);
         if let Location::Device { gpu } = location {
             // Round every storage in the batch up to the GPU's exact VMM allocation granularity up
             // front so shortfall calculation, `ReclaimQueue` demand, and in-flight `DeviceStorage`
@@ -924,8 +950,44 @@ impl Server {
             let location_id = self.store.names.location_id(location)?;
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
             let caller = self.proc_caller(id);
+            // Apply the exact same anti-deadlock guard as single-segment `Allocate { segment:
+            // Some(_) }` when a batch allocates KV cache segments (such as `kv_rw`): a serving
+            // predecessor or single-epoch steady-state worker never suspends in `ReclaimQueue`
+            // against its own reclaim.
+            if has_segments && !self.segment_can_reclaim(location_id, caller) {
+                let shortfall =
+                    self.compute_shortfall(caller, location_id, physical_total, true, None);
+                let physical_shortfall =
+                    self.physical_shortfall(caller, location_id, physical_total, true, None);
+                if self.is_reclaim_target_on(location_id, caller)
+                    || (self.pending_derive_rounding(location_id) > 0 && shortfall > 0)
+                {
+                    return Err((
+                        ErrorKind::Quota,
+                        format!(
+                            "KV segment batch growth on GPU {} deferred while reclaim or an \
+                             active derivation needs the room",
+                            platform::DeviceUuid(gpu)
+                        ),
+                    ));
+                }
+                if shortfall > 0
+                    || (!self.must_queue_on(location_id, owner) && physical_shortfall == 0)
+                {
+                    if shortfall > 0 {
+                        self.request_transfer_context_release(location_id, shortfall);
+                    }
+                    return self.try_allocate_batch_immediate(
+                        (id, request),
+                        location,
+                        &physical_sizes,
+                        &segments_vec,
+                        0,
+                    );
+                }
+            }
             if self.must_queue_on(location_id, owner)
-                || self.compute_shortfall(caller, location_id, physical_total, true, None) > 0
+                || self.physical_shortfall(caller, location_id, physical_total, true, None) > 0
             {
                 if let Some(held) = self.try_enqueue_admission(
                     (id, request),
@@ -937,6 +999,7 @@ impl Server {
                         location: location_id,
                         gpu,
                         sizes: physical_sizes.clone(),
+                        segments: segments_vec.clone(),
                         total_bytes: physical_total,
                         settlement_retries: 0,
                     },
@@ -956,7 +1019,13 @@ impl Server {
                     ));
                 }
             }
-            match self.try_allocate_batch_immediate((id, request), location, &physical_sizes, 0) {
+            match self.try_allocate_batch_immediate(
+                (id, request),
+                location,
+                &physical_sizes,
+                &segments_vec,
+                0,
+            ) {
                 Ok(handling) => return Ok(handling),
                 Err((ErrorKind::Quota, msg)) => {
                     if let Some(held) = self.try_enqueue_admission(
@@ -969,6 +1038,7 @@ impl Server {
                             location: location_id,
                             gpu,
                             sizes: physical_sizes,
+                            segments: segments_vec,
                             total_bytes: physical_total,
                             settlement_retries: 0,
                         },
@@ -989,7 +1059,7 @@ impl Server {
                 "allocating storage batch: total bytes overflow".into(),
             ));
         };
-        self.try_allocate_batch_immediate((id, request), location, sizes, 0)
+        self.try_allocate_batch_immediate((id, request), location, sizes, &segments_vec, 0)
     }
 
     /// Attempts to allocate an atomic batch of storages immediately against [`DeviceStorage`]
@@ -999,6 +1069,7 @@ impl Server {
         (id, request): (ClientId, u64),
         location: Location,
         sizes: &[u64],
+        segments: &[Option<Segment>],
         settlement_retries: u8,
     ) -> Result<Handling, (ErrorKind, String)> {
         let total_bytes = sizes.iter().copied().fold(0_u64, u64::saturating_add);
@@ -1032,13 +1103,17 @@ impl Server {
                 }
                 let mut observed = Vec::with_capacity(allocate.storages().len());
                 let mut items = Vec::with_capacity(allocate.storages().len());
-                for &(_, bytes) in allocate.storages() {
+                for (&(_, bytes), &segment) in allocate
+                    .storages()
+                    .iter()
+                    .zip(segments.iter().chain(std::iter::repeat(&None)))
+                {
                     match memory::shared_memory("hlse-storage", bytes, numa_node, false)
                         .map_err(resource)
                     {
                         Ok((descriptor, actual)) => {
                             observed.push(actual);
-                            items.push((None, descriptor));
+                            items.push((segment, None, descriptor));
                         }
                         Err(refusal) => {
                             drop(items);
@@ -1073,7 +1148,10 @@ impl Server {
                 self.transfers.allocating.insert(
                     first_storage,
                     Pending {
-                        alloc: PendingAlloc::Batch(allocate),
+                        alloc: PendingAlloc::Batch {
+                            allocate,
+                            segments: segments.to_vec(),
+                        },
                         client: id,
                         request,
                         gpu,
@@ -1086,27 +1164,27 @@ impl Server {
     }
 
     /// The ledger takes `done`, an atomic batch allocation's settlement for worker `id`, created
-    /// over `items` (fabric handle + descriptor in matching order) at `location`: either grants
-    /// every storage together or refuses and frees all of them.
+    /// over `items` (optional segment tag + fabric handle + descriptor in matching order) at
+    /// `location`: either grants every storage together or refuses and frees all of them.
     fn grant_batch(
         &mut self,
         id: ClientId,
         done: Input,
         location: Location,
-        items: Vec<(Option<FabricHandle>, OwnedFd)>,
+        items: Vec<(Option<Segment>, Option<FabricHandle>, OwnedFd)>,
     ) -> GrantOutcome {
         let what = "allocating storage batch";
         match self.take(done) {
             Answer::GrantingBatch(granting) => {
                 let mut storages = Vec::with_capacity(granting.storages().len());
                 let mut attachments = Vec::with_capacity(granting.storages().len());
-                for (&(storage, bytes), (fabric, descriptor)) in
+                for (&(storage, bytes), (segment, fabric, descriptor)) in
                     granting.storages().iter().zip(items)
                 {
                     let record = StorageRecord {
                         location,
                         bytes,
-                        segment: None,
+                        segment,
                         fabric,
                     };
                     self.back(storage, Backing { record, descriptor });
@@ -1233,7 +1311,7 @@ impl Server {
             })
         ) {
             if fabric.is_some() {
-                self.storage_released(storage);
+                self.storage_released(storage, None);
             }
             return;
         }
@@ -1272,7 +1350,8 @@ impl Server {
         // A refused grant freed the storage; release any unretained fabric handle immediately.
         if !self.store.storages.contains_key(&storage) {
             if fabric.is_some() {
-                self.storage_released(storage);
+                let device_release = self.store.names.find_gpu(&gpu).map(|loc| (loc, bytes));
+                self.storage_released(storage, device_release);
             }
             // If settlement hit `QuotaExceeded` or `DeviceExceeded` (for example because the
             // Transfer Server rounded up before granularity was known or concurrent reservations
@@ -1328,19 +1407,19 @@ impl Server {
         if !matches!(
             self.transfers.allocating.get(&first_storage),
             Some(Pending {
-                alloc: PendingAlloc::Batch(_),
+                alloc: PendingAlloc::Batch { .. },
                 ..
             })
         ) {
             for &(storage, _, fabric) in storages {
                 if fabric.is_some() {
-                    self.storage_released(storage);
+                    self.storage_released(storage, None);
                 }
             }
             return;
         }
         let Some(Pending {
-            alloc: PendingAlloc::Batch(allocate),
+            alloc: PendingAlloc::Batch { allocate, segments },
             client,
             request,
             gpu,
@@ -1359,10 +1438,11 @@ impl Server {
                 .all(|(&(id, _, _), &(exp_id, _))| id == exp_id);
         let outcome = if valid {
             let observed: Vec<u64> = storages.iter().map(|&(_, bytes, _)| bytes).collect();
-            let items: Vec<(Option<FabricHandle>, OwnedFd)> = storages
+            let items: Vec<(Option<Segment>, Option<FabricHandle>, OwnedFd)> = storages
                 .iter()
                 .zip(descriptors)
-                .map(|(&(_, _, fabric), fd)| (fabric, fd))
+                .zip(segments.iter().copied().chain(std::iter::repeat(None)))
+                .map(|((&(_, _, fabric), fd), segment)| (segment, fabric, fd))
                 .collect();
             self.grant_batch(
                 client,
@@ -1385,9 +1465,10 @@ impl Server {
                 quota_or_device_refused: false,
             }
         };
-        for &(storage, _, fabric) in storages {
+        let gpu_loc = self.store.names.find_gpu(&gpu);
+        for &(storage, bytes, fabric) in storages {
             if fabric.is_some() && !self.store.storages.contains_key(&storage) {
-                self.storage_released(storage);
+                self.storage_released(storage, gpu_loc.map(|loc| (loc, bytes)));
             }
         }
         if !self.store.storages.contains_key(&first_storage) {
@@ -1407,20 +1488,24 @@ impl Server {
                     .try_fold(0_u64, |acc, &bytes| acc.checked_add(bytes))
                 {
                     let caller = self.proc_caller(client);
-                    if let Some(Handling::Held) = self.try_enqueue_admission(
-                        (client, request),
-                        hlse_core::device_storage::WindowOwner::Proc(client),
-                        caller,
-                        loc,
-                        (observed_total, true),
-                        super::reclaim::Waiter::AllocateBatch {
-                            location: loc,
-                            gpu,
-                            sizes: observed,
-                            total_bytes: observed_total,
-                            settlement_retries: settlement_retries + 1,
-                        },
-                    ) {
+                    let has_segments = segments.iter().any(Option::is_some);
+                    if (!has_segments || self.segment_can_reclaim(loc, caller))
+                        && let Some(Handling::Held) = self.try_enqueue_admission(
+                            (client, request),
+                            hlse_core::device_storage::WindowOwner::Proc(client),
+                            caller,
+                            loc,
+                            (observed_total, true),
+                            super::reclaim::Waiter::AllocateBatch {
+                                location: loc,
+                                gpu,
+                                sizes: observed,
+                                segments,
+                                total_bytes: observed_total,
+                                settlement_retries: settlement_retries + 1,
+                            },
+                        )
+                    {
                         return;
                     }
                 }
@@ -1447,7 +1532,7 @@ impl Server {
                     Some("the Transfer Server ended"),
                     None,
                 ),
-                Some(PendingAlloc::Batch(_)) => self.worker_allocated_batch(
+                Some(PendingAlloc::Batch { .. }) => self.worker_allocated_batch(
                     request,
                     &[],
                     Some("the Transfer Server ended"),

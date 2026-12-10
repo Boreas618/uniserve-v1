@@ -822,9 +822,11 @@ impl Server {
                 bytes,
                 segment,
             } => self.allocate((id, request_id), *location, *bytes, *segment),
-            Request::AllocateBatch { location, sizes } => {
-                self.allocate_batch((id, request_id), *location, sizes)
-            }
+            Request::AllocateBatch {
+                location,
+                sizes,
+                segments,
+            } => self.allocate_batch((id, request_id), *location, sizes, segments),
             Request::Put { storages, tensors } => self.put(id, storages, tensors),
             Request::Derive {
                 tensors,

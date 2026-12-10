@@ -103,11 +103,11 @@ mod storage;
 mod threads;
 mod transport;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use ::storage::client::Client;
@@ -248,6 +248,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         progress: options.progress,
     };
     let devices = gpus.iter().map(|gpu| (gpu.device, gpu.uuid)).collect();
+    let release_gate = Arc::new(ReleaseGate::default());
     let mut server = TransferServer {
         gpus,
         calibration: Arc::clone(&calibration),
@@ -256,6 +257,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         created: HashMap::new(),
         held: Held::new(Arc::clone(&wake)),
         releasing: Vec::new(),
+        release_gate: Arc::clone(&release_gate),
         helpers: Helpers {
             sender: sender.clone(),
             wake: Arc::clone(&wake),
@@ -265,6 +267,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             sender,
             wake,
             stopping: Arc::new(AtomicBool::new(false)),
+            release_gate,
             workers: HashMap::new(),
         },
         threads: CopyThreads::new(
@@ -507,9 +510,73 @@ struct Releasing {
     storages: Vec<u64>,
     /// The creating handles of those this process created with a fabric handle.
     created: Vec<(u64, PhysicalAllocation)>,
+    /// Devices whose mapped allocations were dropped by this release and therefore await
+    /// [`platform::reclaim::flush`] before subsequent `cuMemCreate` on those devices.
+    mapped_devices: BTreeSet<DeviceId>,
     /// Whether any storage in this release was mapped in `self.allocations` and therefore queued
     /// teardown work on [`platform::reclaim`].
     had_mapped: bool,
+}
+
+/// Per-device barrier ensuring in-flight [`Event::StoragesReleased`] physical releases
+/// (`cuMemRelease` and `platform::reclaim::flush`) complete on a GPU before any subsequent
+/// [`AllocJob`] (`cuMemCreate`) runs on that same GPU.
+#[derive(Default)]
+struct ReleaseGate {
+    state: Mutex<ReleaseGateState>,
+    clear: Condvar,
+}
+
+#[derive(Default)]
+struct ReleaseGateState {
+    pending: HashMap<DeviceId, usize>,
+    cancelled: bool,
+}
+
+/// RAII token holding one in-flight release slot on `device` inside [`ReleaseGate`].
+struct ReleaseGateGuard {
+    gate: Arc<ReleaseGate>,
+    device: DeviceId,
+}
+
+impl Drop for ReleaseGateGuard {
+    fn drop(&mut self) {
+        let mut state = ::service::lock(&self.gate.state);
+        if let Some(count) = state.pending.get_mut(&self.device) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.pending.remove(&self.device);
+                self.gate.clear.notify_all();
+            }
+        }
+    }
+}
+
+impl ReleaseGate {
+    fn enter(self: &Arc<Self>, device: DeviceId) -> ReleaseGateGuard {
+        let mut state = ::service::lock(&self.state);
+        *state.pending.entry(device).or_insert(0) += 1;
+        ReleaseGateGuard {
+            gate: Arc::clone(self),
+            device,
+        }
+    }
+
+    fn wait_clear(&self, device: DeviceId) {
+        let mut state = ::service::lock(&self.state);
+        while !state.cancelled && state.pending.get(&device).copied().unwrap_or(0) > 0 {
+            state = match self.clear.wait(state) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+    }
+
+    fn cancel_all(&self) {
+        let mut state = ::service::lock(&self.state);
+        state.cancelled = true;
+        self.clear.notify_all();
+    }
 }
 
 /// Runs work that waits on another host, on a GPU's context or on
@@ -598,6 +665,7 @@ struct Allocators {
     sender: mpsc::Sender<Done>,
     wake: Arc<OwnedFd>,
     stopping: Arc<AtomicBool>,
+    release_gate: Arc<ReleaseGate>,
     workers: HashMap<DeviceId, (mpsc::Sender<AllocJob>, std::thread::JoinHandle<()>)>,
 }
 
@@ -608,10 +676,17 @@ impl Allocators {
             let done_tx = self.sender.clone();
             let wake = Arc::clone(&self.wake);
             let stopping = Arc::clone(&self.stopping);
+            let release_gate = Arc::clone(&self.release_gate);
             let handle = std::thread::Builder::new()
                 .name(format!("hlse-alloc-{}", device.0))
                 .spawn(move || {
                     while let Ok(job) = rx.recv() {
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // Wait for any in-flight `Event::StoragesReleased` on this GPU to finish
+                        // `cuMemRelease` / `platform::reclaim::flush` before invoking `cuMemCreate`.
+                        release_gate.wait_clear(device);
                         if stopping.load(Ordering::Acquire) {
                             break;
                         }
@@ -680,6 +755,7 @@ impl Allocators {
 
     fn shutdown(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        self.release_gate.cancel_all();
         let mut handles = Vec::with_capacity(self.workers.len());
         // Drop every channel sender first so all GPU allocator threads wake and exit concurrently.
         for (_, (tx, handle)) in self.workers.drain() {
@@ -733,6 +809,8 @@ struct TransferServer {
     /// The releases of freed storages waiting for a task to let their allocations go
     /// ([`Self::release`]).
     releasing: Vec<Releasing>,
+    /// Per-device release barrier shared with [`Self::allocators`].
+    release_gate: Arc<ReleaseGate>,
     threads: CopyThreads,
     /// The NIXL agent of the path between hosts, which the copy threads and the
     /// helpers share.
@@ -1432,16 +1510,23 @@ impl TransferServer {
         // Dropping the server's reference here ends its hold when no task copies the storage;
         // a task's reference ends with its copies, and its hold wakes the main thread.
         let mut had_mapped = false;
+        let mut mapped_devices = BTreeSet::new();
         for storage in &storages {
-            had_mapped |= self
+            if let Some(mapping) = self
                 .allocations
                 .remove(&Allocation::Storage { storage: *storage })
-                .is_some();
+            {
+                had_mapped = true;
+                if let Ok(device) = mapping.device() {
+                    mapped_devices.insert(device);
+                }
+            }
         }
 
         self.releasing.push(Releasing {
             storages,
             created,
+            mapped_devices,
             had_mapped,
         });
         self.settle_releases();
@@ -1466,10 +1551,22 @@ impl TransferServer {
         for Releasing {
             storages,
             created,
+            mut mapped_devices,
             had_mapped,
         } in ready
         {
+            // Enter the per-device release gate synchronously on the main thread before spawning
+            // the helper so any subsequent `Event::Allocate` / `Event::AllocateBatch` for these
+            // GPUs in the same event stream waits until `cuMemRelease` and `reclaim::flush` end.
+            for (_, allocation) in &created {
+                mapped_devices.insert(allocation.device());
+            }
+            let guards: Vec<ReleaseGateGuard> = mapped_devices
+                .into_iter()
+                .map(|device| self.release_gate.enter(device))
+                .collect();
             self.helpers.spawn(move || {
+                let _guards = guards;
                 // Release fabric-creating handles in parallel per GPU when multiple devices are
                 // present so large multi-GPU frees do not serialize across devices on one thread.
                 let mut by_device: std::collections::BTreeMap<
@@ -1943,4 +2040,54 @@ fn device_storage(
 fn drain(reader: &OwnedFd) {
     let mut buffer = [0_u8; 64];
     while matches!(rustix::io::read(reader, &mut buffer), Ok(read) if read > 0) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_gate_blocks_only_matching_device_until_guard_drops_or_cancelled() {
+        let gate = Arc::new(ReleaseGate::default());
+        let dev0 = DeviceId(0);
+        let dev1 = DeviceId(1);
+
+        let guard0 = gate.enter(dev0);
+        // Unrelated devices never wait on `dev0`'s in-flight release.
+        gate.wait_clear(dev1);
+
+        // A worker waiting on `dev0` blocks until `guard0` drops, then proceeds immediately.
+        let gate_waiter = Arc::clone(&gate);
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            gate_waiter.wait_clear(dev0);
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert_eq!(done_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        drop(guard0);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wait_clear must wake once the last guard on dev0 drops");
+        handle.join().unwrap();
+
+        // Shutdown cancellation unblocks any waiter even if a guard is still held.
+        let _stuck = gate.enter(dev0);
+        let gate_cancel = Arc::clone(&gate);
+        let (c_started_tx, c_started_rx) = mpsc::sync_channel(1);
+        let (c_done_tx, c_done_rx) = mpsc::sync_channel(1);
+        let cancel_handle = std::thread::spawn(move || {
+            c_started_tx.send(()).unwrap();
+            gate_cancel.wait_clear(dev0);
+            c_done_tx.send(()).unwrap();
+        });
+        c_started_rx.recv().unwrap();
+        gate.cancel_all();
+        c_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancel_all must wake blocked release-gate waiters on shutdown");
+        cancel_handle.join().unwrap();
+    }
 }

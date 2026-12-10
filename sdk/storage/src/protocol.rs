@@ -405,9 +405,16 @@ pub enum Request {
     /// Version 53: create a non-empty batch of storages at `location` atomically in one
     /// round-trip, counted together against the deployment's quota and the GPU's calibrated room
     /// (refused whole if the combined size exceeds either, or if any observed size causes the
-    /// batch to exceed either). Responded with [`Response::AllocatedBatch`], whose descriptors
-    /// travel in order with the response.
-    AllocateBatch { location: Location, sizes: Vec<u64> },
+    /// batch to exceed either). Optional per-storage `segments` (empty or matching `sizes.len()`)
+    /// tag KV cache segments as [`StorageTag::CacheSegment`] identically to [`Self::Allocate`].
+    /// Responded with [`Response::AllocatedBatch`], whose descriptors travel in order with the
+    /// response.
+    AllocateBatch {
+        location: Location,
+        sizes: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        segments: Vec<Option<Segment>>,
+    },
     /// Publish tensors whose bytes are written, in the storages `storages` names: storages the
     /// server created for the caller ([`Request::Allocate`]) that it has not put yet, which each
     /// [`TensorRecord::storage`] indexes, the tensor lying at its offset, its bytes long.

@@ -150,7 +150,7 @@ impl Server {
                 if already_dequeued {
                     return false;
                 }
-                self.compute_shortfall(caller, loc, needed_bytes, true, None) > 0
+                self.physical_shortfall(caller, loc, needed_bytes, true, None) > 0
                     || self.must_queue_on(loc, owner)
             });
             if needs_admission
@@ -318,7 +318,7 @@ impl Server {
     ) {
         let Some((tag, index, copy)) = self.moves.allocating.remove(&storage) else {
             if fabric.is_some() {
-                self.storage_released(storage);
+                self.storage_released(storage, None);
             }
             return;
         };
@@ -336,7 +336,9 @@ impl Server {
             (failure, _, _) => {
                 // Storage the Transfer Server created that the server does not retain.
                 if fabric.is_some() {
-                    self.storage_released(copy.target());
+                    let loc = copy.location();
+                    let device_release = (loc < super::ledger::GPUS).then_some((loc, bytes));
+                    self.storage_released(copy.target(), device_release);
                 }
                 let reason = failure.unwrap_or("the device storage came without its descriptor");
                 self.end_copy(tag, copy, None, Some(format!("device storage: {reason}")));

@@ -670,9 +670,8 @@ impl Server {
         let shadow_gpus: Vec<hlse_core::device_storage::LocationId> = self
             .store
             .ledger
-            .list_procs()
-            .find(|(pid, _)| *pid == id)
-            .map(|(_, st)| {
+            .proc(id)
+            .map(|st| {
                 st.reservations
                     .iter()
                     .filter(|((_, item), bytes)| *item == shadow_item && *bytes > 0)
