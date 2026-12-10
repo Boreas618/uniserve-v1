@@ -303,6 +303,14 @@ pub(crate) struct SuiteOutputs {
     pub(crate) steps: Vec<StepOutputs>,
 }
 
+impl SuiteOutputs {
+    /// Scored step outputs in execution order, independent of how many leading unscored prefill
+    /// chunks preceded them under a given `chunked_prefill_size`.
+    pub(crate) fn scored_steps(&self) -> Vec<&StepOutputs> {
+        self.steps.iter().filter(|step| step.scored).collect()
+    }
+}
+
 /// One executable step in a [`ReplayPlan`].
 #[derive(Clone, Debug)]
 pub(crate) struct ReplayStep {

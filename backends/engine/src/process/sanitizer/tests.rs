@@ -3056,3 +3056,324 @@ fn child_gate_blocks_post_reap_kill_and_orderly_shutdown_reaps_cleanly() {
     assert!(super::child_exited_nowait(stuck.pid));
     stuck_gate.kill_if_alive(None);
 }
+
+/// Cross-epoch replay comparing a predecessor captured at `chunked_prefill_size = 1024`
+/// (2 unscored prefill chunks + 5 scored decode steps = 7 steps) against a target captured at
+/// `chunked_prefill_size = 512` (4 unscored prefill chunks + 5 scored decode steps = 9 steps)
+/// must align semantically on all 5 scored decode steps across `GateTally::of_refs`,
+/// `needs_forced_rerun`, `run_replay_steps` teacher-forcing, and `project_published_row_prefix`,
+/// while strictly rejecting any mismatch in scored step count as `Malformed`.
+#[test]
+fn cross_chunk_scored_step_alignment_passes_gate_forced_replay_and_rejects_scored_mismatch() {
+    use super::numeric_gate::{CalibrationBaseline, GateTally};
+    use super::replay::SuiteOutputs;
+    use super::worker::{needs_forced_rerun, project_published_row_prefix, run_replay_steps};
+
+    let page = 16_u32;
+    let vocab = 128_usize;
+    let rows: Vec<ReplayRow> = (0..4_u64)
+        .map(|id| {
+            let prefix: Vec<u32> = (0..507_u32)
+                .map(|k| ((id as u32) * 31 + k) % 97 + 1)
+                .collect();
+            sample_row(
+                id + 1,
+                &prefix,
+                &[10 + id as u32],
+                &[
+                    20 + id as u32,
+                    30 + id as u32,
+                    40 + id as u32,
+                    50 + id as u32,
+                ],
+                ReplayKind::Decode,
+            )
+        })
+        .collect();
+    let batch = ReplayBatch {
+        seq: 98_401,
+        rows: rows.clone(),
+    };
+    let all_indices: Vec<usize> = (0..rows.len()).collect();
+
+    let mut pred_shape = test_shape(4);
+    pred_shape.max_model_len = 2048;
+    pred_shape.max_prefill_chunk = 1024;
+    pred_shape.vocabulary = vocab as u32;
+
+    let mut cand_shape = pred_shape.clone();
+    cand_shape.max_prefill_chunk = 512;
+
+    let pred_plan = ReplayPlan::build_subset(&rows, &all_indices, &pred_shape, page, false)
+        .expect("build predecessor plan (chunk=1024)");
+    let cand_plan = ReplayPlan::build_subset(&rows, &all_indices, &cand_shape, page, false)
+        .expect("build candidate plan (chunk=512)");
+
+    // Reproduce the exact step counts observed on live `E01 -> E02`: 7 steps (2 unscored + 5
+    // scored) vs 9 steps (4 unscored + 5 scored).
+    assert_eq!(pred_plan.steps.len(), 7);
+    assert_eq!(pred_plan.scored_step_count(), 5);
+    assert_eq!(cand_plan.steps.len(), 9);
+    assert_eq!(cand_plan.scored_step_count(), 5);
+
+    // Deterministic synthetic outputs indexed by semantic scored ordinal `0..5` and row `0..4`.
+    let synth = |plan: &ReplayPlan, token_offset: u32| -> SuiteOutputs {
+        let mut ord = 0_usize;
+        let steps = plan
+            .steps
+            .iter()
+            .map(|step| {
+                if !step.scored {
+                    return StepOutputs {
+                        rows: step.logical_rows.len(),
+                        chosen: vec![0; step.logical_rows.len()],
+                        logits: Vec::new(),
+                        futures: Vec::new(),
+                        lengths: Vec::new(),
+                        scored: false,
+                    };
+                }
+                let scored_ord = ord;
+                ord += 1;
+                let mut chosen = Vec::with_capacity(step.logical_rows.len());
+                let mut logits = Vec::with_capacity(step.logical_rows.len() * vocab);
+                for &full_row in &step.logical_rows {
+                    let argmax = ((scored_ord + full_row + token_offset as usize) % 8) as u32;
+                    chosen.push(argmax);
+                    for v in 0..vocab {
+                        logits.push(if v == argmax as usize { 5.0 } else { 0.0 });
+                    }
+                }
+                StepOutputs {
+                    rows: step.logical_rows.len(),
+                    chosen,
+                    logits,
+                    futures: Vec::new(),
+                    lengths: Vec::new(),
+                    scored: true,
+                }
+            })
+            .collect();
+        SuiteOutputs { steps }
+    };
+
+    let ref_out = synth(&pred_plan, 0);
+    let cand_out = synth(&cand_plan, 0);
+
+    // 1. `GateTally::of_refs` aligns all 5 scored decode steps across 7-step ref vs 9-step cand.
+    let tally = GateTally::of_refs(&cand_plan, &[Some(&ref_out)], &[Some(&cand_out)]);
+    assert!(!tally.suite_mismatch);
+    assert_eq!(tally.js.len(), 20);
+    assert_eq!(tally.flips, 0);
+    let metrics = tally.into_metrics(
+        CalibrationBaseline {
+            eps_nat_max: 0.0,
+            eps_nat_mean: 0.0,
+            rows: 20,
+            non_finite_rows: 0,
+        },
+        DEFAULT_TOLERANCE,
+    );
+    assert_eq!(metrics.d_max, 0.0);
+    assert_eq!(
+        evaluate_gate(&metrics, DEFAULT_TOLERANCE),
+        Verdict::Admitted
+    );
+
+    // 2. `needs_forced_rerun` skips rerun when all feeding scored steps agree across chunk sizes,
+    // and triggers rerun when a feeding scored step (scored ordinal 0) differs.
+    assert!(!needs_forced_rerun(&cand_plan, &ref_out, &cand_out));
+    let mut feeding_diff = cand_out.clone();
+    let first_scored = cand_plan.steps.iter().position(|s| s.scored).unwrap();
+    feeding_diff.steps[first_scored].chosen[0] ^= 1;
+    assert!(needs_forced_rerun(&cand_plan, &ref_out, &feeding_diff));
+
+    // 3. `run_replay_steps` teacher-forces candidate's scored steps `4..8` from predecessor's
+    // scored steps `2..6` rather than mis-indexing by raw step index.
+    type ForcedUpdates = Vec<(u32, Vec<u32>)>;
+    struct RecordingSide {
+        vocab: usize,
+        forced_by_step: Vec<(usize, ForcedUpdates)>,
+        current_step: usize,
+    }
+    impl ReplaySide for RecordingSide {
+        fn start(&mut self, _plan: &ReplayPlan) -> Result<()> {
+            self.forced_by_step.clear();
+            self.current_step = 0;
+            Ok(())
+        }
+        fn step(&mut self, plan: &ReplayPlan, index: usize) -> Result<Option<StepOutputs>> {
+            self.current_step = index;
+            let step = &plan.steps[index];
+            if !step.scored {
+                return Ok(Some(StepOutputs {
+                    rows: step.logical_rows.len(),
+                    chosen: vec![0; step.logical_rows.len()],
+                    logits: Vec::new(),
+                    futures: Vec::new(),
+                    lengths: Vec::new(),
+                    scored: false,
+                }));
+            }
+            // Emit deliberately different chosen tokens `(99)` so every scored step forces
+            // predecessor's chosen tokens into the next step.
+            let chosen = vec![99_u32; step.logical_rows.len()];
+            let logits = vec![0.0_f32; step.logical_rows.len() * self.vocab];
+            Ok(Some(StepOutputs {
+                rows: chosen.len(),
+                chosen,
+                logits,
+                futures: Vec::new(),
+                lengths: Vec::new(),
+                scored: true,
+            }))
+        }
+        fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+            self.forced_by_step
+                .push((self.current_step, vec![(slot, futures.to_vec())]));
+            Ok(())
+        }
+        fn force_batch(&mut self, updates: &[(u32, &[u32])]) -> Result<()> {
+            self.forced_by_step.push((
+                self.current_step,
+                updates
+                    .iter()
+                    .map(|&(slot, f)| (slot, f.to_vec()))
+                    .collect(),
+            ));
+            Ok(())
+        }
+        fn verify_poison(&mut self) -> Result<Option<PoisonTampering>> {
+            Ok(None)
+        }
+    }
+
+    let mut side = RecordingSide {
+        vocab,
+        forced_by_step: Vec::new(),
+        current_step: 0,
+    };
+    let replayed = run_replay_steps(&mut side, &cand_plan, Some(&ref_out))
+        .unwrap()
+        .expect("replayed candidate outputs");
+    assert_eq!(replayed.steps.len(), 9);
+    // Extract only the post-step teacher-forcing calls (whose forced tokens come from `ref_out`,
+    // i.e. values in `0..vocab`, excluding `force_before` captured/followup tokens >= 10).
+    let ref_scored = ref_out.scored_steps();
+    let teacher_forced: Vec<(usize, Vec<u32>)> = side
+        .forced_by_step
+        .iter()
+        .filter(|(_, updates)| {
+            updates
+                .iter()
+                .all(|(_, toks)| toks.len() == 1 && toks[0] < 10)
+        })
+        .map(|(step_idx, updates)| (*step_idx, updates.iter().map(|(_, t)| t[0]).collect()))
+        .collect();
+    assert_eq!(teacher_forced.len(), 5);
+    for (ord, (step_idx, forced_toks)) in teacher_forced.iter().enumerate() {
+        assert_eq!(*step_idx, 4 + ord);
+        assert_eq!(forced_toks, &ref_scored[ord].chosen);
+    }
+
+    // 4. `project_published_row_prefix` handles simultaneous row-prefix narrowing (`4 -> 2`) and
+    // chunk change (`1024 -> 512`).
+    let narrow_indices = vec![0_usize, 1_usize];
+    let narrow_plan =
+        ReplayPlan::build_subset(&rows[..2], &narrow_indices, &cand_shape, page, false)
+            .expect("build narrowed target plan");
+    let projected = project_published_row_prefix(&batch, &ref_out, &narrow_plan, &cand_shape, page)
+        .expect("cross-chunk row-prefix projection must succeed");
+    let narrow_out = synth(&narrow_plan, 0);
+    let narrow_tally = GateTally::of_refs(&narrow_plan, &[Some(&projected)], &[Some(&narrow_out)]);
+    assert!(!narrow_tally.suite_mismatch);
+    assert_eq!(narrow_tally.js.len(), 10);
+    assert!(narrow_tally.js.iter().all(|&js| js == 0.0));
+
+    // 5. Dropping one scored step from `ref_out` (4 scored vs 5 scored) MUST still be rejected as
+    // `Malformed` (`suite_mismatch = true`).
+    let mut truncated_ref = ref_out.clone();
+    truncated_ref.steps.pop();
+    assert_eq!(truncated_ref.scored_steps().len(), 4);
+    let bad_tally = GateTally::of_refs(&cand_plan, &[Some(&truncated_ref)], &[Some(&cand_out)]);
+    assert!(bad_tally.suite_mismatch);
+    let bad_metrics = bad_tally.into_metrics(
+        CalibrationBaseline {
+            eps_nat_max: 0.0,
+            eps_nat_mean: 0.0,
+            rows: 20,
+            non_finite_rows: 0,
+        },
+        DEFAULT_TOLERANCE,
+    );
+    assert!(matches!(
+        evaluate_gate(&bad_metrics, DEFAULT_TOLERANCE),
+        Verdict::Refused(_)
+    ));
+}
+
+/// Both `Sanitizer::build_spec` (after `apply_engine_config`) and `SanitizerMember::build_spec`
+/// (from `MemberStart.engine_config`) must carry the tuned `chunked_prefill_size` rather than the
+/// cold-start launch value.
+#[test]
+fn sanitizer_and_member_specs_adopt_tuned_chunked_prefill_size() {
+    use std::num::NonZeroUsize;
+
+    let mut launch = testkit::serving::launch();
+    launch.engine_config.scheduler.chunked_prefill_size = NonZeroUsize::new(1024);
+    let storage = crate::storage::client::StorageLaunch {
+        socket: "/tmp/test-storage.sock".to_owned(),
+        deployment: launch.deployment.clone(),
+        claim: [0; 16],
+        tcp: None,
+        peers: Vec::new(),
+        epoch: launch.epoch,
+        standby: false,
+        standby_storage: StandbyStorage::Auto,
+    };
+
+    let sanitizer = Sanitizer::spawn(
+        launch.clone(),
+        storage.clone(),
+        launch.engine_config.graph_options(),
+        None,
+    );
+    // Peer member still holds the cold-start `1024` launch snapshot.
+    let member = SanitizerMember::new(launch.clone(), storage, 4);
+
+    let mut tuned_config = launch.engine_config.clone();
+    tuned_config.scheduler.chunked_prefill_size = NonZeroUsize::new(512);
+    tuned_config.sanitizer.tolerance = 2.5;
+    sanitizer.apply_engine_config(&tuned_config);
+
+    let spec = sanitizer.build_spec(&sanitizer.settings(), Vec::new());
+    assert_eq!(
+        spec.launch.engine_config.scheduler.chunked_prefill_size,
+        NonZeroUsize::new(512)
+    );
+    assert_eq!(spec.launch.engine_config.sanitizer.tolerance, 2.5);
+
+    let start = MemberStart {
+        instance: 1,
+        link: "127.0.0.1:10001".to_owned(),
+        rendezvous: "127.0.0.1:10002".to_owned(),
+        engine_config: Box::new(spec.launch.engine_config.clone()),
+        golden: Box::new(spec.golden.clone()),
+        batches: Vec::new(),
+        memory_limit: spec.memory_limit,
+        replay_tokens: spec.replay_tokens,
+    };
+    let member_spec = member.build_spec(&start);
+    assert_eq!(
+        member_spec
+            .launch
+            .engine_config
+            .scheduler
+            .chunked_prefill_size,
+        NonZeroUsize::new(512)
+    );
+    assert_eq!(
+        member.launch_config().scheduler.chunked_prefill_size,
+        NonZeroUsize::new(512)
+    );
+}
