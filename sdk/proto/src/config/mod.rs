@@ -27,8 +27,8 @@ pub use device::{
 pub use engine::{
     BuildPart, DEFAULT_MAX_BATCH, DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_RUNNING_REQUESTS,
     DEFAULT_SCHEDULE_FUEL, Describing, Description, EngineArgs, EngineConfig, Layout, ModelConfig,
-    ParallelConfig, SchedulerConfig, SchedulerOptions, Sockets, Tuning, World, budget_effect,
-    fraction_effect, worker_groups_effect,
+    ParallelConfig, PolicyState, SchedulerConfig, SchedulerOptions, Sockets, Tuning, World,
+    budget_effect, fraction_effect, worker_groups_effect,
 };
 pub use media::{
     ChatConfig, ChatTemplateContentFormat, ChatTemplateSource, ConditionMedia,

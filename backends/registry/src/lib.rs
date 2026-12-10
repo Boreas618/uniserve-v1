@@ -11,6 +11,7 @@ pub mod clock;
 mod egress;
 mod instance;
 pub mod objects;
+mod policy;
 mod probes;
 mod registry;
 mod rewrite;
@@ -29,6 +30,7 @@ pub use objects::{
     HostObject, Koid, ObjectEntry, Objects, Tracer, check_operator_arguments, decode_borrowed,
     koid, module_extra_borrows, ok_reply, reply, sanitizer, tensor_extra_borrows,
 };
+pub use policy::PolicyKind;
 pub use probes::{
     Closed, Observer, Probes, Record, Runtime, close_probe, interface_functions, kernel_function,
 };

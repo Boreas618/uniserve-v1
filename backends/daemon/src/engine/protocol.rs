@@ -131,6 +131,8 @@ pub enum EngineOp {
         trial: Option<Vec<u8>>,
         now_ns: u64,
         events: Vec<wire::ControllerEvent>,
+        policy_states: Vec<proto::config::PolicyState>,
+        snapshot_only: bool,
     },
     /// Hands the engine the buckets of the deployment's time series (`wire::Series`, its `id`
     /// the command's own), which its packages read; sent to an engine of version `SERIES` or
@@ -240,6 +242,7 @@ pub enum EngineReply {
     ControllerDecision {
         answers: Vec<(String, Option<Vec<u8>>)>,
         next_ns: Option<u64>,
+        policy_states: Vec<proto::config::PolicyState>,
     },
     /// The slots, by their index in the [`EngineOp::Route`] that asked, the request's prompt and
     /// its tokens are computed on; `None` when the schedule placed it nowhere.

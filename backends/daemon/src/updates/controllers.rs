@@ -189,6 +189,7 @@ pub(crate) async fn run(
             continue;
         };
 
+        let policy_states = leader.policy_states_snapshot();
         let (read, op, kept) = match judged {
             Some((number, sample)) => (
                 sample.read,
@@ -197,6 +198,8 @@ pub(crate) async fn run(
                     trial: Some(sample.trial),
                     now_ns: sample.now_ns,
                     events,
+                    policy_states,
+                    snapshot_only: false,
                 },
                 Some((number, sample.kept)),
             ),
@@ -216,15 +219,21 @@ pub(crate) async fn run(
                     trial: None,
                     now_ns: clock::now_unix_nanos(),
                     events,
+                    policy_states,
+                    snapshot_only: false,
                 };
                 (read, op, None)
             }
         };
 
-        let (answers, next_ns) = match client.operate(op).await {
-            Ok(EngineReply::ControllerDecision { answers, next_ns }) => {
+        let (answers, next_ns, updated_policies) = match client.operate(op).await {
+            Ok(EngineReply::ControllerDecision {
+                answers,
+                next_ns,
+                policy_states,
+            }) => {
                 rpc_failures = 0;
-                (answers, next_ns)
+                (answers, next_ns, policy_states)
             }
             Ok(other) => {
                 warn!(
@@ -240,6 +249,7 @@ pub(crate) async fn run(
                 continue;
             }
         };
+        leader.record_policy_states(updated_policies);
         // The events this call lent are not lent again.
         lent = read_to;
         lent_to.send_replace(lent);
@@ -573,5 +583,121 @@ mod tests {
             .map(|event| event.kind.as_str())
             .collect();
         assert_eq!(kinds, ["stopped"], "an event is lent once: {next:?}");
+    }
+
+    /// Daemon persists policy soft state returned by `ControllerDecision` after every call and
+    /// delivers it back on subsequent calls and to a newly started replacement engine.
+    #[tokio::test]
+    async fn controller_policy_state_persists_across_calls_and_engine_replacement() {
+        let (client1, engine1) = scripted_client_with(1, engine_info(), SCRIPTED_PERIOD, |_| {
+            vec![RequestEvent::Finished {
+                reason: FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: 4,
+                completion_tokens: 1,
+            }]
+        });
+        let leader = Arc::new(leader_over(
+            crate::test_support::SERVED_MODEL.to_owned(),
+            vec![Arc::new(client1)],
+        ));
+        let store = recorder().store().clone();
+        let (proposals, _proposed) = mpsc::unbounded_channel();
+        let stop = CancellationToken::new();
+        let (lent_to, _) = tokio::sync::watch::channel(0);
+        let from = *store.subscribe().borrow();
+        let handle = tokio::spawn(run(
+            Arc::clone(&leader),
+            store.clone(),
+            from,
+            proposals,
+            lent_to,
+            stop.clone(),
+        ));
+
+        async fn next_call(engine: &crate::test_support::ScriptedEngine) -> wire::TuneControllers {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(call) = engine.tuned.try_recv() {
+                    return call;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for TuneControllers"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        let first = next_call(&engine1).await;
+        assert!(first.policy_states.is_empty(), "{first:?}");
+        let second = next_call(&engine1).await;
+        let state_after_first = second
+            .policy_states
+            .iter()
+            .find(|p| p.interface == "Controller" && p.key == "stepping")
+            .expect("second call carries state saved from first call");
+        assert_eq!(state_after_first.state, 1_u64.to_le_bytes());
+
+        let third = next_call(&engine1).await;
+        let state_after_second = third
+            .policy_states
+            .iter()
+            .find(|p| p.interface == "Controller" && p.key == "stepping")
+            .expect("third call carries updated state saved from second call");
+        assert_eq!(state_after_second.state, 2_u64.to_le_bytes());
+
+        stop.cancel();
+        let _ = handle.await;
+
+        // Snapshot persisted policy states (as carried across daemon restart or epoch launch) and
+        // start a brand-new leader + replacement engine: its very first call receives the saved
+        // state (>= 3) immediately.
+        let saved = leader.policy_states_snapshot();
+        assert!(
+            saved
+                .iter()
+                .any(|p| p.interface == "Controller" && p.key == "stepping" && !p.state.is_empty()),
+            "{saved:?}"
+        );
+        let (client2, engine2) = scripted_client_with(2, engine_info(), SCRIPTED_PERIOD, |_| {
+            vec![RequestEvent::Finished {
+                reason: FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: 4,
+                completion_tokens: 1,
+            }]
+        });
+        let replacement = Arc::new(leader_over(
+            crate::test_support::SERVED_MODEL.to_owned(),
+            vec![Arc::new(client2)],
+        ));
+        replacement.restore_policy_states(saved.clone());
+        let (proposals2, _proposed2) = mpsc::unbounded_channel();
+        let stop2 = CancellationToken::new();
+        let (lent_to2, _) = tokio::sync::watch::channel(0);
+        let handle2 = tokio::spawn(run(
+            Arc::clone(&replacement),
+            store.clone(),
+            from,
+            proposals2,
+            lent_to2,
+            stop2.clone(),
+        ));
+
+        let first_on_new_engine = next_call(&engine2).await;
+        let restored = first_on_new_engine
+            .policy_states
+            .iter()
+            .find(|p| p.interface == "Controller" && p.key == "stepping")
+            .expect("replacement engine receives saved state before its first call");
+        let saved_stepping = saved
+            .iter()
+            .find(|p| p.interface == "Controller" && p.key == "stepping")
+            .unwrap();
+        assert_eq!(restored.state, saved_stepping.state);
+
+        stop2.cancel();
+        let _ = handle2.await;
     }
 }

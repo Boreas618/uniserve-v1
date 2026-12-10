@@ -906,6 +906,40 @@ impl Layout {
     }
 }
 
+/// Opaque soft state of one `hlse::Checkpointable` policy (`Schedule`, `Allocator`,
+/// `KvConnector`, or `Controller`), carried across epoch launches, engine RPCs, and daemon
+/// checkpoints/switchovers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyState {
+    /// Policy interface name (`"Schedule"`, `"Allocator"`, `"KvConnector"`, or `"Controller"`).
+    pub interface: String,
+    /// Registration key within the interface (e.g. `"schedule"`, `"allocator"`, `"kv"`, `"layout"`).
+    pub key: String,
+    /// Opaque bytes returned by `hlse::Checkpointable::save` (passed back to `restore`).
+    pub state: Vec<u8>,
+}
+
+impl From<crate::request::wire::PolicyState> for PolicyState {
+    fn from(wire: crate::request::wire::PolicyState) -> Self {
+        Self {
+            interface: wire.interface,
+            key: wire.key,
+            state: wire.state,
+        }
+    }
+}
+
+impl From<PolicyState> for crate::request::wire::PolicyState {
+    fn from(policy: PolicyState) -> Self {
+        Self {
+            interface: policy.interface,
+            key: policy.key,
+            state: policy.state,
+        }
+    }
+}
+
 /// Everything one engine process starts with (`hlse engine --launch <path>`): the epoch's
 /// engine configuration, which every engine process of the epoch shares; the epoch's number and
 /// what the process takes over from the one it succeeds; where this process sits in the epoch; and the
@@ -994,6 +1028,11 @@ pub struct EngineArgs {
     /// (`Request::PeerWeights`) and copies from them over the NVLink fabric or NIXL.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_peers: Vec<String>,
+    /// Persisted soft state of the deployment's `hlse::Checkpointable` policies (`Schedule`,
+    /// `Allocator`, `KvConnector`, `Controller`), handed down by the leader daemon on every
+    /// epoch launch and restored before the engine's first scheduling step or controller call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_states: Vec<PolicyState>,
 }
 
 /// What the `engine` command's describe mode reads on its standard input (`process::Describe`):
@@ -1087,6 +1126,7 @@ impl EngineArgs {
             standby_storage: StandbyStorage::Resident,
             world_size: 0,
             weight_peers: Vec::new(),
+            policy_states: Vec::new(),
         }
     }
 
