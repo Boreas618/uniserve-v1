@@ -1233,7 +1233,7 @@ fn cached_reopen_isolates_open_time_kernel_sources_from_stale_gen0_scope() {
     let scope = ops::SourceScope::new();
     let _scope_guard = scope.enter();
 
-    let source = hlse::compute::Source::Cuda {
+    let source: hlse::compute::Source = hlse::compute::Source::Cuda {
         files: &[hlse::compute::File {
             path: "pack_hot.cu",
             package: "hot_update_pkg",

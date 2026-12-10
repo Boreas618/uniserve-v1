@@ -1,7 +1,8 @@
 //! The compile cache: what a kernel package's `module(source, constants)` is compiled through.
 //!
-//! A kernel's source lies in its package ([`Source`]), and its `launch` names the constants the
-//! source is compiled with for one call ([`Constant`]). The base computes the call's [`Key`], the
+//! A kernel's source lies in its package ([`hlse::compute::Source`]), and its `launch` names
+//! the constants the source is compiled with for one call ([`hlse::compute::Constant`]). The base
+//! computes the call's [`Key`], the
 //! digest of the source, what it includes, the constants, the toolchain's identity and the GPU
 //! model, and finds the module under that key in the cache's roots ([`Cache`]): shared read-only
 //! roots first, then a local writable one. What no root holds is compiled by a compile job
@@ -39,7 +40,7 @@ pub use cache::{COMMITTED, Cache, Record, TOOLCHAIN};
 pub use environment::{Cuda, Cudnn, Entry, Environment, Kernels, PROJECT, Toolchain};
 pub use jobs::{Jobs, Request, validate_workspace_path};
 pub use key::{Build, Key, Toolchains, digest};
-pub use source::{Constant, File, Kind, OwnedConstant, OwnedSource, Source, Value};
+pub use source::{File, Kind};
 pub use target::{Facts, Target};
 
 /// The Cargo package manifest filename (`Cargo.toml`), shared by package discovery and sysroot
