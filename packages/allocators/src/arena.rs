@@ -29,15 +29,16 @@ pub trait ArenaState: Sized {
         held: impl IntoIterator<Item = Page>,
     ) -> Self;
 
-    /// Synchronizes storage state when the host's reported byte capacity changes (for example,
-    /// after arena capacity growth or shrinkage).
-    fn sync(&mut self, _bytes: u64) {}
+    /// Synchronizes storage state when the host's arena descriptor updates (for example,
+    /// after arena capacity growth/shrinkage or when `pages`/`granularity` first arrive).
+    fn sync(&mut self, _bytes: u64, _pages: &[(u64, u64)], _granularity: u64) {}
 }
 
-/// Rounds `bytes` up to a whole multiple of `align.max(1)`.
+/// Rounds `bytes` up to a whole multiple of `align.max(1)`, saturating at `u64::MAX`.
 pub fn aligned_size(bytes: u64, align: u64) -> u64 {
-    let align = align.max(1);
-    bytes.div_ceil(align) * align
+    let align = u128::from(align.max(1));
+    let rounded = u128::from(bytes).div_ceil(align) * align;
+    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 /// Rounds a [`Demand`]'s byte size up to its required alignment.
@@ -147,8 +148,8 @@ impl<S: ArenaState> ArenaTable<S> {
     pub fn get_mut(&mut self, arena: u32) -> &mut S {
         let index = match self.entries.iter().position(|(id, _)| *id == arena) {
             Some(index) => {
-                let (bytes, _, _) = Self::descriptor(&self.arenas, arena);
-                self.entries[index].1.sync(bytes);
+                let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
+                self.entries[index].1.sync(bytes, pages, granularity);
                 index
             }
             None => {
@@ -169,7 +170,8 @@ impl<S: ArenaState> ArenaTable<S> {
             known.bytes = bytes;
         }
         if let Some(index) = self.entries.iter().position(|(id, _)| *id == arena) {
-            self.entries[index].1.sync(bytes);
+            let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
+            self.entries[index].1.sync(bytes, pages, granularity);
         }
     }
 
@@ -190,8 +192,8 @@ impl<S: ArenaState> ArenaTable<S> {
     pub fn get_native_mut(&mut self, arena: u32) -> &mut S {
         let index = match self.entries.iter().position(|(id, _)| *id == arena) {
             Some(index) => {
-                let (bytes, _, _) = Self::descriptor(&self.arenas, arena);
-                self.entries[index].1.sync(bytes);
+                let (bytes, pages, granularity) = Self::descriptor(&self.arenas, arena);
+                self.entries[index].1.sync(bytes, pages, granularity);
                 index
             }
             None => {
@@ -236,7 +238,7 @@ mod tests {
             }
         }
 
-        fn sync(&mut self, bytes: u64) {
+        fn sync(&mut self, bytes: u64, _pages: &[(u64, u64)], _granularity: u64) {
             self.bytes = bytes;
             self.sync_calls += 1;
         }

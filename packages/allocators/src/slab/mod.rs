@@ -138,8 +138,12 @@ struct Mirror {
     fixed_pinned: BTreeSet<u64>,
     /// Total live page bytes currently held in this arena (runs + `pinned`), maintained in O(1).
     held_bytes: u64,
-    /// The bytes of a cell ([`cell_of`]), fixed when the arena is first named.
+    /// The bytes of a cell ([`cell_of`]), fixed once the arena has a descriptor or non-zero size.
     unit: u64,
+    /// Whether `unit` has been settled from a host descriptor (`granularity > 0` or declared
+    /// `pages`) or non-zero capacity/held pages, distinguishing an explicit `granularity == 1`
+    /// from an empty zero-capacity placeholder awaiting its first real descriptor.
+    unit_settled: bool,
     /// The cells of the closed runs ([`Run::closing`]), free once their moves ended.
     closing: usize,
 }
@@ -154,10 +158,11 @@ impl Mirror {
         arena: u32,
         bytes: u64,
         unit: u64,
+        unit_settled: bool,
         pages: &[(u64, u64)],
         held: impl IntoIterator<Item = Page>,
     ) -> Self {
-        let count = (bytes / unit) as usize;
+        let count = usize::try_from(bytes / unit).unwrap_or(usize::MAX);
         let mut free = vec![0; count.div_ceil(64)];
         for (word, bits) in free.iter_mut().enumerate() {
             *bits = bits_in(word, &(0..count));
@@ -176,10 +181,14 @@ impl Mirror {
             fixed_pinned: BTreeSet::new(),
             held_bytes: 0,
             unit,
+            unit_settled,
             closing: 0,
         };
         for page in held {
             mirror.adopt(page, pages);
+        }
+        if !mirror.pinned.is_empty() || !mirror.classes.is_empty() {
+            mirror.unit_settled = true;
         }
 
         mirror
@@ -190,7 +199,7 @@ impl Mirror {
     /// (a bound) keeps the runs and held pages past the end, which take no new page and are given
     /// up as their last page leaves ([`Self::trim`]).
     fn resize(&mut self, bytes: u64) {
-        let count = (bytes / self.unit) as usize;
+        let count = usize::try_from(bytes / self.unit).unwrap_or(usize::MAX);
         let before = self.end;
         self.end = count;
         self.limit_bytes = bytes;
@@ -1157,15 +1166,20 @@ impl ArenaState for Mirror {
         granularity: u64,
         held: impl IntoIterator<Item = Page>,
     ) -> Self {
+        let has_descriptor = granularity > 0 || pages.iter().any(|&(b, _)| b > 0);
         let unit = cell_of(pages, granularity, bytes);
-        Self::new(arena, bytes, unit, pages, held)
+        let unit_settled = has_descriptor || bytes > 0;
+        Self::new(arena, bytes, unit, unit_settled, pages, held)
     }
 
-    fn sync(&mut self, bytes: u64) {
-        if self.unit == 1 && self.cells.is_empty() && self.pinned.is_empty() && bytes > 1 {
-            self.unit = bytes;
+    fn sync(&mut self, bytes: u64, pages: &[(u64, u64)], granularity: u64) {
+        let has_descriptor = granularity > 0 || pages.iter().any(|&(b, _)| b > 0);
+        if !self.unit_settled && (has_descriptor || bytes > 0) {
+            self.unit = cell_of(pages, granularity, bytes);
+            self.unit_settled = true;
         }
-        if self.limit_bytes != bytes || self.end != (bytes / self.unit) as usize {
+        let target_end = usize::try_from(bytes / self.unit).unwrap_or(usize::MAX);
+        if self.limit_bytes != bytes || self.end != target_end {
             self.resize(bytes);
         }
     }
