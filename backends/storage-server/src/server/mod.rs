@@ -440,10 +440,6 @@ impl Server {
         if let Some(timer) = self.shootdowns.timer() {
             fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
         }
-        // Pending admission/reclaim deadline timer.
-        if let Some(timer) = self.reclaim.timer() {
-            fds.push(PollFd::from_borrowed_fd(timer, PollFlags::IN));
-        }
         // The directory's period and the master's events.
         for descriptor in self.directory.descriptors() {
             fds.push(PollFd::from_borrowed_fd(descriptor, PollFlags::IN));
@@ -512,7 +508,6 @@ impl Server {
             self.prune();
             self.on_any_gpu_space_freed();
         }
-        self.step_reclaim_timer();
         self.kv_storage.reap();
         // The Transfer Server's tasks its lost connection left end once its process exited.
         let running = self.transfers.process.pid();

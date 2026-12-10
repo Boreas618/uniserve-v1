@@ -690,6 +690,9 @@ impl Server {
                     for &old in retire {
                         self.reclaim_epoch_retired(dep_id, old);
                     }
+                    for &old in &rolled_back {
+                        self.reclaim_epoch_retired(dep_id, old);
+                    }
                     self.on_any_gpu_space_freed();
                 }
                 for old in rolled_back {

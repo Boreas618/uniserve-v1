@@ -587,10 +587,9 @@ fn restore_waiter_enqueues_unepoched_caller_without_epoch_zero_sentinel() {
         WindowOwner::Proc(1),
         caller,
         &per_gpu_bytes,
-        |members| super::reclaim::Waiter::Restore {
+        super::reclaim::SuspendedOperation::Restore {
             deployment: "dep".to_owned(),
             epoch: 1,
-            members,
         },
     );
     assert!(matches!(held, Some(super::Handling::Held)));

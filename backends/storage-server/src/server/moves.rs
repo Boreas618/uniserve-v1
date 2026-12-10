@@ -74,6 +74,16 @@ impl Moves {
     pub(super) fn has_allocating(&self, storage: u64) -> bool {
         self.allocating.contains_key(&storage)
     }
+
+    /// Whether any weight move currently awaits a Transfer Server device allocation on `location`.
+    pub(super) fn has_allocating_on(
+        &self,
+        location: hlse_core::device_storage::LocationId,
+    ) -> bool {
+        self.allocating
+            .values()
+            .any(|(_, _, copy)| copy.location() == location)
+    }
 }
 
 impl Server {
@@ -94,7 +104,7 @@ impl Server {
     }
 
     /// Inner implementation of [`Self::begin_move`]. When resolving a FIFO head
-    /// [`Waiter::Restore`](super::reclaim::Waiter::Restore) or multi-GPU group entry covering
+    /// [`Waiter::Operation`](super::reclaim::Waiter::Operation) or multi-GPU group entry covering
     /// `dequeued_from`, those GPUs' own head entries are not treated as blocking queues ahead of
     /// themselves.
     pub(super) fn begin_move_inner(
@@ -110,8 +120,7 @@ impl Server {
         // through `ReclaimQueue` rather than refusing immediately on `QuotaExceeded`/`DeviceExceeded`.
         if !to_host && let Some(dep_id) = self.store.names.find_deployment(deployment) {
             let mut seen = std::collections::BTreeSet::new();
-            let mut per_gpu_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64> =
-                BTreeMap::new();
+            let mut gpu_demands = Vec::new();
             for ((_, loc), tensor) in self.store.ledger.list_tensors() {
                 if *loc < super::ledger::GPUS {
                     continue;
@@ -130,42 +139,26 @@ impl Server {
                     && let Some(origin) = storage.origin
                     && origin < super::ledger::GPUS
                 {
-                    let gran = self
-                        .store
-                        .names
-                        .gpu(origin)
-                        .map_or(1, |gpu| self.gpu_granularity(gpu));
-                    let aligned = storage.size.max(1).next_multiple_of(gran);
-                    let entry = per_gpu_bytes.entry(origin).or_insert(0);
-                    *entry = entry.saturating_add(aligned);
+                    gpu_demands.push((origin, storage.size));
                 }
             }
+            let per_gpu_bytes = self.align_gpu_demands(gpu_demands);
             let owner = hlse_core::device_storage::WindowOwner::Proc(id);
             // `Request::Restore` is an unepoched daemon control-plane operation restoring weights
             // (which may belong to an older epoch being woken or rolled back to), not an engine
             // epoch fighting a starting successor (`epoch: None` in `ReclaimQueue`).
             let caller = super::reclaim::Caller::Deployment(dep_id);
-            let needs_admission = per_gpu_bytes.iter().any(|(&loc, &needed_bytes)| {
-                let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
-                if already_dequeued {
-                    return false;
-                }
-                self.physical_shortfall(caller, loc, needed_bytes, true, None) > 0
-                    || self.must_queue_on(loc, owner)
-            });
-            if needs_admission
-                && let Some(held) = self.try_enqueue_operation(
-                    (id, request),
-                    owner,
-                    caller,
-                    &per_gpu_bytes,
-                    |members| super::reclaim::Waiter::Restore {
-                        deployment: deployment.to_owned(),
-                        epoch,
-                        members,
-                    },
-                )
-            {
+            if let Some(held) = self.admit_gpu_operation(
+                (id, request),
+                owner,
+                caller,
+                &per_gpu_bytes,
+                dequeued_from,
+                || super::reclaim::SuspendedOperation::Restore {
+                    deployment: deployment.to_owned(),
+                    epoch,
+                },
+            ) {
                 return Ok(held);
             }
         }
@@ -298,9 +291,11 @@ impl Server {
                     },
                     Vec::new(),
                 );
+                let target_loc = copy.location();
                 self.moves
                     .allocating
                     .insert(copy.target(), (tag, index, copy));
+                self.note_transfer_context_pinned(target_loc);
             }
         }
     }

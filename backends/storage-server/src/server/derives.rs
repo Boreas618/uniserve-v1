@@ -94,6 +94,21 @@ impl Derives {
     pub(super) fn has_allocating(&self, storage: u64) -> bool {
         self.allocating.contains_key(&storage)
     }
+
+    /// Whether any active derivation currently awaits a Transfer Server device allocation on
+    /// `location`.
+    pub(super) fn has_allocating_on(
+        &self,
+        location: hlse_core::device_storage::LocationId,
+    ) -> bool {
+        self.active.values().any(|deriving| {
+            deriving.allocating > 0
+                && deriving
+                    .targets
+                    .iter()
+                    .any(|(_, derive)| derive.location() == location)
+        })
+    }
 }
 
 impl Server {
@@ -166,7 +181,7 @@ impl Server {
     }
 
     /// Inner implementation of [`Self::begin_derive`]. When invoked while resolving a FIFO head
-    /// [`Waiter::Derive`](super::reclaim::Waiter::Derive) or multi-GPU group entry covering
+    /// [`Waiter::Operation`](super::reclaim::Waiter::Operation) or multi-GPU group entry covering
     /// `dequeued_from`, those GPUs' own head entries are not treated as blocking queues ahead of
     /// themselves.
     pub(super) fn begin_derive_inner(
@@ -273,43 +288,30 @@ impl Server {
         // faces a shortfall or active measurement window / FIFO entry, suspend through
         // `ReclaimQueue` so older epochs reclaim KV cache instead of refusing cross-layout weight
         // derivation.
-        let mut per_gpu_bytes: BTreeMap<hlse_core::device_storage::LocationId, u64> =
-            BTreeMap::new();
+        let mut gpu_demands = Vec::with_capacity(tensors.len());
         for (location, tensor) in tensors {
-            let Location::Device { gpu } = location else {
-                continue;
-            };
-            let loc = self.store.names.location_id(*location)?;
-            let gran = self.gpu_granularity(*gpu);
-            let aligned = tensor.bytes.max(1).next_multiple_of(gran);
-            let entry = per_gpu_bytes.entry(loc).or_insert(0);
-            *entry = entry.saturating_add(aligned);
+            if matches!(location, Location::Device { .. }) {
+                let loc = self.store.names.location_id(*location)?;
+                gpu_demands.push((loc, tensor.bytes));
+            }
         }
+        let per_gpu_bytes = self.align_gpu_demands(gpu_demands);
         let owner = hlse_core::device_storage::WindowOwner::Proc(id);
         let caller = self.proc_caller(id);
-        let needs_admission = per_gpu_bytes.iter().any(|(&loc, &needed_bytes)| {
-            let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
-            if already_dequeued {
-                return false;
-            }
-            self.physical_shortfall(caller, loc, needed_bytes, true, None) > 0
-                || self.must_queue_on(loc, owner)
-        });
-        if needs_admission
-            && let Some(held) = self.try_enqueue_operation(
-                (id, request),
-                owner,
-                caller,
-                &per_gpu_bytes,
-                |members| super::reclaim::Waiter::Derive {
-                    deployment: deployment.to_owned(),
-                    tensors: tensors.to_vec(),
-                    spans: spans.to_vec(),
-                    rounds: rounds.clone(),
-                    members,
-                },
-            )
-        {
+        let build_operation = || super::reclaim::SuspendedOperation::Derive {
+            deployment: deployment.to_owned(),
+            tensors: tensors.to_vec(),
+            spans: spans.to_vec(),
+            rounds: rounds.clone(),
+        };
+        if let Some(held) = self.admit_gpu_operation(
+            (id, request),
+            owner,
+            caller,
+            &per_gpu_bytes,
+            dequeued_from,
+            build_operation,
+        ) {
             return Ok(held);
         }
 
@@ -363,13 +365,7 @@ impl Server {
                     owner,
                     caller,
                     &per_gpu_bytes,
-                    |members| super::reclaim::Waiter::Derive {
-                        deployment: deployment.to_owned(),
-                        tensors: tensors.to_vec(),
-                        spans: spans.to_vec(),
-                        rounds: rounds.clone(),
-                        members,
-                    },
+                    build_operation(),
                 )
             {
                 return Ok(held);
@@ -407,6 +403,10 @@ impl Server {
             );
             self.derives.allocating.insert(derive.storage(), tag);
         }
+        let pinned_locs: BTreeSet<hlse_core::device_storage::LocationId> = targets
+            .iter()
+            .map(|(_, derive)| derive.location())
+            .collect();
         self.derives.active.insert(
             tag,
             Deriving {
@@ -426,6 +426,9 @@ impl Server {
                 allocated: None,
             },
         );
+        for loc in pinned_locs {
+            self.note_transfer_context_pinned(loc);
+        }
         Ok(Handling::Held)
     }
 
