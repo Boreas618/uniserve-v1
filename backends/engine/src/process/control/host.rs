@@ -48,6 +48,7 @@ use proto::process::{
 use service::{Connection, lock};
 
 use super::{Input, state_shared_memory};
+use crate::process::sanitizer::turnstile::TurnstileHub;
 use crate::storage::pool::local_copy::DeviceBufferRegistry;
 
 /// Single event-driven cancellation primitive shared by an epoch's control loop, peer liveness,
@@ -149,10 +150,143 @@ impl CancelSignal {
 /// Unique identity of one hosted epoch instance inside [`Process`]: `(deployment, epoch, engine)`.
 type EpochKey = (String, u64, u64);
 
+/// Weights and KV-encoding identity of one epoch hosted inside [`Process`].
+///
+/// Cross-layout shared-prefix seeding (`scheduler::prefix_seed`) requires both the target and
+/// predecessor epochs to match identically on weights (`model`, `base`, `lora_path`, `locks`,
+/// `dtype`), KV storage element types (`kv_dtype`, `kv_dtypes`), and `prefix_caching == true`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixCompatibility {
+    model: String,
+    base: Option<String>,
+    lora_path: Option<String>,
+    locks: proto::checkpoint::Locks,
+    dtype: proto::request::ModelDtype,
+    kv_dtype: Option<proto::request::PrefixCacheDtype>,
+    kv_dtypes:
+        std::collections::BTreeMap<proto::config::ContextKind, proto::request::PrefixCacheDtype>,
+    prefix_caching: bool,
+}
+
+impl PrefixCompatibility {
+    pub(crate) fn of(config: &proto::config::EngineConfig) -> Self {
+        Self {
+            model: config.model.model.clone(),
+            base: config.model.base.clone(),
+            lora_path: config.model.lora_path.clone(),
+            locks: config.model.locks.clone(),
+            dtype: config.model.dtype,
+            kv_dtype: config.kv_cache.dtype,
+            kv_dtypes: config.kv_cache.dtypes.clone(),
+            prefix_caching: config.kv_cache.prefix_caching,
+        }
+    }
+
+    pub(crate) fn compatible(&self, other: &Self) -> bool {
+        self.prefix_caching && other.prefix_caching && self == other
+    }
+}
+
+struct ActiveEpochEntry {
+    compatibility: PrefixCompatibility,
+    schedulers: Vec<Sender<crate::scheduler::Message>>,
+}
+
+/// Process-owned table of live epochs hosted inside one [`Process`], binding each epoch's
+/// [`PrefixCompatibility`] at spawn and its serving scheduler inboxes upon promotion, and
+/// removing entries automatically when epochs exit.
+#[derive(Default)]
+pub(crate) struct ActiveEpochs {
+    entries: Mutex<HashMap<EpochKey, ActiveEpochEntry>>,
+}
+
+impl ActiveEpochs {
+    pub(crate) fn register(&self, key: EpochKey, compatibility: PrefixCompatibility) {
+        lock(&self.entries).insert(
+            key,
+            ActiveEpochEntry {
+                compatibility,
+                schedulers: Vec::new(),
+            },
+        );
+    }
+
+    pub(crate) fn publish_schedulers(
+        &self,
+        key: &EpochKey,
+        schedulers: Vec<Sender<crate::scheduler::Message>>,
+    ) {
+        if let Some(entry) = lock(&self.entries).get_mut(key) {
+            entry.schedulers = schedulers;
+        }
+    }
+
+    pub(crate) fn remove(&self, key: &EpochKey) {
+        lock(&self.entries).remove(key);
+    }
+
+    /// Returns all live serving predecessors for `target_key` that belong to the same deployment,
+    /// carry a different epoch number, have published non-empty serving schedulers, and satisfy
+    /// [`PrefixCompatibility::compatible`] with `target_key`.
+    ///
+    /// Aggregates all compatible DP replica engines that share the same `pred_epoch` into a
+    /// single merged scheduler list (ordered deterministically by `pred_engine`), and orders the
+    /// resulting `(pred_epoch, schedulers)` entries newest predecessor epoch first so cross-layout
+    /// prefix seeding (`DP4/DP2 -> TP4`, etc.) pins from every replica of the latest serving
+    /// predecessor epoch without dropping sibling DP replicas.
+    pub(crate) fn compatible_predecessors(
+        &self,
+        target_key: &EpochKey,
+    ) -> Vec<(u64, Vec<Sender<crate::scheduler::Message>>)> {
+        let guard = lock(&self.entries);
+        let Some(target) = guard.get(target_key) else {
+            return Vec::new();
+        };
+        let (target_deployment, target_epoch, _) = target_key;
+        let mut by_epoch: std::collections::BTreeMap<
+            u64,
+            std::collections::BTreeMap<u64, Vec<Sender<crate::scheduler::Message>>>,
+        > = std::collections::BTreeMap::new();
+        for ((deployment, pred_epoch, pred_engine), entry) in &*guard {
+            if deployment != target_deployment
+                || *pred_epoch == *target_epoch
+                || entry.schedulers.is_empty()
+                || !target.compatibility.compatible(&entry.compatibility)
+            {
+                continue;
+            }
+            by_epoch
+                .entry(*pred_epoch)
+                .or_default()
+                .insert(*pred_engine, entry.schedulers.clone());
+        }
+        by_epoch
+            .into_iter()
+            .rev()
+            .map(|(pred_epoch, engines)| {
+                let schedulers = engines.into_values().flatten().collect();
+                (pred_epoch, schedulers)
+            })
+            .collect()
+    }
+}
+
 thread_local! {
     /// Per-thread epoch execution context inherited explicitly across every thread spawned for an
     /// epoch (`JobQueue`, rank loaders, schedulers).
     static CURRENT_CONTEXT: RefCell<EpochContext> = RefCell::new(EpochContext::default());
+}
+
+/// Worker-coordination scope of an epoch hosted inside [`Process`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EpochWorkerScope {
+    pub(crate) engine: u64,
+    /// Whether every collective worker group of this epoch resides strictly within this OS
+    /// process (`launch.world` has zero cross-host peers).
+    pub(crate) all_local_groups: bool,
+    /// Whether this epoch's worker groups participate in a shared Expert Union (`EP4`, `TEP8`,
+    /// etc.) whose groups synchronize on lockstep union rounds.
+    pub(crate) expert_union: bool,
 }
 
 /// Cloneable thread-local execution context propagated from an epoch's control thread into every
@@ -162,6 +296,14 @@ pub(crate) struct EpochContext {
     pub(crate) source_scope: Option<ops::SourceScope>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
+    pub(crate) active_epochs: Option<Arc<ActiveEpochs>>,
+    pub(crate) turnstiles: Option<Arc<TurnstileHub>>,
+    pub(crate) epoch_key: Option<EpochKey>,
+    /// Whether every collective worker group of this epoch resides strictly within this OS
+    /// process (`launch.world` has zero cross-host peers).
+    pub(crate) all_local_groups: bool,
+    /// Whether this epoch's worker groups participate in a shared Expert Union.
+    pub(crate) expert_union: bool,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
     /// Epoch-scoped strong references to opened [`weights::Checkpoint`] handles so sequential
     /// loads inside one epoch share mmaps/FDs via the weak checkpoint table and drop them
@@ -281,9 +423,56 @@ pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().device_buffers.clone())
 }
 
+/// Returns the resident [`Process`]'s shared [`TurnstileHub`] bound to the calling thread's
+/// [`EpochContext`], if any.
+pub(crate) fn current_turnstile_hub() -> Option<Arc<TurnstileHub>> {
+    CURRENT_CONTEXT.with(|cell| cell.borrow().turnstiles.clone())
+}
+
+/// Returns the worker-coordination scope of the calling thread's active epoch, if any.
+pub(crate) fn current_epoch_worker_scope() -> Option<EpochWorkerScope> {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        ctx.epoch_key
+            .as_ref()
+            .map(|(_, _, engine)| EpochWorkerScope {
+                engine: *engine,
+                all_local_groups: ctx.all_local_groups,
+                expert_union: ctx.expert_union,
+            })
+    })
+}
+
 /// Returns the active [`CancelSignal`] bound to the calling thread's [`EpochContext`], if any.
 pub(crate) fn current_cancel() -> Option<Arc<CancelSignal>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().cancel.clone())
+}
+
+/// Publishes the calling epoch's serving scheduler inboxes into its owning [`Process`]'s
+/// [`ActiveEpochs`] table once admission opens (`epoch::promote`).
+pub(crate) fn publish_serving_schedulers(schedulers: &[Sender<crate::scheduler::Message>]) {
+    if schedulers.is_empty() {
+        return;
+    }
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        if let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) {
+            active.publish_schedulers(key, schedulers.to_vec());
+        }
+    });
+}
+
+/// Returns compatible live serving predecessor schedulers for the calling epoch from its owning
+/// [`Process`]'s [`ActiveEpochs`] table, ordered newest predecessor epoch first.
+pub(crate) fn compatible_predecessor_schedulers()
+-> Vec<(u64, Vec<Sender<crate::scheduler::Message>>)> {
+    CURRENT_CONTEXT.with(|cell| {
+        let ctx = cell.borrow();
+        let (Some(active), Some(key)) = (&ctx.active_epochs, &ctx.epoch_key) else {
+            return Vec::new();
+        };
+        active.compatible_predecessors(key)
+    })
 }
 
 /// Returns `true` when the calling thread executes under an owning [`DeviceRuntime`] managed by
@@ -625,10 +814,14 @@ impl Process {
         ) -> Result<Epoch>,
     {
         let device_buffers = Arc::new(DeviceBufferRegistry::new());
+        let active_epochs = Arc::new(ActiveEpochs::default());
+        let turnstiles = Arc::new(TurnstileHub::default());
         let _runtime_scope = {
             let mut ctx = EpochContext::current();
             ctx.runtime = Some(Arc::clone(&runtime));
             ctx.device_buffers = Some(Arc::clone(&device_buffers));
+            ctx.active_epochs = Some(Arc::clone(&active_epochs));
+            ctx.turnstiles = Some(Arc::clone(&turnstiles));
             ctx.enter()
         };
         let (events_tx, events_rx): (Sender<ProcessEvent>, Receiver<ProcessEvent>) =
@@ -679,6 +872,10 @@ impl Process {
             initial_launch.epoch,
             initial_engine,
         );
+        active_epochs.register(
+            initial_key.clone(),
+            PrefixCompatibility::of(&initial_launch.engine_config),
+        );
         let initial_scope = ops::SourceScope::new();
         let initial_epoch = match spawn_epoch(
             SpawnPayload::initial(initial_launch),
@@ -688,6 +885,7 @@ impl Process {
         ) {
             Ok(epoch) => epoch,
             Err(error) => {
+                active_epochs.remove(&initial_key);
                 let reason = format!("spawning initial epoch {initial_engine}: {error:#}");
                 send_from_host(
                     &mut control_writer,
@@ -832,6 +1030,10 @@ impl Process {
                             payload.launch.epoch,
                             target_engine,
                         );
+                        active_epochs.register(
+                            target_key.clone(),
+                            PrefixCompatibility::of(&payload.launch.engine_config),
+                        );
                         let scope = ops::SourceScope::new();
                         match spawn_epoch(
                             payload,
@@ -851,6 +1053,7 @@ impl Process {
                                 );
                             }
                             Err(error) => {
+                                active_epochs.remove(&target_key);
                                 send_from_host(
                                     &mut control_writer,
                                     from_host::Kind::EpochSpawned(EpochSpawned {
@@ -887,6 +1090,8 @@ impl Process {
                 ProcessEvent::EpochExited(done) => {
                     let key: EpochKey = (done.deployment, done.epoch, done.engine);
                     let removed = epochs.remove(&key);
+                    active_epochs.remove(&key);
+                    turnstiles.remove_epoch_groups(done.engine);
 
                     let health = runtime.health();
                     let is_sticky = done.sticky_fault || !health.is_healthy();
@@ -1095,6 +1300,9 @@ impl Process {
                 let mut ctx = EpochContext::current().with_checkpoint_scope();
                 ctx.source_scope = Some(source_scope);
                 ctx.runtime = Some(runtime);
+                ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
+                ctx.all_local_groups = launch.world.is_none();
+                ctx.expert_union = launch.engine_config.expert_union();
                 ctx.cancel = Some(Arc::clone(&epoch_cancel));
                 let thread = std::thread::Builder::new()
                     .name(format!("epoch-{engine}"))
@@ -2137,5 +2345,258 @@ mod tests {
         ));
         let result = host_thread.join().expect("join process");
         assert!(result.is_ok(), "expected clean session exit");
+    }
+
+    #[test]
+    fn active_epochs_discovers_compatible_predecessors_newest_first_and_cleans_up_on_exit() {
+        let rt = mock_runtime();
+        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
+        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
+        let host_conn = Connection::new(host_sock).expect("host Connection");
+
+        // Record the predecessor epoch numbers observed by each spawned epoch thread via
+        // Process-owned `ActiveEpochs` + `EpochContext` (zero process-global statics).
+        let observed = Arc::new(Mutex::new(HashMap::<u64, Vec<u64>>::new()));
+        let observed_bg = Arc::clone(&observed);
+
+        let mut launch1 = test_launch(1, 10);
+        launch1.deployment = "dep-a".to_owned();
+        launch1.engine_config.kv_cache.prefix_caching = true;
+
+        let rt_host = Arc::clone(&rt_dyn);
+        let host_thread = std::thread::spawn(move || {
+            Process::run_with_runtime(
+                rt_host,
+                launch1,
+                Some(host_conn),
+                false,
+                move |payload, runtime, source_scope, done_tx| {
+                    let (launch, _, _) = payload.into_parts();
+                    let deployment = launch.deployment.clone();
+                    let engine = launch.engine;
+                    let epoch = launch.epoch;
+                    let (tx, rx) = crossbeam_channel::unbounded();
+                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
+                    let mut ctx = EpochContext::current().with_checkpoint_scope();
+                    ctx.source_scope = Some(source_scope);
+                    ctx.runtime = Some(runtime);
+                    ctx.epoch_key = Some((deployment.clone(), epoch, engine));
+                    ctx.all_local_groups = launch.world.is_none();
+                    ctx.cancel = Some(Arc::clone(&cancel));
+                    let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+                    let observed_bg = Arc::clone(&observed_bg);
+                    let thread = std::thread::spawn(move || {
+                        let _guard = ctx.enter();
+                        let preds: Vec<u64> = compatible_predecessor_schedulers()
+                            .into_iter()
+                            .map(|(pred_epoch, _)| pred_epoch)
+                            .collect();
+                        lock(&observed_bg).insert(engine, preds);
+
+                        // Publish a serving scheduler inbox for this epoch (models `epoch::promote`).
+                        let (sched_tx, _sched_rx) = crossbeam_channel::unbounded();
+                        publish_serving_schedulers(&[sched_tx]);
+                        let _ = started_tx.send(());
+                        let _ = rx.recv();
+                        let _ = done_tx.send(EpochExit {
+                            deployment,
+                            engine,
+                            epoch,
+                            code: 0,
+                            reason: String::new(),
+                            sticky_fault: false,
+                            wedged_engine: None,
+                        });
+                    });
+                    let _ = started_rx.recv_timeout(Duration::from_secs(5));
+                    Ok(Epoch {
+                        inbox: tx,
+                        cancel,
+                        thread,
+                    })
+                },
+            )
+        });
+
+        let _hello: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("recv HostHello")
+            .expect("HostHello");
+
+        let spawn = |daemon: &mut Connection, req_id: u64, launch: &EngineArgs| {
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
+                        request_id: req_id,
+                        engine: launch.engine,
+                        inherited_count: 0,
+                        has_req_fd: false,
+                        has_proc_fd: false,
+                        launch: serde_json::to_vec(launch).expect("json"),
+                    })),
+                })
+                .expect("send SpawnEpoch");
+            let ack: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv ack")
+                .expect("ack");
+            assert!(matches!(
+                ack.kind,
+                Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. }))
+                    if error.is_empty()
+            ));
+        };
+
+        // Epoch 2 (compatible cross-layout TP2 vs TP1): sees Epoch 1 (epoch 10).
+        let mut launch2 = test_launch(2, 20);
+        launch2.deployment = "dep-a".to_owned();
+        launch2.engine_config.kv_cache.prefix_caching = true;
+        launch2.engine_config.parallel.tensor_parallel_size =
+            NonZeroUsize::new(2).expect("non-zero");
+        spawn(&mut daemon, 1, &launch2);
+
+        // Epoch 3 (compatible cross-layout): sees [20, 10] ordered newest predecessor first.
+        let mut launch3 = test_launch(3, 30);
+        launch3.deployment = "dep-a".to_owned();
+        launch3.engine_config.kv_cache.prefix_caching = true;
+        spawn(&mut daemon, 2, &launch3);
+
+        // Epoch 4 (incompatible KV dtype): must discover zero predecessors and must not be
+        // discovered by subsequent compatible epochs.
+        let mut launch4 = test_launch(4, 40);
+        launch4.deployment = "dep-a".to_owned();
+        launch4.engine_config.kv_cache.prefix_caching = true;
+        launch4.engine_config.kv_cache.dtype = Some(proto::request::PrefixCacheDtype::Float8E4m3Fn);
+        spawn(&mut daemon, 3, &launch4);
+
+        // Epoch 5 (prefix_caching disabled): must discover zero predecessors.
+        let mut launch5 = test_launch(5, 50);
+        launch5.deployment = "dep-a".to_owned();
+        launch5.engine_config.kv_cache.prefix_caching = false;
+        spawn(&mut daemon, 4, &launch5);
+
+        // Epoch 6 (different deployment): must discover zero predecessors.
+        let mut launch6 = test_launch(6, 60);
+        launch6.deployment = "dep-b".to_owned();
+        launch6.engine_config.kv_cache.prefix_caching = true;
+        spawn(&mut daemon, 5, &launch6);
+
+        // Retire Epoch 2 (`engine = 2, epoch = 20`) and verify it is removed from `ActiveEpochs`.
+        daemon
+            .deliver(&ToHost {
+                kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                    engine: 2,
+                    reason: "retire predecessor".to_owned(),
+                })),
+            })
+            .expect("stop epoch 2");
+        let ex2: FromHost = daemon
+            .recv(Duration::from_secs(5))
+            .expect("recv ex2")
+            .expect("ex2");
+        assert!(matches!(
+            ex2.kind,
+            Some(from_host::Kind::EpochExited(EpochExited {
+                engine: 2,
+                code: 0,
+                ..
+            }))
+        ));
+
+        // Epoch 7 (compatible with dep-a): must see [30, 10] — neither retired 20 nor
+        // incompatible 40/50/60.
+        let mut launch7 = test_launch(7, 70);
+        launch7.deployment = "dep-a".to_owned();
+        launch7.engine_config.kv_cache.prefix_caching = true;
+        spawn(&mut daemon, 6, &launch7);
+
+        let snap = lock(&observed).clone();
+        assert_eq!(snap.get(&1), Some(&vec![]));
+        assert_eq!(snap.get(&2), Some(&vec![10]));
+        assert_eq!(snap.get(&3), Some(&vec![20, 10]));
+        assert_eq!(snap.get(&4), Some(&vec![]));
+        assert_eq!(snap.get(&5), Some(&vec![]));
+        assert_eq!(snap.get(&6), Some(&vec![]));
+        assert_eq!(snap.get(&7), Some(&vec![30, 10]));
+
+        // Cleanly stop all remaining epochs.
+        for engine in [1_u64, 3, 4, 5, 6, 7] {
+            daemon
+                .deliver(&ToHost {
+                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
+                        engine,
+                        reason: "done".to_owned(),
+                    })),
+                })
+                .expect("stop remaining epoch");
+            let ex: FromHost = daemon
+                .recv(Duration::from_secs(5))
+                .expect("recv EpochExited")
+                .expect("EpochExited");
+            assert!(matches!(
+                ex.kind,
+                Some(from_host::Kind::EpochExited(EpochExited { code: 0, .. }))
+            ));
+        }
+
+        host_thread
+            .join()
+            .expect("join host")
+            .expect("clean process exit");
+    }
+
+    #[test]
+    fn active_epochs_merges_multi_dp_engines_of_same_predecessor_epoch() {
+        let active = ActiveEpochs::default();
+        let mut cfg = test_launch(1, 1).engine_config;
+        cfg.kv_cache.prefix_caching = true;
+        let compat = PrefixCompatibility::of(&cfg);
+
+        // Register 4 DP replicas belonging to predecessor `epoch = 1` (`engine = 1..=4`), plus
+        // 1 older compatible replica at `epoch = 0` (`engine = 99`), and 1 target at `epoch = 2`.
+        let mut rxs = Vec::new();
+        for engine in 1_u64..=4 {
+            let key = ("pd-dep".to_owned(), 1, engine);
+            active.register(key.clone(), compat.clone());
+            let (tx, rx) = crossbeam_channel::unbounded();
+            active.publish_schedulers(&key, vec![tx]);
+            rxs.push((engine, rx));
+        }
+        let older_key = ("pd-dep".to_owned(), 0, 99);
+        active.register(older_key.clone(), compat.clone());
+        let (older_tx, _older_rx) = crossbeam_channel::unbounded();
+        active.publish_schedulers(&older_key, vec![older_tx]);
+
+        let target_key = ("pd-dep".to_owned(), 2, 5);
+        active.register(target_key.clone(), compat);
+
+        let preds = active.compatible_predecessors(&target_key);
+        assert_eq!(preds.len(), 2, "must group by distinct pred_epoch");
+        assert_eq!(preds[0].0, 1, "newest predecessor epoch comes first");
+        assert_eq!(
+            preds[0].1.len(),
+            4,
+            "all 4 DP replicas of epoch 1 must be merged into one scheduler list"
+        );
+        assert_eq!(preds[1].0, 0);
+        assert_eq!(preds[1].1.len(), 1);
+
+        // Verify every merged sender reaches its distinct DP replica inbox in `engine` order.
+        for (sender, (_engine, rx)) in preds[0].1.iter().zip(&rxs) {
+            sender
+                .send(crate::scheduler::Message::Relist)
+                .expect("send to merged DP replica");
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(crate::scheduler::Message::Relist)
+            ));
+        }
+
+        // Removing one DP replica shrinks only that replica while retaining the remaining 3.
+        active.remove(&("pd-dep".to_owned(), 1, 2));
+        let preds_after = active.compatible_predecessors(&target_key);
+        assert_eq!(preds_after[0].0, 1);
+        assert_eq!(preds_after[0].1.len(), 3);
     }
 }

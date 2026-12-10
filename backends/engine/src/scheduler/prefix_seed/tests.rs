@@ -2193,3 +2193,139 @@ fn pin_shared_prefixes_skips_unshared_zero_hit_prompts_but_keeps_reused_leaves()
     assert_eq!(pinned2[0].blocks, 3);
     assert_eq!(pinned2[0].prompt_prefix, unique_prompts[4]);
 }
+
+/// Pure-CPU behavioral test of the `seed_from_predecessors` orchestrator:
+/// 1. Skips a newer compatible predecessor that yields zero pinned prefixes and falls through to
+///    the next compatible predecessor in newest-first order;
+/// 2. Fans out `Message::SeedSharedPrefixes` across all target schedulers, aggregates imported
+///    and committed block totals, sends `Message::UnpinSharedPrefixes` back to the pinned
+///    predecessor, and stops without querying older predecessors;
+/// 3. Guarantees RAII `Message::UnpinSharedPrefixes` cleanup even when a target scheduler
+///    disconnects before replying.
+#[test]
+fn seed_from_predecessors_skips_empty_newer_predecessor_seeds_targets_and_unpins_on_disconnect() {
+    let make_prefix = |owner: u64| PinnedSharedPrefix {
+        pred_session: 7,
+        pred_owner: OwnerId(owner),
+        pred_lend_root: [0x11; 32],
+        pred_numerics: Numerics(Key([0xAA; 32])),
+        block_size: 4,
+        contexts: vec![0],
+        overwritten: Vec::new(),
+        decls: Vec::new(),
+        prompt_prefix: vec![1, 2, 3, 4],
+        isolation_key: None,
+        adapter: 0,
+        blocks: 1,
+        tables: vec![(0, 0, 1)],
+    };
+
+    // Case 1: newer predecessor (epoch 5) returns empty, older predecessor (epoch 4) pins 1
+    // prefix, oldest predecessor (epoch 3) must NOT be queried once epoch 4 succeeds.
+    let (pred5_tx, pred5_rx) = unbounded::<Message>();
+    let (pred4_tx, pred4_rx) = unbounded::<Message>();
+    let (pred3_tx, pred3_rx) = unbounded::<Message>();
+    let (tgt0_tx, tgt0_rx) = unbounded::<Message>();
+    let (tgt1_tx, tgt1_rx) = unbounded::<Message>();
+
+    let pred4_unpinned = Arc::new(Mutex::new(Vec::<OwnerId>::new()));
+    let pred4_unpinned_bg = Arc::clone(&pred4_unpinned);
+    let pred3_queried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pred3_queried_bg = Arc::clone(&pred3_queried);
+
+    let prefix_for_4 = make_prefix(9001);
+    let summary = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Ok(Message::PinSharedPrefixes(reply)) = pred5_rx.recv() {
+                let _ = reply.send(Vec::new());
+            }
+        });
+        scope.spawn(move || {
+            while let Ok(msg) = pred4_rx.recv() {
+                match msg {
+                    Message::PinSharedPrefixes(reply) => {
+                        let _ = reply.send(vec![prefix_for_4.clone()]);
+                    }
+                    Message::UnpinSharedPrefixes(owners) => {
+                        lock(&pred4_unpinned_bg).extend(owners);
+                        break;
+                    }
+                    other => panic!(
+                        "unexpected pred4 message: {}",
+                        std::any::type_name_of_val(&other)
+                    ),
+                }
+            }
+        });
+        scope.spawn(move || {
+            if pred3_rx.recv().is_ok() {
+                pred3_queried_bg.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        for rx in [tgt0_rx, tgt1_rx] {
+            scope.spawn(move || {
+                if let Ok(Message::SeedSharedPrefixes(pinned, reply)) = rx.recv() {
+                    assert_eq!(pinned.len(), 1);
+                    let _ = reply.send(SeedSummary {
+                        prefixes: 1,
+                        imported_blocks: 3,
+                        committed_blocks: 3,
+                        elapsed_ms: 1,
+                    });
+                }
+            });
+        }
+
+        let predecessors = [
+            (5, vec![pred5_tx]),
+            (4, vec![pred4_tx]),
+            (3, vec![pred3_tx]),
+        ];
+        seed_from_predecessors("dep-a", 6, &predecessors, &[tgt0_tx, tgt1_tx])
+    });
+
+    assert_eq!(summary.prefixes, 2);
+    assert_eq!(summary.imported_blocks, 6);
+    assert_eq!(summary.committed_blocks, 6);
+    assert_eq!(*lock(&pred4_unpinned), vec![OwnerId(9001)]);
+    assert!(
+        !pred3_queried.load(std::sync::atomic::Ordering::Acquire),
+        "older predecessors must not be queried after a newer predecessor seeded prefixes"
+    );
+
+    // Case 2: target disconnects mid-seed without replying; RAII `UnpinGuard` must still return
+    // `Message::UnpinSharedPrefixes` to the predecessor so helper owners never leak.
+    let (pred_tx, pred_rx) = unbounded::<Message>();
+    let (dead_tgt_tx, dead_tgt_rx) = unbounded::<Message>();
+    drop(dead_tgt_rx);
+    let unpinned_on_err = Arc::new(Mutex::new(Vec::<OwnerId>::new()));
+    let unpinned_on_err_bg = Arc::clone(&unpinned_on_err);
+    let prefix_err = make_prefix(9002);
+
+    let err_summary = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Ok(msg) = pred_rx.recv() {
+                match msg {
+                    Message::PinSharedPrefixes(reply) => {
+                        let _ = reply.send(vec![prefix_err.clone()]);
+                    }
+                    Message::UnpinSharedPrefixes(owners) => {
+                        lock(&unpinned_on_err_bg).extend(owners);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let predecessors = [(6, vec![pred_tx])];
+        seed_from_predecessors("dep-a", 7, &predecessors, &[dead_tgt_tx])
+    });
+
+    assert_eq!(err_summary.prefixes, 0);
+    assert_eq!(err_summary.committed_blocks, 0);
+    assert_eq!(
+        *lock(&unpinned_on_err),
+        vec![OwnerId(9002)],
+        "RAII UnpinGuard must unpin predecessor owners even when target disconnects"
+    );
+}

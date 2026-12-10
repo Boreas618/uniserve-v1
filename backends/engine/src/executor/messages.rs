@@ -75,6 +75,11 @@ pub(crate) enum MainProcessRequest {
         pass: bool,
         /// The batch.
         batch: Box<ScheduleOutput>,
+        /// Host-independent cross-host GPU turnstile step-boundary marker (`true` when every
+        /// participating host must evaluate its own local sanitizer turnstile before launching
+        /// `sequence`).
+        #[serde(default)]
+        yield_step: bool,
     },
     /// Maps a completion of the buffer pool, with the request it responds, into
     /// the device block tables of the process's ranks of `group`, under
@@ -149,6 +154,19 @@ pub(crate) enum MainProcessRequest {
     /// [`MainProcessResponse::Operated`], or with [`MainProcessResponse::Error`] when the
     /// operation failed.
     Data { operation: DataOperation },
+    /// Drains all previously submitted GPU work on this peer's local workers before a cross-host
+    /// Expert Union (`TEP8`) GPU turnstile window (`Worker::control` with `quiesce: true`).
+    /// When `wait_peer_turn` is `true`, the peer's responder also waits event-driven for any
+    /// pending standalone/leader (`notify_upstream == true`) sanitizer turn on this host to
+    /// complete before replying.
+    QuiesceTurnstile {
+        #[serde(default)]
+        wait_peer_turn: bool,
+    },
+    /// Event-driven long-poll handled off the job order on the peer host; completes with an empty
+    /// [`MainProcessResponse::Result`] as soon as a sanitizer session on that peer host posts a
+    /// new GPU turnstile request (or exits cleanly when the peer link closes).
+    WatchTurnstile,
     /// Requests orderly worker shutdown.
     Close,
 }
@@ -156,11 +174,24 @@ pub(crate) enum MainProcessRequest {
 impl MainProcessRequest {
     /// Constructs a batch-submission request of the batch numbered
     /// `sequence`, which the process's ranks only number when `pass` is set.
+    #[cfg(test)]
     pub(crate) fn submit(sequence: u64, pass: bool, batch: ScheduleOutput) -> Self {
+        Self::submit_with_yield(sequence, pass, batch, false)
+    }
+
+    /// Constructs a batch-submission request with a host-independent cross-host GPU turnstile
+    /// yield marker `yield_step` scheduled right before `sequence`.
+    pub(crate) fn submit_with_yield(
+        sequence: u64,
+        pass: bool,
+        batch: ScheduleOutput,
+        yield_step: bool,
+    ) -> Self {
         Self::Submit {
             sequence,
             pass,
             batch: Box::new(batch),
+            yield_step,
         }
     }
 
@@ -1116,6 +1147,11 @@ mod link_tests {
             MainProcessRequest::session(&open, &opened),
             MainProcessRequest::submit(12, false, group_batch()),
             MainProcessRequest::submit(13, true, group_batch()),
+            MainProcessRequest::submit_with_yield(14, false, group_batch(), true),
+            MainProcessRequest::QuiesceTurnstile {
+                wait_peer_turn: true,
+            },
+            MainProcessRequest::WatchTurnstile,
             MainProcessRequest::map(
                 GroupId(2),
                 3,

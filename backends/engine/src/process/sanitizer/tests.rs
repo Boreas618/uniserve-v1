@@ -3036,6 +3036,7 @@ fn child_gate_blocks_post_reap_kill_and_orderly_shutdown_reaps_cleanly() {
             stderr: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             section: None,
             members: None,
+            turnstile: None,
         };
         (state, gate)
     };

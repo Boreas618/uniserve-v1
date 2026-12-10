@@ -156,6 +156,10 @@ impl Session {
                         .map(|full| project_forced_for_half(&self.plan.full, half_plan, full))
                 })
                 .collect();
+            let turnstile = self
+                .turnstile
+                .as_deref()
+                .map(|client| (client, self.step_timeout));
             let results = run_replay_suites_with_forced(
                 &mut self.ranks,
                 None,
@@ -165,6 +169,8 @@ impl Session {
                     phase,
                     verify_poison: false,
                 },
+                turnstile,
+                peers,
             )
             .map_err(|error| Failure::poisoned(format!("{error:#}")))?;
             for (rank_halves, (outputs, _)) in per_rank_halves.iter_mut().zip(results) {
@@ -376,6 +382,10 @@ impl Session {
         })?;
 
         let suite_began = Instant::now();
+        let turnstile = self
+            .turnstile
+            .as_deref()
+            .map(|client| (client, self.step_timeout));
         let forced_results = if rerun {
             Some(
                 run_replay_suites(
@@ -387,6 +397,8 @@ impl Session {
                         phase: "succeed_cross_epoch",
                         verify_poison: true,
                     },
+                    turnstile,
+                    peers,
                 )
                 .map_err(|error| {
                     Failure::poisoned(format!(
