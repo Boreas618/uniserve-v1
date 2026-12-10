@@ -159,11 +159,20 @@ pub enum Error {
     /// (`hlse_core::device::DeviceModel`, `crate::ledger`).
     #[error("device ledger refused {0}")]
     Ledger(#[from] crate::ledger::Refusal),
+
+    /// A storage accounting backend refused a reservation because it exceeds the device's quota.
+    #[error("storage quota refused: {0}")]
+    Quota(String),
 }
 
 impl Error {
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::InvalidArgument(message.into())
+    }
+
+    /// Whether this error indicates a device storage quota refusal from [`crate::private`].
+    pub fn is_quota(&self) -> bool {
+        matches!(self, Self::Quota(_))
     }
 
     /// Whether this error indicates GPU out-of-memory (either CUDA driver
@@ -219,6 +228,18 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "NVML reports no device storage for process 42 on cuda:3"
+        );
+    }
+
+    #[test]
+    fn quota_errors_preserve_detail_and_distinguish_from_driver_oom() {
+        let error = Error::Quota("private storage exceeds device limit".to_owned());
+
+        assert!(error.is_quota());
+        assert!(!error.is_out_of_memory());
+        assert_eq!(
+            error.to_string(),
+            "storage quota refused: private storage exceeds device limit"
         );
     }
 }

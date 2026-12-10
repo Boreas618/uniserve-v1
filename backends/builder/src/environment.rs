@@ -295,7 +295,13 @@ impl Environment {
             kind: None,
             message,
         };
-        let described = Child::new(&self.program, defaults.timeout, defaults.peak_memory.triton)
+        let memory = crate::child::memory_limit(
+            defaults.peak_memory.triton,
+            crate::child::available_memory(),
+            defaults.host_reserve,
+            1,
+        );
+        let described = Child::new(&self.program, defaults.timeout, memory)
             .args(["toolchain", "--json"])
             .stdout(Sink::Capture)
             .stderr(Sink::Capture)

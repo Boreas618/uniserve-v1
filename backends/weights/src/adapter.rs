@@ -531,7 +531,7 @@ pub(crate) fn fused(
     };
 
     let mut values = vec![0_f32; elements];
-    let threads = service::FORK_JOIN_THREADS.min(runs.len().max(1));
+    let threads = service::fork_join_threads().min(runs.len().max(1));
     let per_thread = elements.div_ceil(threads.max(1)).max(1);
     // Runs are given out in order until a worker holds its share, so each worker writes one
     // contiguous slice of the result. Wrapping each slice in a `Mutex` lets `service::fork_join`

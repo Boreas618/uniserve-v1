@@ -251,7 +251,7 @@ fn convert_layout(
 
     // Parallel across the leading matrix stacks via `service::fork_join` (nice 19): each worker
     // claims one disjoint chunk of whole matrices.
-    let workers = service::FORK_JOIN_THREADS.min(matrices).max(1);
+    let workers = service::fork_join_threads().min(matrices).max(1);
     let chunk_matrices = matrices.div_ceil(workers);
     let chunks: Vec<(&[u8], std::sync::Mutex<&mut [u8]>)> = out
         .chunks_mut(chunk_matrices * target_matrix)

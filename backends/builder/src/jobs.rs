@@ -45,7 +45,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use proto::config::{BuilderConfig, PeakMemory};
 use serde::{Deserialize, Serialize};
@@ -58,8 +58,9 @@ use crate::source::{File as SourceFile, Kind, OwnedConstant, OwnedSource, Source
 use crate::target::Target;
 use crate::{Error, Result};
 
-/// The reservation of one compile job of toolchain `kind` under `peak_memory`.
-const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
+/// The optional explicit memory reservation override of one compile job of toolchain `kind` under
+/// `peak_memory`.
+const fn peak(peak_memory: &PeakMemory, kind: Kind) -> Option<u64> {
     match kind {
         Kind::Triton => peak_memory.triton,
         Kind::CuteDsl => peak_memory.cute_dsl,
@@ -161,7 +162,9 @@ fn watch_slots_dir(slots: &Path) -> Option<OwnedFd> {
 }
 
 fn drain_nonblocking(fd: RawFd) {
-    let mut buf = [0_u8; 256];
+    // At least `sizeof(struct inotify_event) + NAME_MAX + 1` (272 bytes on Linux) so `read(2)` on
+    // an `inotify` descriptor never fails with `EINVAL` for any valid filename.
+    let mut buf = [0_u8; 512];
     loop {
         // SAFETY: `fd` is an open non-blocking descriptor; reads into stack buffer.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -638,7 +641,7 @@ impl Jobs {
                 let compiled = self.run(
                     (environment, toolchain),
                     request,
-                    per_job_jobs,
+                    (per_job_jobs, slot_budget),
                     &workspace,
                     &staged,
                     &misses,
@@ -662,7 +665,7 @@ impl Jobs {
                     return Err(error);
                 }
                 for miss in &new {
-                    self.provision(environment, request, miss)?;
+                    self.provision(environment, request, slot_budget, miss)?;
                 }
                 provisioned.extend(new);
             };
@@ -691,7 +694,7 @@ impl Jobs {
         &self,
         (environment, toolchain): (&Environment, &Toolchain),
         request: &Request,
-        per_job_jobs: usize,
+        (per_job_jobs, slot_budget): (usize, usize),
         workspace: &Path,
         output: &Path,
         misses: &Path,
@@ -752,7 +755,7 @@ impl Jobs {
             .compile(
                 workspace,
                 self.timeout,
-                peak(&self.peak_memory, request.source.kind()),
+                self.job_memory(request.source.kind(), slot_budget),
             )
             .env("XDG_CACHE_HOME", workspace.join(".cache"))
             .env("OMP_NUM_THREADS", &threads)
@@ -804,7 +807,13 @@ impl Jobs {
     /// # Errors
     ///
     /// [`Error::Job`] naming the pin and what the program said when it cannot provision them.
-    fn provision(&self, environment: &Environment, request: &Request, miss: &Miss) -> Result<()> {
+    fn provision(
+        &self,
+        environment: &Environment,
+        request: &Request,
+        slot_budget: usize,
+        miss: &Miss,
+    ) -> Result<()> {
         let finished = environment
             .provision(
                 &miss.pin,
@@ -812,7 +821,7 @@ impl Jobs {
                 &self.pins,
                 self.max_jobs,
                 self.timeout,
-                peak(&self.peak_memory, request.source.kind()),
+                self.job_memory(request.source.kind(), slot_budget),
             )
             .stdout(Sink::Null)
             .stderr(Sink::Capture)
@@ -834,6 +843,18 @@ impl Jobs {
         })
     }
 
+    /// Resolves the resident memory cap for one job of `kind` running within `slot_budget`
+    /// concurrent slots: honors an explicit `builder_config.peak_memory.<kind>` override or
+    /// derives the per-slot share from current host available memory.
+    fn job_memory(&self, kind: Kind, slot_budget: usize) -> u64 {
+        crate::child::memory_limit(
+            peak(&self.peak_memory, kind),
+            crate::child::available_memory(),
+            self.host_reserve,
+            slot_budget,
+        )
+    }
+
     /// Runs `body` while holding one of the host's job slots, taken once the host's memory holds
     /// one job of `kind` beside its reserve. When `/proc/meminfo` cannot be read, fails closed by
     /// serializing compilations to slot 0 (single-job mode) rather than assuming unbounded memory.
@@ -845,7 +866,7 @@ impl Jobs {
     ) -> Result<T> {
         let needed = self
             .host_reserve
-            .saturating_add(peak(&self.peak_memory, kind));
+            .saturating_add(peak(&self.peak_memory, kind).unwrap_or(0));
         with_slot(
             &self.slots,
             slot_budget.max(1),
@@ -1056,20 +1077,37 @@ fn with_slot<T>(
         let nfds = if inotify.is_some() { 2 } else { 1 };
         // Block indefinitely on intra-process + cross-process slot release events when waiting for
         // a compile slot; bound the wait by `memory_wait` only when blocked on external memory
-        // pressure where no compile slot release event may occur.
-        let timeout_ms: libc::c_int = if low_memory {
-            memory_wait.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int
-        } else {
-            -1
-        };
-        // SAFETY: `fds` has length `nfds` and holds live file descriptors.
-        let _ = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+        // pressure where no compile slot release event may occur. Retry `EINTR` in place so
+        // unrelated process signals (`SIGCHLD` from sibling children) never trigger spurious probes.
+        let wait_deadline = low_memory.then(|| Instant::now() + memory_wait);
+        loop {
+            let timeout_ms: libc::c_int = match wait_deadline {
+                Some(deadline) => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    rem.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int
+                }
+                None => -1,
+            };
+            // SAFETY: `fds` has length `nfds` and holds live file descriptors.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
     };
     drop((pipe_read, pipe_write, inotify));
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
-    // Release the OS `flock` BEFORE closing `write_sentinel` so woken cross-process waiters see
-    // the unlocked slot immediately upon receiving `IN_CLOSE_WRITE`.
+    // Explicitly unlock the open file description BEFORE closing `lock_file` and `write_sentinel`:
+    // `flock` locks survive `close(2)` while a concurrent sibling `fork()` child still holds a
+    // duplicated descriptor before `close_others`/`exec`, whereas `LOCK_UN` releases immediately
+    // so woken waiters never observe a stale lock, and closing `write_sentinel` afterwards emits
+    // `IN_CLOSE_WRITE` for cross-process watchers.
+    let _ = lock_file.unlock();
     drop(lock_file);
     drop(write_sentinel);
     wake.notify_all();
@@ -1199,27 +1237,30 @@ mod tests {
         // and no multi-waiter ping-pong storm).
         let observer = super::watch_slots_dir(dir.path()).expect("inotify watch");
 
-        for _ in 0..2 {
+        for id in 0..2 {
             let waiter_path = dir.path().to_path_buf();
             let waiter_wake = Arc::clone(&wake);
             let probes = Arc::clone(&waiter_probes);
             let tx = probed_tx.clone();
             waiters.push(std::thread::spawn(move || {
                 let began = Instant::now();
-                with_slot(
+                let mut mine = 0usize;
+                let elapsed = with_slot(
                     &waiter_path,
                     1,
                     1024,
                     &waiter_wake,
                     Duration::from_secs(5),
                     || {
+                        mine += 1;
                         probes.fetch_add(1, Ordering::SeqCst);
                         let _ = tx.try_send(());
                         Some(1024 * 1024)
                     },
                     || Ok(began.elapsed()),
                 )
-                .unwrap()
+                .unwrap();
+                (id, mine, elapsed)
             }));
         }
 
@@ -1248,8 +1289,10 @@ mod tests {
         release_tx.send(()).unwrap();
         holder.join().unwrap();
 
+        let mut per_waiter = Vec::new();
         for waiter in waiters {
-            let total = waiter.join().unwrap();
+            let (id, mine, total) = waiter.join().unwrap();
+            per_waiter.push((id, mine));
             let wake_delay = released_at.elapsed();
             assert!(
                 total < Duration::from_secs(1) && wake_delay < Duration::from_secs(1),
@@ -1260,7 +1303,7 @@ mod tests {
         // release: strictly bounded, never spinning.
         assert!(
             waiter_probes.load(Ordering::SeqCst) <= 6,
-            "excessive waiter probes indicate spinning: {}",
+            "excessive waiter probes indicate spinning: total={}, per_waiter={per_waiter:?}",
             waiter_probes.load(Ordering::SeqCst)
         );
         // Holder's `write_sentinel` close emitted `IN_CLOSE_WRITE` for cross-process watchers.
