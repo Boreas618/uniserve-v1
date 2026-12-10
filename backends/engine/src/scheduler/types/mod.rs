@@ -386,7 +386,7 @@ impl Budget {
             queued: tuning.max_queued_requests.map(NonZeroUsize::get),
             prefix_caching: tuning.prefix_caching,
             host_tier: tuning.host_tier,
-            copy_budget: tuning.copy_budget,
+            copy_budget: tuning.copy_budget.unwrap_or(0),
             state_blocks: crate::batch::cache::state_blocks(
                 u32::try_from(config.draft_tokens).unwrap_or(u32::MAX),
             ),

@@ -137,37 +137,10 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
         }
     }
 
-    /// Resolves a single key via [`Self::resolve_batch`], coalescing concurrent callers for the
-    /// same key into one `build` invocation.
-    pub(crate) fn resolve_one(&self, key: K, build: impl FnOnce() -> Result<V>) -> Result<Arc<V>> {
-        let mut batch = self.resolve_batch(&[key], |_| Ok(vec![build()?]))?;
-        Ok(batch.swap_remove(0))
-    }
-
     /// Number of entries currently stored (both ready and in-flight).
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         service::lock(&self.entries).len()
-    }
-
-    /// Drops excess completed (`Ready`) entries so the cache stays below `limit`, without
-    /// wiping every cached entry on a single overflow or disturbing in-flight computations.
-    pub(crate) fn evict_ready_to(&self, limit: usize) {
-        let mut map = service::lock(&self.entries);
-        if map.len() < limit {
-            return;
-        }
-        let target = limit.saturating_sub(1);
-        let drop_count = map.len().saturating_sub(target);
-        let ready_keys: Vec<K> = map
-            .iter()
-            .filter(|(_, entry)| matches!(entry, CacheEntry::Ready(_)))
-            .map(|(key, _)| key.clone())
-            .take(drop_count)
-            .collect();
-        for key in ready_keys {
-            map.remove(&key);
-        }
     }
 
     /// Resolves every key in `keys`, invoking `build` once for the subset neither cached nor
@@ -282,20 +255,6 @@ impl<K: Eq + Hash + Clone, V> StageCache<K, V> {
             .into_iter()
             .map(|entry| entry.context("missing staged module entry"))
             .collect()
-    }
-
-    /// Removes completed entries for `keys`, keeping host memory bounded when module images are
-    /// evicted from every device. Active in-flight slots are left untouched.
-    pub(crate) fn evict(&self, keys: &[K]) {
-        if keys.is_empty() {
-            return;
-        }
-        let mut map = service::lock(&self.entries);
-        for key in keys {
-            if matches!(map.get(key), Some(CacheEntry::Ready(_))) {
-                map.remove(key);
-            }
-        }
     }
 
     /// Removes completed entries for `keys` only when no caller holds an `Arc` handle to the
@@ -1557,14 +1516,19 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        // Second request hits Ready cache; evicting key('d') rebuilds only key('d').
+        // Second request hits Ready cache; once caller drops `keys[0]` handles, `evict_unused`
+        // drops only `keys[0]` and leaves held `keys[1]` cached.
         let second = cache
             .resolve_batch(&keys, |_| panic!("should hit cache"))
             .unwrap();
         assert!(Arc::ptr_eq(&first[0], &second[0]));
         assert!(Arc::ptr_eq(&first[1], &second[1]));
+        let keep_second = Arc::clone(&first[1]);
+        drop(first);
+        drop(second);
 
-        cache.evict(&[keys[0].clone()]);
+        let evicted = cache.evict_unused(&[keys[0].clone()]);
+        assert_eq!(evicted, vec![keys[0].clone()]);
         let third = cache
             .resolve_batch(&keys, |owned| {
                 assert_eq!(owned, std::slice::from_ref(&keys[0]));
@@ -1574,7 +1538,7 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(*third[0], 42);
-        assert!(Arc::ptr_eq(&first[1], &third[1]));
+        assert!(Arc::ptr_eq(&keep_second, &third[1]));
     }
 
     #[test]
@@ -1636,15 +1600,9 @@ mod tests {
         assert_eq!(cache.len(), 1);
         drop(keep_k1);
 
-        // `evict_ready_to` drops only excess ready entries instead of flushing the entire cache.
-        let _ = cache
-            .resolve_batch(&[k1.clone(), k2.clone(), k3.clone()], |owned| {
-                Ok((0..owned.len()).collect())
-            })
-            .unwrap();
-        assert_eq!(cache.len(), 3);
-        cache.evict_ready_to(3);
-        assert_eq!(cache.len(), 2);
+        let evicted = cache.evict_unused(std::slice::from_ref(&k1));
+        assert_eq!(evicted, vec![k1]);
+        assert_eq!(cache.len(), 0);
     }
 
     #[test]

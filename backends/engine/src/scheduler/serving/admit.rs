@@ -1344,7 +1344,14 @@ impl Scheduler {
     /// that the schedule it covered (the built-in `arrival`) decides from the next step. Every
     /// request's clock starts over under it.
     fn judge_starvation(&mut self, now: Instant) {
-        let timeout = self.policy.config.starvation_timeout;
+        let Some(timeout) = self
+            .policy
+            .config
+            .starvation_timeout
+            .filter(|duration| !duration.is_zero())
+        else {
+            return;
+        };
         let starved = self
             .requests
             .passed_over

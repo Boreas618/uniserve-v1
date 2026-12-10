@@ -21,6 +21,7 @@ impl Scheduler for Host {
             medium: Medium::Device,
             bytes: ARENA,
             pages: Vec::new(),
+            granularity: 2 << 20,
         }]
     }
 
@@ -117,6 +118,7 @@ impl Scheduler for Sized {
             // No page size stated: the arena's cell is one slab, so each size keeps a run of its
             // own span and the windows of the 28-slab page cross the two-slab runs.
             pages: Vec::new(),
+            granularity: 2 << 20,
         }]
     }
 
@@ -143,7 +145,7 @@ fn a_migration_that_empties_no_window_answers_within_its_fuel() {
         std::sync::Arc::new(registry::Unreachable),
     );
     objects.register_service::<dyn Scheduler>(
-        Box::new(Sized(SLABS * hlse::allocator::GRANULARITY)),
+        Box::new(Sized(SLABS * (2 * MIB))),
         registry::Access::Read,
     );
     let builtins = registry::tree_builtins().expect("the built-in packages build");

@@ -1441,7 +1441,7 @@ fn batch(number: u64) -> ScheduleOutput {
         kernels: 1,
         schedule: 1,
         revision: 0,
-        copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+        copy_budget: 0,
         shape: Shape::step("decode", engine::batch::StepMode::DECODE_GREEDY, 1, 1),
         requests: vec![proto::request::RequestId(number)],
         columns: Columns::default(),

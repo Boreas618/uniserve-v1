@@ -44,7 +44,10 @@ pub(in crate::scheduler) enum Listing {
 /// stores finish.
 pub(in crate::scheduler) struct DemoteUnheld {
     pub(super) reply: Sender<DemotedUnheld>,
-    pub(super) pending: HashSet<Key>,
+    /// Pending host-store keys awaited by this region's `DemoteUnheld`, mapped to the exact
+    /// `Contexts` block identity on this region to demote or reclaim once the shared host store
+    /// settles.
+    pub(super) pending: HashMap<Key, usize>,
     pub(super) blocks: u32,
     pub(super) bytes: u64,
     pub(super) by_class: Vec<u32>,
@@ -97,8 +100,9 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) pending_detaches: Vec<(Vec<u8>, Sender<()>)>,
     /// Active `Message::Demote` reply and pending store keys.
     pub(in crate::scheduler) demoting: Option<(Sender<u32>, HashSet<Key>, u32)>,
-    /// Active `Message::DemoteUnheld` offload state.
-    pub(in crate::scheduler) demoting_unheld: Option<DemoteUnheld>,
+    /// Active `Message::DemoteUnheld` offload state, keyed by device region number so concurrent
+    /// per-region demotions on multi-group schedulers never clobber one another.
+    pub(in crate::scheduler) demoting_unheld: HashMap<u8, DemoteUnheld>,
 }
 
 impl TierState {
@@ -124,7 +128,7 @@ impl TierState {
             load_copies: HashMap::new(),
             pending_detaches: Vec::new(),
             demoting: None,
-            demoting_unheld: None,
+            demoting_unheld: HashMap::new(),
         }
     }
 
@@ -234,12 +238,11 @@ impl Scheduler {
         relist
     }
 
-    /// Whether any eviction-retry queue is non-empty and therefore needs `held_keys` filtering.
+    /// Whether any pending eviction queue is non-empty and therefore needs `held_keys` filtering.
     fn has_evict_retries(&self) -> bool {
         !self.blocks.evicts.pending_evicts.is_empty()
             || !self.blocks.evicts.kept.is_empty()
-            || !self.blocks.evicts.aside.is_empty()
-            || !self.blocks.evicts.asked_idle.is_empty()
+            || self.pair.has_held_evicts()
     }
 
     /// Precomputes O(1) class-to-context and class-flag lookup tables for catalogue ingestion.
@@ -625,9 +628,8 @@ impl Scheduler {
     /// Finalizes a [`Listing::Shrunk`] reconciliation once every group has forgotten its unlisted
     /// blocks, dropping stale eviction retries and re-checking drain progress.
     fn finish_forget_shrunk(&mut self, all_held: &HashSet<Key, FastBuildHasher>) {
-        // Any key no longer held on any device group (for example, already evicted by a bound's
-        // `Request::Resize`) cannot be evicted again; drop stale retries so `self.aside` /
-        // `self.kept` never spin forever logging `kept` blocks.
+        // Any key no longer held on any device group (for example, already evicted by a
+        // declarative `SetTarget`) cannot be evicted again; drop stale pending evictions.
         if self.has_evict_retries() {
             let stale: HashSet<Key, FastBuildHasher> = self
                 .blocks
@@ -635,8 +637,6 @@ impl Scheduler {
                 .pending_evicts
                 .iter()
                 .chain(self.blocks.evicts.kept.iter())
-                .chain(self.blocks.evicts.aside.iter())
-                .chain(self.blocks.evicts.asked_idle.iter())
                 .copied()
                 .filter(|key| !all_held.contains(key) && !self.committing(key))
                 .collect();
@@ -646,26 +646,18 @@ impl Scheduler {
                     .pending_evicts
                     .retain(|key| !stale.contains(key));
                 self.blocks.evicts.kept.retain(|key| !stale.contains(key));
-                self.blocks.evicts.aside.retain(|key| !stale.contains(key));
-                self.blocks
-                    .evicts
-                    .asked_idle
-                    .retain(|key| !stale.contains(key));
             }
         }
         self.perform();
-        self.retry_drain_shrink(false);
         self.respond_to_drain();
     }
 
-    /// Whether the scheduler tracks any published or pending/kept/aside cached block keys that a
-    /// server-side shrink (`evict_past`) could have evicted without emitting `Completion::Evicted`.
+    /// Whether the scheduler tracks any published or pending cached block keys that a server-side
+    /// shrink (`SetTarget`) could have evicted without emitting `Completion::Evicted`.
     pub(in crate::scheduler) fn has_cached_evictables(&self) -> bool {
         self.blocks.catalogue.has_published()
             || !self.blocks.evicts.pending_evicts.is_empty()
             || !self.blocks.evicts.kept.is_empty()
-            || !self.blocks.evicts.aside.is_empty()
-            || !self.blocks.evicts.asked_idle.is_empty()
     }
 
     /// Asks the pool for its catalogue once a bound's shrink took the cached blocks past the

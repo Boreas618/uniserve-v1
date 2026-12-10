@@ -1182,7 +1182,14 @@ pub fn output_of(batch: &ScheduleOutput, end: Option<EndOfText>) -> BatchOutput 
     });
     BatchOutput {
         calls: calls.collect(),
-        timing: TimingCounters::default(),
+        timing: TimingCounters {
+            device_us: if token && !batch.requests.is_empty() {
+                1_000
+            } else {
+                0
+            },
+            ..TimingCounters::default()
+        },
         forward_stats: None,
     }
 }
@@ -1398,7 +1405,7 @@ mod tests {
             kernels: 0,
             schedule: 0,
             revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            copy_budget: 0,
             shape: Shape::step(
                 "prefill",
                 StepMode::PREFILL_OUTPUT,

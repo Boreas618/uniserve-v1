@@ -210,9 +210,16 @@ impl MainProcess {
     ) {
         self.requests
             .reap_closed_front_finished(now, self.launch.engine_config.worker.join_timeout);
-        if now >= self.telemetry.next_metrics {
+        if self.telemetry.next_metrics.is_some_and(|due| now >= due) {
             self.metrics();
-            self.telemetry.next_metrics = now + self.launch.engine_config.worker.report_period;
+            let period = self
+                .telemetry
+                .tuned
+                .as_ref()
+                .map_or(self.launch.engine_config.worker.report_period, |tuning| {
+                    tuning.report_period
+                });
+            self.telemetry.next_metrics = period.map(|period| now + period);
         }
         if self.engine.is_none() {
             return;

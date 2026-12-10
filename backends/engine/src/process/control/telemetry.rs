@@ -23,8 +23,8 @@ pub(in crate::process) struct Telemetry {
     pub(in crate::process) metrics: wire::Metrics,
     /// Each scheduler's last reported lifetime counts `(steps, batches, schedule_calls)`.
     pub(in crate::process) lifetime: Vec<[u64; 3]>,
-    /// Next wall-clock deadline to emit periodic process metrics.
-    pub(in crate::process) next_metrics: Instant,
+    /// Next wall-clock deadline to emit periodic process metrics (`None` when disabled).
+    pub(in crate::process) next_metrics: Option<Instant>,
     /// Last `Tuning` snapshot applied to the control thread (`MainProcess::retune`).
     pub(in crate::process) tuned: Option<Arc<Tuning>>,
     /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-scan rings.
@@ -34,15 +34,15 @@ pub(in crate::process) struct Telemetry {
 impl Telemetry {
     pub(in crate::process) fn new(
         store: Arc<crate::stats::Store>,
-        watchdog_timeout: Duration,
-        report_period: Duration,
+        watchdog_timeout: Option<Duration>,
+        report_period: Option<Duration>,
     ) -> Result<Self> {
         Ok(Self {
             store,
             watchdog: Watchdog::new(watchdog_timeout)?,
             metrics: wire::Metrics::default(),
             lifetime: Vec::new(),
-            next_metrics: Instant::now() + report_period,
+            next_metrics: report_period.map(|period| Instant::now() + period),
             tuned: None,
             span_pager: Arc::new(Mutex::new(service::span::Pager::new())),
         })
@@ -83,11 +83,13 @@ impl Telemetry {
     pub(in crate::process) fn deadline(
         &self,
         in_flight: &[Option<(Instant, Option<BatchId>)>],
-    ) -> Instant {
-        self.watchdog
-            .deadline(in_flight)
-            .unwrap_or(self.next_metrics)
-            .min(self.next_metrics)
+    ) -> Option<Instant> {
+        match (self.watchdog.deadline(in_flight), self.next_metrics) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Whether `tuning` is already the last snapshot applied on this control thread.
@@ -97,13 +99,16 @@ impl Telemetry {
             .is_some_and(|tuned| Arc::ptr_eq(tuned, tuning))
     }
 
-    /// Records `tuning` as applied and tightens the next metrics deadline if `report_period`
-    /// shrank.
+    /// Records `tuning` as applied and updates the next metrics deadline for `report_period`.
     pub(in crate::process) fn record_tuning(&mut self, tuning: Arc<Tuning>, now: Instant) {
         if let Err(error) = self.watchdog.set_bound(tuning.watchdog_timeout) {
             tracing::warn!(%error, "the watchdog keeps its bound");
         }
-        self.next_metrics = self.next_metrics.min(now + tuning.report_period);
+        self.next_metrics = tuning.report_period.map(|period| {
+            let candidate = now + period;
+            self.next_metrics
+                .map_or(candidate, |prev| prev.min(candidate))
+        });
         self.tuned = Some(tuning);
     }
 }

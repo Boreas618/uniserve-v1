@@ -750,7 +750,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     assert_eq!(
         ask_pair(
             &mut pair,
-            Request::Resize {
+            Request::SetTarget {
                 arena: u32::from(rw_num),
                 bytes: u64::from(SEGMENT_UNITS - 1) * UNIT_BYTES,
             }
@@ -762,7 +762,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     assert_eq!(
         ask_pair(
             &mut pair,
-            Request::Resize {
+            Request::SetTarget {
                 arena: u32::from(ro_num),
                 bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
             }
@@ -833,7 +833,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
     assert_eq!(
         ask_pair(
             &mut pair,
-            Request::Resize {
+            Request::SetTarget {
                 arena: u32::from(ro_num),
                 bytes: u64::from(SEGMENT_UNITS - 1) * UNIT_BYTES,
             }
@@ -1097,7 +1097,7 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
     // tail segments free for immediate `withdraw_from` at drain start.
     {
         let mut record = Vec::new();
-        storage::runtime::Request::Resize {
+        storage::runtime::Request::SetTarget {
             arena: u32::from(ro_num),
             bytes: u64::from(2 * SEGMENT_UNITS - 1) * UNIT_BYTES,
         }

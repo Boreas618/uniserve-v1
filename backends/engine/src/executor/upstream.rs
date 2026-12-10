@@ -547,7 +547,7 @@ mod tests {
             kernels: 0,
             schedule: 0,
             revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            copy_budget: 0,
             shape: Shape::decode(1, true),
             requests: Vec::new(),
             columns: Columns::default(),

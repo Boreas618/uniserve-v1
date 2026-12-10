@@ -50,8 +50,29 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::time::{Duration, Instant};
 
+use storage::queue::Lane;
 use storage::runtime::{self, Completion, GroupId, OwnerId, Page};
 use storage::{Interest, QueuePair, Signals};
+
+/// Priority lane on which `request` travels in the v4 dual-lane [`QueuePair`].
+///
+/// Maintenance requests (`List`, `Evict`, `SetTarget`) travel on [`Lane::Cold`] so bulk queues
+/// never head-of-line block latency-critical online step requests on [`Lane::Hot`].
+const fn lane_of(request: &runtime::Request) -> Lane {
+    match request {
+        runtime::Request::List
+        | runtime::Request::Evict { .. }
+        | runtime::Request::SetTarget { .. } => Lane::Cold,
+        _ => Lane::Hot,
+    }
+}
+
+const fn lane_index(lane: Lane) -> usize {
+    match lane {
+        Lane::Hot => 0,
+        Lane::Cold => 1,
+    }
+}
 
 use super::types::{Error, GrowItem, Relay, stamps_of, storage_error};
 use super::{Executor, LENGTH_WORD};
@@ -102,8 +123,9 @@ pub(super) struct ClassShape {
 /// The scheduler's end of its queue pair.
 pub(super) struct Pair {
     queue: QueuePair,
-    /// Requests waiting to be written, in order.
-    held: Vec<runtime::Request>,
+    /// Requests waiting to be written, partitioned by `[Lane::Hot, Lane::Cold]` so full cold
+    /// maintenance rings never head-of-line block hot step requests.
+    held: [Vec<runtime::Request>; 2],
     /// Requests passed to the executor for a stamp, by the number they wait under.
     stamping: BTreeMap<u64, Stamping>,
     /// FIFO index of `stamping` keys bucketed by `owner_of(&request)` so [`Pair::stamped`]
@@ -113,8 +135,9 @@ pub(super) struct Pair {
     /// before any `map`, after every message and at the end of every step ([`Pair::flush`]).
     pending_stamps: Vec<(GroupId, Vec<runtime::Request>)>,
     /// Every request written whose completion has not been read, by its number: the owner it
-    /// acts for, the request, and the bytes of the completion queue its response may take.
-    outstanding: HashMap<u64, (Option<OwnerId>, runtime::Request, usize)>,
+    /// acts for, the request, the bytes of its lane's completion queue its response may take, and
+    /// the lane it was submitted on.
+    outstanding: HashMap<u64, (Option<OwnerId>, runtime::Request, usize, Lane)>,
     /// Per outstanding `Grow` of more than one item, by its number, the owners of the items whose
     /// `Place` or `Shortage` was not read yet: the pool responds to each item on its own, and an
     /// owner whose item was answered waits for the `Grow` no more.
@@ -153,13 +176,13 @@ pub(super) struct Pair {
     given_up: Vec<GivenUp>,
     /// Every copy the executor was passed and whose `Finish` was not answered, by the number of
     /// the request its `Copy` responds to: the group whose workers carry it out, the owner whose
-    /// pages it fills (none for a store), and its bound, past which it is given up
+    /// pages it fills (none for a store), and its optional bound, past which it is given up
     /// ([`Pair::give_up_late_copies`]).
-    copies: HashMap<u64, (GroupId, Option<OwnerId>, Instant)>,
+    copies: HashMap<u64, (GroupId, Option<OwnerId>, Option<Instant>)>,
     /// The time the bounds of copies are read on, as the scheduler last stated it, and the
-    /// timeouts a copy's bound is set from: `prefetch_timeout_base`, and
+    /// optional timeouts a copy's bound is set from: `prefetch_timeout_base`, and
     /// `prefetch_timeout_per_ki_token` for every 1024 tokens it moves ([`Pair::set_bounds`]).
-    bounds: (Instant, Duration, Duration),
+    bounds: (Instant, Option<Duration>, Option<Duration>),
 }
 
 /// A written request that takes entries of `owner` away: the positions `[from, to)` of class
@@ -212,11 +235,6 @@ fn names(taken: Option<(u8, u32, u32)>, class: u8, at: u32) -> bool {
 /// no request for one the pool wrote of its own: `Upcall`, `Move`, `Freed`), and the completion.
 pub(super) type Response = (runtime::RequestId, Option<runtime::Request>, Completion);
 
-/// Maximum keys in one `Request::Evict` record: bounds each eviction's time on the shared
-/// buffer-pool thread to a sub-millisecond slice so a bulk flush interleaves with a sibling
-/// session's handoff requests rather than freezing the pool for tens of milliseconds.
-const MAX_EVICT_KEYS: usize = 128;
-
 impl Pair {
     /// The end `queue`, whose arenas are those of `arenas` (each with the group whose tables
     /// enter its pages) and whose context classes have the block shapes `classes`.
@@ -227,7 +245,7 @@ impl Pair {
     ) -> Self {
         Self {
             queue,
-            held: Vec::new(),
+            held: [Vec::new(), Vec::new()],
             stamping: BTreeMap::new(),
             stamping_by_owner: HashMap::new(),
             pending_stamps: Vec::new(),
@@ -244,20 +262,35 @@ impl Pair {
             filling: HashMap::new(),
             given_up: Vec::new(),
             copies: HashMap::new(),
-            bounds: (Instant::now(), Duration::ZERO, Duration::ZERO),
+            bounds: (Instant::now(), None, None),
         }
+    }
+
+    fn push_held(&mut self, request: runtime::Request) {
+        let lane = lane_index(lane_of(&request));
+        self.held[lane].push(request);
+    }
+
+    fn held_iter(&self) -> impl Iterator<Item = &runtime::Request> {
+        self.held[0].iter().chain(self.held[1].iter())
     }
 
     /// States the time copies' bounds are read on and the timeouts they are set from, before
     /// the completions of a step are read.
-    pub(super) fn set_bounds(&mut self, now: Instant, base: Duration, per_ki_token: Duration) {
+    pub(super) fn set_bounds(
+        &mut self,
+        now: Instant,
+        base: Option<Duration>,
+        per_ki_token: Option<Duration>,
+    ) {
         self.bounds = (now, base, per_ki_token);
     }
 
     /// The bound of a copy that moves `tokens` tokens, from the time last stated.
-    fn bound_of(&self, tokens: u32) -> Instant {
+    fn bound_of(&self, tokens: u32) -> Option<Instant> {
         let (now, base, per_ki_token) = self.bounds;
-        now + proto::config::SchedulerConfig::copy_timeout_for(base, per_ki_token, tokens)
+        proto::config::SchedulerConfig::copy_timeout_for(base, per_ki_token, tokens)
+            .map(|timeout| now + timeout)
     }
 
     /// The tokens a copy of `keys` of context class `class` moves (a block's positions each),
@@ -316,7 +349,7 @@ impl Pair {
         let late: Vec<(u64, GroupId, Option<OwnerId>)> = self
             .copies
             .iter()
-            .filter(|(_, (_, _, bound))| *bound <= now)
+            .filter(|(_, (_, _, bound))| bound.is_some_and(|due| due <= now))
             .map(|(&copy, &(group, owner, _))| (copy, group, owner))
             .collect();
         for &(copy, group, owner) in &late {
@@ -332,7 +365,10 @@ impl Pair {
 
     /// The earliest bound of a copy still carried out, for the loop's wake-up.
     pub(super) fn copy_due(&self) -> Option<Instant> {
-        self.copies.values().map(|(_, _, bound)| *bound).min()
+        self.copies
+            .values()
+            .filter_map(|(_, _, bound)| *bound)
+            .min()
     }
 
     /// Starts the doorbell relay forwarding queue-pair wakeups to the scheduler loop.
@@ -430,7 +466,7 @@ impl Pair {
     /// Whether an `Evict` waits to be written, behind releases or in order, or for its response.
     pub(super) fn evicting(&self) -> bool {
         let evict = |request: &runtime::Request| matches!(request, runtime::Request::Evict { .. });
-        self.held.iter().any(evict)
+        self.held_iter().any(evict)
             || self
                 .behind_stamps
                 .iter()
@@ -438,7 +474,42 @@ impl Pair {
             || self
                 .outstanding
                 .values()
-                .any(|(_, request, _)| evict(request))
+                .any(|(_, request, _, _)| evict(request))
+    }
+
+    /// Whether any unsent `Request::Evict` is still held locally (in the cold queue or waiting
+    /// behind pending stamps).
+    pub(super) fn has_held_evicts(&self) -> bool {
+        let evict = |request: &runtime::Request| matches!(request, runtime::Request::Evict { .. });
+        self.held[1].iter().any(evict)
+            || self
+                .behind_stamps
+                .iter()
+                .any(|(_, _, request)| evict(request))
+    }
+
+    /// Removes keys matching `cancel` from unsent `Request::Evict` records still held locally in
+    /// the cold queue or behind pending stamps, dropping records whose key list becomes empty.
+    ///
+    /// Called when a catalogue listing or commit re-learns live keys so a stale unsent `Evict`
+    /// queued before the listing cannot destroy a block `Serving` now considers live.
+    pub(super) fn cancel_held_evicts(&mut self, mut cancel: impl FnMut(&storage::Key) -> bool) {
+        self.held[1].retain_mut(|request| {
+            if let runtime::Request::Evict { keys } = request {
+                keys.retain(|key| !cancel(key));
+                !keys.is_empty()
+            } else {
+                true
+            }
+        });
+        self.behind_stamps.retain_mut(|(_, _, request)| {
+            if let runtime::Request::Evict { keys } = request {
+                keys.retain(|key| !cancel(key));
+                !keys.is_empty()
+            } else {
+                true
+            }
+        });
     }
 
     /// The groups with moves waiting for a step to start them.
@@ -488,9 +559,13 @@ impl Pair {
             .max(1)
     }
 
-    /// Whether requests wait for room in the submission queue, or behind other requests.
-    pub(super) fn holds(&self) -> bool {
-        !self.held.is_empty() || !self.behind_stamps.is_empty() || !self.behind_grows.is_empty()
+    /// Whether requests on `lane` wait for room in `lane`'s submission queue, or behind other
+    /// requests.
+    pub(super) fn holds_on(&self, lane: Lane) -> bool {
+        match lane {
+            Lane::Hot => !self.held[0].is_empty() || !self.behind_grows.is_empty(),
+            Lane::Cold => !self.held[1].is_empty() || !self.behind_stamps.is_empty(),
+        }
     }
 
     /// The group `owner` is attached to, while it is.
@@ -534,12 +609,12 @@ impl Pair {
             self.owners.remove(owner);
             self.unmapped.remove(owner);
         }
-        // An eviction or an arena's resize reaches the pool after the releases and detaches
-        // submitted before it (and in FIFO order behind any earlier queued eviction or resize):
-        // a block or a page they give up is not still held when it is taken.
+        // An eviction or an arena's declarative target reaches the pool after the releases and
+        // detaches submitted before it (and in FIFO order behind any earlier queued eviction or
+        // target): a block or a page they give up is not still held when it is taken.
         if matches!(
             request,
-            runtime::Request::Evict { .. } | runtime::Request::Resize { .. }
+            runtime::Request::Evict { .. } | runtime::Request::SetTarget { .. }
         ) && (!self.stamping.is_empty()
             || !self.behind_grows.is_empty()
             || !self.behind_stamps.is_empty())
@@ -566,18 +641,15 @@ impl Pair {
         self.enqueue(request, owner.zip(group), false);
     }
 
-    /// Submits `keys` for eviction in as few `Request::Evict` batches as the ring allows (each
-    /// response at most a quarter of a ring, matching [`Pair::submit_grows`]). Keeps each chunk
-    /// behind any pending stamps/grows via [`Pair::submit`].
+    /// Submits `keys` for eviction in as few `Request::Evict` batches as the cold ring allows
+    /// (each response at most a quarter of the cold ring, matching [`Pair::submit_grows`]).
+    /// Keeps each chunk behind any pending stamps/grows via [`Pair::submit`].
     pub(super) fn submit_evicts(&mut self, keys: Vec<storage::Key>) {
         if keys.is_empty() {
             return;
         }
-        let bound = self.ring() / 4;
-        // Reserve header + length-word + alignment headroom so both the submission record and
-        // `Completion::Evicted` stay comfortably within `bound`, while capping each batch at
-        // `MAX_EVICT_KEYS` so a bulk flush yields the buffer-pool thread between small slices.
-        let max_keys = (bound.saturating_sub(64) / KEY).clamp(1, MAX_EVICT_KEYS);
+        let bound = self.ring_on(Lane::Cold) / 4;
+        let max_keys = (bound.saturating_sub(64) / KEY).max(1);
         if keys.len() <= max_keys {
             self.submit(runtime::Request::Evict { keys });
             return;
@@ -684,7 +756,7 @@ impl Pair {
             self.enqueue_after_growth(request, owner, group, allow_stamp);
             return;
         }
-        self.held.push(request);
+        self.push_held(request);
     }
 
     /// Queues `request` of `owner` on `group`, which waits for none of the owner's growth: behind
@@ -718,7 +790,7 @@ impl Pair {
             self.hand(Some(owner), group, request);
             return;
         }
-        self.held.push(request);
+        self.push_held(request);
     }
 
     /// Whether a `Grow` naming `owner` is held or outstanding: written and the completion of
@@ -728,8 +800,8 @@ impl Pair {
             matches!(request, runtime::Request::Grow { items, .. }
                 if items.iter().any(|(of, _)| *of == owner))
         };
-        self.held.iter().any(grows)
-            || self.outstanding.iter().any(|(number, (_, request, _))| {
+        self.held[0].iter().any(grows)
+            || self.outstanding.iter().any(|(number, (_, request, _, _))| {
                 grows(request) && self.item_unanswered(*number, owner)
             })
     }
@@ -851,7 +923,7 @@ impl Pair {
                 if let Some(after) = stamps_of(&mut request) {
                     *after = stamps;
                 }
-                self.held.push(request);
+                self.push_held(request);
                 continue;
             };
             if let Some(queue) = self.stamping_by_owner.get_mut(&owner_key) {
@@ -864,15 +936,15 @@ impl Pair {
                 if let Some(after) = stamps_of(&mut waiting.request) {
                     after.extend(stamps);
                 }
-                self.held.push(waiting.request);
+                self.push_held(waiting.request);
                 if !waiting.following.is_empty() {
                     followed.push((key, waiting.owner, waiting.group, waiting.following));
                 }
             }
         }
         // Re-enqueue what waited behind each returned stamp, transferring any `behind_stamps`
-        // eviction or resize waiter onto new stamps or growth holds produced by `following`.
-        let grow_start = self.held.len();
+        // eviction or target waiter onto new stamps or growth holds produced by `following`.
+        let grow_start = self.held[0].len();
         for (key, owner, group, following) in followed {
             let owned = owner.map(|owner| (owner, group));
             let before_next = self.next_submission;
@@ -884,17 +956,17 @@ impl Pair {
         self.coalesce_held_grows(grow_start);
     }
 
-    /// Coalesces consecutive `Request::Grow` entries added to `self.held[from..]` that share the
+    /// Coalesces consecutive `Request::Grow` entries added to `self.held[0][from..]` that share the
     /// same `(group, stamp)` and disjoint owners into ring-sized batches (`ring / 4` response
     /// budget, matching [`Pair::submit_grows`]). Does not touch requests submitted directly before
     /// `from` (such as single-item `grow_alone` retries).
     fn coalesce_held_grows(&mut self, from: usize) {
-        if self.held.len().saturating_sub(from) < 2 {
+        if self.held[0].len().saturating_sub(from) < 2 {
             return;
         }
         let ring = self.ring();
         let bound = ring / 4;
-        let tail = self.held.split_off(from);
+        let tail = self.held[0].split_off(from);
         let mut active_sizes: Option<GrowBytes> = None;
 
         for request in tail {
@@ -905,7 +977,7 @@ impl Pair {
             } = request
             else {
                 active_sizes = None;
-                self.held.push(request);
+                self.held[0].push(request);
                 continue;
             };
             let Some(add_sizes) = items
@@ -915,7 +987,7 @@ impl Pair {
                 })
             else {
                 active_sizes = None;
-                self.held.push(runtime::Request::Grow {
+                self.held[0].push(runtime::Request::Grow {
                     group,
                     stamp,
                     items,
@@ -929,7 +1001,7 @@ impl Pair {
                     stamp: prev_stamp,
                     items: prev_items,
                 }),
-            ) = (active_sizes, self.held.last_mut())
+            ) = (active_sizes, self.held[0].last_mut())
                 && *prev_group == group
                 && *prev_stamp == stamp
                 && sizes.with(add_sizes).total(ring) <= bound
@@ -942,7 +1014,7 @@ impl Pair {
                 continue;
             }
             active_sizes = Some(add_sizes);
-            self.held.push(runtime::Request::Grow {
+            self.held[0].push(runtime::Request::Grow {
                 group,
                 stamp,
                 items,
@@ -991,7 +1063,8 @@ impl Pair {
         // executor's tables only after the completion it waited for was mapped there.
         self.release_behind_grows();
 
-        // An eviction whose releases ahead of it were all stamped is held behind them.
+        // An eviction or declarative target whose releases ahead of it were all stamped is held
+        // behind them on its lane.
         let stamping = &self.stamping;
         let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_stamps)
             .into_iter()
@@ -999,59 +1072,142 @@ impl Pair {
                 growing.is_empty() && waits.iter().all(|key| !stamping.contains_key(key))
             });
         self.behind_stamps = waiting;
-        self.held
-            .extend(ready.into_iter().map(|(.., request)| request));
+        for (.., request) in ready {
+            self.push_held(request);
+        }
 
-        let ring = self.queue.max_record() + LENGTH_WORD;
+        // Always flush `Lane::Hot` before `Lane::Cold` so a saturated cold maintenance ring never
+        // head-of-line blocks latency-critical online step traffic. When `Lane::Hot` hits ring or
+        // completion-budget backpressure, `Lane::Cold` holds `SetTarget`/`Evict` behind `held[Hot]`
+        // so maintenance operations never overtake unposted hot causal predecessors.
+        let hot_backpressured = self.post_lane(Lane::Hot, false)?;
+        self.post_lane(Lane::Cold, hot_backpressured)?;
+        Ok(())
+    }
+
+    /// Whether `request` on `Lane::Hot` reads a cache key named by an unanswered or queued
+    /// `Request::Evict` on `Lane::Cold` (`self.outstanding` or `self.held[Cold]`, never
+    /// `behind_stamps` which holds evicts submitted *after* earlier stamped hot requests). Because
+    /// the buffer pool serves `Lane::Hot` ahead of `Lane::Cold`, writing such a request onto
+    /// `HotSub` before that `Evict` settles would allow `Load`/`Pin`/`Clone` to overtake the
+    /// eviction on the wire.
+    fn conflicts_with_pending_evict(&self, request: &runtime::Request) -> bool {
+        let has_key = |target: &storage::Key| -> bool {
+            let in_evict = |req: &runtime::Request| match req {
+                runtime::Request::Evict { keys } => keys.contains(target),
+                _ => false,
+            };
+            self.outstanding
+                .values()
+                .any(|(_, req, _, _)| in_evict(req))
+                || self.held[1].iter().any(in_evict)
+        };
+        match request {
+            runtime::Request::Load { keys, .. } | runtime::Request::Pin { keys, .. } => {
+                keys.iter().any(has_key)
+            }
+            runtime::Request::Clone { key, .. } => has_key(key),
+            _ => false,
+        }
+    }
+
+    fn post_lane(&mut self, lane: Lane, hot_backpressured: bool) -> Result<bool, Error> {
+        let li = lane_index(lane);
+        if self.held[li].is_empty() {
+            return Ok(false);
+        }
+        let ring = self.ring_on(lane);
         let mut owed: usize = self
             .outstanding
             .values()
-            .map(|&(.., bytes)| bytes)
+            .filter(|&&(.., item_lane)| item_lane == lane)
+            .map(|&(_, _, bytes, _)| bytes)
             .fold(0, usize::saturating_add);
 
-        let mut requests = std::mem::take(&mut self.held).into_iter();
+        let has_pending_evicts = lane == Lane::Hot
+            && (self
+                .outstanding
+                .values()
+                .any(|(_, req, _, _)| matches!(req, runtime::Request::Evict { .. }))
+                || self.held[1]
+                    .iter()
+                    .any(|req| matches!(req, runtime::Request::Evict { .. })));
+
+        let mut requests = std::mem::take(&mut self.held[li]).into_iter();
         let mut record = Vec::new();
         let mut posted = Ok(());
-        // Once a request waits for room, those behind it wait too, but a reply: an `Reply` or a
-        // `Moved` owes nothing of the completion queue, and the pool may wait for it before it
-        // responds to the requests outstanding, so it never waits behind one.
+        // Once a request waits for room, those behind it on the same lane wait too, except a
+        // reply: a `Reply` or a `Moved` owes nothing of the completion queue, and the pool may
+        // wait for it before it responds to the requests outstanding, so it never waits behind
+        // one.
+        //
+        // When `Lane::Hot` hit ring or completion-budget backpressure (`hot_backpressured`),
+        // `SetTarget` and `Evict` on `Lane::Cold` wait behind `held[Hot]` so maintenance
+        // operations never overtake unposted causal hot-lane predecessors (`Lease`, stamped
+        // `Release`/`Detach`). Conversely, a hot `Load`/`Pin`/`Clone` targeting a key in an
+        // already-posted unanswered `Cold` `Evict` waits per-owner without setting
+        // `backpressured`, keeping the cross-lane ordering graph strictly acyclic.
         let mut waiting = false;
+        let mut backpressured = false;
+        let mut evict_blocked_owners: Vec<OwnerId> = Vec::new();
         for request in requests.by_ref() {
             let reply = matches!(
                 request,
                 runtime::Request::Reply { .. } | runtime::Request::Moved { .. }
             );
+            let owner = super::types::owner_of(&request);
+            if has_pending_evicts && !reply {
+                let owner_blocked = owner.is_some_and(|o| evict_blocked_owners.contains(&o));
+                if owner_blocked || self.conflicts_with_pending_evict(&request) {
+                    if let Some(o) = owner
+                        && !evict_blocked_owners.contains(&o)
+                    {
+                        evict_blocked_owners.push(o);
+                    }
+                    self.held[li].push(request);
+                    continue;
+                }
+            }
             let bytes = self.response_bytes(&request);
-            if !reply && (waiting || owed.saturating_add(bytes) > ring) {
-                self.held.push(request);
+            let blocked_by_hot = hot_backpressured
+                && lane == Lane::Cold
+                && matches!(
+                    request,
+                    runtime::Request::Evict { .. } | runtime::Request::SetTarget { .. }
+                );
+            if blocked_by_hot || (!reply && (waiting || owed.saturating_add(bytes) > ring)) {
+                self.held[li].push(request);
                 waiting = true;
+                if !blocked_by_hot {
+                    backpressured = true;
+                }
                 continue;
             }
             record.clear();
             let number = self.next_submission;
             request.encode(runtime::RequestId(number), &mut record);
-            match self.queue.submit(&record) {
+            match self.queue.submit_on(lane, &record) {
                 Ok(true) => {}
                 Ok(false) => {
-                    self.held.push(request);
+                    self.held[li].push(request);
+                    backpressured = true;
                     break;
                 }
                 Err(error) => {
-                    self.held.push(request);
+                    self.held[li].push(request);
                     posted = Err(storage_error(error));
                     break;
                 }
             }
             self.next_submission += 1;
-            // An `Reply` or a `Moved` replies to a token the pool holds (the question, the
-            // move): the Storage Server consumes it into the pool's input, and nothing responds
-            // to it, so it owes nothing of the completion queue.
+            // A `Reply` or a `Moved` replies to a token the pool holds (the question, the move):
+            // the Storage Server consumes it into the pool's input, and nothing responds to it, so
+            // it owes nothing of the completion queue.
             if reply {
                 continue;
             }
             owed = owed.saturating_add(bytes);
             // `Instance` acts for no owner.
-            let owner = super::types::owner_of(&request);
             if let (Some(owner), Some(positions)) = (owner, taken_away(&request)) {
                 self.given_up.push(GivenUp {
                     owner,
@@ -1065,10 +1221,11 @@ impl Pair {
                 let owners = items.iter().map(|(owner, _)| *owner).collect();
                 self.unanswered_items.insert(number, owners);
             }
-            self.outstanding.insert(number, (owner, request, bytes));
+            self.outstanding
+                .insert(number, (owner, request, bytes, lane));
         }
-        self.held.extend(requests);
-        posted
+        self.held[li].extend(requests);
+        posted.map(|()| backpressured)
     }
 
     /// Reads the next completion the scheduler applies, and passes it to the executor first when it
@@ -1090,8 +1247,9 @@ impl Pair {
         let mut record = Vec::new();
         while self
             .queue
-            .next_completion(&mut record)
+            .next_completion_prioritized(&mut record)
             .map_err(storage_error)?
+            .is_some()
         {
             let (id, completion) =
                 Completion::decode(&record).map_err(|error| Error::Storage(error.to_string()))?;
@@ -1116,7 +1274,14 @@ impl Pair {
                 // The machine still waits for the answer to its question; the pages the
                 // completion gave are its owner's, which the `Detach` took back.
                 if matches!(completion, Completion::Place { .. }) {
-                    return Ok(Some((id, Some(request), Completion::Shortage { owner })));
+                    return Ok(Some((
+                        id,
+                        Some(request),
+                        Completion::Shortage {
+                            owner,
+                            rollback_pages: Vec::new(),
+                        },
+                    )));
                 }
                 // A copy for an owner the `Detach` took back is given up: no batch of its group
                 // carries it out for a request that left, and the pool waits for its `Finish`.
@@ -1148,7 +1313,7 @@ impl Pair {
     ) -> Result<(Option<OwnerId>, runtime::Request), Error> {
         let item_owner = match completion {
             Completion::Place { owner, .. } => Some(*owner),
-            Completion::Shortage { owner } => *owner,
+            Completion::Shortage { owner, .. } => *owner,
             _ => None,
         };
         if let Some(owner) = item_owner
@@ -1157,7 +1322,7 @@ impl Pair {
             let item = self
                 .outstanding
                 .get(&id.0)
-                .and_then(|(_, request, _)| item_of(request, owner));
+                .and_then(|(_, request, _, _)| item_of(request, owner));
             if let Some(item) = item {
                 left.retain(|of| *of != owner);
                 if left.is_empty() {
@@ -1169,7 +1334,7 @@ impl Pair {
         }
 
         self.unanswered_items.remove(&id.0);
-        let (owner, request, _) = self.outstanding.remove(&id.0).ok_or_else(|| {
+        let (owner, request, _, _) = self.outstanding.remove(&id.0).ok_or_else(|| {
             Error::Storage(format!(
                 "a completion responds to request {}, which is not outstanding",
                 id.0
@@ -1349,6 +1514,9 @@ impl Pair {
                     self.give(executor, owner, id, request, completion);
                 }
             }
+            (_, Completion::Shortage { rollback_pages, .. }) if !rollback_pages.is_empty() => {
+                self.map_freed_pages(executor, rollback_pages);
+            }
             _ => {}
         }
     }
@@ -1379,8 +1547,7 @@ impl Pair {
                     .flat_map(|(_, waiting)| waiting.iter().map(|(req, _)| req)),
             )
             .chain(
-                self.held
-                    .iter()
+                self.held_iter()
                     .filter(|request| super::types::owner_of(request) == Some(owner)),
             );
         taken.extend(pending.filter_map(taken_away));
@@ -1394,7 +1561,7 @@ impl Pair {
             return;
         }
         let mut earliest: HashMap<OwnerId, u64> = HashMap::new();
-        for (&number, (owner, request, _)) in &self.outstanding {
+        for (&number, (owner, request, _, _)) in &self.outstanding {
             // A `Grow` acts for each of its items' owners, until their items are answered.
             let owners: Vec<OwnerId> = match request {
                 runtime::Request::Grow { items, .. } => items
@@ -1452,7 +1619,6 @@ impl Pair {
     /// `Move` for the step that starts it ([`Pair::start_moves`]). A `Fixed` changes no table a
     /// worker reads: only the scheduler's allocator applies it.
     fn unsolicited(&mut self, executor: &dyn Executor, completion: &Completion) {
-        let mut by_group: Vec<(GroupId, Completion)> = Vec::new();
         match completion {
             // A move waits for the step that starts it within the group's copy budget.
             Completion::Move { page, .. } => {
@@ -1461,31 +1627,39 @@ impl Pair {
                         .push_back((*group, page.bytes, completion.clone()));
                 }
             }
-            Completion::Freed { pages } => {
-                let mut split: Vec<(GroupId, Vec<Page>)> = Vec::new();
-                for page in pages {
-                    let Some(group) = self.arenas.get(&page.arena).copied() else {
-                        continue;
-                    };
-                    match split.iter_mut().find(|(known, _)| *known == group) {
-                        Some((_, pages)) => pages.push(*page),
-                        None => split.push((group, vec![*page])),
-                    }
-                }
-                by_group.extend(
-                    split
-                        .into_iter()
-                        .map(|(group, pages)| (group, Completion::Freed { pages })),
-                );
-            }
+            Completion::Freed { pages } => self.map_freed_pages(executor, pages),
             _ => {}
         }
-        if by_group.is_empty() {
+    }
+
+    /// Splits freed (or atomically rolled-back `Shortage`) pages by arena group and forwards each
+    /// group's slice to the executor's device tables.
+    fn map_freed_pages(&mut self, executor: &dyn Executor, pages: &[Page]) {
+        if pages.is_empty() {
+            return;
+        }
+        let mut split: Vec<(GroupId, Vec<Page>)> = Vec::new();
+        for page in pages {
+            let Some(group) = self.arenas.get(&page.arena).copied() else {
+                continue;
+            };
+            match split.iter_mut().find(|(known, _)| *known == group) {
+                Some((_, list)) => list.push(*page),
+                None => split.push((group, vec![*page])),
+            }
+        }
+        if split.is_empty() {
             return;
         }
         self.flush(executor);
-        for (group, completion) in by_group {
-            executor.map(group, NO_SLOT, runtime::RequestId(0), None, completion);
+        for (group, pages) in split {
+            executor.map(
+                group,
+                NO_SLOT,
+                runtime::RequestId(0),
+                None,
+                Completion::Freed { pages },
+            );
         }
     }
 
@@ -1525,7 +1699,7 @@ impl Pair {
                 closed.push(group);
             }
             let moved = started.get(&group).copied().unwrap_or(0);
-            let fits = moved == 0 || moved.saturating_add(bytes) <= budget;
+            let fits = budget == 0 || moved == 0 || moved.saturating_add(bytes) <= budget;
             if closed.contains(&group) || !fits {
                 if !closed.contains(&group) {
                     closed.push(group);
@@ -1551,7 +1725,7 @@ impl Pair {
     /// The most bytes the completion of `request` takes in the completion queue, with its number,
     /// variant and length word, padded, at most a whole ring.
     fn response_bytes(&self, request: &runtime::Request) -> usize {
-        let ring = self.ring();
+        let ring = self.ring_on(lane_of(request));
 
         let fields = match request {
             runtime::Request::Detach { .. }
@@ -1567,7 +1741,7 @@ impl Pair {
             runtime::Request::Finish { .. } => Some(LIST),
             runtime::Request::Attach { .. } => Some(4),
             // `Resized` states the arena's bytes.
-            runtime::Request::Resize { .. } => Some(8),
+            runtime::Request::SetTarget { .. } => Some(8),
             runtime::Request::Evict { keys } => Some(LIST + KEY.saturating_mul(keys.len())),
             // `Store` answers `Stored { keys }`, `Shortage`, `Refused`, or `Copy` whose source and
             // destination each hold at most `max_class_pages` pages per key with `encodings = None`.
@@ -1621,9 +1795,14 @@ impl Pair {
         self.classes.get(usize::from(class)).copied().flatten()
     }
 
-    /// The bytes of one ring, with its length word.
+    /// The bytes of one ring on `lane`, with its length word.
+    fn ring_on(&self, lane: Lane) -> usize {
+        self.queue.max_record_on(lane) + LENGTH_WORD
+    }
+
+    /// The bytes of the hot-lane ring, with its length word.
     fn ring(&self) -> usize {
-        self.queue.max_record() + LENGTH_WORD
+        self.ring_on(Lane::Hot)
     }
 
     /// The most a `Grow` item of `reaches` adds to its request's response: its `Place` record
@@ -1803,7 +1982,7 @@ mod tests {
             pages: 1,
             positions: Some(16),
         })];
-        let pair = Pair::new(engine, HashMap::new(), classes);
+        let pair = Pair::new(engine, HashMap::from([(0, GroupId(0))]), classes);
         // Drain any initial state; return engine-side Pair and pool-side QueuePair.
         let mut scratch = Vec::new();
         while pool.next_request(&mut scratch).unwrap() {}
@@ -1855,9 +2034,9 @@ mod tests {
         };
         pair.submit(detach.clone());
 
-        // Now submit `Evict` and `Resize(0)` — both must reach the pool AFTER `Detach`.
+        // Now submit `Evict` and `SetTarget(0)` — both must reach the pool AFTER `Detach`.
         pair.submit(runtime::Request::Evict { keys: vec![key] });
-        pair.submit(runtime::Request::Resize { arena: 0, bytes: 0 });
+        pair.submit(runtime::Request::SetTarget { arena: 0, bytes: 0 });
 
         // First stamp (`Release`) returns; `Detach` is now queued for its own stamp.
         let mut stamped_release = release;
@@ -1871,12 +2050,12 @@ mod tests {
         assert!(
             !written.iter().any(|request| matches!(
                 request,
-                runtime::Request::Evict { .. } | runtime::Request::Resize { .. }
+                runtime::Request::Evict { .. } | runtime::Request::SetTarget { .. }
             )),
-            "Evict/Resize jumped ahead of the owner's queued Detach: {written:?}"
+            "Evict/SetTarget jumped ahead of the owner's queued Detach: {written:?}"
         );
 
-        // Once `Detach` returns its stamp, `Detach` reaches the pool ahead of `Evict`/`Resize`.
+        // Once `Detach` returns its stamp, `Detach` reaches the pool ahead of `Evict`/`SetTarget`.
         let mut stamped_detach = detach;
         if let Some(after) = stamps_of(&mut stamped_detach) {
             after.push((group, 1));
@@ -1893,13 +2072,13 @@ mod tests {
             .position(|r| matches!(r, runtime::Request::Evict { .. }));
         let resize_pos = written_after
             .iter()
-            .position(|r| matches!(r, runtime::Request::Resize { .. }));
+            .position(|r| matches!(r, runtime::Request::SetTarget { .. }));
         assert!(
             matches!(
                 (detach_pos, evict_pos, resize_pos),
                 (Some(d), Some(e), Some(r)) if d < e && d < r
             ),
-            "expected Detach before Evict and Resize: {written_after:?}"
+            "expected Detach before Evict and SetTarget: {written_after:?}"
         );
     }
 
@@ -2037,12 +2216,14 @@ mod tests {
         assert!(matches!(written[2], runtime::Request::Grow { .. }));
     }
 
-    /// A bulk eviction splits into bounded chunks of at most `MAX_EVICT_KEYS` keys rather than
-    /// filling a quarter of the ring with one monolithic `Request::Evict`.
+    /// A bulk eviction splits into chunks sized purely from the cold ring's quarter-capacity
+    /// bound rather than a hardcoded key cap or a monolithic request that overflows the ring.
     #[test]
     fn bulk_evicts_split_into_bounded_slices() {
         let (mut pair, mut pool) = test_pair();
-        let keys: Vec<storage::Key> = (0..(MAX_EVICT_KEYS * 2 + 5))
+        let cap = ((pair.ring_on(Lane::Cold) / 4).saturating_sub(64) / KEY).max(1);
+        let total = cap * 2 + 5;
+        let keys: Vec<storage::Key> = (0..total)
             .map(|index| {
                 let mut bytes = [0u8; 32];
                 bytes[..8].copy_from_slice(&(index as u64).to_le_bytes());
@@ -2052,15 +2233,182 @@ mod tests {
         pair.submit_evicts(keys);
         pair.post().unwrap();
 
-        let written = drain_pool(&mut pool);
-        let lengths: Vec<usize> = written
-            .iter()
-            .map(|request| match request {
-                runtime::Request::Evict { keys } => keys.len(),
-                other => panic!("expected Request::Evict, got {other:?}"),
-            })
-            .collect();
-        assert_eq!(lengths, vec![MAX_EVICT_KEYS, MAX_EVICT_KEYS, 5]);
+        let mut lengths = Vec::new();
+        loop {
+            let written = drain_pool(&mut pool);
+            if written.is_empty() {
+                break;
+            }
+            for request in written {
+                match request {
+                    runtime::Request::Evict { keys } => lengths.push(keys.len()),
+                    other => panic!("expected Request::Evict, got {other:?}"),
+                }
+            }
+            pair.post().unwrap();
+        }
+        assert_eq!(lengths, vec![cap, cap, 5]);
+    }
+
+    /// Dual-lane v4 isolation: saturating the cold lane with background `List`/`Evict`/`SetTarget`
+    /// requests never blocks hot-lane `Attach`/`Grow` traffic, and hot-lane completions always
+    /// drain strictly ahead of cold-lane completions.
+    #[test]
+    fn dual_lane_isolates_hot_from_cold_and_prioritizes_hot_completions() {
+        let (mut pair, mut pool) = test_pair();
+        let group = GroupId(0);
+        let owner = OwnerId(7);
+
+        // Saturate the cold lane until its held queue retains unanswered cold work.
+        for _ in 0..8 {
+            pair.submit(runtime::Request::List);
+        }
+        pair.post().unwrap();
+        assert!(
+            pair.holds_on(storage::queue::Lane::Cold),
+            "saturated cold lane must hold excess List requests"
+        );
+        assert!(
+            !pair.holds_on(storage::queue::Lane::Hot),
+            "cold-lane saturation must not backpressure the hot lane"
+        );
+
+        // Hot-lane Attach + Grow must post immediately even while the cold lane is held.
+        pair.submit(runtime::Request::Attach { owner, group });
+        pair.submit_grows(group, 1, vec![(owner, vec![(0, 16)])]);
+        pair.post().unwrap();
+
+        let mut rec = Vec::new();
+        let mut hot_reqs = Vec::new();
+        while pool
+            .next_request_on(storage::queue::Lane::Hot, &mut rec)
+            .unwrap()
+        {
+            hot_reqs.push(runtime::Request::decode(&rec).unwrap());
+        }
+        assert_eq!(
+            hot_reqs.len(),
+            2,
+            "hot-lane Attach and Grow must post despite cold-lane saturation: {hot_reqs:?}"
+        );
+        assert!(matches!(hot_reqs[0].1, runtime::Request::Attach { .. }));
+        assert!(matches!(hot_reqs[1].1, runtime::Request::Grow { .. }));
+
+        // Enqueue a cold completion first, then a hot completion: `take()` must deliver Hot
+        // strictly before Cold.
+        let mut cold_id = None;
+        while pool
+            .next_request_on(storage::queue::Lane::Cold, &mut rec)
+            .unwrap()
+        {
+            let (id, _) = runtime::Request::decode(&rec).unwrap();
+            cold_id.get_or_insert(id);
+        }
+        let cold_id = cold_id.expect("at least one cold List posted");
+        let hot_id = hot_reqs[0].0;
+
+        rec.clear();
+        runtime::Completion::Listing { keys: Vec::new() }.encode(cold_id, &mut rec);
+        assert!(pool.complete_on(storage::queue::Lane::Cold, &rec).unwrap());
+        rec.clear();
+        runtime::Completion::Done.encode(hot_id, &mut rec);
+        assert!(pool.complete_on(storage::queue::Lane::Hot, &rec).unwrap());
+
+        #[derive(Default)]
+        struct NoopExec;
+        impl super::super::Executor for NoopExec {
+            fn submit(&self, _batch: super::super::ScheduleOutput) {}
+            fn map(
+                &self,
+                _group: GroupId,
+                _slot: u32,
+                _id: runtime::RequestId,
+                _request: Option<runtime::Request>,
+                _completion: runtime::Completion,
+            ) {
+            }
+            fn stamp(&self, _group: GroupId, _requests: Vec<runtime::Request>) {}
+        }
+        let exec = NoopExec;
+
+        let first = pair
+            .next_completion(&exec)
+            .unwrap()
+            .expect("hot completion arrives first");
+        assert_eq!(first.0, hot_id);
+        assert!(matches!(first.2, runtime::Completion::Done));
+        let second = pair
+            .next_completion(&exec)
+            .unwrap()
+            .expect("cold completion arrives second");
+        assert_eq!(second.0, cold_id);
+        assert!(matches!(second.2, runtime::Completion::Listing { .. }));
+    }
+
+    /// Atomic `Completion::Shortage { rollback_pages }` forwards `Completion::Freed` to the
+    /// executor inside `Pair::next_completion` so device page tables release rolled-back pages
+    /// without an extra completion record.
+    #[test]
+    fn shortage_with_rollback_pages_maps_atomic_freed_to_executor() {
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<runtime::Completion>>);
+        impl super::super::Executor for Capture {
+            fn submit(&self, _batch: super::super::ScheduleOutput) {}
+            fn map(
+                &self,
+                _group: GroupId,
+                _slot: u32,
+                _id: runtime::RequestId,
+                _request: Option<runtime::Request>,
+                completion: runtime::Completion,
+            ) {
+                self.0.lock().unwrap().push(completion);
+            }
+            fn stamp(&self, _group: GroupId, _requests: Vec<runtime::Request>) {}
+        }
+
+        let (mut pair, mut pool) = test_pair();
+        let group = GroupId(0);
+        let owner = OwnerId(9);
+        let rolled = runtime::Page {
+            arena: 0,
+            offset: 4096,
+            bytes: 4096,
+        };
+        pair.submit(runtime::Request::Attach { owner, group });
+        pair.submit_grows(group, 1, vec![(owner, vec![(0, 16)])]);
+        pair.post().unwrap();
+
+        let mut rec = Vec::new();
+        let mut grow_id = None;
+        while pool.next_request(&mut rec).unwrap() {
+            let (id, req) = runtime::Request::decode(&rec).unwrap();
+            if matches!(req, runtime::Request::Grow { .. }) {
+                grow_id = Some(id);
+            }
+        }
+        let grow_id = grow_id.expect("Grow posted");
+        rec.clear();
+        runtime::Completion::Shortage {
+            owner: Some(owner),
+            rollback_pages: vec![rolled],
+        }
+        .encode(grow_id, &mut rec);
+        assert!(pool.complete(&rec).unwrap());
+
+        let exec = Capture::default();
+        let (id, _req, _completion) = pair
+            .next_completion(&exec)
+            .unwrap()
+            .expect("Shortage received");
+        assert_eq!(id, grow_id);
+        let mapped = exec.0.lock().unwrap();
+        assert_eq!(
+            mapped.as_slice(),
+            &[runtime::Completion::Freed {
+                pages: vec![rolled],
+            }]
+        );
     }
 
     #[test]
@@ -2252,5 +2600,119 @@ mod tests {
             .wait(seen, None, Some(Instant::now()))
             .expect("deadline wait succeeds");
         assert_eq!(timeout_outcome, WaitOutcome::TimedOut);
+    }
+
+    #[test]
+    fn cold_set_target_and_evict_wait_behind_held_hot_requests_under_backpressure() {
+        // Use a small ring (128 bytes) so hot submissions saturate `HotSub` while leaving `ColdSub`
+        // completely empty, testing cross-lane causal ordering under hot backpressure.
+        let mut pool = QueuePair::create(128, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let classes = vec![Some(ClassShape {
+            pages: 1,
+            positions: Some(16),
+        })];
+        let mut pair = Pair::new(engine, HashMap::from([(0, GroupId(0))]), classes);
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+
+        // Fill `HotSub` with `Attach` requests until `held[Hot]` retains a causal predecessor
+        // (`Request::Lease`), while keeping `stamping` / `behind_stamps` empty so the barrier
+        // under test is strictly `post_lane(Lane::Cold)`'s hot-backpressure hold.
+        for owner in 1..=8 {
+            pair.submit(runtime::Request::Attach {
+                owner: OwnerId(owner),
+                group: GroupId(0),
+            });
+        }
+        pair.submit(runtime::Request::Lease { arena: 0 });
+        pair.post().unwrap();
+        assert!(
+            pair.holds_on(Lane::Hot),
+            "HotSub backpressure must leave Lease held on Lane::Hot"
+        );
+
+        // Submit `SetTarget` and `Evict` onto `Lane::Cold`: neither may enter `ColdSub` while
+        // `held[Hot]` still contains unposted causal predecessors.
+        pair.submit(runtime::Request::SetTarget {
+            arena: 0,
+            bytes: 4096,
+        });
+        pair.submit(runtime::Request::Evict {
+            keys: vec![storage::Key([7u8; 32])],
+        });
+        pair.post().unwrap();
+
+        let mut cold_rec = Vec::new();
+        assert!(
+            !pool.next_request_on(Lane::Cold, &mut cold_rec).unwrap(),
+            "Cold SetTarget/Evict must not overtake unposted held[Hot] predecessors"
+        );
+        assert!(pair.holds_on(Lane::Cold));
+
+        struct NoopExecutor;
+        impl Executor for NoopExecutor {
+            fn submit(&self, _: crate::batch::ScheduleOutput) {}
+            fn map(
+                &self,
+                _: GroupId,
+                _: u32,
+                _: runtime::RequestId,
+                _: Option<runtime::Request>,
+                _: Completion,
+            ) {
+            }
+            fn stamp(&self, _: GroupId, _: Vec<runtime::Request>) {}
+        }
+
+        // Drain `HotSub` and complete the outstanding hot requests so `held[Hot]` flushes `Lease`
+        // first, then `SetTarget` and `Evict` are released onto `ColdSub`.
+        let mut hot_seen = Vec::new();
+        let mut cold_seen = Vec::new();
+        let executor = NoopExecutor;
+        for _ in 0..8 {
+            let mut rec = Vec::new();
+            while pool.next_request_on(Lane::Hot, &mut rec).unwrap() {
+                let (id, req) = runtime::Request::decode(&rec).unwrap();
+                hot_seen.push(req);
+                let mut comp = Vec::new();
+                runtime::Completion::Done.encode(id, &mut comp);
+                assert!(pool.complete_on(Lane::Hot, &comp).unwrap());
+            }
+            while pair.next_completion(&executor).unwrap().is_some() {}
+            pair.post().unwrap();
+            while pool.next_request_on(Lane::Hot, &mut rec).unwrap() {
+                let (id, req) = runtime::Request::decode(&rec).unwrap();
+                hot_seen.push(req);
+                let mut comp = Vec::new();
+                runtime::Completion::Done.encode(id, &mut comp);
+                assert!(pool.complete_on(Lane::Hot, &comp).unwrap());
+            }
+            while pool.next_request_on(Lane::Cold, &mut rec).unwrap() {
+                let (_, req) = runtime::Request::decode(&rec).unwrap();
+                cold_seen.push(req);
+            }
+            if !pair.holds_on(Lane::Hot) && !pair.holds_on(Lane::Cold) {
+                break;
+            }
+        }
+
+        assert!(
+            !pair.holds_on(Lane::Hot) && !pair.holds_on(Lane::Cold),
+            "both hot and cold lanes must drain once hot backpressure clears"
+        );
+        assert!(
+            hot_seen
+                .iter()
+                .any(|req| matches!(req, runtime::Request::Lease { arena: 0 })),
+            "Lease must flush on Lane::Hot: {hot_seen:?}"
+        );
+        assert_eq!(
+            cold_seen.len(),
+            2,
+            "cold requests must flush after hot drains"
+        );
+        assert!(matches!(cold_seen[0], runtime::Request::SetTarget { .. }));
+        assert!(matches!(cold_seen[1], runtime::Request::Evict { .. }));
     }
 }

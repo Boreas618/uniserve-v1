@@ -79,9 +79,9 @@ use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, OwnerId};
 
+use super::super::Scheduler;
 use super::super::catalogue::FastBuildHasher;
 use super::super::types::{Bounded, TailState};
-use super::super::{Owed, Scheduler};
 
 /// A bound the scheduler waits for its region to reach.
 pub(in crate::scheduler) struct Bound {
@@ -130,14 +130,84 @@ pub(in crate::scheduler) struct Bound {
 }
 
 impl Scheduler {
-    /// `Message::InspectTail`: inspects occupancy past `units` on `region`, classifying the
-    /// authoritative unheld tail keys reported by the buffer pool into per-class counts so
-    /// switch-time reclaim sizes temporary host registration strictly to the tail.
+    /// Authoritative unheld published block candidates on `region` when `units == 0` or
+    /// `past_unowned > 0`: partitions unheld blocks belonging to context classes whose
+    /// cache-owning arena matches `region` into directly-reclaimable superseded checkpoints /
+    /// sub-block tails and live full blocks not yet resident in the host tier, in LRU order.
+    pub(in crate::scheduler) fn region_unheld_tail_candidates(
+        &self,
+        region: u8,
+        units: u32,
+        past_unowned: Option<usize>,
+    ) -> (Vec<usize>, Vec<(usize, Key, u8)>) {
+        let arena = u32::from(region);
+        if units > 0 {
+            let past = past_unowned.unwrap_or_else(|| {
+                let bytes = u64::from(units).saturating_mul(self.part(arena));
+                let running = self.running_owners();
+                self.allocator.past_unowned_in(arena, bytes, running.keys())
+            });
+            if past == 0 {
+                return (Vec::new(), Vec::new());
+            }
+        }
+        let mut eligible: Vec<(usize, u8)> = Vec::new();
+        for (group_idx, group) in self.groups.iter().enumerate() {
+            for &class in &self.arenas.contexts {
+                if group
+                    .regions(class)
+                    .last()
+                    .is_some_and(|&r| self.arena(r) == arena)
+                {
+                    eligible.push((group_idx, class));
+                }
+            }
+        }
+        if eligible.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let contexts = self.serving.contexts();
+        let mut reclaims = Vec::new();
+        let mut live = Vec::new();
+        let mut seen: HashSet<Key, FastBuildHasher> = HashSet::default();
+        for (group_idx, class) in eligible {
+            for (cat_block, key) in self.blocks.catalogue.unheld_lru_entries(class) {
+                let digest = hlse_core::key::Key(key.0);
+                let Some(group_block) = contexts
+                    .shared_entry(group_idx, &digest)
+                    .and_then(|shared| shared.id)
+                else {
+                    continue;
+                };
+                if self
+                    .handoff
+                    .adopted_holders
+                    .effective_holder_count(contexts, group_idx, &key)
+                    != 0
+                    || !seen.insert(key)
+                {
+                    continue;
+                }
+                if self.blocks.catalogue.is_superseded(cat_block)
+                    || self.blocks.catalogue.is_tail(cat_block)
+                {
+                    reclaims.push(group_block);
+                } else if !contexts.has_tier_block(&digest) {
+                    live.push((group_block, key, class));
+                }
+            }
+        }
+        (reclaims, live)
+    }
+
+    /// `Message::InspectTail`: inspects occupancy past `units` on `region` using the scheduler's
+    /// own allocator and published block catalogue, classifying unheld full blocks not yet in the
+    /// host tier into per-class counts.
     pub(in crate::scheduler) fn inspect_tail(
         &self,
         region: u8,
         units: u32,
-        unheld_keys: &[Key],
         reply: Sender<TailState>,
     ) {
         let arena = u32::from(region);
@@ -202,47 +272,17 @@ impl Scheduler {
             resident_by_class.pop();
         }
 
-        // Classify only the authoritative `unheld_keys` reported by the buffer pool via O(1)
-        // `Contexts` lookups instead of scanning the entire resident catalogue.
+        // Classify unheld live full blocks on `region` not yet stored in the host tier using the
+        // scheduler's own catalogue LRU order.
+        let (_, live_unheld) =
+            self.region_unheld_tail_candidates(region, units, Some(past_unowned));
         let mut tail_by_class: Vec<u32> = Vec::new();
-        if !unheld_keys.is_empty() {
-            let mut seen_tail: HashSet<Key, FastBuildHasher> =
-                HashSet::with_capacity_and_hasher(unheld_keys.len(), FastBuildHasher);
-            for &key in unheld_keys {
-                if !seen_tail.insert(key) {
-                    continue;
-                }
-                let digest = hlse_core::key::Key(key.0);
-                if contexts.has_tier_block(&digest) {
-                    continue;
-                }
-                for group in 0..self.groups.len() {
-                    let Some(shared) = contexts.shared_entry(group, &digest) else {
-                        continue;
-                    };
-                    let Some(block) = shared.id else {
-                        continue;
-                    };
-                    let Some(&class) = self.arenas.contexts.get(shared.ctx) else {
-                        continue;
-                    };
-                    if !self.blocks.catalogue.is_superseded(block)
-                        && !self.blocks.catalogue.is_tail(block)
-                        && self
-                            .handoff
-                            .adopted_holders
-                            .effective_holder_count(contexts, group, &key)
-                            == 0
-                    {
-                        let idx = usize::from(class);
-                        if tail_by_class.len() <= idx {
-                            tail_by_class.resize(idx + 1, 0);
-                        }
-                        tail_by_class[idx] = tail_by_class[idx].saturating_add(1);
-                        break;
-                    }
-                }
+        for (_, _, class) in live_unheld {
+            let idx = usize::from(class);
+            if tail_by_class.len() <= idx {
+                tail_by_class.resize(idx + 1, 0);
             }
+            tail_by_class[idx] = tail_by_class[idx].saturating_add(1);
         }
         let import_bytes: u64 = self
             .handoff
@@ -279,7 +319,7 @@ impl Scheduler {
         &mut self,
         region: u8,
         units: u32,
-        deadline: Instant,
+        deadline: Option<Instant>,
         yields: bool,
         reply: Sender<Bounded>,
     ) {
@@ -342,7 +382,7 @@ impl Scheduler {
         &mut self,
         arena: u32,
         bytes: u64,
-        deadline: Instant,
+        deadline: Option<Instant>,
         yields: bool,
         reply: Sender<Bounded>,
     ) {
@@ -357,7 +397,7 @@ impl Scheduler {
         self.arenas.bounds.push(Bound {
             arena,
             bytes,
-            deadline: Some(deadline),
+            deadline,
             reply: Some(reply),
             freed: true,
             last_resize_reach_units: u64::MAX,
@@ -670,7 +710,7 @@ impl Scheduler {
                 bound.freed = false;
                 bound.last_resize_reach_units = reach_units;
             }
-            self.submit_resize(arena, bytes, Owed::Bound { evicts: cached });
+            self.submit_target(arena, bytes, None);
             index += 1;
         }
     }
@@ -1409,7 +1449,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             false,
             reply_tx,
         ));
@@ -1450,7 +1490,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             true,
             reply_tx2,
         ));
@@ -1498,7 +1538,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             false,
             bound_tx,
         ));
@@ -1514,7 +1554,7 @@ mod tests {
             for (id, req) in batch {
                 match req {
                     PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
-                    PoolRequest::Resize { arena: 0, .. } => {
+                    PoolRequest::SetTarget { arena: 0, .. } => {
                         push_completion(&mut pool, id, Completion::Resized { bytes: 2 * PAGE });
                     }
                     PoolRequest::List => {
@@ -1573,19 +1613,26 @@ mod tests {
         assert!(
             !after_unhold
                 .iter()
-                .any(|(_, req)| matches!(req, PoolRequest::Resize { .. })),
+                .any(|(_, req)| matches!(req, PoolRequest::SetTarget { .. })),
             "Request::Resize must wait until pre-resize host Store completes: {after_unhold:?}"
         );
 
         // Simulate host-tier `Shortage` on `Store`: bound MUST still proceed to `Request::Resize`
         // and settle `Bounded::Reached(1)` without deadlocking.
-        push_completion(&mut pool, store_id, Completion::Shortage { owner: None });
+        push_completion(
+            &mut pool,
+            store_id,
+            Completion::Shortage {
+                owner: None,
+                rollback_pages: Vec::new(),
+            },
+        );
         sched.step();
         let after_shortage = drain_requests(&mut pool);
         let resize_id = after_shortage
             .iter()
             .find_map(|(id, req)| match req {
-                PoolRequest::Resize {
+                PoolRequest::SetTarget {
                     arena: 0,
                     bytes: PAGE,
                 } => Some(*id),
@@ -1754,7 +1801,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             false,
             bound_tx,
         ));
@@ -1767,7 +1814,7 @@ mod tests {
             for (id, req) in batch {
                 match req {
                     PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
-                    PoolRequest::Resize { arena: 0, .. } => {
+                    PoolRequest::SetTarget { arena: 0, .. } => {
                         push_completion(&mut pool, id, Completion::Resized { bytes: 4 * part });
                     }
                     PoolRequest::List => {
@@ -1792,7 +1839,7 @@ mod tests {
         assert!(
             !intra_reqs
                 .iter()
-                .any(|(_, req)| matches!(req, PoolRequest::Resize { .. } | PoolRequest::List)),
+                .any(|(_, req)| matches!(req, PoolRequest::SetTarget { .. } | PoolRequest::List)),
             "intra-segment Freed must not spam Resize/List while reach_units is unchanged: {intra_reqs:?}"
         );
 
@@ -1812,7 +1859,7 @@ mod tests {
             .find_map(|(id, req)| {
                 matches!(
                     req,
-                    PoolRequest::Resize {
+                    PoolRequest::SetTarget {
                         arena: 0,
                         bytes
                     } if *bytes == part
@@ -1974,7 +2021,7 @@ mod tests {
         sched.apply(Message::Bound(
             0,
             1,
-            Instant::now() + Duration::from_secs(30),
+            Some(Instant::now() + Duration::from_secs(30)),
             false,
             bound_tx,
         ));
@@ -1987,7 +2034,7 @@ mod tests {
             for (id, req) in batch {
                 match req {
                     PoolRequest::Lease { .. } => push_completion(&mut pool, id, Completion::Done),
-                    PoolRequest::Resize { arena: 0, .. } => {
+                    PoolRequest::SetTarget { arena: 0, .. } => {
                         push_completion(&mut pool, id, Completion::Resized { bytes: 4 * part });
                     }
                     PoolRequest::List => {
@@ -2011,7 +2058,7 @@ mod tests {
         let resizes: Vec<(PoolRequestId, u64)> = drain_requests(&mut pool)
             .into_iter()
             .filter_map(|(id, req)| match req {
-                PoolRequest::Resize { arena: 0, bytes } => Some((id, bytes)),
+                PoolRequest::SetTarget { arena: 0, bytes } => Some((id, bytes)),
                 _ => None,
             })
             .collect();

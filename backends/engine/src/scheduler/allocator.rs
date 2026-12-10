@@ -16,9 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use allocators::slab::Slabs;
-use hlse::allocator::{
-    Arena, Demand, FETCH_MAX_PAGES, Fit, GRANULARITY, Location, Medium, Move, Page, Room, Vacancy,
-};
+use hlse::allocator::{Arena, Demand, Fit, Location, Medium, Move, Page, Room, Vacancy};
 use hlse::objects::Scheduler;
 use hlse::request::{Request as View, RequestId as ViewId};
 use proto::request::RequestId;
@@ -227,6 +225,10 @@ struct AllocatorScheduler {
     records: Records,
 }
 
+/// Host-bounded streaming batch size for custom WebAssembly `allocator::held` queries and
+/// per-call fuel scaling.
+const HELD_BATCH_PAGES: usize = 512;
+
 impl Scheduler for AllocatorScheduler {
     fn options(&self) -> Vec<u8> {
         self.records.options()
@@ -265,7 +267,7 @@ impl Scheduler for AllocatorScheduler {
         let pages: Vec<Page> = places
             .held
             .range((arena, from)..=(arena, u64::MAX))
-            .take(FETCH_MAX_PAGES)
+            .take(HELD_BATCH_PAGES)
             .map(|(&(arena, offset), &bytes)| Page {
                 arena,
                 offset,
@@ -333,7 +335,8 @@ impl CustomWasm {
             };
             if counted {
                 let reach = bytes.max(indexed.unwrap_or(0));
-                items = items.saturating_add(reach.div_ceil(GRANULARITY));
+                let granule = arena.granularity.max(1);
+                items = items.saturating_add(reach.div_ceil(granule));
             }
         }
         items
@@ -351,8 +354,7 @@ impl CustomWasm {
         lock(&self.host.0).fetched.clear();
         self.called = true;
         let total = (items as u64).saturating_add(self.arena_items(named, every));
-        // Scale custom WASM fuel linearly with the protocol's `FETCH_MAX_PAGES` batch size.
-        let budgets = total.div_ceil(FETCH_MAX_PAGES as u64).max(1);
+        let budgets = total.div_ceil(HELD_BATCH_PAGES as u64).max(1);
         self.registry.set_fuel(self.fuel.saturating_mul(budgets));
         let output = self.registry.lease(INTERFACE, KEY, method, &input);
         self.registry.set_fuel(self.fuel);
@@ -1812,6 +1814,7 @@ pub(super) fn arenas(layout: &runtime::Open, opened: &runtime::Opened) -> Vec<Ar
                 medium,
                 bytes: u64::from(units).saturating_mul(region.part_bytes),
                 pages: arena_pages(layout, position),
+                granularity: region.part_bytes,
             })
         })
         .collect()
@@ -1882,6 +1885,7 @@ mod tests {
             medium: Medium::Device,
             bytes,
             pages: Vec::new(),
+            granularity: 2 * MIB,
         };
 
         Allocator::new(
@@ -2331,6 +2335,7 @@ mod tests {
             medium: Medium::Device,
             bytes,
             pages: Vec::new(),
+            granularity: 2 * MIB,
         };
 
         Allocator::new(
@@ -2437,6 +2442,7 @@ mod tests {
             medium: Medium::Device,
             bytes: 4 * PAGE,
             pages: Vec::new(),
+            granularity: 2 * MIB,
         };
         let mut deployed = Allocator::new(
             Some(module),
@@ -2627,12 +2633,14 @@ mod tests {
             medium: Medium::Device,
             bytes: 4 * PAGE,
             pages: vec![(PAGE, PAGE)],
+            granularity: PAGE,
         };
         let rw_arena = Arena {
             index: RW,
             medium: Medium::Device,
             bytes: 4 * PAGE,
             pages: vec![(PAGE, PAGE)],
+            granularity: PAGE,
         };
         let mut allocator = Allocator::new_partitioned(
             None,
@@ -2712,6 +2720,7 @@ mod tests {
             medium: Medium::Device,
             bytes: 4 * PAGE,
             pages: vec![(PAGE, PAGE)],
+            granularity: PAGE,
         };
         let mut allocator = Allocator::new(
             None,
@@ -2805,6 +2814,7 @@ mod tests {
             medium: Medium::Device,
             bytes: 32 * MIB,
             pages: vec![(SMALL, SMALL), (LARGE, LARGE)],
+            granularity: 2 * MIB,
         };
         let mut allocator = Allocator::new(
             None,
@@ -2885,12 +2895,14 @@ mod tests {
                 medium: Medium::Device,
                 bytes: 32 * MIB,
                 pages: vec![(SMALL, SMALL), (LARGE, LARGE)],
+                granularity: 2 * MIB,
             },
             Arena {
                 index: RO,
                 medium: Medium::Device,
                 bytes: 64 * MIB,
                 pages: vec![(SMALL, SMALL), (LARGE, LARGE)],
+                granularity: 2 * MIB,
             },
         ];
         let mut allocator = Allocator::new(

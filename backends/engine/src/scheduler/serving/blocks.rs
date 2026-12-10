@@ -1167,19 +1167,14 @@ impl Scheduler {
     }
 
     /// Submits any `Output::Lend`s deferred during a same-layout dual-arena drain once pending
-    /// `kv_rw -> kv_ro` publish promotions finish or [`DRAIN_PROMOTION_FLUSH_CAP`] elapses.
+    /// `kv_rw -> kv_ro` publish promotions finish.
     pub(in crate::scheduler) fn flush_deferred_lends(&mut self) {
-        let now = self.clock.now();
-        let ready = match self.lifecycle.draining.as_ref() {
-            Some(drain) if !drain.deferred_lends.is_empty() => {
-                !self.has_pending_dual_promotions()
-                    || drain.deferred_lends_since.is_some_and(|since| {
-                        now.saturating_duration_since(since)
-                            >= super::super::DRAIN_PROMOTION_FLUSH_CAP
-                    })
-            }
-            _ => false,
-        };
+        let ready = self
+            .lifecycle
+            .draining
+            .as_ref()
+            .is_some_and(|drain| !drain.deferred_lends.is_empty())
+            && !self.has_pending_dual_promotions();
         if !ready {
             return;
         }
@@ -1187,7 +1182,6 @@ impl Scheduler {
             return;
         };
         let deferred = std::mem::take(&mut drain.deferred_lends);
-        drain.deferred_lends_since = None;
         for lend in deferred {
             self.submit_lend(lend);
         }
@@ -1199,9 +1193,9 @@ impl Scheduler {
     /// a drain's lend marks the request's last step on this engine.
     pub(super) fn lend(&mut self, lend: hlse_core::serving::Lend) {
         // On a same-layout dual-arena lending drain (`!drain.shrink`), defer submitting
-        // `Request::Lend` briefly while pending `kv_rw -> kv_ro` publish promotions complete
-        // (bounded by `DRAIN_PROMOTION_FLUSH_CAP`) so newly committed GDN checkpoints and KV
-        // blocks land in shared `kv_ro` before the successor runs `Request::Take`.
+        // `Request::Lend` strictly until pending `kv_rw -> kv_ro` publish promotions settle so
+        // newly committed GDN checkpoints and KV blocks land in shared `kv_ro` before the
+        // successor runs `Request::Take`.
         if lend.drains()
             && self
                 .lifecycle
@@ -1210,17 +1204,10 @@ impl Scheduler {
                 .is_some_and(|drain| drain.lend && !drain.shrink)
             && self.has_pending_dual_promotions()
         {
-            let now = self.clock.now();
-            let should_defer = self.lifecycle.draining.as_mut().is_some_and(|drain| {
-                let since = *drain.deferred_lends_since.get_or_insert(now);
-                now.saturating_duration_since(since) < super::super::DRAIN_PROMOTION_FLUSH_CAP
-            });
-            if should_defer {
-                if let Some(drain) = self.lifecycle.draining.as_mut() {
-                    drain.deferred_lends.push(lend);
-                }
-                return;
+            if let Some(drain) = self.lifecycle.draining.as_mut() {
+                drain.deferred_lends.push(lend);
             }
+            return;
         }
         self.submit_lend(lend);
     }
@@ -1256,7 +1243,9 @@ impl Scheduler {
         // A drain's lend has the KV cache's lease, as a P/D lend has: the continuation imports
         // once the replica that serves next has room for its pages, which that replica's arena
         // grows into only as this epoch gives its memory back.
-        let lease = u64::try_from(self.policy.config.lease.as_nanos()).unwrap_or(u64::MAX);
+        let lease = self.policy.config.lease.map_or(u64::MAX, |duration| {
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+        });
         self.pair.submit(runtime::Request::Lend {
             owner,
             lease,
@@ -1512,18 +1501,20 @@ impl Scheduler {
             return;
         }
         let now = self.clock.now();
-        let lease = self.policy.config.lease;
-        let mut expired: Vec<(u64, OwnerId)> = self
-            .handoff
-            .importing
-            .iter()
-            .filter_map(|(&owner, pending)| {
-                let req_id = pending.token.request();
-                (!self.serving.is_import_submitted(req_id)
-                    && now.saturating_duration_since(pending.began) >= lease)
-                    .then_some((req_id, owner))
-            })
-            .collect();
+        let mut expired: Vec<(u64, OwnerId)> = if let Some(lease) = self.policy.config.lease {
+            self.handoff
+                .importing
+                .iter()
+                .filter_map(|(&owner, pending)| {
+                    let req_id = pending.token.request();
+                    (!self.serving.is_import_submitted(req_id)
+                        && now.saturating_duration_since(pending.began) >= lease)
+                        .then_some((req_id, owner))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         expired.sort_unstable_by_key(|&(req_id, _)| req_id);
         let expired_any = !expired.is_empty();
         for (req_id, owner) in expired {
@@ -1794,7 +1785,9 @@ impl Scheduler {
             joined.held += 1;
         }
 
-        let lease = u64::try_from(self.policy.config.lease.as_nanos()).unwrap_or(u64::MAX);
+        let lease = self.policy.config.lease.map_or(u64::MAX, |duration| {
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+        });
         self.pair.submit(runtime::Request::Lend {
             owner: from,
             lease,

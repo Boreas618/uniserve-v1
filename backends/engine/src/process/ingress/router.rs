@@ -645,7 +645,16 @@ impl RouterCore {
     }
 
     /// Whether the request of waiter number `waiter` has waited with room past `bound` at `now`.
-    fn starved_at(&self, waiter: u64, bound: std::time::Duration, room: bool, now: u64) -> bool {
+    fn starved_at(
+        &self,
+        waiter: u64,
+        bound: Option<std::time::Duration>,
+        room: bool,
+        now: u64,
+    ) -> bool {
+        let Some(bound) = bound else {
+            return false;
+        };
         let bound = u64::try_from(bound.as_nanos()).unwrap_or(u64::MAX);
         let mut waits = lock(&self.waits);
         waits.retain(|&waiting, wait| waiting == waiter || now.saturating_sub(wait.asked) <= bound);
@@ -1076,7 +1085,7 @@ mod tests {
         let mut excess = request(2, 16);
         excess.priority = -2;
 
-        config.scheduler.starvation_timeout = std::time::Duration::from_secs(3600);
+        config.scheduler.starvation_timeout = Some(std::time::Duration::from_secs(3600));
         let routed = router.route(&config, packages, &request(1, 40), &loaded, Some(1));
         assert_eq!(routed, Some((0, 0)), "the deployment's schedule routes");
         assert_eq!(router.take_refusals(), 0);
@@ -1091,7 +1100,7 @@ mod tests {
         assert_eq!(router.take_refusals(), 2);
 
         // Past the bound, the built-in schedule routes the request, and the requests after it.
-        config.scheduler.starvation_timeout = std::time::Duration::ZERO;
+        config.scheduler.starvation_timeout = Some(std::time::Duration::ZERO);
         let starved = router.route(&config, packages, &excess, &loaded, Some(2));
         assert_eq!(starved, Some((1, 1)), "the built-in schedule routes");
         assert_eq!(router.take_refusals(), 1);
@@ -1119,7 +1128,7 @@ mod tests {
     fn a_schedule_that_starves_a_request_gives_way_to_the_one_it_covered() {
         let mut router = Router::default();
         let mut config = testkit::serving::launch().engine_config;
-        config.scheduler.starvation_timeout = std::time::Duration::from_millis(200);
+        config.scheduler.starvation_timeout = Some(std::time::Duration::from_millis(200));
         let deployment = starvation();
         let packages = (&config.builtins, Some(&deployment));
 
@@ -1163,7 +1172,7 @@ mod tests {
     fn a_request_without_room_is_not_starved() {
         let mut router = Router::default();
         let mut config = testkit::serving::launch().engine_config;
-        config.scheduler.starvation_timeout = std::time::Duration::from_millis(100);
+        config.scheduler.starvation_timeout = Some(std::time::Duration::from_millis(100));
         let deployment = starvation();
         let packages = (&config.builtins, Some(&deployment));
         let full = [Slot {
@@ -1210,7 +1219,7 @@ mod tests {
     fn a_slot_whose_free_positions_hold_less_than_the_prompt_has_no_room() {
         let mut router = Router::default();
         let mut config = testkit::serving::launch().engine_config;
-        config.scheduler.starvation_timeout = std::time::Duration::from_millis(100);
+        config.scheduler.starvation_timeout = Some(std::time::Duration::from_millis(100));
         let deployment = starvation();
         let packages = (&config.builtins, Some(&deployment));
         // One free page's positions, and a prompt of four pages.
@@ -1241,7 +1250,7 @@ mod tests {
     fn each_waiting_request_is_held_to_the_bound_by_its_own_wait() {
         let mut router = Router::default();
         let mut config = testkit::serving::launch().engine_config;
-        config.scheduler.starvation_timeout = std::time::Duration::from_millis(200);
+        config.scheduler.starvation_timeout = Some(std::time::Duration::from_millis(200));
         let deployment = starvation();
         let packages = (&config.builtins, Some(&deployment));
         let roomy = slots(&[0]);

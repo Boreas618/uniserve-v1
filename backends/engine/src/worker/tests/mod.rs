@@ -793,7 +793,7 @@ fn a_step_whose_completion_never_arrives_is_reported_past_the_stall_bound() {
 
     // The control thread looks when the step reaches the stall bound and reports it then, once.
     let timeout = Duration::from_secs(30);
-    let mut watchdog = Watchdog::new(timeout).unwrap();
+    let mut watchdog = Watchdog::new(Some(timeout)).unwrap();
     let jobs = [worker.in_flight()];
     assert_eq!(watchdog.deadline(&jobs), Some(since + timeout));
     assert!(watchdog.stalls(since + timeout / 2, &jobs).is_empty());
@@ -1249,7 +1249,7 @@ fn the_watchdog_reads_the_job_in_flight_longest_with_its_batch() {
     // The control thread looks again when the job in flight longest reaches the stall bound, and
     // reports each job once it reached it, with its rank and batch.
     let timeout = Duration::from_secs(30);
-    let mut watchdog = Watchdog::new(timeout).unwrap();
+    let mut watchdog = Watchdog::new(Some(timeout)).unwrap();
     assert_eq!(watchdog.deadline(&jobs), Some(since + timeout));
     assert!(watchdog.stalls(later, &jobs).is_empty());
 

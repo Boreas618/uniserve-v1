@@ -43,21 +43,22 @@ pub(crate) struct Stall {
 /// The stall bound and the once-per-job report.
 #[derive(Debug)]
 pub(crate) struct Watchdog {
-    /// `worker_config.watchdog_timeout`.
-    stall_bound: Duration,
+    /// `worker_config.watchdog_timeout` (`None` disables stall detection cleanly).
+    stall_bound: Option<Duration>,
     /// The jobs already reported, by rank, with the instant they were taken: a job is reported
     /// once, and a later job of the same rank is another report.
     reported: BTreeMap<usize, Instant>,
 }
 
 impl Watchdog {
-    /// A watchdog that reports a job in flight for `watchdog_timeout`.
+    /// A watchdog that reports a job in flight for `watchdog_timeout` (`None` disables stall
+    /// reporting).
     ///
     /// # Errors
     ///
-    /// When the timeout is zero, which would report every job as it starts.
-    pub(crate) fn new(watchdog_timeout: Duration) -> Result<Self> {
-        if watchdog_timeout.is_zero() {
+    /// When `Some(Duration::ZERO)` is passed, which would report every job as it starts.
+    pub(crate) fn new(watchdog_timeout: Option<Duration>) -> Result<Self> {
+        if watchdog_timeout.is_some_and(|bound| bound.is_zero()) {
             return Err(Error::Invalid(
                 "the watchdog timeout must be positive".into(),
             ));
@@ -70,13 +71,14 @@ impl Watchdog {
     }
 
     /// Reports a job in flight for `watchdog_timeout` from now on: a job already reported stays
-    /// reported, and one in flight past the new bound is reported at the next look.
+    /// reported, and one in flight past the new bound is reported at the next look. `None`
+    /// disables stall reporting.
     ///
     /// # Errors
     ///
-    /// When the timeout is zero, with the bound unchanged.
-    pub(crate) fn set_bound(&mut self, watchdog_timeout: Duration) -> Result<()> {
-        if watchdog_timeout.is_zero() {
+    /// When `Some(Duration::ZERO)` is passed, with the bound unchanged.
+    pub(crate) fn set_bound(&mut self, watchdog_timeout: Option<Duration>) -> Result<()> {
+        if watchdog_timeout.is_some_and(|bound| bound.is_zero()) {
             return Err(Error::Invalid(
                 "the watchdog timeout must be positive".into(),
             ));
@@ -86,8 +88,8 @@ impl Watchdog {
     }
 
     /// The instant the control thread must look again: when the oldest unreported job in flight
-    /// reaches the stall bound. `None` while no unreported job is in flight, preventing a 0 ms
-    /// busy-spin after a stall has already been reported.
+    /// reaches the stall bound. `None` when stall detection is disabled or while no unreported job
+    /// is in flight, preventing a 0 ms busy-spin after a stall has already been reported.
     ///
     /// `in_flight` holds, per rank of the process, when its worker took the job in flight and
     /// the job's batch.
@@ -95,6 +97,7 @@ impl Watchdog {
         &self,
         in_flight: &[Option<(Instant, Option<BatchId>)>],
     ) -> Option<Instant> {
+        let stall_bound = self.stall_bound?;
         let oldest = in_flight
             .iter()
             .enumerate()
@@ -103,7 +106,7 @@ impl Watchdog {
                 (self.reported.get(&rank) != Some(&since)).then_some(since)
             })
             .min()?;
-        Some(oldest + self.stall_bound)
+        Some(oldest + stall_bound)
     }
 
     /// The jobs in flight past the stall bound at `now` that were not reported yet, each as its
@@ -114,6 +117,9 @@ impl Watchdog {
         in_flight: &[Option<(Instant, Option<BatchId>)>],
     ) -> Vec<(usize, Stall)> {
         self.settled(in_flight);
+        let Some(stall_bound) = self.stall_bound else {
+            return Vec::new();
+        };
         let mut stalls = Vec::new();
 
         for (rank, job) in in_flight.iter().enumerate() {
@@ -121,7 +127,7 @@ impl Watchdog {
                 continue;
             };
             let elapsed = now.saturating_duration_since(since);
-            if elapsed < self.stall_bound || self.reported.get(&rank) == Some(&since) {
+            if elapsed < stall_bound || self.reported.get(&rank) == Some(&since) {
                 continue;
             }
 
@@ -153,7 +159,7 @@ mod tests {
     use super::*;
 
     fn watchdog() -> Watchdog {
-        Watchdog::new(Duration::from_secs(15)).expect("a positive watchdog timeout")
+        Watchdog::new(Some(Duration::from_secs(15))).expect("a positive watchdog timeout")
     }
 
     /// A job of batch `batch` taken at `since`.
@@ -162,9 +168,15 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_watchdog_timeout_is_refused() {
-        assert!(Watchdog::new(Duration::ZERO).is_err());
-        assert!(Watchdog::new(Duration::from_nanos(1)).is_ok());
+    fn a_zero_watchdog_timeout_is_refused_and_none_disables_watchdog() {
+        assert!(Watchdog::new(Some(Duration::ZERO)).is_err());
+        assert!(Watchdog::new(Some(Duration::from_nanos(1))).is_ok());
+
+        let mut disabled = Watchdog::new(None).expect("None disables stall detection");
+        let now = Instant::now();
+        let in_flight = [job(1, now - Duration::from_secs(600))];
+        assert_eq!(disabled.deadline(&in_flight), None);
+        assert!(disabled.stalls(now, &in_flight).is_empty());
     }
 
     #[test]

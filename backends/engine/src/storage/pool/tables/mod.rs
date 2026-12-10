@@ -405,7 +405,7 @@ impl PageTable {
         let mut bytes: u64 = 0;
         while let Some(next) = self.moves.front() {
             let after = bytes.saturating_add(next.page.bytes);
-            if !started.is_empty() && after > budget {
+            if budget > 0 && !started.is_empty() && after > budget {
                 break;
             }
             bytes = after;

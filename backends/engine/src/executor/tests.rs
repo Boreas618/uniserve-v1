@@ -238,7 +238,7 @@ pub(crate) fn decode(id: u64, rows: u32) -> ScheduleOutput {
         kernels: 1,
         schedule: 1,
         revision: 0,
-        copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+        copy_budget: 0,
         shape: Shape::decode(rows, true),
         requests: (0..u64::from(rows))
             .map(|row| RequestId(100 * id + row))
@@ -284,7 +284,7 @@ pub(crate) fn host_batch(
         kernels: 1,
         schedule: 1,
         revision: 0,
-        copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+        copy_budget: 0,
         shape: Shape::host(function, 1, dealt),
         requests: vec![row.request],
         columns: Columns::default(),

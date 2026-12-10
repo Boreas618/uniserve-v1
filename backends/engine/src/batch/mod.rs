@@ -1486,7 +1486,7 @@ mod tests {
             kernels: 0,
             schedule: 0,
             revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            copy_budget: 0,
             shape: Shape::verify(4, 8, true),
             requests: vec![RequestId(7), RequestId(9)],
             columns: Columns {
@@ -1615,7 +1615,7 @@ mod tests {
             kernels: 0,
             schedule: 0,
             revision: 0,
-            copy_budget: proto::config::DEFAULT_COPY_BUDGET,
+            copy_budget: 0,
             shape: Shape::host("mux", 1, false),
             requests: vec![RequestId(3)],
             columns: Columns::default(),
