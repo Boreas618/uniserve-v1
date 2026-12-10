@@ -1531,10 +1531,10 @@ fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
         .find_map(|(id, req)| matches!(req, PoolRequest::Commit { .. }).then_some(id))
         .expect("seed Commit posted");
 
-    // Queue an unrelated non-seed `list_catalogue(false)` BEFORE the commit finishes so
-    // `target.tier.listing` holds `[Catalogue { seed: false }, Catalogue { seed: true }]` once
-    // the commit triggers `list_catalogue_for_seed()`. Because `List` needs the whole ring
-    // free, the unrelated `List` posts once `commit_id` completes below.
+    // Queue an unrelated non-seed `list_catalogue(false)` (on `Lane::Cold`) BEFORE the commit
+    // finishes so `target.tier.listing` holds `[Catalogue { seed: false }, Catalogue { seed: true }]`
+    // once the commit triggers `list_catalogue_for_seed()` (on `Lane::Hot`). Match each posted
+    // `Request::List` by its submission lane (`Lane::Cold` vs `Lane::Hot`).
     target.list_catalogue(false);
     push_completion(&mut target_pool, commit_id, Completion::Committed);
     target.step();
@@ -1543,13 +1543,28 @@ fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
     target.apply(Message::Submit(stamped));
     target.step();
 
-    let unrelated_list_id = drain_requests(&mut target_pool)
-        .into_iter()
-        .find_map(|(id, req)| matches!(req, PoolRequest::List).then_some(id))
-        .expect("unrelated list posted once Commit freed the ring");
+    let mut unrelated_list_id = None;
+    let mut seed_list_id = None;
+    let mut record = Vec::new();
+    while let Some(lane) = target_pool.next_request_prioritized(&mut record).unwrap() {
+        let (id, req) = PoolRequest::decode(&record).unwrap();
+        match req {
+            PoolRequest::List if lane == storage::queue::Lane::Cold => {
+                unrelated_list_id = Some(id);
+            }
+            PoolRequest::List => {
+                seed_list_id = Some(id);
+            }
+            PoolRequest::Detach { .. } => {
+                push_completion(&mut target_pool, id, Completion::Done);
+            }
+            other => panic!("unexpected post-commit req: {other:?}"),
+        }
+    }
+    let unrelated_list_id =
+        unrelated_list_id.expect("unrelated cold list posted once Commit freed the ring");
 
-    // Completing the earlier unrelated empty `List` must NOT complete `PrefixSeed`, and must
-    // release ring room so `Detach` and the seed's own post-commit `List` post to the pool.
+    // Completing the earlier unrelated empty `List` must NOT complete `PrefixSeed`.
     push_completion(
         &mut target_pool,
         unrelated_list_id,
@@ -1562,8 +1577,10 @@ fn prefix_seed_ignores_unrelated_catalogue_list_while_awaiting_seed_list() {
     );
     assert!(target.handoff.prefix_seed.is_some());
 
-    let mut seed_list_id = None;
     for _ in 0..4 {
+        if seed_list_id.is_some() {
+            break;
+        }
         let reqs = drain_requests(&mut target_pool);
         if reqs.is_empty() {
             break;
