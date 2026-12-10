@@ -610,6 +610,15 @@ impl DeviceStorage {
     {
     }
 
+    /// `machine_step`, unfolded to its `spec_take` relation for refinement proofs.
+    pub(crate) proof fn lemma_machine_step(pre: DeviceStorage, post: DeviceStorage, input: Input)
+        requires
+            DeviceStorage::machine_step(pre, post, input),
+        ensures
+            spec_take(pre.spec_view(), post.spec_view(), input),
+    {
+    }
+
     /// A machine with no state over the GPUs `gpu_locations` (`Init` of `DeviceStorage.tla`).
     pub fn new(gpu_locations: Vec<LocationId>) -> (res: Self)
         ensures
