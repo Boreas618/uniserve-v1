@@ -33,17 +33,19 @@ verus! {
 /// Holds no [`BlockId`] references (only IDs, keys, and scan indices), so it never participates
 /// in reference-count balance or role exclusivity invariants.
 pub(crate) enum Maintenance {
-    /// Bounded declarative reverse tail-leaf convergence for a shrinking `Request::SetTarget`
-    /// (or internal region contraction): walks arena leaves from tail to head via `upper_cursor`
-    /// without pre-materializing candidate vectors, evicting unheld cached/imported blocks past
-    /// `target_bytes` and attempting arena contraction on completion.
+    /// Bounded reverse tail-leaf sweep for a shrinking `Request::SetTarget` (`queue: Some(_)`,
+    /// `target_units: Some(_)`), an unnamed/closed-region background withdrawal (`queue: None`,
+    /// `target_units: Some(_)`), or an eviction-only tail sweep (`queue: None`,
+    /// `target_units: None`): walks arena leaves from tail to head via `upper_cursor` without
+    /// pre-materializing candidate vectors and evicts unheld cached/imported blocks past
+    /// `target_bytes`.
     ConvergeTarget {
         queue: Option<QueueId>,
         id: RequestId,
         arena: u32,
         region: u8,
         target_bytes: u64,
-        target_units: u32,
+        target_units: Option<u32>,
         upper_cursor: Option<u64>,
     },
     /// Bounded `Request::List` scan across `self.store.cache`.
@@ -586,6 +588,16 @@ impl BufferPool {
         }
     }
 
+    /// Merges two optional unit targets of the same kind (`None` with `None`, or `Some` with
+    /// `Some` taking the stricter lower bound).
+    fn min_target_units(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+        match (a, b) {
+            (Some(x), Some(y)) => Some(if x < y { x } else { y }),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    }
+
     /// Coalesces a system-level (`queue: None`) [`Maintenance::ConvergeTarget`] for `region` into
     /// `(active, pending)`:
     /// - Raises `upper_cursor` on any active or queued request-bound (`queue: Some(_)`)
@@ -593,15 +605,17 @@ impl BufferPool {
     ///   skipped, without altering its request identity/target or letting it suppress system-level
     ///   convergence.
     /// - Merges `(target_bytes, target_units, upper_cursor)` into any existing active or queued
-    ///   system-level (`queue: None`) `ConvergeTarget` for `region` via `min(target_bytes)`,
-    ///   `min(target_units)`, and `max_upper_cursor(old_cursor, upper_cursor)`.
-    /// - Appends a new system-level `ConvergeTarget` when none exists yet.
+    ///   system-level (`queue: None`) `ConvergeTarget` of the same kind (`target_units.is_some()`)
+    ///   for `region` via `min(target_bytes)`, `min(target_units)`, and
+    ///   `max_upper_cursor(old_cursor, upper_cursor)`. Eviction-only sweeps (`target_units: None`)
+    ///   and unnamed-region shrink sweeps (`target_units: Some(_)`) are never merged together.
+    /// - Appends a new system-level `ConvergeTarget` when none of the same kind exists yet.
     fn coalesce_system_converge(
         active: &mut Option<Maintenance>,
         pending: &mut FifoQueue<Maintenance>,
         region: u8,
         target_bytes: u64,
-        target_units: u32,
+        target_units: Option<u32>,
         upper_cursor: Option<u64>,
     )
         requires
@@ -609,6 +623,7 @@ impl BufferPool {
         ensures
             final(pending).wf(),
     {
+        let want_shrink = target_units.is_some();
         let mut merged_bytes = target_bytes;
         let mut merged_units = target_units;
         let mut merged_cursor = upper_cursor;
@@ -624,14 +639,12 @@ impl BufferPool {
                     target_bytes: tb,
                     target_units: tu,
                     upper_cursor: cur,
-                } if r == region => {
+                } if r == region && tu.is_some() == want_shrink => {
                     merged_into_active = true;
                     if tb < merged_bytes {
                         merged_bytes = tb;
                     }
-                    if tu < merged_units {
-                        merged_units = tu;
-                    }
+                    merged_units = Self::min_target_units(tu, merged_units);
                     merged_cursor = Self::max_upper_cursor(cur, merged_cursor);
                     Maintenance::ConvergeTarget {
                         queue: None,
@@ -683,13 +696,11 @@ impl BufferPool {
                         target_bytes: tb,
                         target_units: tu,
                         upper_cursor: cur,
-                    } if r == region => {
+                    } if r == region && tu.is_some() == want_shrink => {
                         if tb < merged_bytes {
                             merged_bytes = tb;
                         }
-                        if tu < merged_units {
-                            merged_units = tu;
-                        }
+                        merged_units = Self::min_target_units(tu, merged_units);
                         merged_cursor = Self::max_upper_cursor(cur, merged_cursor);
                         if merged_into_active {
                             *active = Some(Maintenance::ConvergeTarget {
@@ -792,12 +803,13 @@ impl BufferPool {
 
     /// Runs up to `budget` reverse tail-leaf convergence entries for `region` toward
     /// `(target_bytes, target_units)` inline and coalesces any remainder into active/pending
-    /// [`Maintenance::ConvergeTarget`] state without blocking on unbounded scans.
+    /// [`Maintenance::ConvergeTarget`] state without blocking on unbounded scans. Passing
+    /// `target_units = None` runs an eviction-only sweep that never shrinks arena capacity.
     pub(crate) fn converge_target_budgeted(
         &mut self,
         region: u8,
         target_bytes: u64,
-        target_units: u32,
+        target_units: Option<u32>,
         budget: usize,
     )
         requires
@@ -1321,9 +1333,19 @@ impl BufferPool {
                 target_units,
                 upper_cursor,
             } => {
-                if let Some(q) = queue {
-                    if self.topology.sessions_find(q.0).is_none() {
-                        return (None, 0);
+                match queue {
+                    Some(q) => {
+                        if self.topology.sessions_find(q.0).is_none() {
+                            return (None, 0);
+                        }
+                    }
+                    None => {
+                        // A background withdrawal shrink (`target_units: Some(_)`) only applies to
+                        // unnamed or closed-session regions; cancel immediately once an open
+                        // session holds a lease on `region`.
+                        if target_units.is_some() && self.has_active_lessee(region) {
+                            return (None, 0);
+                        }
                     }
                 }
                 let (done, next_upper, consumed) =
@@ -1347,12 +1369,16 @@ impl BufferPool {
                                     consumed,
                                 );
                             }
+                            let requested_units = match target_units {
+                                Some(tu) => tu,
+                                None => 0,
+                            };
                             let result = self.finish_set_target_shrink(
                                 q,
                                 arena,
                                 region,
                                 target_bytes,
-                                target_units,
+                                requested_units,
                             );
                             match result {
                                 Ok(Some(completion)) => self.complete(q, id, completion),
@@ -1362,81 +1388,87 @@ impl BufferPool {
                             self.settle();
                             (None, consumed)
                         }
-                        None => {
-                            let r_idx = region as usize;
-                            let mut eff_bytes = target_bytes;
-                            let mut eff_units = target_units;
-                            let mut part_bytes: u64 = 0;
-                            if r_idx < self.topology.regions.len() {
-                                part_bytes = self.topology.regions[r_idx].part_bytes;
-                                if let Some(cur_tu) = self.topology.regions[r_idx].target_units() {
-                                    let cur_tb =
-                                        super::util::sat_mul_u64(cur_tu as u64, part_bytes);
-                                    if cur_tu < eff_units {
-                                        eff_units = cur_tu;
+                        None => match target_units {
+                            None => (None, consumed),
+                            Some(shrink_units) => {
+                                if self.has_active_lessee(region) {
+                                    return (None, consumed);
+                                }
+                                let r_idx = region as usize;
+                                let mut eff_bytes = target_bytes;
+                                let mut eff_units = shrink_units;
+                                let mut part_bytes: u64 = 0;
+                                if r_idx < self.topology.regions.len() {
+                                    part_bytes = self.topology.regions[r_idx].part_bytes;
+                                    if let Some(cur_tu) = self.topology.regions[r_idx].target_units() {
+                                        let cur_tb =
+                                            super::util::sat_mul_u64(cur_tu as u64, part_bytes);
+                                        if cur_tu < eff_units {
+                                            eff_units = cur_tu;
+                                        }
+                                        if cur_tb < eff_bytes {
+                                            eff_bytes = cur_tb;
+                                        }
                                     }
-                                    if cur_tb < eff_bytes {
-                                        eff_bytes = cur_tb;
+                                }
+                                if eff_bytes < target_bytes {
+                                    let cur_shrink_bytes =
+                                        super::util::sat_mul_u64(shrink_units as u64, part_bytes);
+                                    let _ = self.try_finish_target_shrink(
+                                        region,
+                                        cur_shrink_bytes,
+                                        shrink_units,
+                                    );
+                                    if self.region_has_unheld_past(region, eff_bytes) {
+                                        return (
+                                            Some(Maintenance::ConvergeTarget {
+                                                queue: None,
+                                                id,
+                                                arena,
+                                                region,
+                                                target_bytes: eff_bytes,
+                                                target_units: Some(eff_units),
+                                                upper_cursor: None,
+                                            }),
+                                            consumed,
+                                        );
                                     }
+                                    let eff_shrink_bytes =
+                                        super::util::sat_mul_u64(eff_units as u64, part_bytes);
+                                    let _ = self.try_finish_target_shrink(
+                                        region,
+                                        eff_shrink_bytes,
+                                        eff_units,
+                                    );
+                                    (None, consumed)
+                                } else {
+                                    let eff_shrink_bytes =
+                                        super::util::sat_mul_u64(eff_units as u64, part_bytes);
+                                    let _ = self.try_finish_target_shrink(
+                                        region,
+                                        eff_shrink_bytes,
+                                        eff_units,
+                                    );
+                                    if upper_cursor.is_some()
+                                        && self.region_has_unheld_past(region, eff_bytes)
+                                    {
+                                        return (
+                                            Some(Maintenance::ConvergeTarget {
+                                                queue: None,
+                                                id,
+                                                arena,
+                                                region,
+                                                target_bytes: eff_bytes,
+                                                target_units: Some(eff_units),
+                                                upper_cursor: None,
+                                            }),
+                                            consumed,
+                                        );
+                                    }
+                                    (None, consumed)
                                 }
                             }
-                            if eff_bytes < target_bytes {
-                                let cur_shrink_bytes =
-                                    super::util::sat_mul_u64(target_units as u64, part_bytes);
-                                let _ = self.try_finish_target_shrink(
-                                    region,
-                                    cur_shrink_bytes,
-                                    target_units,
-                                );
-                                if self.region_has_unheld_past(region, eff_bytes) {
-                                    return (
-                                        Some(Maintenance::ConvergeTarget {
-                                            queue: None,
-                                            id,
-                                            arena,
-                                            region,
-                                            target_bytes: eff_bytes,
-                                            target_units: eff_units,
-                                            upper_cursor: None,
-                                        }),
-                                        consumed,
-                                    );
-                                }
-                                let eff_shrink_bytes =
-                                    super::util::sat_mul_u64(eff_units as u64, part_bytes);
-                                let _ = self.try_finish_target_shrink(
-                                    region,
-                                    eff_shrink_bytes,
-                                    eff_units,
-                                );
-                                (None, consumed)
-                            } else {
-                                let eff_shrink_bytes =
-                                    super::util::sat_mul_u64(eff_units as u64, part_bytes);
-                                let _ = self.try_finish_target_shrink(
-                                    region,
-                                    eff_shrink_bytes,
-                                    eff_units,
-                                );
-                                if upper_cursor.is_some()
-                                    && self.region_has_unheld_past(region, eff_bytes)
-                                {
-                                    return (
-                                        Some(Maintenance::ConvergeTarget {
-                                            queue: None,
-                                            id,
-                                            arena,
-                                            region,
-                                            target_bytes: eff_bytes,
-                                            target_units: eff_units,
-                                            upper_cursor: None,
-                                        }),
-                                        consumed,
-                                    );
-                                }
-                                (None, consumed)
-                            }
-                        }
+                        },
                     }
                 } else {
                     (
@@ -1809,14 +1841,24 @@ impl BufferPool {
                     } => {
                         let r_idx = *region as usize;
                         if r_idx < self.topology.regions.len() {
-                            let units = self.topology.regions[r_idx].units();
-                            let target_ok = match self.topology.regions[r_idx].target_units() {
-                                Some(cur) => units <= cur,
-                                None => true,
-                            };
-                            units <= *target_units
-                                && target_ok
-                                && !self.region_has_unheld_past(*region, *target_bytes)
+                            match *target_units {
+                                Some(tu) => {
+                                    if self.has_active_lessee(*region) {
+                                        true
+                                    } else {
+                                        let units = self.topology.regions[r_idx].units();
+                                        let target_ok =
+                                            match self.topology.regions[r_idx].target_units() {
+                                                Some(cur) => units <= cur,
+                                                None => true,
+                                            };
+                                        units <= tu
+                                            && target_ok
+                                            && !self.region_has_unheld_past(*region, *target_bytes)
+                                    }
+                                }
+                                None => !self.region_has_unheld_past(*region, *target_bytes),
+                            }
                         } else {
                             true
                         }
@@ -1927,14 +1969,14 @@ impl BufferPool {
             }
             Request::SetTarget { arena, bytes } => {
                 if let Some((region, target_units)) = self.set_target_shrink_region(queue, arena, bytes) {
-                    self.set_region_target_units(region, Some(target_units));
+                    self.set_region_target_units(region, None);
                     let item = Maintenance::ConvergeTarget {
                         queue: Some(queue),
                         id,
                         arena,
                         region,
                         target_bytes: bytes,
-                        target_units,
+                        target_units: Some(target_units),
                         upper_cursor: None,
                     };
                     self.run_or_enqueue_maintenance(item, budget);
@@ -2079,7 +2121,7 @@ impl BufferPool {
                 arena: region as u32,
                 region,
                 target_bytes: bytes,
-                target_units: self.topology.regions[region as usize].units(),
+                target_units: None,
                 upper_cursor: None,
             };
             self.run_or_enqueue_maintenance(item, budget);

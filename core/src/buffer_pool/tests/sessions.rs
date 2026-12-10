@@ -6362,7 +6362,7 @@ fn dual_arena_per_page_publish_pin_keeps_sibling_class_movable_and_restores_v17_
     assert_eq!(
         crate::buffer_pool::FORMATS,
         crate::storage::Versions::new(18, 18),
-        "snapshot format must be v18 (declarative Region.target_units + single-source pin reconstruction)"
+        "snapshot format must be v18 (Region.target_units + single-source pin reconstruction)"
     );
 
     let mut layout = paged_layout(vec![stated(
@@ -7191,4 +7191,262 @@ fn bounded_end_dual_arena_preserves_published_ro_hides_unpublished_rw_and_drains
         .expect("snapshot after reopen drain succeeds");
     let (restored, _) = BufferPool::resume(snap).expect("resume succeeds");
     assert!(restored.check().is_ok());
+}
+
+/// Verifies the exact boundary between unnamed retained region withdrawal and active-lessee
+/// synchronization:
+/// 1. When an unnamed retained `kv_ro` region has a segment withdrawal blocked by a peer borrow,
+///    its background withdrawal ceiling (`target_units`) survives snapshot/resume and converges
+///    automatically once the borrow releases (`!has_active_lessee`).
+/// 2. When a successor session admits and takes over the lease of that retained `kv_ro` region
+///    before the borrow releases, the background withdrawal ceiling is cancelled so the active
+///    lessee's capacity is never silently shrunk when the borrow later ends.
+#[test]
+fn unnamed_retained_withdraw_converges_on_borrow_release_and_cancels_on_session_takeover() {
+    const EPOCH1: u32 = 1;
+    const EPOCH2: u32 = 2;
+    const PEER: u64 = 77;
+
+    let make_layout = |epoch: u64, rw_tag: &str| {
+        let mut layout = paged_layout(vec![stated(0, "process a", 1, vec![vec![0], vec![3]])]);
+        layout.epoch = epoch;
+        layout.regions[0].name = format!("kv-rw-{rw_tag}");
+        layout.regions[0].space = format!("kv-rw-{rw_tag}");
+        layout.regions[0].reserved = 0;
+        layout.regions[0].units = 0;
+        layout.regions[0].limit = 8;
+        let mut ro = layout.regions[0].clone();
+        ro.name = "kv-ro".into();
+        ro.space = "kv-ro".into();
+        ro.reserved = 0;
+        ro.units = 0;
+        ro.limit = 8;
+        let ro_idx = layout.regions.len() as u8;
+        layout.regions.push(ro);
+        layout.groups[0].regions[0].push(ro_idx);
+        (layout, ro_idx)
+    };
+
+    let build_with_borrowed_tail = || {
+        let mut pool = BufferPool::new((1000, 1000));
+        let (layout1, ro_idx) = make_layout(1, "e1");
+        let opened1 = pool.admit(EPOCH1, &layout1).expect("epoch 1 admits");
+        let rw_num = opened1[0].0;
+        let ro_num = opened1[usize::from(ro_idx)].0;
+        let seg0 = Segment {
+            epoch: 1,
+            ordinal: 0,
+        };
+        let seg1 = Segment {
+            epoch: 1,
+            ordinal: 1,
+        };
+        pool.grant_segments_for(ro_num, 0, &[(seg0, 1), (seg1, 1)], Some(1))
+            .expect("grant ro segments");
+
+        let q1 = (EPOCH1, 0);
+        pool.take(
+            q1,
+            RequestId(1),
+            Request::SetTarget {
+                arena: u32::from(rw_num),
+                bytes: 2 * PAGE,
+            },
+        );
+        let _ = pool.next_completion();
+        pool.take(
+            q1,
+            RequestId(2),
+            Request::SetTarget {
+                arena: u32::from(ro_num),
+                bytes: 2 * PAGE,
+            },
+        );
+        let _ = pool.next_completion();
+
+        pool.take(
+            q1,
+            RequestId(3),
+            Request::Attach {
+                owner: OwnerId(1),
+                group: GroupId(0),
+            },
+        );
+        let _ = pool.next_completion();
+        pool.take(
+            q1,
+            RequestId(4),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(1), vec![(0, 2)])],
+            },
+        );
+        let alloc1 = next_allocate(&mut pool).expect("grow allocate");
+        crate::machine::Machine::take(&mut pool, alloc1.answer(vec![Some(0), Some(PAGE)]));
+        let _ = pool.next_completion();
+
+        for (rid, at, k, ro_off) in [(5, 0, 51, 0), (6, 1, 52, PAGE)] {
+            pool.take(
+                q1,
+                RequestId(rid),
+                Request::Commit {
+                    owner: OwnerId(1),
+                    class: 0,
+                    at,
+                    key: key(k),
+                    tokens: 1,
+                    after: vec![],
+                },
+            );
+            let _ = pool.next_completion();
+            let pub_req = next_allocate(&mut pool).expect("publish key");
+            crate::machine::Machine::take(&mut pool, pub_req.answer(vec![Some(ro_off)]));
+            let Some(Output::Move(mv)) = pool.next_asked() else {
+                panic!("move key({k})");
+            };
+            crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+            while pool.next_asked().is_some() {}
+        }
+
+        // Lend owner 1 (holding published `key(52)` in `seg1`) and let `PEER` borrow it before
+        // `EPOCH1` closes, keeping `seg1` pinned in the unnamed retained `kv_ro`.
+        pool.take(
+            q1,
+            RequestId(7),
+            Request::Lend {
+                owner: OwnerId(1),
+                lease: 10_000,
+                after: vec![],
+            },
+        );
+        assert_eq!(
+            pool.next_completion(),
+            Some((q1, RequestId(7), Completion::Done))
+        );
+        assert!(pool.borrow(PEER, EPOCH1, OwnerId(1)).is_some());
+
+        pool.end(EPOCH1);
+        while pool.next_asked().is_some() {}
+        assert_eq!(pool.region_units(ro_num), 2);
+
+        // Withdrawing `seg1` while borrowed cannot remove the segment yet, but records the
+        // background withdrawal ceiling (`target_units = Some(1)`) on unnamed `ro_num`.
+        assert!(pool.withdraw_segment_for(ro_num, seg1, None).is_err());
+        assert_eq!(pool.region_units(ro_num), 2);
+        (pool, ro_idx, ro_num, seg1)
+    };
+
+    // Part A: no active session takes over; withdrawal ceiling persists across format-18
+    // snapshot/resume and converges automatically once `PEER` releases its borrow.
+    {
+        let (pool, _, ro_num, seg1) = build_with_borrowed_tail();
+        let snap = pool.snapshot().expect("snapshot unnamed pending withdraw");
+        let (mut pool, _) = BufferPool::resume(snap).expect("resume unnamed pending withdraw");
+        assert_eq!(pool.region_units(ro_num), 2);
+
+        assert!(pool.release_borrows(PEER, (EPOCH1, OwnerId(1))));
+        while pool.next_asked().is_some() {}
+        assert_eq!(
+            pool.region_units(ro_num),
+            1,
+            "unnamed retained region must converge automatically once borrow releases"
+        );
+        pool.withdraw_segment_for(ro_num, seg1, None)
+            .expect("seg1 withdrawal must now succeed");
+        assert_eq!(pool.segments_of(ro_num).len(), 1);
+        assert!(pool.check().is_ok());
+    }
+
+    // Part B: `EPOCH2` admits and takes over the lease of `ro_num` before `PEER` releases its
+    // borrow. Lease takeover cancels the unnamed withdrawal ceiling so releasing the borrow never
+    // silently shrinks `ro_num` behind `EPOCH2`'s allocator, and `EPOCH2` can place at offset
+    // `PAGE` with zero `Output::Refused`.
+    {
+        let (mut pool, ro_idx, ro_num, _) = build_with_borrowed_tail();
+        let (layout2, _) = make_layout(2, "e2");
+        let opened2 = pool.admit(EPOCH2, &layout2).expect("epoch 2 admits");
+        let rw2_num = opened2[0].0;
+        assert_eq!(opened2[usize::from(ro_idx)], (ro_num, 2));
+
+        assert!(pool.release_borrows(PEER, (EPOCH1, OwnerId(1))));
+        while pool.next_asked().is_some() {}
+        assert_eq!(
+            pool.region_units(ro_num),
+            2,
+            "active lessee must never be silently shrunk by a superseded unnamed withdraw"
+        );
+
+        let q2 = (EPOCH2, 0);
+        pool.take(
+            q2,
+            RequestId(1),
+            Request::SetTarget {
+                arena: u32::from(rw2_num),
+                bytes: PAGE,
+            },
+        );
+        let _ = pool.next_completion();
+        pool.take(
+            q2,
+            RequestId(2),
+            Request::Attach {
+                owner: OwnerId(10),
+                group: GroupId(0),
+            },
+        );
+        let _ = pool.next_completion();
+        pool.take(
+            q2,
+            RequestId(3),
+            Request::Evict {
+                keys: vec![key(52)],
+            },
+        );
+        let _ = pool.next_completion();
+        while pool.next_asked().is_some() {}
+
+        pool.take(
+            q2,
+            RequestId(4),
+            Request::Grow {
+                group: GroupId(0),
+                stamp: 1,
+                items: vec![(OwnerId(10), vec![(0, 1)])],
+            },
+        );
+        let alloc2 = next_allocate(&mut pool).expect("epoch 2 grow allocate");
+        crate::machine::Machine::take(&mut pool, alloc2.answer(vec![Some(0)]));
+        let _ = pool.next_completion();
+        pool.take(
+            q2,
+            RequestId(5),
+            Request::Commit {
+                owner: OwnerId(10),
+                class: 0,
+                at: 0,
+                key: key(53),
+                tokens: 1,
+                after: vec![],
+            },
+        );
+        let _ = pool.next_completion();
+        let pub2 = next_allocate(&mut pool).expect("epoch 2 publish allocate");
+        crate::machine::Machine::take(&mut pool, pub2.answer(vec![Some(PAGE)]));
+        let mut moved = None;
+        while let Some(out) = pool.next_asked() {
+            match out {
+                Output::Move(mv) => moved = Some(mv),
+                Output::Refused { .. } => {
+                    panic!("active lessee publish at offset PAGE must not be refused: {out:?}")
+                }
+                _ => {}
+            }
+        }
+        let mv = moved.expect("publish move into ro offset PAGE must succeed");
+        crate::machine::Machine::take(&mut pool, mv.finished(true, vec![]));
+        while pool.next_asked().is_some() {}
+        assert_eq!(pool.region_units(ro_num), 2);
+        assert!(pool.check().is_ok());
+    }
 }

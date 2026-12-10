@@ -23,7 +23,7 @@
 //! | the end of an input that gives up pages (a request, a tick, a task's end, a borrow's end, a roll-back, a session's end) | [`arena::Input::Advance`] of the pool's first group's word again, or with no group open of each ledger's own first word ([`BufferPool::return_due`]): the pages given up under stamps already reached return to the allocator before the next input |
 //! | `Instance` | [`arena::Input::Instance`] to the ledger the queue pair holds the lease of |
 //! | the close of a session | [`arena::Input::Close`] to every ledger before the session's ledgers retire: its queue pairs name no page set any more ([`BufferPool::retire_ledgers`]) |
-//! | `SetTarget` | [`arena::Input::Resize`], with the arena region's target units, from the lessee alone; a shrink converges monotonically via reverse tail-leaf eviction and automatic retirement convergence |
+//! | `SetTarget` | [`arena::Input::Resize`], with the arena region's target units, from the lessee alone; a shrink runs bounded reverse tail-leaf eviction within the request and synchronizes capacity strictly via its `Completion::Resized` reply |
 //!
 //! # One ledger per arena, leased to one queue pair
 //!
@@ -4227,6 +4227,32 @@ impl BufferPool {
         None
     }
 
+    /// Spec predicate: `region` has an arena ledger whose lessee session is currently open.
+    pub(crate) closed spec fn has_active_lessee_spec(&self, region: u8) -> bool {
+        match self.first_arena_ledger_spec(region, 0) {
+            Some(idx) => self.topology.sessions.dom_spec().contains(
+                self.paging.ledgers.vals_spec()[idx].view().lessee.0,
+            ),
+            None => false,
+        }
+    }
+
+    /// Whether `region` is currently leased by an open session's allocator.
+    pub(crate) fn has_active_lessee(&self, region: u8) -> (res: bool)
+        requires
+            self.inv(),
+        ensures
+            res == self.has_active_lessee_spec(region),
+    {
+        match self.arena_ledger(region) {
+            Some(lidx) => {
+                let lessee = self.paging.ledgers.val_at(lidx).lessee();
+                self.topology.sessions_find(lessee.0).is_some()
+            }
+            None => false,
+        }
+    }
+
     /// Whether an eviction queue pair `queue` asks reaches the copies in region `region`: the
     /// region is an arena `queue` places (its own ledger's, or one whose lease it holds), or a
     /// region no allocator answers for, whose copies are no scheduler's own.
@@ -4392,6 +4418,25 @@ impl BufferPool {
         }
         let effects = self.ledger_take(ledger, arena::Input::Lease { lessee: queue });
         self.apply(effects);
+        let mut ci: usize = 0;
+        while ci < arena_ids.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                0 <= ci <= arena_ids@.len(),
+            decreases arena_ids@.len() - ci,
+        {
+            let aid = arena_ids[ci];
+            if aid <= 255 {
+                self.set_region_target_units(aid as u8, None);
+            }
+            ci = ci + 1;
+        }
         if prev_client != queue.0 {
             self.purge_dual_mutable_on_takeover(ledger, arena_ids.as_slice());
         }
@@ -4439,11 +4484,10 @@ impl BufferPool {
                 && self.immutable_region_for(index as u8).is_some()
             {
                 any_evicted = true;
-                let cur_units = self.topology.regions[index as usize].units();
                 self.converge_target_budgeted(
                     index as u8,
                     0,
-                    cur_units,
+                    None,
                     super::arena::extents::LEAF,
                 );
             }
@@ -4745,7 +4789,7 @@ impl BufferPool {
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
     {
         let r_idx = region as usize;
-        if r_idx >= self.topology.regions.len() {
+        if r_idx >= self.topology.regions.len() || self.has_active_lessee(region) {
             return;
         }
         let reserved = self.topology.regions[r_idx].span().0;
@@ -4770,11 +4814,15 @@ impl BufferPool {
         } else {
             u64::MAX
         };
-        self.set_region_target_units(region, Some(kept_units));
+        let effective_target = match self.topology.regions[r_idx].target_units() {
+            Some(prev) if prev < kept_units => prev,
+            _ => kept_units,
+        };
+        self.set_region_target_units(region, Some(effective_target));
         self.converge_target_budgeted(
             region,
             kept_bytes,
-            kept_units,
+            Some(kept_units),
             super::arena::extents::LEAF,
         );
         let saved = self.take_unpublished();
@@ -5800,14 +5848,13 @@ impl BufferPool {
         {
             let reg = regions[r];
             if (reg as usize) < self.topology.regions.len() {
-                let cur_units = self.topology.regions[reg as usize].units();
-                self.converge_target_budgeted(reg, 0, cur_units, super::arena::extents::LEAF);
+                self.converge_target_budgeted(reg, 0, None, super::arena::extents::LEAF);
             }
             r = r + 1;
         }
     }
 
-    /// Sets or clears the declarative target capacity (`target_units`) on `region` while
+    /// Sets or clears the background withdrawal ceiling (`target_units`) on `region` while
     /// preserving all region span, quota, and block invariants.
     pub(crate) fn set_region_target_units(&mut self, region: u8, target: Option<u32>)
         requires
@@ -5828,6 +5875,8 @@ impl BufferPool {
             final(self).workload.owners == old(self).workload.owners,
             final(self).store.cache == old(self).store.cache,
             final(self).store.blocks@ == old(self).store.blocks@,
+            (region as int) < old(self).topology.regions@.len() ==>
+                final(self).topology.regions@[region as int].target_units == target,
     {
         let r_idx = region as usize;
         if r_idx >= self.topology.regions.len() {
@@ -5911,12 +5960,11 @@ impl BufferPool {
         }
     }
 
-    /// Attempts to finalize a declarative shrink on `region` to `(target_bytes, target_units)`:
-    /// contracts the ledger and region quota when no live extents remain past `target_bytes` and
-    /// clears `target_units` only when the region's current recorded target is already satisfied
-    /// (`units <= target_units`), preserving any stricter pending target; leaves `target_units`
-    /// recorded for automatic convergence on future page returns if pinned blocks still sit past
-    /// `target_bytes`.
+    /// Attempts to contract `region` to `(target_bytes, target_units)`: shrinks the ledger and
+    /// region quota when no live extents remain past `target_bytes`, and clears `target_units`
+    /// only when the region's current recorded withdrawal ceiling is already satisfied
+    /// (`units <= target_units`), preserving any stricter pending withdrawal ceiling on unnamed
+    /// regions.
     pub(crate) fn try_finish_target_shrink(
         &mut self,
         region: u8,
@@ -5978,9 +6026,10 @@ impl BufferPool {
     }
 
     /// Finalizes a bounded shrinking `Request::SetTarget` after its reverse tail-leaf convergence
-    /// sweep completes, contracting to `(target_bytes, target_units)` without overwriting or
-    /// erasing any stricter concurrent `target_units` and without regrowing if the region already
-    /// shrank below `target_units`.
+    /// sweep completes, contracting to `(target_bytes, target_units)` when no live extents remain
+    /// past `target_bytes` without regrowing if the region already shrank below `target_units`.
+    /// Never leaves `target_units` armed for an active lessee: future shrinks synchronize strictly
+    /// via explicit `Request::SetTarget -> Completion::Resized` handshakes.
     pub(crate) fn finish_set_target_shrink(
         &mut self,
         queue: QueueId,
@@ -6010,19 +6059,19 @@ impl BufferPool {
                 return Err(Cause::Class);
             }
         }
+        self.set_region_target_units(region, None);
         let now = self.topology.regions[region as usize].units();
         if target_units < now {
             let _ = self.try_finish_target_shrink(region, target_bytes, target_units);
-        } else {
-            self.clear_satisfied_target_units(region);
         }
         Ok(Some(Completion::Resized { bytes: self.arena_bytes(region) }))
     }
 
-    /// `SetTarget`: updates the declarative capacity target of arena region `arena` to `bytes`
-    /// (of its part bytes a unit). Growing updates expand monotonically up to peer/dual caps and
-    /// clear any pending shrink target; shrinking updates record `target_units` and attempt
-    /// immediate contraction (any pinned tail automatically converges when due pages return).
+    /// `SetTarget`: updates the capacity of arena region `arena` toward `bytes` (of its part bytes
+    /// a unit). Growing updates expand monotonically up to peer/dual caps; shrinking updates
+    /// attempt contraction within this request and report the exact achieved capacity in
+    /// `Completion::Resized` without arming asynchronous background shrink behind an active
+    /// lessee's allocator.
     pub(crate) fn set_target_inner(
         &mut self,
         queue: QueueId,
@@ -6144,7 +6193,7 @@ impl BufferPool {
             }
             return Ok(None);
         } else if wanted < now {
-            self.set_region_target_units(region, Some(wanted));
+            self.set_region_target_units(region, None);
             let _ = self.try_finish_target_shrink(region, bytes, wanted);
         } else {
             self.set_region_target_units(region, None);
@@ -7011,10 +7060,13 @@ impl BufferPool {
     /// Returns to their allocators the retired bytes no step can read any more without issuing
     /// synthetic `Advance` inputs or scanning clean ledgers (`S9-006`).
     ///
-    /// Flushes dirty ledgers via [`Self::flush_dirty_ledgers`], converges any pending declarative
-    /// shrink targets (`target_units < units`) — running a bounded reverse tail-cleanup slice
+    /// Flushes dirty ledgers via [`Self::flush_dirty_ledgers`], converges any pending background
+    /// withdrawal ceilings (`target_units < units`) on unnamed or closed-session regions
+    /// (`!has_active_lessee`) — running a bounded reverse tail-cleanup slice
     /// (`converge_target_budgeted`) whenever unheld cached or imported tail blocks still sit above
-    /// `target_bytes` — and retires any flushed closed empty ledgers.
+    /// `target_bytes` — and retires any flushed closed empty ledgers. Active-lessee arenas are
+    /// never shrunk asynchronously here so `ledger.arena_bytes` stays synchronized with the
+    /// engine allocator's `Completion::Resized` view.
     pub(crate) fn return_due(&mut self)
         requires
             old(self).inv(),
@@ -7041,7 +7093,7 @@ impl BufferPool {
             if ri <= 255 {
                 let reg = &self.topology.regions[ri];
                 if let Some(tu) = reg.target_units() {
-                    if tu < reg.units() {
+                    if tu < reg.units() && !self.has_active_lessee(ri as u8) {
                         let tb = super::util::sat_mul_u64(tu as u64, reg.part_bytes);
                         shrink_targets.push((ri as u8, tb, tu));
                     }
@@ -7068,7 +7120,7 @@ impl BufferPool {
             if self.region_reach(r) <= tb {
                 let _ = self.try_finish_target_shrink(r, tb, tu);
             } else {
-                self.converge_target_budgeted(r, tb, tu, super::arena::extents::LEAF);
+                self.converge_target_budgeted(r, tb, Some(tu), super::arena::extents::LEAF);
                 if self.region_reach(r) <= tb {
                     let _ = self.try_finish_target_shrink(r, tb, tu);
                 }
