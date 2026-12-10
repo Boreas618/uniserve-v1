@@ -516,8 +516,10 @@ mod boundary {
         }
     }
 
-    /// How a verification decides which of its drafts stand (`speculative_config.rejection_sample_method`).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    /// How a verification decides which of its drafts stand
+    /// (`speculative_config.rejection_sample_method`, vLLM 0.34.0's names).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
     pub enum Rule {
         /// The target's own choice: a draft stands when the token the target samples at its parent
         /// is the draft itself, which keeps the target's distribution for a drafter that proposes its
@@ -525,6 +527,7 @@ mod boundary {
         /// a draft `x` drawn from `q` stands with probability `min(1, p(x) / q(x))`, `p` the target's
         /// distribution at its parent, and the token after the drafts that stand is drawn from
         /// `max(p - q, 0)` normalized where a draft was rejected.
+        #[default]
         Standard,
         /// vLLM's synthetic method: the draft at depth `j + 1` stands when its parent's acceptance
         /// draw is below `rates[j]`, whatever the tokens.
@@ -863,5 +866,28 @@ mod boundary {
         pub fn json(&self) -> &[u8] {
             &self.json
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::progress::Rule;
+
+    #[test]
+    fn acceptance_rule_keeps_wire_codes_snake_case_serde_and_postcard_round_trip() {
+        assert_eq!(Rule::default(), Rule::Standard);
+        for (rule, code, text) in [
+            (Rule::Standard, 0, "\"standard\""),
+            (Rule::Synthetic, 1, "\"synthetic\""),
+            (Rule::Block, 2, "\"block\""),
+        ] {
+            assert_eq!(rule.code(), code);
+            assert_eq!(Rule::of(code).unwrap(), rule);
+            assert_eq!(serde_json::to_string(&rule).unwrap(), text);
+            assert_eq!(serde_json::from_str::<Rule>(text).unwrap(), rule);
+            let encoded = crate::abi::encode(&rule).unwrap();
+            assert_eq!(crate::abi::decode::<Rule>(&encoded).unwrap(), rule);
+        }
+        assert!(Rule::of(3).is_err());
     }
 }

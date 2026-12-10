@@ -15,6 +15,41 @@ impl Split {
     /// An axis that is not split.
     pub const WHOLE: Self = Self { parts: 1, index: 0 };
 
+    /// Place `index` in a partition of `parts` parts.
+    ///
+    /// # Errors
+    ///
+    /// A partition of no part (`parts == 0`), or an index outside the partition
+    /// (`index >= parts`).
+    pub fn new(parts: u32, index: u32) -> crate::Result<Self> {
+        if parts == 0 || index >= parts {
+            return Err(crate::Error::new(format!(
+                "index {index} is no place of a partition of {parts} parts"
+            )));
+        }
+        Ok(Self { parts, index })
+    }
+
+    /// The partition that divides each place of this one into the places of `inner`, `inner`'s
+    /// place varying fastest: `parts · inner.parts` places, this rank at
+    /// `index · inner.parts + inner.index`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `parts * inner.parts` or the combined index overflows `u32`.
+    pub const fn nest(self, inner: Self) -> Self {
+        let Some(parts) = self.parts.checked_mul(inner.parts) else {
+            panic!("nested Split parts overflows u32");
+        };
+        let Some(base) = self.index.checked_mul(inner.parts) else {
+            panic!("nested Split index overflows u32");
+        };
+        let Some(index) = base.checked_add(inner.index) else {
+            panic!("nested Split index overflows u32");
+        };
+        Self { parts, index }
+    }
+
     /// This rank's share of `total` items along the axis: `ceil(total / parts)` items a part,
     /// the last part holding what remains (Megatron's and vLLM's vocabulary shards). For a
     /// total the parts divide, every part holds `total / parts` items.
@@ -154,10 +189,7 @@ impl DeviceMesh {
     /// sequence axis) and this rank's, the sequence axis's place varying fastest: the interval of
     /// a sequence's rows the rank holds is this split's [`Split::range`] of them.
     pub fn rows(&self) -> Split {
-        Split {
-            parts: self.gather.parts * self.sequence.parts,
-            index: self.gather.index * self.sequence.parts + self.sequence.index,
-        }
+        self.gather.nest(self.sequence)
     }
 
     /// The split of `axis`.
@@ -220,5 +252,35 @@ impl Parallel {
             *extent = split.range(*extent).len();
         }
         local
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_split_places_its_rank_among_at_least_one() {
+        assert!(Split::new(0, 0).is_err(), "a partition of no rank");
+        assert!(Split::new(4, 4).is_err(), "a rank past the partition");
+
+        let split = Split::new(4, 3).expect("a place of four ranks");
+        assert_eq!((split.parts, split.index), (4, 3));
+    }
+
+    #[test]
+    fn a_nested_split_varies_its_inner_place_fastest() {
+        let outer = Split::new(2, 1).unwrap();
+        let inner = Split::new(4, 3).unwrap();
+
+        assert_eq!(outer.nest(inner), Split::new(8, 7).unwrap());
+        assert_eq!(Split::WHOLE.nest(inner), inner);
+
+        let mesh = DeviceMesh {
+            gather: outer,
+            sequence: inner,
+            ..DeviceMesh::WHOLE
+        };
+        assert_eq!(mesh.rows(), Split::new(8, 7).unwrap());
     }
 }

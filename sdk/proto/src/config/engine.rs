@@ -1465,8 +1465,7 @@ mod tests {
         let mut target = serving.clone();
         target.max_logprobs = 16;
         target.speculative.num_draft_tokens = 3;
-        target.speculative.rejection_sample_method =
-            crate::config::RejectionSampleMethod::Synthetic;
+        target.speculative.rejection_sample_method = hlse::progress::Rule::Synthetic;
         target.speculative.synthetic_acceptance_length = Some(3.25);
         target.builtins.directory = "/tmp/new-builtins".to_owned();
         target.builtins.digest = "deadbeef".to_owned();

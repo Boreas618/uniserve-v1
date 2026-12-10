@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::collective::Split;
+/// How a parallel axis is split and how sequence-split members reach merged head projections.
+pub use hlse::mesh::{Projection, Split};
 
 /// The expert slots of each routed layer, by module path: entry `i` is the checkpoint expert
 /// held in slot `i`.
@@ -70,6 +71,3 @@ impl SequenceSplit {
         projection: Projection::Exchange,
     };
 }
-
-/// How the members of a sequence split reach their merged head projections.
-pub use hlse::mesh::Projection;

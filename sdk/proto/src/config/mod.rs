@@ -40,9 +40,9 @@ pub use serving::{
     DEFAULT_HOST_RATIO, DEFAULT_LOAD_FORMAT, DEFAULT_MAX_MIGRATIONS, DEFAULT_REPLAY_BATCHES,
     DEFAULT_SPAN_WINDOW, DraftSampleMethod, KvCacheConfig, KvEventsConfig, LoadConfig,
     LoggingConfig, MigrationConfig, ProfilingConfig, REQUEST_BODY_BYTES, REQUEST_HEAD_BYTES,
-    REQUEST_ID_BYTES, RETRY_AFTER, RejectionSampleMethod, STATS_LOG_INTERVAL, STREAM_KEEP_ALIVE,
-    ServerConfig, SpeculativeConfig, VIDEO_JOBS, VideoJobs, WriteProtection, chunked_body_bytes,
-    dialable, request_buffer_bytes, switched_off, video_body_bytes,
+    REQUEST_ID_BYTES, RETRY_AFTER, STATS_LOG_INTERVAL, STREAM_KEEP_ALIVE, ServerConfig,
+    SpeculativeConfig, VIDEO_JOBS, VideoJobs, WriteProtection, chunked_body_bytes, dialable,
+    request_buffer_bytes, switched_off, video_body_bytes,
 };
 pub use values::positive;
 pub use worker_group::{

@@ -60,7 +60,6 @@ pub use backend::{
 };
 pub use base::{Allocator, Error, Profiler, Result};
 pub use batch::{ContentBatch, ExpertExchange, ForwardBatch, NO_PAGE, NO_SLOT, spans};
-pub use collective::Split;
 pub use comparison::{Compared, Comparison};
 pub use context::{
     Context, ContextGuard, Generation, Group, InputCopy, Member, ScopeGuard, SourceScope,

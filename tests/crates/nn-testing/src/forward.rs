@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use ops::Split;
+use ops::family::Split;
 use weights::{DType, Shape, Tensor};
 
 /// One launch of a recorded forward: its operator and its kernel key.
@@ -69,7 +69,7 @@ pub fn record<T, E>(
                 if *axis == Split::WHOLE {
                     ops::Member::new(None, 0, 0)
                 } else {
-                    ops::Member::new(None, u64::from(axis.rank()), u64::from(axis.size()))
+                    ops::Member::new(None, u64::from(axis.index), u64::from(axis.parts))
                 }
             })
             .collect();
