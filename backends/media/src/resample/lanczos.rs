@@ -191,10 +191,6 @@ fn pass(
 /// (65,536 pixels * 3 bytes). Small images run inline to avoid synchronization overhead.
 const PARALLEL_BYTES_THRESHOLD: usize = 65_536 * 3;
 
-/// Maximum parallelism (persistent workers + calling thread) used for a single image pass so
-/// high-core hosts bound total resample threads instead of spawning threads per resize.
-const MAX_RESAMPLE_WORKERS: usize = 16;
-
 /// Shared synchronization state for one synchronous [`over_rows`] scatter/gather batch.
 struct BatchState {
     remaining: AtomicUsize,
@@ -288,13 +284,13 @@ impl RowJob {
     }
 }
 
-/// Bounded process-wide worker thread pool for LANCZOS row passes.
-///
-/// Concurrent requests share these fixed worker threads rather than spawning a fresh OS thread
-/// per resize pass, preventing thread-creation storms and host oversubscription.
+/// Process-wide worker thread pool for LANCZOS row passes sized from host CPU parallelism,
+/// spawning background worker threads lazily on demand up to `available_parallelism - 1`.
 struct ResamplePool {
-    /// Total parallelism (persistent background workers + the calling thread).
+    /// Total parallelism (background workers + calling thread), derived from host CPUs.
     parallelism: usize,
+    /// Number of background worker threads spawned so far (monotonically grows on demand).
+    spawned: Mutex<usize>,
     queue: Mutex<VecDeque<RowJob>>,
     wake: Condvar,
 }
@@ -306,25 +302,34 @@ impl ResamplePool {
     }
 
     fn new() -> Self {
-        let parallelism = std::thread::available_parallelism()
-            .map_or(1, |count| count.get().clamp(1, MAX_RESAMPLE_WORKERS));
         Self {
-            parallelism,
+            parallelism: crate::limits::host_parallelism(),
+            spawned: Mutex::new(0),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
         }
     }
 
-    fn ensure_workers(&'static self) {
-        static STARTED: OnceLock<()> = OnceLock::new();
-        STARTED.get_or_init(|| {
-            let background = self.parallelism.saturating_sub(1);
-            for index in 0..background {
-                let _ = std::thread::Builder::new()
-                    .name(format!("hlse-media-resample-{index}"))
-                    .spawn(move || self.worker_loop());
+    fn ensure_workers(&'static self, needed_background: usize) {
+        let target = needed_background.min(self.parallelism.saturating_sub(1));
+        if target == 0 {
+            return;
+        }
+        let mut spawned = self
+            .spawned
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while *spawned < target {
+            let index = *spawned;
+            if std::thread::Builder::new()
+                .name(format!("hlse-media-resample-{index}"))
+                .spawn(move || self.worker_loop())
+                .is_err()
+            {
+                break;
             }
-        });
+            *spawned += 1;
+        }
     }
 
     fn worker_loop(&self) {
@@ -404,8 +409,8 @@ fn over_rows<F: Fn(usize, &mut [u8]) + Sync>(out: &mut [u8], row_bytes: usize, w
         return;
     }
 
-    pool.ensure_workers();
     let workers = pool.parallelism.min(rows);
+    pool.ensure_workers(workers.saturating_sub(1));
     let run = rows.div_ceil(workers).max(1);
 
     let mut bands = out.chunks_mut(run * row_bytes);

@@ -3,19 +3,12 @@
 
 use std::collections::BTreeSet;
 use std::os::fd::{AsRawFd as _, OwnedFd};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ::service::{Checkpointable as _, Connection, ConnectionSnapshot, FdTable};
 use proto::process::{self, Spawn, to_host};
 
 use super::{Asker, Child, Key, LiveProcess, Reservation};
-
-/// Initial backoff between `/proc` session-empty checks once an OS process itself has already
-/// exited (`pidfd` readable) and its session has been sent `SIGKILL`.
-const SESSION_REAP_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
-
-/// Upper cap for post-exit session-empty backoff.
-const SESSION_REAP_BACKOFF_MAX: Duration = Duration::from_millis(250);
 
 /// Immediate outcome of [`super::Supervisor::spawn_or_defer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +21,7 @@ pub(crate) enum SpawnOutcome {
 }
 
 /// Draining state of a supervised OS [`Process`] moving toward OS exit and shell reap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) struct Draining {
     /// When `SIGTERM` / final `StopEpoch` grace began (`None` if `SIGKILL` was already sent).
     pub(super) terminated: Option<Instant>,
@@ -40,8 +33,9 @@ pub(super) struct Draining {
     /// Whether a hosted epoch reported a sticky GPU fault requiring full OS exit + reap before
     /// settling any epoch on this process.
     pub(super) sticky_fault: bool,
-    /// Number of post-exit session-empty checks performed so backoff stays bounded.
-    pub(super) session_checks: u32,
+    /// Kernel `pidfd`s for lingering session members watched via `poll(2)` after the leader OS
+    /// process itself exited, eliminating `/proc` timer polling before `reap`.
+    pub(super) session_wait: Vec<OwnedFd>,
 }
 
 impl Draining {
@@ -51,7 +45,7 @@ impl Draining {
             killed: false,
             exited: false,
             sticky_fault,
-            session_checks: 0,
+            session_wait: Vec::new(),
         }
     }
 
@@ -61,17 +55,8 @@ impl Draining {
             killed: true,
             exited,
             sticky_fault,
-            session_checks: 0,
+            session_wait: Vec::new(),
         }
-    }
-
-    /// Next bounded delay for re-checking whether lingering session members cleared after the
-    /// leader OS process itself already exited.
-    pub(super) fn session_reap_delay(&self) -> Duration {
-        let shift = self.session_checks.min(5);
-        SESSION_REAP_BACKOFF_INITIAL
-            .saturating_mul(1_u32 << shift)
-            .min(SESSION_REAP_BACKOFF_MAX)
     }
 }
 
@@ -205,13 +190,17 @@ impl Process {
             .flat_map(|epoch| epoch.gpus.iter().copied())
     }
 
-    /// Poll descriptors that wake the service loop for this process: its `pidfd` (until exited)
-    /// and its `--host-control` socketpair (readable, plus writable if frames are queued).
+    /// Poll descriptors that wake the service loop for this process: its `pidfd` (until exited),
+    /// any lingering session member `pidfd`s (after exit), and its `--host-control` socketpair.
     pub(super) fn poll_fds(&self) -> Vec<libc::pollfd> {
         let mut fds = Vec::with_capacity(3);
-        let exited = self.draining.is_some_and(|d| d.exited);
+        let exited = self.draining.as_ref().is_some_and(|d| d.exited);
         if !exited {
             fds.push(::service::readable_fd(self.child.exit_descriptor()));
+        } else if let Some(draining) = &self.draining {
+            for fd in &draining.session_wait {
+                fds.push(::service::readable_fd(fd.as_raw_fd()));
+            }
         }
         if let Some(control) = &self.control {
             fds.extend_from_slice(&control.poll_fds());

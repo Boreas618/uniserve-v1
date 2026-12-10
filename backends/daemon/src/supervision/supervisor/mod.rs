@@ -626,15 +626,21 @@ impl Supervisor {
             }
         }
 
-        let pid = self.start_os_process(
+        let mode = if use_previous {
+            ProcessMode::PreviousBuild
+        } else if shared {
+            ProcessMode::Shared
+        } else {
+            ProcessMode::Isolated
+        };
+        let key = Key {
             owner,
             asker,
-            spawn,
-            &launch,
-            placement,
-            use_previous,
-            shared,
-        )?;
+            group: spawn.group.clone(),
+            rank: spawn.rank,
+            generation: spawn.generation,
+        };
+        let pid = self.start_os_process(key, spawn, &launch, placement, mode)?;
         Ok(SpawnOutcome::Spawned(pid))
     }
 
@@ -752,39 +758,28 @@ impl Supervisor {
         if let Some(process) = self.processes.get_mut(&process_id) {
             process.control = None;
             process.shared = false;
-            if !process.has_live_work() && process.draining.is_none() {
+            if process.epochs.iter().any(Epoch::is_stopping) && process.draining.is_none() {
+                signal_session(process.child.id(), libc::SIGTERM);
                 process.draining = Some(Draining::terminating(Instant::now(), false));
             }
         }
-        let pid =
-            self.start_os_process(key.owner, key.asker, spawn, &launch, placement, false, true)?;
+        let pid = self.start_os_process(key, spawn, &launch, placement, ProcessMode::Shared)?;
         Ok(SpawnOutcome::Spawned(pid))
     }
 
-    /// Starts a new OS `hlse engine` process (shared with `--host-control` when `shared`, or
-    /// isolated with `control = None` for standby replicas and retained previous builds) and
-    /// registers its initial [`Epoch`] in `self.processes`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "launch identity, parsed launch payload, resolved placement, and isolation flags"
-    )]
+    /// Starts a new OS `hlse engine` process (shared with `--host-control`, isolated for standby
+    /// replicas, or isolated on a retained previous build) and registers its initial [`Epoch`] in
+    /// `self.processes`.
     fn start_os_process(
         &mut self,
-        owner: Owner,
-        asker: Asker,
+        key: Key,
         spawn: &Spawn,
         launch: &proto::config::EngineArgs,
         placement: Placement,
-        use_previous: bool,
-        shared: bool,
+        mode: ProcessMode,
     ) -> Result<u32, String> {
-        let key = Key {
-            owner,
-            asker,
-            group: spawn.group.clone(),
-            rank: spawn.rank,
-            generation: spawn.generation,
-        };
+        let use_previous = mode == ProcessMode::PreviousBuild;
+        let shared = mode == ProcessMode::Shared;
         self.gpus.claim(&placement.gpus).map_err(|refusal| {
             self.release_unused_gpus();
             format!(
@@ -813,7 +808,7 @@ impl Supervisor {
         };
 
         // A repeated spawn for an already-tracked launch replaces the prior epoch cleanly.
-        self.replace_duplicate_key(&key, asker);
+        self.replace_duplicate_key(&key, key.asker);
 
         let pid = child.id();
         let gpus: BTreeSet<u32> = placement.gpus.into_iter().collect();
@@ -1112,7 +1107,10 @@ impl Supervisor {
                     any_unsent = true;
                 }
             }
-            if any_unsent && !process.has_live_work() && process.draining.is_none() {
+            if any_unsent && process.draining.is_none() {
+                // Control channel is absent or broken: a stopping epoch inside this process
+                // cannot be stopped individually, so terminate the OS process immediately rather
+                // than leaving the stopping epoch wedged until `STOP_BOUND`.
                 signal_session(process.child.id(), libc::SIGTERM);
                 process.control = None;
                 process.shared = false;
@@ -1193,7 +1191,7 @@ impl Supervisor {
                     any_unsent = true;
                 }
             }
-            if any_unsent && !process.has_live_work() && process.draining.is_none() {
+            if any_unsent && process.draining.is_none() {
                 signal_session(process.child.id(), libc::SIGTERM);
                 process.control = None;
                 process.shared = false;
@@ -1311,7 +1309,7 @@ impl Supervisor {
             let Some(process) = self.processes.get_mut(&process_id) else {
                 continue;
             };
-            let already_exited = process.draining.is_some_and(|d| d.exited);
+            let already_exited = process.draining.as_ref().is_some_and(|d| d.exited);
             if !already_exited && child_exited(&mut process.child, process_id) {
                 // Drain any final `EpochExited` frames buffered before OS exit.
                 self.poll_process_control(
@@ -1327,7 +1325,7 @@ impl Supervisor {
                 process.control = None;
                 process.shared = false;
                 late_retries.extend(extract_spawning_epochs(process));
-                let sticky = process.draining.is_some_and(|d| d.sticky_fault);
+                let sticky = process.draining.as_ref().is_some_and(|d| d.sticky_fault);
                 signal_session(process.child.id(), libc::SIGKILL);
                 process.draining = Some(Draining::killed(true, sticky));
             }
@@ -1351,11 +1349,12 @@ impl Supervisor {
                     draining.killed = true;
                 }
                 if draining.exited {
-                    if !session_lives(process.child.id()) {
+                    let members = session_members(process.child.id());
+                    if members.is_empty() {
+                        draining.session_wait.clear();
                         match process.child.reap() {
                             Ok(status) => reaped_processes.push((process_id, status)),
                             Err(error) => {
-                                draining.session_checks = draining.session_checks.saturating_add(1);
                                 tracing::warn!(
                                     process_id,
                                     pid = process.child.id(),
@@ -1365,7 +1364,17 @@ impl Supervisor {
                             }
                         }
                     } else {
-                        draining.session_checks = draining.session_checks.saturating_add(1);
+                        // Signal any surviving session groups again and watch each live member via
+                        // kernel `pidfd` so the service loop wakes event-driven upon member exit.
+                        signal_session(process.child.id(), libc::SIGKILL);
+                        draining.session_wait = members
+                            .into_iter()
+                            .filter_map(|member| {
+                                u32::try_from(member.pid)
+                                    .ok()
+                                    .and_then(|pid| ::service::pidfd_open(pid).ok())
+                            })
+                            .collect();
                     }
                 }
             }
@@ -1386,7 +1395,7 @@ impl Supervisor {
                     "removed the NCCL shared memory a process left"
                 );
             }
-            let sticky_reason = if process.draining.is_some_and(|d| d.sticky_fault) {
+            let sticky_reason = if process.draining.as_ref().is_some_and(|d| d.sticky_fault) {
                 Some(
                     process
                         .epochs
@@ -1713,7 +1722,7 @@ impl Supervisor {
         }
 
         if closed {
-            let mut orphaned_live = Vec::new();
+            let mut orphaned_replies = Vec::new();
             if let Some(process) = self.processes.get_mut(&process_id) {
                 let os_exited = child_exited(&mut process.child, process_id);
                 process.control = None;
@@ -1724,27 +1733,32 @@ impl Supervisor {
                         idx += 1;
                         continue;
                     }
-                    let Epoch {
-                        key,
-                        state:
-                            EpochState::Spawning {
-                                request_id,
-                                host_request,
-                                spawn,
-                                reserved,
-                                cancelled,
-                                ..
-                            },
-                        ..
-                    } = process.epochs.swap_remove(idx)
-                    else {
-                        continue;
-                    };
-                    // Spawns never sent to the host (`host_request == None`) or whose OS process
-                    // has confirmed exited (`pidfd` readable) can safely retry on a fresh process.
-                    // An in-flight `SpawnEpoch` on a still-living OS process fails explicitly to
-                    // prevent split-brain duplicate launches.
-                    if host_request.is_none() || os_exited {
+                    let safe_to_retry = matches!(
+                        process.epochs[idx].state,
+                        EpochState::Spawning {
+                            host_request: None,
+                            ..
+                        }
+                    ) || os_exited;
+                    if safe_to_retry {
+                        // Spawns never sent to the host (`host_request == None`) or whose OS
+                        // process has confirmed exited (`pidfd` readable) can safely retry on a
+                        // fresh process.
+                        let Epoch {
+                            key,
+                            state:
+                                EpochState::Spawning {
+                                    request_id,
+                                    spawn,
+                                    reserved,
+                                    cancelled,
+                                    ..
+                                },
+                            ..
+                        } = process.epochs.swap_remove(idx)
+                        else {
+                            continue;
+                        };
                         retry_spawns.push(RetrySpawn {
                             key,
                             request_id,
@@ -1752,46 +1766,64 @@ impl Supervisor {
                             reserved,
                             cancelled,
                         });
-                    } else {
-                        orphaned_live.push(RetrySpawn {
-                            key,
-                            request_id,
-                            spawn,
-                            reserved,
-                            cancelled,
-                        });
+                        continue;
                     }
+                    // In-flight `SpawnEpoch` on a still-living OS process: retain the epoch and
+                    // its GPU ownership in `EpochState::Stopping` until the OS process exits and
+                    // is reaped, preventing split-brain duplicate launches or premature stop/port
+                    // release while the OS process may still hold them.
+                    let key = process.epochs[idx].key.clone();
+                    let reason = format!(
+                        "host control channel closed while SpawnEpoch for engine {} was \
+                         in flight (OS process still alive)",
+                        key.generation
+                    );
+                    let prev_state = std::mem::replace(
+                        &mut process.epochs[idx].state,
+                        EpochState::Stopping {
+                            report: key.asker,
+                            reason: Some(reason.clone()),
+                            reported_exit: None,
+                        },
+                    );
+                    if let EpochState::Spawning {
+                        request_id,
+                        cancelled,
+                        cancel_stop,
+                        ..
+                    } = prev_state
+                    {
+                        if let EpochState::Stopping { report, .. } = &mut process.epochs[idx].state
+                            && let Some(stop_asker) = cancel_stop
+                        {
+                            *report = stop_asker;
+                        }
+                        if !cancelled {
+                            orphaned_replies.push((
+                                key.asker,
+                                proto::process::Reply {
+                                    id: request_id,
+                                    error: reason,
+                                    kind: None,
+                                    lost: true,
+                                },
+                            ));
+                        }
+                    }
+                    idx += 1;
                 }
-                if !process.has_live_work()
+                if !os_exited
                     && process.epochs.iter().any(Epoch::is_stopping)
                     && process.draining.is_none()
                 {
+                    // With `--host-control` gone, stopping/orphaned epochs can only settle when
+                    // the OS process exits; signal `SIGTERM` immediately rather than waiting out
+                    // `STOP_BOUND`.
+                    signal_session(process.child.id(), libc::SIGTERM);
                     process.draining = Some(Draining::terminating(now, false));
                 }
             }
-            for orphaned in orphaned_live {
-                *gpus_changed = true;
-                for (id, held) in orphaned.reserved {
-                    self.reservations.insert(id, held);
-                }
-                if orphaned.cancelled {
-                    self.mark_stopped_key(&orphaned.key);
-                } else {
-                    self.spawned_replies.push((
-                        orphaned.key.asker,
-                        proto::process::Reply {
-                            id: orphaned.request_id,
-                            error: format!(
-                                "host control channel closed while SpawnEpoch for engine {} was \
-                                 in flight (OS process still alive)",
-                                orphaned.key.generation
-                            ),
-                            kind: None,
-                            lost: true,
-                        },
-                    ));
-                }
-            }
+            self.spawned_replies.extend(orphaned_replies);
         }
     }
 
@@ -1965,8 +1997,8 @@ impl Supervisor {
     }
 
     /// Exact time until the next deadline the supervisor must act on: a stop's [`STOP_BOUND`], a
-    /// draining process's [`TERMINATE_GRACE`] (`SIGTERM` → `SIGKILL`), or bounded backoff while an
-    /// already-exited OS process waits for lingering session members to clear before `reap`.
+    /// draining process's [`TERMINATE_GRACE`] (`SIGTERM` → `SIGKILL`), or immediate re-check when
+    /// an exited process's lingering session members cleared before `pidfd_open`.
     /// Returns `None` when purely waiting on `pidfd` / `--host-control` descriptors in `poll(2)`.
     pub(crate) fn next_look(&self) -> Option<Duration> {
         let now = Instant::now();
@@ -1979,11 +2011,15 @@ impl Supervisor {
             consider(stopping.deadline.saturating_duration_since(now));
         }
         for process in self.processes.values() {
-            let Some(draining) = process.draining else {
+            let Some(draining) = process.draining.as_ref() else {
                 continue;
             };
             if draining.exited {
-                consider(draining.session_reap_delay());
+                // When `session_wait` holds kernel pidfds for lingering members, `poll_fds()`
+                // wakes us event-driven; only schedule an immediate turn if none could be opened.
+                if draining.session_wait.is_empty() {
+                    consider(Duration::ZERO);
+                }
             } else if !draining.killed {
                 let remaining = match draining.terminated {
                     Some(started) => (started + TERMINATE_GRACE).saturating_duration_since(now),
@@ -2103,10 +2139,19 @@ fn signal_session(leader: u32, signal: libc::c_int) {
     }
 }
 
-/// Whether a process other than `leader` itself is still in the session `leader` leads.
-fn session_lives(leader: u32) -> bool {
+/// Isolation mode for a newly spawned OS `hlse engine` process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessMode {
+    Shared,
+    Isolated,
+    PreviousBuild,
+}
+
+/// Live non-leader members still in the session `leader` leads.
+fn session_members(leader: u32) -> Vec<::service::session::Member> {
     libc::pid_t::try_from(leader)
-        .is_ok_and(|leader| !::service::session::members(leader).is_empty())
+        .map(::service::session::members)
+        .unwrap_or_default()
 }
 
 impl Supervisor {
@@ -2239,7 +2284,7 @@ impl ::service::Checkpointable for Supervisor {
                     killed,
                     exited: false,
                     sticky_fault,
-                    session_checks: 0,
+                    session_wait: Vec::new(),
                 }
             });
             let epochs = proc_snap

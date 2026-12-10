@@ -465,16 +465,16 @@ fn await_host_ready(directory: &std::path::Path, engine: &mut Engine, generation
 }
 
 /// Same-build launches multiplex into one resident OS process over `--host-control`: a launch
-/// pipelined while the first host is still in `HostPhase::Starting` defers and shares that host
-/// once `HostHello` arrives, and a subsequent launch on the `HostPhase::Ready` host receives both
-/// its sealed `EngineArgs` memfd and reserved TCP store listener via `SCM_RIGHTS`.
+/// pipelined while the first process is still awaiting `HostHello` queues in `EpochState::Spawning`
+/// and shares that process once `HostHello` arrives, and a subsequent launch on the ready process
+/// receives both its sealed `EngineArgs` memfd and reserved TCP store listener via `SCM_RIGHTS`.
 #[test]
 fn same_build_spawns_multiplex_into_one_resident_host_and_pass_reserved_sockets() {
     let directory = tempfile::tempdir().unwrap();
     let node = Node::start(&directory, "node");
     let mut engine = Engine::connect(node.address());
 
-    // Pipeline slot 1 and slot 2 back-to-back so slot 2 exercises `HostPhase::Starting` deferral.
+    // Pipeline slot 1 and slot 2 back-to-back so slot 2 exercises queued `EpochState::Spawning`.
     let req1 = engine.send(request::Kind::Spawn(host_launch(
         node.address(),
         "node",

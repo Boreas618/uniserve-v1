@@ -182,7 +182,9 @@ impl ActiveStreams {
         let future = task(pause_rx, permit);
         let mut entries = service::lock(&self.entries);
         let Some(entries) = entries.as_mut() else {
-            // An exec's pause came meanwhile: the response does not start.
+            // Release the entries mutex before dropping `future`: `future` owns `StreamPermit`
+            // whose `Drop` re-acquires `self.entries`.
+            drop(entries);
             drop(future);
             return false;
         };
@@ -1566,6 +1568,41 @@ mod tests {
         streams.resume_paused(handed);
         assert_eq!(*service::lock(&resumed), vec![id]);
         assert!(streams.spawn(id, true, None, |_pause, _permit| async {}));
+        shutdown.cancel();
+    }
+
+    /// Regression test: if `pause_all` freezes `ActiveStreams::entries` after `spawn`'s initial
+    /// check and before registration, dropping the unspawned future (which owns `StreamPermit`)
+    /// must not re-acquire `self.entries` under the same lock or leak the in-flight permit.
+    #[tokio::test]
+    async fn spawn_racing_with_pause_all_releases_permit_without_deadlock() {
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (id, _client) = connection(&conns, &shutdown);
+
+        let permit = streams.try_admit(1).expect("admit one compute slot");
+        assert_eq!(streams.count(), 1);
+
+        let racing_streams = Arc::clone(&streams);
+        let spawned = streams.spawn(id, false, Some(permit), move |_pause, held_permit| {
+            // Deterministically simulate `pause_all` freezing `entries` while `task` builds its
+            // future outside the lock.
+            service::lock(&racing_streams.entries).take();
+            async move {
+                let _keep = held_permit;
+            }
+        });
+
+        assert!(
+            !spawned,
+            "spawn must reject registration once entries is frozen"
+        );
+        assert_eq!(
+            streams.count(),
+            0,
+            "dropped future must release its StreamPermit in-flight slot"
+        );
         shutdown.cancel();
     }
 }

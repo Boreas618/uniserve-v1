@@ -18,8 +18,9 @@ use proto::media::ArtifactMedia as _;
 use service::{Connection, Lifeline};
 
 use super::protocol::{
-    CHANNEL_OPTION, LIFELINE_OPTION, Request, Response, ensure_no_descriptors,
-    map_optional_payload, optional_fd, response_error, seal_from_writer, seal_to_memfd,
+    CHANNEL_OPTION, CPU_LIMIT_OPTION, LIFELINE_OPTION, OUTPUT_BYTES_OPTION, Request, Response,
+    ensure_no_descriptors, map_optional_payload, optional_fd, response_error, seal_from_writer,
+    seal_to_memfd,
 };
 use crate::limits::{ChildLimits, STREAM_CHUNK_BYTES};
 use crate::types::{AudioTransform, ContainerFormat, DecodedTrack, Rgb24Frames, VideoClip};
@@ -114,6 +115,10 @@ impl Client {
             .arg(channel_fd.to_string())
             .arg(LIFELINE_OPTION)
             .arg(lifeline_fd.to_string())
+            .arg(CPU_LIMIT_OPTION)
+            .arg(limits.cpu_limit().as_secs().to_string())
+            .arg(OUTPUT_BYTES_OPTION)
+            .arg(limits.output_bytes.to_string())
             .args(service::logging::arguments())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -624,6 +629,7 @@ impl Client {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            // Wait event-driven in the kernel for the child to close its channel peer on exit.
             let deadline = Instant::now() + timeout;
             loop {
                 if matches!(self.child.try_wait(), Ok(Some(_))) {
@@ -633,7 +639,20 @@ impl Client {
                 if remaining.is_zero() {
                     return false;
                 }
-                std::thread::park_timeout(remaining.min(Duration::from_millis(5)));
+                let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+                let mut fds = libc::pollfd {
+                    fd: self.connection.as_raw_fd(),
+                    events: libc::POLLIN | libc::POLLHUP,
+                    revents: 0,
+                };
+                // SAFETY: `fds` points to one initialized `pollfd` referencing our open socketpair.
+                let rc = unsafe { libc::poll(&mut fds, 1, timeout_ms) };
+                if rc == 0 {
+                    return false;
+                }
+                if rc < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return false;
+                }
             }
         }
     }
@@ -662,7 +681,7 @@ impl Drop for Client {
 ///
 /// No child is spawned until the first FFmpeg-backed operation is invoked, so pure-text processes
 /// incur zero process overhead. Stateless calls (probes, decodes, reads, encodes) each take a
-/// child of their own from a pool of at most [`CHILD_PROCESSES`] children, spawning one when none
+/// child of their own from a pool of at most [`ChildLimits::pool_capacity`] children, spawning one when none
 /// is idle, and run without holding any lock the supervisor's other calls need: a call that does
 /// not end holds only its own child, until its deadline ([`Client::call`]) ends that child.
 ///
@@ -685,7 +704,7 @@ pub struct SupervisedClient {
 }
 
 /// The children of [`SupervisedClient`] serving stateless calls: the idle ones, and how many
-/// calls hold one (or are spawning one). `idle.len() + busy` never exceeds [`CHILD_PROCESSES`].
+/// calls hold one (or are spawning one). `idle.len() + busy` never exceeds [`ChildLimits::pool_capacity`].
 #[derive(Default)]
 struct Pool {
     idle: Vec<Client>,
@@ -807,7 +826,7 @@ impl SupervisedClient {
         self.spawn_child()
     }
 
-    /// Returns a healthy container child to the idle pool if below [`CHILD_PROCESSES`], or drops
+    /// Returns a healthy container child to the idle pool if below [`ChildLimits::pool_capacity`], or drops
     /// it cleanly otherwise.
     #[cfg(not(feature = "ffmpeg"))]
     pub(crate) fn return_container_client(&self, mut client: Client) {

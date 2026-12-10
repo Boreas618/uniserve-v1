@@ -935,12 +935,12 @@ mod tests {
     #[test]
     fn a_contract_that_does_not_read_fails_the_resolution() {
         for (contract, refusal) in [
-            ("{ not json", "fastvideo_inference.json"),
+            ("{ not json", "pipeline_inference.json"),
             (r#"{"base_model_revision": 7}"#, "base_model_revision"),
         ] {
             let export = holding(&[
                 ("modular_model_index.json", PIPELINE_INDEX),
-                ("fastvideo_inference.json", contract),
+                ("pipeline_inference.json", contract),
             ]);
             let config = serving_directory(export.path());
             let error = resolve_through(&config, &Locks::default(), None, None).unwrap_err();
@@ -950,7 +950,7 @@ mod tests {
 
         let export = holding(&[
             ("modular_model_index.json", PIPELINE_INDEX),
-            ("fastvideo_inference.json", r#"{"task": "t2av"}"#),
+            ("pipeline_inference.json", r#"{"task": "t2av"}"#),
         ]);
         let config = serving_directory(export.path());
         let checkpoints = resolve_through(&config, &Locks::default(), None, None).unwrap();
@@ -973,7 +973,7 @@ mod tests {
         let export = [
             ("modular_model_index.json", PIPELINE_INDEX),
             (
-                "fastvideo_inference.json",
+                "pipeline_inference.json",
                 r#"{"base_model_revision": "hf://Org/Base@main"}"#,
             ),
         ];

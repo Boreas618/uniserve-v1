@@ -139,6 +139,9 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
     let mut child = command
         .spawn()
         .map_err(|error| format!("starting the description: {error}"))?;
+    // Open the child's kernel `pidfd` immediately while unreaped so post-stdout exit waiting
+    // blocks in `poll(2)` with zero polling timers.
+    let pidfd = service::pidfd_open(child.id()).ok();
     // The output is read beside the input's write, so a description larger than the pipe's
     // buffer does not block its process before it ends.
     let (output_ended, output_end) = std::sync::mpsc::channel();
@@ -167,7 +170,6 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
         // The output ended, or no output was taken: wait for process exit via pidfd until
         // `deadline` rather than polling with `thread::sleep`.
         Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let pidfd = service::pidfd_open(child.id()).ok();
             loop {
                 match child.try_wait() {
                     Ok(Some(status)) => break Ok(status),
@@ -188,9 +190,11 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
                                 [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
                             let _ = rustix::event::poll(&mut fds, Some(&timeout));
                         } else {
-                            // Fallback only if `pidfd_open` failed (e.g. process already racing
-                            // exit): park briefly rather than busy-spinning with `yield_now`.
-                            std::thread::park_timeout(remaining.min(Duration::from_millis(5)));
+                            // `pidfd_open` failed on Linux only if the child already exited or
+                            // pidfd is unavailable: block on `wait()` directly without polling.
+                            break child
+                                .wait()
+                                .map_err(|error| format!("awaiting the description: {error}"));
                         }
                     }
                     Err(error) => break Err(format!("awaiting the description: {error}")),

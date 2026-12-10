@@ -725,12 +725,6 @@ pub(super) enum SwitchingRecovery {
     Stopped,
 }
 
-/// Initial backoff between switchover-status RPC queries while waiting for a restarting target.
-const SWITCHOVER_QUERY_BACKOFF_INITIAL: Duration = Duration::from_millis(200);
-
-/// Maximum backoff between switchover-status RPC queries.
-const SWITCHOVER_QUERY_BACKOFF_MAX: Duration = Duration::from_secs(5);
-
 /// Blocks inside kernel `poll(2)` on `[cancel, listener, connecting...]` until `target_host`
 /// rejoins with a decisive `Hello` or `cancel` fires. Zero polling and zero `unsafe`.
 fn wait_join_rejoin(
@@ -810,7 +804,7 @@ pub(super) async fn recover_switching(
         .and_then(|id| id.join)
         .and_then(|ep| Daemon::bind_join(&ep).ok())
         .map(|(listener, _)| listener);
-    let (_cancel_join, mut join_task) = match join_listener {
+    let (cancel_join, mut join_task) = match join_listener {
         Some(listener) => {
             let (cancel, cancellation) = service::Cancel::new()
                 .context("creating cancellation for switchover recovery listener")?;
@@ -831,13 +825,23 @@ pub(super) async fn recover_switching(
             }
         });
 
-    let mut query_backoff = SWITCHOVER_QUERY_BACKOFF_INITIAL;
+    // Derive query timeout and retry bounds directly from the deployment's lease and report
+    // cadence (`node_lease / 10` = heartbeat interval, `node_lease / 3` = member lease window).
+    let query_timeout = (config.service.admin.node_lease / 10).max(Duration::from_millis(1));
+    let backoff_initial = config
+        .engine
+        .worker
+        .report_period
+        .min(query_timeout)
+        .max(Duration::from_millis(1));
+    let backoff_max = (config.service.admin.node_lease / 3).max(backoff_initial);
+    let mut query_backoff = backoff_initial;
     let mut next_query = tokio::time::Instant::now();
     let mut in_flight_query: Option<
         tokio::task::JoinHandle<anyhow::Result<proto::process::HandoverStatus>>,
     > = None;
 
-    loop {
+    let decision = loop {
         let join_ready = async {
             match join_task.as_mut() {
                 Some(task) => task.await.ok().flatten(),
@@ -860,11 +864,11 @@ pub(super) async fn recover_switching(
         };
 
         tokio::select! {
-            () = shutdown.cancelled() => return Ok(SwitchingRecovery::Stopped),
+            () = shutdown.cancelled() => break SwitchingRecovery::Stopped,
             rejoined = join_ready => {
                 join_task = None;
                 if let Some(decision) = rejoined {
-                    return Ok(decision);
+                    break decision;
                 }
             }
             () = query_due => {
@@ -876,7 +880,7 @@ pub(super) async fn recover_switching(
                             &ep,
                             &dep,
                             rev,
-                            Duration::from_secs(2),
+                            query_timeout,
                             proto::ENGINE_INTERFACE,
                         )
                     }));
@@ -888,17 +892,23 @@ pub(super) async fn recover_switching(
                     && status.revision == switching.revision
                     && status.known
                 {
-                    return Ok(if status.taken {
+                    break if status.taken {
                         SwitchingRecovery::Taken
                     } else {
                         SwitchingRecovery::Resume
-                    });
+                    };
                 }
                 next_query = tokio::time::Instant::now() + query_backoff;
-                query_backoff = query_backoff
-                    .saturating_mul(2)
-                    .min(SWITCHOVER_QUERY_BACKOFF_MAX);
+                query_backoff = query_backoff.saturating_mul(2).min(backoff_max);
             }
         }
+    };
+
+    // Cancel and await the blocking join listener task before returning so `join_listener` is
+    // deterministically closed before the caller binds the join port again (avoiding EADDRINUSE).
+    drop(cancel_join);
+    if let Some(task) = join_task {
+        let _ = task.await;
     }
+    Ok(decision)
 }

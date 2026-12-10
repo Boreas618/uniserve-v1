@@ -553,19 +553,19 @@ impl LeaderService {
         {
             *finished = true;
         }
-        if let Some((_, pending, _, errors, _)) = &mut self.member_exec {
+        if let Some(round) = &mut self.member_exec {
             for host in &lost_hosts {
-                if pending.remove(host) {
-                    errors.push((
+                if round.pending.remove(host) {
+                    round.errors.push((
                         host.clone(),
                         format!("member node {host} disconnected before replying to daemon exec"),
                     ));
                 }
             }
-            if pending.is_empty()
-                && let Some((_, _, succeeded, errors, reply)) = self.member_exec.take()
+            if round.pending.is_empty()
+                && let Some(round) = self.member_exec.take()
             {
-                let _ = reply.send((succeeded, errors));
+                let _ = round.reply.send((round.succeeded, round.errors));
             }
         }
         self.members
@@ -865,7 +865,13 @@ impl LeaderService {
                     if pending.is_empty() {
                         let _ = reply.send((Vec::new(), errors));
                     } else {
-                        self.member_exec = Some((id, pending, Vec::new(), errors, reply));
+                        self.member_exec = Some(MemberExecRound {
+                            id,
+                            pending,
+                            succeeded: Vec::new(),
+                            errors,
+                            reply,
+                        });
                     }
                 }
                 SwitchoverOp::MemberExecRollback { hosts, reply } => {
@@ -905,7 +911,13 @@ impl LeaderService {
                     if pending.is_empty() {
                         let _ = reply.send((Vec::new(), errors));
                     } else {
-                        self.member_exec = Some((id, pending, Vec::new(), errors, reply));
+                        self.member_exec = Some(MemberExecRound {
+                            id,
+                            pending,
+                            succeeded: Vec::new(),
+                            errors,
+                            reply,
+                        });
                     }
                 }
                 SwitchoverOp::MemberExecCommit => {
@@ -932,29 +944,29 @@ impl LeaderService {
         let matches = self
             .member_exec
             .as_ref()
-            .is_some_and(|(id, _, _, _, _)| *id == reply.id);
+            .is_some_and(|round| round.id == reply.id);
         if !matches {
             return;
         }
-        let finished = if let Some((_, pending, succeeded, errors, _)) = &mut self.member_exec {
-            if pending.remove(host) {
+        let finished = if let Some(round) = &mut self.member_exec {
+            if round.pending.remove(host) {
                 if reply.ok {
-                    succeeded.push(host.to_owned());
+                    round.succeeded.push(host.to_owned());
                 } else {
                     let message = if reply.error.is_empty() {
                         format!("member node {host} refused daemon exec")
                     } else {
                         reply.error
                     };
-                    errors.push((host.to_owned(), message));
+                    round.errors.push((host.to_owned(), message));
                 }
             }
-            pending.is_empty()
+            round.pending.is_empty()
         } else {
             false
         };
-        if finished && let Some((_, _, succeeded, errors, reply)) = self.member_exec.take() {
-            let _ = reply.send((succeeded, errors));
+        if finished && let Some(round) = self.member_exec.take() {
+            let _ = round.reply.send((round.succeeded, round.errors));
         }
     }
 

@@ -20,6 +20,12 @@ pub const CHANNEL_OPTION: &str = "--channel";
 /// Command-line option naming the inherited lifeline pipe read-end descriptor.
 pub const LIFELINE_OPTION: &str = proto::LIFELINE_OPTION;
 
+/// Command-line option forwarding the per-call CPU limit in seconds (`ChildLimits::cpu_limit`).
+pub(super) const CPU_LIMIT_OPTION: &str = "--cpu-limit-secs";
+
+/// Command-line option forwarding the maximum output buffer size in bytes (`ChildLimits::output_bytes`).
+pub(super) const OUTPUT_BYTES_OPTION: &str = "--output-bytes";
+
 /// Upper bound on one media control frame (metadata only; bulk bytes travel in `memfd`s).
 const MAX_MESSAGE_BYTES: usize = 16 << 20;
 

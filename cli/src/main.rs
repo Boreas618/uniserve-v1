@@ -98,20 +98,11 @@ fn main() -> Result<std::process::ExitCode> {
     }
 }
 
-/// Maximum Tokio control-plane worker threads spawned by the daemon process.
-///
-/// The daemon performs network/IPC multiplexing rather than tensor compute; bounding workers to
-/// `min(available_parallelism, MAX_DAEMON_WORKERS)` preserves cgroup/affinity limits on small
-/// hosts while avoiding hundreds of idle epoll threads competing with GPU workers on large hosts.
-const MAX_DAEMON_WORKERS: usize = 16;
-
-/// The daemon's Tokio runtime: bounded to the process's available parallelism (affinity / cgroup
-/// quota) capped at [`MAX_DAEMON_WORKERS`].
+/// The daemon's Tokio runtime: one worker per CPU this process may run on (Tokio's default,
+/// the available parallelism, which follows the process's CPU affinity and cgroup quota), at
+/// Tokio's default thread stack.
 pub(crate) fn runtime() -> Result<tokio::runtime::Runtime> {
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |count| count.get().clamp(1, MAX_DAEMON_WORKERS));
     tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
         .enable_all()
         .build()
         .context("failed to build Tokio runtime")

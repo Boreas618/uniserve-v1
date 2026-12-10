@@ -1266,19 +1266,17 @@ pub(crate) struct LeaderService {
     switchover: Option<ActiveSwitchover>,
     /// Monotonic identifier for `ToMember::MemberExec` and `MemberExecRollback` rounds.
     next_member_exec: u64,
-    /// Coordinated member-daemon exec or rollback awaiting member replies:
-    /// `(round_id, pending_hosts, succeeded_hosts, errors, reply)`.
-    #[expect(
-        clippy::type_complexity,
-        reason = "in-flight member exec round state kept flat without a wrapper struct"
-    )]
-    member_exec: Option<(
-        u64,
-        std::collections::BTreeSet<String>,
-        Vec<String>,
-        Vec<(String, String)>,
-        Sender<MemberExecReport>,
-    )>,
+    /// Coordinated member-daemon exec or rollback awaiting member replies.
+    member_exec: Option<MemberExecRound>,
+}
+
+/// In-flight coordinated member-daemon exec or rollback round awaiting member replies.
+struct MemberExecRound {
+    id: u64,
+    pending: std::collections::BTreeSet<String>,
+    succeeded: Vec<String>,
+    errors: Vec<(String, String)>,
+    reply: Sender<MemberExecReport>,
 }
 
 /// Runs the leader's service from `service` until `stop`.

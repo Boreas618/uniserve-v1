@@ -631,3 +631,162 @@ fn declarative_active_revision_only_policy_filters_older_revisions_from_metrics(
         .collect();
     assert_eq!(kernels, ["new_kernel"]);
 }
+
+#[test]
+fn dirty_series_since_never_misses_writes_after_multi_entry_batches() {
+    let (store, clock) = store(Retention::default());
+    at(&clock, 1.0);
+    let target_id = 7_u64;
+
+    // 1. Heterogeneous batch of 64 entries advances `table.generation` by 64 while enqueuing 1 op.
+    let batch_entries: Vec<(String, Labels, Instrument, stats::Value)> = (0..64)
+        .map(|i| {
+            (
+                "batch_metric".to_owned(),
+                labels(&[("idx", &i.to_string())]),
+                Instrument::Counter,
+                stats::Value::Number(1.0),
+            )
+        })
+        .collect();
+    store
+        .record_batch_for(
+            target_id,
+            1,
+            batch_entries
+                .iter()
+                .map(|(n, l, i, v)| (n.as_str(), l.clone(), *i, v.clone())),
+        )
+        .unwrap();
+
+    // 2. Counter batch of 128 entries (e.g., MoE expert counts) advances `table.generation` by 128.
+    let expert_entries: Vec<(Labels, f64)> = (0..128)
+        .map(|i| (labels(&[("expert", &i.to_string())]), 2.0))
+        .collect();
+    store
+        .record_counters_batch_for(target_id, "expert_tokens_total", 1, &expert_entries)
+        .unwrap();
+
+    let (gen1, first) = store.stats().dirty_since(Duration::from_secs(60), 0);
+    assert!(gen1 >= 192, "expected table generation >= 192, got {gen1}");
+    assert!(!first.is_empty());
+
+    // Subsequent single writes MUST NOT be hidden by an early-exit comparing op counts to table
+    // generation.
+    at(&clock, 2.0);
+    store
+        .add("single_after_batch", &labels(&[("k", "1")]), 1, 5.0)
+        .unwrap();
+    let (gen2, second) = store.stats().dirty_since(Duration::from_secs(60), gen1);
+    assert!(
+        gen2 > gen1,
+        "generation must advance past {gen1}, got {gen2}"
+    );
+    assert!(
+        second.iter().any(|m| m.name == "single_after_batch"),
+        "dirty_series_since went blind after multi-entry batch: {second:?}"
+    );
+
+    // Idle call with no new writes returns empty and preserves generation.
+    let (gen3, empty) = store.stats().dirty_since(Duration::from_secs(60), gen2);
+    assert_eq!(gen3, gen2);
+    assert!(empty.is_empty());
+}
+
+#[test]
+fn retired_target_tombstone_prevents_late_writes_from_resurrecting_metrics() {
+    let (store, clock) = store(Retention::default());
+    at(&clock, 1.0);
+    let target_a = 11_u64;
+    let target_b = 12_u64;
+
+    // Target A writes, then retires; late writes must never reappear in `/metrics`.
+    store
+        .add_for(
+            target_a,
+            "target_counter_total",
+            &labels(&[("epoch", "1")]),
+            1,
+            3.0,
+        )
+        .unwrap();
+    store.retire_target(target_a);
+    // Target B retires BEFORE ever writing; late writes must still be rejected.
+    store.retire_target(target_b);
+
+    store
+        .add_for(
+            target_a,
+            "target_counter_total",
+            &labels(&[("epoch", "1")]),
+            1,
+            9.0,
+        )
+        .unwrap();
+    store
+        .set_for(
+            target_b,
+            "target_gauge",
+            &labels(&[("epoch", "2")]),
+            1,
+            42.0,
+        )
+        .unwrap();
+
+    let prom_rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    assert!(
+        !prom_rows
+            .iter()
+            .any(|row| row["name"] == "target_counter_total" || row["name"] == "target_gauge"),
+        "retired target leaked back into /metrics: {prom_rows:?}"
+    );
+}
+
+#[test]
+fn scalar_series_preserves_newest_gauge_and_atomic_counter_expire() {
+    let (store, clock) = store(Retention::default());
+    at(&clock, 20.0);
+    store
+        .set("ordered_gauge", &labels(&[("k", "a")]), 1, 200.0)
+        .unwrap();
+    // An older timestamp reading arriving late must not overwrite the newer gauge value.
+    at(&clock, 10.0);
+    store
+        .set("ordered_gauge", &labels(&[("k", "a")]), 1, 100.0)
+        .unwrap();
+
+    let gauge_val = |rows: &[serde_json::Value]| {
+        rows.iter()
+            .find(|r| r["name"] == "ordered_gauge")
+            .and_then(|r| r["value"].as_f64())
+    };
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    assert_eq!(gauge_val(&rows), Some(200.0));
+
+    // Expire clears both gauge and counter cleanly; subsequent writes start fresh.
+    at(&clock, 30.0);
+    store
+        .add("expiring_counter_total", &labels(&[("k", "a")]), 1, 7.0)
+        .unwrap();
+    store.expire("expiring_counter_total", |_| true);
+    let after_expire: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    assert!(
+        !after_expire
+            .iter()
+            .any(|r| r["name"] == "expiring_counter_total")
+    );
+    at(&clock, 31.0);
+    store
+        .add("expiring_counter_total", &labels(&[("k", "a")]), 1, 4.0)
+        .unwrap();
+    let after_rewrite: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    let val = after_rewrite
+        .iter()
+        .find(|r| r["name"] == "expiring_counter_total")
+        .and_then(|r| r["value"].as_f64());
+    assert_eq!(val, Some(4.0));
+}

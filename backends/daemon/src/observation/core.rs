@@ -15,9 +15,9 @@
 //!   [`Retention`]; when full under write-only load, writers flush a batch cleanly without
 //!   dropping samples or using ad-hoc try-drain threshold/budget magic constants.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -40,10 +40,6 @@ pub const SUBMITTER: &str = "submitter";
 
 /// Target partition ID for deployment-level metrics not owned by a single engine process.
 pub(super) const ROOT_TARGET: u64 = 0;
-
-/// Sentinel bit pattern in `AtomicU64` representing an absent / stale scalar series (`Store::check`
-/// rejects all non-finite values, so `NaN` can never collide with a valid reading).
-const STALE_BITS: u64 = f64::NAN.to_bits();
 
 /// Number of live monotonic counter slots tracked per local scheduler [`AtomicPage`].
 pub(super) const LIVE_COUNTER_COUNT: usize = 10;
@@ -170,24 +166,34 @@ struct LiveHistogram {
     histogram: proto::histogram::Histogram,
 }
 
+/// Atomically updated scalar series state so `(value, last_ns, stale_before)` never tear across
+/// concurrent `record`, `expire`, and `mark_stale` calls.
+struct ScalarState {
+    current: Option<(f64, i64)>,
+    stale_before: i64,
+}
+
+impl ScalarState {
+    const fn new() -> Self {
+        Self {
+            current: None,
+            stale_before: i64::MIN,
+        }
+    }
+}
+
 enum SeriesStorage {
-    Counter {
-        value_bits: AtomicU64,
-        last_ns: AtomicI64,
-        stale_before: AtomicI64,
-    },
-    Gauge {
-        value_bits: AtomicU64,
-        last_ns: AtomicI64,
-        stale_before: AtomicI64,
-    },
+    Counter(Mutex<ScalarState>),
+    Gauge(Mutex<ScalarState>),
     Histogram {
         current: ArcSwapOption<LiveHistogram>,
-        write_lock: Mutex<()>,
+        /// Serializes histogram writes and holds `stale_before` so older samples cannot resurrect
+        /// a marked-stale histogram.
+        stale_before: Mutex<i64>,
     },
 }
 
-/// Lock-free live summary of one `(name, labels, revision)` series read wait-free by `/metrics`.
+/// Live summary of one `(name, labels, revision)` series read by `/metrics`.
 struct AtomicSeries {
     storage: SeriesStorage,
 }
@@ -195,19 +201,11 @@ struct AtomicSeries {
 impl AtomicSeries {
     fn new(instrument: Instrument) -> Self {
         let storage = match instrument {
-            Instrument::Counter => SeriesStorage::Counter {
-                value_bits: AtomicU64::new(STALE_BITS),
-                last_ns: AtomicI64::new(i64::MIN),
-                stale_before: AtomicI64::new(i64::MIN),
-            },
-            Instrument::Gauge => SeriesStorage::Gauge {
-                value_bits: AtomicU64::new(STALE_BITS),
-                last_ns: AtomicI64::new(i64::MIN),
-                stale_before: AtomicI64::new(i64::MIN),
-            },
+            Instrument::Counter => SeriesStorage::Counter(Mutex::new(ScalarState::new())),
+            Instrument::Gauge => SeriesStorage::Gauge(Mutex::new(ScalarState::new())),
             Instrument::Histogram => SeriesStorage::Histogram {
                 current: ArcSwapOption::empty(),
-                write_lock: Mutex::new(()),
+                stale_before: Mutex::new(i64::MIN),
             },
         };
         Self { storage }
@@ -223,79 +221,39 @@ impl AtomicSeries {
 
     fn record(&self, value: &Value, now: i64) {
         match (&self.storage, value) {
-            (
-                SeriesStorage::Counter {
-                    value_bits,
-                    last_ns,
-                    ..
-                },
-                Value::Number(delta),
-            ) => {
-                let delta = *delta;
-                loop {
-                    let cur = value_bits.load(Ordering::Acquire);
-                    let next = if cur == STALE_BITS {
-                        delta
-                    } else {
-                        f64::from_bits(cur) + delta
-                    };
-                    if value_bits
-                        .compare_exchange_weak(
-                            cur,
-                            next.to_bits(),
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        if cur == STALE_BITS {
-                            last_ns.store(now, Ordering::Release);
-                        } else {
-                            last_ns.fetch_max(now, Ordering::Release);
-                        }
-                        break;
-                    }
+            (SeriesStorage::Counter(state), Value::Number(delta)) => {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if now < guard.stale_before {
+                    return;
                 }
+                guard.current = Some(match guard.current {
+                    Some((prev, prev_ns)) => (prev + *delta, prev_ns.max(now)),
+                    None => (*delta, now),
+                });
             }
-            (
-                SeriesStorage::Gauge {
-                    value_bits,
-                    last_ns,
-                    stale_before,
-                },
-                Value::Number(reading),
-            ) => {
-                let bits = reading.to_bits();
-                loop {
-                    let prev_ns = last_ns.load(Ordering::Acquire);
-                    let stale = stale_before.load(Ordering::Acquire);
-                    let is_stale = prev_ns == i64::MIN || prev_ns < stale;
-                    if !is_stale && now < prev_ns {
-                        return;
-                    }
-                    value_bits.store(bits, Ordering::Release);
-                    if prev_ns == now {
-                        break;
-                    }
-                    if last_ns
-                        .compare_exchange_weak(prev_ns, now, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                    {
-                        if last_ns.load(Ordering::Acquire) == now {
-                            value_bits.store(bits, Ordering::Release);
-                        }
-                        break;
-                    }
+            (SeriesStorage::Gauge(state), Value::Number(reading)) => {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if now < guard.stale_before {
+                    return;
                 }
+                if let Some((_, prev_ns)) = guard.current
+                    && now < prev_ns
+                {
+                    return;
+                }
+                guard.current = Some((*reading, now));
             }
             (
                 SeriesStorage::Histogram {
                     current,
-                    write_lock,
+                    stale_before,
                 },
                 Value::Histogram(incoming),
             ) => {
-                let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let stale = stale_before.lock().unwrap_or_else(PoisonError::into_inner);
+                if now < *stale {
+                    return;
+                }
                 let next = match current.load().as_deref() {
                     Some(existing) => {
                         let mut merged = existing.histogram.clone();
@@ -318,22 +276,14 @@ impl AtomicSeries {
 
     fn expire(&self) {
         match &self.storage {
-            SeriesStorage::Counter {
-                value_bits,
-                last_ns,
-                ..
-            } => {
-                value_bits.store(STALE_BITS, Ordering::Release);
-                last_ns.store(i64::MIN, Ordering::Release);
-            }
-            SeriesStorage::Gauge { last_ns, .. } => {
-                last_ns.store(i64::MIN, Ordering::Release);
+            SeriesStorage::Counter(state) | SeriesStorage::Gauge(state) => {
+                state.lock().unwrap_or_else(PoisonError::into_inner).current = None;
             }
             SeriesStorage::Histogram {
                 current,
-                write_lock,
+                stale_before,
             } => {
-                let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let _guard = stale_before.lock().unwrap_or_else(PoisonError::into_inner);
                 current.store(None);
             }
         }
@@ -341,50 +291,25 @@ impl AtomicSeries {
 
     fn mark_stale(&self, before: i64) {
         match &self.storage {
-            SeriesStorage::Counter {
-                value_bits,
-                last_ns,
-                stale_before,
-            } => {
-                if last_ns.load(Ordering::Acquire) < before {
-                    stale_before.fetch_max(before, Ordering::AcqRel);
-                    loop {
-                        let cur = value_bits.load(Ordering::Acquire);
-                        if cur == STALE_BITS || last_ns.load(Ordering::Acquire) >= before {
-                            break;
-                        }
-                        if value_bits
-                            .compare_exchange_weak(
-                                cur,
-                                STALE_BITS,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            )
-                            .is_ok()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-            SeriesStorage::Gauge {
-                last_ns,
-                stale_before,
-                ..
-            } => {
-                if last_ns.load(Ordering::Acquire) < before {
-                    stale_before.fetch_max(before, Ordering::Release);
+            SeriesStorage::Counter(state) | SeriesStorage::Gauge(state) => {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.stale_before = guard.stale_before.max(before);
+                if let Some((_, ns)) = guard.current
+                    && ns < guard.stale_before
+                {
+                    guard.current = None;
                 }
             }
             SeriesStorage::Histogram {
                 current,
-                write_lock,
+                stale_before,
             } => {
-                let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut stale = stale_before.lock().unwrap_or_else(PoisonError::into_inner);
+                *stale = (*stale).max(before);
                 if current
                     .load()
                     .as_deref()
-                    .is_some_and(|existing| existing.start < before)
+                    .is_some_and(|existing| existing.start < *stale)
                 {
                     current.store(None);
                 }
@@ -392,42 +317,14 @@ impl AtomicSeries {
         }
     }
 
-    /// Wait-free snapshot of this series' current value (`None` when stale or unwritten).
+    /// Snapshot of this series' current value (`None` when stale, expired, or unwritten).
     fn read(&self) -> Option<Bucket> {
         match &self.storage {
-            SeriesStorage::Counter {
-                value_bits,
-                last_ns,
-                stale_before,
-            } => {
-                let bits = value_bits.load(Ordering::Acquire);
-                let ns = last_ns.load(Ordering::Acquire);
-                if bits == STALE_BITS || ns == i64::MIN || ns < stale_before.load(Ordering::Acquire)
-                {
-                    return None;
-                }
-                Some(Bucket {
-                    start: ns,
-                    value: Value::Number(f64::from_bits(bits)),
-                    generation: 0,
-                })
-            }
-            SeriesStorage::Gauge {
-                value_bits,
-                last_ns,
-                stale_before,
-            } => {
-                let ns = last_ns.load(Ordering::Acquire);
-                if ns == i64::MIN || ns < stale_before.load(Ordering::Acquire) {
-                    return None;
-                }
-                let bits = value_bits.load(Ordering::Acquire);
-                if bits == STALE_BITS {
-                    return None;
-                }
-                Some(Bucket {
-                    start: ns,
-                    value: Value::Number(f64::from_bits(bits)),
+            SeriesStorage::Counter(state) | SeriesStorage::Gauge(state) => {
+                let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.current.map(|(value, start)| Bucket {
+                    start,
+                    value: Value::Number(value),
                     generation: 0,
                 })
             }
@@ -625,6 +522,32 @@ enum HistoryOp {
     },
 }
 
+/// Compact tombstone set for retired engine targets: collapses contiguous retired IDs `1..=N`
+/// into one watermark while also tracking out-of-order retirements exactly so late writes can
+/// never recreate a retired target partition in `/metrics`.
+#[derive(Default)]
+struct RetiredTargets {
+    contiguous: u64,
+    above: BTreeSet<u64>,
+}
+
+impl RetiredTargets {
+    fn insert(&mut self, id: u64) {
+        if id == ROOT_TARGET || id <= self.contiguous {
+            return;
+        }
+        self.above.insert(id);
+        while self.above.first().copied() == Some(self.contiguous + 1) {
+            self.above.pop_first();
+            self.contiguous += 1;
+        }
+    }
+
+    fn contains(&self, id: u64) -> bool {
+        id != ROOT_TARGET && (id <= self.contiguous || self.above.contains(&id))
+    }
+}
+
 /// Shared state of one observation store, independent of the read views and cursors that project
 /// it.
 pub(super) struct Core {
@@ -636,11 +559,16 @@ pub(super) struct Core {
     /// Live telemetry partitions keyed by `target_id` (`0` = deployment root, `1..` = engine
     /// targets), read wait-free on writes, `/metrics` scrapes, and `StatsLog` lines.
     targets: ArcSwap<BTreeMap<u64, Arc<TargetState>>>,
-    targets_lock: Mutex<()>,
+    /// Serializes target map updates and holds tombstones for retired `target_id`s.
+    retired_targets: Mutex<RetiredTargets>,
     /// Highest configuration revision written (for `ExportPolicy::ActiveRevisionOnly`).
     latest_revision: AtomicU64,
-    /// Monotonic write sequence bumped on every stats write so idle series ticks avoid locking.
-    write_seq: AtomicU64,
+    /// Count of [`HistoryOp`] batches submitted to `history_tx` (bumped before send).
+    enqueued_ops: AtomicU64,
+    /// Count of [`HistoryOp`] batches applied to `stats` (bumped after updating `drained_gen`).
+    drained_ops: AtomicU64,
+    /// Latest `stats::Table::generation()` observed under `self.stats` lock.
+    drained_gen: AtomicU64,
     /// Bounded channel offloading historical fine/coarse bucketing to `stats`.
     history_tx: Sender<HistoryOp>,
     history_rx: Receiver<HistoryOp>,
@@ -667,7 +595,7 @@ impl Core {
         let first = u64::try_from(nanos(clock.now())).unwrap_or(0) + 1;
         let events = events::Table::starting(first);
         let appended = watch::Sender::new(events.last());
-        let (history_tx, history_rx) = crossbeam_channel::bounded(limits.history_capacity);
+        let (history_tx, history_rx) = crossbeam_channel::bounded(limits.capacity);
 
         let mut initial_targets = BTreeMap::new();
         initial_targets.insert(ROOT_TARGET, Arc::new(TargetState::default()));
@@ -678,9 +606,11 @@ impl Core {
             registry: ArcSwap::from_pointee(HashMap::new()),
             registry_lock: Mutex::new(()),
             targets: ArcSwap::from_pointee(initial_targets),
-            targets_lock: Mutex::new(()),
+            retired_targets: Mutex::new(RetiredTargets::default()),
             latest_revision: AtomicU64::new(0),
-            write_seq: AtomicU64::new(0),
+            enqueued_ops: AtomicU64::new(0),
+            drained_ops: AtomicU64::new(0),
+            drained_gen: AtomicU64::new(0),
             history_tx,
             history_rx,
             stats: Mutex::new(stats::Table::new(limits)),
@@ -776,39 +706,46 @@ impl Core {
         Ok(ExportPolicy::Standard)
     }
 
-    fn target_state(&self, target_id: u64) -> Arc<TargetState> {
+    /// Resolves the live [`TargetState`] for `target_id`, returning `None` if `target_id` has
+    /// already been retired so late reports can never recreate a retired target in `/metrics`.
+    fn target_state(&self, target_id: u64) -> Option<Arc<TargetState>> {
         let current = self.targets.load();
         if let Some(state) = current.get(&target_id) {
-            return Arc::clone(state);
+            return Some(Arc::clone(state));
         }
         drop(current);
 
-        let _guard = self
-            .targets_lock
+        let retired = self
+            .retired_targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if retired.contains(target_id) {
+            return None;
+        }
         let current = self.targets.load();
         if let Some(state) = current.get(&target_id) {
-            return Arc::clone(state);
+            return Some(Arc::clone(state));
         }
         let mut next = (**current).clone();
         let state = Arc::new(TargetState::default());
         next.insert(target_id, Arc::clone(&state));
         self.targets.store(Arc::new(next));
-        state
+        Some(state)
     }
 
-    /// Atomically removes an engine target partition in O(1). All live series, attached
-    /// `AtomicPage`s, and scheduler occupancy of `target_id` leave `/metrics` and `StatsLog`
-    /// immediately while historical buckets in `stats::Table` stay intact.
+    /// Atomically removes an engine target partition in O(1) and tombstones `target_id` so late
+    /// writes can never resurrect it. All live series, attached `AtomicPage`s, and scheduler
+    /// occupancy of `target_id` leave `/metrics` and `StatsLog` immediately while historical
+    /// buckets in `stats::Table` stay intact.
     pub(super) fn retire_target(&self, target_id: u64) {
         if target_id == ROOT_TARGET {
             return;
         }
-        let _guard = self
-            .targets_lock
+        let mut retired = self
+            .retired_targets
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        retired.insert(target_id);
         let current = self.targets.load();
         if !current.contains_key(&target_id) {
             return;
@@ -860,21 +797,43 @@ impl Core {
     }
 
     fn drain_history_all(&self, table: &mut stats::Table) {
+        let mut drained = 0u64;
         while let Ok(op) = self.history_rx.try_recv() {
             Self::apply_history_op(table, op);
+            drained += 1;
+        }
+        // Publish `drained_gen` BEFORE advancing `drained_ops` so a lock-free reader that
+        // observes `drained_ops == enqueued_ops` with Acquire ordering is guaranteed to observe
+        // the resulting `table.generation()`.
+        self.drained_gen
+            .store(table.generation(), Ordering::Release);
+        if drained > 0 {
+            self.drained_ops.fetch_add(drained, Ordering::Release);
         }
     }
 
     fn enqueue_history(&self, op: HistoryOp) {
-        self.write_seq.fetch_add(1, Ordering::Release);
+        // Advance `enqueued_ops` BEFORE pushing so no reader can observe `enqueued == drained`
+        // while an undrained op is already queued or in flight.
+        self.enqueued_ops.fetch_add(1, Ordering::Release);
         match self.history_tx.try_send(op) {
             Ok(()) => {}
             Err(TrySendError::Full(overflow)) => {
                 let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
-                self.drain_history_all(&mut table);
+                let mut drained = 0u64;
+                while let Ok(queued) = self.history_rx.try_recv() {
+                    Self::apply_history_op(&mut table, queued);
+                    drained += 1;
+                }
                 Self::apply_history_op(&mut table, overflow);
+                drained += 1;
+                self.drained_gen
+                    .store(table.generation(), Ordering::Release);
+                self.drained_ops.fetch_add(drained, Ordering::Release);
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                self.drained_ops.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -891,8 +850,9 @@ impl Core {
         let export = self.ensure_metric(name, instrument)?;
         let now = nanos(self.now());
 
-        if export != ExportPolicy::HistoryOnly {
-            let target = self.target_state(target_id);
+        if export != ExportPolicy::HistoryOnly
+            && let Some(target) = self.target_state(target_id)
+        {
             let series = target.get_or_insert_series(name, labels, revision, instrument);
             series.record(&value, now);
         }
@@ -956,8 +916,9 @@ impl Core {
         let export = self.ensure_metric(name, Instrument::Counter)?;
         let now = nanos(self.now());
 
-        if export != ExportPolicy::HistoryOnly {
-            let target = self.target_state(target_id);
+        if export != ExportPolicy::HistoryOnly
+            && let Some(target) = self.target_state(target_id)
+        {
             let table = target.live.load();
             let missing = entries
                 .iter()
@@ -1021,8 +982,7 @@ impl Core {
         let now = nanos(self.now());
 
         let has_live = policies.iter().any(|&p| p != ExportPolicy::HistoryOnly);
-        if has_live {
-            let target = self.target_state(target_id);
+        if has_live && let Some(target) = self.target_state(target_id) {
             let table = target.live.load();
             let missing = collected
                 .iter()
@@ -1097,7 +1057,9 @@ impl Core {
         for &(_, name) in &LIVE_GAUGES {
             let _ = self.ensure_metric(name, Instrument::Gauge);
         }
-        let target = self.target_state(target_id);
+        let Some(target) = self.target_state(target_id) else {
+            return;
+        };
         let _guard = target
             .pages_lock
             .lock()
@@ -1127,7 +1089,9 @@ impl Core {
         key: (u32, u32, u64),
         reading: SchedulerReading,
     ) -> (bool, u64) {
-        let target = self.target_state(target_id);
+        let Some(target) = self.target_state(target_id) else {
+            return (false, 0);
+        };
         let pages = target.pages.load();
         let is_live = if let Some(binding) = pages.get(&key) {
             binding
@@ -1457,14 +1421,23 @@ impl Core {
     }
 
     /// Returns `(current_generation, dirty_metrics)` for fine buckets within `span` written
-    /// strictly after `since_generation`. Lock-free early exit when no stats writes occurred.
+    /// strictly after `since_generation`. Lock-free early exit only when every enqueued history op
+    /// has been drained and the table generation has not advanced past `since_generation`.
     pub(super) fn dirty_series_since(
         &self,
         span: Duration,
         since_generation: u64,
     ) -> (u64, Vec<proto::request::wire::SeriesMetric>) {
-        if since_generation > 0 && self.write_seq.load(Ordering::Acquire) <= since_generation {
-            return (since_generation, Vec::new());
+        if since_generation > 0 {
+            // Load `drained_ops` before `drained_gen` (paired with Release store of `drained_gen`
+            // before `drained_ops` in `drain_history_all`), then `enqueued_ops` last so any op
+            // enqueued before this call forces a lock + drain even after multi-entry batches.
+            let drained = self.drained_ops.load(Ordering::Acquire);
+            let current_gen = self.drained_gen.load(Ordering::Acquire);
+            let enqueued = self.enqueued_ops.load(Ordering::Acquire);
+            if enqueued == drained && current_gen <= since_generation {
+                return (since_generation, Vec::new());
+            }
         }
         let now = nanos(self.now());
         let span_ns = i64::try_from(span.as_nanos()).unwrap_or(i64::MAX);

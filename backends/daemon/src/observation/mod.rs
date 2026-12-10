@@ -374,12 +374,10 @@ impl Store {
     pub fn prometheus_snapshot_json(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
         out.push(b'[');
-        let mut first = true;
+        let mut writer = StatJsonWriter::new(&mut out);
         self.core
             .visit_prometheus_rows(|name, inst, labels, revision, bucket, end_ns| {
-                write_stat_row_json(
-                    &mut out, &mut first, name, inst, labels, revision, bucket, end_ns,
-                );
+                writer.push(name, inst, labels, revision, bucket, end_ns);
             });
         out.push(b']');
         out
@@ -387,7 +385,7 @@ impl Store {
 
     /// A cursor over the rows of `table` that `filter` admits, which reads them a bounded batch
     /// at a time ([`Cursor::fetch`]): over `stats`, the rows of the series the metrics `filter`
-    /// names (every metric when empty) hold now, as [`write_stat_row_json`] writes a row; over
+    /// names (every metric when empty) hold now, as [`StatJsonWriter::push`] writes a row; over
     /// `events`, the events of the kinds `filter` names (every kind when empty) appended up to now
     /// and the spans the deployment's processes hold now when those kinds admit spans, as
     /// [`event_row`] states a row; over `metrics`, the series the deployment
@@ -502,64 +500,70 @@ struct StatRowJson<'a> {
     revision: u64,
 }
 
-/// Streams one observation stat row directly as JSON without building intermediate
-/// `serde_json::Value` trees while holding the stats table lock.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streaming JSON serializer for one observation stat row"
-)]
-pub(super) fn write_stat_row_json(
-    out: &mut Vec<u8>,
-    first: &mut bool,
-    name: &str,
-    inst: Instrument,
-    labels: &Labels,
-    revision: u64,
-    bucket: &stats::Bucket,
-    end_ns: i64,
-) {
-    let instrument = match inst {
-        Instrument::Counter => "counter",
-        Instrument::Gauge => "gauge",
-        Instrument::Histogram => "histogram",
-    };
-    let histogram = bucket.value.histogram().map(|h| {
-        let exp = h.exponential();
-        let buckets = h
-            .buckets()
-            .map(|(lower, upper, count)| StatBucketJson {
-                lower,
-                upper,
-                count,
-            })
-            .collect();
-        StatHistogramJson {
-            count: h.count(),
-            sum: h.sum(),
-            min: h.min(),
-            max: h.max(),
-            scale: proto::histogram::EXPONENTIAL_SCALE,
-            zero_count: exp.zero_count,
-            positive_offset: exp.positive.0,
-            positive_counts: exp.positive.1,
-            negative_offset: exp.negative.0,
-            negative_counts: exp.negative.1,
-            buckets,
-        }
-    });
-    let row = StatRowJson {
-        time: bucket.start,
-        end_ns,
-        name,
-        instrument,
-        labels,
-        value: bucket.value.number(),
-        histogram,
-        revision,
-    };
-    if !*first {
-        out.push(b',');
+/// Streaming JSON writer for observation stat rows, avoiding intermediate `serde_json::Value`
+/// trees while holding table locks.
+pub(super) struct StatJsonWriter<'a> {
+    out: &'a mut Vec<u8>,
+    first: bool,
+}
+
+impl<'a> StatJsonWriter<'a> {
+    pub(super) fn new(out: &'a mut Vec<u8>) -> Self {
+        Self { out, first: true }
     }
-    *first = false;
-    let _ = serde_json::to_writer(out, &row);
+
+    pub(super) fn push(
+        &mut self,
+        name: &str,
+        inst: Instrument,
+        labels: &Labels,
+        revision: u64,
+        bucket: &stats::Bucket,
+        end_ns: i64,
+    ) {
+        let instrument = match inst {
+            Instrument::Counter => "counter",
+            Instrument::Gauge => "gauge",
+            Instrument::Histogram => "histogram",
+        };
+        let histogram = bucket.value.histogram().map(|h| {
+            let exp = h.exponential();
+            let buckets = h
+                .buckets()
+                .map(|(lower, upper, count)| StatBucketJson {
+                    lower,
+                    upper,
+                    count,
+                })
+                .collect();
+            StatHistogramJson {
+                count: h.count(),
+                sum: h.sum(),
+                min: h.min(),
+                max: h.max(),
+                scale: proto::histogram::EXPONENTIAL_SCALE,
+                zero_count: exp.zero_count,
+                positive_offset: exp.positive.0,
+                positive_counts: exp.positive.1,
+                negative_offset: exp.negative.0,
+                negative_counts: exp.negative.1,
+                buckets,
+            }
+        });
+        let row = StatRowJson {
+            time: bucket.start,
+            end_ns,
+            name,
+            instrument,
+            labels,
+            value: bucket.value.number(),
+            histogram,
+            revision,
+        };
+        if !self.first {
+            self.out.push(b',');
+        }
+        self.first = false;
+        let _ = serde_json::to_writer(&mut *self.out, &row);
+    }
 }
