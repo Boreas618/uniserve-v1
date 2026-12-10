@@ -1186,6 +1186,10 @@ pub struct Slabs {
     /// Shared per-arena state table with lazy `held` adoption (WASM) or direct arena management
     /// (native Rust).
     arenas: ArenaTable<Mirror>,
+    /// Per-arena mapped physical ceiling in bytes (native mode, defaults to `u64::MAX` when
+    /// unset): tail evacuation strictly targets `(limit_bytes, mapped]` and never touches pages
+    /// above `mapped`.
+    mapped: BTreeMap<u32, u64>,
     /// The sizes whose room at the last `room` fell short of what a compaction makes, by arena,
     /// slot size and page bytes, with the cells to empty for each beyond those emptying: the
     /// next `migrate` with nothing unplaced empties them ([`Mirror::compact_bounded`]).
@@ -1210,6 +1214,7 @@ impl Slabs {
                 copy_budget
             },
             arenas: ArenaTable::new(),
+            mapped: BTreeMap::new(),
             short: Vec::new(),
         }
     }
@@ -1239,6 +1244,13 @@ impl Slabs {
     /// Updates `arena`'s effective placement byte ceiling directly (native mode).
     pub fn set_arena_quota(&mut self, arena: u32, bytes: u64) {
         self.arenas.update_arena_bytes(arena, bytes);
+    }
+
+    /// Updates `arena`'s physically mapped ceiling in bytes (native mode) so tail evacuation only
+    /// moves pages in `(limit_bytes, mapped]` and never touches unmapped tail pages above
+    /// `mapped`.
+    pub fn set_arena_mapped(&mut self, arena: u32, mapped: u64) {
+        self.mapped.insert(arena, mapped);
     }
 
     /// Replaces `arena`'s authoritative mirror from a pool `held` snapshot directly (native mode).
@@ -1622,7 +1634,8 @@ impl Slabs {
             if rem_bytes == 0 {
                 break;
             }
-            let (moved, bytes_used) = mirror.evacuate_tail(rem_bytes);
+            let mapped = self.mapped.get(&mirror.arena).copied().unwrap_or(u64::MAX);
+            let (moved, bytes_used) = mirror.evacuate_tail(rem_bytes, mapped);
             rem_bytes = rem_bytes.saturating_sub(bytes_used);
             moves.extend(moved);
         }

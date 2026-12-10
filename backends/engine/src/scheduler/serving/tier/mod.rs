@@ -71,8 +71,10 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) store_bytes_in_flight: HashMap<GroupId, u64>,
     /// `(group, block_bytes)` accounted in `store_bytes_in_flight` for each submitted store key.
     pub(in crate::scheduler) store_key_bytes: HashMap<Key, (GroupId, u64)>,
-    /// Keys of each host-tier store's copy the workers carry out, by `Store` request number.
-    pub(in crate::scheduler) store_copies: HashMap<u64, Vec<Key>>,
+    /// Keys of each host-tier store's copy the workers carry out, by `Store` request number,
+    /// paired with the copy's `(group, class)` so `Message::DetachHost` can expedite and drain
+    /// in-flight copies for detached classes.
+    pub(in crate::scheduler) store_copies: HashMap<u64, (GroupId, u8, Vec<Key>)>,
     /// Keys of granted reclaims whose block a host-tier store still copies.
     pub(in crate::scheduler) behind_stores: Vec<Key>,
     /// Keys whose host-tier store was triggered (or joined) by device eviction pressure.
@@ -87,8 +89,12 @@ pub(in crate::scheduler) struct TierState {
     pub(in crate::scheduler) loading: Vec<Loading>,
     /// Machine `Load`s waiting for group room before starting.
     pub(in crate::scheduler) loads_waiting: VecDeque<Load>,
-    /// Owner and position each host-tier load's copy fills, by `Load` request number.
-    pub(in crate::scheduler) load_copies: HashMap<u64, (OwnerId, u8, u32)>,
+    /// Group, owner, class, and block position each host-tier load's copy fills, by `Load`
+    /// request number.
+    pub(in crate::scheduler) load_copies: HashMap<u64, (GroupId, OwnerId, u8, u32)>,
+    /// Deferred `Message::DetachHost` replies waiting for in-flight `Store`/`Load` copies of
+    /// detached classes to finish before the caller unregisters the host memory region.
+    pub(in crate::scheduler) pending_detaches: Vec<(Vec<u8>, Sender<()>)>,
     /// Active `Message::Demote` reply and pending store keys.
     pub(in crate::scheduler) demoting: Option<(Sender<u32>, HashSet<Key>, u32)>,
     /// Active `Message::DemoteUnheld` offload state.
@@ -116,6 +122,7 @@ impl TierState {
             loading: Vec::new(),
             loads_waiting: VecDeque::new(),
             load_copies: HashMap::new(),
+            pending_detaches: Vec::new(),
             demoting: None,
             demoting_unheld: None,
         }
@@ -269,15 +276,17 @@ impl Scheduler {
     }
 
     /// Drops `classes` (or all classes when empty) from `self.tier.switch_hosted`, aborts queued
-    /// host-tier stores for classes that no longer have an attached host tier, emits
-    /// `Input::ForgetTier` for their tier blocks, clears stale offer tracking, and replies to
-    /// `Message::DetachHost`.
+    /// host-tier stores and waiting short loads for classes that no longer have an attached host
+    /// tier, forgets their tier blocks via `Input::ForgetTier`, expedites any in-flight D2H/H2D
+    /// host copies for those classes, and replies to `Message::DetachHost` only once all
+    /// in-flight `Store` and `Load` operations targeting the detached classes have completed.
     pub(in crate::scheduler) fn detach_host(&mut self, classes: Vec<u8>, reply: Sender<()>) {
         if classes.is_empty() {
             self.tier.switch_hosted.clear();
         } else {
             self.tier.switch_hosted.retain(|c| !classes.contains(c));
         }
+
         // Abort any unsubmitted queued stores for classes that no longer have an attached host
         // tier so pending eviction-demotions fall back immediately instead of targeting a detached
         // host region.
@@ -301,6 +310,81 @@ impl Scheduler {
                     .map(|key| (key, StoreEnd::Failed)),
             );
         }
+
+        // Abort any paused `loading.short` entries for detached classes so they cannot stall
+        // detach waiting for future device room or submit `Request::Load` after detach.
+        let mut finished_loads = Vec::new();
+        let hosted = &self.tier.hosted;
+        let switch_hosted = &self.tier.switch_hosted;
+        for (pos, loading) in self.tier.loading.iter_mut().enumerate() {
+            let mut kept_short = Vec::new();
+            for index in std::mem::take(&mut loading.short) {
+                let class = loading.blocks[index].0;
+                if hosted.contains(&class) || switch_hosted.contains(&class) {
+                    kept_short.push(index);
+                } else {
+                    loading.blocks[index].3 = Some(false);
+                }
+            }
+            loading.short = kept_short;
+            if loading.blocks.iter().all(|block| block.3.is_some()) {
+                finished_loads.push(pos);
+            }
+        }
+        for pos in finished_loads.into_iter().rev() {
+            self.finish_load(pos);
+        }
+
+        // Promote any in-flight copy carriers touching detached classes to urgent so D2H/H2D
+        // copies drain on the next carrier step without waiting for a decode batch.
+        for &(group, class, _) in self.tier.store_copies.values() {
+            if !self.tier.has_host_class(class) {
+                self.exec.pending_carriers.insert(group, true);
+            }
+        }
+        for &(group, _, class, _) in self.tier.load_copies.values() {
+            if !self.tier.has_host_class(class) {
+                self.exec.pending_carriers.insert(group, true);
+            }
+        }
+
+        // Immediately forget tier entries for detached classes so no new arrival schedules a
+        // `Load` against them while in-flight copies finish draining.
+        self.forget_detached_tier_blocks();
+        self.tier.pending_detaches.push((classes, reply));
+        self.try_finish_detach_host();
+    }
+
+    /// Whether any host-tier `Store` or `Load` targeting a detached class matching `filter`
+    /// (empty = all detached classes) is still in flight with the buffer pool or workers.
+    fn has_detached_host_in_flight(&self, filter: &[u8]) -> bool {
+        let detached = |class: u8| {
+            !self.tier.has_host_class(class) && (filter.is_empty() || filter.contains(&class))
+        };
+        self.tier.storing.values().any(|store| {
+            let class = self.blocks.catalogue.class_of(store.block()).unwrap_or(0);
+            detached(class)
+        }) || self
+            .tier
+            .store_copies
+            .values()
+            .any(|&(_, class, _)| detached(class))
+            || self
+                .tier
+                .load_copies
+                .values()
+                .any(|&(_, _, class, _)| detached(class))
+            || self.tier.loading.iter().any(|loading| {
+                loading
+                    .blocks
+                    .iter()
+                    .any(|&(class, _, _, done)| done.is_none() && detached(class))
+            })
+    }
+
+    /// Emits `Input::ForgetTier` for tier blocks whose context class no longer has an attached
+    /// host tier and clears stale offer/load tracking for them.
+    fn forget_detached_tier_blocks(&mut self) {
         let digests: Vec<hlse_core::key::Key> = self
             .serving
             .contexts()
@@ -322,13 +406,41 @@ impl Scheduler {
             self.take(Input::ForgetTier { digests });
             self.perform();
         }
-        // If steady-state `hosted` is empty, forget remaining offered keys so a later switch can
-        // re-offload blocks into a fresh temporary host region.
-        if self.tier.hosted.is_empty() && self.tier.switch_hosted.is_empty() {
+        // If steady-state `hosted` is empty and no switch host remains attached, forget remaining
+        // offered keys once no detached stores are still pending so a later switch can re-offload
+        // blocks into a fresh temporary host region.
+        if self.tier.hosted.is_empty()
+            && self.tier.switch_hosted.is_empty()
+            && !self.has_detached_host_in_flight(&[])
+        {
             self.tier.offered.clear();
             self.tier.unfilled_loaded.clear();
         }
-        let _ = reply.send(());
+    }
+
+    /// Completes any pending `Message::DetachHost` replies whose detached classes no longer have
+    /// in-flight `Store` or `Load` operations with the pool or workers.
+    pub(in crate::scheduler) fn try_finish_detach_host(&mut self) {
+        if self.tier.pending_detaches.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut remaining = Vec::new();
+        for (classes, reply) in std::mem::take(&mut self.tier.pending_detaches) {
+            if self.has_detached_host_in_flight(&classes) {
+                remaining.push((classes, reply));
+            } else {
+                ready.push(reply);
+            }
+        }
+        self.tier.pending_detaches = remaining;
+        if ready.is_empty() {
+            return;
+        }
+        self.forget_detached_tier_blocks();
+        for reply in ready {
+            let _ = reply.send(());
+        }
     }
 
     /// The catalogue's listing ([`Listing::Catalogue`]), asked at `asked`: every group's machine

@@ -99,7 +99,28 @@ pub struct LatencySplit {
 impl LatencySplit {
     /// The schedule of `targets`, with `pinned` prefill groups when stated and as many as the
     /// latencies ask otherwise.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `targets.keep` or `targets.initial_prefill_share` is non-finite or outside
+    /// `[0.0, 1.0]`, or if `targets.balance_factor` is non-finite or negative.
     pub fn new(targets: Targets, pinned: Option<usize>) -> Self {
+        assert!(
+            targets.keep.is_finite() && (0.0..=1.0).contains(&targets.keep),
+            "LatencySplit targets.keep must be finite and within [0.0, 1.0], got {}",
+            targets.keep
+        );
+        assert!(
+            targets.balance_factor.is_finite() && targets.balance_factor >= 0.0,
+            "LatencySplit targets.balance_factor must be finite and >= 0.0, got {}",
+            targets.balance_factor
+        );
+        assert!(
+            targets.initial_prefill_share.is_finite()
+                && (0.0..=1.0).contains(&targets.initial_prefill_share),
+            "LatencySplit targets.initial_prefill_share must be finite and within [0.0, 1.0], got {}",
+            targets.initial_prefill_share
+        );
         Self {
             targets,
             pinned,
@@ -108,14 +129,13 @@ impl LatencySplit {
         }
     }
 
-    /// How many of `groups` groups prefill now: every group when there is one, otherwise
-    /// between one and the groups less one.
+    /// How many of `groups` groups prefill now: zero for zero groups, every group when there is
+    /// one, otherwise between one and the groups less one.
     pub fn prefill_groups(&self, groups: usize) -> usize {
         if groups < 2 {
             return groups;
         }
-        let initial =
-            (groups as f64 * self.targets.initial_prefill_share.clamp(0.0, 1.0)).round() as usize;
+        let initial = (groups as f64 * self.targets.initial_prefill_share).round() as usize;
         let count = self.pinned.or(self.prefill).unwrap_or(initial);
         count.clamp(1, groups - 1)
     }
@@ -722,6 +742,107 @@ mod tests {
         assert!(
             work.contains(&(1, 5, 4096)),
             "new prompt should follow its prefix hit on prefill group 1: {work:?}"
+        );
+    }
+
+    #[test]
+    fn zero_groups_and_extreme_valid_shares_are_handled_cleanly() {
+        let mut base = Base::default();
+        let mut zero_share = LatencySplit::new(
+            Targets {
+                keep: 0.0,
+                balance_factor: 0.0,
+                initial_prefill_share: 0.0,
+                ..TARGETS
+            },
+            None,
+        );
+        assert_eq!(zero_share.prefill_groups(0), 0);
+        assert_eq!(zero_share.prefill_groups(1), 1);
+        assert_eq!(zero_share.prefill_groups(4), 1);
+        base.record(1, waiting(1, 64));
+        assert!(base.pick(&mut zero_share, &[], budget(1024, 16)).is_empty());
+
+        let full_share = LatencySplit::new(
+            Targets {
+                keep: 1.0,
+                initial_prefill_share: 1.0,
+                ..TARGETS
+            },
+            None,
+        );
+        assert_eq!(full_share.prefill_groups(4), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "targets.keep")]
+    fn rejects_nan_keep() {
+        let _ = LatencySplit::new(
+            Targets {
+                keep: f32::NAN,
+                ..TARGETS
+            },
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "targets.keep")]
+    fn rejects_out_of_range_keep() {
+        let _ = LatencySplit::new(
+            Targets {
+                keep: 1.1,
+                ..TARGETS
+            },
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "targets.balance_factor")]
+    fn rejects_infinite_balance_factor() {
+        let _ = LatencySplit::new(
+            Targets {
+                balance_factor: f64::INFINITY,
+                ..TARGETS
+            },
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "targets.balance_factor")]
+    fn rejects_negative_balance_factor() {
+        let _ = LatencySplit::new(
+            Targets {
+                balance_factor: -1.0,
+                ..TARGETS
+            },
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "targets.initial_prefill_share")]
+    fn rejects_nan_initial_prefill_share() {
+        let _ = LatencySplit::new(
+            Targets {
+                initial_prefill_share: f64::NAN,
+                ..TARGETS
+            },
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "targets.initial_prefill_share")]
+    fn rejects_out_of_range_initial_prefill_share() {
+        let _ = LatencySplit::new(
+            Targets {
+                initial_prefill_share: -0.01,
+                ..TARGETS
+            },
+            None,
         );
     }
 }

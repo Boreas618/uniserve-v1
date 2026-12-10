@@ -9,7 +9,7 @@ use storage::runtime::{self, Completion};
 
 use super::DemoteUnheld;
 use crate::scheduler::serving::StoreEnd;
-use crate::scheduler::{Scheduler, types};
+use crate::scheduler::{Scheduler, WorkerGroup, types};
 
 impl Scheduler {
     /// Follows the host tier's stores: the pool answers a `Store` with the copy its workers carry
@@ -39,7 +39,7 @@ impl Scheduler {
             ) => {
                 self.tier
                     .load_copies
-                    .insert(number.0, (*owner, *class, *at));
+                    .insert(number.0, (*group, *owner, *class, *at));
                 self.exec.pending_carriers.insert(*group, true);
             }
             (
@@ -77,7 +77,7 @@ impl Scheduler {
             (Some(runtime::Request::Finish { copy, .. }), completion)
                 if self.tier.load_copies.contains_key(&copy.0) =>
             {
-                if let Some((owner, class, at)) = self.tier.load_copies.remove(&copy.0) {
+                if let Some((_, owner, class, at)) = self.tier.load_copies.remove(&copy.0) {
                     let ok = matches!(completion, Completion::Loaded | Completion::Duplicate);
                     self.loaded(owner, class, at, ok.then_some(true));
                 }
@@ -90,6 +90,12 @@ impl Scheduler {
                     ..
                 },
             ) => {
+                let class = copied
+                    .first()
+                    .or_else(|| keys.first())
+                    .and_then(|key| self.tier.storing.get(key))
+                    .and_then(|store| self.blocks.catalogue.class_of(store.block()))
+                    .unwrap_or(0);
                 if copied.len() < keys.len() {
                     let copied_set: HashSet<Key> = copied.iter().copied().collect();
                     let skipped: Vec<(Key, StoreEnd)> = keys
@@ -99,12 +105,18 @@ impl Scheduler {
                         .collect();
                     self.stored(skipped);
                 }
-                self.tier.store_copies.insert(number.0, copied.clone());
-                // Background D2H `Store` copies piggyback on the next real decode batch while
-                // `in_flight > 0` (landing asynchronously via the runner's lander thread without
-                // firing a synchronous empty carrier that blocks `Job::Stamp`), and still launch
-                // an immediate empty carrier whenever the group is idle (`in_flight == 0`).
-                self.exec.pending_carriers.entry(*group).or_insert(false);
+                self.tier
+                    .store_copies
+                    .insert(number.0, (*group, class, copied.clone()));
+                // Expedite copies for classes already being detached so `Message::DetachHost`
+                // drains immediately; otherwise background D2H `Store` copies piggyback on the
+                // next real decode batch while `in_flight > 0` and still launch an immediate empty
+                // carrier whenever the group is idle (`in_flight == 0`).
+                if !self.tier.has_host_class(class) {
+                    self.exec.pending_carriers.insert(*group, true);
+                } else {
+                    self.exec.pending_carriers.entry(*group).or_insert(false);
+                }
             }
             // Answered at once, the store copied nothing but the keys it names.
             (Some(runtime::Request::Store { keys, .. }), Completion::Stored { keys: held }) => {
@@ -126,7 +138,7 @@ impl Scheduler {
             (Some(runtime::Request::Finish { copy, .. }), completion) => {
                 // The answer to a store's `Finish` names no key: the copy's are those of its
                 // `Store`.
-                if let Some(keys) = self.tier.store_copies.remove(&copy.0) {
+                if let Some((_, _, keys)) = self.tier.store_copies.remove(&copy.0) {
                     let end = if matches!(completion, Completion::Stored { .. }) {
                         StoreEnd::Held
                     } else {
@@ -136,6 +148,9 @@ impl Scheduler {
                 }
             }
             _ => {}
+        }
+        if !self.tier.pending_detaches.is_empty() {
+            self.try_finish_detach_host();
         }
     }
 
@@ -150,30 +165,41 @@ impl Scheduler {
     ) {
         let mut offload_drained = false;
         let mut completed_eviction_demotes: Vec<(usize, usize, u8)> = Vec::new();
-        let mut failed_classes: HashSet<u8> = HashSet::new();
+        let mut failed_buckets: HashSet<(runtime::GroupId, u8)> = HashSet::new();
         let mut queue: VecDeque<(Key, StoreEnd)> = ended.into_iter().collect();
         while let Some((key, end)) = queue.pop_front() {
-            let block_bytes = self
-                .tier
-                .store_key_bytes
-                .get(&key)
-                .map_or(0, |&(_, bytes)| bytes);
-            if let Some((group, bytes)) = self.tier.store_key_bytes.remove(&key)
-                && let Some(in_flight) = self.tier.store_bytes_in_flight.get_mut(&group)
-            {
-                *in_flight = in_flight.saturating_sub(bytes);
-                if *in_flight == 0 {
-                    self.tier.store_bytes_in_flight.remove(&group);
+            let (store_group, block_bytes) = match self.tier.store_key_bytes.remove(&key) {
+                Some((group, bytes)) => {
+                    if let Some(in_flight) = self.tier.store_bytes_in_flight.get_mut(&group) {
+                        *in_flight = in_flight.saturating_sub(bytes);
+                        if *in_flight == 0 {
+                            self.tier.store_bytes_in_flight.remove(&group);
+                        }
+                    }
+                    (Some(group), bytes)
                 }
-            }
+                None => (None, 0),
+            };
             let Some(store) = self.tier.storing.remove(&key) else {
                 self.tier.eviction_demotes.remove(&key);
                 continue;
             };
             let block = store.block();
             let group_index = usize::try_from(store.group()).ok();
+            let bucket_group = store_group.or_else(|| {
+                group_index
+                    .and_then(|idx| self.groups.get(idx))
+                    .map(WorkerGroup::id)
+            });
             let demotes = store.demotes();
             let class = self.blocks.catalogue.class_of(block).unwrap_or(0);
+            // If this class's host tier was detached while the store was in flight, never record
+            // the completed copy in `Contexts::tier_blocks` (the host region is being torn down).
+            let effective_end = if end == StoreEnd::Held && !self.tier.has_host_class(class) {
+                StoreEnd::Failed
+            } else {
+                end
+            };
             let was_eviction_demote = self.tier.eviction_demotes.remove(&key);
             let was_demote_unheld = self
                 .tier
@@ -185,7 +211,7 @@ impl Scheduler {
             } else {
                 self.class_block_bytes(class)
             };
-            match end {
+            match effective_end {
                 StoreEnd::Held => self.take(store.stored()),
                 StoreEnd::Skipped => {}
                 StoreEnd::Failed => {
@@ -193,7 +219,7 @@ impl Scheduler {
                 }
             }
             if was_eviction_demote || was_demote_unheld {
-                match end {
+                match effective_end {
                     StoreEnd::Held if !demotes => {
                         // An async write-through store was already in flight when device eviction
                         // pressure or switch-reclaim tail offload picked this block; now that the
@@ -203,10 +229,10 @@ impl Scheduler {
                     }
                     StoreEnd::Held => {}
                     StoreEnd::Skipped | StoreEnd::Failed => {
-                        // Host tier skipped, is full, or refused the store; fall back to direct
-                        // GPU reclaim so device eviction pressure and switch-reclaim tail offloads
-                        // always make forward progress instead of leaving unheld blocks pinned in
-                        // the tail.
+                        // Host tier skipped, was detached, is full, or refused the store; fall
+                        // back to direct GPU reclaim so device eviction pressure and
+                        // switch-reclaim tail offloads always make forward progress instead of
+                        // leaving unheld blocks pinned in the tail.
                         self.take(Input::Reclaim { block });
                     }
                 }
@@ -216,12 +242,12 @@ impl Scheduler {
             }
             if let Some((_, pending, demoted)) = self.tier.demoting.as_mut()
                 && pending.remove(&key)
-                && end == StoreEnd::Held
+                && effective_end == StoreEnd::Held
             {
                 *demoted += 1;
             }
             if was_demote_unheld
-                && end == StoreEnd::Held
+                && effective_end == StoreEnd::Held
                 && let Some(demote) = self.tier.demoting_unheld.as_mut()
             {
                 demote.blocks += 1;
@@ -232,24 +258,20 @@ impl Scheduler {
                 }
                 demote.by_class[idx] = demote.by_class[idx].saturating_add(1);
             }
-            if end == StoreEnd::Failed && (was_demote_unheld || was_eviction_demote) {
-                failed_classes.insert(class);
+            if effective_end == StoreEnd::Failed
+                && (was_demote_unheld || was_eviction_demote)
+                && let Some(group) = bucket_group
+            {
+                failed_buckets.insert((group, class));
             }
-            offload_drained |= self.bounds_stored(&key, end == StoreEnd::Failed);
+            offload_drained |= self.bounds_stored(&key, effective_end == StoreEnd::Failed);
 
-            // Fast-circuit remaining queued stores for any host class that just failed (e.g.
-            // `Completion::Shortage` on a full host region) directly into `Input::Reclaim` so
-            // subsequent waves do not fire doomed `Request::Store` RPCs.
-            if queue.is_empty() && !failed_classes.is_empty() {
-                let classes = std::mem::take(&mut failed_classes);
-                let buckets: Vec<(runtime::GroupId, u8)> = self
-                    .tier
-                    .pending_stores
-                    .keys()
-                    .copied()
-                    .filter(|(_, c)| classes.contains(c))
-                    .collect();
-                for bucket in buckets {
+            // Fast-circuit remaining queued stores only for the exact `(group, class)` bucket
+            // that just failed (e.g. `Completion::Shortage` on a full host region) directly into
+            // `Input::Reclaim` so subsequent waves do not fire doomed `Request::Store` RPCs while
+            // leaving unrelated groups' queues untouched.
+            if queue.is_empty() && !failed_buckets.is_empty() {
+                for bucket in std::mem::take(&mut failed_buckets) {
                     if let Some(pending) = self.tier.pending_stores.remove(&bucket) {
                         queue.extend(pending.into_iter().map(|k| (k, StoreEnd::Failed)));
                     }
@@ -292,6 +314,7 @@ impl Scheduler {
         self.reply_to_demote();
         self.yield_kept();
         self.respond_to_drain();
+        self.try_finish_detach_host();
     }
 
     /// Replies to the `Demote` or `DemoteUnheld` under way once every store it issued ended.

@@ -31,10 +31,10 @@ use hlse::time::Instant;
 
 /// Prompts on the first groups, decodes on the others, split in proportion to queued token demand.
 pub struct DemandSplit {
-    /// Time constant of the demand moving average, in seconds (`<= 0` applies each reading
+    /// Time constant of the demand moving average, in seconds (`0.0` applies each reading
     /// immediately without smoothing).
     smoothing_seconds: f64,
-    /// Prefill group share used when total observed demand is zero, clamped to `[0.0, 1.0]`.
+    /// Prefill group share used when total observed demand is zero, in `[0.0, 1.0]`.
     idle_prefill_share: f64,
     /// The smoothed tokens waiting in prefill and in decode. Soft state: a replaced package
     /// starts again from the next queue it reads.
@@ -45,12 +45,26 @@ pub struct DemandSplit {
 }
 
 impl DemandSplit {
-    /// Creates a demand-driven split with explicit EWMA smoothing time constant (seconds) and
-    /// idle prefill share (`[0.0, 1.0]`).
+    /// Creates a demand-driven split with explicit finite EWMA smoothing time constant
+    /// (`>= 0.0` seconds; `0.0` applies readings immediately) and finite idle prefill share
+    /// (`[0.0, 1.0]`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `smoothing_seconds` is non-finite or negative, or if `idle_prefill_share` is
+    /// non-finite or outside `[0.0, 1.0]`.
     pub fn new(smoothing_seconds: f64, idle_prefill_share: f64) -> Self {
+        assert!(
+            smoothing_seconds.is_finite() && smoothing_seconds >= 0.0,
+            "DemandSplit smoothing_seconds must be finite and >= 0.0, got {smoothing_seconds}"
+        );
+        assert!(
+            idle_prefill_share.is_finite() && (0.0..=1.0).contains(&idle_prefill_share),
+            "DemandSplit idle_prefill_share must be finite and within [0.0, 1.0], got {idle_prefill_share}"
+        );
         Self {
             smoothing_seconds,
-            idle_prefill_share: idle_prefill_share.clamp(0.0, 1.0),
+            idle_prefill_share,
             prefill: 0.0,
             decode: 0.0,
             at: None,
@@ -140,8 +154,13 @@ impl hlse::Checkpointable for DemandSplit {
             }
             _ => return,
         };
-        self.prefill = f64::from_bits(prefill_bits);
-        self.decode = f64::from_bits(decode_bits);
+        let prefill = f64::from_bits(prefill_bits);
+        let decode = f64::from_bits(decode_bits);
+        if !prefill.is_finite() || prefill < 0.0 || !decode.is_finite() || decode < 0.0 {
+            return;
+        }
+        self.prefill = prefill;
+        self.decode = decode;
         self.at = at;
     }
 }
@@ -373,5 +392,82 @@ mod tests {
         assert_eq!(sched.prefill, 120.5);
         assert_eq!(sched.decode, 34.25);
         assert_eq!(sched.at, Some(Instant::from_nanos(5_000_000)));
+    }
+
+    #[test]
+    fn zero_groups_and_zero_smoothing_boundaries_are_well_defined() {
+        let mut base = Base::default();
+        let mut schedule = DemandSplit::new(0.0, 0.0);
+        assert_eq!(schedule.prefill_groups(0), 0);
+        assert_eq!(schedule.prefill_groups(1), 1);
+        assert_eq!(schedule.prefill_groups(4), 1);
+        base.record(1, waiting(1, 32));
+        assert!(base.pick(&mut schedule, &[], budget(1024, 16)).is_empty());
+
+        let immediate = DemandSplit::new(0.0, 1.0);
+        assert_eq!(immediate.prefill_groups(4), 3);
+    }
+
+    #[test]
+    fn corrupt_non_finite_or_negative_checkpoint_does_not_poison_ewma() {
+        use hlse::Checkpointable;
+
+        let mut sched = DemandSplit::new(1.0, 0.5);
+        sched.prefill = 10.0;
+        sched.decode = 20.0;
+
+        for (bad_p, bad_d) in [
+            (f64::NAN, 1.0),
+            (1.0, f64::INFINITY),
+            (f64::NEG_INFINITY, 1.0),
+            (-1.0, 1.0),
+            (1.0, -0.5),
+        ] {
+            let mut bad = Vec::new();
+            bad.extend_from_slice(&CHECKPOINT_MAGIC);
+            bad.push(CHECKPOINT_VERSION);
+            bad.extend_from_slice(&bad_p.to_bits().to_le_bytes());
+            bad.extend_from_slice(&bad_d.to_bits().to_le_bytes());
+            bad.push(0);
+            sched.restore(bad);
+            assert_eq!(sched.prefill, 10.0);
+            assert_eq!(sched.decode, 20.0);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "smoothing_seconds")]
+    fn rejects_nan_smoothing_seconds() {
+        let _ = DemandSplit::new(f64::NAN, 0.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "smoothing_seconds")]
+    fn rejects_infinite_smoothing_seconds() {
+        let _ = DemandSplit::new(f64::INFINITY, 0.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "smoothing_seconds")]
+    fn rejects_negative_smoothing_seconds() {
+        let _ = DemandSplit::new(-0.1, 0.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "idle_prefill_share")]
+    fn rejects_nan_idle_prefill_share() {
+        let _ = DemandSplit::new(1.0, f64::NAN);
+    }
+
+    #[test]
+    #[should_panic(expected = "idle_prefill_share")]
+    fn rejects_out_of_range_idle_prefill_share() {
+        let _ = DemandSplit::new(1.0, 1.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "idle_prefill_share")]
+    fn rejects_negative_idle_prefill_share() {
+        let _ = DemandSplit::new(1.0, -0.1);
     }
 }

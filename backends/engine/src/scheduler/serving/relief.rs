@@ -211,8 +211,8 @@ impl Scheduler {
             .tier
             .load_copies
             .values()
-            .filter(|(owner, ..)| *owner == loading.owner)
-            .map(|(_, class, at)| (*class, *at))
+            .filter(|(_, owner, ..)| *owner == loading.owner)
+            .map(|(_, _, class, at)| (*class, *at))
             .collect();
         let mut per_class: HashMap<u8, usize> = HashMap::new();
         for (index, (class, at, _, ok)) in loading.blocks.iter().enumerate() {

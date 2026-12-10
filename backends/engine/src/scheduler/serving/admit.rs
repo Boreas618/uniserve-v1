@@ -975,26 +975,26 @@ impl Scheduler {
 /// The step's decision.
 impl Scheduler {
     /// How long a row of the open answer may wait for the pool's placement before it is set
-    /// aside: one measured step (the longest the served shapes measured), or `None` before any
-    /// step has been measured.
-    fn withheld_bound(&self) -> Option<Duration> {
+    /// aside: one measured step (the longest the served shapes measured), or `Duration::ZERO` on
+    /// cold start before any step has been measured so already-placed rows launch immediately
+    /// instead of deadlocking waiting for the first step measurement.
+    fn withheld_bound(&self) -> Duration {
         self.exec
             .step_times
             .values()
             .copied()
             .max()
             .filter(|&micros| micros > 0)
-            .map(Duration::from_micros)
+            .map_or(Duration::ZERO, Duration::from_micros)
     }
 
     /// When the open answer's withheld rows are due to be set aside, on the wall clock the loop
-    /// waits on; `None` while no answer is open, the scheduler is paused, no step time has been
-    /// measured yet, or no row of the open answer is placed yet (since `defer_withheld` waits for
-    /// the pool whenever zero rows are placed, returning `Some(now)` would busy-spin the
-    /// scheduler loop).
+    /// waits on; `None` while no answer is open, the scheduler is paused, or no row of the open
+    /// answer is placed yet (since `defer_withheld` waits for the pool whenever zero rows are
+    /// placed, returning `Some(now)` would busy-spin the scheduler loop).
     pub(in crate::scheduler) fn withheld_due(&self) -> Option<Instant> {
         let asked_ns = self.exec.answer_asked.map(registry::clock::at);
-        let bound_ns = u64::try_from(self.withheld_bound()?.as_nanos()).unwrap_or(u64::MAX);
+        let bound_ns = u64::try_from(self.withheld_bound().as_nanos()).unwrap_or(u64::MAX);
         let due_ns = self
             .serving
             .withheld_due_at(self.lifecycle.paused, asked_ns, bound_ns)?;
@@ -1010,11 +1010,12 @@ impl Scheduler {
         self.obs.published = self.clock.now();
     }
 
-    /// Sets aside each row of the open answer the pool has not placed one step after the
-    /// answer's reservations were asked, while another row of it is placed (`Input::Defer`): the
-    /// placed rows launch without waiting for a placement the pool withholds, and a row set aside
-    /// launches once placed, at a later decision. An answer none of whose rows is placed, such as
-    /// an answer of one row, waits for the pool. The machine sets each row aside once.
+    /// Sets aside each row of the open answer the pool has not placed once `withheld_bound` has
+    /// elapsed since the answer's reservations were asked, while another row of it is placed
+    /// (`Input::Defer`): the placed rows launch without waiting for a placement the pool
+    /// withholds, and a row set aside launches once placed, at a later decision. An answer none
+    /// of whose rows is placed, such as an answer of one row, waits for the pool. The machine
+    /// sets each row aside once.
     pub(in crate::scheduler) fn defer_withheld(&mut self) {
         if !self.serving.deciding() {
             self.exec.answer_asked = None;
@@ -1025,9 +1026,7 @@ impl Scheduler {
             self.exec.answer_asked = Some(now);
             return;
         };
-        let Some(bound) = self.withheld_bound() else {
-            return;
-        };
+        let bound = self.withheld_bound();
         if self.lifecycle.paused || now.duration_since(asked) < bound {
             return;
         }

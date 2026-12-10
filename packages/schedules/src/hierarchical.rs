@@ -83,9 +83,17 @@ pub enum Division {
 }
 
 impl Division {
-    /// By role, the children at [`PREFILL`] and [`DECODE`], with explicit `prefill_share`
+    /// By role, the children at [`PREFILL`] and [`DECODE`], with explicit finite `prefill_share`
     /// (`[0.0, 1.0]`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `prefill_share` is non-finite or outside `[0.0, 1.0]`.
     pub fn role(prefill_share: f64) -> Self {
+        assert!(
+            prefill_share.is_finite() && (0.0..=1.0).contains(&prefill_share),
+            "Division::role prefill_share must be finite and within [0.0, 1.0], got {prefill_share}"
+        );
         Self::Role {
             prefill: PREFILL.to_owned(),
             decode: DECODE.to_owned(),
@@ -141,7 +149,18 @@ struct State {
 
 impl Hierarchical {
     /// The schedule of `division`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `division` is [`Division::Role`] with a non-finite or out-of-range
+    /// `prefill_share` (`[0.0, 1.0]`).
     pub fn new(division: Division) -> Self {
+        if let Division::Role { prefill_share, .. } = &division {
+            assert!(
+                prefill_share.is_finite() && (0.0..=1.0).contains(prefill_share),
+                "Division::Role prefill_share must be finite and within [0.0, 1.0], got {prefill_share}"
+            );
+        }
         Self {
             division,
             turn: 0,
@@ -164,8 +183,11 @@ impl Hierarchical {
     fn owner(&self, group: usize, groups: usize) -> usize {
         match self.division {
             Division::Role { prefill_share, .. } => {
-                let prefill = ((groups as f64 * prefill_share.clamp(0.0, 1.0)).round() as usize)
-                    .clamp(1, groups.saturating_sub(1).max(1));
+                if groups < 2 {
+                    return 0;
+                }
+                let prefill =
+                    ((groups as f64 * prefill_share).round() as usize).clamp(1, groups - 1);
                 usize::from(group >= prefill)
             }
             Division::Tenant { .. } => group % self.children(),
@@ -514,5 +536,47 @@ mod tests {
         assert_eq!(role.next_turn(&[0]), Some(0));
         assert_eq!(role.next_turn(&[1]), Some(1));
         assert_eq!(role.next_turn(&[]), None);
+    }
+
+    #[test]
+    fn zero_groups_and_boundary_shares_are_well_defined() {
+        let zero = Hierarchical::new(Division::role(0.0));
+        assert!(zero.in_time(0));
+        assert_eq!(zero.owner(0, 0), 0);
+        assert_eq!(zero.owner(0, 1), 0);
+        let owners: Vec<usize> = (0..4).map(|group| zero.owner(group, 4)).collect();
+        assert_eq!(owners, [0, 1, 1, 1]);
+
+        let full = Hierarchical::new(Division::role(1.0));
+        let owners: Vec<usize> = (0..4).map(|group| full.owner(group, 4)).collect();
+        assert_eq!(owners, [0, 0, 0, 1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "prefill_share")]
+    fn division_role_rejects_nan() {
+        let _ = Division::role(f64::NAN);
+    }
+
+    #[test]
+    #[should_panic(expected = "prefill_share")]
+    fn division_role_rejects_infinity() {
+        let _ = Division::role(f64::INFINITY);
+    }
+
+    #[test]
+    #[should_panic(expected = "prefill_share")]
+    fn division_role_rejects_negative() {
+        let _ = Division::role(-0.25);
+    }
+
+    #[test]
+    #[should_panic(expected = "prefill_share")]
+    fn hierarchical_new_rejects_out_of_range_struct_variant() {
+        let _ = Hierarchical::new(Division::Role {
+            prefill: PREFILL.to_owned(),
+            decode: DECODE.to_owned(),
+            prefill_share: 1.25,
+        });
     }
 }

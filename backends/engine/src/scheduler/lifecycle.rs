@@ -521,6 +521,7 @@ impl Scheduler {
             return;
         }
         self.lifecycle.stopped = true;
+        self.tier.pending_detaches.clear();
         self.abort_precopy();
         self.abort_prefix_seeding();
         self.obs.flush_outbox();
@@ -546,6 +547,7 @@ impl Scheduler {
 
     /// `Shutdown`: every request ends, aborted, and the scheduler stops.
     pub(super) fn shutdown(&mut self) {
+        self.tier.pending_detaches.clear();
         self.abort_precopy();
         self.abort_prefix_seeding();
         self.abort_all();
