@@ -166,7 +166,10 @@ pub(super) fn start_peer(
         first_rank,
     ));
     let operate = operations::operator(
-        (Arc::clone(&binding), workers.clone()),
+        (
+            Arc::clone(&binding),
+            workers.iter().map(Arc::downgrade).collect(),
+        ),
         (
             Arc::clone(&peer_modules),
             Arc::clone(&sanitizer_member),

@@ -1,7 +1,9 @@
 //! Streams, capture status and host functions.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use crate::driver::{ContextScope, Handle, driver, in_context};
 use crate::sys::cuda as sys;
@@ -206,45 +208,240 @@ unsafe impl Send for Stream {}
 // handles only to thread-safe driver calls.
 unsafe impl Sync for Stream {}
 
+/// Monotonic identifier assigned to every registered live stream so unregistration and
+/// quiesce pinning operate on plain `Copy` IDs rather than holding or dropping `Arc` handles
+/// inside any registry lock.
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Plain `Copy` metadata stored inside a per-GPU [`DeviceRegistry`] for one live stream.
+///
+/// Contains no `Arc`, `Retention`, or `Drop` type so scanning, pinning, or removing entries
+/// under the device registry lock can never execute a destructor or re-enter any lock.
+#[derive(Clone, Copy)]
+struct RegisteredStream {
+    raw: Handle,
+    context: Handle,
+    /// Number of active [`DeviceRegistry::quiesce`] scans currently recording a fence on `raw`.
+    /// [`LiveStream::drop`] waits on [`DeviceRegistry::unpinned`] until this drops to zero
+    /// before calling `cuStreamDestroy_v2`.
+    pin_count: usize,
+    /// Set by [`LiveStream::drop`] once destruction begins so new quiesce scans skip this handle.
+    closing: bool,
+}
+
+/// Per-GPU live-stream registry owned by one [`StreamScope`].
+///
+/// Each GPU (`DeviceId`) has its own independent lock and condition variable, so stream creation,
+/// destruction, and [`quiesce`] on one GPU never touch or contend with another GPU, and no strong
+/// reference (`Arc<LiveStream>`) is ever created or dropped while the lock is held.
+struct DeviceRegistry {
+    device: DeviceId,
+    state: Mutex<HashMap<u64, RegisteredStream>>,
+    unpinned: Condvar,
+}
+
+// SAFETY: CUDA stream and context handles are thread-safe opaque pointers; `DeviceRegistry`
+// synchronizes all access to its table behind `state` and guarantees `raw` remains live until
+// every pinned observer releases its pin before `cuStreamDestroy_v2`.
+unsafe impl Send for DeviceRegistry {}
+// SAFETY: as above; all shared state is synchronized behind `Mutex` and `Condvar`.
+unsafe impl Sync for DeviceRegistry {}
+
+/// RAII pin guard releasing `pin_count` for every stream snapshotted during
+/// [`DeviceRegistry::quiesce_with`] even if an early error or unwind occurs mid-scan.
+struct PinGuard<'a> {
+    registry: &'a DeviceRegistry,
+    ids: Vec<u64>,
+}
+
+impl Drop for PinGuard<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let mut entries = lock(&self.registry.state);
+        let mut released_any = false;
+        for &id in &self.ids {
+            if let Some(entry) = entries.get_mut(&id) {
+                entry.pin_count = entry.pin_count.saturating_sub(1);
+                if entry.pin_count == 0 {
+                    released_any = true;
+                }
+            }
+        }
+        if released_any {
+            self.registry.unpinned.notify_all();
+        }
+    }
+}
+
+impl DeviceRegistry {
+    fn new(device: DeviceId) -> Self {
+        Self {
+            device,
+            state: Mutex::new(HashMap::new()),
+            unpinned: Condvar::new(),
+        }
+    }
+
+    /// Registers `(raw, context)` on this device and returns its unique stream id.
+    fn register_raw(&self, raw: Handle, context: Handle) -> u64 {
+        let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
+        lock(&self.state).insert(
+            id,
+            RegisteredStream {
+                raw,
+                context,
+                pin_count: 0,
+                closing: false,
+            },
+        );
+        id
+    }
+
+    /// Marks stream `id` closing, waits until every in-flight quiesce scan finishes recording on
+    /// it, and removes it from the registry before the caller destroys the raw driver handle.
+    fn unregister(&self, id: u64) {
+        let mut entries = lock(&self.state);
+        if let Some(entry) = entries.get_mut(&id) {
+            entry.closing = true;
+        } else {
+            return;
+        }
+        while entries.get(&id).is_some_and(|entry| entry.pin_count > 0) {
+            entries = self
+                .unpinned
+                .wait(entries)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        entries.remove(&id);
+    }
+
+    /// Clears all unpinned entries during [`PrimaryContext::reset_all`].
+    fn clear(&self) {
+        let mut entries = lock(&self.state);
+        entries.retain(|_, entry| entry.pin_count > 0);
+        self.unpinned.notify_all();
+    }
+
+    /// Pins every non-closing stream on this device under a short lock (creating and dropping zero
+    /// `Arc`s), runs `record` outside the lock while pins prevent concurrent `cuStreamDestroy`,
+    /// drops the pins immediately, and then runs `wait` outside both the lock and the pins.
+    fn quiesce_with<T>(
+        &self,
+        record: impl FnOnce(&[(u64, Handle, Handle)]) -> Result<T>,
+        wait: impl FnOnce(T) -> Result<()>,
+    ) -> Result<Quiet> {
+        let pinned: Vec<(u64, Handle, Handle)> = {
+            let mut entries = lock(&self.state);
+            let mut snapshot = Vec::with_capacity(entries.len());
+            for (&id, entry) in entries.iter_mut() {
+                if !entry.closing {
+                    entry.pin_count += 1;
+                    snapshot.push((id, entry.raw, entry.context));
+                }
+            }
+            snapshot
+        };
+        if pinned.is_empty() {
+            return Ok(Quiet {
+                device: self.device,
+            });
+        }
+        let ids: Vec<u64> = pinned.iter().map(|&(id, _, _)| id).collect();
+        let pin_guard = PinGuard {
+            registry: self,
+            ids,
+        };
+        let recorded = record(&pinned)?;
+        // Release stream pins BEFORE waiting for GPU completion so streams dropped during the
+        // wait phase do not block waiting on device synchronization.
+        drop(pin_guard);
+        wait(recorded)?;
+        Ok(Quiet {
+            device: self.device,
+        })
+    }
+
+    /// Observes that every stream currently registered for this device passed a newly recorded
+    /// blocking point.
+    fn quiesce(&self) -> Result<Quiet> {
+        let device = self.device;
+        self.quiesce_with(
+            |pinned| {
+                // Retain the device primary context once outside the registry lock so event
+                // creation keeps the context alive without cloning or dropping any `Arc` while
+                // holding the registry mutex.
+                let primary = PrimaryContext::retain(device)?;
+                let retention = Retention::Primary { _context: primary };
+                let mut points = Vec::with_capacity(pinned.len());
+                for &(_, raw, context) in pinned {
+                    let view = Stream {
+                        raw,
+                        device,
+                        context,
+                        retention: retention.clone(),
+                        _created: None,
+                    };
+                    if view.capture_status()? != CaptureStatus::None {
+                        continue;
+                    }
+                    points.push(Point::record_blocking(&view)?);
+                }
+                Ok(points)
+            },
+            |points| {
+                for point in points {
+                    point.wait()?;
+                }
+                Ok(())
+            },
+        )
+    }
+}
+
 /// Every stream this process created and has not destroyed, backed by one shared [`LiveStream`].
 ///
-/// [`CREATED`] holds only [`std::sync::Weak`] references so it never leaks a [`PrimaryContext`]
-/// past its owners; [`quiesce`] upgrades live entries into temporary [`Arc<LiveStream>`] clones
-/// under a short lock and performs all CUDA FFI calls outside the lock without risk of
-/// concurrent `cuStreamDestroy_v2`.
+/// Unregisters its numeric id from its owning per-GPU [`DeviceRegistry`] on drop before calling
+/// `cuStreamDestroy_v2`, ensuring no strong reference is ever created or dropped under a lock.
 struct LiveStream {
-    device: DeviceId,
+    id: u64,
     raw: Handle,
     retention: Retention,
+    registry: Arc<DeviceRegistry>,
 }
 
 // SAFETY: CUDA stream handles are thread-safe; destruction runs once on the last `Arc<LiveStream>`
-// drop while `retention` keeps the context alive.
+// drop after `registry.unregister(self.id)` guarantees no quiesce scan is recording on `self.raw`,
+// while `self.retention` keeps the context alive.
 unsafe impl Send for LiveStream {}
 // SAFETY: shared references only read immutable handles for thread-safe CUDA calls.
 unsafe impl Sync for LiveStream {}
 
 impl Drop for LiveStream {
     fn drop(&mut self) {
-        lock(&CREATED).retain(|entry| entry.strong_count() > 0);
+        self.registry.unregister(self.id);
         if crate::reclaim::discarding() {
             return;
         }
         if let Ok(driver) = driver() {
-            // SAFETY: the stream was created by this process and its last strong owner
-            // (including any `quiesce` snapshot) has dropped while `self.retention` is alive.
+            // SAFETY: `self.registry.unregister` has waited for every concurrent quiesce pin to
+            // release, and `self.retention` keeps the CUDA context alive across destruction.
             let _ = unsafe { (driver.stream_destroy)(self.raw) };
         }
     }
 }
 
-/// A driver stream this process created, destroyed on drop, or kept for reuse when it was made
-/// by [`Stream::with_priority`].
+/// A driver stream this process created, destroyed on drop, or kept for reuse inside its owning
+/// [`StreamScope`] when it was made by [`Stream::with_priority`].
 struct OwnedStream {
     live: Option<Arc<LiveStream>>,
-    /// The device and the priority the stream was asked for, when its drop keeps it in the
-    /// process's idle streams ([`IDLE`]) rather than destroying it.
+    /// The device and the priority the stream was asked for, when its drop keeps it in its
+    /// owning scope's idle pool rather than destroying it.
     reuse: Option<(DeviceId, i32)>,
+    /// Non-owning link back to the [`StreamScope`] that created this stream (`Weak` so an idle
+    /// pool holding `Arc<LiveStream>` can never form a reference cycle with its scope).
+    scope: Weak<StreamScopeInner>,
 }
 
 /// Default per-(device, priority) ceiling on retained idle streams when [`Stream::reserve`] has
@@ -332,45 +529,195 @@ impl<T> IdlePool<T> {
     }
 }
 
-/// The process's idle streams by device and asked priority. A stream kept here may
-/// still have work queued from its last owner: the next owner's work follows it, as work on one
-/// stream does.
-static IDLE: std::sync::LazyLock<Mutex<IdlePool<Arc<LiveStream>>>> =
+/// Backing state for one isolated [`StreamScope`]: per-GPU live stream registries and a
+/// scope-local reusable idle stream pool.
+struct StreamScopeInner {
+    devices: Mutex<HashMap<DeviceId, Arc<DeviceRegistry>>>,
+    idle: Mutex<IdlePool<Arc<LiveStream>>>,
+}
+
+impl StreamScopeInner {
+    fn new() -> Self {
+        Self {
+            devices: Mutex::new(HashMap::new()),
+            idle: Mutex::new(IdlePool::default()),
+        }
+    }
+
+    fn device_registry(&self, device: DeviceId) -> Arc<DeviceRegistry> {
+        let mut devices = lock(&self.devices);
+        Arc::clone(
+            devices
+                .entry(device)
+                .or_insert_with(|| Arc::new(DeviceRegistry::new(device))),
+        )
+    }
+
+    fn find_device_registry(&self, device: DeviceId) -> Option<Arc<DeviceRegistry>> {
+        lock(&self.devices).get(&device).cloned()
+    }
+
+    fn register(&self, device: DeviceId, raw: Handle, retention: Retention) -> Arc<LiveStream> {
+        let registry = self.device_registry(device);
+        let id = registry.register_raw(raw, retention.primary_raw());
+        Arc::new(LiveStream {
+            id,
+            raw,
+            retention,
+            registry,
+        })
+    }
+
+    /// Drains every idle stream outside the `idle` lock and clears every device registry on
+    /// [`PrimaryContext::reset_all`].
+    fn clear(&self) {
+        let drained = lock(&self.idle).drain_all();
+        drop(drained);
+        let registries: Vec<Arc<DeviceRegistry>> = lock(&self.devices).values().cloned().collect();
+        for registry in registries {
+            registry.clear();
+        }
+    }
+}
+
+impl Drop for StreamScopeInner {
+    fn drop(&mut self) {
+        // Drain idle streams outside the `idle` mutex so each `LiveStream::drop` runs lock-free.
+        let drained = lock(&self.idle).drain_all();
+        drop(drained);
+    }
+}
+
+/// Weak list of all live [`StreamScope`]s so [`PrimaryContext::reset_all`] clears idle streams
+/// and registries across every scope without retaining scopes past their owners or dropping any
+/// `Arc` while holding `SCOPES`.
+static SCOPES: std::sync::LazyLock<Mutex<Vec<Weak<StreamScopeInner>>>> =
     std::sync::LazyLock::new(|| {
-        crate::context::on_reset(clear_idle);
+        crate::context::on_reset(clear_all_scopes);
         Mutex::default()
     });
 
-/// Weak handles to every stream this process created and has not destroyed, idle ones included:
-/// the streams any device work of the process was issued on, which [`quiesce`] observes.
-static CREATED: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<LiveStream>>>> =
-    std::sync::LazyLock::new(|| {
-        crate::context::on_reset(clear_created);
-        Mutex::default()
-    });
+/// Fallback scope used when a thread creates or quiesces streams outside an explicit
+/// [`StreamScope::enter`] guard (standalone tools, tests, and single-epoch callers).
+static DEFAULT_SCOPE: std::sync::LazyLock<StreamScope> = std::sync::LazyLock::new(StreamScope::new);
 
-/// Registers a newly created stream in [`CREATED`] and returns its shared [`LiveStream`] owner.
-fn register_stream(device: DeviceId, raw: Handle, retention: Retention) -> Arc<LiveStream> {
-    let live = Arc::new(LiveStream {
-        device,
-        raw,
-        retention,
-    });
-    let mut created = lock(&CREATED);
-    created.retain(|entry| entry.strong_count() > 0);
-    created.push(Arc::downgrade(&live));
-    live
+thread_local! {
+    /// Active epoch [`StreamScope`] inherited explicitly by worker, loader, capture, and job
+    /// threads via [`StreamScope::enter`].
+    static ACTIVE_SCOPE: RefCell<Option<StreamScope>> = const { RefCell::new(None) };
 }
 
-/// Clears [`CREATED`] during [`PrimaryContext::reset_all`].
-fn clear_created() {
-    lock(&CREATED).clear();
+/// Clears idle pools and live registries of every active [`StreamScope`] during
+/// [`PrimaryContext::reset_all`].
+fn clear_all_scopes() {
+    // Collect every live scope into a local `Vec` so ZERO `Arc<StreamScopeInner>` is dropped
+    // while `SCOPES` is locked.
+    let live_scopes: Vec<Arc<StreamScopeInner>> = {
+        let mut scopes = lock(&SCOPES);
+        let mut live = Vec::with_capacity(scopes.len());
+        scopes.retain(|weak| match weak.upgrade() {
+            Some(scope) => {
+                live.push(scope);
+                true
+            }
+            None => false,
+        });
+        live
+    };
+    for scope in &live_scopes {
+        scope.clear();
+    }
+    drop(live_scopes);
 }
 
-/// The observation that a device ran every use it was given: every stream of the device this
-/// process created was passed by the device up to a point recorded on it ([`quiesce`]). Only
-/// [`quiesce`] makes one, so code outside this crate cannot state that a device is quiet without
-/// observing it:
+/// An isolated owner for per-GPU stream registries and reusable idle streams (one per epoch in a
+/// resident host process).
+///
+/// Streams created while a [`StreamScope`] is entered on the calling thread register exclusively
+/// with that scope's per-GPU registry and return to that scope's idle pool on drop. Calling
+/// [`quiesce`] inside the scope observes ONLY streams belonging to that scope on the target GPU,
+/// never touching or waiting on a co-resident sibling epoch's streams.
+#[derive(Clone)]
+pub struct StreamScope {
+    inner: Arc<StreamScopeInner>,
+}
+
+impl std::fmt::Debug for StreamScope {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamScope")
+            .field("id", &Arc::as_ptr(&self.inner))
+            .finish()
+    }
+}
+
+impl Default for StreamScope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII guard restoring the calling thread's previous [`StreamScope`] on drop.
+pub struct StreamScopeGuard {
+    previous: Option<StreamScope>,
+}
+
+impl Drop for StreamScopeGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        // Drop the displaced scope outside `ACTIVE_SCOPE`'s `RefCell` borrow.
+        let old = ACTIVE_SCOPE.with(|cell| cell.replace(previous));
+        drop(old);
+    }
+}
+
+impl StreamScope {
+    /// Creates a new isolated stream scope with empty per-GPU registries and idle pools.
+    pub fn new() -> Self {
+        let inner = Arc::new(StreamScopeInner::new());
+        let mut scopes = lock(&SCOPES);
+        scopes.retain(|weak| weak.strong_count() > 0);
+        scopes.push(Arc::downgrade(&inner));
+        Self { inner }
+    }
+
+    /// Binds this scope as the calling thread's active stream scope until the guard drops.
+    pub fn enter(&self) -> StreamScopeGuard {
+        let previous = ACTIVE_SCOPE.with(|cell| cell.replace(Some(self.clone())));
+        StreamScopeGuard { previous }
+    }
+
+    /// Observes that `device` ran every use issued so far on streams owned by this scope.
+    ///
+    /// # Errors
+    ///
+    /// A device fault reported while recording or waiting on a point.
+    pub fn quiesce(&self, device: DeviceId) -> Result<Quiet> {
+        let Some(registry) = self.inner.find_device_registry(device) else {
+            return Ok(Quiet { device });
+        };
+        registry.quiesce()
+    }
+}
+
+/// Returns the explicit [`StreamScope`] currently entered on this thread, if any.
+pub fn current_stream_scope() -> Option<StreamScope> {
+    ACTIVE_SCOPE.with(|cell| cell.borrow().clone())
+}
+
+/// Returns the active scope's inner state (the thread's entered [`StreamScope`] or
+/// [`DEFAULT_SCOPE`]).
+fn active_scope() -> Arc<StreamScopeInner> {
+    ACTIVE_SCOPE.with(|cell| match cell.borrow().as_ref() {
+        Some(scope) => Arc::clone(&scope.inner),
+        None => Arc::clone(&DEFAULT_SCOPE.inner),
+    })
+}
+
+/// The observation that a device ran every use it was given: every stream of the device belonging
+/// to the active [`StreamScope`] was passed by the device up to a point recorded on it
+/// ([`quiesce`]). Only [`quiesce`] makes one, so code outside this crate cannot state that a
+/// device is quiet without observing it:
 ///
 /// ```compile_fail,E0451
 /// let quiet = platform::Quiet { device: platform::DeviceId(0) };
@@ -387,65 +734,24 @@ impl Quiet {
     }
 }
 
-/// Observes that `device` ran every use issued to it so far: a point is recorded on every stream
-/// of the device this process created, and each is waited for. A stream that is capturing runs
-/// nothing on the device (its uses run when the graph is replayed on another stream), so it is
-/// left out. The caller issues nothing new to the device while it relies on the observation:
-/// what [`crate::Pending`] work the device holds ended, and a remap of the device's regions
-/// (`regions`) may replace their backing.
+/// Observes that `device` ran every use issued to it so far on streams owned by the calling
+/// thread's active [`StreamScope`] (or the process default scope outside an entered epoch): a
+/// point is recorded on every non-capturing stream of `device` in that scope, and each is waited
+/// for. A stream that is capturing runs nothing on the device (its uses run when the graph is
+/// replayed on another stream), so it is left out.
 ///
-/// Work issued on a stream another library created and that no stream of this process waits for
-/// is not observed: the process's device work is issued on its own streams, and a library's
-/// stream it joins through a point of one of them.
+/// Streams belonging to other GPUs or to sibling epochs sharing `device` are never touched or
+/// waited on.
 ///
 /// # Errors
 ///
 /// A device fault reported for a point: whether the device ran the work is then unknown, and no
 /// observation is made.
 pub fn quiesce(device: DeviceId) -> Result<Quiet> {
-    // Snapshot live streams under a short lock, then perform all CUDA driver calls outside
-    // `CREATED`. Holding `Arc<LiveStream>` keeps every snapshotted stream alive until its point
-    // has been recorded.
-    let live_streams: Vec<Arc<LiveStream>> = {
-        let mut created = lock(&CREATED);
-        let mut snapshot = Vec::new();
-        created.retain(|weak| match weak.upgrade() {
-            Some(live) => {
-                if live.device == device {
-                    snapshot.push(live);
-                }
-                true
-            }
-            None => false,
-        });
-        snapshot
-    };
-    let mut points = Vec::with_capacity(live_streams.len());
-    for live in &live_streams {
-        let view = Stream {
-            raw: live.raw,
-            device,
-            context: live.retention.primary_raw(),
-            retention: live.retention.clone(),
-            _created: None,
-        };
-        if view.capture_status()? != CaptureStatus::None {
-            continue;
-        }
-        points.push(Point::record_blocking(&view)?);
+    StreamScope {
+        inner: active_scope(),
     }
-    drop(live_streams);
-    for point in points {
-        point.wait()?;
-    }
-    Ok(Quiet { device })
-}
-
-/// Removes every idle stream cached in [`IDLE`], releasing their retained
-/// primary contexts outside the [`IDLE`] lock.
-fn clear_idle() {
-    let drained = lock(&IDLE).drain_all();
-    drop(drained);
+    .quiesce(device)
 }
 
 #[cfg(test)]
@@ -550,18 +856,25 @@ unsafe impl Send for OwnedStream {}
 unsafe impl Sync for OwnedStream {}
 
 impl OwnedStream {
-    fn new(live: Arc<LiveStream>) -> Option<Arc<Self>> {
+    fn new(live: Arc<LiveStream>, scope: Weak<StreamScopeInner>) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             live: Some(live),
             reuse: None,
+            scope,
         }))
     }
 
-    /// A stream whose drop keeps it for reuse as a stream of `device` asked at `priority`.
-    fn reused(live: Arc<LiveStream>, reuse: (DeviceId, i32)) -> Option<Arc<Self>> {
+    /// A stream whose drop keeps it for reuse as a stream of `device` asked at `priority` inside
+    /// `scope`.
+    fn reused(
+        live: Arc<LiveStream>,
+        reuse: (DeviceId, i32),
+        scope: Weak<StreamScopeInner>,
+    ) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             live: Some(live),
             reuse: Some(reuse),
+            scope,
         }))
     }
 }
@@ -574,11 +887,14 @@ impl Drop for OwnedStream {
         if crate::reclaim::discarding() {
             return;
         }
-        if let Some(key) = self.reuse {
-            let overflow = lock(&IDLE).try_push(key, live).err();
-            // Drop any excess stream outside the `IDLE` lock so `LiveStream::drop` never runs
-            // while `IDLE` is held.
+        if let Some(key) = self.reuse
+            && let Some(scope) = self.scope.upgrade()
+        {
+            let overflow = lock(&scope.idle).try_push(key, live).err();
+            // Drop any excess stream (and `scope`) outside the `idle` lock so `LiveStream::drop`
+            // never runs while `scope.idle` is held.
             drop(overflow);
+            drop(scope);
         } else {
             drop(live);
         }
@@ -616,7 +932,8 @@ impl Stream {
     /// [`Self::with_least_priority`], [`Self::with_side_priority`],
     /// [`Self::with_background_green_context`]) over raw numeric priorities.
     pub fn with_priority(device: DeviceId, priority: i32) -> Result<Self> {
-        if let Some(live) = lock(&IDLE).pop((device, priority)) {
+        let scope = active_scope();
+        if let Some(live) = lock(&scope.idle).pop((device, priority)) {
             let raw = live.raw;
             let retention = live.retention.clone();
             let context = retention.primary_raw();
@@ -624,7 +941,7 @@ impl Stream {
                 raw,
                 device,
                 context,
-                _created: OwnedStream::reused(live, (device, priority)),
+                _created: OwnedStream::reused(live, (device, priority), Arc::downgrade(&scope)),
                 retention,
             });
         }
@@ -647,12 +964,12 @@ impl Stream {
 
         let context_handle = context.raw();
         let retention = Retention::Primary { _context: context };
-        let live = register_stream(device, raw, retention.clone());
+        let live = scope.register(device, raw, retention.clone());
         Ok(Self {
             raw,
             device,
             context: context_handle,
-            _created: OwnedStream::reused(live, (device, priority)),
+            _created: OwnedStream::reused(live, (device, priority), Arc::downgrade(&scope)),
             retention,
         })
     }
@@ -668,6 +985,7 @@ impl Stream {
     ///
     /// When the context cannot be retained or the stream cannot be created.
     pub fn transient(device: DeviceId) -> Result<Self> {
+        let scope = active_scope();
         let (least, _) = Self::priority_range(device)?;
         let context = PrimaryContext::retain(device)?;
         let mut raw = std::ptr::null_mut();
@@ -687,25 +1005,27 @@ impl Stream {
 
         let context_handle = context.raw();
         let retention = Retention::Primary { _context: context };
-        let live = register_stream(device, raw, retention.clone());
+        let live = scope.register(device, raw, retention.clone());
         Ok(Self {
             raw,
             device,
             context: context_handle,
-            _created: OwnedStream::new(live),
+            _created: OwnedStream::new(live, Arc::downgrade(&scope)),
             retention,
         })
     }
 
     /// Makes `count` streams of `device` at `priority` and leaves them idle for later
-    /// [`Stream::with_priority`] calls: what a process makes at its start, before it serves, so
-    /// that the streams later work beside serving makes and releases are reused, never made.
+    /// [`Stream::with_priority`] calls in the active [`StreamScope`]: what an epoch makes at its
+    /// start, before it serves, so that the streams later work beside serving makes and releases
+    /// are reused, never made.
     ///
     /// # Errors
     ///
     /// When a stream cannot be created.
     pub fn reserve(device: DeviceId, priority: i32, count: usize) -> Result<()> {
-        lock(&IDLE).raise_limit((device, priority), count);
+        let scope = active_scope();
+        lock(&scope.idle).raise_limit((device, priority), count);
         let made = (0..count)
             .map(|_| Self::with_priority(device, priority))
             .collect::<Result<Vec<_>>>()?;
@@ -808,14 +1128,15 @@ impl Stream {
                 driver.green_ctx_stream_create(green.raw, sys::CU_STREAM_NON_BLOCKING, least)
             }
         {
+            let scope = active_scope();
             let context = green.primary.raw();
             let retention = Retention::Green { green };
-            let live = register_stream(device, raw, retention.clone());
+            let live = scope.register(device, raw, retention.clone());
             return Ok(Self {
                 raw,
                 device,
                 context,
-                _created: OwnedStream::new(live),
+                _created: OwnedStream::new(live, Arc::downgrade(&scope)),
                 retention,
             });
         }
@@ -868,12 +1189,17 @@ impl Stream {
             }
         };
 
-        let live = register_stream(self.device, raw, self.retention.clone());
+        let scope = self
+            ._created
+            .as_ref()
+            .and_then(|owned| owned.scope.upgrade())
+            .unwrap_or_else(active_scope);
+        let live = scope.register(self.device, raw, self.retention.clone());
         Ok(Self {
             raw,
             device: self.device,
             context: self.context,
-            _created: OwnedStream::new(live),
+            _created: OwnedStream::new(live, Arc::downgrade(&scope)),
             retention: self.retention.clone(),
         })
     }
@@ -1403,6 +1729,9 @@ fn flag_address(flag: &Lease) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -1410,6 +1739,190 @@ mod tests {
         let event = CudaEvent::new(EventFlags::default());
         assert!(event.query()?);
         Ok(())
+    }
+
+    /// Reproduces the `platform::quiesce` self-deadlock defect (`HANDOFF.md:283-290`):
+    /// - A stream on another GPU (`DeviceId(1)`) must register and unregister without contending
+    ///   with or blocking `quiesce(DeviceId(0))`, and dropping the last reference to an unrelated
+    ///   stream during `quiesce` can never re-enter the target device's lock.
+    /// - Unregistering a stream on the SAME GPU (`DeviceId(0)`) while `quiesce` is recording a
+    ///   fence waits until the pin releases (preventing concurrent `cuStreamDestroy`), then
+    ///   completes immediately BEFORE the GPU wait phase finishes — never deadlocking.
+    #[test]
+    fn quiesce_never_deadlocks_on_reentrant_or_cross_device_stream_drops() {
+        let scope = StreamScope::new();
+        let dev0 = DeviceId(0);
+        let dev1 = DeviceId(1);
+        let reg0 = scope.inner.device_registry(dev0);
+        let reg1 = scope.inner.device_registry(dev1);
+
+        let id0 = reg0.register_raw(0x1000 as Handle, 0xA000 as Handle);
+        let id1 = reg1.register_raw(0x2000 as Handle, 0xB000 as Handle);
+
+        let (rec_entered_tx, rec_entered_rx) = mpsc::sync_channel::<()>(1);
+        let (rec_release_tx, rec_release_rx) = mpsc::sync_channel::<()>(1);
+        let (wait_entered_tx, wait_entered_rx) = mpsc::sync_channel::<()>(1);
+        let (wait_release_tx, wait_release_rx) = mpsc::sync_channel::<()>(1);
+
+        let reg0_quiesce = Arc::clone(&reg0);
+        let quiesce_thread = std::thread::spawn(move || {
+            reg0_quiesce
+                .quiesce_with(
+                    |pinned| {
+                        assert_eq!(pinned.len(), 1);
+                        assert_eq!(pinned[0], (id0, 0x1000 as Handle, 0xA000 as Handle));
+                        rec_entered_tx.send(()).unwrap();
+                        rec_release_rx.recv().unwrap();
+                        Ok(pinned.len())
+                    },
+                    |count| {
+                        assert_eq!(count, 1);
+                        wait_entered_tx.send(()).unwrap();
+                        wait_release_rx.recv().unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap()
+        });
+
+        // Wait until `quiesce` on `dev0` has pinned `id0` and entered the record callback.
+        rec_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("dev0 quiesce must enter record phase");
+
+        // Unrelated GPU (`dev1`) unregisters and re-registers immediately with zero lock contention
+        // against `dev0`.
+        reg1.unregister(id1);
+        let id1_next = reg1.register_raw(0x2100 as Handle, 0xB000 as Handle);
+        reg1.unregister(id1_next);
+
+        // Concurrent drop of `id0` on `dev0` blocks while `id0` is pinned for event recording,
+        // preventing use-after-free on `raw`.
+        let reg0_drop = Arc::clone(&reg0);
+        let (drop_started_tx, drop_started_rx) = mpsc::sync_channel::<()>(1);
+        let (drop_done_tx, drop_done_rx) = mpsc::sync_channel::<()>(1);
+        let drop_thread = std::thread::spawn(move || {
+            drop_started_tx.send(()).unwrap();
+            reg0_drop.unregister(id0);
+            drop_done_tx.send(()).unwrap();
+        });
+        drop_started_rx.recv().unwrap();
+        assert_eq!(
+            drop_done_rx.recv_timeout(Duration::from_millis(20)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "unregister must wait while a quiesce scan holds a pin on the stream"
+        );
+
+        // Once the record phase completes, `PinGuard` drops BEFORE `wait` runs, so `unregister`
+        // completes immediately even while `quiesce` is still blocked in the GPU wait phase.
+        rec_release_tx.send(()).unwrap();
+        wait_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("quiesce must proceed into wait phase");
+        drop_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("unregister must unblock as soon as event recording finishes, before wait");
+        drop_thread.join().unwrap();
+
+        // Finish GPU wait phase and verify `dev0` now has no registered streams left.
+        wait_release_tx.send(()).unwrap();
+        let quiet = quiesce_thread.join().unwrap();
+        assert_eq!(quiet.device(), dev0);
+        assert!(lock(&reg0.state).is_empty());
+    }
+
+    /// Reproduces the cross-epoch quiesce isolation requirement (`HANDOFF.md:238-245`):
+    /// two epochs sharing the same GPU (`DeviceId(0)`) own independent [`StreamScope`]s so
+    /// quiescing a retiring epoch observes ONLY its own streams and never waits on a co-resident
+    /// serving epoch's streams.
+    #[test]
+    fn stream_scope_isolates_quiesce_and_thread_binding_per_epoch_on_same_gpu() {
+        let dev0 = DeviceId(0);
+        let epoch_a = StreamScope::new();
+        let epoch_b = StreamScope::new();
+
+        let reg_a = epoch_a.inner.device_registry(dev0);
+        let reg_b = epoch_b.inner.device_registry(dev0);
+
+        let stream_a = reg_a.register_raw(0x1111 as Handle, 0xAAAA as Handle);
+        let stream_b = reg_b.register_raw(0x2222 as Handle, 0xBBBB as Handle);
+
+        // Nested `StreamScope::enter` binds and restores thread-local scope cleanly.
+        assert!(current_stream_scope().is_none());
+        {
+            let _guard_a = epoch_a.enter();
+            assert!(Arc::ptr_eq(
+                &current_stream_scope().unwrap().inner,
+                &epoch_a.inner
+            ));
+            {
+                let _guard_b = epoch_b.enter();
+                assert!(Arc::ptr_eq(
+                    &current_stream_scope().unwrap().inner,
+                    &epoch_b.inner
+                ));
+            }
+            assert!(Arc::ptr_eq(
+                &current_stream_scope().unwrap().inner,
+                &epoch_a.inner
+            ));
+        }
+        assert!(current_stream_scope().is_none());
+
+        // Quiescing epoch A on `dev0` sees ONLY `stream_a` and never touches `stream_b`, even
+        // while `epoch_b` has an active pinned stream on the exact same `DeviceId(0)`.
+        let mut seen_a = Vec::new();
+        reg_a
+            .quiesce_with(
+                |pinned| {
+                    seen_a.extend_from_slice(pinned);
+                    Ok(())
+                },
+                |()| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(seen_a, vec![(stream_a, 0x1111 as Handle, 0xAAAA as Handle)]);
+
+        let mut seen_b = Vec::new();
+        reg_b
+            .quiesce_with(
+                |pinned| {
+                    seen_b.extend_from_slice(pinned);
+                    Ok(())
+                },
+                |()| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(seen_b, vec![(stream_b, 0x2222 as Handle, 0xBBBB as Handle)]);
+
+        // Unregistering epoch A's stream leaves epoch B untouched, and `epoch_a.quiesce(dev0)`
+        // returns `Quiet` immediately with zero driver calls.
+        reg_a.unregister(stream_a);
+        assert_eq!(epoch_a.quiesce(dev0).unwrap().device(), dev0);
+        assert_eq!(lock(&reg_b.state).len(), 1);
+        reg_b.unregister(stream_b);
+    }
+
+    /// Verifies that an error inside the `record` callback releases all stream pins via
+    /// [`PinGuard`] so subsequent `unregister` never hangs.
+    #[test]
+    fn quiesce_error_releases_stream_pins_for_unregister() {
+        let scope = StreamScope::new();
+        let dev0 = DeviceId(0);
+        let reg0 = scope.inner.device_registry(dev0);
+        let id = reg0.register_raw(0x3000 as Handle, 0xC000 as Handle);
+
+        let err = reg0
+            .quiesce_with(
+                |_| Err::<(), _>(Error::invalid("simulated record failure")),
+                |()| Ok(()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+
+        // If `PinGuard` leaked `pin_count`, this call would deadlock permanently.
+        reg0.unregister(id);
+        assert!(lock(&reg0.state).is_empty());
     }
 }
 

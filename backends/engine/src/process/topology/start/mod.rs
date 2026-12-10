@@ -459,37 +459,42 @@ impl Engine {
 
     /// Ends the epoch in the order its parts depend on one another:
     ///
-    /// 1. every scheduler is told to shut down, which ends every request it holds as aborted
-    ///    and stops it once the copies its workers hold and its stores to the host have ended,
-    ///    the workers running them meanwhile; each output it sends until its channel closes goes
-    ///    to `forward` with the scheduler's index, the events of those requests among them, and
-    ///    its thread is joined;
-    /// 2. the workers' queues close, ending the job in flight and cancelling the rest, and
-    ///    their threads are joined;
-    /// 3. the peer links close: the scheduler node sends every peer the epoch's end and waits,
-    ///    within [`PEER_CLOSE`](crate::executor::peers::PEER_CLOSE), until each closed its
-    ///    connection, which a peer does last in its own close (step 6), so no daemon ends a peer
-    ///    while its close runs (the scheduler node's exit is what ends the epoch's processes on
-    ///    every host); a peer's threads that serve the link, the one that runs the scheduler
-    ///    node's operations among them, end here and it keeps the connection;
-    /// 4. the session ends ([`Engine::new`]'s `session`), the workers having stopped;
-    /// 5. the devices' primary contexts are reset, which releases the driver state the process
-    ///    created, when the engine's workers served on devices and nothing else holds the
-    ///    owners of their storage or their streams (`docs/architecture.md`, the orderly close);
-    /// 6. on a peer, the connection the scheduler node closed is closed, which ends the scheduler
-    ///    node's wait of step 3.
+    /// 1. overlapped early sanitizer handles and peer sanitizer members are closed before workers
+    ///    stop;
+    /// 2. every scheduler is told to shut down, draining its final outputs to `forward`, and its
+    ///    thread is joined;
+    /// 3. CUPTI counters stop and the engine's recorded stream handles drop before workers destroy
+    ///    streams;
+    /// 4. Phase 1 of two-phase multi-host shutdown: the scheduler node sends every peer
+    ///    `MainProcessRequest::Close` in parallel and awaits every peer's Phase-1 acknowledgement
+    ///    (`CloseAck` or prior orderly `Closing`), bounded by `worker_config.join_timeout`, so all
+    ///    hosts enter Phase 2 concurrently and collective expert-exchange releases meet cleanly;
+    /// 5. Phase 2: local worker queues close and the peer's upstream link thread stops; if any
+    ///    peer/upstream link was lost or unresponsive, or an in-flight collective batch was
+    ///    asymmetrically stranded (a peer exited early or queue close cancelled a sibling rank's
+    ///    batch), this epoch's NCCL communicators are aborted locally (`ncclCommAbort`) BEFORE
+    ///    joining upstream responders or worker threads; then upstream responders join (releasing
+    ///    every `Arc<Route>` and `Operate` closure while keeping the held connection open until
+    ///    Step 9), and `ExecutionPlane` takes unique ownership of every `Worker` via
+    ///    `Arc::into_inner` and joins all worker threads (each quiescing only this epoch's
+    ///    `StreamScope`);
+    /// 6. the scheduler node waits for every peer to close its upstream connection (Step 9) and
+    ///    releases peer links;
+    /// 7. GPU range markers drop once workers have released their graphs and stream guards;
+    /// 8. weight bindings release, deferred CUDA unmaps flush (or discard on standalone engines),
+    ///    the Storage Server session ends, and standalone primary contexts reset;
+    /// 9. on a peer, dropping `Upstream` closes the held upstream connection, signaling completion
+    ///    to the scheduler node's Step 6 wait.
     ///
-    /// A reset leaves every handle of a context's objects dangling, so every owner of device
-    /// state the engine holds ends before it: the counters and the engine's handles of the
-    /// streams they record go with step 1, the workers' and the binding's with step 2. Every
-    /// field is named below, so a field added to the engine is placed in this order too.
+    /// Every field is named below, so a field added to the engine is placed in this order too.
     ///
     /// The caller makes no use of a device afterwards: this is the main process's last.
     ///
     /// # Errors
     ///
-    /// The first failure: a scheduler or a worker thread that panicked, the session's end, or
-    /// a context's reset. Every step runs whatever an earlier one returned.
+    /// The first failure: a scheduler or a worker thread that panicked, a leaked worker strong
+    /// reference, the session's end, or a context's reset. Every step runs whatever an earlier one
+    /// returned.
     pub fn close(self, mut forward: impl FnMut(usize, Output)) -> Result<()> {
         let Self {
             schedulers,
@@ -510,21 +515,52 @@ impl Engine {
         // 3. Stop CUPTI counters and drop engine stream handles before workers destroy streams.
         let (streams_released, markers) = observability.stop_counters();
 
-        // 4. Close worker queues, drop executor route, and join worker threads.
-        let (workers_closed, storage_teardown) = execution.close_workers();
+        // 4. Phase 1 of two-phase shutdown: notify all peers to stop accepting new batches and
+        //    await their acknowledgements before waiting for local workers to retire, so every
+        //    host's ranks enter collective expert-exchange release and communicator teardown
+        //    concurrently instead of deadlocking leader workers behind unnotified peers.
+        let peer_lost = peers.begin_close();
+
+        // 5. Phase 2: stop the peer upstream link thread first (halting new peer submissions and
+        //    sending `Closing` on peer-initiated shutdown), then begin closing local worker queues
+        //    (rejecting new jobs, cancelling pending/parked jobs, and atomically snapshotting
+        //    in-flight state while keeping idle worker threads parked in `Queue::next()` so none
+        //    can race into `Thread::retire()` -> `ncclCommDestroy` ahead of
+        //    `abort_communicators`). If any peer or upstream link was lost or unresponsive, or a
+        //    batch may be stranded across ranks (locally in flight alongside a cancelled sibling
+        //    batch, or on any multi-host engine with active in-flight or cancelled batch traffic),
+        //    abort this epoch's NCCL communicators BEFORE releasing worker threads into retirement;
+        //    then finish closing queues, join upstream responders (releasing every `Arc<Route>` and
+        //    `Operate` closure while keeping the held connection open until Step 9), and join every
+        //    worker thread with unique ownership.
+        let upstream_lost = peers.stop_upstream_link();
+        let queues = execution.begin_close_queues();
+        let peer_closed_early = peers.peer_closed_early();
+        let unrequested_peer_close = peers.unrequested_peer_close();
+        let multi_host_active =
+            !peers.is_standalone() && (queues.any_in_flight || queues.cancelled_execute);
+        let local_asymmetric = queues.any_in_flight
+            && (queues.cancelled_execute || peer_closed_early || unrequested_peer_close);
+        if peer_lost || upstream_lost || multi_host_active || local_asymmetric {
+            execution.abort_communicators();
+        }
+        execution.finish_close_queues();
+        peers.join_upstream_responders();
+        let (workers_closed, storage_teardown) = execution.join_workers();
         result = result.and(workers_closed);
 
-        // 5. Notify peers of orderly close and release peer links/staging (keeping `upstream` last).
-        let (peer_hosts, upstream) = peers.close_links();
+        // 6. Wait for peers to finish their own close and release peer links (keeping `upstream`
+        //    held open until Step 9).
+        let (peer_hosts, upstream) = peers.finish_close();
 
-        // 6. Release GPU marker buffers/images once workers dropped their graphs and stream guards.
+        // 7. Release GPU marker buffers/images once workers dropped their graphs and stream guards.
         drop(markers);
 
-        // 7. Release weight bindings, flush/discard deferred unmaps, close Storage Server session,
+        // 8. Release weight bindings, flush/discard deferred unmaps, close Storage Server session,
         //    and reset CUDA primary contexts on standalone engines.
         result = result.and(storage_teardown.finish(streams_released, peer_hosts));
 
-        // 8. Peer's last step: closing the upstream connection signals close completion to the
+        // 9. Peer's last step: closing the upstream connection signals close completion to the
         //    scheduler node.
         drop(upstream);
         result
@@ -566,13 +602,20 @@ pub(crate) fn start(
     liveness: Arc<Liveness>,
     (store, egress): (Arc<crate::stats::Store>, Arc<dyn registry::Egress>),
 ) -> Result<Engine> {
-    // Standalone tests calling `start` outside `hlse engine` host enter an isolated `SourceScope` here
-    // so `modules::kernels::{serve, start}` never touch a process-global fallback.
-    let _standalone_scope = ops::current_scope().is_none().then(|| {
-        let mut ctx = crate::process::control::host::EpochContext::current();
-        ctx.source_scope = Some(ops::SourceScope::new());
-        ctx.enter()
-    });
+    // Standalone tests calling `start` outside `hlse engine` host enter an isolated `SourceScope`
+    // and `StreamScope` here so neither kernel sources nor CUDA streams touch a process-global
+    // fallback.
+    let _standalone_scope =
+        (ops::current_scope().is_none() || platform::current_stream_scope().is_none()).then(|| {
+            let mut ctx = crate::process::control::host::EpochContext::current();
+            if ctx.source_scope.is_none() {
+                ctx.source_scope = Some(ops::SourceScope::new());
+            }
+            if ctx.stream_scope.is_none() {
+                ctx.stream_scope = Some(platform::StreamScope::new());
+            }
+            ctx.enter()
+        });
     // Every generation the start makes, from resolution on, keys its packages' kernels by the
     // kernel sources the launch records.
     crate::modules::kernels::serve(launch)?;
@@ -1084,5 +1127,7 @@ fn agree(created: &mut Vec<(String, Segments)>, region: String, segments: Segmen
     }
 }
 
+#[cfg(test)]
+mod shutdown_tests;
 #[cfg(test)]
 mod tests;
