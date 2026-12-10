@@ -1046,7 +1046,9 @@ fn takeover_disambiguates_multiple_alignments_for_the_same_page_bytes() {
         index: 0,
         medium: Medium::Device,
         bytes: 2 * SLAB,
-        pages: vec![(BYTES, TIGHT), (BYTES, WIDE)],
+        // Include a 2 MiB page class alongside the two alignments of `BYTES` so each cell is
+        // 2 MiB (4 wide slots) and both held pages lie inside cell 0.
+        pages: vec![(BYTES, TIGHT), (BYTES, WIDE), (SLAB, TIGHT)],
         granularity: SLAB,
     };
     let wide_demand = |request| Demand {
@@ -1616,30 +1618,52 @@ fn slabs_honors_dynamic_arena_granularity_and_zero_fallback() {
 fn cell_of_and_span_of_handle_extreme_and_non_power_of_two_granularities() {
     use super::index::{cell_of, span_of};
 
-    // Huge granularities must never overflow `u64` or wrap `cell_of` to `0`.
+    // Huge granularities must never overflow `u64`, wrap `cell_of` to `0`, or inflate logical
+    // cells above declared page scale.
     let huge = 1u64 << 60;
-    let cell_huge = cell_of(&[(3 * MIB, 256)], huge, huge);
-    assert!(cell_huge >= huge);
+    assert_eq!(cell_of(&[(3 * MIB, 256)], huge, huge), 3 * MIB);
+    assert_eq!(cell_of(&[], huge, huge), huge);
+    assert_eq!(cell_of(&[(huge, 256)], huge, huge), huge);
     assert_eq!(span_of(3 * MIB, huge), 1);
 
-    let cell_max = cell_of(&[(3 * MIB, 256)], u64::MAX, u64::MAX);
-    assert_eq!(cell_max, u64::MAX);
+    assert_eq!(cell_of(&[(3 * MIB, 256)], u64::MAX, u64::MAX), 3 * MIB);
+    assert_eq!(cell_of(&[], u64::MAX, u64::MAX), u64::MAX);
+    assert_eq!(cell_of(&[(u64::MAX, 1)], u64::MAX, u64::MAX), u64::MAX);
+    assert!(cell_of(&[(u64::MAX - 3, 16)], 0, u64::MAX) > 0);
     assert_eq!(span_of(3 * MIB, u64::MAX), 1);
     assert_eq!(span_of(u64::MAX, u64::MAX), 1);
 
-    // End-to-end allocation with huge granularity (`1 << 60`) must not divide by zero.
-    let mut huge_base = Base::default();
-    huge_base.arena(Arena {
+    // End-to-end allocation with huge granularity (`1 << 60`): with no declared pages the cell is
+    // `huge` (1 cell in a `huge`-byte arena, no divide-by-zero); with declared `3 MiB` pages in a
+    // `12 MiB` arena the cell stays `3 MiB` rather than inflating to `huge` (0 cells).
+    let mut huge_undeclared_base = Base::default();
+    huge_undeclared_base.arena(Arena {
         index: 0,
         medium: Medium::Device,
         bytes: huge,
+        pages: Vec::new(),
+        granularity: huge,
+    });
+    let mut huge_undeclared_slabs = Slabs::new(64);
+    assert_eq!(
+        huge_undeclared_base.run(|| huge_undeclared_slabs.allocate(&[demand(1, 0, 3 * MIB, 64)])),
+        vec![Some(0)]
+    );
+
+    let mut huge_declared_base = Base::default();
+    huge_declared_base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 12 * MIB,
         pages: vec![(3 * MIB, 256)],
         granularity: huge,
     });
-    let mut huge_slabs = Slabs::new(64);
+    let mut huge_declared_slabs = Slabs::new(64);
     assert_eq!(
-        huge_base.run(|| huge_slabs.allocate(&[demand(1, 0, 3 * MIB, 64)])),
-        vec![Some(0)]
+        huge_declared_base.run(|| {
+            huge_declared_slabs.allocate(&[demand(1, 0, 3 * MIB, 64), demand(1, 1, 3 * MIB, 64)])
+        }),
+        vec![Some(0), Some(3 * MIB)]
     );
 
     // Non-power-of-two granularities (`3 MiB` and `100_000` bytes).
@@ -1711,8 +1735,9 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
         vec![None]
     );
 
-    // Grow to 8 MiB with real 2 MiB granularity: unit must settle to 2 MiB (4 cells), NOT collapse
-    // into one giant 8 MiB cell, so two distinct page sizes land at `0` and `2 MiB`.
+    // Grow to 8 MiB with declared pages and a coarser 2 MiB granularity: unit must settle to the
+    // page-sized 512 KiB cell (NOT collapse into an 8 MiB cell or inflate to 2 MiB), so two
+    // distinct page sizes land at `0` and `512 KiB`.
     base.arena(Arena {
         index: 0,
         medium: Medium::Device,
@@ -1722,7 +1747,34 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
     });
     let placed =
         base.run(|| slabs.allocate(&[demand(1, 0, 256 * KIB, 64), demand(1, 1, 512 * KIB, 64)]));
-    assert_eq!(placed, vec![Some(0), Some(2 * MIB)]);
+    assert_eq!(placed, vec![Some(0), Some(512 * KIB)]);
+
+    // Case 1b: empty arena with `granularity == 0` growing with `pages: []` and `granularity == 2 MiB`
+    // adopts the host granularity (2 MiB) rather than collapsing into one 8 MiB cell.
+    let mut undeclared_base = Base::default();
+    undeclared_base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 0,
+        pages: Vec::new(),
+        granularity: 0,
+    });
+    let mut undeclared_slabs = Slabs::new(64);
+    assert_eq!(
+        undeclared_base.run(|| undeclared_slabs.allocate(&[demand(1, 0, 256 * KIB, 64)])),
+        vec![None]
+    );
+    undeclared_base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 8 * MIB,
+        pages: Vec::new(),
+        granularity: 2 * MIB,
+    });
+    let undeclared_placed = undeclared_base.run(|| {
+        undeclared_slabs.allocate(&[demand(1, 0, 256 * KIB, 64), demand(1, 1, 512 * KIB, 64)])
+    });
+    assert_eq!(undeclared_placed, vec![Some(0), Some(2 * MIB)]);
 
     // Case 2: start empty with explicit `granularity == 1`, then grow to 64 bytes.
     // `unit_settled` must keep `unit == 1` instead of rewriting it to 64 bytes.
@@ -1757,4 +1809,144 @@ fn empty_arena_adopts_late_granularity_and_preserves_explicit_one_byte_granulari
     });
     let byte_placed = byte_base.run(|| byte_slabs.allocate(&[one_byte(0), two_byte(1)]));
     assert_eq!(byte_placed, vec![Some(0), Some(1)]);
+}
+
+/// A coarse physical VMM slab export granularity (256 MiB) must never inflate logical cells to
+/// 256 MiB / 512 MiB / 1 GiB when smaller page sizes are declared: cells stay page-sized,
+/// divisible by every declared page alignment, within 1/64 waste for every declared page, and
+/// avoid starving large state pages during coexistence or sub-granularity arena quotas.
+#[test]
+fn coarse_vmm_granularity_does_not_inflate_cells_or_starve_large_pages() {
+    use super::index::cell_of;
+    use crate::arena::aligned_size;
+
+    const VMM_SLAB: u64 = 256 * MIB;
+    const DP4_CONV: u64 = 256 * KIB;
+    const DP4_KV: u64 = 2_621_440; // 2.5 MiB
+    const DP4_STATE: u64 = 4 * CHECKPOINT; // 64_389_120 (~61.4 MiB)
+
+    let check_invariants = |pages: &[(u64, u64)], max_cell: u64, label: &str| {
+        let cell = cell_of(pages, VMM_SLAB, 16 * VMM_SLAB);
+        assert!(
+            cell > 0 && cell <= max_cell,
+            "{label}: cell {cell} must stay page-sized (<= {max_cell}), not inflate to VMM_SLAB"
+        );
+        for &(bytes, align) in pages {
+            let slot = aligned_size(bytes, align);
+            assert!(cell >= slot, "{label}: cell {cell} < slot {slot}");
+            assert!(
+                cell.is_multiple_of(align.max(1)),
+                "{label}: cell {cell} is not divisible by align {align}"
+            );
+            let waste = cell % slot;
+            assert!(
+                u128::from(waste) * 64 <= u128::from(cell),
+                "{label}: cell {cell} wastes {waste} bytes (> 1/64) for slot {slot}"
+            );
+        }
+        cell
+    };
+
+    // TP4 page profiles (64 KiB / 640 KiB / ~16 MiB) with uniform and engine-native alignments.
+    let tp4_uniform = [(CONV, 256), (KV, 256), (CHECKPOINT, 256)];
+    check_invariants(&tp4_uniform, 64 * MIB, "TP4 uniform align");
+
+    let tp4_aligned = [(CONV, 64 * KIB), (KV, 128 * KIB), (CHECKPOINT, 512 * KIB)];
+    let tp4_cell = check_invariants(&tp4_aligned, 64 * MIB, "TP4 engine align");
+    assert_eq!(tp4_cell, 31 * MIB);
+
+    // DP4 page profiles (256 KiB / 2.5 MiB / ~64 MiB) with uniform and engine-native alignments.
+    let dp4_uniform = [(DP4_CONV, 256), (DP4_KV, 256), (DP4_STATE, 256)];
+    check_invariants(&dp4_uniform, 160 * MIB, "DP4 uniform align");
+
+    let dp4_aligned = [
+        (DP4_CONV, 256 * KIB),
+        (DP4_KV, 512 * KIB),
+        (DP4_STATE, 512 * KIB),
+    ];
+    let dp4_cell = check_invariants(&dp4_aligned, 160 * MIB, "DP4 engine align");
+    assert_eq!(dp4_cell, 123 * MIB);
+
+    // Non-power-of-two alignments must all divide the resulting cell boundary.
+    let coprime = [(1000, 6), (2000, 8)];
+    check_invariants(&coprime, 16 * KIB, "non-power-of-two alignments");
+
+    // End-to-end coexistence under 256 MiB VMM granularity (1 GiB arena): placing one 64 KiB
+    // conv page and one 640 KiB KV page consumes only two 31 MiB cells, leaving room for dozens
+    // of 16 MiB state pages instead of pinning the entire 1 GiB arena into two 512 MiB cells.
+    let mut coex_base = Base::default();
+    coex_base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * VMM_SLAB,
+        pages: tp4_aligned.to_vec(),
+        granularity: VMM_SLAB,
+    });
+    let mut coex = Slabs::new(64);
+    let placed = coex_base.run(|| {
+        coex.allocate(&[
+            Demand {
+                align: 64 * KIB,
+                ..demand(1, 0, CONV, 64)
+            },
+            Demand {
+                align: 128 * KIB,
+                ..demand(1, 1, KV, 64)
+            },
+            Demand {
+                align: 512 * KIB,
+                ..demand(1, 2, CHECKPOINT, 64)
+            },
+        ])
+    });
+    assert_eq!(
+        placed,
+        vec![Some(0), Some(tp4_cell), Some(2 * tp4_cell)],
+        "conv, KV, and state pages must each open compact 31 MiB cells"
+    );
+    assert!(placed[2].unwrap().is_multiple_of(512 * KIB));
+    let state_fit = coex_base.run(|| {
+        coex.room(&[Room {
+            arena: 0,
+            bytes: CHECKPOINT,
+            align: 512 * KIB,
+            enough: 100,
+        }])
+    })[0];
+    assert!(
+        state_fit.now >= 60,
+        "1 GiB arena must retain abundant 16 MiB state capacity alongside small pages: {state_fit:?}"
+    );
+
+    // Sub-granularity arena quota (144.5 MiB < 256 MiB VMM slab, reproducing live W4 switch):
+    // logical cells stay usable instead of rounding down to zero cells and deadlocking.
+    let mut sub_base = Base::default();
+    sub_base.arena(Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 151_519_232,
+        pages: tp4_aligned.to_vec(),
+        granularity: VMM_SLAB,
+    });
+    let mut sub = Slabs::new(64);
+    let sub_placed = sub_base.run(|| {
+        sub.allocate(&[
+            Demand {
+                align: 64 * KIB,
+                ..demand(1, 0, CONV, 64)
+            },
+            Demand {
+                align: 128 * KIB,
+                ..demand(1, 1, KV, 64)
+            },
+            Demand {
+                align: 512 * KIB,
+                ..demand(1, 2, CHECKPOINT, 64)
+            },
+        ])
+    });
+    assert!(
+        sub_placed.iter().all(Option::is_some),
+        "sub-256 MiB quota must place all three page classes cleanly: {sub_placed:?}"
+    );
 }
