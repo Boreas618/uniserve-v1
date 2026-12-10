@@ -555,6 +555,7 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
     tokio::spawn(swap_programs(
         Arc::clone(&updates),
         Arc::clone(&leader.replicas),
+        Arc::clone(&leader.wal),
         number,
         Program::of(&target.engine),
         Built::default(),
@@ -1842,4 +1843,1651 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
     assert_eq!(bounded_batches.len(), 1);
     assert_eq!(bounded_batches[0].rows.len(), 1);
     assert_eq!(bounded_batches[0].rows[0].request_id, 99);
+}
+
+/// Scripted multi-replica policy used by post-program-swap live handoff tests.
+#[derive(Clone)]
+enum SwapRoutePolicy {
+    /// Unified DP: keeps every slot resident (`dest == held`).
+    Unified,
+    /// PD disaggregation with `prefills` leading P replicas (`0..prefills`) and remaining D
+    /// replicas (`prefills..slots`).
+    PdSplit { prefills: usize },
+    /// Custom `request.extras`-driven policy: routes `extras["tier"] == "move"` to slot 1 and
+    /// retains every other request on its current slot.
+    CustomExtras,
+}
+
+impl SwapRoutePolicy {
+    fn decide(&self, route: &proto::request::wire::Route) -> (Option<u32>, Option<u32>) {
+        let count = route.slots.len();
+        if count == 0 {
+            return (None, None);
+        }
+        let decoded = proto::request::Request::decode_wire(&route.request).ok();
+        let req_gen = match &decoded {
+            Some(proto::request::Request::Generation(g)) => Some(g.as_ref()),
+            _ => None,
+        };
+        if let Some(held) = route.held {
+            let current = held as usize;
+            let dest = match self {
+                Self::Unified => current,
+                Self::PdSplit { prefills } => {
+                    let split = (*prefills).min(count);
+                    if split == count || current >= split {
+                        current
+                    } else {
+                        split
+                    }
+                }
+                Self::CustomExtras => {
+                    let moves = req_gen
+                        .and_then(|g| g.extras.get("tier"))
+                        .is_some_and(|v| v == "move");
+                    if moves && count > 1 { 1 } else { current }
+                }
+            };
+            return (Some(held), u32::try_from(dest).ok());
+        }
+        // Admission or continuation routing (`held == None`):
+        let continues =
+            req_gen.is_some_and(|g| g.lend.is_some() || !g.generated_token_ids.is_empty());
+        match self {
+            Self::Unified => (Some(0), Some(0)),
+            Self::PdSplit { prefills } => {
+                let split = (*prefills).min(count);
+                let decode = if split == count { 0 } else { split };
+                if continues {
+                    (u32::try_from(decode).ok(), u32::try_from(decode).ok())
+                } else {
+                    (Some(0), u32::try_from(decode).ok())
+                }
+            }
+            Self::CustomExtras => {
+                let target = if req_gen
+                    .and_then(|g| g.extras.get("tier"))
+                    .is_some_and(|v| v == "move")
+                    && count > 1
+                {
+                    1
+                } else {
+                    0
+                };
+                (u32::try_from(target).ok(), u32::try_from(target).ok())
+            }
+        }
+    }
+}
+
+struct ScriptedSwapReplica {
+    client: Arc<EngineClient>,
+    submitted_tx: std::sync::mpsc::Receiver<(proto::request::RequestId, bool)>,
+    set_transfers: std::sync::mpsc::Receiver<(Vec<u64>, Vec<u64>)>,
+    held_routes: std::sync::mpsc::Receiver<u32>,
+    emit: std::sync::mpsc::Sender<(proto::request::RequestId, Vec<proto::request::Event>)>,
+}
+
+#[derive(Default)]
+struct SwapReplicaOptions {
+    interface_version: Option<u32>,
+    /// Optional deterministic gate fired right before replying `Accepted` on the first `Submit`:
+    /// `(arrived_tx, release_rx)` lets a test commit a program swap mid-`submit_routed`.
+    submit_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+    /// Optional deterministic gate fired on the first `Route { held: Some(_) }`:
+    /// `(arrived_tx, release_rx)` lets a test run a second program swap to completion while the
+    /// first swap's `Route(held)` reply is paused in flight.
+    held_route_gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+}
+
+fn spawn_swap_replica(
+    launch: u64,
+    engine_id_base: u64,
+    policy: Arc<std::sync::Mutex<SwapRoutePolicy>>,
+    next_policy: Arc<std::sync::Mutex<Option<SwapRoutePolicy>>>,
+    apply_succeeds: bool,
+) -> ScriptedSwapReplica {
+    spawn_swap_replica_with(
+        launch,
+        1,
+        engine_id_base,
+        policy,
+        next_policy,
+        apply_succeeds,
+        SwapReplicaOptions::default(),
+    )
+}
+
+fn spawn_swap_replica_with(
+    launch: u64,
+    epoch: u64,
+    engine_id_base: u64,
+    policy: Arc<std::sync::Mutex<SwapRoutePolicy>>,
+    next_policy: Arc<std::sync::Mutex<Option<SwapRoutePolicy>>>,
+    apply_succeeds: bool,
+    mut options: SwapReplicaOptions,
+) -> ScriptedSwapReplica {
+    use proto::request::wire::{self, engine_command, from_engine, to_engine};
+
+    let (daemon_end, mut engine_end) = service::Connection::pair().expect("unix socket pair");
+    let writer = daemon_end.writer().expect("request link writer");
+    let (sub_tx, sub_rx) = std::sync::mpsc::channel();
+    let (st_tx, st_rx) = std::sync::mpsc::channel();
+    let (hr_tx, hr_rx) = std::sync::mpsc::channel();
+    let (emit_tx, emit_rx) =
+        std::sync::mpsc::channel::<(proto::request::RequestId, Vec<proto::request::Event>)>();
+    let emit_tx_shutdown = emit_tx.clone();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let legacy_no_set_transfer_reply = options
+        .interface_version
+        .is_some_and(|version| version < proto::LIVE_TRANSFER);
+
+    // Separate channel for async delayed replies (`submit_gate` / `held_route_gate`) routed
+    // through a shared `engine_writer` so the reader thread stays free to serve concurrent
+    // `ApplyProgram` / `Route` / `SetTransfer` frames.
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<wire::FromEngine>();
+    let reply_tx_shutdown = reply_tx.clone();
+    let mut event_writer = engine_end.writer().expect("engine event writer");
+    let mut reply_writer = engine_end.writer().expect("engine reply writer");
+    std::thread::spawn(move || {
+        while let Ok((id, events)) = emit_rx.recv() {
+            if stop_rx.try_recv().is_ok() {
+                return;
+            }
+            for event in events {
+                let (wire_ev, _) = event.to_wire(id);
+                let frame = wire::FromEngine {
+                    kind: Some(from_engine::Kind::Event(wire_ev)),
+                };
+                if event_writer.send(&frame).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok(frame) = reply_rx.recv() {
+            if frame.kind.is_none() {
+                return;
+            }
+            if reply_writer.send(&frame).is_err() {
+                return;
+            }
+        }
+    });
+
+    std::thread::spawn(move || {
+        let mut next_engine_id = engine_id_base;
+        while let Ok(frame) = engine_end.recv_next::<wire::ToEngine>() {
+            match frame.kind {
+                Some(to_engine::Kind::Submit(submit)) => {
+                    for req in submit.requests {
+                        let local = proto::request::RequestId(req.id);
+                        let engine_id = next_engine_id;
+                        next_engine_id += 1;
+                        let transfer = matches!(
+                            &req.kind,
+                            Some(wire::request::Kind::Generation(g)) if g.transfer
+                        );
+                        let accepted = wire::Accepted {
+                            request: local.0,
+                            scheduler: 0,
+                            engine_request: engine_id,
+                        };
+                        if let Some((arrived, release)) = options.submit_gate.take() {
+                            let tx = reply_tx.clone();
+                            let sub = sub_tx.clone();
+                            std::thread::spawn(move || {
+                                let _ = arrived.send(());
+                                let _ = release.recv();
+                                let _ = tx.send(wire::FromEngine {
+                                    kind: Some(from_engine::Kind::Accepted(accepted)),
+                                });
+                                let _ = sub.send((local, transfer));
+                            });
+                        } else {
+                            let _ = reply_tx.send(wire::FromEngine {
+                                kind: Some(from_engine::Kind::Accepted(accepted)),
+                            });
+                            let _ = sub_tx.send((local, transfer));
+                        }
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::Route(route)),
+                })) => {
+                    if let Some(held) = route.held {
+                        let _ = hr_tx.send(held);
+                    }
+                    let (prefill_slot, decode_slot) = policy.lock().unwrap().decide(&route);
+                    let operated = wire::Operated {
+                        id: route.id,
+                        error: String::new(),
+                        reports: Some(wire::operated::Reports::Routed(wire::Routed {
+                            prefill_slot,
+                            decode_slot,
+                        })),
+                    };
+                    if route.held.is_some()
+                        && let Some((arrived, release)) = options.held_route_gate.take()
+                    {
+                        let tx = reply_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = arrived.send(());
+                            let _ = release.recv();
+                            let _ = tx.send(wire::FromEngine {
+                                kind: Some(from_engine::Kind::Operated(operated)),
+                            });
+                        });
+                    } else {
+                        let _ = reply_tx.send(wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        });
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::ApplyProgram(apply)),
+                })) => {
+                    if apply_succeeds {
+                        if let Some(next) = next_policy.lock().unwrap().clone() {
+                            *policy.lock().unwrap() = next;
+                        }
+                        let applied = wire::ProgramApplied {
+                            swapped: true,
+                            ..Default::default()
+                        };
+                        let operated = wire::Operated {
+                            id: apply.id,
+                            error: String::new(),
+                            reports: Some(wire::operated::Reports::ProgramApplied(applied)),
+                        };
+                        let _ = reply_tx.send(wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        });
+                    } else {
+                        let operated = wire::Operated {
+                            id: apply.id,
+                            error: "simulated program apply refusal".to_owned(),
+                            reports: None,
+                        };
+                        let _ = reply_tx.send(wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        });
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::SetTransfer(set)),
+                })) => {
+                    let _ = st_tx.send((set.handoff, set.keep));
+                    // Older engines decode unknown oneof tag 44 as `None` and send NO `Operated`.
+                    if !legacy_no_set_transfer_reply {
+                        let operated = wire::Operated {
+                            id: set.id,
+                            error: String::new(),
+                            reports: None,
+                        };
+                        let _ = reply_tx.send(wire::FromEngine {
+                            kind: Some(from_engine::Kind::Operated(operated)),
+                        });
+                    }
+                }
+                Some(to_engine::Kind::Engine(wire::EngineCommand {
+                    kind: Some(engine_command::Kind::Shutdown(_)),
+                })) => {
+                    let _ = reply_tx.send(wire::FromEngine {
+                        kind: Some(from_engine::Kind::State(wire::State {
+                            state: wire::EngineState::Stopped as i32,
+                            ..Default::default()
+                        })),
+                    });
+                    let _ = stop_tx.send(());
+                    let _ = emit_tx_shutdown.send((proto::request::RequestId(0), Vec::new()));
+                    let _ = reply_tx_shutdown.send(wire::FromEngine { kind: None });
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut client = EngineClient::new(
+        daemon_end,
+        writer,
+        epoch,
+        crate::engine::client::EngineInfo::try_from(wire_info()).expect("engine info"),
+        crate::engine::client::EngineState::Serving,
+        Box::new(|_| {}),
+        crate::test_support::unsupervised(launch),
+    )
+    .expect("engine client");
+    if let Some(version) = options.interface_version {
+        client = client.with_interface_for_test(version);
+    }
+    let client = Arc::new(client);
+    ScriptedSwapReplica {
+        client,
+        submitted_tx: sub_rx,
+        set_transfers: st_rx,
+        held_routes: hr_rx,
+        emit: emit_tx,
+    }
+}
+
+async fn run_program_swap(leader: &Leader, number: u64, digest: &str, launches: &[u64]) -> Phase {
+    let config = leader.serving_config();
+    let serving = crate::config::engine_config(&config).unwrap();
+    for replica in leader.replicas() {
+        replica.set_served(proto::config::EngineArgs::new(serving.clone()));
+    }
+    let recorded = leader.epochs().record(
+        1,
+        crate::epoch::EpochRecord {
+            config: serving,
+            previous: None,
+            status: proto::admin::EpochState::Serving,
+            generation: Some(1),
+        },
+    );
+    let mut target = Epoch::of(config).unwrap();
+    target.engine.builtins.digest = digest.to_owned();
+    let nodes: Vec<Node> = launches
+        .iter()
+        .enumerate()
+        .map(|(idx, &launch)| {
+            Node::new(
+                format!("host-{idx}"),
+                0,
+                launch,
+                launch,
+                Vec::new(),
+                target.engine.layout(),
+                1,
+            )
+        })
+        .collect();
+    let update = Update::program(
+        number,
+        target.clone(),
+        recorded,
+        crate::engine::control::ENGINE_GROUP.to_owned(),
+        nodes,
+        Vec::new(),
+        Duration::from_secs(3600),
+    );
+    let updates = Arc::clone(leader.updater());
+    updates.apply(update).unwrap();
+    swap_programs(
+        Arc::clone(&updates),
+        Arc::clone(&leader.replicas),
+        Arc::clone(&leader.wal),
+        number,
+        Program::of(&target.engine),
+        Built::default(),
+    )
+    .await;
+    updates
+        .phase_of(number)
+        .expect("program update recorded a phase")
+}
+
+/// Committing an `Effect::Program` swap across PD topology transitions (`Unified→2P2D`,
+/// `1P3D→2P2D`, `2P2D→3P1D`):
+/// 1. Tracks every replica's live requests distinctly in `Wal` (no cross-replica `stream.id()`
+///    collision);
+/// 2. Re-evaluates every active generation request (`gen > 0` decode AND `gen == 0` prefill) via
+///    `Route { held: Some(slot) }` and sends `SetTransfer { handoff }` to newly-P replicas while
+///    sending `SetTransfer { keep }` to D replicas;
+/// 3. Clears pre-swap `decode` targets so subsequent `MigrationCause::Handoff` continuations
+///    route to a live D replica under the new schedule instead of a role-flipped P replica.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_commit_reevaluates_live_pd_topologies_and_clears_stale_decodes() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 2,
+    })));
+    let launches = [11, 12, 13, 14];
+    let replicas: Vec<ScriptedSwapReplica> = launches
+        .iter()
+        .enumerate()
+        .map(|(i, &launch)| {
+            spawn_swap_replica(
+                launch,
+                1000 + (i as u64) * 100,
+                Arc::clone(&policy),
+                Arc::clone(&next_policy),
+                true,
+            )
+        })
+        .collect();
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients);
+
+    // Submit 4 active requests across replicas 0..4 under Unified DP4:
+    // - Replica 0: gen > 0 active decode (engine_id 1000)
+    // - Replica 1: gen == 0 in-flight prefill (engine_id 1100)
+    // - Replica 2 & 3: gen > 0 active decodes (engine_ids 1200, 1300)
+    let mut streams = Vec::new();
+    for replica in 0..4u32 {
+        let (events, coords) = leader
+            .submit_routed(generating(), Some((replica, 0)), None)
+            .await
+            .expect("submit to replica");
+        assert_eq!(coords.0, replica);
+        streams.push(events);
+    }
+    assert_eq!(
+        leader.wal().active_count(),
+        4,
+        "all 4 replicas' requests must coexist in Wal without stream.id() collision"
+    );
+    // Emit 2 tokens on replicas 0, 2, 3 so they are active gen > 0 decodes; leave replica 1 at
+    // gen == 0 (in-flight prefill).
+    for &idx in &[0usize, 2, 3] {
+        let (local, transfer) = replicas[idx]
+            .submitted_tx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(!transfer, "Unified DP4 submits with transfer=false");
+        replicas[idx]
+            .emit
+            .send((local, vec![scheduled(), tokens(0, 1).pop().unwrap()]))
+            .unwrap();
+        let _ = streams[idx].recv().await;
+        let _ = streams[idx].recv().await;
+    }
+    let (_local1, transfer1) = replicas[1]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(!transfer1);
+
+    // 1. Unified DP4 -> 2P2D (`S6`): replicas 0, 1 become P (handoff); replicas 2, 3 become D
+    //    (keep).
+    let phase = run_program_swap(&leader, 2, "2p2d", &launches).await;
+    assert_eq!(phase, Phase::Committed);
+
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (vec![1000], Vec::new()),
+        "newly-P replica 0 active gen>0 decode must receive SetTransfer(handoff)"
+    );
+    assert_eq!(
+        replicas[1]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (vec![1100], Vec::new()),
+        "newly-P replica 1 in-flight gen==0 prefill must receive SetTransfer(handoff)"
+    );
+    assert_eq!(
+        replicas[2]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (Vec::new(), vec![1200]),
+        "D replica 2 active decode must receive SetTransfer(keep)"
+    );
+    assert_eq!(
+        replicas[3]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (Vec::new(), vec![1300]),
+        "D replica 3 active decode must receive SetTransfer(keep)"
+    );
+
+    // 2. Submit a pre-planned request on P replica 0 with `decode = (2, 0)` (Replica 2, currently
+    //    D under 2P2D), then swap 2P2D -> 3P1D (`S2`) so Replica 2 flips D -> P.
+    let (mut handoff_stream, _) = leader
+        .submit_routed(generating(), Some((0, 0)), Some((2, 0)))
+        .await
+        .expect("submit with decode=(2,0)");
+    let (handoff_local, handoff_transfer) = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(handoff_transfer, "P->D submission sets transfer=true");
+
+    *next_policy.lock().unwrap() = Some(SwapRoutePolicy::PdSplit { prefills: 3 });
+    let phase2 = run_program_swap(&leader, 3, "3p1d", &launches).await;
+    assert_eq!(phase2, Phase::Committed);
+
+    // Replica 2 flipped D -> P so its active decode 1200 gets `handoff`; Replica 3 stays D (`keep`).
+    let (mut r0_handoff, r0_keep) = replicas[0]
+        .set_transfers
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    r0_handoff.sort_unstable();
+    assert_eq!(r0_handoff, vec![1000, 1001]);
+    assert!(r0_keep.is_empty());
+    assert_eq!(
+        replicas[1]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (vec![1100], Vec::new()),
+        "2P2D->3P1D must keep P replica 1 request marked for handoff"
+    );
+    assert_eq!(
+        replicas[2]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (vec![1200], Vec::new()),
+        "2P2D->3P1D must mark newly-P replica 2 decode for handoff"
+    );
+    assert_eq!(
+        replicas[3]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (Vec::new(), vec![1300]),
+        "2P2D->3P1D must keep D replica 3 decode resident"
+    );
+
+    // When Replica 0's request (originally given stale decode=(2,0)) emits `Migratable(Handoff)`,
+    // `Wal` cleared `decode = None`, so it MUST migrate to D replica 3 — NEVER back to newly-P
+    // replica 2!
+    replicas[0]
+        .emit
+        .send((
+            handoff_local,
+            vec![
+                scheduled(),
+                tokens(0, 1).pop().unwrap(),
+                proto::request::Event::Migratable {
+                    cause: proto::request::MigrationCause::Handoff,
+                    denoised_steps: 0,
+                    stored_layout: Vec::new(),
+                    lend: Some(proto::request::Lend {
+                        endpoint: None,
+                        session: 1,
+                        owner: 1,
+                        tokens: 4,
+                        stored: 0,
+                        root: None,
+                    }),
+                },
+            ],
+        ))
+        .unwrap();
+    // Drain scheduled + first token, then poll for migration onto Replica 3.
+    let _ = handoff_stream.recv().await;
+    let _ = handoff_stream.recv().await;
+    let recv_task = tokio::spawn(async move { handoff_stream.recv().await });
+    let (migrated_local, migrated_transfer) = replicas[3]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stale decode=(2,0) must be cleared so handoff lands on live D replica 3");
+    assert!(
+        !migrated_transfer,
+        "handoff continuation on D has transfer=false"
+    );
+    assert!(
+        replicas[2].submitted_tx.try_recv().is_err(),
+        "handoff must NEVER land on role-flipped P replica 2"
+    );
+    replicas[3]
+        .emit
+        .send((
+            migrated_local,
+            vec![
+                tokens(1, 1).pop().unwrap(),
+                proto::request::Event::Finished {
+                    reason: proto::request::FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 2,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(recv_task.await.unwrap().is_some());
+
+    // 3. Also verify `1P3D -> 2P2D` (`S1`): flip down to `1P3D`, place a pre-planned request on
+    //    P replica 0 with stale `decode = (1, 0)` (Replica 1, currently D under 1P3D), then commit
+    //    `1P3D -> 2P2D` so Replica 1 flips `D -> P` (`handoff`), Replica 2 & 3 stay D (`keep`),
+    //    and Replica 0's handoff lands on D replica 2 instead of role-flipped P replica 1.
+    *next_policy.lock().unwrap() = Some(SwapRoutePolicy::PdSplit { prefills: 1 });
+    assert_eq!(
+        run_program_swap(&leader, 4, "1p3d", &launches).await,
+        Phase::Committed
+    );
+    for replica in &replicas {
+        let _ = replica
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+    let (mut s1_stream, _) = leader
+        .submit_routed(generating(), Some((0, 0)), Some((1, 0)))
+        .await
+        .expect("submit under 1P3D with decode=(1,0)");
+    let (s1_local, s1_transfer) = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(s1_transfer);
+
+    *next_policy.lock().unwrap() = Some(SwapRoutePolicy::PdSplit { prefills: 2 });
+    assert_eq!(
+        run_program_swap(&leader, 5, "s1-2p2d", &launches).await,
+        Phase::Committed
+    );
+    let _ = replicas[0]
+        .set_transfers
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        replicas[1]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (vec![1100], Vec::new()),
+        "1P3D->2P2D must mark newly-P replica 1 request for handoff"
+    );
+    assert_eq!(
+        replicas[2]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (Vec::new(), vec![1200]),
+        "1P3D->2P2D must keep D replica 2 resident"
+    );
+    assert_eq!(
+        replicas[3]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (Vec::new(), vec![1300]),
+        "1P3D->2P2D must keep D replica 3 resident"
+    );
+    replicas[0]
+        .emit
+        .send((
+            s1_local,
+            vec![
+                scheduled(),
+                tokens(0, 1).pop().unwrap(),
+                proto::request::Event::Migratable {
+                    cause: proto::request::MigrationCause::Handoff,
+                    denoised_steps: 0,
+                    stored_layout: Vec::new(),
+                    lend: None,
+                },
+            ],
+        ))
+        .unwrap();
+    let _ = s1_stream.recv().await;
+    let _ = s1_stream.recv().await;
+    let s1_task = tokio::spawn(async move { s1_stream.recv().await });
+    let (s1_migrated_local, s1_migrated_transfer) = replicas[2]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("1P3D->2P2D must clear stale decode=(1,0) so handoff lands on D replica 2");
+    assert!(!s1_migrated_transfer);
+    assert!(
+        replicas[1].submitted_tx.try_recv().is_err(),
+        "1P3D->2P2D handoff must NEVER land on role-flipped P replica 1"
+    );
+    replicas[2]
+        .emit
+        .send((
+            s1_migrated_local,
+            vec![
+                tokens(1, 1).pop().unwrap(),
+                proto::request::Event::Finished {
+                    reason: proto::request::FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 2,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(s1_task.await.unwrap().is_some());
+
+    drop(streams);
+    leader.shutdown().await.unwrap();
+}
+
+/// Reverse flips (`2P2D -> Unified DP4` or `2P2D -> 1P3D` where a P replica becomes D/Unified)
+/// clear stale `decode` targets and send `SetTransfer { keep }` so in-flight prefills stay
+/// resident without spurious migration.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_reverse_flip_clears_stale_decode_and_keeps_in_flight_requests() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::PdSplit {
+        prefills: 2,
+    }));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::Unified)));
+    let launches = [21, 22, 23, 24];
+    let replicas: Vec<ScriptedSwapReplica> = launches
+        .iter()
+        .enumerate()
+        .map(|(i, &launch)| {
+            spawn_swap_replica(
+                launch,
+                2000 + (i as u64) * 100,
+                Arc::clone(&policy),
+                Arc::clone(&next_policy),
+                true,
+            )
+        })
+        .collect();
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients);
+
+    // Submit an in-flight prefill on P replica 1 with `decode = Some((2, 0))` (`transfer = true`).
+    let (_stream, _) = leader
+        .submit_routed(generating(), Some((1, 0)), Some((2, 0)))
+        .await
+        .expect("submit on P replica 1");
+    let (_local, transfer) = replicas[1]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(transfer);
+
+    let phase = run_program_swap(&leader, 2, "unified", &launches).await;
+    assert_eq!(phase, Phase::Committed);
+
+    assert_eq!(
+        replicas[1]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (Vec::new(), vec![2100]),
+        "reverse flip 2P2D->Unified must send SetTransfer(keep) for in-flight prefill on replica 1"
+    );
+    leader.shutdown().await.unwrap();
+}
+
+/// A policy-free custom schedule that inspects `request.extras` migrates only requests whose
+/// extras route off their current slot while retaining sibling requests on the same replica.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_custom_extras_schedule_routes_held_and_updates_transfer() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::CustomExtras)));
+    let launches = [31, 32];
+    let replicas: Vec<ScriptedSwapReplica> = launches
+        .iter()
+        .enumerate()
+        .map(|(i, &launch)| {
+            spawn_swap_replica(
+                launch,
+                3000 + (i as u64) * 100,
+                Arc::clone(&policy),
+                Arc::clone(&next_policy),
+                true,
+            )
+        })
+        .collect();
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients);
+
+    let mut move_req = generating();
+    if let proto::request::Request::Generation(ref mut g) = move_req {
+        g.extras.insert("tier".to_owned(), "move".to_owned());
+    }
+    let mut stay_req = generating();
+    if let proto::request::Request::Generation(ref mut g) = stay_req {
+        g.extras.insert("tier".to_owned(), "stay".to_owned());
+    }
+    let (_s1, _) = leader
+        .submit_routed(move_req, Some((0, 0)), None)
+        .await
+        .expect("submit move request");
+    let (_s2, _) = leader
+        .submit_routed(stay_req, Some((0, 0)), None)
+        .await
+        .expect("submit stay request");
+    let _ = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let _ = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    let phase = run_program_swap(&leader, 2, "custom-extras", &launches).await;
+    assert_eq!(phase, Phase::Committed);
+
+    let (handoff, keep) = replicas[0]
+        .set_transfers
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(
+        handoff,
+        vec![3000],
+        "request with extras[tier]=move must receive SetTransfer(handoff)"
+    );
+    assert_eq!(
+        keep,
+        vec![3001],
+        "request with extras[tier]=stay must receive SetTransfer(keep)"
+    );
+    leader.shutdown().await.unwrap();
+}
+
+/// A program swap that fails and rolls back must NEVER send `Route { held }`, must NEVER send
+/// `SetTransfer`, and must preserve pre-existing `WalEntry.decode` targets intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_rollback_never_sends_set_transfer_or_clears_decode() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    }));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 2,
+    })));
+    let launches = [41, 42];
+    // Replica 0 succeeds on build/swap, then Replica 1 refuses ApplyProgram -> triggers full
+    // `Phase::RolledBack` with restore of Replica 0.
+    let replicas = [
+        spawn_swap_replica(
+            launches[0],
+            4000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+        ),
+        spawn_swap_replica(
+            launches[1],
+            4100,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            false,
+        ),
+    ];
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients);
+
+    let (mut stream, _) = leader
+        .submit_routed(generating(), Some((0, 0)), Some((1, 0)))
+        .await
+        .expect("submit on replica 0 with decode=(1,0)");
+    let (local, _) = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    let phase = run_program_swap(&leader, 2, "failed-swap", &launches).await;
+    assert_eq!(phase, Phase::RolledBack);
+
+    assert!(
+        replicas[0].held_routes.try_recv().is_err() && replicas[1].held_routes.try_recv().is_err(),
+        "rolled-back swap must never send Route(held=Some)"
+    );
+    assert!(
+        replicas[0].set_transfers.try_recv().is_err()
+            && replicas[1].set_transfers.try_recv().is_err(),
+        "rolled-back swap must never send SetTransfer"
+    );
+
+    // Verify `decode = Some((1, 0))` was NOT cleared: emitting `Migratable(Handoff)` routes
+    // directly to Replica 1 without even asking `Route`.
+    replicas[0]
+        .emit
+        .send((
+            local,
+            vec![
+                scheduled(),
+                tokens(0, 1).pop().unwrap(),
+                proto::request::Event::Migratable {
+                    cause: proto::request::MigrationCause::Handoff,
+                    denoised_steps: 0,
+                    stored_layout: Vec::new(),
+                    lend: None,
+                },
+            ],
+        ))
+        .unwrap();
+    let _ = stream.recv().await;
+    let _ = stream.recv().await;
+    let recv_task = tokio::spawn(async move { stream.recv().await });
+    let (r1_local, _) = replicas[1]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("preserved decode=(1,0) must route directly to replica 1");
+    replicas[1]
+        .emit
+        .send((
+            r1_local,
+            vec![
+                tokens(1, 1).pop().unwrap(),
+                proto::request::Event::Finished {
+                    reason: proto::request::FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 2,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(recv_task.await.unwrap().is_some());
+
+    leader.shutdown().await.unwrap();
+}
+
+/// Defect 1 regression: engines speaking a negotiated version earlier than `proto::LIVE_TRANSFER`
+/// (`proto::EPOCH_SLOTS == 44`) must NEVER be sent `Route { held: Some(_) }` or `SetTransfer`
+/// (which would pollute their prefix tables or hang waiting for an `Operated` reply that older
+/// engines never send).
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_skips_route_held_and_set_transfer_on_older_engine_interface() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    })));
+    let launches = [51, 52];
+    let replicas = [
+        spawn_swap_replica_with(
+            launches[0],
+            1,
+            5000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+            SwapReplicaOptions {
+                interface_version: Some(proto::EPOCH_SLOTS),
+                ..SwapReplicaOptions::default()
+            },
+        ),
+        spawn_swap_replica_with(
+            launches[1],
+            1,
+            5100,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+            SwapReplicaOptions {
+                interface_version: Some(proto::EPOCH_SLOTS),
+                ..SwapReplicaOptions::default()
+            },
+        ),
+    ];
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients);
+
+    let (_stream, _) = leader
+        .submit_routed(generating(), Some((0, 0)), None)
+        .await
+        .expect("submit on legacy replica 0");
+    let _ = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    // Direct `EngineOp::Route { held: Some(0) }` and `EngineOp::SetTransfer` on a version-44
+    // client must short-circuit locally with zero wire frames and zero hang.
+    let routed = tokio::time::timeout(
+        Duration::from_secs(5),
+        replicas[0].client.operate(EngineOp::Route {
+            request: generating().encode_wire(),
+            slots: Vec::new(),
+            waiter: 0,
+            held: Some(0),
+        }),
+    )
+    .await
+    .expect("Route(held) on legacy engine must not hang")
+    .expect("Route(held) returns Routed(None, None)");
+    assert!(matches!(
+        routed,
+        EngineReply::Routed {
+            prefill: None,
+            decode: None
+        }
+    ));
+    let set_reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        replicas[0].client.operate(EngineOp::SetTransfer {
+            handoff: vec![5000],
+            keep: Vec::new(),
+        }),
+    )
+    .await
+    .expect("SetTransfer on legacy engine must not hang")
+    .expect("SetTransfer returns Empty");
+    assert!(matches!(set_reply, EngineReply::Empty));
+
+    // A full committed `swap_programs` over version-44 engines must finish promptly without
+    // sending `Route(held)` or `SetTransfer` over the wire.
+    let phase = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_program_swap(&leader, 2, "legacy-2p2d", &launches),
+    )
+    .await
+    .expect("swap_programs over legacy engines must complete without hanging");
+    assert_eq!(phase, Phase::Committed);
+    assert!(
+        replicas[0].held_routes.try_recv().is_err() && replicas[1].held_routes.try_recv().is_err(),
+        "version-44 engine must never receive Route(held=Some)"
+    );
+    assert!(
+        replicas[0].set_transfers.try_recv().is_err()
+            && replicas[1].set_transfers.try_recv().is_err(),
+        "version-44 engine must never receive SetTransfer"
+    );
+    leader.shutdown().await.unwrap();
+}
+
+/// Defect 2 regression: when `Leader::submit_routed` completes `route()` before an
+/// `Effect::Program` commits, and finishes `submit()` + `wal.register_entry()` AFTER
+/// `swap_programs` committed and snapshotted `Wal`, `submit_routed` must observe the advanced
+/// `program_epoch`, clear any stale pre-swap `decode` target, and re-evaluate the newly admitted
+/// request under the committed schedule (sending `SetTransfer` and syncing `Wal`).
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_in_flight_submit_routed_closes_toctou_window() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    })));
+    let (submit_arrived_tx, submit_arrived_rx) = std::sync::mpsc::channel();
+    let (submit_release_tx, submit_release_rx) = std::sync::mpsc::channel();
+    let launches = [61, 62];
+    let replicas = [
+        spawn_swap_replica_with(
+            launches[0],
+            1,
+            6000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+            SwapReplicaOptions {
+                submit_gate: Some((submit_arrived_tx, submit_release_rx)),
+                ..SwapReplicaOptions::default()
+            },
+        ),
+        spawn_swap_replica(
+            launches[1],
+            6100,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+        ),
+    ];
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader = Arc::new(crate::test_support::leader_over(
+        crate::test_support::SERVED_MODEL.to_owned(),
+        clients,
+    ));
+
+    // Start `submit_routed` under Unified (`epoch_before == 0`, routed to Replica 0 with
+    // `transfer = false`); wait until Replica 0 receives `Submit` before replying `Accepted`.
+    let submit_leader = Arc::clone(&leader);
+    let submit_task =
+        tokio::spawn(async move { submit_leader.submit_routed(generating(), None, None).await });
+    tokio::task::block_in_place(|| submit_arrived_rx.recv_timeout(Duration::from_secs(5)))
+        .expect("Replica 0 received Submit before program swap");
+    assert_eq!(
+        leader.wal().active_count(),
+        0,
+        "request is still awaiting Accepted and not yet registered in Wal"
+    );
+
+    // Commit `Unified -> 1P1D` while `submit_routed` is in flight: `swap_programs` advances
+    // `program_epoch` to 1 and snapshots empty `Wal`.
+    let phase = run_program_swap(&leader, 2, "toctou-1p1d", &launches).await;
+    assert_eq!(phase, Phase::Committed);
+    assert!(
+        replicas[0].set_transfers.try_recv().is_err(),
+        "swap_programs saw 0 active WAL entries before Accepted arrived"
+    );
+
+    // Release Replica 0's `Accepted`: `submit_routed` registers the entry into `Wal`, sees
+    // `epoch_after (1) != epoch_before (0)`, and immediately re-evaluates it under 1P1D.
+    submit_release_tx.send(()).unwrap();
+    let (stream, coords) = submit_task
+        .await
+        .unwrap()
+        .expect("in-flight submit_routed succeeds");
+    assert_eq!(coords.0, 0);
+    let (_local, initial_transfer) = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(
+        !initial_transfer,
+        "initial Unified submit had transfer=false"
+    );
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("TOCTOU catch-up must send SetTransfer(handoff) before submit_routed returns"),
+        (vec![6000], Vec::new()),
+    );
+    drop(stream);
+    leader.shutdown().await.unwrap();
+}
+
+/// Defect 3 regression: when back-to-back program swaps (`#1: Unified -> 1P1D`,
+/// `#2: 1P1D -> Unified`) overlap such that `#1`'s `Route(held)` finishes AFTER `#2` has already
+/// committed and applied `SetTransfer(keep)`, `#1` must observe the advanced `program_epoch`
+/// under `reevaluate_fence` and abort without sending a stale `SetTransfer(handoff)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_back_to_back_aborts_stale_route_and_never_reorders_set_transfer() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    })));
+    let (route1_arrived_tx, route1_arrived_rx) = std::sync::mpsc::channel();
+    let (route1_release_tx, route1_release_rx) = std::sync::mpsc::channel();
+    let launches = [71, 72];
+    let replicas = [
+        spawn_swap_replica_with(
+            launches[0],
+            1,
+            7000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+            SwapReplicaOptions {
+                held_route_gate: Some((route1_arrived_tx, route1_release_rx)),
+                ..SwapReplicaOptions::default()
+            },
+        ),
+        spawn_swap_replica(
+            launches[1],
+            7100,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+        ),
+    ];
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader = Arc::new(crate::test_support::leader_over(
+        crate::test_support::SERVED_MODEL.to_owned(),
+        clients,
+    ));
+
+    let (_stream, _) = leader
+        .submit_routed(generating(), Some((0, 0)), None)
+        .await
+        .expect("submit active request on replica 0");
+    let _ = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+
+    // Launch Swap #1 (`Unified -> 1P1D`, wants `handoff`) in a background task just as production
+    // `tokio::spawn(swap_programs(...))` does, and pause it inside `Route(held=Some(0))`.
+    let swap1_leader = Arc::clone(&leader);
+    let swap1_task =
+        tokio::spawn(
+            async move { run_program_swap(&swap1_leader, 2, "swap1-1p1d", &launches).await },
+        );
+    tokio::task::block_in_place(|| route1_arrived_rx.recv_timeout(Duration::from_secs(5)))
+        .expect("Swap #1 paused inside Route(held=0)");
+
+    // While Swap #1's stale `Route(held=0)` is paused, commit Swap #2 (`1P1D -> Unified`, wants
+    // `keep`) to completion.
+    *next_policy.lock().unwrap() = Some(SwapRoutePolicy::Unified);
+    let phase2 = run_program_swap(&leader, 3, "swap2-unified", &launches).await;
+    assert_eq!(phase2, Phase::Committed);
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Swap #2 delivers SetTransfer(keep)"),
+        (Vec::new(), vec![7000]),
+    );
+
+    // Release Swap #1's stale `Route(held=0)` reply (carrying `decode_slot = 1`, i.e. `handoff`).
+    // Swap #1 must see `program_epoch` advanced and abort without sending any stale `SetTransfer`.
+    route1_release_tx.send(()).unwrap();
+    let phase1 = swap1_task.await.unwrap();
+    assert_eq!(phase1, Phase::Committed);
+    assert!(
+        replicas[0].set_transfers.try_recv().is_err(),
+        "stale Swap #1 must NOT emit SetTransfer(handoff) after Swap #2 committed"
+    );
+
+    leader.shutdown().await.unwrap();
+}
+
+/// Defect 4 regression: `reevaluate_transfers` must sync `WalEntry.request.transfer` so:
+/// 1. `2P2D -> Unified` (`keep`) followed by `MigrationCause::Drain` submits `transfer == false`;
+/// 2. `Unified -> 2P2D` (`handoff`) followed by `MigrationCause::Drain` submits `transfer == true`;
+/// 3. daemon `exec` `RequestEvents::checkpoint()` encodes the updated `transfer` flag.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_syncs_wal_transfer_for_drain_continuation_and_checkpoint() {
+    use crate::engine::hold::HoldTarget;
+
+    // --- Part 1: `2P2D -> Unified` (`keep`) followed by `Drain` submits `transfer == false`. ---
+    let policy1 = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    }));
+    let next_policy1 = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::Unified)));
+    let launches1 = [81, 82];
+    let replicas1 = [
+        spawn_swap_replica(
+            launches1[0],
+            8000,
+            Arc::clone(&policy1),
+            Arc::clone(&next_policy1),
+            true,
+        ),
+        spawn_swap_replica(
+            launches1[1],
+            8100,
+            Arc::clone(&policy1),
+            Arc::clone(&next_policy1),
+            true,
+        ),
+    ];
+    let clients1: Vec<Arc<EngineClient>> =
+        replicas1.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader1 =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients1);
+
+    let (mut keep_stream, _) = leader1
+        .submit_routed(generating(), Some((0, 0)), Some((1, 0)))
+        .await
+        .expect("submit under 1P1D with transfer=true");
+    let (keep_local, initial_keep_transfer) = replicas1[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(initial_keep_transfer);
+
+    assert_eq!(
+        run_program_swap(&leader1, 2, "drain-unified", &launches1).await,
+        Phase::Committed
+    );
+    assert_eq!(
+        replicas1[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap(),
+        (Vec::new(), vec![8000]),
+    );
+
+    // Move Replica 0's hold to epoch-2 engine and emit `Drain` from epoch-1 engine.
+    let epoch2_keep = spawn_swap_replica_with(
+        83,
+        2,
+        8200,
+        Arc::clone(&policy1),
+        Arc::clone(&next_policy1),
+        true,
+        SwapReplicaOptions::default(),
+    );
+    leader1.replicas()[0]
+        .next_target(0)
+        .hold
+        .set_target(HoldTarget::Engine(Arc::clone(&epoch2_keep.client)));
+    replicas1[0]
+        .emit
+        .send((
+            keep_local,
+            vec![
+                scheduled(),
+                proto::request::Event::Migratable {
+                    cause: proto::request::MigrationCause::Drain,
+                    denoised_steps: 0,
+                    stored_layout: Vec::new(),
+                    lend: None,
+                },
+            ],
+        ))
+        .unwrap();
+    let _ = keep_stream.recv().await;
+    let drain_task1 = tokio::spawn(async move { keep_stream.recv().await });
+    let (e2_local1, e2_transfer1) = epoch2_keep
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Drain continuation submitted to epoch-2 engine");
+    assert!(
+        !e2_transfer1,
+        "after 2P2D->Unified (keep), Drain continuation must carry transfer == false"
+    );
+    epoch2_keep
+        .emit
+        .send((
+            e2_local1,
+            vec![
+                tokens(0, 1).pop().unwrap(),
+                proto::request::Event::Finished {
+                    reason: proto::request::FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 1,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(drain_task1.await.unwrap().is_some());
+    epoch2_keep.client.shutdown();
+    leader1.shutdown().await.unwrap();
+
+    // --- Part 2: `Unified -> 2P2D` (`handoff`) followed by `Drain` AND `checkpoint()` carry
+    //     `transfer == true`. ---
+    let policy2 = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy2 = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    })));
+    let launches2 = [91, 92];
+    let replicas2 = [
+        spawn_swap_replica(
+            launches2[0],
+            9000,
+            Arc::clone(&policy2),
+            Arc::clone(&next_policy2),
+            true,
+        ),
+        spawn_swap_replica(
+            launches2[1],
+            9100,
+            Arc::clone(&policy2),
+            Arc::clone(&next_policy2),
+            true,
+        ),
+    ];
+    let clients2: Vec<Arc<EngineClient>> =
+        replicas2.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader2 =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients2);
+
+    let (mut handoff_stream, _) = leader2
+        .submit_routed(generating(), Some((0, 0)), None)
+        .await
+        .expect("submit under Unified with transfer=false");
+    let (mut ckpt_stream, _) = leader2
+        .submit_routed(generating(), Some((0, 0)), None)
+        .await
+        .expect("submit second request for checkpoint check");
+    let (handoff_local, initial_handoff_transfer) = replicas2[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    let _ = replicas2[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(!initial_handoff_transfer);
+
+    assert_eq!(
+        run_program_swap(&leader2, 2, "drain-1p1d", &launches2).await,
+        Phase::Committed
+    );
+    let (mut h_ids, k_ids) = replicas2[0]
+        .set_transfers
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    h_ids.sort_unstable();
+    assert_eq!(h_ids, vec![9000, 9001]);
+    assert!(k_ids.is_empty());
+
+    // Verify daemon `exec` checkpoint carries updated `transfer == true`.
+    let snapshot = ckpt_stream
+        .checkpoint()
+        .expect("active stream checkpoints cleanly");
+    let encoded = snapshot.record.expect("checkpoint carries encoded record");
+    let decoded = proto::request::Request::decode_wire(&encoded).expect("decode checkpoint record");
+    let proto::request::Request::Generation(decoded_gen) = decoded else {
+        panic!("expected Generation request in checkpoint");
+    };
+    assert!(
+        decoded_gen.transfer,
+        "exec checkpoint after Unified->1P1D (handoff) must carry transfer == true"
+    );
+
+    // Verify `MigrationCause::Drain` continuation onto epoch-2 engine carries `transfer == true`.
+    let epoch2_handoff = spawn_swap_replica_with(
+        93,
+        2,
+        9200,
+        Arc::clone(&policy2),
+        Arc::clone(&next_policy2),
+        true,
+        SwapReplicaOptions::default(),
+    );
+    leader2.replicas()[0]
+        .next_target(0)
+        .hold
+        .set_target(HoldTarget::Engine(Arc::clone(&epoch2_handoff.client)));
+    replicas2[0]
+        .emit
+        .send((
+            handoff_local,
+            vec![
+                scheduled(),
+                proto::request::Event::Migratable {
+                    cause: proto::request::MigrationCause::Drain,
+                    denoised_steps: 0,
+                    stored_layout: Vec::new(),
+                    lend: None,
+                },
+            ],
+        ))
+        .unwrap();
+    let _ = handoff_stream.recv().await;
+    let drain_task2 = tokio::spawn(async move { handoff_stream.recv().await });
+    let (e2_local2, e2_transfer2) = epoch2_handoff
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Drain continuation submitted to epoch-2 engine");
+    assert!(
+        e2_transfer2,
+        "after Unified->1P1D (handoff), Drain continuation must carry transfer == true"
+    );
+    epoch2_handoff
+        .emit
+        .send((
+            e2_local2,
+            vec![
+                tokens(0, 1).pop().unwrap(),
+                proto::request::Event::Finished {
+                    reason: proto::request::FinishReason::Stop,
+                    stop_reason: None,
+                    prompt_tokens: 4,
+                    completion_tokens: 1,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(drain_task2.await.unwrap().is_some());
+    epoch2_handoff.client.shutdown();
+    leader2.shutdown().await.unwrap();
+}
+
+/// Round-2 red-team regression: `RequestEvents::migrate` must keep zero `.await` points after
+/// `client.submit()` returns so cancelling/dropping `stream.recv()` (as SSE `keep_alive` timeouts
+/// and `tokio::select!` callers routinely do) while post-swap `Route(held)` is paused can never
+/// abandon the newly submitted `EventStream`, leave `self.pending` populated, duplicate the
+/// continuation `Submit`, double-count `max_migrations`, or cancel background `SetTransfer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_migrate_reevaluation_preserves_recv_cancel_safety() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    })));
+    let (submit_arrived_tx, submit_arrived_rx) = std::sync::mpsc::channel();
+    let (submit_release_tx, submit_release_rx) = std::sync::mpsc::channel();
+    let (route_arrived_tx, route_arrived_rx) = std::sync::mpsc::channel();
+    let (route_release_tx, route_release_rx) = std::sync::mpsc::channel();
+    let launches = [101, 102];
+    let replicas = [
+        spawn_swap_replica_with(
+            launches[0],
+            1,
+            10_000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+            SwapReplicaOptions {
+                submit_gate: Some((submit_arrived_tx, submit_release_rx)),
+                held_route_gate: Some((route_arrived_tx, route_release_rx)),
+                ..SwapReplicaOptions::default()
+            },
+        ),
+        spawn_swap_replica(
+            launches[1],
+            10_100,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+        ),
+    ];
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader = Arc::new(crate::test_support::leader_over(
+        crate::test_support::SERVED_MODEL.to_owned(),
+        clients,
+    ));
+    // Strict budget of 1 counted (`Loss`) migration: a non-cancel-safe retry would immediately
+    // exceed `max_migrations` and terminate the stream with an error.
+    leader.replicas()[1].set_max_migrations(1);
+
+    let (mut stream, _) = leader
+        .submit_routed(generating(), Some((1, 0)), None)
+        .await
+        .expect("submit on Replica 1 under Unified");
+    let (r1_local, r1_transfer) = replicas[1]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert!(!r1_transfer);
+
+    // Emit `Scheduled` followed by `Migratable(Loss)` on Replica 1; drain `Scheduled` so the next
+    // `stream.recv()` triggers `carry_out() -> migrate()` onto Replica 0.
+    replicas[1]
+        .emit
+        .send((
+            r1_local,
+            vec![
+                scheduled(),
+                proto::request::Event::Migratable {
+                    cause: proto::request::MigrationCause::Loss,
+                    denoised_steps: 0,
+                    stored_layout: Vec::new(),
+                    lend: None,
+                },
+            ],
+        ))
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("initial Scheduled"),
+        Some(proto::request::Event::Scheduled { .. })
+    ));
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let recv_task = tokio::spawn(async move {
+        tokio::select! {
+            _ = cancel_rx => (stream, None),
+            event = stream.recv() => (stream, Some(event)),
+        }
+    });
+
+    // Wait until `migrate()` routed under pre-swap Unified to Replica 0 and sent `Submit`.
+    tokio::task::block_in_place(|| submit_arrived_rx.recv_timeout(Duration::from_secs(5)))
+        .expect("migrate sent continuation Submit to Replica 0");
+
+    // Commit `Unified -> 1P1D` while `migrate()` is awaiting Replica 0's `Accepted`.
+    assert_eq!(
+        run_program_swap(&leader, 2, "migrate-cancel-1p1d", &launches).await,
+        Phase::Committed
+    );
+    assert!(
+        replicas[0].set_transfers.try_recv().is_err(),
+        "swap_programs saw no placed entry while migration was pending"
+    );
+
+    // Release Replica 0's `Accepted`: `migrate()` commits `stream` and clears `pending`
+    // synchronously, then spawns `reevaluate_entry` which pauses at Replica 0's `held_route_gate`.
+    submit_release_tx.send(()).unwrap();
+    let (r0_local, r0_transfer) = replicas[0]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Replica 0 accepted continuation");
+    assert!(
+        !r0_transfer,
+        "continuation was routed under pre-swap Unified"
+    );
+    tokio::task::block_in_place(|| route_arrived_rx.recv_timeout(Duration::from_secs(5)))
+        .expect("spawned reevaluate_entry paused at Route(held=0)");
+
+    // Cancel and drop `stream.recv()` while `Route(held)` is STILL paused (simulating SSE
+    // `keep_alive` timeout or `tokio::select!` cancellation).
+    cancel_tx.send(()).unwrap();
+    let (mut stream, cancelled) = recv_task.await.unwrap();
+    assert!(
+        cancelled.is_none(),
+        "recv_task must exit via cancellation branch while Replica 0 has not emitted yet"
+    );
+    assert!(
+        replicas[0].submitted_tx.try_recv().is_err(),
+        "cancelling recv() must never duplicate the continuation Submit"
+    );
+
+    // Re-enter `stream.recv()` while `held_route_gate` is STILL paused: must receive the token
+    // from Replica 0 cleanly (proving `stream` was kept, `pending` was cleared, `max_migrations`
+    // was not double-counted, and `recv()` does not stall on `Route(held)`).
+    replicas[0]
+        .emit
+        .send((
+            r0_local,
+            vec![proto::request::Event::TextToken {
+                id: 42,
+                logprob: None,
+            }],
+        ))
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("continuation token after cancelled recv"),
+        Some(proto::request::Event::TextToken { id: 42, .. })
+    ));
+
+    // Release `held_route_gate`: background `reevaluate_entry` must survive the earlier `recv()`
+    // cancellation and deliver `SetTransfer(handoff)` to Replica 0.
+    route_release_tx.send(()).unwrap();
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background reevaluate_entry must still deliver SetTransfer(handoff)"),
+        (vec![10_000], Vec::new()),
+    );
+    assert!(
+        replicas[0].submitted_tx.try_recv().is_err(),
+        "Replica 0 must have received exactly one continuation Submit total"
+    );
+
+    // Finish the continuation cleanly.
+    replicas[0]
+        .emit
+        .send((
+            r0_local,
+            vec![proto::request::Event::Finished {
+                reason: proto::request::FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: 4,
+                completion_tokens: 1,
+            }],
+        ))
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .expect("continuation Finished"),
+        Some(proto::request::Event::Finished {
+            reason: proto::request::FinishReason::Stop,
+            ..
+        })
+    ));
+    assert_eq!(leader.wal().active_count(), 0);
+    leader.shutdown().await.unwrap();
 }

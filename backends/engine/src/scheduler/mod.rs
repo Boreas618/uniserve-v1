@@ -234,6 +234,14 @@ pub enum Message {
         Vec<prefix_seed::PinnedSharedPrefix>,
         Sender<prefix_seed::SeedSummary>,
     ),
+    /// Update the `transfer` handoff policy on active requests after a committed program swap:
+    /// requests in `handoff` mark `transfer = true` (and immediately lend when idle past their
+    /// prompt), while requests in `keep` mark `transfer = false` and release any transfer hold.
+    SetTransfer {
+        handoff: Vec<RequestId>,
+        keep: Vec<RequestId>,
+        reply: Sender<()>,
+    },
     /// End every request the scheduler holds, aborted, and stop.
     Shutdown,
 }
@@ -1022,6 +1030,11 @@ impl Scheduler {
             }
             Message::DetachHost(classes, reply) => self.detach_host(classes, reply),
             Message::LiftBound(region) => self.end_bounds(region.map(u32::from)),
+            Message::SetTransfer {
+                handoff,
+                keep,
+                reply,
+            } => self.set_transfer(handoff, keep, reply),
             Message::Shutdown => self.shutdown(),
         }
         self.pair.flush(self.executor.as_ref());
