@@ -360,13 +360,104 @@ pub(super) struct State {
     pub(super) align_step: Option<u64>,
     /// Serving forward counters and deferred operator-launch accounting.
     pub(super) counts: ExecutionCounts,
-    /// FIFO queue of non-blocking CUDA stream points and the incremental `stream_queue` entry
-    /// counts recorded behind each point (from GPU LRU eviction or async commit) so
-    /// `GraphLifecycle::stream_queue` and retired `lifecycle.graphs` entries drain continuously
-    /// without calling `cuStreamSynchronize` on the serving worker thread.
-    pub(super) pending_stream_drains: std::collections::VecDeque<(platform::Point, usize)>,
-    /// Sum of counts currently tracked in [`Self::pending_stream_drains`].
-    pub(super) tracked_stream_entries: usize,
+    /// FIFO tracker of non-blocking CUDA stream points and incremental `stream_queue` entry counts
+    /// (from GPU LRU eviction or async commit) so `GraphLifecycle::stream_queue` and retired
+    /// `lifecycle.graphs` entries drain continuously without calling `cuStreamSynchronize` on the
+    /// serving worker thread.
+    pub(super) stream_drains: StreamDrainQueue<platform::Point>,
+}
+
+/// Outcome of non-blockingly polling a recorded stream drain point.
+pub(super) enum StreamPoll<P> {
+    Ready,
+    Pending(P),
+    Faulted,
+}
+
+/// FIFO tracker aligning non-blocking CUDA stream points with incremental
+/// `GraphLifecycle::stream_queue` entry counts. On any stream/event fault, freezes advancement
+/// without decrementing `tracked` so later points can never skip past the faulted front or
+/// prematurely return leases for unverified/faulted graphs.
+pub(super) struct StreamDrainQueue<P = platform::Point> {
+    pending: std::collections::VecDeque<(P, usize)>,
+    tracked: usize,
+    faulted: bool,
+}
+
+impl<P> StreamDrainQueue<P> {
+    pub(super) fn new() -> Self {
+        Self {
+            pending: std::collections::VecDeque::new(),
+            tracked: 0,
+            faulted: false,
+        }
+    }
+
+    pub(super) fn untracked(&self, stream_len: usize) -> usize {
+        stream_len.saturating_sub(self.tracked)
+    }
+
+    pub(super) fn record(&mut self, stream_len: usize, point: P) {
+        if self.faulted {
+            return;
+        }
+        let delta = self.untracked(stream_len);
+        if delta == 0 {
+            return;
+        }
+        self.tracked = self.tracked.saturating_add(delta);
+        self.pending.push_back((point, delta));
+    }
+
+    pub(super) fn drain(
+        &mut self,
+        mut poll: impl FnMut(P) -> StreamPoll<P>,
+        mut pass_one: impl FnMut() -> bool,
+    ) {
+        if self.faulted {
+            return;
+        }
+        while let Some((point, count)) = self.pending.pop_front() {
+            match poll(point) {
+                StreamPoll::Ready => {
+                    self.tracked = self.tracked.saturating_sub(count);
+                    for _ in 0..count {
+                        if !pass_one() {
+                            break;
+                        }
+                    }
+                }
+                StreamPoll::Pending(still_pending) => {
+                    self.pending.push_front((still_pending, count));
+                    break;
+                }
+                StreamPoll::Faulted => {
+                    // The stream or event faulted: freeze/quarantine the drain queue without
+                    // decrementing `tracked` or popping `stream_queue` so subsequent ready points
+                    // cannot shift FIFO alignment and prematurely return faulted graphs' leases.
+                    self.faulted = true;
+                    self.pending.clear();
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn mark_faulted(&mut self) {
+        self.faulted = true;
+        self.pending.clear();
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.pending.clear();
+        self.tracked = 0;
+        self.faulted = false;
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_faulted(&self) -> bool {
+        self.faulted
+    }
 }
 
 /// The step prepared for a bucket ([`Graphs::prepare_inputs`]).
@@ -909,8 +1000,21 @@ impl Graphs {
             let needs_point = parked_evicted.iter().any(|(_, launched)| *launched);
             let graphs: Vec<Graph> = parked_evicted.into_iter().map(|(g, _)| g).collect();
             if needs_point && let Some(cuda) = &self.device {
-                let reclaim_point = platform::Point::record(&cuda.stream)?;
-                let drain_point = platform::Point::record(&cuda.stream)?;
+                let (reclaim_point, drain_point) = match (
+                    platform::Point::record(&cuda.stream),
+                    platform::Point::record(&cuda.stream),
+                ) {
+                    (Ok(reclaim_point), Ok(drain_point)) => (reclaim_point, drain_point),
+                    (Err(err), _) | (_, Err(err)) => {
+                        // `graphs` were already removed from `state.graphs` and dropped in
+                        // `GraphLifecycle`: quarantine them for process lifetime and freeze
+                        // stream advancement so potentially executing `GraphExec` handles are
+                        // never dropped on unwind or prematurely released.
+                        self.state.borrow_mut().stream_drains.mark_faulted();
+                        platform::reclaim::quarantine(graphs);
+                        return Err(err.into());
+                    }
+                };
                 self.state
                     .borrow_mut()
                     .record_stream_drain_point(drain_point);
@@ -1993,29 +2097,22 @@ impl State {
             step: None,
             align_step: None,
             counts: ExecutionCounts::default(),
-            pending_stream_drains: std::collections::VecDeque::new(),
-            tracked_stream_entries: 0,
+            stream_drains: StreamDrainQueue::new(),
         }
     }
 
     /// Number of entries currently in `lifecycle.stream_queue` not yet covered by a queued
     /// non-blocking GPU drain point.
     pub(super) fn untracked_stream_entries(&self) -> usize {
-        self.lifecycle
-            .stream_queue
-            .len()
-            .saturating_sub(self.tracked_stream_entries)
+        self.stream_drains
+            .untracked(self.lifecycle.stream_queue.len())
     }
 
     /// Enqueues `point` to drain all currently untracked `lifecycle.stream_queue` entries once the
     /// GPU passes `point`.
     pub(super) fn record_stream_drain_point(&mut self, point: platform::Point) {
-        let delta = self.untracked_stream_entries();
-        if delta == 0 {
-            return;
-        }
-        self.tracked_stream_entries = self.tracked_stream_entries.saturating_add(delta);
-        self.pending_stream_drains.push_back((point, delta));
+        let len = self.lifecycle.stream_queue.len();
+        self.stream_drains.record(len, point);
     }
 
     /// Pops one item from `lifecycle.stream_queue` and, if it is a drop-observation point,
@@ -2036,26 +2133,23 @@ impl State {
     /// passed, returning dropped graphs' leases so both `stream_queue` and `lifecycle.graphs`
     /// stay strictly bounded in steady state without requiring `commit()` or `cuStreamSynchronize`.
     pub(super) fn drain_completed_stream_points(&mut self) {
-        while let Some((point, count)) = self.pending_stream_drains.pop_front() {
-            match point.poll() {
-                Ok(Ok(_observed)) => {
-                    self.tracked_stream_entries = self.tracked_stream_entries.saturating_sub(count);
-                    for _ in 0..count {
-                        if !self.pass_one_stream_item() {
-                            break;
-                        }
+        let lifecycle = &mut self.lifecycle;
+        self.stream_drains.drain(
+            |point| match point.poll() {
+                Ok(Ok(_observed)) => StreamPoll::Ready,
+                Ok(Err(still_pending)) => StreamPoll::Pending(still_pending),
+                Err(_) => StreamPoll::Faulted,
+            },
+            || match lifecycle.pass_stream() {
+                Ok(item) => {
+                    if matches!(item.kind, StreamItemKind::Point) {
+                        let _ = lifecycle.return_leases(item.graph);
                     }
+                    true
                 }
-                Ok(Err(still_pending)) => {
-                    self.pending_stream_drains
-                        .push_front((still_pending, count));
-                    break;
-                }
-                Err(_) => {
-                    self.tracked_stream_entries = self.tracked_stream_entries.saturating_sub(count);
-                }
-            }
-        }
+                Err(_) => false,
+            },
+        );
     }
 
     /// Interns `bucket` to a dense [`BucketId`] for [`Self::lifecycle`].

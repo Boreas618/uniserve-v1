@@ -210,7 +210,26 @@ fn allocate_cuda_slab(device: DeviceId, key: DomainKey, bytes: usize) -> Result<
     }))
 }
 
-static DOMAINS: LazyLock<Mutex<BTreeMap<DomainKey, Vec<Arc<Slab>>>>> = LazyLock::new(|| {
+struct DomainPool {
+    slabs: Vec<Arc<Slab>>,
+    /// Per-device warmup peak byte reservations declared by ranks sharing this NUMA domain.
+    warmed_by_device: BTreeMap<DeviceId, usize>,
+    /// Serializes `warm_pinned` slab allocation within this NUMA domain without holding the
+    /// global `DOMAINS` mutex across `cuMemHostAlloc`.
+    warm_lock: Arc<Mutex<()>>,
+}
+
+impl Default for DomainPool {
+    fn default() -> Self {
+        Self {
+            slabs: Vec::new(),
+            warmed_by_device: BTreeMap::new(),
+            warm_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+static DOMAINS: LazyLock<Mutex<BTreeMap<DomainKey, DomainPool>>> = LazyLock::new(|| {
     crate::context::on_reset(|| {
         let drained = std::mem::take(&mut *lock(&DOMAINS));
         drop(drained);
@@ -218,27 +237,70 @@ static DOMAINS: LazyLock<Mutex<BTreeMap<DomainKey, Vec<Arc<Slab>>>>> = LazyLock:
     Mutex::new(BTreeMap::new())
 });
 
-/// Pre-allocates one contiguous pinned slab of at least `bytes` for `device`'s NUMA domain during
-/// startup so live serving [`PinnedBuffer::new`] allocations carve from the free list with zero
-/// `cuMemHostAlloc` calls.
-pub fn warm_pinned(device: DeviceId, bytes: usize) -> Result<()> {
+fn warm_pinned_in(
+    domains: &Mutex<BTreeMap<DomainKey, DomainPool>>,
+    device: DeviceId,
+    key: DomainKey,
+    bytes: usize,
+    allocate: impl FnOnce(DeviceId, DomainKey, usize) -> Result<Arc<Slab>>,
+) -> Result<()> {
     if bytes == 0 {
         return Ok(());
     }
     let aligned = bytes
         .checked_next_multiple_of(SLAB_ALIGNMENT)
         .ok_or_else(|| Error::invalid("pinned warm-up size overflows"))?;
-    let key = domain_key(device);
-    let current_total: usize = lock(&DOMAINS)
-        .get(&key)
-        .map_or(0, |slabs| slabs.iter().map(|s| s.capacity).sum());
-    if current_total >= aligned {
-        return Ok(());
+    let warm_lock = Arc::clone(&lock(domains).entry(key).or_default().warm_lock);
+    let _warm_guard = lock(&warm_lock);
+
+    let (deficit, target_for_device) = {
+        let guard = lock(domains);
+        let pool = guard.get(&key);
+        let current_total: usize = pool.map_or(0, |p| p.slabs.iter().map(|s| s.capacity).sum());
+        let prev_for_device = pool
+            .and_then(|p| p.warmed_by_device.get(&device).copied())
+            .unwrap_or(0);
+        let next_for_device = prev_for_device.max(aligned);
+        let other_devices_total: usize = pool.map_or(0, |p| {
+            p.warmed_by_device
+                .iter()
+                .filter(|&(&dev, _)| dev != device)
+                .map(|(_, &reserved)| reserved)
+                .fold(0usize, usize::saturating_add)
+        });
+        let required_total = other_devices_total.saturating_add(next_for_device);
+        (
+            required_total.saturating_sub(current_total),
+            next_for_device,
+        )
+    };
+
+    let new_slab = if deficit > 0 {
+        let slab_bytes = deficit.max(MIN_BACKING_SLAB_BYTES);
+        Some(allocate(device, key, slab_bytes)?)
+    } else {
+        None
+    };
+
+    let mut guard = lock(domains);
+    let pool = guard.entry(key).or_default();
+    if let Some(slab) = new_slab {
+        pool.slabs.push(slab);
     }
-    let slab_bytes = aligned.max(MIN_BACKING_SLAB_BYTES);
-    let slab = allocate_cuda_slab(device, key, slab_bytes)?;
-    lock(&DOMAINS).entry(key).or_default().push(slab);
+    pool.warmed_by_device.insert(device, target_for_device);
     Ok(())
+}
+
+/// Pre-allocates contiguous page-locked host storage for `device`'s NUMA domain during startup so
+/// live serving [`PinnedBuffer::new`] allocations carve from the free list with zero
+/// `cuMemHostAlloc` calls.
+///
+/// Tracks per-device reservations under a per-domain warmup lock so concurrent ranks sharing a
+/// NUMA domain sum their reservations without TOCTOU over-allocation or under-provisioning, and
+/// repeated calls for the same device are idempotent.
+pub fn warm_pinned(device: DeviceId, bytes: usize) -> Result<()> {
+    let key = domain_key(device);
+    warm_pinned_in(&DOMAINS, device, key, bytes, allocate_cuda_slab)
 }
 
 /// Device-mapped page-locked host storage (`cuMemHostAlloc`, portable and device-mapped across
@@ -294,7 +356,10 @@ impl PinnedBuffer {
         let (existing, total_bytes): (Vec<Arc<Slab>>, usize) = {
             let domains = lock(&DOMAINS);
             match domains.get(&key) {
-                Some(slabs) => (slabs.clone(), slabs.iter().map(|s| s.capacity).sum()),
+                Some(pool) => (
+                    pool.slabs.clone(),
+                    pool.slabs.iter().map(|s| s.capacity).sum(),
+                ),
                 None => (Vec::new(), 0),
             }
         };
@@ -318,6 +383,7 @@ impl PinnedBuffer {
         lock(&DOMAINS)
             .entry(key)
             .or_default()
+            .slabs
             .push(Arc::clone(&slab));
         Ok(Self::from_slab(slab, offset, aligned, bytes))
     }
@@ -438,5 +504,61 @@ mod tests {
         assert_eq!(full.device_address(), 0x1_0000_0000);
         drop(full);
         assert_eq!(*lock(&slab.free), vec![(0, 4096)]);
+    }
+
+    #[test]
+    fn warm_pinned_serializes_concurrent_ranks_and_sums_per_device_capacity() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let domains: Mutex<BTreeMap<DomainKey, DomainPool>> = Mutex::new(BTreeMap::new());
+        let key = DomainKey::NumaNode(0);
+        let per_rank = MIN_BACKING_SLAB_BYTES / 2;
+        let alloc_calls = AtomicUsize::new(0);
+        let barrier = Barrier::new(4);
+
+        // 4 distinct GPUs on the same NUMA domain concurrently warming `MIN_BACKING_SLAB_BYTES / 2`
+        // each serialize under the domain warm lock: total required capacity is `4 * (MIN / 2) =
+        // 2 * MIN`, satisfied in exactly 2 backing slabs (never 4 TOCTOU slabs and never 1
+        // under-provisioned slab).
+        std::thread::scope(|scope| {
+            let (domains_ref, alloc_ref, barrier_ref) = (&domains, &alloc_calls, &barrier);
+            for dev in 0..4i32 {
+                scope.spawn(move || {
+                    barrier_ref.wait();
+                    warm_pinned_in(domains_ref, DeviceId(dev), key, per_rank, |_, _, bytes| {
+                        alloc_ref.fetch_add(1, Ordering::SeqCst);
+                        Ok(mock_slab(bytes))
+                    })
+                    .unwrap();
+                });
+            }
+        });
+
+        let total_cap: usize = lock(&domains)
+            .get(&key)
+            .unwrap()
+            .slabs
+            .iter()
+            .map(|s| s.capacity)
+            .sum();
+        assert_eq!(total_cap, 4 * per_rank);
+        assert_eq!(alloc_calls.load(Ordering::SeqCst), 2);
+
+        // Concurrent re-warming of the same 4 devices on hot reload is idempotent (0 extra slabs).
+        std::thread::scope(|scope| {
+            let (domains_ref, alloc_ref, barrier_ref) = (&domains, &alloc_calls, &barrier);
+            for dev in 0..4i32 {
+                scope.spawn(move || {
+                    barrier_ref.wait();
+                    warm_pinned_in(domains_ref, DeviceId(dev), key, per_rank, |_, _, bytes| {
+                        alloc_ref.fetch_add(1, Ordering::SeqCst);
+                        Ok(mock_slab(bytes))
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        assert_eq!(alloc_calls.load(Ordering::SeqCst), 2);
     }
 }

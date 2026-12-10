@@ -99,7 +99,7 @@ pub(crate) struct Plan {
     stack: String,
     /// The layers' numbers in the checkpoint, in the stack's order.
     layers: Vec<usize>,
-    /// Physical device slot count streamed through (`1 <= slots < layers.len()`).
+    /// Physical device slot count streamed through (`1 <= slots <= layers.len()`).
     slots: usize,
     /// The bytes of each layer's range and of each slot: a multiple of the allocation
     /// granularity.
@@ -108,14 +108,6 @@ pub(crate) struct Plan {
     places: HashMap<WeightKey, Place>,
     /// The weights in the load's order, each once.
     order: Vec<WeightKey>,
-}
-
-/// Double-buffered streaming slot count for a stack of `layer_count` layers (`>= 2`): uses 2
-/// physical device slots (1 executing + 1 prefetching) when `layer_count >= 3`, or 1 slot for a
-/// 2-layer stack so device storage is strictly smaller than keeping all layers resident.
-const fn double_buffered_slots(layer_count: usize) -> usize {
-    let strictly_fewer = layer_count.saturating_sub(1);
-    if strictly_fewer >= 2 { 2 } else { 1 }
 }
 
 /// The stack path and layer number of the checkpoint tensor `name`: its path up to its first
@@ -194,7 +186,7 @@ impl Plan {
             )));
         };
         let layers: Vec<usize> = layers;
-        let slots = double_buffered_slots(layers.len());
+        let slots = ops::offload::streaming_slots(layers.len());
 
         // Each layer's matrices back to back in the load's order.
         let position: HashMap<usize, usize> = layers
@@ -372,7 +364,7 @@ pub struct HostLayers {
     device: DeviceId,
     client: Arc<StorageClient>,
     state: Mutex<State>,
-    /// The layers' address ranges, back to back, layer `i`'s mapping slot `i mod SLOTS`.
+    /// The layers' address ranges, back to back, layer `i`'s mapping slot `i mod plan.slots`.
     /// Unmapped strictly after [`State::installed`] is uninstalled in [`Drop`].
     slots: Arc<Storage>,
 }
@@ -904,7 +896,10 @@ mod tests {
         let layer = (768 + 256 + 1024 + 1024) * 256 * 2;
         assert_eq!(plan.bytes(), 8 * layer);
         assert_eq!(plan.extent, layer.next_multiple_of(2 * MIB));
-        assert_eq!(plan.slot_bytes(), 2 * plan.extent);
+        assert_eq!(
+            plan.slot_bytes(),
+            ops::offload::OVERLAP_SLOTS as u64 * plan.extent
+        );
     }
 
     /// Each layer's matrices lie at 256-byte aligned offsets of its range, in the load's order,
@@ -997,7 +992,19 @@ mod tests {
         let two = Plan::of(&text(2), &Scope::Whole, 2 * MIB).unwrap();
         assert_eq!(two.slots, 1);
         let three = Plan::of(&text(3), &Scope::Whole, 2 * MIB).unwrap();
-        assert_eq!(three.slots, 2);
+        assert_eq!(three.slots, ops::offload::OVERLAP_SLOTS);
+        assert_eq!(
+            three.slots.saturating_sub(ops::offload::RING_LIVE_SLOTS),
+            1,
+            "3-layer plan must leave 1 lookahead prefetch slot beyond Ring's live slots"
+        );
+        let six = Plan::of(&text(6), &Scope::Whole, 2 * MIB).unwrap();
+        assert_eq!(six.slots, ops::offload::OVERLAP_SLOTS);
+        assert_eq!(
+            six.slots.saturating_sub(ops::offload::RING_LIVE_SLOTS),
+            1,
+            "6-layer plan must leave 1 lookahead prefetch slot beyond Ring's live slots"
+        );
 
         let tables: Vec<_> = text(8)
             .into_iter()
@@ -1037,8 +1044,8 @@ mod tests {
             assert_eq!(offsets[key], place.layer as u64 * layer + place.offset);
         }
 
-        // Verify explicit 64 KiB ARM64 GB200 OS page alignment with a layer size that is not a
-        // multiple of 64 KiB.
+        // Verify explicit 64 KiB ARM64 OS page alignment with a layer size that is not a multiple
+        // of 64 KiB.
         let mut odd_loads = Vec::new();
         for i in 0..4 {
             odd_loads.push(weight(&format!("model.layers.{i}.proj.weight"), &[128, 64]));

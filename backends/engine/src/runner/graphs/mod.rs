@@ -2313,8 +2313,7 @@ impl Graphs {
         // Drain observed stream items in `GraphLifecycle` so `stream_queue` stays bounded and
         // every dropped launched graph transitions to observed and returns its leases.
         let mut state = self.state.borrow_mut();
-        state.pending_stream_drains.clear();
-        state.tracked_stream_entries = 0;
+        state.stream_drains.reset();
         while state.pass_one_stream_item() {}
         Ok(())
     }

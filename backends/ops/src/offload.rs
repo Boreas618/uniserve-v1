@@ -342,16 +342,36 @@ pub(crate) fn reads(arguments: &[Arg<'_>]) -> Vec<(Arc<Stack>, usize)> {
     found
 }
 
+/// Number of adjacent layers [`Ring`] keeps concurrently live so a layer's first launch can queue
+/// while the previous layer's trailing launches still read its slot.
+pub const RING_LIVE_SLOTS: usize = 2;
+
+/// Minimum physical device slots needed for [`Ring`] to overlap one layer of ahead-of-time H2D
+/// prefetching beside [`RING_LIVE_SLOTS`] concurrently live layers (`2 live + 1 prefetch = 3`).
+pub const OVERLAP_SLOTS: usize = RING_LIVE_SLOTS + 1;
+
+/// Physical device slot count for streaming `layer_count` offloaded layers (`>= 2`): uses
+/// [`OVERLAP_SLOTS`] (`3`: 2 live + 1 lookahead prefetch) whenever `layer_count >= OVERLAP_SLOTS`
+/// so [`Ring::acquire`] overlaps H2D copies with compute, or `1` slot for a 2-layer stack so
+/// device storage stays strictly smaller than keeping both layers resident.
+pub const fn streaming_slots(layer_count: usize) -> usize {
+    if layer_count >= OVERLAP_SLOTS {
+        OVERLAP_SLOTS
+    } else {
+        1
+    }
+}
+
 /// Which layer each slot of a stack holds, and which layers a launch may still read: what decides
 /// the copies of one stretch.
 ///
-/// Evaluation order makes two layers live at once: a layer's first launch is queued while the
-/// previous layer's last launches may still read its slot. With `slots` slots, `slots - 2` layers
-/// are therefore copied ahead. A copy never targets a slot whose layer is live, and a layer whose
-/// copy was not issued ahead (the stretch's first, or the first after a pass that stopped early)
-/// is copied when it is first read. A pass reads its layers in order, so a first read that does
-/// not follow the newest live layer starts a new pass; no copy runs past the last layer, since
-/// the stretch may end there.
+/// Evaluation order makes [`RING_LIVE_SLOTS`] (`2`) layers live at once: a layer's first launch is
+/// queued while the previous layer's last launches may still read its slot. With `slots` slots,
+/// `slots.saturating_sub(RING_LIVE_SLOTS)` layers are therefore copied ahead. A copy never targets
+/// a slot whose layer is live, and a layer whose copy was not issued ahead (the stretch's first,
+/// or the first after a pass that stopped early) is copied when it is first read. A pass reads its
+/// layers in order, so a first read that does not follow the newest live layer starts a new pass;
+/// no copy runs past the last layer, since the stretch may end there.
 #[derive(Debug)]
 pub(crate) struct Ring {
     layers: usize,
@@ -440,7 +460,7 @@ impl Ring {
                 None => vec![layer],
             }
         };
-        for following in (layer + 1..self.layers).take(self.slots.saturating_sub(2)) {
+        for following in (layer + 1..self.layers).take(self.slots.saturating_sub(RING_LIVE_SLOTS)) {
             let target = following % self.slots;
             if self.loaded[target] != Some(following) && !self.occupied(target) {
                 self.loaded[target] = Some(following);
@@ -846,6 +866,34 @@ mod tests {
         assert_eq!(
             copies(4, 2, &[0, 1, 2, 3]),
             vec![Some(vec![0]), Some(vec![1]), Some(vec![2]), Some(vec![3])]
+        );
+    }
+
+    #[test]
+    fn streaming_slots_prefetches_one_layer_ahead_for_three_or_more_layers() {
+        assert_eq!(streaming_slots(2), 1);
+        assert_eq!(streaming_slots(3), OVERLAP_SLOTS);
+        assert_eq!(streaming_slots(6), OVERLAP_SLOTS);
+
+        // 3-layer stack with `streaming_slots(3) == 3`: acquiring layer 0 prefetches layer 1;
+        // acquiring layer 1 finds it loaded and prefetches layer 2.
+        assert_eq!(
+            copies(3, streaming_slots(3), &[0, 1, 2]),
+            vec![Some(vec![0, 1]), Some(vec![2]), Some(vec![])]
+        );
+
+        // 6-layer stack with `streaming_slots(6) == 3`: every layer past layer 0 is prefetched
+        // into the third slot while the two adjacent layers remain concurrently live.
+        assert_eq!(
+            copies(6, streaming_slots(6), &[0, 1, 2, 3, 4, 5]),
+            vec![
+                Some(vec![0, 1]),
+                Some(vec![2]),
+                Some(vec![3]),
+                Some(vec![4]),
+                Some(vec![5]),
+                Some(vec![]),
+            ]
         );
     }
 

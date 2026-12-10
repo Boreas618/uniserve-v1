@@ -1015,50 +1015,51 @@ pub fn keep_kernel(digest: &str, contents: &[u8]) -> anyhow::Result<()> {
         .with_context(|| format!("keeping the kernel source {digest}"))
 }
 
-/// Queries the process soft file-descriptor limit (`RLIMIT_NOFILE`) to size process-lifetime
-/// filesystem metadata LRU caches without arbitrary hardcoded capacities.
-pub(super) fn os_nofile_capacity() -> usize {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `getrlimit` writes into our stack `rlimit` struct.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0 {
-        usize::try_from(limit.rlim_cur)
-            .ok()
-            .filter(|&n| n > 0)
-            .unwrap_or(1)
-    } else {
-        1
-    }
+/// Byte budget for process-lifetime in-memory package verification LRU metadata, derived from the
+/// host OS virtual-memory page size and hardware thread count (strictly bounded regardless of
+/// `RLIMIT_NOFILE` / `RLIM_INFINITY`).
+pub(super) fn verified_cache_byte_budget() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no preconditions and returns the OS page size in bytes.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page_bytes = usize::try_from(page)
+        .ok()
+        .filter(|&n| n > 0)
+        .unwrap_or(4096);
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    page_bytes.saturating_mul(cpus)
 }
 
 struct LruNode<K> {
     key: K,
+    bytes: usize,
     prev: Option<usize>,
     next: Option<usize>,
 }
 
-/// True O(1) bounded least-recently-used membership cache backed by an index-slab doubly-linked
-/// list (head = most recently used, tail = least recently used) and hash index.
+/// True O(1) byte-budgeted least-recently-used membership cache backed by an index-slab
+/// doubly-linked list (head = most recently used, tail = least recently used) and hash index.
 pub(super) struct BoundedLruSet<K> {
     index: std::collections::HashMap<K, usize>,
     nodes: Vec<Option<LruNode<K>>>,
     free: Vec<usize>,
     head: Option<usize>,
     tail: Option<usize>,
-    capacity: usize,
+    used_bytes: usize,
+    max_bytes: usize,
 }
 
 impl<K: Eq + std::hash::Hash + Clone> BoundedLruSet<K> {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub(super) fn with_byte_budget(max_bytes: usize) -> Self {
         Self {
             index: std::collections::HashMap::new(),
             nodes: Vec::new(),
             free: Vec::new(),
             head: None,
             tail: None,
-            capacity: capacity.max(1),
+            used_bytes: 0,
+            max_bytes,
         }
     }
 
@@ -1119,11 +1120,17 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedLruSet<K> {
             return;
         };
         self.detach(slot);
-        self.nodes[slot] = None;
+        if let Some(node) = self.nodes[slot].take() {
+            self.used_bytes = self.used_bytes.saturating_sub(node.bytes);
+        }
         self.free.push(slot);
     }
 
-    pub(super) fn insert(&mut self, key: K) {
+    pub(super) fn insert(&mut self, key: K, entry_bytes: usize) {
+        let cost = entry_bytes.max(1);
+        if cost > self.max_bytes {
+            return;
+        }
         if let Some(&slot) = self.index.get(&key) {
             if self.head != Some(slot) {
                 self.detach(slot);
@@ -1131,11 +1138,13 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedLruSet<K> {
             }
             return;
         }
-        if self.index.len() >= self.capacity
-            && let Some(evict_slot) = self.tail
-        {
+        while self.used_bytes.saturating_add(cost) > self.max_bytes {
+            let Some(evict_slot) = self.tail else {
+                break;
+            };
             self.detach(evict_slot);
             if let Some(node) = self.nodes[evict_slot].take() {
+                self.used_bytes = self.used_bytes.saturating_sub(node.bytes);
                 self.index.remove(&node.key);
             }
             self.free.push(evict_slot);
@@ -1144,6 +1153,7 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedLruSet<K> {
             Some(reused) => {
                 self.nodes[reused] = Some(LruNode {
                     key: key.clone(),
+                    bytes: cost,
                     prev: None,
                     next: None,
                 });
@@ -1153,12 +1163,14 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedLruSet<K> {
                 let idx = self.nodes.len();
                 self.nodes.push(Some(LruNode {
                     key: key.clone(),
+                    bytes: cost,
                     prev: None,
                     next: None,
                 }));
                 idx
             }
         };
+        self.used_bytes = self.used_bytes.saturating_add(cost);
         self.index.insert(key, slot);
         self.push_front(slot);
     }
@@ -1172,22 +1184,8 @@ impl<K: Eq + std::hash::Hash + Clone> BoundedLruSet<K> {
 ///
 /// As [`keep_kernel`], or a file that cannot be read or changed since it was digested.
 fn keep_kernel_file(digest: &str, file: &Path, already_read: Option<&[u8]>) -> anyhow::Result<()> {
-    // Bounded O(1) LRU cache sized from `RLIMIT_NOFILE` and verified against on-disk presence so
-    // external cache pruning never leaves a stale trust hit.
-    static KEPT: std::sync::OnceLock<std::sync::Mutex<BoundedLruSet<String>>> =
-        std::sync::OnceLock::new();
     let kept = service::kernel_source(digest).context("naming a kernel source")?;
-    let known =
-        KEPT.get_or_init(|| std::sync::Mutex::new(BoundedLruSet::new(os_nofile_capacity())));
-    let digest_key = digest.to_owned();
-    if service::lock(known).contains_and_touch(&digest_key) {
-        if kept.is_file() {
-            return Ok(());
-        }
-        service::lock(known).remove(&digest_key);
-    }
     if kept.is_file() {
-        service::lock(known).insert(digest_key);
         return Ok(());
     }
     if let Some(contents) = already_read {
@@ -1202,7 +1200,6 @@ fn keep_kernel_file(digest: &str, file: &Path, already_read: Option<&[u8]>) -> a
         );
         keep_kernel(digest, &contents)?;
     }
-    service::lock(known).insert(digest_key);
     Ok(())
 }
 
@@ -1340,25 +1337,40 @@ mod tests {
     }
 
     #[test]
-    fn bounded_lru_set_evicts_least_recently_used_in_o1_and_reuses_slots() {
-        let mut lru = BoundedLruSet::new(3);
-        lru.insert("a");
-        lru.insert("b");
-        lru.insert("c");
+    fn bounded_lru_set_evicts_least_recently_used_by_byte_budget_and_reuses_slots() {
+        let mut lru = BoundedLruSet::with_byte_budget(300);
+        lru.insert("a", 100);
+        lru.insert("b", 100);
+        lru.insert("c", 100);
+        assert_eq!(lru.used_bytes, 300);
+
         // Touch `"a"` so `"b"` becomes the least recently used entry.
         assert!(lru.contains_and_touch(&"a"));
-        lru.insert("d");
+        lru.insert("d", 100);
         assert!(!lru.contains_and_touch(&"b"));
         assert!(lru.contains_and_touch(&"a"));
         assert!(lru.contains_and_touch(&"c"));
         assert!(lru.contains_and_touch(&"d"));
+        assert_eq!(lru.used_bytes, 300);
 
-        // Removing `"c"` frees a slot so inserting `"e"` evicts nothing.
+        // Removing `"c"` frees bytes and a slot so inserting `"e"` evicts nothing.
         lru.remove(&"c");
-        lru.insert("e");
+        assert_eq!(lru.used_bytes, 200);
+        lru.insert("e", 100);
         assert!(lru.contains_and_touch(&"a"));
         assert!(lru.contains_and_touch(&"d"));
         assert!(lru.contains_and_touch(&"e"));
         assert_eq!(lru.nodes.len(), 3);
+
+        // Oversized entry exceeding `max_bytes` is skipped without evicting live entries.
+        lru.insert("huge", 400);
+        assert!(!lru.contains_and_touch(&"huge"));
+        assert_eq!(lru.used_bytes, 300);
+
+        // A larger entry evicts multiple LRU entries until `used_bytes <= max_bytes`.
+        lru.insert("wide", 200);
+        assert!(lru.contains_and_touch(&"wide"));
+        assert!(lru.used_bytes <= 300);
+        assert!(verified_cache_byte_budget() >= 4096);
     }
 }

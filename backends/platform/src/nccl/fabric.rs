@@ -544,7 +544,7 @@ impl FabricTeam {
         local_idx: usize,
         exchange: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
         requested_arena_bytes: usize,
-    ) -> bool {
+    ) -> Result<bool> {
         let transport = FabricTransport::Host {
             exchange,
             size: self.ranks,
@@ -567,37 +567,36 @@ impl FabricTeam {
         transport: &FabricTransport<'_>,
         requested_arena_bytes: usize,
         timeout: Duration,
-    ) -> bool {
+    ) -> Result<bool> {
         if self.arena.get().is_some() {
-            return true;
+            return Ok(true);
         }
         type McGatherItem = (DeviceId, i32, Option<OwnedAllocationHandle>);
+        type StagedLocals = Mutex<Option<Vec<BoundLocal>>>;
         static PHASE2C_GATHER: LazyLock<
             LocalRendezvous<[u8; 128], McGatherItem, OwnedAllocationHandle>,
         > = LazyLock::new(LocalRendezvous::new);
-        static PHASE4A_GATHER: LazyLock<LocalRendezvous<[u8; 128], BoundLocal, ()>> =
+        static PHASE4A_GATHER: LazyLock<LocalRendezvous<[u8; 128], BoundLocal, StagedLocals>> =
             LazyLock::new(LocalRendezvous::new);
 
-        let Ok(max_requested) = transport.all_reduce_max_u64(requested_arena_bytes as u64) else {
-            return false;
-        };
-        let Ok(max_requested_usize) = usize::try_from(max_requested) else {
-            return false;
-        };
+        let max_requested = transport.all_reduce_max_u64(requested_arena_bytes as u64)?;
+        let max_requested_usize = usize::try_from(max_requested).map_err(|_| {
+            Error::invalid("fabric multicast requested arena bytes exceed platform usize")
+        })?;
         if max_requested_usize == 0 {
-            return false;
+            return Ok(false);
         }
         let global_gran = self.granularity;
-        let Some(arena_bytes) = max_requested_usize.checked_next_multiple_of(global_gran) else {
-            return false;
-        };
+        let arena_bytes = max_requested_usize
+            .checked_next_multiple_of(global_gran)
+            .ok_or_else(|| Error::invalid("fabric multicast arena bytes overflow"))?;
         let num_granules = arena_bytes / global_gran;
         let size_usize = self.ranks;
-        let Ok(driver) = driver() else {
-            return false;
-        };
+        let driver = driver()?;
         if !driver.supports_multicast() {
-            return false;
+            return Err(Error::invalid(
+                "CUDA driver does not support fabric multicast materialization",
+            ));
         }
 
         // Phase 2a-b: Rank 0 creates the fabric multicast object and broadcasts its 64-byte handle.
@@ -638,26 +637,22 @@ impl FabricTeam {
             None
         };
 
-        if transport.broadcast(&mut mc_bcast, 0).is_err() {
-            return false;
-        }
-        let Ok(mc_ok_bytes) = mc_bcast[0..8].try_into() else {
-            return false;
-        };
+        transport.broadcast(&mut mc_bcast, 0)?;
+        let mc_ok_bytes: [u8; 8] = mc_bcast[0..8]
+            .try_into()
+            .map_err(|_| Error::invalid("truncated fabric multicast broadcast status"))?;
         if u64::from_le_bytes(mc_ok_bytes) == 0 {
-            return false;
+            return Err(Error::invalid(
+                "rank 0 failed to create fabric multicast object",
+            ));
         }
-        let Ok(mc_fabric): std::result::Result<[u8; FABRIC_HANDLE_BYTES], _> =
-            mc_bcast[8..].try_into()
-        else {
-            return false;
-        };
+        let mc_fabric: [u8; FABRIC_HANDLE_BYTES] = mc_bcast[8..]
+            .try_into()
+            .map_err(|_| Error::invalid("truncated fabric multicast handle"))?;
 
         // Phase 2c: Within each process, import `mc_handle` once (or take rank 0's) and add every
         // local device (`cuMulticastAddDevice`).
-        let Ok(dev_handle) = device.handle() else {
-            return false;
-        };
+        let dev_handle = device.handle()?;
         let shared_mc = PHASE2C_GATHER.gather(
             self.id,
             self.local_count,
@@ -697,14 +692,16 @@ impl FabricTeam {
         );
 
         // Phase 2d: Global barrier confirming every device across all hosts joined `mc_handle`.
-        let Ok(add_ok) = transport.all_reduce_min_u64(u64::from(shared_mc.is_some())) else {
-            return false;
-        };
+        let add_ok = transport.all_reduce_min_u64(u64::from(shared_mc.is_some()))?;
         if add_ok == 0 {
-            return false;
+            return Err(Error::invalid(
+                "fabric multicast device registration failed on at least one rank",
+            ));
         }
         let Some(shared_mc) = shared_mc else {
-            return false;
+            return Err(Error::invalid(
+                "local fabric multicast handle missing after Phase 2d barrier",
+            ));
         };
 
         // Phase 3a: Allocate, export, bind, map, and zero `num_granules` fabric granules per rank.
@@ -830,38 +827,39 @@ impl FabricTeam {
             }
         }
         let mut recv_p3 = vec![0_u8; size_usize * per_rank_bytes];
-        if transport.all_gather(&send_p3, &mut recv_p3).is_err() {
-            return false;
-        }
+        transport.all_gather(&send_p3, &mut recv_p3)?;
 
         let mut all_phys_fabrics = Vec::with_capacity(size_usize);
         for r in 0..size_usize {
             let base = r * per_rank_bytes;
-            let Ok(ok_bytes) = recv_p3[base..base + 8].try_into() else {
-                return false;
-            };
+            let ok_bytes: [u8; 8] = recv_p3[base..base + 8]
+                .try_into()
+                .map_err(|_| Error::invalid("truncated fabric handle exchange status"))?;
             if u64::from_le_bytes(ok_bytes) == 0 {
-                return false;
+                return Err(Error::invalid(format!(
+                    "rank {r} failed to bind local fabric granules during materialization"
+                )));
             }
             let mut rank_fabs = Vec::with_capacity(num_granules);
             for g in 0..num_granules {
                 let src = base + 8 + g * FABRIC_HANDLE_BYTES;
-                let Ok(fab): std::result::Result<[u8; FABRIC_HANDLE_BYTES], _> =
-                    recv_p3[src..src + FABRIC_HANDLE_BYTES].try_into()
-                else {
-                    return false;
-                };
+                let fab: [u8; FABRIC_HANDLE_BYTES] = recv_p3[src..src + FABRIC_HANDLE_BYTES]
+                    .try_into()
+                    .map_err(|_| Error::invalid("truncated peer fabric handle"))?;
                 rank_fabs.push(fab);
             }
             all_phys_fabrics.push(rank_fabs);
         }
         let Some((bound_local, _)) = local_bound else {
-            return false;
+            return Err(Error::invalid(
+                "local fabric granules missing after Phase 3b exchange",
+            ));
         };
 
-        // Phase 4a: Assemble process-shared `FabricArena` into `self.arena` and populate
-        // `self.state.phys_handles`.
-        let installed = PHASE4A_GATHER.gather(
+        // Phase 4a: Stage all local `BoundLocal` handles without writing `self.arena` yet so a
+        // cross-host Phase 4b failure cleanly drops every `BoundLocal` (unmapping, unbinding, and
+        // freeing all local granules) without leaving a split-brain `OnceLock` on surviving hosts.
+        let staged = PHASE4A_GATHER.gather(
             self.id,
             self.local_count,
             local_idx,
@@ -869,6 +867,31 @@ impl FabricTeam {
             timeout,
             |mut locals| {
                 locals.sort_by_key(|b| b.rank);
+                Some(Arc::new(Mutex::new(Some(locals))))
+            },
+        );
+
+        // Phase 4b: Global cross-host consensus confirming every host staged its local arena
+        // before ANY host commits `self.arena` or `self.state.phys_handles`.
+        let ready = transport.all_reduce_min_u64(u64::from(staged.is_some()))?;
+        if ready == 0 {
+            return Err(Error::invalid(
+                "fabric multicast arena staging failed on at least one host",
+            ));
+        }
+        let Some(staged) = staged else {
+            return Err(Error::invalid(
+                "local staged fabric arena missing after global Phase 4b consensus",
+            ));
+        };
+
+        // Phase 4c: All hosts succeeded — atomically install `phys_handles` and `self.arena` under
+        // `self.state` so every local rank observes the installed arena before returning `Ok(true)`.
+        {
+            let mut state = lock(&self.state);
+            if self.arena.get().is_none()
+                && let Some(locals) = lock(&staged).take()
+            {
                 let mut local_slices = Vec::with_capacity(locals.len());
                 let mut local_access = Vec::with_capacity(locals.len());
                 let mut phys_handles = vec![vec![0_u64; num_granules]; size_usize];
@@ -884,10 +907,7 @@ impl FabricTeam {
                         .collect();
                     local_slices.push(slice);
                 }
-                {
-                    let mut state = lock(&self.state);
-                    state.phys_handles = phys_handles;
-                }
+                state.phys_handles = phys_handles;
                 let _ = self.arena.set(FabricArena {
                     num_granules,
                     arena_bytes,
@@ -896,15 +916,14 @@ impl FabricTeam {
                     local_slices,
                     local_access,
                 });
-                Some(Arc::new(()))
-            },
-        );
-
-        // Phase 4b: Final cross-host barrier confirming every host materialized `FabricArena`.
-        let Ok(ready) = transport.all_reduce_min_u64(u64::from(installed.is_some())) else {
-            return false;
-        };
-        ready != 0 && self.arena.get().is_some()
+            }
+        }
+        if self.arena.get().is_none() {
+            return Err(Error::invalid(
+                "fabric multicast arena failed to install after global consensus",
+            ));
+        }
+        Ok(true)
     }
 
     pub(super) fn reserve(
@@ -1701,7 +1720,10 @@ fn rendezvous_fabric(
     })?;
 
     if let Some(req) = requested_arena_bytes
-        && !team.materialize(device, rank_usize, local_idx, transport, req, timeout)
+        && !matches!(
+            team.materialize(device, rank_usize, local_idx, transport, req, timeout),
+            Ok(true)
+        )
     {
         return None;
     }
