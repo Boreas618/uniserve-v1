@@ -208,6 +208,8 @@ impl MainProcess {
         now: Instant,
         in_flight: &mut Vec<Option<(Instant, Option<BatchId>)>>,
     ) {
+        self.requests
+            .reap_closed_front_finished(now, self.launch.engine_config.worker.join_timeout);
         if now >= self.telemetry.next_metrics {
             self.metrics();
             self.telemetry.next_metrics = now + self.launch.engine_config.worker.report_period;

@@ -113,7 +113,8 @@ impl HandlerPool {
         store: Arc<crate::stats::Store>,
         egress: Arc<dyn registry::Egress>,
     ) -> Self {
-        let (work_threads, query_threads) = super::control::jobs::pool_thread_counts(None);
+        let (work_threads, query_threads) =
+            super::control::jobs::pool_thread_counts(&proto::config::WorkerConfig::default(), 1);
         Self::with_threads(store, egress, work_threads, query_threads)
     }
 

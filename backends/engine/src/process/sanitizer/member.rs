@@ -119,17 +119,24 @@ impl SanitizerMember {
             .spawn(move || {
                 // The member is waited for without being reaped, then reaped under the lock: its
                 // process stays a zombie, holding its number, until a kill can no longer race.
-                // SAFETY: `waitid` writes only the `siginfo_t` it is given.
-                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                // SAFETY: as above; `pid` is this process's child, not reaped yet.
-                unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        &mut info,
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
+                loop {
+                    // SAFETY: `waitid` writes only the `siginfo_t` it is given.
+                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    // SAFETY: as above; `pid` is this process's child, not reaped yet.
+                    let rc = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOWAIT,
+                        )
+                    };
+                    if rc == 0
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break;
+                    }
+                }
                 let status = {
                     let (lock, cv) = &*reaping;
                     let mut reaped = service::lock(lock);
@@ -153,6 +160,12 @@ impl SanitizerMember {
             Err(error) => {
                 // No thread reaped it: its number is still its own.
                 kill_group(pid, self.section.as_deref());
+                // SAFETY: `pid` is this process's unreaped child; wait synchronously to avoid
+                // leaving a zombie when the reaper thread could not be spawned.
+                while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                {
+                }
                 return Err(error).context("starting the sanitizer member's reaper");
             }
         };
@@ -173,27 +186,29 @@ impl SanitizerMember {
     }
 
     /// Ends the member of sandbox `instance` when the peer holds it: its leader ended.
+    ///
+    /// Keeps `self.running` held across `end_running` so a concurrent `start` cannot spawn a
+    /// second member on the same GPUs or share `ChildSection` before the old member is fully
+    /// reaped and its NCCL files are cleaned up, and a concurrent `close` waits for completion.
     pub(crate) fn end(&self, instance: u64) {
-        let taken = {
-            let mut running = service::lock(&self.running);
-            if running
-                .as_ref()
-                .is_some_and(|running| running.instance == instance)
-            {
-                running.take()
-            } else {
-                None
-            }
-        };
-        if let Some(running) = taken {
-            Self::end_running(running, self.section.as_deref(), self.shutdown_timeout());
+        let mut running = service::lock(&self.running);
+        if running
+            .as_ref()
+            .is_some_and(|active| active.instance == instance)
+            && let Some(active) = running.take()
+        {
+            Self::end_running(active, self.section.as_deref(), self.shutdown_timeout());
         }
     }
 
     /// Ends whatever member the peer holds: the peer engine ends.
+    ///
+    /// Holds `self.running` across `end_running` so callers (including `Drop`) never return while
+    /// an earlier `end` or `start` still tears down a live child.
     pub(crate) fn close(&self) {
-        if let Some(running) = service::lock(&self.running).take() {
-            Self::end_running(running, self.section.as_deref(), self.shutdown_timeout());
+        let mut running = service::lock(&self.running);
+        if let Some(active) = running.take() {
+            Self::end_running(active, self.section.as_deref(), self.shutdown_timeout());
         }
     }
 

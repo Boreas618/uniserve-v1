@@ -30,9 +30,9 @@ pub(crate) mod media;
 pub(crate) mod processor;
 mod shapes;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use hlse::mesh::{DeviceMesh, Split};
 use hlse::model::Outputs;
@@ -47,7 +47,6 @@ use service::lock;
 use tensor::{DType, Tensor};
 use weights::CheckpointLoader;
 
-use crate::modules::kernels::StageCache;
 use crate::runner::model::Sampling;
 use crate::storage::context::{self, ContextLayout, StateField};
 use crate::storage::pool::Blocks;
@@ -268,24 +267,6 @@ pub(crate) fn loader<'a>(
     Ok(CheckpointLoader::new(checkpoint, weights, None))
 }
 
-/// Returns whether the process's open file descriptors have reached half of its `RLIMIT_NOFILE`
-/// soft limit, signaling that cached checkpoint shard handles should be released.
-fn under_fd_pressure() -> bool {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: `limit` is a valid out-pointer for `RLIMIT_NOFILE`.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 || limit.rlim_cur == 0 {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
-        return false;
-    };
-    let open = entries.count() as u64;
-    open >= limit.rlim_cur / 2
-}
-
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CheckpointCacheKey {
     root: PathBuf,
@@ -324,9 +305,116 @@ impl CheckpointCacheKey {
     }
 }
 
-fn checkpoint_cache() -> &'static StageCache<CheckpointCacheKey, weights::Checkpoint> {
-    static CACHE: OnceLock<StageCache<CheckpointCacheKey, weights::Checkpoint>> = OnceLock::new();
-    CACHE.get_or_init(StageCache::new)
+enum CheckpointSlot {
+    Loading,
+    Ready(Weak<weights::Checkpoint>),
+}
+
+/// Ownership-driven single-flight checkpoint deduplication table.
+///
+/// Holds only [`Weak`] references to opened [`weights::Checkpoint`] handles (strong ownership
+/// lives in active epochs' [`crate::process::control::host::SlotContext`]): concurrent opens
+/// share one mmap/header parse, co-resident epochs reuse live shards, and shard handles release
+/// automatically as soon as the last active owner drops — with zero FD caps or `/proc/self/fd`
+/// polling.
+struct CheckpointRegistry {
+    slots: Mutex<HashMap<CheckpointCacheKey, CheckpointSlot>>,
+    ready: Condvar,
+}
+
+impl CheckpointRegistry {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn resolve(
+        &self,
+        key: CheckpointCacheKey,
+        open: impl Fn() -> weights::Result<weights::Checkpoint>,
+    ) -> weights::Result<Arc<weights::Checkpoint>> {
+        loop {
+            let mut slots = lock(&self.slots);
+            // Prune expired weak references opportunistically so retired checkpoints leave no
+            // metadata behind.
+            slots.retain(|_, slot| match slot {
+                CheckpointSlot::Loading => true,
+                CheckpointSlot::Ready(weak) => weak.strong_count() > 0,
+            });
+
+            match slots.get(&key) {
+                Some(CheckpointSlot::Ready(weak)) => {
+                    if let Some(existing) = weak.upgrade() {
+                        if existing.is_current() {
+                            return Ok(existing);
+                        }
+                        // A shard changed on disk without altering the root/index files: drop the
+                        // stale weak entry and reopen cleanly.
+                        slots.remove(&key);
+                    } else {
+                        slots.remove(&key);
+                    }
+                }
+                Some(CheckpointSlot::Loading) => {
+                    let _guard = self
+                        .ready
+                        .wait(slots)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                None => {}
+            }
+
+            slots.insert(key.clone(), CheckpointSlot::Loading);
+            drop(slots);
+
+            struct LoadingGuard<'a> {
+                registry: &'a CheckpointRegistry,
+                key: Option<CheckpointCacheKey>,
+            }
+            impl Drop for LoadingGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(key) = self.key.take() {
+                        let mut slots = lock(&self.registry.slots);
+                        if matches!(slots.get(&key), Some(CheckpointSlot::Loading)) {
+                            slots.remove(&key);
+                        }
+                        self.registry.ready.notify_all();
+                    }
+                }
+            }
+
+            let mut guard = LoadingGuard {
+                registry: self,
+                key: Some(key.clone()),
+            };
+            let opened = open()?;
+            let arc = Arc::new(opened);
+
+            let mut slots = lock(&self.slots);
+            slots.insert(key, CheckpointSlot::Ready(Arc::downgrade(&arc)));
+            guard.key = None;
+            self.ready.notify_all();
+            return Ok(arc);
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_live(&self, key: &CheckpointCacheKey) -> bool {
+        let mut slots = lock(&self.slots);
+        slots.retain(|_, slot| match slot {
+            CheckpointSlot::Loading => true,
+            CheckpointSlot::Ready(weak) => weak.strong_count() > 0,
+        });
+        matches!(slots.get(key), Some(CheckpointSlot::Ready(weak)) if weak.strong_count() > 0)
+    }
+}
+
+fn checkpoint_registry() -> &'static CheckpointRegistry {
+    static REGISTRY: OnceLock<CheckpointRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(CheckpointRegistry::new)
 }
 
 fn open_checkpoint_uncached(
@@ -402,54 +490,11 @@ pub(crate) fn open_checkpoint(
     base: Option<&Path>,
     drafter: Option<&Path>,
 ) -> weights::Result<weights::Checkpoint> {
-    let cache = checkpoint_cache();
     let key = CheckpointCacheKey::of(root, base, drafter);
-    if under_fd_pressure() {
-        cache.evict_ready_to(0);
-    }
-    let mut own_error: Option<weights::Error> = None;
-    let resolve = |cache: &StageCache<CheckpointCacheKey, weights::Checkpoint>,
-                   key: CheckpointCacheKey,
-                   own_error: &mut Option<weights::Error>| {
-        cache.resolve_one(key, || {
-            match open_checkpoint_uncached(root, base, drafter) {
-                Ok(checkpoint) => Ok(checkpoint),
-                Err(error) => {
-                    let message = error.to_string();
-                    *own_error = Some(error);
-                    Err(anyhow::anyhow!("{message}"))
-                }
-            }
-        })
-    };
-
-    let cached = match resolve(cache, key.clone(), &mut own_error) {
-        Ok(checkpoint) => checkpoint,
-        Err(error) => {
-            return Err(own_error.unwrap_or_else(|| weights::Error::Checkpoint {
-                path: root.to_path_buf(),
-                problem: format!("{error:#}"),
-            }));
-        }
-    };
-    if cached.is_current()
-        && let Some(fresh) = cached.fresh()
-    {
-        return Ok(fresh);
-    }
-    // A shard changed on disk without altering the root/index files: evict and reopen cleanly.
-    cache.evict(std::slice::from_ref(&key));
-    own_error = None;
-    let reopened = match resolve(cache, key, &mut own_error) {
-        Ok(checkpoint) => checkpoint,
-        Err(error) => {
-            return Err(own_error.unwrap_or_else(|| weights::Error::Checkpoint {
-                path: root.to_path_buf(),
-                problem: format!("{error:#}"),
-            }));
-        }
-    };
-    reopened.fresh().ok_or_else(|| weights::Error::Checkpoint {
+    let cached =
+        checkpoint_registry().resolve(key, || open_checkpoint_uncached(root, base, drafter))?;
+    crate::process::control::host::SlotContext::retain_checkpoint(&cached);
+    cached.fresh().ok_or_else(|| weights::Error::Checkpoint {
         path: root.to_path_buf(),
         problem: "cached checkpoint cannot produce an unadapted view".to_owned(),
     })
@@ -1849,6 +1894,38 @@ mod tests {
         let third = open_checkpoint(dir.path(), None, None).unwrap();
         assert_ne!(third.fingerprint(), first.fingerprint());
         assert_eq!(third.read("w").unwrap(), vec![9, 8, 7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn open_checkpoint_retains_within_epoch_scope_and_reclaims_weak_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tensors = std::collections::HashMap::new();
+        let bytes = [1_u8, 2, 3, 4];
+        tensors.insert(
+            "w".to_owned(),
+            safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![bytes.len()], &bytes)
+                .unwrap(),
+        );
+        std::fs::write(dir.path().join("config.json"), r#"{"architectures":["M"]}"#).unwrap();
+        safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors"))
+            .unwrap();
+
+        let key = super::CheckpointCacheKey::of(dir.path(), None, None);
+        let scope = crate::process::control::host::SlotContext::default().with_checkpoint_scope();
+        {
+            let _entered = scope.enter();
+            let first = open_checkpoint(dir.path(), None, None).unwrap();
+            let second = open_checkpoint(dir.path(), None, None).unwrap();
+            assert_eq!(first.fingerprint(), second.fingerprint());
+            drop(first);
+            drop(second);
+            // Still retained by the active epoch scope while the epoch lives.
+            assert!(super::checkpoint_registry().contains_live(&key));
+        }
+        // Dropping the epoch's `SlotContext` drops its retained checkpoint handles, allowing the
+        // weak registry entry to reclaim its mmaps and file descriptors automatically.
+        drop(scope);
+        assert!(!super::checkpoint_registry().contains_live(&key));
     }
 
     #[test]

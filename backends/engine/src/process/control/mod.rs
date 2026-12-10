@@ -518,7 +518,7 @@ impl MainProcess {
         };
         ctx.cancel = Some(Arc::clone(&cancel));
         let (work_threads, query_threads) =
-            pool_thread_counts(launch.engine_config.worker.host_threads);
+            pool_thread_counts(&launch.engine_config.worker, launch.devices.len());
         let jobs = JobQueue::with_context(ctx, work_threads, query_threads)?;
 
         let report_period = launch.engine_config.worker.report_period;
@@ -747,6 +747,7 @@ impl MainProcess {
                     streamed,
                     "a daemon front closed; the requests it still streams wait for a takeover"
                 );
+                self.requests.mark_front_closed(front, Instant::now());
                 self.links.close_front(front);
                 self.end_when_unserved();
             }

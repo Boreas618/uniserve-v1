@@ -2994,3 +2994,65 @@ fn published_layout_distinguishes_expert_parallel_and_expert_union_topologies() 
         dep8.layout
     );
 }
+
+#[test]
+fn child_gate_blocks_post_reap_kill_and_orderly_shutdown_reaps_cleanly() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    let spawn_state = |script: &str, piped_stdin: bool| {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(script)
+            .stdin(if piped_stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the test child in its own
+        // process group so `kill_group(-pid, ...)` cannot affect the test runner.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn test child");
+        let pid = child.id() as i32;
+        let (ipc, _peer) = UnixStream::pair().unwrap();
+        let (life, _life_peer) = UnixStream::pair().unwrap();
+        let gate = Arc::new(super::ChildGate::new(pid));
+        let state = super::ChildState {
+            child,
+            pid,
+            gate: Arc::clone(&gate),
+            ipc,
+            _lifeline: OwnedFd::from(life),
+            stderr: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+            section: None,
+            members: None,
+        };
+        (state, gate)
+    };
+
+    // 1. A child that exits cleanly finishes orderly_shutdown promptly and marks the gate reaped,
+    // after which `kill_if_alive` is a strict no-op (preventing PID-reuse kills).
+    let (mut quick, quick_gate) = spawn_state("exit 0", false);
+    quick.orderly_shutdown(Duration::from_secs(2));
+    assert!(*service::lock(&quick_gate.reaped));
+    assert!(super::child_exited_nowait(quick.pid));
+    quick_gate.kill_if_alive(None);
+
+    // 2. An unresponsive child blocked on an open stdin pipe that ignores SIGTERM is escalated and
+    // reaped once the timeout elapses, leaving the gate marked reaped and zero zombie behind.
+    let (mut stuck, stuck_gate) = spawn_state("trap '' TERM; exec cat", true);
+    stuck.orderly_shutdown(Duration::from_millis(50));
+    assert!(*service::lock(&stuck_gate.reaped));
+    assert!(super::child_exited_nowait(stuck.pid));
+    stuck_gate.kill_if_alive(None);
+}

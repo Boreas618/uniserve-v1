@@ -32,6 +32,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use proto::MappedMedia;
@@ -59,6 +60,10 @@ pub(in crate::process) struct ServingStreams {
     /// The engine's identity of each admitted or unconsumed-finished request, by
     /// `(front, front_local_id)`.
     pub(in crate::process) named: HashMap<(usize, RequestId), RequestId>,
+    /// Disconnected daemon fronts awaiting optional takeover replay of unconsumed `finished`
+    /// journals, stamped with the instant `FrontClosed` arrived so orphaned journals reclaim once
+    /// the typed takeover retention window (`worker.join_timeout`) elapses.
+    pub(in crate::process) closed_fronts: HashMap<usize, Instant>,
     /// Monotonic engine request id allocator shared with `HandleBytes` span ids.
     pub(in crate::process) next_request: Arc<AtomicU64>,
     /// Requests queued at the pause gate in arrival order.
@@ -76,6 +81,7 @@ impl ServingStreams {
             streams: HashMap::new(),
             finished: HashMap::new(),
             named: HashMap::new(),
+            closed_fronts: HashMap::new(),
             next_request: Arc::new(AtomicU64::new(1)),
             held: VecDeque::new(),
             paused: false,
@@ -98,6 +104,10 @@ impl ServingStreams {
     }
 
     /// Registers a newly admitted request stream and its `(front, local)` lookup entry.
+    ///
+    /// If the front reused `(front, local)` while an older completed journal for that local id
+    /// still lingered in `finished`, immediately reclaims that superseded journal so it cannot
+    /// become unreachable.
     pub(in crate::process) fn insert_admitted(
         &mut self,
         engine_id: RequestId,
@@ -107,7 +117,58 @@ impl ServingStreams {
     ) {
         self.streams
             .insert(engine_id, RequestStream::new(front, local, scheduler));
-        self.named.insert((front, local), engine_id);
+        if let Some(previous) = self.named.insert((front, local), engine_id)
+            && previous != engine_id
+        {
+            self.finished.remove(&previous);
+        }
+    }
+
+    /// Records that daemon front `front` closed at `now` so any unconsumed `finished` journals
+    /// remaining on that front are reclaimed once the takeover window expires.
+    pub(in crate::process) fn mark_front_closed(&mut self, front: usize, now: Instant) {
+        self.closed_fronts.entry(front).or_insert(now);
+    }
+
+    /// Reclaims unconsumed `finished` journals still bound to disconnected fronts whose
+    /// `FrontClosed` timestamp has aged past `retention`, along with their `(front, local)`
+    /// lookup entries.
+    pub(in crate::process) fn reap_closed_front_finished(
+        &mut self,
+        now: Instant,
+        retention: Duration,
+    ) {
+        if self.closed_fronts.is_empty() {
+            return;
+        }
+        let expired: Vec<usize> = self
+            .closed_fronts
+            .iter()
+            .filter_map(|(&front, &closed_at)| {
+                (now.saturating_duration_since(closed_at) >= retention).then_some(front)
+            })
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for front in expired {
+            let mut drop_ids = Vec::new();
+            for (&id, stream) in &self.finished {
+                if stream.front() == front {
+                    drop_ids.push((id, stream.local()));
+                }
+            }
+            for (id, local) in drop_ids {
+                self.finished.remove(&id);
+                if self.named.get(&(front, local)) == Some(&id) {
+                    self.named.remove(&(front, local));
+                }
+            }
+            let has_active = self.streams.values().any(|s| s.front() == front);
+            if !has_active {
+                self.closed_fronts.remove(&front);
+            }
+        }
     }
 
     /// Moves a completed stream out of `streams` into `finished` until the consumer acknowledges
@@ -158,6 +219,7 @@ impl ServingStreams {
             .map(|(front, request, _)| (RequestId(request.id), front));
         self.named.clear();
         self.finished.clear();
+        self.closed_fronts.clear();
         let streams = std::mem::take(&mut self.streams)
             .into_values()
             .map(|stream| (stream.local(), stream.front()));
@@ -594,7 +656,11 @@ impl MainProcess {
                 Ok(replay) => {
                     let (previous, scheduler, taken) = stream.rebind(front, local, from);
                     self.requests.named.remove(&previous);
-                    self.requests.named.insert((front, local), id);
+                    if let Some(displaced) = self.requests.named.insert((front, local), id)
+                        && displaced != id
+                    {
+                        self.requests.finished.remove(&displaced);
+                    }
                     for unit in replay {
                         self.write_unit(front, local, unit);
                     }
@@ -623,8 +689,10 @@ impl MainProcess {
                     }
                     if stream.is_fully_consumed() {
                         self.requests.finished.remove(&id);
-                    } else {
-                        self.requests.named.insert((front, local), id);
+                    } else if let Some(displaced) = self.requests.named.insert((front, local), id)
+                        && displaced != id
+                    {
+                        self.requests.finished.remove(&displaced);
                     }
                     let replayed: usize = replay.iter().map(Vec::len).sum();
                     for unit in replay {
@@ -1326,5 +1394,66 @@ mod tests {
         main.input(consumed(1, SUCCESSOR, 3));
         assert!(!main.requests.finished.contains_key(&ENGINE));
         assert!(!main.requests.named.contains_key(&(1, SUCCESSOR)));
+    }
+
+    #[test]
+    fn local_id_reuse_and_expired_closed_front_reclaim_finished_journals() {
+        let (engine_front, _daemon_front) = UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
+        let (mut main, _mailbox, _outputs) = serving(engine_front, engine_process);
+
+        // 1. A finished stream whose terminal event was never acknowledged is reclaimed immediately
+        // when the front reuses the same local request ID for a new admitted stream.
+        let first = RequestId(10);
+        let second = RequestId(11);
+        main.requests.insert_admitted(first, 0, PREDECESSOR, 0);
+        main.events(vec![(
+            first,
+            Event::Finished {
+                reason: FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: 2,
+                completion_tokens: 1,
+            },
+        )]);
+        assert!(main.requests.finished.contains_key(&first));
+        main.requests.insert_admitted(second, 0, PREDECESSOR, 0);
+        assert!(
+            !main.requests.finished.contains_key(&first),
+            "reusing (front, local) must reclaim the superseded unconsumed finished journal"
+        );
+        assert_eq!(main.requests.named.get(&(0, PREDECESSOR)), Some(&second));
+
+        // 2. When a front disconnects without a takeover, unconsumed finished journals survive
+        // inside the takeover retention window and are reclaimed once the window expires.
+        main.events(vec![(
+            second,
+            Event::Finished {
+                reason: FinishReason::Stop,
+                stop_reason: None,
+                prompt_tokens: 2,
+                completion_tokens: 1,
+            },
+        )]);
+        assert!(main.requests.finished.contains_key(&second));
+        main.input(Input::FrontClosed(0));
+        let closed_at = main.requests.closed_fronts[&0];
+        let retention = Duration::from_secs(10);
+
+        main.requests
+            .reap_closed_front_finished(closed_at + Duration::from_secs(5), retention);
+        assert!(
+            main.requests.finished.contains_key(&second),
+            "finished journal must remain available while takeover window is still open"
+        );
+
+        main.requests
+            .reap_closed_front_finished(closed_at + retention, retention);
+        assert!(
+            !main.requests.finished.contains_key(&second),
+            "expired closed front must reclaim unconsumed finished journals"
+        );
+        assert!(!main.requests.named.contains_key(&(0, PREDECESSOR)));
+        assert!(!main.requests.closed_fronts.contains_key(&0));
     }
 }
