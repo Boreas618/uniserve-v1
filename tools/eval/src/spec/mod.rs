@@ -391,6 +391,14 @@ pub struct Server {
     pub replicas: Vec<Server>,
     pub ready_path: Option<String>,
     pub ready_fd: bool,
+    /// Seconds to wait after SIGTERM before escalating to SIGKILL when stopping the server.
+    pub stop_grace_s: f64,
+    /// Seconds to wait for one TCP connect attempt when probing a non-`ready_fd` server.
+    pub ready_connect_timeout_s: f64,
+    /// Seconds to wait for an HTTP `ready_path` probe response.
+    pub ready_probe_timeout_s: f64,
+    /// Retry interval in seconds between TCP/HTTP readiness probes for non-`ready_fd` servers.
+    pub ready_retry_interval_s: f64,
 }
 
 impl Server {
@@ -475,6 +483,14 @@ pub struct Load {
     /// it holds at rest can be read before and after the measured load; the
     /// timeline records each interval as `quiet`.
     pub quiet_s: f64,
+    /// Idle timeout in seconds for the HTTP client connection pool (`0` disables idle pooling).
+    pub pool_idle_timeout_s: f64,
+    /// Timeout in seconds for fetching the server's `GET /version` metadata.
+    pub version_timeout_s: f64,
+    /// GPU telemetry sampling interval in seconds during the measured load.
+    pub gpu_interval_s: f64,
+    /// Retry interval in seconds before reopening a broken admin event subscription.
+    pub event_retry_s: f64,
     /// A timeline load whose traffic shifts: the mixes in turn, repeated until
     /// the load stops issuing. Empty: every row at `request_rate` throughout.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -507,6 +523,10 @@ impl Default for Load {
             settle_s: 0.0,
             failure_delay_s: 1.0,
             quiet_s: 0.0,
+            pool_idle_timeout_s: 2.0,
+            version_timeout_s: 15.0,
+            gpu_interval_s: 0.5,
+            event_retry_s: 1.0,
             mix: Vec::new(),
         }
     }
@@ -564,6 +584,22 @@ impl Load {
         ensure!(
             self.quiet_s == 0.0 || self.duration_s.is_some(),
             "quiet_s applies only with duration_s"
+        );
+        ensure!(
+            self.pool_idle_timeout_s.is_finite() && self.pool_idle_timeout_s >= 0.0,
+            "pool_idle_timeout_s must be finite and non-negative"
+        );
+        ensure!(
+            self.version_timeout_s.is_finite() && self.version_timeout_s > 0.0,
+            "version_timeout_s must be finite and positive"
+        );
+        ensure!(
+            self.gpu_interval_s.is_finite() && self.gpu_interval_s > 0.0,
+            "gpu_interval_s must be finite and positive"
+        );
+        ensure!(
+            self.event_retry_s.is_finite() && self.event_retry_s > 0.0,
+            "event_retry_s must be finite and positive"
         );
         if !self.mix.is_empty() {
             ensure!(
@@ -1130,7 +1166,13 @@ pub struct Video {
     pub audio_flow_shift: Option<f64>,
     pub prompt_tokens: usize,
     pub backend: VideoBackend,
+    /// Default native task name for non-HLSE backends when a dataset row does not set `task`.
+    pub native_task: Option<String>,
     pub poll_interval_s: f64,
+    /// Timeout in seconds for probing a generated video file with `ffprobe`/`ffmpeg`.
+    pub probe_timeout_s: f64,
+    /// Chunk size in bytes read per step when decoding generated video frames.
+    pub decode_chunk_bytes: usize,
     pub media_dir: Option<String>,
     pub reference_root: Option<String>,
     pub parallel_decoding: bool,
@@ -1152,7 +1194,10 @@ impl Default for Video {
             audio_flow_shift: None,
             prompt_tokens: 1000,
             backend: VideoBackend::Hlse,
+            native_task: None,
             poll_interval_s: 0.1,
+            probe_timeout_s: 60.0,
+            decode_chunk_bytes: 32 * 1024 * 1024,
             media_dir: None,
             reference_root: None,
             parallel_decoding: false,
@@ -1181,6 +1226,18 @@ impl Video {
         ensure!(
             self.poll_interval_s.is_finite() && self.poll_interval_s > 0.0,
             "poll_interval_s must be finite and positive"
+        );
+        ensure!(
+            self.probe_timeout_s.is_finite() && self.probe_timeout_s > 0.0,
+            "video probe_timeout_s must be finite and positive"
+        );
+        ensure!(
+            self.decode_chunk_bytes >= 1,
+            "video decode_chunk_bytes must be positive"
+        );
+        ensure!(
+            self.native_task.as_deref() != Some(""),
+            "video native_task must be a non-empty string"
         );
         // Only FastVideo's request counts steps by the checkpoint's kind.
         ensure!(
@@ -1460,5 +1517,32 @@ impl Launch {
             "environment_withheld": withheld,
             "environment_inherited": inherited,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_validates_configurable_pool_version_and_gpu_timeouts() {
+        let mut load = Load::default();
+        assert!(load.check().is_ok());
+
+        load.pool_idle_timeout_s = 0.0;
+        load.version_timeout_s = 3.5;
+        load.gpu_interval_s = 0.25;
+        assert!(load.check().is_ok());
+
+        load.pool_idle_timeout_s = -1.0;
+        assert!(load.check().is_err());
+
+        load.pool_idle_timeout_s = 2.0;
+        load.version_timeout_s = 0.0;
+        assert!(load.check().is_err());
+
+        load.version_timeout_s = 15.0;
+        load.gpu_interval_s = f64::NAN;
+        assert!(load.check().is_err());
     }
 }

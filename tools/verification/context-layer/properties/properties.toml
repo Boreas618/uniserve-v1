@@ -208,8 +208,8 @@ violated_by = ["ShortReleasesUnplaced", "WithdrawReleasesUnplaced", "CommitRelea
 status = "checked"
 configurations = ["MC_Mtp", "MC_MtpLong"]
 not_proved = """Checked by TLC in complete searches of MC_Mtp (the configuration with a drafter's `ahead` and \
-two steps in flight, log.md entries 26 and 28) and MC_MtpLong (a record long enough that a commit lands \
-before the pool answers the reservation behind it or the request ends first, log.md entry 29), and in Verus for the shipped partitions (`trim_request`'s \
+two steps in flight) and MC_MtpLong (a record long enough that a commit lands \
+before the pool answers the reservation behind it or the request ends first), and in Verus for the shipped partitions (`trim_request`'s \
 and `split_emptied`'s ensures, which `land` and `discard` use); not part of IndInv, so TLAPS does not prove it."""
 verus = "core/src/contexts/ops_reserve.rs::trim_request"
 
@@ -223,8 +223,7 @@ violated_by = ["SnapshotsHeld"]
 status = "checked"
 configurations = ["MC_Snapshots", "MC_Hybrid", "MC_Handoff", "MC_Groups", "MC_Mtp", "MC_Tenants", "MC_Replace", "MC_GroupFault", "MC_Tier", "MC_Disagg", "MC_NoWrite"]
 not_proved = """Checked by TLC in the complete searches of the configurations with an overwritten context (MC_Snapshots \
-the one whose requests commit two block boundaries), and at \
-run time by the Rust-side harness (`rust_hazards.py`); Verus proves the commit's cell rule it rests on \
+the one whose requests commit two block boundaries); Verus proves the commit's cell rule it rests on \
 (`commit_cell`: a context that takes a snapshot holds it alone); not part of IndInv, so TLAPS does not \
 prove it."""
 verus = "core/src/contexts/spec.rs::commit_cell"

@@ -1,17 +1,10 @@
 """An installation serves the README's chat quickstart without the checkout.
 
-``tools/release/install_check.sh`` installs the source release of the
-checkout's ``HEAD`` (its ``git archive``) into a fresh environment as the
-README installs it, removes the unpacked source, and checks the installation
-on the host's CPU: its executables run, ``hlse sysroot`` names the
-sysroot installed beside the executable (``docs/configuration.md``,
-Sysroot), and the README's video quickstart package resolves to the
-sysroot's packages. CI runs it. This module serves from the installation it
-leaves: the README's chat quickstart package answers a chat completion on a
-GPU, its daemon reading the built-in packages from the installed sysroot,
-and its engine building their module and compiling its kernels in the
-sysroot's compile environment. An executable that read the checkout it was
-built from fails here, since that source was removed.
+This test unpacks the source release of the checkout's ``HEAD`` (its
+``git archive``) into a fresh environment as the README installs it, removes
+the unpacked source, and serves the README's chat quickstart package on a GPU.
+An executable that read the checkout it was built from fails here, since that
+source was removed.
 
 The installation builds the executables in release mode, in the caller's
 ``CARGO_TARGET_DIR`` when it names one, and its compile environment is
@@ -41,22 +34,41 @@ pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.slow]
 
 @pytest.fixture(scope="module")
 def prefix(repository: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """The installation of the checkout's ``HEAD`` that the release check
-    makes and checks, with the registry crates its sysroot's packages build
-    with in Cargo's cache, as the README installs it. The check builds with
-    the run's environment (its ``CARGO_TARGET_DIR`` and job bounds).
+    """Install the checkout's ``HEAD`` source archive into a fresh virtual
+    environment, remove the unpacked source, and prefetch sysroot crates.
     """  # noqa: D205
     work = tmp_path_factory.mktemp("installation")
+    source = work / "source"
+    source.mkdir()
+    archive = subprocess.run(
+        ["git", "-C", str(repository), "archive", "--format=tar", "HEAD"],
+        check=True,
+        capture_output=True,
+    )
     subprocess.run(
-        [
-            str(repository / "tools/release/install_check.sh"),
-            "HEAD",
-            str(work),
-        ],
-        env={**os.environ, "PYTHON": sys.executable},
+        ["tar", "-xf", "-", "-C", str(source)],
+        input=archive.stdout,
         check=True,
     )
     installed = work / "env"
+    subprocess.run(
+        ["uv", "venv", "--python", sys.executable, str(installed)],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            str(installed / "bin" / "python"),
+            "--no-build-isolation",
+            str(source),
+        ],
+        env=dict(os.environ),
+        check=True,
+    )
+    shutil.rmtree(source)
     sysroot = subprocess.run(
         [str(installed / "bin" / "hlse"), "sysroot"],
         env=environment(),

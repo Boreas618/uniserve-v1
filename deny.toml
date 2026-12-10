@@ -11,15 +11,16 @@
 [graph]
 exclude-dev = true
 
-# The dependency rule of the base's layers (`[workspace.metadata.rules]` of `Cargo.toml`).
+# The dependency rules of the base's layers (`[workspace.metadata.rules]` of `Cargo.toml`).
 #
 # `platform` (the device boundary: CUDA, NCCL, NVML, CUPTI) and `wasmtime` (the runtime of a
 # package's module) may be direct dependencies of backend crates only, the native code that
-# carries out the core's outputs. Every other crate, the core, the SDK's contracts, the daemon's
-# control path and every package included, reaches neither; a crate that depends on a backend
-# crate reaches them only through it. The wrappers below are exactly the crates that depend on
-# each today, which `just rules` checks: a backend, a test harness, or a crate the rule's pending
-# list of `Cargo.toml` names (`[[workspace.metadata.rules.pending.wrappers]]`).
+# carries out the core's outputs. Layer-2 runtime crates (`daemon`, `engine`, `storage-server`,
+# `registry`, `media`), numerical crates (`tensor`, `ops`, `weights`), protocol clients (`hf-hub`,
+# `reqwest`, `axum`, `datafusion`, `arrow`, `zeromq`), and CLI/tool/test crates are likewise
+# restricted to their authorized wrappers so `cargo deny --all-features check bans` enforces
+# workspace crate layering directly. The `tests/ownership` suite (`just rules`) checks that the
+# grants below match the workspace's actual dependents with no stale entries.
 [bans]
 # Several releases of one crate come from the crates.io graph (Windows bindings, hash tables,
 # `syn`); each is reported, and none fails the check.
@@ -34,6 +35,28 @@ deny = [
   { crate = "platform", wrappers = ["engine", "ops", "storage-server", "testkit"] },
   # `registry` is the only runtime of modules; `testkit` instantiates modules in tests.
   { crate = "wasmtime", wrappers = ["registry", "testkit"] },
+
+  # Layer-2 runtime and backend isolation: no upward or cross-layer edges.
+  { crate = "daemon", wrappers = ["hlse-cli"] },
+  { crate = "engine", wrappers = ["hlse-cli", "testkit"] },
+  { crate = "storage-server", wrappers = ["daemon", "engine", "hlse-cli", "testkit"] },
+  { crate = "registry", wrappers = ["engine", "testkit"] },
+  { crate = "download", wrappers = ["eval"] },
+  { crate = "tensor", wrappers = ["engine", "nn-testing", "ops", "weights"] },
+  { crate = "ops", wrappers = ["engine", "nn-testing", "testkit", "weights"] },
+  { crate = "weights", wrappers = ["engine", "nn-testing"] },
+  { crate = "media", wrappers = ["engine", "eval", "testkit"] },
+
+  # External protocol and data-plane client crates stay out of `daemon` and packages.
+  { crate = "hf-hub", wrappers = ["eval", "nn-testing"] },
+  { crate = "reqwest", wrappers = ["download", "eval", "hf-hub", "profile"] },
+  { crate = "axum", wrappers = [] },
+  { crate = "datafusion", wrappers = [] },
+  { crate = "arrow", wrappers = [] },
+  { crate = "zeromq", wrappers = [] },
+
+  # Test support crate only used by `testkit` (never shipped by served crates).
+  { crate = "nn-testing", wrappers = ["testkit"] },
 ]
 
 # The licenses of the Apache-2.0 base: the `hlse` and `hlse-download` executables, the
@@ -67,7 +90,7 @@ allow = [
 ]
 confidence-threshold = 0.93
 # A license the current graph does not use stays allowed without a warning: the list is the
-# policy, not an inventory (`tools/release/licenses.py` writes the inventory).
+# policy, not an inventory.
 unused-allowed-license = "allow"
 
 # `onig_sys` builds the Oniguruma C library it bundles, which is licensed apart from the crate's

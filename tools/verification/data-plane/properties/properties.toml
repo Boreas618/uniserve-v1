@@ -117,7 +117,7 @@ statement = """Under weak fairness of each request's own steps, of the moves' en
 eviction, a routed request ends and its prefill's pages are released, whatever the directory \
 states. Room for a request's pages across replicas comes from the model's own steps: the decode \
 reserves only once the prefill has computed, all its pages at once or none, and the prefill holds \
-its pages under the lend's lease (log.md entries 22, 23 and 25); within one replica's region the \
+its pages under the lend's lease; within one replica's region the \
 scheduler's admission gives it (KvScheduler S6)."""
 formulas = ["Finality", "Released"]
 assumptions = ["E1", "M1", "S6"]
@@ -128,8 +128,7 @@ not_proved = """Checked with no symmetry, which liveness checking does not admit
 configurations MC_Handoff, MC_Reshard, MC_Hybrid and MC_Stale on their own constants under FairSpec \
 (tlc.sh with LIVE), and for MC_Reuse and MC_Switch, which without their symmetry of up to 72 \
 permutations would have billions and tens of billions of states, in a configuration of the features \
-of each (MC_FinalityReuse, MC_FinalitySwitch); room across replicas in MC_FinalityRoom (log.md \
-entries 21, 25, 26 and 33). Not proved: a proof ranks each request's progress through every other \
+of each (MC_FinalityReuse, MC_FinalitySwitch); room across replicas in MC_FinalityRoom. Not proved: a proof ranks each request's progress through every other \
 request's and the environment's steps by ENABLED over the whole model, which TLAPS's support for \
 ENABLED does not reach at KvPlane's size."""
 

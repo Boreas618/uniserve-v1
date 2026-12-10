@@ -4,9 +4,7 @@
 # KvCore.tla that state it, the rules and assumptions it rests on, a behaviour
 # that violates it, and its status: proposed, approved, validated, checked
 # (model checking on stated bounds), proved, or for a liveness property tested.
-# `file` is the module that holds the property's formulas. Each entry and its
-# file are pinned by hash in pins.sha256: pins.py check fails when a pinned
-# entry or file differs, and a property is added by a new entry and a new file.
+# `file` is the module that holds the property's formulas.
 
 [[property]]
 id = "P1"

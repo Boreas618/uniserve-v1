@@ -72,8 +72,8 @@
 (*   another, commit, roll back and cross the trial's thresholds; stop an  *)
 (*   engine that serves no more and retain closed epochs' weights.         *)
 (*                                                                         *)
-(* Each hazard switches one guard off by name (`Hazards`); the            *)
-(* configuration that shows which property it breaks is in `log.md`.      *)
+(* Each hazard switches one guard off by name (`Hazards`); `model.toml`   *)
+(* maps each hazard to the configuration and property it violates.         *)
 (***************************************************************************)
 EXTENDS Updater
 

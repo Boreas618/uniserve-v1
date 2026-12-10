@@ -575,9 +575,14 @@ impl Task {
 
     /// Decodes and classifies a video response, outside the load window.
     pub fn inspect_output(&self, record: &mut Record) {
-        record.inspect_video_body(crate::media::inspect_video, |error| {
-            (error.classifier, error.message)
-        });
+        let probe_timeout = std::time::Duration::from_secs_f64(self.point.video.probe_timeout_s);
+        let decode_chunk_bytes = self.point.video.decode_chunk_bytes;
+        record.inspect_video_body(
+            |data, declared| {
+                crate::media::inspect_video(data, declared, probe_timeout, decode_chunk_bytes)
+            },
+            |error| (error.classifier, error.message),
+        );
         let validation = self.video_checks(&[&*record]);
         record.apply_video_validation(validation);
     }

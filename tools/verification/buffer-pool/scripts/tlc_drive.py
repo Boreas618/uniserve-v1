@@ -22,7 +22,7 @@ every settled step/burst asserts:
   4. `pool.check().is_ok()`.
 
 Usage:
-    tlc_drive.py [CFG ...] [--num N] [--depth D] [--seed S] [--deps-dir DIR]
+    tlc_drive.py [CFG ...] [--num N] [--depth D] [--seed S]
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ PROPERTIES_DIR = HERE.parent / "properties"
 PROOF_DIR = HERE.parent / "proof"
 
 sys.path.insert(0, str(VERIF_ROOT))
-import hazards_lib as shared_hazards  # noqa: E402
+import cargo_driver  # noqa: E402
 import tlc_sim  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -553,37 +553,22 @@ EXTRA_CONFIGS: dict[str, tuple[str, int, int]] = {
 def compile_extra_driver(
     driver_rs: str,
     tag: str,
-    deps_tuple: tuple[Path, Path, Path, Path],
     tmp_path: Path,
 ) -> Path:
-    """Compile a standalone Rust replay driver against shipped `hlse_core::buffer_pool`."""
+    """Compile a standalone Rust replay driver against shipped `hlse-core` via Cargo."""
     sub = tmp_path / f"extra-{tag}"
     sub.mkdir(parents=True, exist_ok=True)
-    src_dir = sub / "src"
-    shared_hazards.copy_core_subset(("buffer_pool",), src_dir, driver_rs)
-    core_rlib = sub / "libhlse_core.rlib"
-    res_lib = shared_hazards.compile_core_rlib(
-        src_dir, core_rlib, deps_tuple, verification=True
-    )
-    if res_lib.returncode != 0:
-        raise RuntimeError(f"failed to compile hlse_core for {tag}:\n{res_lib.stderr}")
-    drv_rs = sub / "driver.rs"
-    drv_rs.write_text(driver_rs)
-    drv_bin = sub / "driver"
-    res_bin = shared_hazards.compile_core_bin(drv_rs, drv_bin, core_rlib, deps_tuple)
-    if res_bin.returncode != 0:
-        raise RuntimeError(f"failed to compile {tag} driver:\n{res_bin.stderr}")
-    return drv_bin
+    bin_name = f"buffer_pool_{tag.lower()}"
+    return cargo_driver.build_driver(bin_name, driver_rs, sub, verification=True)
 
 
 def run_extra_config(
     cfg: str,
-    deps_tuple: tuple[Path, Path, Path, Path],
     tmp_path: Path,
     seed: int,
 ) -> int:
     driver_rs, num, depth = EXTRA_CONFIGS[cfg]
-    drv_bin = compile_extra_driver(driver_rs, cfg, deps_tuple, tmp_path)
+    drv_bin = compile_extra_driver(driver_rs, cfg, tmp_path)
     traces = tlc_sim.simulate(HERE.parent, cfg, num=num, depth=depth, seed=seed)
     sim_json = tmp_path / f"{cfg}.json"
     sim_json.write_text(json.dumps({"config": cfg, "traces": traces}))
@@ -596,27 +581,11 @@ def run_extra_config(
     return 0
 
 
-def compile_driver(
-    deps_tuple: tuple[Path, Path, Path, Path],
-    tmp_path: Path,
-) -> Path:
-    """Compile minimal `hlse_core` (`--cfg feature="verification"`, NO `serde`) + driver binary."""
-    src_dir = tmp_path / "src"
-    shared_hazards.copy_core_subset(("buffer_pool",), src_dir, BUFFER_POOL_DRIVER_RS)
-    core_rlib = tmp_path / "libhlse_core.rlib"
-    res_lib = shared_hazards.compile_core_rlib(
-        src_dir, core_rlib, deps_tuple, verification=True
+def compile_driver(tmp_path: Path) -> Path:
+    """Compile `hlse-core` (`verification` feature, no `serde`) + driver binary via Cargo."""
+    return cargo_driver.build_driver(
+        "driver_buffer_pool", BUFFER_POOL_DRIVER_RS, tmp_path, verification=True
     )
-    if res_lib.returncode != 0:
-        raise RuntimeError(f"failed to compile hlse_core for buffer-pool:\n{res_lib.stderr}")
-
-    drv_rs = tmp_path / "driver.rs"
-    drv_rs.write_text(BUFFER_POOL_DRIVER_RS)
-    drv_bin = tmp_path / "driver"
-    res_bin = shared_hazards.compile_core_bin(drv_rs, drv_bin, core_rlib, deps_tuple)
-    if res_bin.returncode != 0:
-        raise RuntimeError(f"failed to compile buffer-pool driver:\n{res_bin.stderr}")
-    return drv_bin
 
 
 def main() -> int:
@@ -632,7 +601,6 @@ def main() -> int:
     ap.add_argument("--num", type=int, default=20, help="TLC traces per config (default: 20).")
     ap.add_argument("--depth", type=int, default=30, help="Max steps per trace (default: 30).")
     ap.add_argument("--seed", type=int, default=12345, help="Base TLC RNG seed.")
-    ap.add_argument("--deps-dir", type=Path, default=None, help="Cached Verus deps directory.")
     args = ap.parse_args()
     all_valid = list(ALL_CONFIGS) + list(EXTRA_CONFIGS)
     selected = args.configs or all_valid
@@ -640,7 +608,6 @@ def main() -> int:
         if cfg not in CONFIG_META and cfg not in EXTRA_CONFIGS:
             ap.error(f"unknown config {cfg!r}; choose from {', '.join(all_valid)}")
 
-    deps_tuple = shared_hazards.find_compatible_verus_deps(args.deps_dir)
     kv_selected = [c for c in selected if c in CONFIG_META]
     extra_selected = [c for c in selected if c in EXTRA_CONFIGS]
 
@@ -650,7 +617,7 @@ def main() -> int:
         if kv_selected:
             # Compile the Rust driver in parallel with TLC simulations across all selected KvCore configs.
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(9, len(kv_selected) + 1)) as ex:
-                compile_fut = ex.submit(compile_driver, deps_tuple, tmp_path)
+                compile_fut = ex.submit(compile_driver, tmp_path)
                 sim_futs = {
                     cfg: ex.submit(simulate_config, cfg, args.num, args.depth, args.seed + idx)
                     for idx, cfg in enumerate(kv_selected)
@@ -669,7 +636,7 @@ def main() -> int:
                         print(f"FAIL  tlc->rust buffer-pool {cfg}:\n{res.stderr}", file=sys.stderr)
                         rc = 1
         for idx, cfg in enumerate(extra_selected):
-            if run_extra_config(cfg, deps_tuple, tmp_path, args.seed + 100 + idx) != 0:
+            if run_extra_config(cfg, tmp_path, args.seed + 100 + idx) != 0:
                 rc = 1
         return rc
 

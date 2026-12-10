@@ -171,7 +171,7 @@ Two checkers report in these rows. `device_model` is the device ledger, which ru
 ```bash
 hlse serve ./qwen3 --ready-fd 3 3>ready.jsonl
 admin=$(jq -r 'select(.state == "serving") | .endpoints.admin | ltrimstr("unix:")' ready.jsonl)
-python3 -I tools/verification/device/scripts/live_gate.py --admin "$admin" --revision 12
+hlse live-gate --admin "$admin" --revision 12
 ```
 
 `--revision` is the revision the update wrote ([Packages](#packages)): a replica that still serves an earlier one makes the verdict inconclusive. `--checker NAME` (repeatable, default `device_model` and `permission_map`) names the checkers every serving replica must have reported; any other checker a replica reported is judged as well. The command prints the rules it checked, then one line per serving replica and checker with the operations checked and refused, and exits with one of three statuses:

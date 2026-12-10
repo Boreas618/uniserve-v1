@@ -1,0 +1,65 @@
+[tlc]
+live_module = "ConnectionsLiveness"
+live_properties = ["C3_Survival", "C1_Delivered", "C2_WrittenOrClosed", "C3_ExecFinishes", "C3_EngineRecovers"]
+
+[proof]
+modules = ["ConnectionsProof", "ConnectionsStep"]
+
+[verus]
+log_name = "verus-connections.log"
+only_modules = ["connections"]
+modules = [
+  "connections::actions", "connections::handlers", "connections::handoff",
+  "connections::observers", "connections::ranges", "connections::safety",
+  "connections::sorted",
+]
+
+[suite]
+default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "trace", "bidirectional"]
+
+[suite.parts.design]
+configs = ["MC_Stream", "MC_Recovery", "MC_MultiRecovery"]
+
+[suite.parts.hazards]
+only_expected = true
+hazards = [
+  { module = "MC_Stream", hazards = "SkipReadByte", expected = "C1_InboundOrder" },
+  { module = "MC_Stream", hazards = "DuplicateConsume", expected = "C1_InboundOrder" },
+  { module = "MC_Stream", hazards = "SkipWriteByte", expected = "C2_OutboundOrder" },
+  { module = "MC_Stream", hazards = "DuplicateWrite", expected = "C2_OutboundOrder" },
+  { module = "MC_Stream", hazards = "SilentWriteDrop", expected = "C2_OutboundOrder" },
+  { module = "MC_Recovery", hazards = "DropConnOnExec", expected = "C3_Survival" },
+  { module = "MC_Recovery", hazards = "DropBufOnExec", expected = "C3_Survival|C1_InboundOrder" },
+  { module = "MC_Recovery", hazards = "ResetTxOffOnExec", expected = "C3_Survival|C2_OutboundOrder" },
+  { module = "MC_Recovery", hazards = "DropBufOnLoss", expected = "C3_Survival|C1_InboundOrder" },
+  { module = "MC_Recovery", hazards = "ResetRxOffOnLoss", expected = "C3_Survival|C1_InboundOrder" },
+  { module = "MC_Recovery", hazards = "StaleAcceptCommit", expected = "C1_InboundOrder" },
+  { module = "MC_Recovery", hazards = "ExecWhileDialing", expected = "C4_HandoverHoldsTaken" },
+  { module = "MC_Recovery", hazards = "ExecWhileAcceptInFlight", expected = "C4_HandoverHoldsTaken" },
+  { module = "MC_Stream", hazards = "ResendPeeked", expected = "C5_PeekedPrefix" },
+  { module = "MC_Stream", hazards = "EmptyPeek", expected = "C5_NewBytes" },
+  { module = "MC_Stream", hazards = "KeepPeekOffOnCommit", expected = "C5_PeekedPrefix" },
+  { module = "MC_Recovery", hazards = "KeepPeekOffOnLoss", expected = "C5_PeekedPrefix" },
+]
+
+[suite.parts.witnesses]
+witnesses = [
+  { module = "MC_Stream", names = ["NoAccepted", "NoConnected", "NoDialFailed", "NoRead", "NoNeedMore", "NoSegment", "NoDelivered", "NoResponded", "NoWritten", "NoWriteErrorClosed", "NoClosed"] },
+  { module = "MC_Recovery", names = ["NoExecDone", "NoEngineRestarted", "NoDeliveredAfterRecovery", "NoWrittenAfterRecovery"] },
+]
+
+[suite.parts.liveness]
+configs = [
+  { module = "MC_LivenessStream", live = false },
+  { module = "MC_Recovery", live = true },
+  { module = "MC_MultiRecovery", live = true },
+]
+
+[suite.parts.verus]
+checks = [{ kind = "verus", label = "Verus core/src/connections.rs" }]
+
+[suite.parts.trace]
+checks = [{ kind = "cmd", label = "rust->tlc connections", argv = ["{PYTHON}", "./trace.py", "--export"] }]
+
+[suite.parts.bidirectional]
+checks = [{ kind = "cmd", label = "tlc->rust connections", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]

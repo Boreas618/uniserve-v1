@@ -4,13 +4,13 @@
 
 Generates genuine TLA+ behaviours from `Connections.tla` via `tlc_sim.simulate`
 on `MC_Stream`, `MC_Recovery`, and `MC_MultiRecovery`, compiles a Rust driver
-directly against the shipped Verus-verified `core/src/connections.rs`,
-drives `Connections` through `Machine::take` and `drain(&mut m)` for every TLA+
+against the shipped Verus-verified `hlse-core` crate via Cargo, drives
+`Connections` through `Machine::take` and `drain(&mut m)` for every TLA+
 action, and asserts item-for-item identical `Vec<Output>`, full post-state
 agreement, and `m.invariants_hold()` at every step.
 
 Usage:
-    tlc_drive.py [--seed S] [--deps-dir DIR]
+    tlc_drive.py [--seed S]
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ sys.path = [str(VERIF_DIR)] + [
     p for p in sys.path if Path(p or ".").resolve() != HERE
 ]
 
-import hazards_lib as shared_rust_hazards  # noqa: E402
 import tlc_drive as shared_tlc_drive  # noqa: E402
 
 CONNECTIONS_DRIVER_RS = (HERE / "driver.rs").read_text()
@@ -38,7 +37,6 @@ CONNECTIONS_REPLAY = shared_tlc_drive.ReplaySpec(
         ("MC_Recovery", 30, 40),
         ("MC_MultiRecovery", 30, 40),
     ),
-    roots=("connections",),
     driver_rs=CONNECTIONS_DRIVER_RS,
 )
 
@@ -48,13 +46,9 @@ def main() -> int:
         description="Drive shipped Rust Connections machine from TLC behaviours."
     )
     ap.add_argument("--seed", type=int, default=12345)
-    ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps_tuple = shared_rust_hazards.find_compatible_verus_deps(args.deps_dir)
-    return shared_tlc_drive.run_replay_model(
-        CONNECTIONS_REPLAY, deps_tuple, args.seed
-    )
+    return shared_tlc_drive.run_replay_model(CONNECTIONS_REPLAY, args.seed)
 
 
 if __name__ == "__main__":

@@ -169,7 +169,7 @@ def _default_failure_detail(
 def check_trace_file(
     path: Path,
     work_root: Path,
-    tlc: str,
+    tlc_cmd: Sequence[str],
     *,
     machine: str,
     build_run: Callable[
@@ -213,7 +213,7 @@ def check_trace_file(
         TLC_HEAP=os.environ.get("TLC_HEAP", default_heap),
     )
     proc = subprocess.run(
-        [tlc, "TraceRun"], env=env, capture_output=True, text=True
+        [*tlc_cmd, "TraceRun"], env=env, capture_output=True, text=True
     )
     log_path = work / "TraceRun.log"
     log_text = (
@@ -316,6 +316,10 @@ def run_cli(
         / "trace-alignment"
     )
 
+    verif_root = here.parents[1]
+    model_name = here.parent.name
+    default_tlc = [str(verif_root / "scripts" / "tlc.sh"), model_name]
+
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "target",
@@ -324,7 +328,11 @@ def run_cli(
         help="JSONL file or directory of traces",
     )
     parser.add_argument("--work", default=str(default_work))
-    parser.add_argument("--tlc", default=str(here / "tlc.sh"))
+    parser.add_argument(
+        "--tlc",
+        default=None,
+        help="Override TLC runner executable (defaults to tools/verification/scripts/tlc.sh <model>)",
+    )
     parser.add_argument(
         "--jobs",
         type=int,
@@ -351,12 +359,13 @@ def run_cli(
         raise SystemExit(f"no .jsonl traces found in {target}")
 
     runs_dir = work_root / "runs"
+    tlc_cmd = [args.tlc] if args.tlc else default_tlc
 
     def check(path: Path) -> dict[str, Any]:
         return check_trace_file(
             path,
             runs_dir,
-            args.tlc,
+            tlc_cmd,
             machine=machine,
             build_run=build_run,
             default_heap=default_heap,

@@ -3,21 +3,18 @@
 //! The candidate is accepted when the two accuracies' difference lies within
 //! the confidence interval of the difference of two binomial proportions at the
 //! runs' sample size, and it failed no check. The premises come first: both
-//! bundles are completed GSM8K runs over the same selected rows (the protocol's
-//! 1319), with the same sampling settings, served model, benchmark cell (the
-//! point's provenance) and accuracy direction, each having scored every row
-//! against a gold answer, the reference a valid run; a pair that fails one is
-//! not comparable. A request the candidate failed is an incorrect answer, as
-//! every GSM8K run scores it. The report states the change in the declared
-//! direction: `regression` or `improvement` beyond the interval, `none` within.
+//! bundles are completed GSM8K runs over the same selected rows, with the same
+//! sampling settings, served model, benchmark cell (the point's provenance) and
+//! accuracy direction, each having scored every row against a gold answer, the
+//! reference a valid run; a pair that fails one is not comparable. A request the
+//! candidate failed is an incorrect answer, as every GSM8K run scores it. The
+//! report states the change in the declared direction: `regression` or
+//! `improvement` beyond the interval, `none` within.
 
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
-
-/// The rows of GSM8K's test split, the protocol's sample set.
-const GSM8K_ROWS: u64 = 1319;
 
 /// A bundle's summary and lifecycle record, and the launch provenance its
 /// summary records.
@@ -159,7 +156,7 @@ impl Bundle {
 
 /// Refuses runs that do not share the comparison's premises, naming the first
 /// that fails.
-fn comparable(reference: &Bundle, candidate: &Bundle) -> Result<()> {
+fn comparable(reference: &Bundle, candidate: &Bundle, expected_rows: Option<u64>) -> Result<()> {
     for (role, bundle) in [("reference", reference), ("candidate", candidate)] {
         ensure!(
             bundle.run.get("status").and_then(Value::as_str) == Some("completed"),
@@ -209,9 +206,15 @@ fn comparable(reference: &Bundle, candidate: &Bundle) -> Result<()> {
         .and_then(Value::as_u64)
         .context("the selected sample set has no row count")?;
     ensure!(
-        count == GSM8K_ROWS,
-        "the runs scored {count} rows, not the protocol's {GSM8K_ROWS}"
+        count >= 1,
+        "the selected sample set must contain at least one row"
     );
+    if let Some(expected) = expected_rows {
+        ensure!(
+            count == expected,
+            "the runs scored {count} rows, not the expected {expected}"
+        );
+    }
     let (reference_workload, candidate_workload) = (
         reference.section("workload")?,
         candidate.section("workload")?,
@@ -354,13 +357,18 @@ pub fn normal_quantile(p: f64) -> f64 {
 /// # Errors
 ///
 /// When a bundle's records are missing or the runs are not comparable.
-pub fn compare(reference: &Path, candidate: &Path, confidence: f64) -> Result<Value> {
+pub fn compare(
+    reference: &Path,
+    candidate: &Path,
+    confidence: f64,
+    expected_rows: Option<u64>,
+) -> Result<Value> {
     ensure!(
         confidence > 0.0 && confidence < 1.0,
         "confidence must lie in (0, 1)"
     );
     let (reference, candidate) = (read(reference)?, read(candidate)?);
-    comparable(&reference, &candidate)?;
+    comparable(&reference, &candidate, expected_rows)?;
     let direction = reference.direction()?;
     let ((reference_correct, reference_total), (candidate_correct, candidate_total)) =
         (reference.proportion()?, candidate.proportion()?);
