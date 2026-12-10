@@ -62,6 +62,10 @@ struct RawServer {
     ready_path: Option<String>,
     #[serde(default)]
     ready_fd: bool,
+    stop_grace_s: Option<f64>,
+    ready_connect_timeout_s: Option<f64>,
+    ready_probe_timeout_s: Option<f64>,
+    ready_retry_interval_s: Option<f64>,
     replicas: Option<Vec<RawReplica>>,
     #[serde(default)]
     publish_environment: Vec<String>,
@@ -77,6 +81,10 @@ struct RawReplica {
     environment: BTreeMap<String, String>,
     ready_path: Option<String>,
     ready_fd: Option<bool>,
+    stop_grace_s: Option<f64>,
+    ready_connect_timeout_s: Option<f64>,
+    ready_probe_timeout_s: Option<f64>,
+    ready_retry_interval_s: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -345,6 +353,26 @@ fn server(name: &str, raw: &toml::Value) -> Result<Server> {
     let host = check_host(expanded.host, &context)?;
     let ready_path = check_ready_path(expanded.ready_path, &context)?;
     let ready_fd = expanded.ready_fd;
+    let stop_grace_s =
+        check_positive_seconds(expanded.stop_grace_s, 60.0, "stop_grace_s", &context)?;
+    let ready_connect_timeout_s = check_positive_seconds(
+        expanded.ready_connect_timeout_s,
+        1.0,
+        "ready_connect_timeout_s",
+        &context,
+    )?;
+    let ready_probe_timeout_s = check_positive_seconds(
+        expanded.ready_probe_timeout_s,
+        5.0,
+        "ready_probe_timeout_s",
+        &context,
+    )?;
+    let ready_retry_interval_s = check_positive_seconds(
+        expanded.ready_retry_interval_s,
+        0.1,
+        "ready_retry_interval_s",
+        &context,
+    )?;
 
     let Some(replicas) = expanded.replicas else {
         let command = check_command(expanded.command, &context)?;
@@ -361,6 +389,10 @@ fn server(name: &str, raw: &toml::Value) -> Result<Server> {
             replicas: Vec::new(),
             ready_path,
             ready_fd,
+            stop_grace_s,
+            ready_connect_timeout_s,
+            ready_probe_timeout_s,
+            ready_retry_interval_s,
         });
     };
 
@@ -393,6 +425,26 @@ fn server(name: &str, raw: &toml::Value) -> Result<Server> {
             None => ready_path.clone(),
         };
         let replica_ready_fd = replica.ready_fd.unwrap_or(ready_fd);
+        let replica_stop_grace_s =
+            check_positive_seconds(replica.stop_grace_s, stop_grace_s, "stop_grace_s", &where_)?;
+        let replica_ready_connect_timeout_s = check_positive_seconds(
+            replica.ready_connect_timeout_s,
+            ready_connect_timeout_s,
+            "ready_connect_timeout_s",
+            &where_,
+        )?;
+        let replica_ready_probe_timeout_s = check_positive_seconds(
+            replica.ready_probe_timeout_s,
+            ready_probe_timeout_s,
+            "ready_probe_timeout_s",
+            &where_,
+        )?;
+        let replica_ready_retry_interval_s = check_positive_seconds(
+            replica.ready_retry_interval_s,
+            ready_retry_interval_s,
+            "ready_retry_interval_s",
+            &where_,
+        )?;
         let mut environment = expanded.environment.clone();
         environment.extend(replica.environment);
         instances.push(Server {
@@ -406,6 +458,10 @@ fn server(name: &str, raw: &toml::Value) -> Result<Server> {
             replicas: Vec::new(),
             ready_path: replica_ready_path,
             ready_fd: replica_ready_fd,
+            stop_grace_s: replica_stop_grace_s,
+            ready_connect_timeout_s: replica_ready_connect_timeout_s,
+            ready_probe_timeout_s: replica_ready_probe_timeout_s,
+            ready_retry_interval_s: replica_ready_retry_interval_s,
         });
     }
     let mut listeners: Vec<(String, u16)> = instances
@@ -429,7 +485,25 @@ fn server(name: &str, raw: &toml::Value) -> Result<Server> {
         replicas: instances,
         ready_path,
         ready_fd,
+        stop_grace_s,
+        ready_connect_timeout_s,
+        ready_probe_timeout_s,
+        ready_retry_interval_s,
     })
+}
+
+fn check_positive_seconds(
+    value: Option<f64>,
+    default: f64,
+    field: &str,
+    context: &str,
+) -> Result<f64> {
+    let seconds = value.unwrap_or(default);
+    ensure!(
+        seconds.is_finite() && seconds > 0.0,
+        "{context}.{field} must be finite and positive"
+    );
+    Ok(seconds)
 }
 
 fn check_command(command: Option<Vec<String>>, context: &str) -> Result<Vec<String>> {

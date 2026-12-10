@@ -1,9 +1,4 @@
-[tlc]
-workers = 32
-heap = "32g"
-
 [proof]
-threads = 48
 modules = [
   "KvProof", "KvFrame", "KvStep1", "KvStep2", "KvStep3", "KvStep4", "KvStep5",
   "KvStep6", "KvStep7", "KvStep8", "KvStep9", "KvStep10", "KvStep11", "KvStep12",
@@ -22,7 +17,6 @@ groups = 12
 default_parts = ["design", "mutations", "hazards", "validation", "addresses", "verus", "bidirectional"]
 
 [suite.parts.design]
-workers = 24
 configs = [
   "MC_Core", "MC_Copies", "MC_Handoff", "MC_Trial", "MC_TrialTiers", "MC_Resize",
   "MC_Tiers", "MC_Loss", "MC_LossCopies", "MC_Finality", "MC_FinalityCross",
@@ -35,7 +29,6 @@ configs = [
 ]
 
 [suite.parts.mutations]
-workers = 24
 mutations = [
   { module = "MC_Core", rules = "NoR1", expected = "NoLeak" },
   { module = "MC_Core", rules = "NoR2", expected = "FreeUnheld" },
@@ -55,7 +48,6 @@ mutations = [
 ]
 
 [suite.parts.hazards]
-workers = 24
 hazards = [
   { module = "MC_Handoff", hazards = "H1", expected = "TaskIsolation" },
   { module = "MC_Handoff", hazards = "H15", expected = "TaskIsolation" },
@@ -84,7 +76,6 @@ hazards = [
 ]
 
 [suite.parts.validation]
-workers = 24
 checks = [
   { label = "MC_Core H12 CapacityIdentity", module = "MC_Core", hazards = "H12", only = "CapacityIdentity", expected = "CapacityIdentity" },
   { label = "MC_Core NoR2 CapacityIdentity", module = "MC_Core", rules = "NoR2", only = "CapacityIdentity", expected = "CapacityIdentity" },
@@ -101,8 +92,6 @@ witnesses = [
 ]
 
 [suite.parts.liveness]
-workers = 32
-heap = "64g"
 live = true
 live_module = "KvFinality"
 live_spec = "LiveSpec"

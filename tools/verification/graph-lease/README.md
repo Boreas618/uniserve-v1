@@ -16,8 +16,7 @@ The model covers four coupled domains:
 | `model/` | `GraphLease.tla`: combined 4-sub-model specification, 11 named hazards in `Hazards`, 9 non-vacuity witnesses, safety (`Safety`) and liveness (`FairSpec`) properties |
 | `proof/` | `GraphLeaseProof.tla`: unbounded TLAPS inductive safety proof over arbitrary finite/infinite constant sets (`515/515` obligations proved) |
 | `configs/` | `MC_GraphLease`, `MC_Lifecycle`, `MC_Capture`, `MC_Gate` (symmetry-free finite TLC instances) |
-| `scripts/` | `tlc.sh`, `prove.sh`, `verus.sh`, `tlc_drive.py` + `driver.rs` (bidirectional TLC -> Rust trace replay), `rust_hazards.py` + `harness.rs` (11 single-guard Rust mutations), and `suite.sh` |
-| `log.md` | Every run with its prediction written beforehand and its recorded outcome |
+| `scripts/` | `tlc_drive.py` + `driver.rs` (bidirectional TLC -> Rust trace replay); generic TLC, TLAPS, Verus, and suite runners live in [`../scripts/`](../scripts/) and read `model.toml` |
 
 | Property | States | Established |
 | --- | --- | --- |
@@ -35,7 +34,7 @@ The model covers four coupled domains:
 ## Running the checks
 
 ```bash
-tools/verification/scripts/suite.sh graph-lease                 # design, hazards, witnesses, liveness, verus, bidirectional, rust-hazards
+tools/verification/scripts/suite.sh graph-lease                 # design, hazards, witnesses, liveness, verus, bidirectional
 tools/verification/scripts/prove.sh graph-lease                 # TLAPS unbounded safety proof (515 obligations)
 tools/verification/scripts/verus.sh graph-lease                 # Verus in-place proof of core/src/graph_lease/
 tools/verification/scripts/tlc.sh graph-lease MC_GraphLease     # one configuration

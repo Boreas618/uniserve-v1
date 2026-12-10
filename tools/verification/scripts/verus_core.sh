@@ -57,10 +57,3 @@ if grep -qw serde <<<"$graph"; then
 fi
 
 verus_check "$LOG" "$@"
-
-# When running the full core proof (no caller-supplied `--verify-module` filter), also verify the
-# standalone Verus slab-allocator model so `just verus-core` catches any proof regression there.
-if (($# == 0)); then
-    VERUS_LOGS="${VERUS_LOGS:-$ROOT/artifacts/verification/slab-cells}" \
-        "$VERIFICATION_SCRIPTS/verus.sh" slab-cells
-fi

@@ -40,9 +40,6 @@ if str(VERIF_DIR) not in sys.path:
     sys.path.insert(0, str(VERIF_DIR))
 import tool_paths  # noqa: E402
 
-shared_hazards = tool_paths.load_module(
-    "_shared_core_compile", VERIF_DIR / "core_compile.py"
-)
 shared_drive = tool_paths.load_module("_shared_tlc_drive", VERIF_DIR / "tlc_drive.py")
 tlc_sim = tool_paths.load_module("_shared_tlc_sim", VERIF_DIR / "tlc_sim.py")
 convergence_steps = tool_paths.load_module("_convergence_steps", HERE / "steps.py")
@@ -439,17 +436,14 @@ def driver_source() -> str:
     return (HERE / "replay.rs").read_text() + revisions + DRIVER_MAIN_RS
 
 
-def compile_driver(
-    deps_tuple: tuple[Path, Path, Path, Path], work: Path
-) -> Path:
+def compile_driver(work: Path) -> Path:
     spec = shared_drive.ReplaySpec(
         name="convergence",
         model_dir="tools/verification/convergence",
         configs=(),
-        roots=("updater",),
         driver_rs=driver_source(),
     )
-    return shared_drive.compile_driver(spec, deps_tuple, work)
+    return shared_drive.compile_driver(spec, work)
 
 
 def run_config(
@@ -503,7 +497,6 @@ def main() -> int:
         description="Drive the shipped updater through TLC behaviours of the convergence model."
     )
     ap.add_argument("--seed", type=int, default=12345)
-    ap.add_argument("--deps-dir", type=Path, default=None)
     ap.add_argument(
         "--only",
         nargs="*",
@@ -512,12 +505,11 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    deps_tuple = shared_hazards.find_compatible_verus_deps(args.deps_dir)
     rc = 0
     total = 0
     with tempfile.TemporaryDirectory(prefix="tlc-drive-convergence-") as tmp:
         work = Path(tmp)
-        drv = compile_driver(deps_tuple, work)
+        drv = compile_driver(work)
         for idx, (config, num, depth) in enumerate(CONFIGS):
             if args.only is not None and config not in args.only:
                 continue

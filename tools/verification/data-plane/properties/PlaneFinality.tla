@@ -5,7 +5,7 @@
 (* of each request's own steps, a lease's expiry among them; the            *)
 (* environment, cancellation, a transport's failure, the start of a move   *)
 (* and reports need no fairness. Room for a request's pages across        *)
-(* replicas comes from the model's own steps (log.md entries 22 to 25):     *)
+(* replicas comes from the model's own steps:                               *)
 (* the decode reserves only after the prefill computed, and the prefill's   *)
 (* hold passes with the lend's lease, so two requests routed across each    *)
 (* other never each hold the page the other needs; within one replica, the  *)

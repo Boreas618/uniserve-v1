@@ -360,7 +360,7 @@ tools/
   eval/                 `hlse-eval`, the evaluator
   profile/              `hlse-profile`, timeline export and analysis
   verification/         TLA+ models, TLAPS and Verus proofs, TLC checks, `core::replay` trace alignment
-docs/                   user, architecture, release-notes and precision documentation
+docs/                   user, configuration, admin, license, and architecture documentation
 ```
 
 ### The engine's modules

@@ -16,6 +16,50 @@ if [[ -d "${CARGO_HOME:-$HOME/.cargo}/bin" ]]; then
     esac
 fi
 
+# Host logical CPU count (minimum 1).
+host_cpus() {
+    nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1
+}
+
+# Host available memory in MiB from /proc/meminfo (minimum 1024 MiB fallback).
+host_mem_avail_mb() {
+    local kb
+    kb=$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+    if [[ $kb =~ ^[0-9]+$ ]] && (( kb >= 1048576 )); then
+        echo $(( kb / 1024 ))
+    else
+        echo 1024
+    fi
+}
+
+# Default worker/thread count derived from host logical CPUs (half, at least 1).
+default_workers() {
+    local cpus
+    cpus=$(host_cpus)
+    echo $(( cpus > 1 ? cpus / 2 : 1 ))
+}
+
+# Default JVM heap derived from half of host available memory (divided by optional divisor).
+default_heap() {
+    local divisor=${1:-1} avail_mb heap_mb
+    (( divisor < 1 )) && divisor=1
+    avail_mb=$(host_mem_avail_mb)
+    heap_mb=$(( avail_mb / 2 / divisor ))
+    (( heap_mb < 512 )) && heap_mb=512
+    echo "${heap_mb}m"
+}
+
+# Default per-Z3-process memory cap in MiB: half of host available memory divided by TLAPS threads.
+default_z3_memory_mb() {
+    local threads avail_mb per_mb
+    threads=${TLAPS_THREADS:-$(default_workers)}
+    (( threads < 1 )) && threads=1
+    avail_mb=$(host_mem_avail_mb)
+    per_mb=$(( avail_mb / 2 / threads ))
+    (( per_mb < 512 )) && per_mb=512
+    echo "$per_mb"
+}
+
 resolve_verus() {
     if [[ -n "${VERUS:-}" ]]; then
         printf '%s\n' "$VERUS"
@@ -125,19 +169,21 @@ reap_provers() {
 }
 
 # Verifies the crate `core/src/lib.rs` in place with Verus, writing Verus's output to LOG, and
-# checks the log (`verus_verified`). VERUS_THREADS sets Verus's threads (default 8); ARGUMENTs go
-# to Verus as given, `--verify-only-module MODULE` limiting the proof to that module of the crate.
+# checks the log (`verus_verified`). VERUS_THREADS sets Verus's threads (default: half of host
+# CPUs); ARGUMENTs go to Verus as given, `--verify-only-module MODULE` limiting the proof to that
+# module of the crate.
 #   verus_check LOG [ARGUMENT...]
 verus_check() {
-    local log=$1 verus status=0
+    local log=$1 verus threads status=0
     shift
     verus=$(resolve_verus) || return 1
+    threads=${VERUS_THREADS:-$(default_workers)}
     mkdir -p "$(dirname "$log")"
     "$verus" \
         --edition=2024 \
         --crate-type=lib \
         --triggers-mode silent \
-        --num-threads "${VERUS_THREADS:-8}" \
+        --num-threads "$threads" \
         "$REPO_ROOT/core/src/lib.rs" \
         "$@" 2>&1 | tee "$log" || status=$?
     if ((status != 0)); then
@@ -206,12 +252,12 @@ tla_parse() {
 # obligations (`.tlacache`), with DIR/model and DIR/properties on its include path, and writes its
 # log to DIR/proof/MODULE.log. Each obligation's z3 runs through `z3-capped.sh` beside this file,
 # so TLAPS_THREADS times Z3_MEMORY_MB bounds the memory a module takes, and the solvers a module
-# leaves when its tlapm ends are stopped. TLAPS_THREADS (default 16) and TLAPS_STRETCH (default 6)
-# set tlapm's threads and the factor of its timeouts, TLAPS_METHOD its proof method; OPTIONs go to
-# tlapm as given.
+# leaves when its tlapm ends are stopped. TLAPS_THREADS (default: half of host CPUs) and
+# TLAPS_STRETCH (default 6) set tlapm's threads and the factor of its timeouts, TLAPS_METHOD its
+# proof method; OPTIONs go to tlapm as given.
 #   tlaps_prove DIR [OPTION...] -- MODULE...
 tlaps_prove() {
-    local dir=$1 options=() tools java module parsed rc status=0
+    local dir=$1 options=() tools java threads module parsed rc status=0
     shift
     while (($#)) && [[ $1 != -- ]]; do
         options+=("$1")
@@ -220,6 +266,7 @@ tlaps_prove() {
     shift
     tools=$(resolve_tla_tools) || return 1
     java=$(resolve_java) || return 1
+    threads=${TLAPS_THREADS:-$(default_workers)}
 
     for module in "$@"; do
         if ! parsed=$(tla_parse "$dir" "$module"); then
@@ -231,8 +278,8 @@ tlaps_prove() {
         (
             ulimit -c 0
             cd "$dir/proof" || exit 1
-            PATH="$tools/tlaps/bin:$(dirname "$java"):$PATH" tlapm -I ../model -I ../properties \
-                --threads "${TLAPS_THREADS:-16}" --stretch "${TLAPS_STRETCH:-6}" \
+            TLAPS_THREADS="$threads" PATH="$tools/tlaps/bin:$(dirname "$java"):$PATH" tlapm -I ../model -I ../properties \
+                --threads "$threads" --stretch "${TLAPS_STRETCH:-6}" \
                 ${TLAPS_METHOD:+--method "$TLAPS_METHOD"} "${options[@]}" \
                 --solver "$VERIFICATION_SCRIPTS/z3-capped.sh \"\$file\"" "$module.tla" > "$module.log" 2>&1
         )
@@ -267,10 +314,11 @@ tlaps_prove() {
 # The full output is kept in $TLC_LOGS (default: artifacts/verification/<model folder> of the
 # repository) and TLC's states in $TLC_STATES (default $TLC_LOGS), removed when the run ends: a
 # liveness check reads its behaviour graph at random, so its states belong on a local disk, not on
-# a network file system. TLC_WORKERS and TLC_HEAP set TLC's workers and heap (16 and 16g).
+# a network file system. TLC_WORKERS and TLC_HEAP override the host-derived defaults (half of
+# logical CPUs and half of available host memory).
 tlc_run() {
     local dir=$1 module=$2 config tools java configs logs states spec cfg name log status
-    local live=()
+    local heap workers live=()
     shift 2
     config=$module
     if (($#)) && [[ $1 != -* ]]; then
@@ -355,12 +403,14 @@ tlc_run() {
         cfg=$logs/$name.cfg
     fi
 
+    heap=${TLC_HEAP:-$(default_heap)}
+    workers=${TLC_WORKERS:-$(default_workers)}
     log=$logs/$name.log
     (
         cd "$configs" || exit 1
-        "$java" -XX:+UseParallelGC -Xmx"${TLC_HEAP:-16g}" \
+        "$java" -XX:+UseParallelGC -Xmx"$heap" \
             -DTLA-Library="$configs:$dir/configs:$dir/model:$dir/properties:$dir/proof:$tools/tlaps/lib/tlapm/stdlib" \
-            -cp "$tools/tla2tools.jar" tlc2.TLC -workers "${TLC_WORKERS:-16}" -noGenerateSpecTE \
+            -cp "$tools/tla2tools.jar" tlc2.TLC -workers "$workers" -noGenerateSpecTE \
             -metadir "$states/states-$name" -config "$cfg" "${live[@]}" "$@" "$spec"
     ) > "$log" 2>&1
     status=$?

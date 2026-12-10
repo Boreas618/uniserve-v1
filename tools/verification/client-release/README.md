@@ -10,8 +10,7 @@ The formal model of the daemon's release of a retired engine client at the end o
 | --- | --- |
 | `model/` | `ClientRelease.tla`: the engine (`EFinish`, `EDrain`, `EMigratable`, `EReport`, `EStop`), the daemon (`LinkRead`, `ReportRead`, `Commit`, `Release`, `Continue`), `FairSpec` and the properties. One hazard, switched on by name in `Hazards`: `ReleaseAtCommit`, the update letting go of the client as it ends instead of once nothing is in flight on it (the shipped code before `release_drained`) |
 | `configs/` | `MC_TwoChannels` (the report on the process connection), `MC_Drain` (the same, every request ended by the drain: `Finishes = FALSE`) and `MC_OneChannel` (`ReportOnLink`), each with three requests, checking `TypeOK`, R1 and, under `FairSpec`, R2 and R3; `MC_OneChannel` also checks `NoReportOvertakesEnd` |
-| `scripts/` | `tlc.sh` (one configuration), `suite.sh` (the seven checks below) |
-| `log.md` | Every run with its prediction and its recorded outcome |
+| `model.toml` | Declarative manifest read by the shared runners in [`../scripts/`](../scripts/) (`tlc.sh`, `suite.sh`) |
 
 | Property | States |
 | --- | --- |
@@ -32,7 +31,7 @@ The tools, their discovery and the options of `tlc.sh` are those of [Running the
 
 ## What is established
 
-- **Checked (TLC, exhaustive, three requests):** with the release once nothing is in flight, `TypeOK`, R1, R2 and R3 hold in `MC_TwoChannels` (494 distinct states), `MC_Drain` (271) and `MC_OneChannel` (305) (`log.md` entry 1).
+- **Checked (TLC, exhaustive, three requests):** with the release once nothing is in flight, `TypeOK`, R1, R2 and R3 hold in `MC_TwoChannels` (494 distinct states), `MC_Drain` (271) and `MC_OneChannel` (305).
 - **The release at the commit violates R1 with two channels:** the engine reports `Drained`, the core reads it and commits while the ends are in transit, and the release detaches the link: every request in flight ends with an error (`MC_TwoChannels` and `MC_Drain`, `ReleaseAtCommit`, 9 states each; in `MC_Drain` the three ends lost are the drain's migratable ends). The daemon test `a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_late` reproduces it over a TCP link whose engine-to-daemon direction is held back, fails without `release_drained` and passes with it.
 - **The one-channel abstraction cannot exhibit it:** with `ReportOnLink`, the release at the commit satisfies R1 to R3 (`MC_OneChannel`, `ReleaseAtCommit`, 305 distinct states), and `NoReportOvertakesEnd` holds; with two channels it is violated in 7 states.
 - **Scope:** one previous-epoch engine whose update commits; a rollback, which retires the targets the same way, is not modelled. The link's close is modelled behind every frame the engine wrote, as a stopped engine's orderly close delivers it; an abortive close that discards data in transit is outside the model. There is no trace conformance between the model and the daemon; the cross-check is the daemon test above.

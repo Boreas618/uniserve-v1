@@ -19,7 +19,7 @@ Both are those of `core/src/scheduler.rs` and `core/src/scheduler/`.
   and `Rising`.
 
 Usage:
-    trace.py [--work DIR] [--deps-dir DIR]
+    trace.py [--work DIR]
 """
 
 from __future__ import annotations
@@ -42,7 +42,6 @@ REPO = VERIF_DIR.parents[1]
 sys.path.insert(0, str(VERIF_DIR))
 sys.path.append(str(HERE))
 import core_rs  # noqa: E402
-import core_compile  # noqa: E402
 import tlc_sim  # noqa: E402
 import tool_paths as _tool_paths  # noqa: E402
 
@@ -429,22 +428,19 @@ def main() -> int:
         )
     )
     ap.add_argument("--work", type=Path, default=None)
-    ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps_tuple = core_compile.find_compatible_verus_deps(args.deps_dir)
     spec = shared_tlc_drive.ReplaySpec(
         name="scheduler-trace",
         model_dir="tools/verification/scheduler",
         configs=(),
-        roots=("scheduler", "executor"),
         driver_rs=EXPORTER_RS,
     )
 
     with tempfile.TemporaryDirectory(prefix="sched-rust-trace-") as tmp:
         work = args.work or Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
-        exporter = shared_tlc_drive.compile_driver(spec, deps_tuple, work)
+        exporter = shared_tlc_drive.compile_driver(spec, work)
         res = subprocess.run(
             [str(exporter), str(work)], capture_output=True, text=True
         )

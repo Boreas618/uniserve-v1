@@ -8,7 +8,7 @@ step into BOTH Rust machines, and asserts exact post-state, output, and
 negative refusal agreement at every step.
 
 Usage:
-    tlc_drive.py [--num N] [--depth D] [--seed S] [--deps-dir DIR]
+    tlc_drive.py [--num N] [--depth D] [--seed S]
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ MODEL_DIR = HERE.parent
 VERIF_ROOT = HERE.parents[1]
 
 sys.path.insert(0, str(VERIF_ROOT))
-import core_compile as shared_hazards  # noqa: E402
+import cargo_driver  # noqa: E402
 import tlc_sim  # noqa: E402
 
 DRIVER_RS = (HERE / "driver.rs").read_text(encoding="utf-8")
@@ -293,10 +293,8 @@ def main() -> int:
     ap.add_argument("--num", type=int, default=40)
     ap.add_argument("--depth", type=int, default=40)
     ap.add_argument("--seed", type=int, default=12345)
-    ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps = shared_hazards.find_compatible_verus_deps(args.deps_dir)
     traces = simulate_dual_pool(args.num, args.depth, args.seed)
 
     lines: list[str] = []
@@ -334,26 +332,9 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="tlc-drive-dual-pool-") as tmp:
         tmp_path = Path(tmp)
-        src_dir = tmp_path / "src"
-        shared_hazards.copy_core_subset(
-            ("dual_pool",), src_dir, DRIVER_RS
+        drv_bin = cargo_driver.build_driver(
+            "driver_dual_pool", DRIVER_RS, tmp_path, verification=True
         )
-        core_rlib = tmp_path / "libhlse_core.rlib"
-        res_lib = shared_hazards.compile_core_rlib(
-            src_dir, core_rlib, deps, verification=True
-        )
-        if res_lib.returncode != 0:
-            raise RuntimeError(
-                f"failed to compile hlse_core:\n{res_lib.stderr}"
-            )
-        drv_rs = tmp_path / "driver.rs"
-        drv_rs.write_text(DRIVER_RS, encoding="utf-8")
-        drv_bin = tmp_path / "driver"
-        res_bin = shared_hazards.compile_core_bin(
-            drv_rs, drv_bin, core_rlib, deps
-        )
-        if res_bin.returncode != 0:
-            raise RuntimeError(f"failed to compile driver:\n{res_bin.stderr}")
         steps_file = tmp_path / "steps.txt"
         steps_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
         res_run = subprocess.run(

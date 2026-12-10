@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -252,9 +252,6 @@ pub async fn run(
 /// The phases in which an update has ended: a change waiting for another phase
 /// of it waits no longer.
 const ENDED_PHASES: [&str; 3] = ["committed", "rolled_back", "abandoned"];
-/// Seconds between attempts to reopen the event subscription while the admin
-/// socket does not respond.
-const EVENT_RETRY_S: f64 = 1.0;
 /// The deployment's events a timeline records, as the store's subscription
 /// streams them: what its node, engines and updates log
 /// (`log`), its engine processes' transitions (`process`) and its revisions
@@ -430,16 +427,22 @@ pub async fn timeline(
             state.notify();
         }));
     }
-    if let Some(socket) = deployment
+    let (stop_events_tx, stop_events_rx) = watch::channel(false);
+    let event_task = deployment
         .as_ref()
         .and_then(|deployment| deployment.admin_socket.clone())
-    {
-        let record = Arc::clone(&record);
-        let state = Arc::clone(&state);
-        background.push(tokio::spawn(async move {
-            read_events(&socket, &record, start, offset, &state, clock).await;
-        }));
-    }
+        .map(|socket| {
+            let events = EventSubscription {
+                socket,
+                record: Arc::clone(&record),
+                start,
+                offset,
+                state: Arc::clone(&state),
+                clock,
+                retry_interval: Duration::from_secs_f64(load.event_retry_s),
+            };
+            tokio::spawn(read_events(events, stop_events_rx))
+        });
 
     let outputs: Arc<Mutex<BTreeMap<usize, Record>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -531,12 +534,16 @@ pub async fn timeline(
         Ok(())
     }
     .await;
-    // Every change has ended once issuing stopped; the subscription runs until the
-    // last stream ended, and is stopped here on every path.
+    // Every change has ended once issuing stopped; stop the event subscription
+    // cleanly via cancellation and abort any remaining tasks on every path.
+    let _ = stop_events_tx.send(true);
     for task in requests.iter().chain(&background) {
         task.abort();
     }
     for task in background {
+        let _ = task.await;
+    }
+    if let Some(task) = event_task {
         let _ = task.await;
     }
     result?;
@@ -1342,32 +1349,66 @@ fn signal_target(process: &str, deployment: &Deployment) -> Result<(u32, String)
     matches.into_iter().next().context("one match")
 }
 
-/// Reads the deployment's events ([`EVENTS`]) into the timeline until
-/// stopped: every one the store keeps, from its oldest, through the store's
-/// subscription, `at_s` placing an event's own time on the load's clock. While
-/// the admin socket does not respond or the stream breaks, the first error of
-/// each outage is recorded and the subscription reopened every second after
-/// the last message read.
-async fn read_events(
-    socket: &Path,
-    record: &Timeline,
+/// Context for streaming deployment events into a timeline record.
+struct EventSubscription {
+    socket: PathBuf,
+    record: Timeline,
     start: f64,
     offset: f64,
-    state: &State,
+    state: Arc<State>,
     clock: Clock,
-) {
+    retry_interval: Duration,
+}
+
+/// Reads the deployment's events ([`EVENTS`]) into the timeline until
+/// cancelled: every one the store keeps, from its oldest, through the store's
+/// subscription, `at_s` placing an event's own time on the load's clock. While
+/// the admin socket does not respond or the stream breaks, the first error of
+/// each outage is recorded and the subscription reopened after `retry_interval`
+/// from the last message read.
+async fn read_events(subscription_cfg: EventSubscription, mut stop: watch::Receiver<bool>) {
+    let EventSubscription {
+        socket,
+        record,
+        start,
+        offset,
+        state,
+        clock,
+        retry_interval,
+    } = subscription_cfg;
     let mut after: Option<u64> = None;
     let mut failing = false;
-    loop {
-        let error = match super::admin::Subscription::open(socket, EVENTS, after).await {
+    while !*stop.borrow() {
+        let opened = tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+                continue;
+            }
+            result = super::admin::Subscription::open(&socket, EVENTS, after) => result,
+        };
+        let error = match opened {
             Ok(mut subscription) => loop {
-                match subscription.next().await {
+                let next = tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    item = subscription.next() => item,
+                };
+                match next {
                     Ok(Some(message)) => {
                         failing = false;
                         after = Some(message.id);
                         let received = clock.now() - start;
-                        if let Some(events) =
-                            lock(record).get_mut("events").and_then(Value::as_array_mut)
+                        if let Some(events) = lock(&record)
+                            .get_mut("events")
+                            .and_then(Value::as_array_mut)
                         {
                             for row in message.rows {
                                 let mut event = row.as_object().cloned().unwrap_or_default();
@@ -1391,12 +1432,23 @@ async fn read_events(
         };
         if !failing {
             let received = clock.now() - start;
-            if let Some(events) = lock(record).get_mut("events").and_then(Value::as_array_mut) {
+            if let Some(events) = lock(&record)
+                .get_mut("events")
+                .and_then(Value::as_array_mut)
+            {
                 events.push(json!({"error": format!("{error:#}"), "received_s": received}));
             }
         }
         failing = true;
-        tokio::time::sleep(Duration::from_secs_f64(EVENT_RETRY_S)).await;
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return;
+                }
+            }
+            () = tokio::time::sleep(retry_interval) => {}
+        }
     }
 }
 

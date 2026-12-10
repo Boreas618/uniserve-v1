@@ -2,12 +2,12 @@
 """Bidirectional TLC -> Rust cross-check driver for `hlse-core` machines.
 
 Generates genuine TLA+ behaviours via `tlc_sim.py` (`tla2tools.jar -simulate`),
-compiles a Rust driver directly against the shipped `core/src/` modules,
-feeds every TLC action into the real Verus-verified Rust machine, and asserts
-item-for-item identical outputs and full post-state agreement at every step.
+compiles a Rust driver against the shipped `core/` crate via Cargo, feeds every
+TLC action into the real Verus-verified Rust machine, and asserts item-for-item
+identical outputs and full post-state agreement at every step.
 
 Usage:
-    tlc_drive.py <model> [--num N] [--depth D] [--seed S]
+    tlc_drive.py <model> [--seed S]
 """
 
 from __future__ import annotations
@@ -24,22 +24,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-import core_compile  # noqa: E402
+import cargo_driver  # noqa: E402
 import tlc_sim  # noqa: E402
 
 REPO = HERE.parents[1]
 
-# ===========================================================================
-# 1. Registry TLC -> Rust Driver (`Handles`, `Registry`, `Binding`)
-# ===========================================================================
-
 REGISTRY_DRIVER_RS = (HERE / "registry" / "scripts" / "driver.rs").read_text()
-
-
-# ===========================================================================
-# 2. Requests TLC -> Rust Driver (`Requests`)
-# ===========================================================================
-
 REQUESTS_DRIVER_RS = (HERE / "requests" / "scripts" / "driver.rs").read_text()
 
 
@@ -48,8 +38,6 @@ class ReplaySpec:
     name: str
     model_dir: str
     configs: tuple[tuple[str, int, int], ...]  # (config, num_traces, depth)
-    # The top-level modules of `core/src/` the driver exercises (`core_compile.copy_core_subset`).
-    roots: tuple[str, ...]
     driver_rs: str
 
 
@@ -62,7 +50,6 @@ REPLAY_MODELS: dict[str, ReplaySpec] = {
             ("MC_Hierarchy", 25, 35),
             ("MC_Combined", 30, 40),
         ),
-        roots=("registry",),
         driver_rs=REGISTRY_DRIVER_RS,
     ),
     "requests": ReplaySpec(
@@ -74,33 +61,16 @@ REPLAY_MODELS: dict[str, ReplaySpec] = {
             ("MC_MultiReq", 30, 40),
             ("MC_Preempt", 20, 35),
         ),
-        roots=("requests",),
         driver_rs=REQUESTS_DRIVER_RS,
     ),
 }
 
 
-def compile_driver(
-    spec: ReplaySpec,
-    deps_tuple: tuple[Path, Path, Path, Path],
-    tmp_path: Path,
-) -> Path:
-    src_dir = tmp_path / "src"
-    core_compile.copy_core_subset(spec.roots, src_dir, spec.driver_rs)
-    core_rlib = tmp_path / "libhlse_core.rlib"
-    res_lib = core_compile.compile_core_rlib(
-        src_dir, core_rlib, deps_tuple, verification=True
+def compile_driver(spec: ReplaySpec, tmp_path: Path) -> Path:
+    bin_name = f"driver_{spec.name.replace('-', '_')}"
+    return cargo_driver.build_driver(
+        bin_name, spec.driver_rs, tmp_path, verification=True
     )
-    if res_lib.returncode != 0:
-        raise RuntimeError(f"failed to compile core for {spec.name}:\n{res_lib.stderr}")
-
-    drv_rs = tmp_path / "driver.rs"
-    drv_rs.write_text(spec.driver_rs)
-    drv_bin = tmp_path / "driver"
-    res_bin = core_compile.compile_core_bin(drv_rs, drv_bin, core_rlib, deps_tuple)
-    if res_bin.returncode != 0:
-        raise RuntimeError(f"failed to compile driver for {spec.name}:\n{res_bin.stderr}")
-    return drv_bin
 
 
 def config_constants(module: Path) -> dict[str, object]:
@@ -122,10 +92,10 @@ def config_constants(module: Path) -> dict[str, object]:
     return constants
 
 
-def run_replay_model(spec: ReplaySpec, deps_tuple: tuple[Path, Path, Path, Path], seed: int) -> int:
+def run_replay_model(spec: ReplaySpec, seed: int) -> int:
     with tempfile.TemporaryDirectory(prefix=f"tlc-drive-{spec.name}-") as tmp:
         tmp_path = Path(tmp)
-        drv_bin = compile_driver(spec, deps_tuple, tmp_path)
+        drv_bin = compile_driver(spec, tmp_path)
         rc = 0
         for idx, (cfg, num, depth) in enumerate(spec.configs):
             traces = tlc_sim.simulate(
@@ -136,31 +106,44 @@ def run_replay_model(spec: ReplaySpec, deps_tuple: tuple[Path, Path, Path, Path]
                 seed=seed + idx,
             )
             sim_json = tmp_path / f"{cfg}.json"
-            constants = config_constants(REPO / spec.model_dir / "configs" / f"{cfg}.tla")
-            sim_json.write_text(
-                json.dumps({"config": cfg, "constants": constants, "traces": traces})
+            constants = config_constants(
+                REPO / spec.model_dir / "configs" / f"{cfg}.tla"
             )
-            res = subprocess.run([str(drv_bin), str(sim_json)], capture_output=True, text=True)
+            sim_json.write_text(
+                json.dumps(
+                    {"config": cfg, "constants": constants, "traces": traces}
+                )
+            )
+            res = subprocess.run(
+                [str(drv_bin), str(sim_json)], capture_output=True, text=True
+            )
             if res.stdout.strip():
                 print(res.stdout.strip())
             if res.returncode != 0:
-                print(f"FAIL  tlc->rust {spec.name} {cfg}:\n{res.stderr}", file=sys.stderr)
+                print(
+                    f"FAIL  tlc->rust {spec.name} {cfg}:\n{res.stderr}",
+                    file=sys.stderr,
+                )
                 rc = 1
         return rc
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Drive shipped Rust machines from TLC behaviours.")
+    ap = argparse.ArgumentParser(
+        description="Drive shipped Rust machines from TLC behaviours."
+    )
     ap.add_argument("model", choices=sorted(REPLAY_MODELS.keys()) + ["all"])
     ap.add_argument("--seed", type=int, default=12345)
-    ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps_tuple = core_compile.find_compatible_verus_deps(args.deps_dir)
-    selected = list(REPLAY_MODELS.values()) if args.model == "all" else [REPLAY_MODELS[args.model]]
+    selected = (
+        list(REPLAY_MODELS.values())
+        if args.model == "all"
+        else [REPLAY_MODELS[args.model]]
+    )
     rc = 0
     for spec in selected:
-        if run_replay_model(spec, deps_tuple, args.seed) != 0:
+        if run_replay_model(spec, args.seed) != 0:
             rc = 1
     return rc
 

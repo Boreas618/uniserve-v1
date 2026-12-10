@@ -30,30 +30,6 @@ const MANDATORY_DENY_LINTS: &[(&str, &str)] = &[
     ("clippy", "undocumented_unsafe_blocks"),
 ];
 
-const DAEMON_FORBIDDEN: &[&str] = &[
-    "engine",
-    "tensor",
-    "ops",
-    "weights",
-    "media",
-    "wasmtime",
-    "axum",
-    "datafusion",
-    "arrow",
-    "hf-hub",
-    "reqwest",
-    "zeromq",
-];
-const STORAGE_FORBIDDEN: &[&str] = &["daemon", "engine", "tensor", "weights"];
-const PLUGIN_FORBIDDEN: &[&str] = &[
-    "daemon",
-    "engine",
-    "storage-server",
-    "hlse-cli",
-    "platform",
-    "wasmtime",
-];
-
 struct WorkspaceSnapshot {
     root: PathBuf,
     workspace_toml: TomlValue,
@@ -385,86 +361,43 @@ fn workspace_classes_and_layering_boundaries() {
         }
     }
 
-    // `hlse-core` must depend on zero workspace crates and zero `serde` in its default build.
-    if let Some(core_deps) = snap.normal_edges.get("hlse-core") {
-        let ws_deps: Vec<&str> = core_deps
-            .iter()
-            .map(String::as_str)
-            .filter(|dep| workspace_names.contains(dep) && *dep != "hlse-core")
-            .collect();
-        if !ws_deps.is_empty() {
-            errors.push(format!(
-                "`hlse-core` depends on workspace crates: {}",
-                ws_deps.join(", ")
-            ));
+    // `hlse-core` and `tensor` depend on zero other workspace crates, and default
+    // `hlse-core` has zero `serde` dependency.
+    for standalone in ["hlse-core", "tensor"] {
+        if let Some(deps) = snap.normal_edges.get(standalone) {
+            let ws_deps: Vec<&str> = deps
+                .iter()
+                .map(String::as_str)
+                .filter(|dep| workspace_names.contains(dep) && *dep != standalone)
+                .collect();
+            if !ws_deps.is_empty() {
+                errors.push(format!(
+                    "`{standalone}` depends on workspace crates: {}",
+                    ws_deps.join(", ")
+                ));
+            }
         }
     }
     if default_core_reaches_serde(&snap.root) {
         errors.push("default `hlse-core` build unexpectedly depends on `serde`".to_owned());
     }
 
-    // Daemon executes no package code and holds no numerical or HTTP/Hub protocol crates.
-    let daemon_reached = reachable("daemon", &snap.normal_edges);
-    let daemon_bad: Vec<&str> = DAEMON_FORBIDDEN
+    // Plugins reach no `wiring` or `backend` workspace crates and no boundary crates
+    // (`platform`, `wasmtime`). Per-crate cross-layer bans (`daemon`, `engine`,
+    // `storage-server`, `weights`, protocol clients) are declared once in `deny.toml`
+    // and verified in `deny_toml_wrappers_match_shipped_dependents`.
+    let plugin_forbidden_classes: BTreeSet<&str> = classes
         .iter()
-        .copied()
-        .filter(|forbidden| daemon_reached.contains(*forbidden))
+        .filter(|(_, kind)| matches!(kind.as_str(), "wiring" | "backend"))
+        .map(|(name, _)| name.as_str())
+        .chain(BOUNDARY_CRATES.iter().copied())
         .collect();
-    if !daemon_bad.is_empty() {
-        errors.push(format!(
-            "`daemon` reaches forbidden crates: {}",
-            daemon_bad.join(", ")
-        ));
-    }
-
-    // Engine never reaches daemon.
-    if reachable("engine", &snap.normal_edges).contains("daemon") {
-        errors.push("`engine` depends on `daemon`".to_owned());
-    }
-
-    // Storage Server reaches none of daemon, engine, tensor, weights.
-    let storage_reached = reachable("storage-server", &snap.normal_edges);
-    let storage_bad: Vec<&str> = STORAGE_FORBIDDEN
-        .iter()
-        .copied()
-        .filter(|forbidden| storage_reached.contains(*forbidden))
-        .collect();
-    if !storage_bad.is_empty() {
-        errors.push(format!(
-            "`storage-server` reaches forbidden crates: {}",
-            storage_bad.join(", ")
-        ));
-    }
-
-    // Tensor stands alone among workspace crates; weights reaches devices only through ops.
-    if let Some(tensor_deps) = snap.normal_edges.get("tensor") {
-        let ws_deps: Vec<&str> = tensor_deps
-            .iter()
-            .map(String::as_str)
-            .filter(|dep| workspace_names.contains(dep) && *dep != "tensor")
-            .collect();
-        if !ws_deps.is_empty() {
-            errors.push(format!(
-                "`tensor` depends on workspace crates: {}",
-                ws_deps.join(", ")
-            ));
-        }
-    }
-    if snap
-        .normal_edges
-        .get("weights")
-        .is_some_and(|deps| deps.contains("platform"))
-    {
-        errors.push("`weights` directly depends on `platform`".to_owned());
-    }
-
-    // Plugins reach none of the Layer-2 runtimes or boundary crates.
     for (crate_name, kind) in &classes {
         if kind != "plugin" {
             continue;
         }
         let reached = reachable(crate_name, &snap.normal_edges);
-        let bad: Vec<&str> = PLUGIN_FORBIDDEN
+        let bad: Vec<&str> = plugin_forbidden_classes
             .iter()
             .copied()
             .filter(|forbidden| reached.contains(*forbidden))
@@ -487,6 +420,8 @@ fn workspace_classes_and_layering_boundaries() {
 #[test]
 fn deny_toml_wrappers_match_shipped_dependents() {
     let snap = snapshot();
+    let mut errors = Vec::new();
+    let classes = classify_members(snap, &mut errors);
     let deny_toml = read_toml(&snap.root.join("deny.toml"));
     let deny_list = require(
         deny_toml
@@ -515,37 +450,31 @@ fn deny_toml_wrappers_match_shipped_dependents() {
         granted.insert(crate_name.to_owned(), wrappers);
     }
 
-    let mut errors = Vec::new();
-    for boundary in BOUNDARY_CRATES {
-        let Some(allowed) = granted.get(*boundary) else {
+    // Every boundary crate and every library `wiring` crate must have an explicit
+    // `[bans].deny` entry in `deny.toml` so layering bans stay governed by one single
+    // source of truth.
+    let library_wiring: Vec<&str> = classes
+        .iter()
+        .filter(|(_, kind)| kind.as_str() == "wiring")
+        .filter(|(name, _)| {
+            let manifest_path = &snap.members[*name];
+            let manifest = read_toml(manifest_path);
+            let dir = require(manifest_path.parent(), "manifest parent dir");
+            manifest.get("lib").is_some() || dir.join("src/lib.rs").is_file()
+        })
+        .map(|(name, _)| name.as_str())
+        .collect();
+    for required in BOUNDARY_CRATES.iter().copied().chain(library_wiring) {
+        if !granted.contains_key(required) {
             errors.push(format!(
-                "deny.toml is missing `[bans].deny` entry for `{boundary}`"
-            ));
-            continue;
-        };
-        let dependents: BTreeSet<String> = snap
-            .shipped_edges
-            .iter()
-            .filter(|(_, edges)| edges.contains(*boundary))
-            .map(|(name, _)| name.clone())
-            .collect();
-        for missing in dependents.difference(allowed) {
-            errors.push(format!(
-                "deny.toml does not let `{missing}` use `{boundary}`"
-            ));
-        }
-        for unused in allowed.difference(&dependents) {
-            errors.push(format!(
-                "deny.toml grants `{unused}` an unused wrapper for `{boundary}`"
+                "deny.toml is missing `[bans].deny` entry for `{required}`"
             ));
         }
     }
 
-    // Keep every workspace-member wrapper listed in `deny.toml` free of stale grants.
+    // Keep every `[bans].deny` entry synchronized with actual shipped dependents (zero
+    // missing grants and zero stale workspace-member grants).
     for (banned, allowed) in &granted {
-        if BOUNDARY_CRATES.contains(&banned.as_str()) {
-            continue;
-        }
         let dependents: BTreeSet<String> = snap
             .shipped_edges
             .iter()
@@ -556,7 +485,7 @@ fn deny_toml_wrappers_match_shipped_dependents() {
             errors.push(format!("deny.toml does not let `{missing}` use `{banned}`"));
         }
         for unused in allowed.difference(&dependents) {
-            if snap.members.contains_key(unused) {
+            if BOUNDARY_CRATES.contains(&banned.as_str()) || snap.members.contains_key(unused) {
                 errors.push(format!(
                     "deny.toml grants `{unused}` an unused wrapper for `{banned}`"
                 ));

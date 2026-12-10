@@ -10,8 +10,7 @@ The formal model of the daemon's request records ([The request interface](../../
 | `properties/` | `RequestsSafety.tla`: Q1 (`Q1_TokenFromCompletedStep`), Q2 (`Q2_TokensAppendOnly`), Q3 (`Q3_PositionCommitted`) and Q5 (`Q5_RunningMeetsNoStop`, `Q5_EndsOnce`); `RequestsLiveness.tla`: `RequestsFinish` under `FairSpec`; `RequestsWitness.tla`: 18 reachability witnesses; `properties.toml` |
 | `proof/` | `RequestsInductive.tla` (`IndInv`, `Design`, `Sizes`), `RequestsSums.tla` (the sums of the positions steps in flight committed: `PrefixSums`, `CommittedSum` over a launch, a context commit, a record commit), `RequestsProof.tla` (initiation, sequence lemmas, safety implication), `RequestsStep.tla` (inductive step for every action, `Spec => []Safety`, `Spec => Q2_TokensAppendOnly`, `Spec => Q5_EndsOnce`) |
 | `configs/` | `MC_Decode`, `MC_Loss`, `MC_MultiReq` and `MC_Preempt` (`.tla` and `.cfg`), each checking `IndInv`, Q1–Q3, Q5, and `ASSUME Sizes`, with three stop-fact choices symmetric in the tokens |
-| `scripts/` | `tlc.sh`, `prove.sh`, `verus.sh` (verifies shipped `core/src/requests.rs` and `core/src/requests/` in place), `suite.sh` (`design`, `hazards`, `witnesses`, `liveness`, `verus`, `trace`, `bidirectional`, `rust-hazards`), `trace.py` |
-| `log.md` | Every run with its prediction written beforehand and its recorded outcome |
+| `scripts/` | `trace.py` and `driver.rs` (Rust → TLC and TLC → Rust cross-checks); generic TLC, TLAPS, Verus, and suite runners live in [`../scripts/`](../scripts/) and read `model.toml` |
 
 | Property | States | Established |
 | --- | --- | --- |
@@ -28,13 +27,13 @@ The formal model of the daemon's request records ([The request interface](../../
 | `MC_MultiReq` | Two concurrent requests (`PromptLen = 1`), two ranks, two seeds, two steps in flight of one position each (`MaxBound = 1`), up to one loss of a request's steps: cross-request isolation |
 | `MC_Preempt` | `MC_Decode` with up to two preemptions: a record mounted again at a mapped prefix computes the rest again and commits tokens past it |
 
-The stop-fact choices of `MC_Decode`, `MC_Loss` and `MC_Preempt` let a record generate at most three tokens (`MaxGen = 3`), those of `MC_MultiReq` two (`MaxGen = 2`). `Next` quantifies a cached prefix over `1 .. PromptLen + MaxGen` and a record commit's tokens over sequences of at most `MaxBound` tokens, so that TLC names each action with its arguments for the TLC → Rust driver; neither bound removes a behaviour (a running record holds fewer than `MaxGen` tokens, and its oldest step samples at most its committed positions), and the state counts equal those of the form quantifying over the state's own `TotalLen` and `Sampled` (`log.md` entry 8).
+The stop-fact choices of `MC_Decode`, `MC_Loss` and `MC_Preempt` let a record generate at most three tokens (`MaxGen = 3`), those of `MC_MultiReq` two (`MaxGen = 2`). `Next` quantifies a cached prefix over `1 .. PromptLen + MaxGen` and a record commit's tokens over sequences of at most `MaxBound` tokens, so that TLC names each action with its arguments for the TLC → Rust driver; neither bound removes a behaviour (a running record holds fewer than `MaxGen` tokens, and its oldest step samples at most its committed positions), and the state counts equal those of the form quantifying over the state's own `TotalLen` and `Sampled`.
 
 ## Running the checks
 
 ```bash
 tools/verification/scripts/verus.sh requests                     # in-place Verus proof of core/src/requests.rs and core/src/requests/
-tools/verification/scripts/suite.sh requests                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
+tools/verification/scripts/suite.sh requests                     # design, hazards, witnesses, liveness, verus, trace, bidirectional
 tools/verification/scripts/prove.sh requests                     # TLAPS proof (RequestsSums, RequestsProof, RequestsStep)
 tools/verification/scripts/tlc.sh requests MC_Loss               # one configuration
 HAZARDS=IgnoreStop tools/verification/scripts/tlc.sh requests MC_Decode
@@ -55,5 +54,4 @@ The tools, their discovery and the options of `tlc.sh`, `prove.sh` and `verus.sh
 - **Not vacuous:** all 18 reachability witnesses are violated, including two steps of a request in flight (`NoPipelined`), a commit of two sampled tokens (`NoSpeculativeCommit`), a stop (`NoStopped`), a cached prefix (`NoMapped`), a discard (`NoDiscarded`) and a forgotten record (`NoForgotten`), a preemption (`NoPreempted`), a record mounted again after one (`NoRemounted`), a token committed after it (`NoTokenAfterPreempt`), and the loss of a record's steps (`NoLost`).
 - **Rust → TLC (`suite.sh trace`):** runs of the shipped machine exported by `core/tests/trace_alignment.rs` (`export_requests_traces`) are behaviours of `Requests.tla` (`model/RequestsTrace.tla`, `scripts/trace.py`), the full state checked after every input and every refusal checked as a disabled action: 4/4 positive traces accepted (159 steps, among them two steps in flight, a commit of two drafted positions, a stop at the first of two sampled tokens, `Mapped`, `Preempt`, `Lose`, `Discard`, `Forget`), 4/4 tampered traces rejected at the tampered step.
 - **TLC → Rust (`suite.sh bidirectional`, `tools/verification/tlc_drive.py requests`):** TLC `-simulate` behaviours of `MC_Decode`, `MC_Loss`, `MC_MultiReq` and `MC_Preempt` (100 traces, 3,800 steps, 12 of the 13 actions; `RecordFinish`, which TLC reaches (`NoRequestDone`), occurs in none of these behaviours) drive the shipped machine with 0 output or state mismatches.
-- **Rust-side hazards (`suite.sh rust-hazards`, `tools/verification/tlc_drive.py requests`):** the baseline holds every property, and each of the 10 hazards, applied as a guard mutation of `core/src/requests/handlers.rs`, breaks its target property in the harness.
 - **Bounds of the search.** TLC's configurations bound requests, ranks, tokens, positions per launch (`MaxBound`) and steps in flight (`MaxInFlight`); TLAPS and Verus bound none. The model counts positions in `Nat`; the implementation's `usize` overflow refusals (`Launch` past `usize::MAX`) are not modelled.

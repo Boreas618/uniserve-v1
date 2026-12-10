@@ -224,8 +224,6 @@ docs/                   User and architecture documentation
 | [docs/architecture.md](docs/architecture.md) | Three-layer architecture, `EngineHost`/`EpochSlot`/`SourceScope`, `SlabPool` & `LocalCopy` v57, hardware-protected `Arena`, `Wal`/`Recovery`, `Sanitizer`, transfers, and the system-wide concurrency & consistency model |
 | [docs/configuration.md](docs/configuration.md) | Deployment packages, option tree (`builder_config`, `sanitizer_config`, `kv_cache_config`), schedules, runners, handlers, and controllers |
 | [docs/admin.md](docs/admin.md) | Live updates, on-demand `Sanitizer`, dual-process daemon `Switchover`, revisions, `/admin/query` SQL observability, request timelines and `hlse stats` |
-| [docs/release-notes.md](docs/release-notes.md) | Release summary, upgrade boundaries, hardware/operational disclosures, and Wave 3/4 gate and benchmark tables |
-| [docs/precision-table.md](docs/precision-table.md) | Model precision matrix, greedy near-tie and `Sanitizer` `NumericGate` records, disclosed numerics, and stop-token differences |
 | [docs/licenses.md](docs/licenses.md) | What each distribution contains under which license, third-party code, the license policy and inventory |
 | [tools/verification/README.md](tools/verification/README.md) | Formal verification matrix (Verus, TLAPS, TLC ↔ Rust, assumption composition) |
 

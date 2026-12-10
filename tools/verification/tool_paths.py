@@ -1,6 +1,6 @@
 """Shared tool-path discovery for `tools/verification/` Python scripts.
 
-Resolves `rustc`, `cargo`, `verus`, `TLA_TOOLS` and the `java` that runs the
+Resolves `cargo`, `verus`, `TLA_TOOLS` and the `java` that runs the
 TLA+ tools from environment variables, `PATH`, or
 `${HLSE_TOOLS_DIR:-<repo>/../tools}`, in the order `scripts/env.sh`
 resolves them for the shell scripts.
@@ -13,7 +13,6 @@ import os
 import platform
 import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -35,38 +34,12 @@ def cargo_env() -> dict[str, str]:
     if bin_dir.is_dir():
         parts = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
         if str(bin_dir) not in parts:
-            env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}" if env.get("PATH") else str(bin_dir)
+            env["PATH"] = (
+                f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+                if env.get("PATH")
+                else str(bin_dir)
+            )
     return env
-
-
-def find_rustc() -> str:
-    """Returns the `rustc` of the workspace's toolchain (`rust-toolchain.toml`).
-
-    `$RUSTC` when set; else the compiler rustup selects for the repository,
-    whatever the caller's working directory; else `rustc` on `PATH`.
-    """
-    explicit = os.environ.get("RUSTC")
-    if explicit:
-        return explicit
-    rustup = shutil.which("rustup") or str(cargo_bin_dir() / "rustup")
-    if Path(rustup).is_file():
-        selected = subprocess.run(
-            [rustup, "which", "rustc"],
-            cwd=REPO,
-            env=cargo_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if selected.returncode == 0:
-            return selected.stdout.strip()
-    on_path = shutil.which("rustc")
-    if on_path:
-        return on_path
-    candidate = cargo_bin_dir() / "rustc"
-    if candidate.is_file():
-        return str(candidate)
-    return "rustc"
 
 
 def _tools_base(repo: Path = REPO) -> Path:

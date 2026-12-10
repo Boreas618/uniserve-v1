@@ -18,13 +18,9 @@ modules = [
 default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "trace", "bidirectional"]
 
 [suite.parts.design]
-workers = 16
-heap = "16g"
 configs = ["MC_Stream", "MC_Recovery", "MC_MultiRecovery"]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 only_expected = true
 hazards = [
   { module = "MC_Stream", hazards = "SkipReadByte", expected = "C1_InboundOrder" },
@@ -47,16 +43,12 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Stream", names = ["NoAccepted", "NoConnected", "NoDialFailed", "NoRead", "NoNeedMore", "NoSegment", "NoDelivered", "NoResponded", "NoWritten", "NoWriteErrorClosed", "NoClosed"] },
   { module = "MC_Recovery", names = ["NoExecDone", "NoEngineRestarted", "NoDeliveredAfterRecovery", "NoWrittenAfterRecovery"] },
 ]
 
 [suite.parts.liveness]
-workers = 16
-heap = "16g"
 configs = [
   { module = "MC_LivenessStream", live = false },
   { module = "MC_Recovery", live = true },

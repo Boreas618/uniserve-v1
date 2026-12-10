@@ -18,7 +18,7 @@
   rank's and reports the model's `done` to the `Word`.
 
 Usage:
-    tlc_drive.py [--seed S] [--deps-dir DIR] [scheduler|executor|all]
+    tlc_drive.py [--seed S] [scheduler|executor|all]
 """
 
 from __future__ import annotations
@@ -40,7 +40,6 @@ REPO = VERIF_DIR.parents[1]
 sys.path.insert(0, str(VERIF_DIR))
 sys.path.append(str(HERE))
 import core_rs  # noqa: E402
-import core_compile  # noqa: E402
 import tlc_sim  # noqa: E402
 import tool_paths  # noqa: E402
 
@@ -458,27 +457,17 @@ REPLAYS = {
 }
 
 
-def run_replay(
-    name: str, deps_tuple: tuple[Path, Path, Path, Path], seed: int
-) -> int:
+def run_replay(name: str, seed: int) -> int:
     driver_rs, configs, payload = REPLAYS[name]
-    roots = (
-        ("serving",)
-        if name == "drain_wave"
-        else ("executor",)
-        if name == "executor"
-        else ("scheduler",)
-    )
     spec = shared_tlc_drive.ReplaySpec(
         name=name,
         model_dir="tools/verification/scheduler",
         configs=configs,
-        roots=roots,
         driver_rs=driver_rs,
     )
     with tempfile.TemporaryDirectory(prefix=f"tlc-drive-{name}-") as tmp:
         tmp_path = Path(tmp)
-        driver = shared_tlc_drive.compile_driver(spec, deps_tuple, tmp_path)
+        driver = shared_tlc_drive.compile_driver(spec, tmp_path)
         rc = 0
         for idx, (cfg, num, depth) in enumerate(configs):
             if name == "drain_wave":
@@ -517,10 +506,8 @@ def main() -> int:
         choices=("scheduler", "executor", "drain_wave", "all"),
     )
     ap.add_argument("--seed", type=int, default=12345)
-    ap.add_argument("--deps-dir", type=Path, default=None)
     args = ap.parse_args()
 
-    deps_tuple = core_compile.find_compatible_verus_deps(args.deps_dir)
     targets = (
         ("scheduler", "executor", "drain_wave")
         if args.target == "all"
@@ -528,7 +515,7 @@ def main() -> int:
     )
     rc = 0
     for name in targets:
-        if run_replay(name, deps_tuple, args.seed) != 0:
+        if run_replay(name, args.seed) != 0:
             rc = 1
     return rc
 

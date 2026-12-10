@@ -32,7 +32,7 @@ and an `Admit` that starts past a block boundary names the tails it clones. `Add
 the driver follows the request to it.
 
 Usage:
-    tlc_drive.py [CFG ...] [--num N] [--depth D] [--seed S] [--deps-dir DIR]
+    tlc_drive.py [CFG ...] [--num N] [--depth D] [--seed S]
 """
 
 from __future__ import annotations
@@ -62,8 +62,8 @@ if str(VERIF_ROOT) not in sys.path:
     sys.path.insert(0, str(VERIF_ROOT))
 import tool_paths  # noqa: E402
 
-shared_hazards = tool_paths.load_module(
-    "_ctx_core_compile", VERIF_ROOT / "core_compile.py"
+cargo_driver = tool_paths.load_module(
+    "_ctx_cargo_driver", VERIF_ROOT / "cargo_driver.py"
 )
 tlc_sim = tool_paths.load_module("_ctx_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py")
 
@@ -476,29 +476,15 @@ KEY_DIGEST_RS = (HERE / "key_digest.rs").read_text()
 CONTEXTS_DRIVER_RS = KEY_DIGEST_RS + (HERE / "driver.rs").read_text()
 
 
-def compile_driver(
-    tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]
-) -> Path:
-    """Compiles the isolated `hlse_core` crate and the replay driver."""
-    src_dir = tmp_path / "src"
-    shared_hazards.copy_core_subset(("contexts",), src_dir, CONTEXTS_DRIVER_RS)
-
-    core_rlib = tmp_path / "libhlse_core.rlib"
-    res = shared_hazards.compile_core_rlib(
-        src_dir, core_rlib, deps_tuple, verification=True
+def compile_driver(tmp_path: Path) -> Path:
+    """Compiles the replay driver against shipped `hlse-core` via Cargo."""
+    return cargo_driver.build_driver(
+        "driver_contexts",
+        CONTEXTS_DRIVER_RS,
+        tmp_path,
+        verification=True,
+        opt_level=1,
     )
-    if res.returncode != 0:
-        raise RuntimeError(f"compiling hlse_core failed:\n{res.stderr}")
-
-    drv_src = tmp_path / "driver.rs"
-    drv_src.write_text(CONTEXTS_DRIVER_RS)
-    drv_bin = tmp_path / "driver"
-    res = shared_hazards.compile_core_bin(
-        drv_src, drv_bin, core_rlib, deps_tuple, opt_level="1"
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"compiling the replay driver failed:\n{res.stderr}")
-    return drv_bin
 
 
 def run_config(
@@ -548,7 +534,6 @@ def main() -> int:
     )
     ap.add_argument("--depth", type=int, default=60, help="steps per behaviour")
     ap.add_argument("--seed", type=int, default=12345, help="base TLC seed")
-    ap.add_argument("--deps-dir", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=len(ALL_CONFIGS))
     args = ap.parse_args()
 
@@ -557,11 +542,9 @@ def main() -> int:
         if c not in CONFIG_DECLS:
             raise SystemExit(f"unknown config {c!r}; valid: {ALL_CONFIGS}")
 
-    deps_tuple = shared_hazards.find_compatible_verus_deps(args.deps_dir)
-
     with tempfile.TemporaryDirectory(prefix="tlc-drive-ctx-") as tmp:
         tmp_path = Path(tmp)
-        drv_bin = compile_driver(tmp_path, deps_tuple)
+        drv_bin = compile_driver(tmp_path)
 
         all_ok = True
         workers = max(1, min(args.workers, len(cfgs)))

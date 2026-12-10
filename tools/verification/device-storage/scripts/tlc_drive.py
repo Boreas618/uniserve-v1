@@ -63,7 +63,7 @@ disagree, and both states and the behaviour that led to it are written to `--out
 
 Usage:
     tlc_drive.py [CFG ...] [--num N] [--batches B] [--depth D] [--seed S] [--jobs J]
-                 [--deps-dir DIR] [--out DIR]
+                 [--out DIR]
 """
 
 from __future__ import annotations
@@ -94,8 +94,8 @@ sys.path.insert(0, str(VERIF_ROOT))
 sys.path.insert(0, str(HERE))
 import tool_paths  # noqa: E402
 
-shared_hazards = tool_paths.load_module(
-    "_ds_core_compile", VERIF_ROOT / "core_compile.py"
+cargo_driver = tool_paths.load_module(
+    "_ds_cargo_driver", VERIF_ROOT / "cargo_driver.py"
 )
 tlc_sim = tool_paths.load_module(
     "_ds_shared_tlc_sim", VERIF_ROOT / "tlc_sim.py"
@@ -589,62 +589,22 @@ EXECUTOR_RS = (HERE / "driver.rs").read_text()
 RECLAIM_EXECUTOR_RS = (HERE / "reclaim_driver.rs").read_text()
 
 
-def compile_executors(
-    deps_tuple: tuple[Path, Path, Path, Path], tmp_path: Path
-) -> tuple[Path, Path]:
-    """Compile `core/src/device_storage/` and both executors (`DeviceStorage` and `ReclaimQueue`).
+def compile_executors(tmp_path: Path) -> tuple[Path, Path]:
+    """Compile `hlse-core` (without `verification`) and both executors via Cargo.
 
     Without the `verification` feature: the inputs that report an effect can then only
     come from its output.
     """
-    deps = deps_tuple[0]
-    src_dir = tmp_path / "src"
-    shared_hazards.copy_core_subset(
-        ("device_storage",), src_dir, EXECUTOR_RS + "\n" + RECLAIM_EXECUTOR_RS
+    built = cargo_driver.build_drivers(
+        {
+            "device_storage_executor": EXECUTOR_RS,
+            "device_storage_reclaim": RECLAIM_EXECUTOR_RS,
+        },
+        tmp_path,
+        verification=False,
+        opt_level=1,
     )
-    core_rlib = tmp_path / "libhlse_core.rlib"
-    res = shared_hazards.compile_core_rlib(
-        src_dir, core_rlib, deps_tuple, verification=False
-    )
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"failed to compile core/src/device_storage:\n{res.stderr[-4000:]}"
-        )
-
-    def build_bin(name: str, source: str) -> Path:
-        exe_rs = tmp_path / f"{name}.rs"
-        exe_rs.write_text(source)
-        exe = tmp_path / name
-        r = subprocess.run(
-            [
-                tool_paths.find_rustc(),
-                "--edition=2024",
-                "-C",
-                "panic=abort",
-                "-C",
-                "opt-level=1",
-                "-Awarnings",
-                "--crate-type=bin",
-                "-L",
-                f"dependency={deps}",
-                "-L",
-                f"dependency={tmp_path}",
-                "--extern",
-                f"hlse_core={core_rlib}",
-                str(exe_rs),
-                "-o",
-                str(exe),
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
-            raise RuntimeError(f"failed to compile {name}:\n{r.stderr[-4000:]}")
-        return exe
-
-    return build_bin("executor", EXECUTOR_RS), build_bin(
-        "reclaim_executor", RECLAIM_EXECUTOR_RS
-    )
+    return built["device_storage_executor"], built["device_storage_reclaim"]
 
 
 # ---------------------------------------------------------------------------
@@ -2245,13 +2205,6 @@ def divergence(
     return f"{first} (the difference, both states and the behaviour: {path})"
 
 
-def default_deps_dir() -> Path | None:
-    target = os.environ.get("CARGO_TARGET_DIR")
-    if target and (Path(target) / "debug" / "deps").is_dir():
-        return Path(target) / "debug" / "deps"
-    return None
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Replay TLC behaviours of DeviceStorage.tla into the shipped DeviceStorage."
@@ -2292,12 +2245,6 @@ def main() -> int:
         help="configurations at once, each one TLC worker and one replay (default: 4)",
     )
     ap.add_argument(
-        "--deps-dir",
-        type=Path,
-        default=None,
-        help="Verus dependencies (default: $CARGO_TARGET_DIR/debug/deps)",
-    )
-    ap.add_argument(
         "--out",
         type=Path,
         default=Path(os.environ["TLC_LOGS"])
@@ -2320,11 +2267,8 @@ def main() -> int:
             )
             return 2
 
-    deps_tuple = shared_hazards.find_compatible_verus_deps(
-        args.deps_dir or default_deps_dir()
-    )
     with tempfile.TemporaryDirectory(prefix="tlc-drive-device-storage-") as tmp:
-        exe, reclaim_exe = compile_executors(deps_tuple, Path(tmp))
+        exe, reclaim_exe = compile_executors(Path(tmp))
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=max(1, args.jobs)
         ) as pool:

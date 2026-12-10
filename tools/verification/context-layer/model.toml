@@ -1,11 +1,5 @@
-[tlc]
-workers = 32
-heap = "32g"
-
 [proof]
-threads = 16
 stretch = 6
-z3_memory_mb = 8192
 z3_seconds = 180
 smt_logic = "ALL"
 modules = ["ContextProof", "ContextStep1", "ContextStep2", "ContextStep3", "ContextStep"]
@@ -25,28 +19,26 @@ default_parts = ["design", "hazards", "witnesses", "verus", "trace", "bidirectio
 
 [suite.parts.design]
 configs = [
-  { module = "MC_Text", workers = 24, heap = "48g" },
-  { module = "MC_Hybrid", workers = 24, heap = "48g" },
-  { module = "MC_Window", workers = 12, heap = "24g" },
-  { module = "MC_Content", workers = 4, heap = "8g" },
-  { module = "MC_Handoff", workers = 12, heap = "24g" },
-  { module = "MC_Groups", workers = 24, heap = "48g" },
-  { module = "MC_Mtp", workers = 12, heap = "24g" },
-  { module = "MC_MtpLong", workers = 8, heap = "16g" },
-  { module = "MC_Tenants", workers = 8, heap = "16g" },
-  { module = "MC_Replace", workers = 8, heap = "16g" },
-  { module = "MC_GroupFault", workers = 12, heap = "24g" },
-  { module = "MC_Tier", workers = 8, heap = "16g" },
-  { module = "MC_Disagg", workers = 8, heap = "16g" },
-  { module = "MC_SkipReading", workers = 8, heap = "16g" },
-  { module = "MC_NoWrite", workers = 8, heap = "16g" },
-  { module = "MC_Tail", workers = 16, heap = "32g" },
-  { module = "MC_Snapshots", workers = 16, heap = "32g" },
+  "MC_Text",
+  "MC_Hybrid",
+  "MC_Window",
+  "MC_Content",
+  "MC_Handoff",
+  "MC_Groups",
+  "MC_Mtp",
+  "MC_MtpLong",
+  "MC_Tenants",
+  "MC_Replace",
+  "MC_GroupFault",
+  "MC_Tier",
+  "MC_Disagg",
+  "MC_SkipReading",
+  "MC_NoWrite",
+  "MC_Tail",
+  "MC_Snapshots",
 ]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 hazards = [
   { module = "MC_Text", hazards = "CommitAll", expected = "Coherent" },
   { module = "MC_Hybrid", hazards = "KeepLive", expected = "Coherent" },
@@ -87,8 +79,6 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Text", names = ["NoHit", "NoRejected", "NoDone", "NoDeduplicated", "NoReclaimed", "NoReplaced", "NoFaultCommit", "NoOverlapped", "NoBehind", "NoLandedBehind", "NoDiscarded", "NoWithdrawn", "NoShort", "NoLearned"] },
   { module = "MC_Hybrid", names = ["NoSnapshotHit", "NoFaultCommit", "NoDraftBoundary"] },

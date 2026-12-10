@@ -3,11 +3,10 @@
 # One entry per property: its identifier, the module that states it, its kind, its statement, the
 # formulas that state it, what it rests on, the hazards that violate it, and its status: proved
 # (TLAPS, under the assumptions `assumes` names, `proof/SchedProof.tla` for S1 to S5,
-# `proof/ExecProof.tla` for X1 to X4, `log.md` entry 15, `proof/CoreProof.tla` for the core
-# scheduler's C1 to C4, R1 to R3 and S2, `log.md` entry 18, `proof/ShortageReliefProof.tla` for
-# SR1 to SR4, and `proof/StorePacingProof.tla` for SP1 to SP4, `log.md` entry 20) or checked
-# (model checking on stated configurations, and for the step properties the step traces of the
-# implementation).
+# `proof/ExecProof.tla` for X1 to X4, `proof/CoreProof.tla` for the core scheduler's C1 to C4,
+# R1 to R3 and S2, `proof/ShortageReliefProof.tla` for SR1 to SR4, and `proof/StorePacingProof.tla`
+# for SP1 to SP4) or checked (model checking on stated configurations, and for the step properties
+# the step traces of the implementation).
 
 [[property]]
 id = "S1"
@@ -108,7 +107,7 @@ violated_by = ["ViewUnheld", "NoWatchdog"]
 status = "checked"
 configurations = ["MC_Step", "MC_Stale", "MC_Short", "MC_Host", "MC_Starve"]
 not_proved = """Checked in every configuration of the model under `FairSpec`, none of which has a \
-symmetry (log.md entries 11, 12 and 14). Not proved: S1 to S5 (`proof/SchedProof.tla`) and X1 to X4 \
+symmetry. Not proved: S1 to S5 (`proof/SchedProof.tla`) and X1 to X4 \
 (`proof/ExecProof.tla`) are proved in TLAPS; a proof of `Progress` ranks each request's calls through \
 the scheduler's passes, the pool's answers and the executor's batches with ENABLED over the whole \
 model, which TLAPS's support for ENABLED does not reach."""
@@ -375,8 +374,8 @@ assumptions = ["FairSpec", "every launched batch ends"]
 violated_by = []
 status = "checked"
 configurations = ["MC_Relief"]
-not_proved = """Checked in a complete symmetry-free TLC search of `MC_Relief` under `FairSpec` \
-(log.md entry 20). Not proved: SR1 to SR4 and `UnitsConserved` (`proof/ShortageReliefProof.tla`) \
+not_proved = """Checked in a complete symmetry-free TLC search of `MC_Relief` under `FairSpec`. \
+Not proved: SR1 to SR4 and `UnitsConserved` (`proof/ShortageReliefProof.tla`) \
 are proved in TLAPS; a proof of `Progress` requires ENABLED reasoning over the full protocol."""
 
 # The scheduler driver's host-tier `copy_budget` store pacing, deferred eviction behind
@@ -461,6 +460,6 @@ violated_by = []
 status = "checked"
 configurations = ["MC_Pacing", "MC_PacingSmall"]
 not_proved = """Checked in complete symmetry-free TLC searches of `MC_Pacing` and \
-`MC_PacingSmall` under `FairSpec` (log.md entry 20). Not proved: SP1 to SP4 \
+`MC_PacingSmall` under `FairSpec`. Not proved: SP1 to SP4 \
 (`proof/StorePacingProof.tla`) are proved in TLAPS; a proof of `Progress` requires ENABLED \
 reasoning over the full protocol."""

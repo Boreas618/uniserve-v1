@@ -1,6 +1,4 @@
 [tlc]
-workers = 32
-heap = "32g"
 live_module = "PlaneFinality"
 live_properties = ["Finality", "Released"]
 
@@ -19,17 +17,15 @@ default_parts = ["design", "hazards", "validation", "witnesses", "finality"]
 
 [suite.parts.design]
 configs = [
-  { module = "MC_Handoff", workers = 8, heap = "16g" },
-  { module = "MC_Reshard", workers = 8, heap = "16g" },
-  { module = "MC_Hybrid", workers = 8, heap = "16g" },
-  { module = "MC_Stale", workers = 16, heap = "32g" },
-  { module = "MC_Reuse", workers = 32, heap = "64g" },
-  { module = "MC_Switch", workers = 96, heap = "200g" },
+  "MC_Handoff",
+  "MC_Reshard",
+  "MC_Hybrid",
+  "MC_Stale",
+  "MC_Reuse",
+  "MC_Switch",
 ]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 only = "Faithful Filled Integrity Reserved LeaseHeld Holding UnkeyedPushed OneKey Resharded"
 hazards = [
   { module = "MC_Handoff", hazards = "EarlyRelease", expected = "LeaseHeld" },
@@ -45,8 +41,6 @@ hazards = [
 ]
 
 [suite.parts.validation]
-workers = 4
-heap = "8g"
 only_expected = true
 hazards = [
   { module = "MC_Handoff", hazards = "KeyedTail", expected = "Filled|Faithful" },
@@ -57,8 +51,6 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Handoff", names = ["NoPush", "NoRead", "NoPullHost", "NoPullStore", "NoUnkeyedRead", "NoStaleMiss", "NoExpiredRead", "NoFailedPush", "NoLapsedHold"] },
   { module = "MC_Reuse", names = ["NoReuse"] },
@@ -69,15 +61,15 @@ witnesses = [
 
 [suite.parts.finality]
 configs = [
-  { module = "MC_Handoff", live = true, workers = 8, heap = "32g" },
-  { module = "MC_Reshard", live = true, workers = 8, heap = "32g" },
-  { module = "MC_Hybrid", live = true, workers = 16, heap = "64g" },
-  { module = "MC_Stale", live = true, workers = 48, heap = "192g" },
-  { module = "MC_FinalityReuse", workers = 8, heap = "64g" },
-  { module = "MC_FinalitySwitch", workers = 8, heap = "64g" },
-  { module = "MC_FinalityRoom", workers = 8, heap = "64g" },
+  { module = "MC_Handoff", live = true },
+  { module = "MC_Reshard", live = true },
+  { module = "MC_Hybrid", live = true },
+  { module = "MC_Stale", live = true },
+  "MC_FinalityReuse",
+  "MC_FinalitySwitch",
+  "MC_FinalityRoom",
 ]
 hazards = [
-  { module = "MC_FinalityRoom", hazards = "ReserveFirst", expected = "Finality", workers = 4, heap = "8g" },
-  { module = "MC_FinalityRoom", hazards = "UnleasedHold", expected = "Finality", workers = 4, heap = "8g" },
+  { module = "MC_FinalityRoom", hazards = "ReserveFirst", expected = "Finality" },
+  { module = "MC_FinalityRoom", hazards = "UnleasedHold", expected = "Finality" },
 ]

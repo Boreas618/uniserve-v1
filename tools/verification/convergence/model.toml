@@ -1,11 +1,5 @@
-[tlc]
-workers = 32
-heap = "32g"
-
 [proof]
-threads = 8
 stretch = 2
-z3_memory_mb = 8000
 smt_logic = "ALL"
 modules = [
   "MemberExecProof", "SanitizerProof", "RevisionsProof", "ActionProperties",
@@ -30,8 +24,6 @@ default_parts = ["design", "hazards", "validation", "witnesses", "verus", "trace
 
 [suite.parts.design]
 parallel = false
-workers = 16
-heap = "48g"
 configs = [
   "MC_Sanitizer", "MC_MemberExec", "MC_Program", "MC_Revisions", "MC_Handover",
   "MC_Unproven", "MC_Lease", "MC_UnprovenTarget", "MC_ReplicasUnproven", "MC_Steer",
@@ -41,8 +33,6 @@ configs = [
 ]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 hazards = [
   { module = "MC_Generation", hazards = "PerRankSwitch", expected = "OneGeneration" },
   { module = "MC_Generation", hazards = "RollbackPerRank", expected = "NoNewAfterRollback|OneGeneration" },
@@ -90,8 +80,6 @@ hazards = [
 ]
 
 [suite.parts.validation]
-workers = 4
-heap = "8g"
 only_expected = true
 hazards = [
   { module = "MC_Generation", hazards = "RollbackPerRank", expected = "OneGeneration" },
@@ -106,8 +94,6 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Generation", names = ["NoCommit", "NoRollback", "NoNewBatch", "NoRunAfterRollback", "NoHotSubsetTrial"] },
   { module = "MC_Epoch", names = ["NoCommit", "NoRollback", "NoGrow", "NoKeepRead", "NoLend", "NoTargetRequest"] },
@@ -135,4 +121,4 @@ checks = [{ kind = "verus", label = "Verus core/src/updater/" }]
 checks = [{ kind = "cmd", label = "rust->tlc convergence", argv = ["{PYTHON}", "./steps.py", "enumeration", "{PREP_DIR}"], passthrough = true, prepare_glob_missing = { env_var = "CONVERGENCE_TRANSITIONS", default_dir = "{TLC_LOGS}/enumeration", glob = "*.jsonl", command = ["cargo", "test", "--manifest-path", "{ROOT}/Cargo.toml", "-p", "daemon", "--lib", "--", "updates::enumeration"] } }]
 
 [suite.parts.bidirectional]
-checks = [{ kind = "cmd", label = "tlc->rust convergence", argv = ["{PYTHON}", "./tlc_drive.py"], pass_deps_dir = true, passthrough = true }]
+checks = [{ kind = "cmd", label = "tlc->rust convergence", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]

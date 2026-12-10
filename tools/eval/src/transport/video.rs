@@ -7,11 +7,10 @@
 //! so no media work delays the next request; even an invalid body is kept for
 //! the run's failure artifacts.
 //!
-//! The baselines (SGLang, vLLM-Omni, FastVideo) take a video request in their
-//! own forms, which name the request's task as the MiniMax-H3 video family's
-//! forms do (`t2va`, `fl2va`, `ref2va`): the forms are those systems' APIs for
-//! that family, and HLSE's body is translated into them so that each is
-//! asked for the same work.
+//! External baseline backends (SGLang, vLLM-Omni, FastVideo) take a video
+//! request in their own forms; the point's `video.native_task` (or the row's
+//! `task` field) declares the backend task identifier rather than hardcoding a
+//! model family.
 
 use std::collections::BTreeMap;
 
@@ -67,7 +66,7 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_object).cloned().collect())
         .unwrap_or_default();
-    let task = family_task(&references)?;
+    let task = resolve_native_task(payload, video.native_task.as_deref())?;
     let field = |key: &str| payload.get(key).cloned().unwrap_or(Value::Null);
     match video.backend {
         VideoBackend::Hlse => unreachable!("handled above"),
@@ -124,8 +123,12 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
                 .filter_map(|reference| reference.get("frame_index").cloned())
                 .collect();
             ensure!(
-                keyframes.is_empty() || task == "fl2va",
-                "vLLM-Omni takes keyframes only for fl2va"
+                keyframes.is_empty()
+                    || references.iter().all(|reference| {
+                        reference.contains_key("frame_index")
+                            && reference.get("type").and_then(Value::as_str) == Some("image")
+                    }),
+                "vLLM-Omni accepts keyframes only when every reference is an anchored image"
             );
             let steps = video.num_inference_steps.context("vLLM-Omni's schedule")?;
             let mut extra = Map::new();
@@ -227,7 +230,7 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
             if seconds.fract() == 0.0 {
                 body.insert("seconds".into(), seconds.into());
             }
-            if task == "t2va" {
+            if references.is_empty() {
                 return Ok(Native::Json(body));
             }
             let mut typed: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
@@ -268,30 +271,23 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
     }
 }
 
-/// The family's task the baselines' forms name: no reference is `t2va`, image
-/// anchors alone (each with a `frame_index`) are `fl2va`, any reference without
-/// an anchor is `ref2va`.
-///
-/// # Errors
-///
-/// When a video or audio reference carries an anchor, which no task takes.
-pub fn family_task(references: &[Map<String, Value>]) -> Result<&'static str> {
-    if references.is_empty() {
-        return Ok("t2va");
-    }
-    if references
-        .iter()
-        .any(|reference| !reference.contains_key("frame_index"))
+/// Resolves the backend task name for a non-HLSE baseline video request from
+/// the row payload's `task` field or the point's `video.native_task`.
+fn resolve_native_task<'a>(
+    payload: &'a Map<String, Value>,
+    configured: Option<&'a str>,
+) -> Result<&'a str> {
+    if let Some(task) = payload
+        .get("task")
+        .and_then(Value::as_str)
+        .filter(|task| !task.is_empty())
     {
-        return Ok("ref2va");
+        return Ok(task);
     }
-    ensure!(
-        references
-            .iter()
-            .all(|reference| reference.get("type").and_then(Value::as_str) == Some("image")),
-        "only image references may anchor a keyframe"
-    );
-    Ok("fl2va")
+    if let Some(task) = configured.filter(|task| !task.is_empty()) {
+        return Ok(task);
+    }
+    bail!("non-HLSE video backend requires `video.native_task` or a per-row `task` field")
 }
 
 /// A type-grouping backend presents images, then videos, then audio: the

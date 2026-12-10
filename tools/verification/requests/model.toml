@@ -14,13 +14,9 @@ modules = ["requests::handlers", "requests::spec"]
 default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "trace", "bidirectional"]
 
 [suite.parts.design]
-workers = 16
-heap = "16g"
 configs = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 only_expected = true
 hazards = [
   { module = "MC_Decode", hazards = "PartialRankCommit", expected = "Q1_TokenFromCompletedStep" },
@@ -36,8 +32,6 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Decode", names = ["NoAdmitted", "NoMounted", "NoLaunched", "NoRankDone", "NoCtxCommitted", "NoPosCommitted", "NoTokenCommitted", "NoRequestDone", "NoStopped", "NoMapped", "NoDiscarded", "NoForgotten", "NoPipelined", "NoSpeculativeCommit"] },
   { module = "MC_Loss", names = ["NoLost"] },
@@ -45,8 +39,6 @@ witnesses = [
 ]
 
 [suite.parts.liveness]
-workers = 16
-heap = "32g"
 live = true
 configs = ["MC_Decode", "MC_Loss", "MC_MultiReq", "MC_Preempt"]
 
