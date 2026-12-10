@@ -65,6 +65,9 @@ pub(super) struct Store {
     /// The descriptor of every storage the server holds, with its record: the ledger's storages
     /// by the ledger's numbers, and the parts of host regions from [`PARTS`] on.
     pub(super) storages: HashMap<StorageId, Backing>,
+    /// Subset of [`Self::storages`] located on the host (`Location::Host`), indexed for O(host)
+    /// [`Server::host_storage`] accounting without scanning tens of thousands of GPU storages.
+    pub(super) host_storages: BTreeSet<StorageId>,
     /// The number the next part of a host region takes.
     pub(super) next_part: StorageId,
     /// The only record of the storage the server retains, its claims, epochs, writers, quotas,
@@ -91,6 +94,7 @@ impl Store {
     pub(super) fn new() -> Self {
         Self {
             storages: HashMap::new(),
+            host_storages: BTreeSet::new(),
             next_part: PARTS,
             // The location numbers below `GPUS` are the GPUs the quotas hold on, each given to
             // a GPU's UUID as the server first sees it.
@@ -112,8 +116,15 @@ impl Store {
         tally: quota::Tally,
         totals: BTreeMap<[u8; 16], u64>,
     ) -> Self {
+        let host_storages = storages
+            .iter()
+            .filter_map(|(&id, backing)| {
+                matches!(backing.record.location, Location::Host { .. }).then_some(id)
+            })
+            .collect();
         Self {
             storages,
+            host_storages,
             next_part,
             ledger,
             ledger_version: 0,
@@ -130,12 +141,28 @@ impl Store {
         self.weights_cache.clear();
     }
 
+    /// Inserts `backing` under `storage`, keeping [`Self::host_storages`] synchronized.
+    pub(super) fn insert_backing(&mut self, storage: StorageId, backing: Backing) {
+        if matches!(backing.record.location, Location::Host { .. }) {
+            self.host_storages.insert(storage);
+        } else {
+            self.host_storages.remove(&storage);
+        }
+        self.storages.insert(storage, backing);
+    }
+
+    /// Removes `storage` from [`Self::storages`] and [`Self::host_storages`].
+    pub(super) fn remove_backing(&mut self, storage: &StorageId) -> Option<Backing> {
+        self.host_storages.remove(storage);
+        self.storages.remove(storage)
+    }
+
     /// Inserts a host-region part outside the ledger's storage namespace ([`PARTS`] and up).
     pub(super) fn alloc_part(&mut self, backing: Backing) -> StorageId {
         let storage = self.next_part;
         self.next_part += 1;
         self.note_change();
-        self.storages.insert(storage, backing);
+        self.insert_backing(storage, backing);
         storage
     }
 
@@ -621,7 +648,7 @@ impl Server {
     /// record states the KV cache segment it is for, which its quota entry names.
     pub(super) fn back(&mut self, storage: StorageId, backing: Backing) {
         self.store.note_change();
-        self.store.storages.insert(storage, backing);
+        self.store.insert_backing(storage, backing);
         self.count(storage);
     }
 

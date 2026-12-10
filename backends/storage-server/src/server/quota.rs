@@ -79,6 +79,10 @@ pub(super) struct Tally {
     /// location: O(1) derived index rebuilt by [`Self::from_ledger`], used to match an engine
     /// head's worker scopes to the GPUs they actually occupy without scanning all storages/tensors.
     scope_locations: BTreeMap<(DeploymentId, ScopeId, u64), BTreeMap<LocationId, usize>>,
+    /// Reference count of ledger storages counted for `(deployment, epoch)` at each `LocationId`,
+    /// maintained incrementally in O(1) per storage change so `Server::gpu_epoch_holders` never
+    /// scans the full tensor/storage tables.
+    gpu_epoch_storages: BTreeMap<LocationId, BTreeMap<(DeploymentId, u64), usize>>,
 }
 
 /// Where one storage is counted.
@@ -124,6 +128,12 @@ impl Tally {
                 .entry(place.quota.1)
                 .or_insert(0) += 1;
         }
+        if !place.entry.2.is_empty() {
+            let gpu_epochs = self.gpu_epoch_storages.entry(place.quota.1).or_default();
+            for &epoch in &place.entry.2 {
+                *gpu_epochs.entry((place.quota.0, epoch)).or_insert(0) += 1;
+            }
+        }
         self.counted.insert(storage, place);
     }
 
@@ -168,6 +178,34 @@ impl Tally {
                     self.scope_locations.remove(&key);
                 }
             }
+        }
+        if !place.entry.2.is_empty()
+            && let Some(gpu_epochs) = self.gpu_epoch_storages.get_mut(&place.quota.1)
+        {
+            for &epoch in &place.entry.2 {
+                let key = (place.quota.0, epoch);
+                if let Some(count) = gpu_epochs.get_mut(&key) {
+                    *count -= 1;
+                    if *count == 0 {
+                        gpu_epochs.remove(&key);
+                    }
+                }
+            }
+            if gpu_epochs.is_empty() {
+                self.gpu_epoch_storages.remove(&place.quota.1);
+            }
+        }
+    }
+
+    /// Extends `out` with every `(deployment, epoch)` that currently retains or holds at least one
+    /// ledger storage on `location`.
+    pub(super) fn extend_gpu_storage_epochs(
+        &self,
+        location: LocationId,
+        out: &mut BTreeSet<(DeploymentId, u64)>,
+    ) {
+        if let Some(epochs) = self.gpu_epoch_storages.get(&location) {
+            out.extend(epochs.keys().copied());
         }
     }
 
@@ -565,15 +603,10 @@ impl Server {
             };
             match ov.owner {
                 WindowOwner::Proc(proc_id) => {
-                    let Some(process) = self
-                        .store
-                        .ledger
-                        .list_procs()
-                        .find(|(id, _)| *id == proc_id)
-                    else {
+                    let Some(process) = self.store.ledger.proc(proc_id) else {
                         continue;
                     };
-                    let identity = process.1.identity;
+                    let identity = process.identity;
                     if !selected_deployment(identity.deployment) {
                         continue;
                     }
@@ -583,7 +616,7 @@ impl Server {
                     *usage
                         .entry((Some(identity.deployment), ov.gpu))
                         .or_default()
-                        .entry((tag, Some(scope.clone()), vec![process.1.epoch], None))
+                        .entry((tag, Some(scope.clone()), vec![process.epoch], None))
                         .or_default() += ov.bytes;
                 }
                 WindowOwner::TransferServer => {

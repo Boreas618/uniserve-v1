@@ -23,6 +23,48 @@ pub(super) struct RetainedSourceBatch {
     tensors: HashMap<(Key, Gpu), (usize, u64, u64)>,
 }
 
+/// Target storages to allocate on one destination GPU during local P2P weight derivation.
+struct GpuBatchJob {
+    gpu: Gpu,
+    device: platform::DeviceId,
+    entries: Vec<(usize, u64)>,
+}
+
+/// Per-GPU outcome from [`allocate_gpu_batch`], carrying any storages already allocated before
+/// an error so the caller can roll back every GPU atomically.
+type GpuBatchOutcome = (
+    platform::DeviceId,
+    Vec<(usize, u64, StorageRecord, OwnedFd)>,
+    Option<Error>,
+);
+
+/// Allocates all target weight storages for one destination `gpu` via `AllocateBatch`, chunked by
+/// `service::frame::MAX_DESCRIPTORS` (`SCM_MAX_FD`). On any chunk failure, returns the storages
+/// granted by earlier chunks alongside the error so the caller frees them atomically.
+fn allocate_gpu_batch(
+    client: &crate::storage::client::StorageClient,
+    job: GpuBatchJob,
+) -> GpuBatchOutcome {
+    let mut granted = Vec::with_capacity(job.entries.len());
+    for chunk in job.entries.chunks(service::frame::MAX_DESCRIPTORS) {
+        let sizes: Vec<u64> = chunk.iter().map(|&(_, bytes)| bytes).collect();
+        match client.allocate_batch(
+            "allocating target weight storages for local P2P derive",
+            Location::Device { gpu: job.gpu },
+            sizes,
+        ) {
+            Ok(batch) => {
+                for (&(tensor_idx, _), (storage_id, record, descriptor)) in chunk.iter().zip(batch)
+                {
+                    granted.push((tensor_idx, storage_id, record, descriptor));
+                }
+            }
+            Err(error) => return (job.device, granted, Some(error)),
+        }
+    }
+    (job.device, granted, None)
+}
+
 /// Attempts to derive all `tensors` from `spans` directly inside this resident `hlse engine` host via
 /// `DeviceRuntime::copy_engine().submit_ops(..., CopyPriority::Background)`, skipping the Transfer
 /// Server entirely.
@@ -136,8 +178,10 @@ pub(super) fn try_derive_local_copy(
         );
     }
 
-    // Allocate all target storages per destination GPU via `AllocateBatch`, guarded so any error
-    // before `Request::Put` returns them cleanly.
+    // Allocate target storages per destination GPU via `AllocateBatch` concurrently across GPUs
+    // over the multiplexed `StorageClient` UDS connection so Transfer Server's per-GPU allocator
+    // workers run in parallel. Guarded so any error across any GPU frees every allocated storage
+    // before returning.
     let client = store.client();
     let mut all_storage_ids: Vec<u64> = vec![0; tensors.len()];
     let mut all_allocated: Vec<(usize, platform::DeviceId, u64, StorageRecord, OwnedFd)> =
@@ -145,31 +189,65 @@ pub(super) fn try_derive_local_copy(
     let mut allocated_ids_so_far: Vec<u64> = Vec::with_capacity(tensors.len());
     let mut total_allocated_bytes = 0u64;
 
-    for (gpu, entries) in dst_by_gpu {
-        let device = gpu_to_device[&gpu];
-        let sizes: Vec<u64> = entries.iter().map(|(_, bytes)| *bytes).collect();
-        let batch = match client.allocate_batch(
-            "allocating target weight storages for local P2P derive",
-            Location::Device { gpu },
-            sizes.clone(),
-        ) {
-            Ok(batch) => batch,
-            Err(error) => {
-                if !allocated_ids_so_far.is_empty() {
-                    let _ = store.free_storages(allocated_ids_so_far);
+    let gpu_jobs: Vec<GpuBatchJob> = dst_by_gpu
+        .into_iter()
+        .map(|(gpu, entries)| GpuBatchJob {
+            gpu,
+            device: gpu_to_device[&gpu],
+            entries,
+        })
+        .collect();
+    let outcomes: Vec<Result<GpuBatchOutcome>> = if gpu_jobs.len() <= 1 {
+        gpu_jobs
+            .into_iter()
+            .map(|job| Ok(allocate_gpu_batch(client, job)))
+            .collect()
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = gpu_jobs
+                .into_iter()
+                .map(|job| scope.spawn(move || allocate_gpu_batch(client, job)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().map_err(|_| {
+                        Error::Invariant("local derive allocate_batch worker panicked".into())
+                    })
+                })
+                .collect()
+        })
+    };
+
+    let mut first_error: Option<Error> = None;
+    for outcome in outcomes {
+        match outcome {
+            Ok((device, granted, err)) => {
+                for (tensor_idx, storage_id, record, descriptor) in granted {
+                    allocated_ids_so_far.push(storage_id);
+                    all_storage_ids[tensor_idx] = storage_id;
+                    total_allocated_bytes = total_allocated_bytes.saturating_add(record.bytes);
+                    all_allocated.push((tensor_idx, device, storage_id, record, descriptor));
                 }
-                for mapping in imported_source_storages.into_values() {
-                    let _ = mapping.release_mapping();
+                if first_error.is_none() {
+                    first_error = err;
                 }
-                return Err(error);
             }
-        };
-        for ((tensor_idx, _), (storage_id, record, descriptor)) in entries.into_iter().zip(batch) {
-            allocated_ids_so_far.push(storage_id);
-            all_storage_ids[tensor_idx] = storage_id;
-            total_allocated_bytes = total_allocated_bytes.saturating_add(record.bytes);
-            all_allocated.push((tensor_idx, device, storage_id, record, descriptor));
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
+    }
+    if let Some(error) = first_error {
+        if !allocated_ids_so_far.is_empty() {
+            let _ = store.free_storages(allocated_ids_so_far);
+        }
+        for mapping in imported_source_storages.into_values() {
+            let _ = mapping.release_mapping();
+        }
+        return Err(error);
     }
 
     let mut unpublished = UnpublishedStorages::new(store, allocated_ids_so_far, None);
