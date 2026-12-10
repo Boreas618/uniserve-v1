@@ -151,6 +151,11 @@ pub enum Message {
     /// cache's lease, instead of being evicted. The reply is sent once no request remains and
     /// every lend the drain made ended.
     Drain(MigrationCause, Option<Instant>, bool, bool, Sender<()>),
+    /// Replies once the active drain has zero running, waiting, queued, or in-flight forward
+    /// batches (`running == 0 && in_flight == 0`), even while lent KV blocks still await
+    /// successor import, so idle per-epoch forward buffers (`StepPages`) can be released at once.
+    /// Dropped without replying if the drain is cancelled by `Resume`.
+    AwaitDrainIdle(Sender<()>),
     /// What a schedule of this scheduler is instantiated over (`Preparation`): the reply,
     /// which another thread instantiates a schedule with beside serving.
     Prepare(Sender<Preparation>),
@@ -893,6 +898,7 @@ impl Scheduler {
             Message::Drain(cause, deadline, shrink, lend, reply) => {
                 self.begin_drain(cause, deadline, shrink, lend, reply);
             }
+            Message::AwaitDrainIdle(reply) => self.await_drain_idle(reply),
             Message::Prepare(reply) => {
                 let _ = reply.send(self.schedule.preparation());
             }

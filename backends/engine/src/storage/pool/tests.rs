@@ -1350,4 +1350,32 @@ fn sync_entries_demand_maps_step_chunks_only_on_overwritten_placements() {
         .unwrap();
     assert_eq!(handle.mapped_chunks(), 3);
     assert_eq!(cache.extent().step_end(), step_end);
+
+    // Releasing idle step pages on drain resets mapped chunks to 0; a subsequent active slot
+    // placement on rollback transparently re-maps only the needed leading chunks.
+    let (released_chunks, released_bytes) = handle.release_all().unwrap();
+    assert_eq!(released_chunks, 3);
+    assert_eq!(released_bytes, full_step_bytes);
+    assert_eq!(handle.mapped_chunks(), 0);
+    assert_eq!(cache.extent().step_end(), step_start);
+
+    cache
+        .sync_entries(
+            [PendingEntry {
+                imported: false,
+                slot: 10,
+                class: ovw_class,
+                position: 0,
+                pages: &state_page,
+                reset: false,
+                writable: true,
+            }],
+            None,
+        )
+        .unwrap();
+    assert_eq!(handle.mapped_chunks(), 2);
+    assert_eq!(
+        cache.extent().step_end(),
+        step_start + chunk_lengths[0] + chunk_lengths[1]
+    );
 }

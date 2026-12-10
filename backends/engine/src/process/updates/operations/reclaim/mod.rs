@@ -298,8 +298,25 @@ pub(super) const fn running_block_keeps_non_exhausted(
     allows_bound || has_retained_releasable
 }
 
-/// Computes the fewest tail segments (from segment 1 upward) of `table` needed to free at least
-/// `needed_bytes` of unshared physical GPU memory, returning `(first_segment, kept_units)`.
+/// First segment index `>= 1` of the contiguous unshared suffix of `table` that can be withdrawn
+/// and released without crossing any segment shared with another live session. Returns
+/// `table.len()` when no unshared tail segment exists.
+pub(super) fn unshared_tail_start(
+    table: &[(storage::Segment, u32, u32)],
+    shared_segments: &BTreeSet<storage::Segment>,
+) -> usize {
+    if table.len() <= 1 {
+        return table.len();
+    }
+    table
+        .iter()
+        .rposition(|(seg, _, _)| shared_segments.contains(seg))
+        .map_or(1, |pos| (pos + 1).max(1))
+}
+
+/// Computes the fewest tail segments (from [`unshared_tail_start`] upward) of `table` needed to
+/// free at least `needed_bytes` of unshared physical GPU memory, returning `(first_segment,
+/// kept_units)`.
 pub(super) fn tail_plan(
     table: &[(storage::Segment, u32, u32)],
     shared_segments: &BTreeSet<storage::Segment>,
@@ -310,25 +327,20 @@ pub(super) fn tail_plan(
     if table.len() <= 1 || needed_bytes == 0 {
         return None;
     }
-    let has_unshared = table
-        .iter()
-        .skip(1)
-        .any(|(seg, _, _)| !shared_segments.contains(seg));
-    if !has_unshared {
+    let tail_start = unshared_tail_start(table, shared_segments);
+    if tail_start >= table.len() {
         return None;
     }
-    let first = (1..table.len())
+    let first = (tail_start..table.len())
         .rev()
         .find(|&first| {
-            let units: u64 = table
+            let units: u64 = table[first..]
                 .iter()
-                .skip(first)
-                .filter(|(seg, _, _)| !shared_segments.contains(seg))
                 .map(|&(_, _, units)| u64::from(units))
                 .sum();
             units.saturating_mul(unit_bytes) >= needed_bytes
         })
-        .unwrap_or(1);
+        .unwrap_or(tail_start);
     let &(_, start, _) = table.get(first)?;
     Some((first, start.saturating_sub(reserved)))
 }
@@ -589,10 +601,9 @@ fn reclaim_claimed_regions(
             } else {
                 &empty_shared
             };
-            let releasable_units: u64 = table
+            let tail_start = unshared_tail_start(&table, region_shared);
+            let releasable_units: u64 = table[tail_start..]
                 .iter()
-                .skip(1)
-                .filter(|(seg, _, _)| !region_shared.contains(seg))
                 .map(|&(_, _, units)| u64::from(units))
                 .sum();
             if releasable_units == 0 {
@@ -652,26 +663,18 @@ fn reclaim_claimed_regions(
             candidate.target_bytes = u64::from(kept).saturating_mul(part);
             candidate.reach_bytes = u64::from(tail.reach).saturating_mul(part);
             candidate.running_reach_bytes = u64::from(tail.running_reach).saturating_mul(part);
+            let tail_start = unshared_tail_start(&candidate.table, region_shared);
             let free_start = candidate.reserved.saturating_add(tail.reach);
-            let free_units: u64 = candidate
-                .table
+            let free_units: u64 = candidate.table[tail_start..]
                 .iter()
-                .skip(1)
-                .filter(|(seg, start, _)| {
-                    !region_shared.contains(seg) && (*start).max(candidate.reserved) >= free_start
-                })
+                .filter(|&&(_, start, _)| start.max(candidate.reserved) >= free_start)
                 .map(|&(_, _, units)| u64::from(units))
                 .sum();
             candidate.immediately_free_bytes = free_units.saturating_mul(candidate.unit_bytes);
             let unpinned_start = candidate.reserved.saturating_add(tail.running_reach);
-            let unpinned_units: u64 = candidate
-                .table
+            let unpinned_units: u64 = candidate.table[tail_start..]
                 .iter()
-                .skip(1)
-                .filter(|(seg, start, _)| {
-                    !region_shared.contains(seg)
-                        && (*start).max(candidate.reserved) >= unpinned_start
-                })
+                .filter(|&&(_, start, _)| start.max(candidate.reserved) >= unpinned_start)
                 .map(|&(_, _, units)| u64::from(units))
                 .sum();
             candidate.unpinned_tail_bytes = unpinned_units.saturating_mul(candidate.unit_bytes);
@@ -724,10 +727,7 @@ fn reclaim_claimed_regions(
         } else {
             &empty_shared
         };
-        table
-            .iter()
-            .skip(1)
-            .any(|(seg, _, _)| !shared.contains(seg))
+        unshared_tail_start(table, shared) < table.len()
     };
     let mut retained_releasable = sorted_candidates
         .iter()
@@ -952,9 +952,8 @@ fn reclaim_claimed_regions(
                     .find(|&(_, &(_, start, _))| start.max(candidate.reserved) >= unpinned_end)
                     .map(|(pos, _)| pos)
                     .filter(|&pos| {
-                        candidate.table[pos..]
-                            .iter()
-                            .any(|(seg, _, _)| !region_shared.contains(seg))
+                        pos >= unshared_tail_start(&candidate.table, region_shared)
+                            && pos < candidate.table.len()
                     });
                 if let Some(pos) = unpinned_pos {
                     let unpinned_kept = candidate.table[pos].1.saturating_sub(candidate.reserved);

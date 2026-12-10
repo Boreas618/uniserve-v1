@@ -1314,6 +1314,10 @@ impl WeightBinding {
                 OperatedReply::Unit
             }
             Op::GrowStepPages => OperatedReply::Count(self.grow_step_pages_here()?),
+            Op::ReleaseStepPages => {
+                let (devices, bytes) = self.release_step_pages_here()?;
+                OperatedReply::StepReleased { devices, bytes }
+            }
             Op::LoweredLimits { fractions } => {
                 OperatedReply::LoweredLimits(self.lowered_here(&fractions)?)
             }

@@ -634,3 +634,99 @@ fn dual_vmm_two_phase_helper_releases_cache_lock_during_vmm_work() {
     assert_eq!(guard.committed, 7);
     assert_eq!(guard.rolled_back, 1);
 }
+
+/// `planned_background_step_chunks` defers all speculative background step-page expansion while
+/// another epoch coexists on the GPU (`room.elsewhere > 0`), and expands fitting trailing chunks
+/// once solo (`room.elsewhere == 0`).
+#[test]
+fn planned_background_step_chunks_defers_while_coexisting_and_expands_solo() {
+    let chunk = 1_545_601_024_u64;
+    let lengths = vec![chunk; 16];
+
+    // Coexisting (`elsewhere > 0`): never pre-map trailing chunks even when `quota` and `free`
+    // are large — active slots stay strictly demand-paged via `KvStorage::ensure_step_slots`.
+    let coexisting = Room {
+        quota: 60 * chunk,
+        quota_deficit: 0,
+        free: 60 * chunk,
+        elsewhere: 20 * chunk,
+    };
+    assert_eq!(
+        segments::planned_background_step_chunks(1, &lengths, coexisting),
+        (1, 0)
+    );
+    assert_eq!(
+        segments::planned_background_step_chunks(4, &lengths, coexisting),
+        (4, 0)
+    );
+
+    // Solo (`elsewhere == 0`): maps every trailing chunk fitting in `room`, honoring `quota`,
+    // `quota_deficit`, and `free`.
+    let solo_partial = Room {
+        quota: 3 * chunk + chunk / 2,
+        quota_deficit: 0,
+        free: 20 * chunk,
+        elsewhere: 0,
+    };
+    assert_eq!(
+        segments::planned_background_step_chunks(1, &lengths, solo_partial),
+        (4, 3 * chunk)
+    );
+
+    let solo_deficit = Room {
+        quota: 0,
+        quota_deficit: chunk,
+        free: 20 * chunk,
+        elsewhere: 0,
+    };
+    assert_eq!(
+        segments::planned_background_step_chunks(1, &lengths, solo_deficit),
+        (1, 0)
+    );
+
+    let solo_full = Room {
+        quota: 20 * chunk,
+        quota_deficit: 0,
+        free: 20 * chunk,
+        elsewhere: 0,
+    };
+    assert_eq!(
+        segments::planned_background_step_chunks(1, &lengths, solo_full),
+        (16, 15 * chunk)
+    );
+}
+
+#[test]
+fn release_step_pages_fans_out_to_all_peers_and_joins_freed_devices() {
+    let released_reply = |devices: Vec<u32>, bytes: u64| {
+        move |operation: &DataOperation| {
+            assert_eq!(*operation, DataOperation::ReleaseStepPages);
+            OperatedReply::StepReleased {
+                devices: devices.clone(),
+                bytes,
+            }
+        }
+    };
+    let (released, bytes) = {
+        let mut out = None;
+        let operated = over(
+            vec![
+                peer(1, vec![GroupId(0)], released_reply(vec![0, 1], 24 << 30)),
+                peer(3, vec![GroupId(1)], released_reply(vec![2, 3], 24 << 30)),
+            ],
+            |binding| {
+                out = Some(binding.release_step_pages().unwrap());
+            },
+        );
+        assert_eq!(
+            operated,
+            [
+                [DataOperation::ReleaseStepPages],
+                [DataOperation::ReleaseStepPages],
+            ]
+        );
+        out.unwrap()
+    };
+    assert_eq!(bytes, 24 << 30);
+    assert_eq!(released, vec![(Some(1), vec![0, 1]), (Some(3), vec![2, 3])]);
+}
