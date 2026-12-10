@@ -610,6 +610,9 @@ enum HistoryOp {
         entries: Vec<(String, Labels, Instrument, Value)>,
         now: i64,
     },
+    ExpireGauges {
+        names: Vec<String>,
+    },
 }
 
 /// Compact tombstone set for retired engine targets: collapses contiguous retired IDs `1..=N`
@@ -1031,6 +1034,11 @@ impl Core {
             } => {
                 for (name, labels, instrument, value) in entries {
                     let _ = table.record(&name, &labels, revision, instrument, &value, now);
+                }
+            }
+            HistoryOp::ExpireGauges { names } => {
+                for name in &names {
+                    table.expire(name, |_| true);
                 }
             }
         }
@@ -1584,6 +1592,89 @@ impl Core {
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         self.drain_history_all(&mut table);
         table.expire(name, matches);
+    }
+
+    /// Filters `names` to metrics registered as [`Instrument::Gauge`] and expires their live
+    /// atomic series via wait-free [`ArcSwap`] snapshots (zero `stats` lock).
+    fn expire_live_gauges(&self, names: &[String]) -> Vec<String> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let registry = self.registry.load();
+        let gauges: Vec<String> = names
+            .iter()
+            .filter(|name| {
+                registry
+                    .get(name.as_str())
+                    .is_some_and(|spec| spec.instrument == Instrument::Gauge)
+            })
+            .cloned()
+            .collect();
+        if gauges.is_empty() {
+            return Vec::new();
+        }
+        drop(registry);
+
+        let snapshot = self.snapshot.load();
+        for target in snapshot.targets.values() {
+            let live = target.live.load();
+            for name in &gauges {
+                if let Some(metric) = live.metrics.get(name.as_str()) {
+                    for revisions in metric.series.values() {
+                        for (_, series) in revisions {
+                            series.expire();
+                        }
+                    }
+                }
+            }
+        }
+        gauges
+    }
+
+    /// Non-blocking gauge expiration for callers holding an outer mutex (such as `Updater::state`):
+    /// expires live atomic series and enqueues [`HistoryOp::ExpireGauges`] onto the FIFO history
+    /// channel without ever locking `self.stats`.
+    ///
+    /// Returns `None` on the normal non-blocking fast path (strictly linearizable before any
+    /// subsequent notification or write). Only if the bounded history channel is full does it
+    /// return `Some((gauges, cutoff_ns))` so the caller can complete historical staleness marking
+    /// via [`Self::mark_stale_gauges_history`] after dropping its outer lock, bounded by
+    /// `cutoff_ns` so writes arriving after the transition are never erased.
+    pub(super) fn expire_gauges_nonblocking(&self, names: &[String]) -> Option<(Vec<String>, i64)> {
+        let gauges = self.expire_live_gauges(names);
+        if gauges.is_empty() {
+            return None;
+        }
+        self.enqueued_ops.fetch_add(1, Ordering::Release);
+        match self
+            .history_tx
+            .try_send(HistoryOp::ExpireGauges { names: gauges })
+        {
+            Ok(()) => None,
+            Err(TrySendError::Full(HistoryOp::ExpireGauges { names })) => {
+                // Cancel our enqueued_ops slot without waiting on `self.stats`; caller drains
+                // history outside its outer lock with a timestamp cutoff.
+                self.drained_ops.fetch_add(1, Ordering::Release);
+                Some((names, nanos(self.now())))
+            }
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.drained_ops.fetch_add(1, Ordering::Release);
+                None
+            }
+        }
+    }
+
+    /// Completes deferred historical gauge expiration from [`Self::expire_gauges_nonblocking`]
+    /// overflow using `before` so any post-transition sample is preserved.
+    pub(super) fn mark_stale_gauges_history(&self, names: &[String], before: i64) {
+        if names.is_empty() {
+            return;
+        }
+        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        self.drain_history_all(&mut table);
+        for name in names {
+            table.mark_stale(name, before, |_| true);
+        }
     }
 
     pub(super) fn mark_stale(&self, name: &str, before: i64, matches: impl Fn(&Labels) -> bool) {

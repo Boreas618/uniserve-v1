@@ -156,6 +156,10 @@ pub(crate) struct Processes {
     /// ([`crate::package::trace`]): each command and each effect as the updater gives it, and each
     /// epoch requests are routed to, in the order given; `None` while nothing records.
     journal: Option<Vec<serde_json::Value>>,
+    /// Module keys reported by engines that must be persisted to the revision store outside the
+    /// updater's state mutex ([`Self::take_module_keys`]) so synchronous disk `sync_all` I/O never
+    /// blocks concurrent updater callers.
+    pending_module_keys: Vec<(u64, Vec<String>)>,
 }
 
 impl Processes {
@@ -180,7 +184,14 @@ impl Processes {
             replies,
             reply_to,
             journal: None,
+            pending_module_keys: Vec::new(),
         }
+    }
+
+    /// Takes module-key batches reported by engines since the last call so the caller persists
+    /// them to disk outside the updater's state lock.
+    pub(crate) fn take_module_keys(&mut self) -> Vec<(u64, Vec<String>)> {
+        std::mem::take(&mut self.pending_module_keys)
     }
 
     /// Records what is sent from now on until [`Self::sent`] takes it.
@@ -536,20 +547,16 @@ impl Processes {
 
         // The modules an engine loaded belong to the revision it serves or converges to: its
         // record gains each key, which every later engine of the revision is launched with.
+        // Queue persistence out-of-lock so disk fsync never stalls the updater's state mutex.
         let module_keys = match &report.kind {
             Some(Kind::Parked(parked)) => parked.module_keys.as_slice(),
             Some(Kind::Serving(serving)) => serving.module_keys.as_slice(),
             Some(Kind::Prepared(prepared)) => prepared.module_keys.as_slice(),
             _ => &[],
         };
-        if !module_keys.is_empty()
-            && let Err(error) =
-                crate::package::revision::record_module_keys(&self.deployment, module_keys)
-        {
-            tracing::warn!(
-                generation,
-                "the revision does not record the modules its engine loaded: {error:#}"
-            );
+        if !module_keys.is_empty() {
+            self.pending_module_keys
+                .push((generation, module_keys.to_vec()));
         }
         self.queued.push_back(Event::Report {
             host,

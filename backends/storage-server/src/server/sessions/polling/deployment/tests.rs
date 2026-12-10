@@ -239,7 +239,7 @@ struct Engine {
 impl Engine {
     fn submit(&mut self, number: u64, request: Request) {
         let lane = match request {
-            Request::List | Request::Evict { .. } | Request::SetTarget { .. } => Lane::Cold,
+            Request::List | Request::Evict { .. } => Lane::Cold,
             _ => Lane::Hot,
         };
         self.submit_on(lane, number, request);
@@ -1589,4 +1589,443 @@ fn zero_maintenance_slice_bounds_hot_drain_and_preserves_orig_lane_symmetry() {
             (RequestId(1), Completion::Listing { keys: Vec::new() })
         )
     );
+}
+
+/// `Request::SetTarget` and `Completion::Resized` travel on `Lane::Hot` strictly in FIFO order
+/// with `Completion::Upcall` (`Allocate`/`Publish`/`Migrate`), so a shrink `SetTarget` followed
+/// immediately by a `Grow` upcall delivers `Completion::Resized` strictly ahead of
+/// `Completion::Upcall` (preventing hot-lane upcalls from starving shrink updates and causing
+/// stale-capacity `Output::Refused`).
+#[test]
+fn set_target_and_resized_travel_on_hot_lane_ahead_of_subsequent_upcalls() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut engine = open(&mut hosted);
+
+    // Attach an owner and submit a shrink `SetTarget` followed immediately by a `Grow` on the
+    // same hot lane.
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+
+    // Shrink arena 0 from 4 units (256 bytes) to 2 units (128 bytes), then immediately ask for a
+    // block allocation via `Grow`.
+    engine.submit(
+        2,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    engine.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+
+    // First completion read via `next_completion_prioritized` MUST be `Completion::Resized { 128 }`
+    // on `Lane::Hot`, strictly BEFORE `Completion::Upcall` for `Grow` #3.
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(2), Completion::Resized { bytes: 128 })
+        )
+    );
+    let (lane, (id, upcall)) = engine.completion_with_lane();
+    assert_eq!(lane, Lane::Hot);
+    assert_eq!(id, RequestId(0));
+    let question = match upcall {
+        Completion::Upcall {
+            question,
+            migrate: false,
+            demands,
+            ..
+        } => {
+            assert_eq!(demands.len(), 1);
+            question
+        }
+        other => panic!("expected Allocate upcall after Resized, got {other:?}"),
+    };
+
+    // Because the allocator already observed `Resized { bytes: 128 }`, it places inside `[0, 128)`
+    // and the pool records zero refusals.
+    engine.submit(
+        4,
+        Request::Reply {
+            question,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Place { .. }))
+    ));
+    assert_eq!(hosted.refused, 0);
+}
+
+/// A `Request::SetTarget` shrink arriving while an allocator `Upcall` on the same arena is still
+/// open and awaiting `Request::Reply` must NOT shrink the arena out from under that in-flight
+/// reply: it defers behind the `Reply` without head-of-line blocking `HotSub`, lets the allocator's
+/// pre-shrink offset succeed with zero `Output::Refused`, and executes immediately once the open
+/// question settles.
+#[test]
+fn set_target_shrink_defers_until_open_upcall_reply_settles_with_zero_refusals() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut engine = open(&mut hosted);
+
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+
+    // Trigger an open `Allocate` upcall on arena 0 (currently 256 bytes).
+    engine.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    let question = match engine.completion_with_lane() {
+        (
+            Lane::Hot,
+            (
+                RequestId(0),
+                Completion::Upcall {
+                    question,
+                    migrate: false,
+                    ..
+                },
+            ),
+        ) => question,
+        other => panic!("expected open Allocate upcall, got {other:?}"),
+    };
+
+    // Race: `SetTarget(arena: 0, bytes: 128)` arrives on `HotSub` AHEAD of `Reply(question)` which
+    // places the block at offset 192 (valid under pre-shrink 256, past post-shrink 128!).
+    engine.submit(
+        3,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    engine.submit(
+        4,
+        Request::Reply {
+            question,
+            offsets: vec![Some(192)],
+            moves: Vec::new(),
+        },
+    );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+
+    // `Reply` must settle FIRST against the pre-shrink 256-byte arena with ZERO refusals, then
+    // `SetTarget(128)` runs and reports `Resized { bytes: 256 }` (held at 256 because offset 192
+    // is live at [192, 256)).
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Place { .. }))
+    ));
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(3), Completion::Resized { bytes: 256 })
+        )
+    );
+    assert_eq!(hosted.refused, 0);
+}
+
+/// Regression for Round 1 P0-1 (`deferred_hot` R1 monotonicity, strict `HotSub` FIFO, zero
+/// starvation under continuous load, and `is_quiet` accounting):
+/// While `Q1` is open on arena 0, interleaving `[SetTarget(shrink 128), Grow_2, Cold List,
+/// SetTarget(grow 256), Grow_3, Reply(Q1)]` must:
+/// 1. execute `Cold List` without breaking R1 monotonic `pool_id` assignment for deferred hot
+///    requests (zero `Cause::Request` refusals),
+/// 2. report `is_quiet() == false` while `deferred_hot` is non-empty,
+/// 3. settle `Reply(Q1)` immediately with zero `Output::Refused`,
+/// 4. run `SetTarget(128)` strictly BEFORE `Grow_2` (preventing continuous `Grow` upcalls from
+///    starving `SetTarget`),
+/// 5. hold `SetTarget(256)` + `Grow_3` behind `Grow_2`'s `Q2` in strict FIFO (preventing `Grow_3`
+///    from overtaking `SetTarget(256)` and causing a spurious shortage), and
+/// 6. execute `SetTarget(256)` strictly BEFORE `Grow_3` once `Reply(Q2)` settles.
+#[test]
+fn deferred_set_target_interleaved_with_grow_and_cold_list_preserves_monotonic_ids_fifo_and_zero_starvation()
+ {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut engine = open(&mut hosted);
+
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit(
+        2,
+        Request::Attach {
+            owner: OwnerId(2),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Attached { slot: 2 }))
+    );
+
+    // Open Q1 on arena 0 via Grow_1.
+    engine.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    let q1 = engine.question();
+
+    // Interleave: SetTarget(shrink 128), Grow_2 (same arena 0), Cold List (Lane::Cold),
+    // SetTarget(grow 256), Grow_3 (same arena 0), WITHOUT sending Reply(Q1) yet.
+    engine.submit(
+        4,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    engine.submit(
+        5,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 2,
+            items: vec![(OwnerId(2), vec![(0, 1)])],
+        },
+    );
+    engine.submit(6, Request::List);
+    engine.submit(
+        7,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 256,
+        },
+    );
+    engine.submit(
+        8,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 3,
+            items: vec![(OwnerId(1), vec![(0, 65)])],
+        },
+    );
+
+    // Turn before Reply(Q1): Cold List advances `BufferPool::numbered` (`req_max`), while all 4
+    // Hot requests stay buffered in `deferred_hot` (`is_quiet() == false`) without pre-allocating
+    // stale `pool_id`s.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert!(
+        !hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()),
+        "deployment with deferred_hot requests must not report quiet"
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(6), Completion::Listing { keys: Vec::new() })
+        )
+    );
+
+    // Now send Reply(Q1) placing Owner 1's first block at offset 0 (inside [0, 128)).
+    // Turn must settle Q1, immediately run SetTarget(128) BEFORE Grow_2 (no Cause::Request and no
+    // starvation!), then run Grow_2 which opens Q2 while holding SetTarget(256) and Grow_3 in FIFO.
+    engine.submit(
+        9,
+        Request::Reply {
+            question: q1,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Place { .. }))
+    ));
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(4), Completion::Resized { bytes: 128 })
+        )
+    );
+    let q2 = engine.question();
+    assert!(
+        !hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()),
+        "SetTarget(256) and Grow_3 must remain buffered behind Q2"
+    );
+
+    // Answer Q2 at offset 64 (valid under 128 bytes): SetTarget(256) MUST run strictly ahead of
+    // Grow_3's Upcall(Q3), both with fresh monotonic pool_ids (zero Cause::Request).
+    engine.submit(
+        10,
+        Request::Reply {
+            question: q2,
+            offsets: vec![Some(64)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 50);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(5), Completion::Place { .. }))
+    ));
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(7), Completion::Resized { bytes: 256 })
+        )
+    );
+    let q3 = engine.question();
+
+    // Answer Q3 at offset 192 (only valid because SetTarget(256) ran BEFORE Grow_3!).
+    engine.submit(
+        11,
+        Request::Reply {
+            question: q3,
+            offsets: vec![Some(192)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 60);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(8), Completion::Place { .. }))
+    ));
+    assert_eq!(hosted.refused, 0);
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+}
+
+/// Regression for Round 1 P0-1 (`Request::Lease` takeover clearing stale questions):
+/// When Session A has an unanswered allocator `Upcall` on arena 0 and Session B takes over the
+/// lease via `Request::Lease { arena: 0 }`, `Outstanding` must clear Session A's displaced
+/// question (matching `Arenas::lease`) so a later lease re-acquisition + `SetTarget` on Session A
+/// completes immediately instead of wedging forever in `deferred_hot`.
+#[test]
+fn lease_takeover_clears_previous_lessee_open_question_so_later_set_target_never_wedges() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut session_a = open(&mut hosted);
+    let mut session_b = open(&mut hosted);
+
+    session_a.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        session_a.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+
+    // Session A opens Q1 on arena 0 and never answers it before Session B steals the lease.
+    session_a.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    let _displaced_q1 = session_a.question();
+
+    // Session B acquires the lease on arena 0 (`Arenas::lease` drops Session A's open question).
+    session_b.submit(1, Request::Lease { arena: 0 });
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert_eq!(
+        session_b.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Done))
+    );
+    assert!(matches!(
+        session_a.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Shortage { .. }))
+    ));
+
+    // Session A re-acquires the lease and submits `SetTarget(128)`: must NOT wedge behind
+    // `_displaced_q1`!
+    session_a.submit(3, Request::Lease { arena: 0 });
+    session_a.submit(
+        4,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy);
+    assert_eq!(
+        session_a.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Done))
+    );
+    assert_eq!(
+        session_a.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(4), Completion::Resized { bytes: 128 })
+        )
+    );
+    assert_eq!(hosted.refused, 0);
+    assert!(hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
 }

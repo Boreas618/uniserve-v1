@@ -301,6 +301,10 @@ struct InFlight {
     /// Wire copy `RequestId` being finalized by `Request::Finish`; removed from
     /// [`Queue::active_copies`] only once the finish completes without refusal.
     finish_copy: Option<u64>,
+    /// Arena targeted by an in-flight `Request::Lease`; once it completes with `Completion::Done`,
+    /// any open allocator question held for the displaced lessee on `arena` is cleared from
+    /// [`Outstanding`] to match `Arenas::lease`.
+    lease_arena: Option<u32>,
 }
 
 /// Serialized [`InFlight`] record persisted in [`QueueState`] across two-process handovers.
@@ -311,6 +315,8 @@ struct InFlightState {
     engine_id: u64,
     remaining: u32,
     finish_copy: Option<u64>,
+    #[serde(default)]
+    lease_arena: Option<u32>,
 }
 
 /// The buffer pool's end of one scheduler's v4 dual-lane queue pair.
@@ -346,6 +352,13 @@ struct Queue {
     /// translates back to the internal `pool_id` that [`BufferPool`] tracks. Retained across
     /// refused `Finish` attempts so retries succeed, and removed once `Finish` settles.
     active_copies: BTreeMap<u64, u64>,
+    /// `Lane::Hot` non-reply requests already popped from `HotSub` (so a subsequent
+    /// `Request::Reply` / `Request::Moved` is never head-of-line blocked) and held in strict wire
+    /// FIFO order behind a leading `Request::SetTarget` whose target arena currently has an open
+    /// allocator upcall in [`Outstanding`]. Each request receives its monotonic internal `pool_id`
+    /// only when admitted into [`BufferPool`], preserving R1 monotonicity and preventing
+    /// subsequent online requests from overtaking or starving the pending `SetTarget`.
+    deferred_hot: VecDeque<(RequestId, Request)>,
 }
 
 impl Queue {
@@ -359,14 +372,18 @@ impl Queue {
 
 /// Priority lane on which the buffer pool writes `completion`.
 ///
-/// Bulk/maintenance completions (`Listing`, `Evicted`, `Resized`) travel on [`Lane::Cold`] so a
+/// Bulk/maintenance completions (`Listing`, `Evicted`) travel on [`Lane::Cold`] so a
 /// megabyte-scale cache listing or bulk eviction never head-of-line blocks latency-critical online
 /// completions and allocator upcalls on [`Lane::Hot`].
+///
+/// `Completion::Resized` stays on [`Lane::Hot`] in strict FIFO order with `Completion::Upcall`
+/// (`Allocate` / `Publish` / `Migrate`), preserving `BufferPool`'s `ResizeBeforeUpcall` ordering
+/// on arena growth and preventing hot-lane upcalls from starving shrink `Resized` updates (which
+/// would otherwise make the allocator answer against a stale pre-shrink arena size and trigger
+/// `Output::Refused`).
 const fn completion_lane(completion: &Completion) -> Lane {
     match completion {
-        Completion::Listing { .. } | Completion::Evicted { .. } | Completion::Resized { .. } => {
-            Lane::Cold
-        }
+        Completion::Listing { .. } | Completion::Evicted { .. } => Lane::Cold,
         _ => Lane::Hot,
     }
 }
@@ -420,6 +437,8 @@ pub(super) struct QueueState {
     in_flight: Vec<InFlightState>,
     #[serde(default)]
     active_copies: Vec<(u64, u64)>,
+    #[serde(default)]
+    deferred_hot: Vec<Vec<u8>>,
 }
 
 /// The version of the runtime interface a queue pair handed over without one agreed on: the
@@ -700,11 +719,13 @@ impl Deployment {
             reply_kind: None,
         };
         // Drive online queue-pair inputs first: when no deterministic trace/switchover log is
-        // recording, route queue-pair requests through `take_budgeted(..., 0)` so fast-path online
-        // requests complete in O(1) while O(N) maintenance requests (`List`, shrinking `SetTarget`,
-        // batch `Evict`) enqueue in O(1) and advance in time-bounded, hot-preemptive slices below.
-        // When `watch` is active, run synchronously so recorded completions match `log::replay` /
-        // `replay::replay` order exactly.
+        // recording, route O(N) `Lane::Cold` maintenance requests (`Request::List`, batch
+        // `Request::Evict`) through `take_budgeted(..., 0)` so they enqueue in O(1) and advance in
+        // time-bounded, hot-preemptive slices below. `Request::SetTarget` travels on `Lane::Hot`
+        // and runs synchronously via `Machine::take` so `Completion::Resized` always precedes any
+        // subsequent `Completion::Upcall` (`ResizeBeforeUpcall`). When `watch` is active, run
+        // synchronously so recorded completions match `log::replay` / `replay::replay` order
+        // exactly.
         while let Some(input) = turn.wait() {
             // An empty `Request::Grow` either refuses synchronously (`Cause::Group`/`Cause::Class`)
             // or succeeds synchronously with zero completions; remove any remaining `in_flight`
@@ -718,7 +739,11 @@ impl Deployment {
                 _ => None,
             };
             match input {
-                PoolInput::Request { queue, id, request } if !turn.watch.watching() => {
+                PoolInput::Request {
+                    queue,
+                    id,
+                    request: request @ (Request::List | Request::Evict { .. }),
+                } if !turn.watch.watching() => {
                     self.pool.take_budgeted(queue, id, request, 0);
                 }
                 other => Machine::take(&mut self.pool, other),
@@ -889,6 +914,7 @@ impl Carry<'_> {
                 *self.refused = self.refused.saturating_add(count);
                 tracing::warn!(
                     deployment = self.deployment,
+                    client = queue.0,
                     scheduler = queue.1,
                     count,
                     total = *self.refused,
@@ -915,6 +941,7 @@ impl Carry<'_> {
             },
         };
         let mut request_finished = id.0 != 0;
+        let mut leased_arena = None;
         if let Some(served) = self.queues.get_mut(&queue) {
             let (out_lane, wire_id) = if id.0 == 0 {
                 (Lane::Hot, id)
@@ -936,6 +963,10 @@ impl Carry<'_> {
                             // `Request::Finish` settled without refusal: retire the active copy
                             // mapping now that `BufferPool::finished` consumed the copy.
                             served.active_copies.remove(&engine_copy_id);
+                        } else if let Some(arena) = done.lease_arena
+                            && matches!(completion, Completion::Done)
+                        {
+                            leased_arena = Some(arena);
                         }
                     }
                 } else {
@@ -979,6 +1010,9 @@ impl Carry<'_> {
                 }
                 served.push_pending(out_lane, record);
             }
+        }
+        if let Some(arena) = leased_arena {
+            self.outstanding.clear_other_lessee_questions(queue, arena);
         }
         // A request's terminal completion ends its stay in the pool; number 0 responds to no
         // request, and multi-item `Request::Grow` keeps its span open until its last item settles.
@@ -1245,8 +1279,8 @@ impl Turn<'_> {
                     self.watch
                         .acted(deployment, || Input::Request(id, record.clone()));
                     if let Request::Reply { question, .. } = &request {
-                        let question = service::span::pool_id(id.0, *question);
-                        service::span::end(service::span::Stage::Question, question);
+                        let qid = service::span::pool_id(id.0, *question);
+                        service::span::end(service::span::Stage::Question, qid);
                     }
                     if let Some((kind, input)) = self.to.outstanding.reply_with_kind(id, request) {
                         self.reply_kind = Some(kind);
@@ -1259,7 +1293,7 @@ impl Turn<'_> {
                         "a scheduler replied to nothing the buffer pool asked; the reply is dropped"
                     );
                 }
-                Ok((number, mut request)) => {
+                Ok((number, request)) => {
                     let li = lane_index(lane);
                     if number.0 == 0 || number.0 <= served.last_engine_id[li] {
                         let refused = Completion::Refused {
@@ -1271,47 +1305,15 @@ impl Turn<'_> {
                         continue;
                     }
                     served.last_engine_id[li] = number.0;
-                    let pool_id = RequestId(number.0.max(served.next_pool_id));
-                    served.next_pool_id = pool_id.0.saturating_add(1);
-                    let remaining = match &request {
-                        Request::Grow { items, .. } => items.len().max(1),
-                        _ => 1,
-                    };
-                    let mut finish_copy = None;
-                    if let Request::Finish { copy, .. } = &mut request
-                        && let Some(&pool_copy) = served.active_copies.get(&copy.0)
-                    {
-                        finish_copy = Some(copy.0);
-                        *copy = RequestId(pool_copy);
+                    let defer_hot = lane == Lane::Hot
+                        && (!served.deferred_hot.is_empty()
+                            || matches!(request, Request::SetTarget { arena, .. }
+                                if self.to.outstanding.has_open_question_for(id, arena)));
+                    if defer_hot {
+                        served.deferred_hot.push_back((number, request));
+                        continue;
                     }
-                    if let Request::Prefetch { class, .. } = &request {
-                        let tokens = self
-                            .session_class_tokens
-                            .get(&(id.0, *class))
-                            .copied()
-                            .unwrap_or(0);
-                        self.to.task_tokens.insert((id, pool_id), tokens);
-                    }
-                    served.in_flight.insert(
-                        pool_id.0,
-                        InFlight {
-                            lane,
-                            engine_id: number,
-                            remaining,
-                            finish_copy,
-                        },
-                    );
-                    let mut logged = Vec::new();
-                    request.encode(pool_id, &mut logged);
-                    let held = service::span::pool_id(id.0, pool_id.0);
-                    service::span::begin(service::span::Stage::Held, held);
-                    let input = PoolInput::Request {
-                        queue: id,
-                        id: pool_id,
-                        request,
-                    };
-                    self.taken = Some((queue, logged, input));
-                    return self.hand_taken();
+                    return self.admit_request(queue, id, lane, number, request);
                 }
                 Err(error) => {
                     self.watch
@@ -1385,6 +1387,101 @@ impl Backend<BufferPool> for Turn<'_> {
 }
 
 impl Turn<'_> {
+    /// Admits one wire request `(number, request)` into [`BufferPool`] with a freshly allocated
+    /// strictly monotonic internal `pool_id`, recording its [`InFlight`] translation entry and
+    /// staging it for [`Self::hand_taken`].
+    fn admit_request(
+        &mut self,
+        queue: usize,
+        id: QueueId,
+        lane: Lane,
+        number: RequestId,
+        mut request: Request,
+    ) -> Option<PoolInput> {
+        let served = self.to.queues.get_mut(&id)?;
+        let pool_id = RequestId(number.0.max(served.next_pool_id));
+        served.next_pool_id = pool_id.0.saturating_add(1);
+        let remaining = match &request {
+            Request::Grow { items, .. } => items.len().max(1),
+            _ => 1,
+        };
+        let mut finish_copy = None;
+        if let Request::Finish { copy, .. } = &mut request
+            && let Some(&pool_copy) = served.active_copies.get(&copy.0)
+        {
+            finish_copy = Some(copy.0);
+            *copy = RequestId(pool_copy);
+        }
+        let lease_arena = match &request {
+            Request::Lease { arena } => Some(*arena),
+            _ => None,
+        };
+        if let Request::Prefetch { class, .. } = &request {
+            let tokens = self
+                .session_class_tokens
+                .get(&(id.0, *class))
+                .copied()
+                .unwrap_or(0);
+            self.to.task_tokens.insert((id, pool_id), tokens);
+        }
+        served.in_flight.insert(
+            pool_id.0,
+            InFlight {
+                lane,
+                engine_id: number,
+                remaining,
+                finish_copy,
+                lease_arena,
+            },
+        );
+        let mut logged = Vec::new();
+        request.encode(pool_id, &mut logged);
+        let held = service::span::pool_id(id.0, pool_id.0);
+        service::span::begin(service::span::Stage::Held, held);
+        let input = PoolInput::Request {
+            queue: id,
+            id: pool_id,
+            request,
+        };
+        self.taken = Some((queue, logged, input));
+        self.hand_taken()
+    }
+
+    /// Releases the front request of any queue's [`Queue::deferred_hot`] FIFO queue once its
+    /// head is no longer a `Request::SetTarget` blocked on an open allocator upcall in
+    /// [`Outstanding`], strictly ahead of admitting further online submissions.
+    fn next_ready_deferred(&mut self) -> Option<PoolInput> {
+        for queue_idx in 0..self.order.len() {
+            let id = self.order[queue_idx];
+            let ready = {
+                let Some(served) = self.to.queues.get(&id) else {
+                    continue;
+                };
+                if served.broken {
+                    continue;
+                }
+                match served.deferred_hot.front() {
+                    None => false,
+                    Some((_, Request::SetTarget { arena, .. })) => {
+                        !self.to.outstanding.has_open_question_for(id, *arena)
+                    }
+                    Some(_) => true,
+                }
+            };
+            if ready
+                && let Some((number, request)) = self
+                    .to
+                    .queues
+                    .get_mut(&id)
+                    .and_then(|served| served.deferred_hot.pop_front())
+            {
+                self.busy = true;
+                return self.admit_request(queue_idx, id, Lane::Hot, number, request);
+            }
+        }
+        None
+    }
+
     /// The turn's next input: the `completed` words that moved, the requests on the submission
     /// queues, each that gave up blocks followed by a word given again, then the clock.
     fn next_input(&mut self) -> Option<PoolInput> {
@@ -1396,6 +1493,9 @@ impl Turn<'_> {
         }
         if self.taken.is_some() {
             return self.hand_taken();
+        }
+        if let Some(input) = self.next_ready_deferred() {
+            return Some(input);
         }
         loop {
             match self.phase {
@@ -1937,6 +2037,7 @@ impl Deployment {
                     next_pool_id: 1,
                     in_flight: BTreeMap::new(),
                     active_copies: BTreeMap::new(),
+                    deferred_hot: VecDeque::new(),
                 },
             ));
             registers.push(Registers { completed });
@@ -2279,7 +2380,12 @@ impl Deployment {
         deployment: &str,
         quarantined: &BTreeSet<(String, (QueueId, RequestId))>,
     ) -> bool {
-        if self.pool.has_pending_maintenance() {
+        if self.pool.has_pending_maintenance()
+            || self
+                .queues
+                .values()
+                .any(|served| !served.broken && !served.deferred_hot.is_empty())
+        {
             return false;
         }
         let beside: Vec<(QueueId, RequestId)> = quarantined
@@ -2334,12 +2440,22 @@ impl Deployment {
                         engine_id: entry.engine_id.0,
                         remaining: u32::try_from(entry.remaining).unwrap_or(u32::MAX),
                         finish_copy: entry.finish_copy,
+                        lease_arena: entry.lease_arena,
                     })
                     .collect(),
                 active_copies: served
                     .active_copies
                     .iter()
                     .map(|(&engine_id, &pool_id)| (engine_id, pool_id))
+                    .collect(),
+                deferred_hot: served
+                    .deferred_hot
+                    .iter()
+                    .map(|(engine_id, request)| {
+                        let mut record = Vec::new();
+                        request.encode(*engine_id, &mut record);
+                        record
+                    })
                     .collect(),
             });
         }
@@ -2444,11 +2560,24 @@ impl Deployment {
                                         .unwrap_or(usize::MAX)
                                         .max(1),
                                     finish_copy: entry.finish_copy,
+                                    lease_arena: entry.lease_arena,
                                 },
                             )
                         })
                         .collect(),
                     active_copies: queue.active_copies.into_iter().collect(),
+                    deferred_hot: queue
+                        .deferred_hot
+                        .into_iter()
+                        .map(|record| {
+                            Request::decode(&record).map_err(|error| {
+                                failed(format!(
+                                    "deferred hot request of {deployment}'s queue {:?}: {error}",
+                                    queue.queue
+                                ))
+                            })
+                        })
+                        .collect::<io::Result<VecDeque<_>>>()?,
                 },
             );
         }
