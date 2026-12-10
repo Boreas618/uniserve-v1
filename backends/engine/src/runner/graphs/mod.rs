@@ -1677,9 +1677,38 @@ impl Graphs {
             (Some(align), Some(barrier)) => Some(barrier.enter_eager(align)?),
             _ => None,
         };
+        self.launch_eager_prepared(
+            cuda,
+            runner,
+            bucket,
+            (slot, copy_bytes, step),
+            launch_permit,
+        )
+    }
+
+    /// Executes an already-prepared step eagerly under `launch_permit` (or a solo collective
+    /// eager scope when no multi-rank barrier permit is held), honoring the step's generation
+    /// stamp (`computes_at`) across steady, preparing, and trial phases.
+    fn launch_eager_prepared(
+        &self,
+        cuda: &Cuda,
+        runner: &dyn Forward,
+        bucket: &Bucket,
+        (slot, copy_bytes, step): (usize, u64, Option<u64>),
+        launch_permit: Option<barrier::LaunchPermit>,
+    ) -> Result<Vec<Tensor>> {
         let _solo_eager = launch_permit
             .is_none()
             .then(platform::driver_gate::enter_collective_eager_scope);
+
+        let (serving_gen, target_gen) = {
+            let state = self.state.borrow();
+            let target = state.computes_at(bucket, state.stamp);
+            let swapped = (target != state.serving.number())
+                .then(|| state.generations.get(&target).cloned())
+                .flatten();
+            (Arc::clone(&state.serving), swapped)
+        };
 
         let copied = self.with_buffer(|buffer| {
             buffer.issue(
@@ -1692,16 +1721,37 @@ impl Graphs {
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
-        cuda.launching.reset();
         // The forward's launches hold the region and the arena until the device ran them, not
-        // until the host call returns.
+        // until the host call returns. Acquire leases and join copies before swapping kernels so an
+        // early `?` never runs while `cuda.launching` holds a temporary generation.
         let mut held = self.launch_leases(cuda)?;
         held.join(copied)?;
+
+        struct KernelRestore<'a> {
+            context: &'a Context,
+            restore: Option<Arc<Generation>>,
+        }
+        impl Drop for KernelRestore<'_> {
+            fn drop(&mut self) {
+                if let Some(previous) = self.restore.take() {
+                    self.context.set_kernels(previous);
+                }
+            }
+        }
+        let kernel_restore = KernelRestore {
+            context: &cuda.launching,
+            restore: target_gen.as_ref().map(|_| Arc::clone(&serving_gen)),
+        };
+        if let Some(target) = target_gen {
+            cuda.launching.set_kernels(target);
+        }
+        cuda.launching.reset();
         let outputs = bracket(&cuda.stream, cuda.markers.as_deref(), step, || {
             computing(Some(&cuda.launching), runner.packages(), || {
                 runner.forward(bucket)
             })
         });
+        drop(kernel_restore);
         drop(held);
         drop(_solo_eager);
         drop(launch_permit);

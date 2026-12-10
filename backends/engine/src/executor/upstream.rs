@@ -108,13 +108,14 @@ impl Upstream {
             }
         }
         let mut spawned = Spawned {
-            threads: Vec::with_capacity(4),
+            threads: Vec::with_capacity(5),
         };
 
         let (responses, responded) = crossbeam_channel::unbounded::<FromPeer>();
         let (waiting, awaited) = crossbeam_channel::unbounded::<Awaited>();
         let (tables, tabled) = crossbeam_channel::unbounded::<Awaited>();
         let (readying, readiness) = crossbeam_channel::unbounded::<Awaited>();
+        let (cold_readying, cold_readiness) = crossbeam_channel::unbounded::<Awaited>();
         let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
         let closing = Arc::new(AtomicBool::new(false));
         let wake = channel.wake();
@@ -134,6 +135,12 @@ impl Upstream {
         spawned.threads.push(respond(
             "peer-readiness",
             readiness,
+            (responses.clone(), wake.clone()),
+            Arc::clone(&route),
+        )?);
+        spawned.threads.push(respond(
+            "peer-cold-readiness",
+            cold_readiness,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
         )?);
@@ -166,14 +173,25 @@ impl Upstream {
 
         let link = {
             let closing = Arc::clone(&closing);
+            let outbound = responses.clone();
+            let outbound_wake = wake.clone();
 
             std::thread::Builder::new()
                 .name("peer-upstream".into())
                 .spawn(move || {
+                    let lanes = DispatchLanes {
+                        waiting: &waiting,
+                        tables: &tables,
+                        readying: &readying,
+                        cold_readying: &cold_readying,
+                        operations: &operations,
+                        responses: &outbound,
+                        wake: &outbound_wake,
+                    };
                     upstream_link(
                         channel,
                         route.as_ref(),
-                        (&waiting, &tables, &readying, &operations),
+                        lanes,
                         &responded,
                         &liveness,
                         &closing,
@@ -291,6 +309,17 @@ fn respond(
         .map_err(|error| Error::transport_source(name, error))
 }
 
+/// Outbound responder lanes driven by [`upstream_link`].
+struct DispatchLanes<'a> {
+    waiting: &'a Sender<Awaited>,
+    tables: &'a Sender<Awaited>,
+    readying: &'a Sender<Awaited>,
+    cold_readying: &'a Sender<Awaited>,
+    operations: &'a Sender<Operation>,
+    responses: &'a Sender<FromPeer>,
+    wake: &'a service::Wake,
+}
+
 /// A peer's side of its connection: hands each job the scheduler node sends to this process's
 /// ranks and each data plane's operation to the operations thread, in the order they arrived,
 /// and sends each response the responder and the operations thread queued. Returns the
@@ -299,16 +328,20 @@ fn respond(
 fn upstream_link(
     mut channel: Connection,
     route: &Route,
-    (waiting, tables, readying, operations): (
-        &Sender<Awaited>,
-        &Sender<Awaited>,
-        &Sender<Awaited>,
-        &Sender<Operation>,
-    ),
+    lanes: DispatchLanes<'_>,
     responded: &Receiver<FromPeer>,
     liveness: &Liveness,
     closing: &AtomicBool,
 ) -> Option<Connection> {
+    let DispatchLanes {
+        waiting,
+        tables,
+        readying,
+        cold_readying,
+        operations,
+        responses,
+        wake,
+    } = lanes;
     let failure = loop {
         if closing.load(Ordering::Acquire) {
             let _ = channel.send(&FromPeer {
@@ -411,6 +444,59 @@ fn upstream_link(
                 }
                 MainProcessRequest::Commit { generation } => (None, route.commit(generation)),
                 MainProcessRequest::Rollback { generation } => (None, route.rollback(generation)),
+                MainProcessRequest::StageColdInstall { group } => {
+                    let responses = responses.clone();
+                    let wake = wake.clone();
+                    let relay: crate::worker::capture::ColdNotify =
+                        Arc::new(move |generation: u64, key: crate::worker::capture::Key| {
+                            let response = MainProcessResponse::ColdAdmitted {
+                                group,
+                                generation,
+                                key,
+                            };
+                            if responses.send(FromPeer { id: 0, response }).is_ok() {
+                                wake.wake();
+                            }
+                        });
+                    let response = match route.set_staged_cold_install(group, true, Some(relay)) {
+                        Ok(()) => MainProcessResponse::result(
+                            crate::batch::BatchOutput::default(),
+                            &[],
+                            0,
+                        ),
+                        Err(error) => MainProcessResponse::failed(error.to_string(), &[], 0),
+                    };
+                    if let Err(error) = channel.send(&FromPeer { id, response }) {
+                        failed = Some(format!("responding to the scheduler node: {error}"));
+                        break;
+                    }
+                    continue;
+                }
+                MainProcessRequest::ColdReady {
+                    group,
+                    generation,
+                    key,
+                } => {
+                    // Cold-bucket readiness waits on its own dedicated responder thread so a slow
+                    // cold capture never head-of-line blocks generation-switch `Ready` or queued
+                    // batches.
+                    match route.cold_ready(group, generation, key) {
+                        Ok(submission) => {
+                            if cold_readying.send((id, None, submission)).is_err() {
+                                failed = Some("the peer's cold-readiness responder ended".into());
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(error) => (None, Err(error)),
+                    }
+                }
+                MainProcessRequest::InstallCold {
+                    group,
+                    generation,
+                    key,
+                    install,
+                } => (None, route.install_cold(group, generation, key, install)),
                 MainProcessRequest::Data { operation } => {
                     if operations.send((id, operation)).is_err() {
                         failed = Some("the peer's operations thread ended".into());
@@ -859,6 +945,18 @@ mod tests {
         // every row it runs.
         let peer = |failing: bool, expected: [(u64, bool); 2]| {
             move |mut channel: Connection| {
+                // Multi-peer routes enable cross-node staged cold-graph installation before any
+                // batch is submitted.
+                let (stage_id, stage_req) = next_request(&mut channel);
+                assert!(matches!(
+                    stage_req,
+                    MainProcessRequest::StageColdInstall { group } if group == GROUP
+                ));
+                respond(
+                    &mut channel,
+                    stage_id,
+                    MainProcessResponse::result(BatchOutput::default(), &[], 0),
+                );
                 for (sequence, pass) in expected {
                     let (
                         id,
@@ -926,6 +1024,54 @@ mod tests {
         second.close();
         first_peer.join().expect("the first peer");
         second_peer.join().expect("the second peer");
+    }
+
+    #[test]
+    fn route_new_propagates_stage_cold_install_refusal_from_peer() {
+        let (liveness, _called) = liveness();
+        let rejecting_peer = |mut channel: Connection| {
+            let (id, req) = next_request(&mut channel);
+            assert!(matches!(
+                req,
+                MainProcessRequest::StageColdInstall { group } if group == GROUP
+            ));
+            respond(
+                &mut channel,
+                id,
+                MainProcessResponse::failed("peer refused staged cold install".into(), &[], 0),
+            );
+            let _ = next_request(&mut channel);
+        };
+        let (first, first_peer) = linked(1, 5, Arc::clone(&liveness), rejecting_peer);
+        let (second, second_peer) = linked(2, 5, liveness, |mut channel| {
+            let (id, req) = next_request(&mut channel);
+            assert!(matches!(
+                req,
+                MainProcessRequest::StageColdInstall { group } if group == GROUP
+            ));
+            respond(
+                &mut channel,
+                id,
+                MainProcessResponse::result(BatchOutput::default(), &[], 0),
+            );
+            let _ = next_request(&mut channel);
+        });
+        let watermark = Watermark::new(GROUP, 2, Vec::new());
+        let links = vec![
+            (vec![GROUP], Arc::clone(&first)),
+            (vec![GROUP], Arc::clone(&second)),
+        ];
+        let err = Route::new(vec![watermark], Vec::new(), links)
+            .err()
+            .expect("Route::new must fail when a peer refuses StageColdInstall");
+        assert!(
+            err.to_string().contains("peer refused staged cold install"),
+            "unexpected error: {err}"
+        );
+        first.close();
+        second.close();
+        first_peer.join().expect("first peer");
+        second_peer.join().expect("second peer");
     }
 
     #[test]
