@@ -6,7 +6,7 @@ use std::ptr::NonNull;
 
 use super::vmm::{Protection, VirtualRange, import_descriptor};
 use crate::driver::{driver, in_context};
-use crate::regions::Region;
+use crate::regions::{Region, RegionAccess, region_access};
 use crate::sys::cuda as sys;
 use crate::{
     DeviceId, DevicePtr, DeviceRange, Error, HandleType, PrimaryContext, Quiet, Result,
@@ -163,7 +163,12 @@ impl DeviceAllocation {
             address,
             region: None,
         };
-        storage.region = Some(Region::map(device, address, bytes)?);
+        storage.region = Some(Region::map(
+            device,
+            address,
+            bytes,
+            RegionAccess::ReadWrite,
+        )?);
 
         Ok(Self {
             device,
@@ -594,7 +599,7 @@ impl PeerMapping {
         let _guard = context.enter()?;
         let mut range = VirtualRange::new(context.clone());
         let imported = range.adopt_owned(import_descriptor(descriptor.as_fd())?);
-        range.reserve(bytes, granularity)?;
+        range.reserve_access(bytes, granularity, region_access(protection))?;
         range.map(0, bytes, imported)?;
         range.grant(&devices, protection)?;
 

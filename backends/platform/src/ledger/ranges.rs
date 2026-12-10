@@ -1,13 +1,15 @@
 //! Range interning, fill/follow flags, and direct-mapping lifecycle for [`super::DeviceLedger`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+
+use hlse_core::regions::RegionAccess;
 
 use super::{FastMap, FastSet};
 use crate::trace::Range;
 
 /// Maximum unmapped-address tombstones retained to suppress immediate duplicate `release`/`unmap`
 /// calls without growing unboundedly over long runs.
-const MAX_UNMAPPED_TOMBSTONES: usize = 4096;
+pub(crate) const MAX_UNMAPPED_TOMBSTONES: usize = 4096;
 
 /// Bit flags per model range index (`range_flags[range_id]`).
 pub(super) const FLAG_FOLLOWED: u8 = 1 << 0;
@@ -16,16 +18,20 @@ pub(super) const FLAG_WRITTEN: u8 = 1 << 2;
 pub(super) const FLAG_UNOBSERVED_WRITE: u8 = 1 << 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Held {
+pub(crate) enum Held {
     Owned,
     Retiring,
 }
 
 /// Tracks interned direct (`Range::Address`) and paged (`Range::Page`) ranges, their per-range
-/// tracking flags, and the live mapping/tombstone lifecycle of directly addressed ranges.
+/// tracking flags, region access spans, and the live mapping/tombstone lifecycle of directly
+/// addressed ranges.
+///
+/// Owned by the process trace recorder (`crate::trace`) and borrowed by [`super::DeviceLedger`]
+/// so the recorder and live checker share one mapping table even when the ledger is inactive.
 ///
 /// Invariant: `range_keys.len() == range_flags.len()`, indexed by `model_range_id`.
-pub(super) struct RangeRegistry {
+pub struct RangeRegistry {
     /// Directly addressed range (`Range::Address(addr)`) -> `model_range_id`.
     direct_ranges: FastMap<u64, usize>,
     /// Arena page ranges grouped by `(base, arena)` so batched reads hash only one `u64` offset.
@@ -35,6 +41,9 @@ pub(super) struct RangeRegistry {
     /// Per-model-range bit flags (`FLAG_FOLLOWED`, `FLAG_IMPLICIT_FOLLOWED`, `FLAG_WRITTEN`,
     /// `FLAG_UNOBSERVED_WRITE`).
     range_flags: Vec<u8>,
+    /// Known non-overlapping region spans (`start -> (end, access)`) recorded from `map` /
+    /// `remap` / guard declarations so sub-slices resolve to their containing region's access.
+    region_spans: BTreeMap<u64, (u64, RegionAccess)>,
     /// Live mapping lifecycle (`Owned | Retiring`) of directly addressed ranges seen through
     /// `map`/`release`/`unmap`.
     mapped: FastMap<u64, Held>,
@@ -43,21 +52,24 @@ pub(super) struct RangeRegistry {
     unmapped_set: FastSet<u64>,
 }
 
+impl Default for RangeRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RangeRegistry {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             direct_ranges: FastMap::default(),
             page_ranges: FastMap::default(),
             range_keys: Vec::new(),
             range_flags: Vec::new(),
+            region_spans: BTreeMap::new(),
             mapped: FastMap::default(),
             unmapped_order: VecDeque::new(),
             unmapped_set: FastSet::default(),
         }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        self.range_flags.len()
     }
 
     pub(super) fn key(&self, id: usize) -> Option<Range> {
@@ -92,6 +104,60 @@ impl RangeRegistry {
         self.direct_ranges.insert(address, id);
         self.range_keys.push(Range::Address(address));
         self.range_flags.push(0);
+    }
+
+    pub(super) fn remove_direct(&mut self, address: u64) -> Option<usize> {
+        self.direct_ranges.remove(&address)
+    }
+
+    /// Returns whether any direct address inside `[start, end)` is currently registered.
+    pub(crate) fn has_direct_in(&self, start: u64, end: u64) -> bool {
+        self.direct_ranges
+            .keys()
+            .any(|&addr| start <= addr && addr < end)
+    }
+
+    /// Returns all currently registered direct `(address, model_range_id)` entries falling inside
+    /// `[start, end)`.
+    pub(super) fn direct_addresses_in(&self, start: u64, end: u64) -> Vec<(u64, usize)> {
+        self.direct_ranges
+            .iter()
+            .filter_map(|(&addr, &id)| (start <= addr && addr < end).then_some((addr, id)))
+            .collect()
+    }
+
+    /// Records the access permission of non-empty region `[start, start + bytes)`, replacing any
+    /// overlapping stale span.
+    pub(crate) fn insert_span(&mut self, start: u64, bytes: u64, access: RegionAccess) {
+        if bytes == 0 {
+            return;
+        }
+        let end = start.saturating_add(bytes);
+        let overlapping: Vec<u64> = self
+            .region_spans
+            .range(..end)
+            .filter_map(|(&s, &(e, _))| (e > start).then_some(s))
+            .collect();
+        for key in overlapping {
+            self.region_spans.remove(&key);
+        }
+        self.region_spans.insert(start, (end, access));
+    }
+
+    /// Removes the region span starting at `start`, returning `(end, access)` if present.
+    pub(crate) fn remove_span(&mut self, start: u64) -> Option<(u64, RegionAccess)> {
+        self.region_spans.remove(&start)
+    }
+
+    /// Returns `(end, access)` if a recorded region span starts exactly at `start`.
+    pub(super) fn span_starting_at(&self, start: u64) -> Option<(u64, RegionAccess)> {
+        self.region_spans.get(&start).copied()
+    }
+
+    /// Finds the recorded region span containing `address`, returning `(start, end, access)`.
+    pub(super) fn span_containing(&self, address: u64) -> Option<(u64, u64, RegionAccess)> {
+        let (&start, &(end, access)) = self.region_spans.range(..=address).next_back()?;
+        (address < end).then_some((start, end, access))
     }
 
     pub(super) fn get_page(&self, base: u64, arena: u32, offset: u64) -> Option<usize> {
@@ -130,19 +196,23 @@ impl RangeRegistry {
         self.range_flags.push(0);
     }
 
-    pub(super) fn mapping_state(&self, address: u64) -> Option<Held> {
+    pub(crate) fn mapping_state(&self, address: u64) -> Option<Held> {
         self.mapped.get(&address).copied()
     }
 
-    pub(super) fn set_mapping(&mut self, address: u64, state: Held) {
+    pub(crate) fn set_mapping(&mut self, address: u64, state: Held) {
         self.mapped.insert(address, state);
     }
 
-    pub(super) fn is_unmapped(&self, address: u64) -> bool {
+    pub(super) fn clear_mapping(&mut self, address: u64) {
+        self.mapped.remove(&address);
+    }
+
+    pub(crate) fn is_unmapped(&self, address: u64) -> bool {
         self.unmapped_set.contains(&address)
     }
 
-    pub(super) fn mark_unmapped(&mut self, address: u64) {
+    pub(crate) fn mark_unmapped(&mut self, address: u64) {
         self.mapped.remove(&address);
         if self.unmapped_set.insert(address) {
             self.unmapped_order.push_back(address);
@@ -156,7 +226,17 @@ impl RangeRegistry {
         }
     }
 
-    pub(super) fn clear_unmapped(&mut self, address: u64) {
+    pub(crate) fn clear_unmapped(&mut self, address: u64) {
         self.unmapped_set.remove(&address);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mapped_is_empty(&self) -> bool {
+        self.mapped.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tombstone_counts(&self) -> (usize, usize) {
+        (self.unmapped_set.len(), self.unmapped_order.len())
     }
 }
