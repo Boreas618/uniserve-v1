@@ -1411,33 +1411,8 @@ impl ModelRunner {
         Ok(Some(decision))
     }
 
-    /// Largest token count of any decode/verify bucket declared by this runner (`None` for
-    /// prefill-only runners).
-    pub(super) fn max_decode_tokens(&self) -> Option<u32> {
-        self.active
-            .buckets
-            .iter()
-            .filter(|bucket| bucket.is_decode())
-            .map(|bucket| bucket.tokens)
-            .max()
-    }
-
-    /// Whether `bucket` should execute directly via [`Graphs::eager`] instead of capturing and
-    /// instantiating a CUDA graph: large compute-bound prefills whose token count exceeds the
-    /// runner's decode/verify ladder run eager when on a device outside an expert union, avoiding
-    /// multi-hundred-graph capture and memory explosion while keeping small prefills and decode
-    /// steps graph-captured.
-    pub(super) fn prefers_eager(&self, bucket: &Bucket) -> bool {
-        self.union.is_none()
-            && self.active.graphs.has_device()
-            && bucket.is_prefill()
-            && self
-                .max_decode_tokens()
-                .is_some_and(|max| bucket.tokens > max)
-    }
-
     /// Checks `batch` against what the runner serves and returns the smallest captured bucket
-    /// that holds it (or the smallest prepared bucket when executing eagerly).
+    /// that holds it (or the smallest prepared bucket when the runner policy selects eager).
     fn choose(&self, batch: &ScheduleOutput) -> Result<Bucket> {
         let columns = &batch.columns;
         let shape = &batch.shape;
@@ -1491,15 +1466,6 @@ impl ModelRunner {
                         bucket.holds(&shape)
                             && policy::shape(bucket).is_some_and(|held| held == graph)
                     };
-                    if let Some(bucket) = self
-                        .active
-                        .buckets
-                        .iter()
-                        .find(|bucket| replays(bucket) && self.prefers_eager(bucket))
-                    {
-                        self.eager.set(true);
-                        return Ok(bucket.clone());
-                    }
                     match self.active.graphs.select(replays) {
                         Some(bucket) => Ok(bucket),
                         // The graph's shape holds the batch and the worker has not captured
@@ -1531,13 +1497,6 @@ impl ModelRunner {
                         })
                 }
             };
-        }
-
-        if let Some(bucket) = self.active.config.buckets.select(&shape)
-            && self.prefers_eager(&bucket)
-        {
-            self.eager.set(true);
-            return Ok(bucket);
         }
 
         self.active

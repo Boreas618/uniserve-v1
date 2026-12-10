@@ -909,8 +909,10 @@ impl Stream {
 
     /// Executes a native host-side planning callback with this stream's CUDA context current,
     /// serialized against concurrent stream captures via Tier-1 `enter_plan` (unless this is a
-    /// scratchless read-only query already inside capture) and yielding once to any in-flight
-    /// collective submission before entry without holding `driver_gate` across the callback.
+    /// scratchless read-only query already inside capture, or the calling thread is participating
+    /// in an active collective eager scope whose group already holds `CAPTURE_PLAN_GATE (Side B)`
+    /// and `GATE (Side A)`) and yielding once to any in-flight collective submission before entry
+    /// without holding `driver_gate` across the callback.
     ///
     /// When `should_sync(&output)` returns `true`, synchronizes this stream after dropping the
     /// capture/plan guard so no subsequent kernel library loads behind an in-flight calibration

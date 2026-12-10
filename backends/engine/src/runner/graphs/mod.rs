@@ -516,11 +516,6 @@ pub struct Graphs {
 }
 
 impl Graphs {
-    /// Whether these graphs execute on a CUDA device (`false` for meta graphs).
-    pub(crate) const fn has_device(&self) -> bool {
-        self.device.is_some()
-    }
-
     /// Lends these graphs the device arena their forwards address by index: every replay and
     /// eager forward leases its held extent as it is issued ([`Graphs::launch_leases`]).
     pub(crate) fn lend_arena(&self, extent: crate::storage::pool::Extent) {
@@ -1665,6 +1660,27 @@ impl Graphs {
         let cuda = self.cuda()?;
         let (slot, _, copy_bytes) = self.take_prepared(bucket)?;
 
+        let (step, align) = {
+            let mut state = self.state.borrow_mut();
+            (state.step.take(), state.align_step.take())
+        };
+        let barrier = self
+            .launch_barrier
+            .borrow()
+            .as_ref()
+            .map(|(barrier, _)| Arc::clone(barrier));
+        // Rendezvous all local TP ranks and acquire `CAPTURE_PLAN_GATE (Side B) -> GATE (Side A)`
+        // BEFORE issuing H2D input copies or launching eager collective kernels, matching
+        // `Graphs::replay` so peer aborts leave zero stale writes and `cuLibraryLoadData` /
+        // `cuGraphInstantiateWithFlags` / stream capture cannot deadlock against eager collectives.
+        let launch_permit = match (align, barrier) {
+            (Some(align), Some(barrier)) => Some(barrier.enter_eager(align)?),
+            _ => None,
+        };
+        let _solo_eager = launch_permit
+            .is_none()
+            .then(platform::driver_gate::enter_collective_eager_scope);
+
         let copied = self.with_buffer(|buffer| {
             buffer.issue(
                 slot,
@@ -1676,11 +1692,6 @@ impl Graphs {
         })?;
         self.lend_values(&cuda.launching, slot)?;
 
-        let step = {
-            let mut state = self.state.borrow_mut();
-            state.align_step = None;
-            state.step.take()
-        };
         cuda.launching.reset();
         // The forward's launches hold the region and the arena until the device ran them, not
         // until the host call returns.
@@ -1692,6 +1703,8 @@ impl Graphs {
             })
         });
         drop(held);
+        drop(_solo_eager);
+        drop(launch_permit);
         let outputs = outputs?;
 
         // The forward's own copies read the slot, so the slot is free only behind them.
@@ -1765,7 +1778,12 @@ impl Graphs {
         }?;
         cuda.launching.reset();
         let held = self.launch_leases(cuda)?;
+        // Protect eager launches inside `run_eager` against concurrent `cuLibraryLoadData` and
+        // stream capture strictly AFTER `PinnedBuffer::new` (which may allocate via `enter_driver_op`)
+        // without consuming `state.align_step` (which belongs to the main step launch).
+        let _eager_scope = platform::driver_gate::enter_collective_eager_scope();
         let out = computing(Some(&cuda.launching), packages, f).map_err(Error::from);
+        drop(_eager_scope);
         drop(held);
         // SAFETY: null withdraws the staging buffer pointer from the launching context; any async
         // copies already queued on `cuda.stream` hold `buf.lease()` inside `pending`.

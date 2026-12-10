@@ -272,6 +272,50 @@ static CAPTURE_PLAN_GATE: Gate = Gate::new("capture", "plan");
 
 thread_local! {
     static LOCK_STATE: Cell<ThreadLockState> = const { Cell::new(ThreadLockState::new()) };
+    /// Nesting depth of collective eager scopes active on this thread whose group already holds
+    /// `CAPTURE_PLAN_GATE (Side B)` and `GATE (Side A)`.
+    static COLLECTIVE_EAGER_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Opaque cross-thread group token returned by [`enter_collective_eager_group`] and consumed by
+/// [`exit_collective_eager_group`], preserving exact holder attribution on both gates.
+#[derive(Debug)]
+pub struct CollectiveEagerToken {
+    plan_token: u64,
+    submit_token: u64,
+}
+
+/// `!Send` / `!Sync` RAII participant mark held by each rank thread executing inside an active
+/// collective eager group so internal [`run_plan_gated`] calls recognize the group's already-held
+/// `CAPTURE_PLAN_GATE (Side B) + GATE (Side A)` protection without re-entering or self-blocking.
+pub struct CollectiveEagerParticipant {
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for CollectiveEagerParticipant {
+    fn drop(&mut self) {
+        let depth = COLLECTIVE_EAGER_DEPTH.get();
+        debug_assert!(depth > 0);
+        COLLECTIVE_EAGER_DEPTH.set(depth.saturating_sub(1));
+    }
+}
+
+/// `!Send` / `!Sync` RAII scope for solo (single-rank or unaligned) eager execution, acquiring
+/// `CAPTURE_PLAN_GATE (Side B)` then `GATE (Side A)` on outermost entry (re-entrant when already
+/// inside a collective eager scope) and releasing in strict reverse order on drop.
+pub struct CollectiveEagerScope {
+    participant: Option<CollectiveEagerParticipant>,
+    token: Option<CollectiveEagerToken>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for CollectiveEagerScope {
+    fn drop(&mut self) {
+        drop(self.participant.take());
+        if let Some(token) = self.token.take() {
+            exit_collective_eager_group(token);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -331,6 +375,10 @@ impl Drop for GateGuard {
 /// Enters stream capture (re-entrant on the same thread; mutually exclusive with planning).
 #[track_caller]
 pub fn enter_capture() -> GateGuard {
+    assert!(
+        !in_collective_eager(),
+        "stream capture must not be entered inside an active collective eager scope"
+    );
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = ts
@@ -356,6 +404,10 @@ pub fn enter_capture() -> GateGuard {
 
 #[track_caller]
 pub(crate) fn enter_plan(tag: &'static str) -> GateGuard {
+    assert!(
+        !in_collective_eager(),
+        "plan/library op `{tag}` must not be entered directly inside a collective eager scope"
+    );
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = ts
@@ -383,10 +435,23 @@ pub(crate) fn in_capture() -> bool {
     LOCK_STATE.get().in_capture()
 }
 
+/// Whether the calling thread is currently executing inside an active collective eager scope whose
+/// group already holds `CAPTURE_PLAN_GATE (Side B)` and `GATE (Side A)`.
+pub fn in_collective_eager() -> bool {
+    COLLECTIVE_EAGER_DEPTH.get() > 0
+}
+
 /// Runs a native host-side planning callback under capture/plan mutual exclusion, deferring once
 /// to active collective submissions without holding `enter_driver_op` across the callback.
+///
+/// Inside an active collective eager scope ([`in_collective_eager`]), the enclosing group already
+/// holds `CAPTURE_PLAN_GATE (Side B)` and `GATE (Side A)` in acyclic lock order, so `call` runs
+/// directly without re-entering `CAPTURE_PLAN_GATE` or self-waiting on `wait_side_a_idle`.
 #[track_caller]
-pub(crate) fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
+pub fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> T {
+    if in_collective_eager() {
+        return call();
+    }
     let needs_plan_gate = has_scratch || !in_capture();
     let _plan_gate = needs_plan_gate.then(|| enter_plan("ops_plan"));
     if needs_plan_gate {
@@ -399,6 +464,10 @@ pub(crate) fn run_plan_gated<T>(has_scratch: bool, call: impl FnOnce() -> T) -> 
 /// Enters a driver-syncing CUDA call (re-entrant; yields priority to collective submission).
 #[track_caller]
 pub fn enter_driver_op(tag: &'static str) -> GateGuard {
+    assert!(
+        !in_collective_eager(),
+        "driver op `{tag}` must not be entered inside an active collective eager scope"
+    );
     let caller = Location::caller();
     let mut ts = LOCK_STATE.get();
     let outer = ts
@@ -416,18 +485,80 @@ pub fn enter_driver_op(tag: &'static str) -> GateGuard {
 #[track_caller]
 pub(crate) fn enter_graph_launch() -> GateGuard {
     let ts = LOCK_STATE.get();
-    let token = (ts.driver_op_depth == 0 && !ts.in_capture()).then(|| {
-        GATE.enter(
-            Side::A,
-            false,
-            "graph_launch",
-            Location::caller(),
-            None,
-            crate::observability::gate_wait_threshold_us(),
-        )
-    });
+    let token =
+        (ts.driver_op_depth == 0 && !ts.in_capture() && !in_collective_eager()).then(|| {
+            GATE.enter(
+                Side::A,
+                false,
+                "graph_launch",
+                Location::caller(),
+                None,
+                crate::observability::gate_wait_threshold_us(),
+            )
+        });
     GateGuard {
         kind: GuardKind::GraphLaunch,
+        token,
+        _not_send: PhantomData,
+    }
+}
+
+/// Acquires `CAPTURE_PLAN_GATE (Side B)` followed by `GATE (Side A)` in strict acyclic lock order
+/// on behalf of a collective eager group after lock-free peer rendezvous.
+///
+/// Must pair 1:1 with [`exit_collective_eager_group`].
+#[track_caller]
+pub fn enter_collective_eager_group() -> CollectiveEagerToken {
+    let caller = Location::caller();
+    let ts = LOCK_STATE.get();
+    assert!(
+        !ts.in_capture() && ts.plan_depth == 0 && ts.driver_op_depth == 0 && !in_collective_eager(),
+        "collective eager group must not be entered while holding capture, plan, driver-op, or eager guards"
+    );
+    let threshold = crate::observability::gate_wait_threshold_us();
+    let plan_token =
+        CAPTURE_PLAN_GATE.enter(Side::B, false, "collective_eager", caller, None, threshold);
+    let submit_token = GATE.enter(Side::A, false, "collective_eager", caller, None, threshold);
+    CollectiveEagerToken {
+        plan_token,
+        submit_token,
+    }
+}
+
+/// Releases the group's collective eager gates in strict reverse order (`GATE (Side A)` then
+/// `CAPTURE_PLAN_GATE (Side B)`), waking any waiting driver-syncing calls and stream captures.
+pub fn exit_collective_eager_group(token: CollectiveEagerToken) {
+    GATE.exit(Side::A, Some(token.submit_token));
+    CAPTURE_PLAN_GATE.exit(Side::B, Some(token.plan_token));
+}
+
+/// Marks the calling rank thread as participating in an already-acquired collective eager group
+/// so internal [`run_plan_gated`] calls run directly under the group's held gates.
+pub fn enter_collective_eager_participant() -> CollectiveEagerParticipant {
+    let ts = LOCK_STATE.get();
+    assert!(
+        !ts.in_capture() && ts.driver_op_depth == 0,
+        "collective eager participant must not hold capture or driver-op guards"
+    );
+    let depth = COLLECTIVE_EAGER_DEPTH.get();
+    let next = depth
+        .checked_add(1)
+        .unwrap_or_else(|| panic!("collective eager participation depth overflow"));
+    COLLECTIVE_EAGER_DEPTH.set(next);
+    CollectiveEagerParticipant {
+        _not_send: PhantomData,
+    }
+}
+
+/// Enters a single-thread (or nested re-entrant) collective eager scope, acquiring
+/// `CAPTURE_PLAN_GATE (Side B) -> GATE (Side A)` on outermost entry and setting the thread-local
+/// participation mark.
+#[track_caller]
+pub fn enter_collective_eager_scope() -> CollectiveEagerScope {
+    let token = (!in_collective_eager()).then(enter_collective_eager_group);
+    let participant = enter_collective_eager_participant();
+    CollectiveEagerScope {
+        participant: Some(participant),
         token,
         _not_send: PhantomData,
     }
@@ -671,5 +802,105 @@ mod tests {
         assert_eq!(events[0].0, "collective_submit");
         assert!(events[0].2.starts_with("cuMemHostAlloc@"));
         assert!(events[0].3.contains("driver_gate.rs:"));
+    }
+
+    #[test]
+    fn collective_eager_scope_allows_nested_run_plan_and_excludes_capture_and_driver_ops() {
+        assert!(!super::in_collective_eager());
+        {
+            let _scope = super::enter_collective_eager_scope();
+            assert!(super::in_collective_eager());
+            // Nested re-entrant eager scope and internal `run_plan_gated` calls must run without
+            // self-deadlocking on `CAPTURE_PLAN_GATE` or `GATE::wait_side_a_idle`.
+            let _nested = super::enter_collective_eager_scope();
+            assert_eq!(super::run_plan_gated(false, || 7usize), 7);
+            assert_eq!(super::run_plan_gated(true, || 11usize), 11);
+            // Violating lock order inside an eager scope panics cleanly rather than self-blocking.
+            assert!(
+                std::panic::catch_unwind(|| super::enter_driver_op("illegal_in_eager")).is_err()
+            );
+            assert!(std::panic::catch_unwind(super::enter_capture).is_err());
+        }
+        assert!(!super::in_collective_eager());
+
+        // Stress concurrent eager scopes + internal `run_plan_gated` against `enter_capture` and
+        // `enter_plan + enter_driver_op("cuLibraryLoadData")` with zero overlap and zero deadlock.
+        let in_eager = Arc::new(AtomicUsize::new(0));
+        let in_capture = Arc::new(AtomicUsize::new(0));
+        let in_driver_load = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let c_eager = Arc::clone(&in_eager);
+        let c_cap = Arc::clone(&in_capture);
+        let c_ov = Arc::clone(&overlap);
+        let c_done = Arc::clone(&done);
+        let capture_thread = thread::spawn(move || {
+            let mut n = 0usize;
+            while !c_done.load(Ordering::Acquire) || n < 20 {
+                let _cap = super::enter_capture();
+                c_cap.fetch_add(1, Ordering::AcqRel);
+                if c_eager.load(Ordering::Acquire) > 0 {
+                    c_ov.store(true, Ordering::Release);
+                }
+                c_cap.fetch_sub(1, Ordering::AcqRel);
+                n += 1;
+            }
+            n
+        });
+
+        let l_eager = Arc::clone(&in_eager);
+        let l_load = Arc::clone(&in_driver_load);
+        let l_ov = Arc::clone(&overlap);
+        let l_done = Arc::clone(&done);
+        let load_thread = thread::spawn(move || {
+            let mut n = 0usize;
+            while !l_done.load(Ordering::Acquire) || n < 20 {
+                let _plan = super::enter_plan("cuLibraryLoadData");
+                let _op = super::enter_driver_op("cuLibraryLoadData");
+                l_load.fetch_add(1, Ordering::AcqRel);
+                if l_eager.load(Ordering::Acquire) > 0 {
+                    l_ov.store(true, Ordering::Release);
+                }
+                l_load.fetch_sub(1, Ordering::AcqRel);
+                n += 1;
+            }
+            n
+        });
+
+        let mut eager_workers = Vec::new();
+        for _ in 0..3 {
+            let w_eager = Arc::clone(&in_eager);
+            let w_cap = Arc::clone(&in_capture);
+            let w_load = Arc::clone(&in_driver_load);
+            let w_ov = Arc::clone(&overlap);
+            eager_workers.push(thread::spawn(move || {
+                for _ in 0..80 {
+                    let _scope = super::enter_collective_eager_scope();
+                    w_eager.fetch_add(1, Ordering::AcqRel);
+                    let planned = super::run_plan_gated(false, || {
+                        w_cap.load(Ordering::Acquire) + w_load.load(Ordering::Acquire)
+                    });
+                    if planned > 0
+                        || w_cap.load(Ordering::Acquire) > 0
+                        || w_load.load(Ordering::Acquire) > 0
+                    {
+                        w_ov.store(true, Ordering::Release);
+                    }
+                    w_eager.fetch_sub(1, Ordering::AcqRel);
+                }
+            }));
+        }
+
+        for w in eager_workers {
+            w.join().expect("eager worker completed without deadlock");
+        }
+        done.store(true, Ordering::Release);
+        assert!(capture_thread.join().expect("capture thread joined") >= 20);
+        assert!(load_thread.join().expect("load thread joined") >= 20);
+        assert!(
+            !overlap.load(Ordering::Acquire),
+            "collective eager overlapped capture or cuLibraryLoadData"
+        );
     }
 }
