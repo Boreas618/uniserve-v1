@@ -4,7 +4,6 @@ use std::ffi::c_void;
 
 use super::handle::{OwnedAllocationHandle, Protection};
 use super::physical::count_created;
-use super::release::{coalesce_unmap_runs, coalesce_unmap_runs_indexed};
 use crate::driver::{driver, in_context, reserve_addresses};
 use crate::regions::Region;
 use crate::sys::cuda as sys;
@@ -260,28 +259,24 @@ impl VirtualRange {
             incoming.adopt(handle);
             segments.push(((address - source_base) as usize, bytes, handle));
         }
-        let spans: Vec<(u64, usize, usize)> = self
+        let mut spans: Vec<(u64, usize, usize)> = self
             .mapped
             .iter()
             .enumerate()
-            .map(|(index, &(addr, bytes))| (addr, bytes, index))
+            .filter_map(|(index, &(addr, bytes))| (bytes > 0).then_some((addr, bytes, index)))
             .collect();
-        let runs = coalesce_unmap_runs_indexed(spans);
+        spans.sort_unstable_by_key(|&(addr, _, _)| addr);
         let mut unmapped = vec![false; self.mapped.len()];
         let mut unmap_err = None;
-        for (address, bytes, tags) in &runs {
+        for &(address, bytes, tag) in &spans {
             let status = {
                 let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                // SAFETY: this range owns every mapped segment in `[address, address + bytes)`
-                // and all users drained it under `quiet`.
-                driver.check(unsafe { driver.mem_unmap(*address, *bytes) }, "cuMemUnmap")
+                // SAFETY: this range owns the mapped segment `[address, address + bytes)` and all
+                // users drained it under `quiet`.
+                driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
             };
             match status {
-                Ok(()) => {
-                    for &tag in tags {
-                        unmapped[tag] = true;
-                    }
-                }
+                Ok(()) => unmapped[tag] = true,
                 Err(error) => {
                     unmap_err = Some(error);
                     break;
@@ -305,13 +300,21 @@ impl VirtualRange {
     /// over a mapped range changes its access in place, at an unchanged
     /// address.
     ///
-    /// When individual mapped segments are tracked in `self.mapped`, coalesces contiguous segments
-    /// into maximal runs to amortize `cuMemSetAccess`.
+    /// When individual mapped segments are tracked in `self.mapped`, issues `cuMemSetAccess` at
+    /// natural single-segment granularity (releasing `driver_gate` between segments) so multi-GiB
+    /// mappings let foreground serving collectives preempt cleanly.
     pub(crate) fn grant(&self, devices: &[DeviceId], protection: Protection) -> Result<()> {
         if self.mapped.is_empty() {
             return grant_devices(self.address, self.reserved, devices, protection);
         }
-        for (addr, len) in coalesce_unmap_runs(self.mapped.clone()) {
+        let mut spans: Vec<(u64, usize)> = self
+            .mapped
+            .iter()
+            .copied()
+            .filter(|&(_, len)| len > 0)
+            .collect();
+        spans.sort_unstable_by_key(|&(addr, _)| addr);
+        for (addr, len) in spans {
             grant_devices(addr, len, devices, protection)?;
         }
         Ok(())
@@ -360,8 +363,10 @@ impl VirtualRange {
                 // possible is released; the first failure is reported. Stop
                 // immediately if the process began context reset for exit.
                 let mut result = Ok(());
-                let unmap_runs = coalesce_unmap_runs(mapped);
-                for (segment, bytes) in unmap_runs {
+                let mut unmap_spans = mapped;
+                unmap_spans.retain(|&(_, bytes)| bytes > 0);
+                unmap_spans.sort_unstable_by_key(|&(addr, _)| addr);
+                for (segment, bytes) in unmap_spans {
                     if reclaim::discarding() {
                         return result;
                     }

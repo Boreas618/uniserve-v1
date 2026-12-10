@@ -1116,28 +1116,83 @@ impl WeightBinding {
         both(here, expect_unit(responses)).map(drop)
     }
 
-    /// [`Self::instantiate_graphs`] on this process's ranks. Individual `cuGraphInstantiate` calls
-    /// coordinate with serving collectives through `platform::driver_gate::enter_driver_op`.
+    /// [`Self::instantiate_graphs`] on this process's ranks.
+    ///
+    /// Extracts lightweight uninstantiated template handles on each rank's worker thread in
+    /// microseconds (zero CUDA/NVML/RPC calls inside `hlse.worker.control`), runs per-graph
+    /// `cuGraphInstantiateWithFlags` and `MeasuredWindow` sampling off-worker on this control
+    /// thread in round-robin rank order under `crate::heap::on_capture_side` (preserving
+    /// `EpochContext::current()`, ensuring at most one GPU holds `lock_device_window` and
+    /// Storage Server `WindowBegin` at any instant, and stopping immediately on the first error
+    /// or `epoch_shutting_down()`), and installs completed executables back in microseconds.
     fn instantiate_here(&self) -> Result<()> {
-        self.each("instantiating the warm-up's graphs", |_, rank| {
+        if self.ranks.is_empty() {
+            return Ok(());
+        }
+
+        // Phase 1: extract uninstantiated templates off each rank's runners on the worker thread
+        // without calling CUDA, NVML, or Storage Server RPCs.
+        let planned = self.each("preparing warm-up graph templates", |_, rank| {
             let (number, device) = (rank.rank, rank.device);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
-                let before = platform::private::process_bytes(device);
-                // The driver's host memory of the warm-up's graphs lies in the capture arena with
-                // that of every later generation's, so the boundary that replaces them returns it
-                // (`crate::heap`); the worker allocates in its own arena again once they are done.
-                crate::heap::on_capture_side(|| {
-                    runners
-                        .iter()
-                        .try_for_each(|runner| runner.graphs().instantiate())
-                })?;
-                let took = platform::private::process_bytes(device).saturating_sub(before);
-                tracing::info!(
-                    rank = number,
-                    device = device.0,
-                    took,
-                    "the warm-up instantiated its graphs"
-                );
+                let mut per_runner = Vec::new();
+                for (runner_index, runner) in runners.iter().enumerate() {
+                    let items = runner.graphs().plan_instantiate()?;
+                    if !items.is_empty() {
+                        per_runner.push((runner_index, items));
+                    }
+                }
+                Ok((number, device, per_runner))
+            })
+        })?;
+
+        if planned
+            .iter()
+            .all(|(_, _, per_runner)| per_runner.is_empty())
+        {
+            return Ok(());
+        }
+
+        let mut meta = Vec::with_capacity(planned.len());
+        let mut per_rank_plans = Vec::with_capacity(planned.len());
+        for (number, device, per_runner) in planned {
+            let before = platform::private::process_bytes(device);
+            meta.push((number, device, before));
+            per_rank_plans.push(per_runner);
+        }
+
+        // Phase 2: instantiate off-worker sequentially in round-robin rank order on this control
+        // thread (keeping `EpochContext::current()` intact and holding at most one GPU's
+        // `MeasuredWindow` / Storage Server `WindowBegin` at a time).
+        let ready = crate::heap::on_capture_side(|| {
+            execute_instantiations_round_robin(
+                per_rank_plans,
+                crate::process::control::host::epoch_shutting_down,
+                |_rank_idx, item| item.execute(),
+                |rank_idx| {
+                    let (number, device, before) = meta[rank_idx];
+                    let took = platform::private::process_bytes(device).saturating_sub(before);
+                    tracing::info!(
+                        rank = number,
+                        device = device.0,
+                        took,
+                        "the warm-up instantiated its graphs"
+                    );
+                },
+            )
+        })?;
+
+        // Phase 3: install the instantiated executables and measured costs back into each rank's
+        // runners in microseconds.
+        let ready: Vec<Mutex<Option<_>>> = ready.into_iter().map(|v| Mutex::new(Some(v))).collect();
+        self.each("installing instantiated warm-up graphs", |index, _| {
+            let done = lock(&ready[index]).take().unwrap_or_default();
+            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                for (runner_index, items) in done {
+                    if let Some(runner) = runners.get(runner_index) {
+                        runner.graphs().install_instantiated(items);
+                    }
+                }
                 Ok(())
             })
         })?;
@@ -1384,5 +1439,162 @@ impl crate::process::sanitizer::MemberHosts for WeightBinding {
     }
 }
 
+/// Per-rank list of `(runner_index, items)` batches carried between worker extraction, off-worker
+/// instantiation, and worker installation.
+type RankRunnerItems<T> = Vec<(usize, Vec<T>)>;
+
+/// Executes planned warm-up instantiations sequentially in round-robin order across ranks on the
+/// calling off-worker control thread (preserving `EpochContext::current()`).
+///
+/// Running single-threaded prevents multiple ranks from holding per-GPU `lock_device_window` and
+/// Storage Server `WindowBegin` locks concurrently while serialized behind `GRAPH_DRIVER_LOCK`,
+/// and round-robin interleaving spaces consecutive measurement windows on each GPU apart. Checks
+/// `shutting_down()` before every item and fails fast on the first error or shutdown.
+fn execute_instantiations_round_robin<T, U>(
+    per_rank: Vec<RankRunnerItems<T>>,
+    mut shutting_down: impl FnMut() -> bool,
+    mut run: impl FnMut(usize, T) -> Result<U>,
+    mut on_rank_done: impl FnMut(usize),
+) -> Result<Vec<RankRunnerItems<U>>> {
+    let rank_count = per_rank.len();
+    let mut queues: Vec<std::collections::VecDeque<(usize, T)>> = Vec::with_capacity(rank_count);
+    let mut outputs: Vec<BTreeMap<usize, Vec<U>>> =
+        (0..rank_count).map(|_| BTreeMap::new()).collect();
+    let mut remaining = 0usize;
+
+    for (rank_idx, runners) in per_rank.into_iter().enumerate() {
+        let mut queue = std::collections::VecDeque::new();
+        for (runner_idx, items) in runners {
+            for item in items {
+                queue.push_back((runner_idx, item));
+            }
+        }
+        remaining += queue.len();
+        if queue.is_empty() {
+            on_rank_done(rank_idx);
+        }
+        queues.push(queue);
+    }
+
+    while remaining > 0 {
+        for (rank_idx, queue) in queues.iter_mut().enumerate() {
+            let Some((runner_idx, item)) = queue.pop_front() else {
+                continue;
+            };
+            if shutting_down() {
+                return Err(Error::State("epoch shutting down"));
+            }
+            let built = run(rank_idx, item)?;
+            outputs[rank_idx].entry(runner_idx).or_default().push(built);
+            remaining -= 1;
+            if queue.is_empty() {
+                on_rank_done(rank_idx);
+            }
+        }
+    }
+
+    Ok(outputs
+        .into_iter()
+        .map(|runners| runners.into_iter().collect())
+        .collect())
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod instantiate_tests {
+    use super::{Error, execute_instantiations_round_robin};
+
+    #[test]
+    fn round_robin_interleaves_ranks_fails_fast_and_aborts_on_shutdown() {
+        // 1. Round-robin interleaving across 3 ranks with uneven counts + empty rank 3.
+        let plans = vec![
+            vec![(0, vec!["r0a", "r0b"]), (1, vec!["r0c"])],
+            vec![(0, vec!["r1a"])],
+            vec![(0, vec!["r2a", "r2b"])],
+            vec![],
+        ];
+        let mut order = Vec::new();
+        let mut finished_ranks = Vec::new();
+        let result = execute_instantiations_round_robin(
+            plans,
+            || false,
+            |rank, item| {
+                order.push((rank, item));
+                Ok(format!("{item}_ok"))
+            },
+            |rank| finished_ranks.push(rank),
+        )
+        .unwrap();
+
+        assert_eq!(
+            order,
+            vec![
+                (0, "r0a"),
+                (1, "r1a"),
+                (2, "r2a"),
+                (0, "r0b"),
+                (2, "r2b"),
+                (0, "r0c"),
+            ]
+        );
+        assert_eq!(finished_ranks, vec![3, 1, 2, 0]);
+        assert_eq!(
+            result,
+            vec![
+                vec![
+                    (0, vec!["r0a_ok".to_owned(), "r0b_ok".to_owned()]),
+                    (1, vec!["r0c_ok".to_owned()]),
+                ],
+                vec![(0, vec!["r1a_ok".to_owned()])],
+                vec![(0, vec!["r2a_ok".to_owned(), "r2b_ok".to_owned()])],
+                vec![],
+            ]
+        );
+
+        // 2. Fail-fast on first error stops immediately without touching remaining ranks/items.
+        let plans = vec![
+            vec![(0, vec!["r0a", "r0b"])],
+            vec![(0, vec!["r1a", "r1b"])],
+            vec![(0, vec!["r2a"])],
+        ];
+        let mut executed = Vec::new();
+        let err = execute_instantiations_round_robin(
+            plans,
+            || false,
+            |rank, item| {
+                executed.push((rank, item));
+                if item == "r1a" {
+                    Err(Error::State("injected instantiation failure"))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected instantiation failure"));
+        assert_eq!(executed, vec![(0, "r0a"), (1, "r1a")]);
+
+        // 3. Shutdown check before every item aborts immediately without executing further graphs.
+        let plans = vec![vec![(0, vec!["r0a", "r0b"])], vec![(0, vec!["r1a"])]];
+        let mut seen = Vec::new();
+        let mut checks = 0usize;
+        let err = execute_instantiations_round_robin(
+            plans,
+            || {
+                checks += 1;
+                checks > 1
+            },
+            |rank, item| {
+                seen.push((rank, item));
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("epoch shutting down"));
+        assert_eq!(seen, vec![(0, "r0a")]);
+    }
+}
