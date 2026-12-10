@@ -208,10 +208,16 @@ pub(super) fn run_epoch(
     let (process, storage, filed) = match claimed {
         Ok(claimed) => claimed,
         Err(error) => {
+            let reason = format!("{error:#}");
             let failed = wire::State {
                 state: wire::EngineState::Failed as i32,
                 info: None,
-                error: format!("{error:#}"),
+                error: reason.clone(),
+                fault: Some(wire::Fault {
+                    kind: wire::FaultKind::Start as i32,
+                    reason: reason.clone(),
+                    device: None,
+                }),
             };
             let _ = daemon::send(&mut requests, from_engine::Kind::State(failed), None);
             return host::EpochExit {
@@ -219,7 +225,7 @@ pub(super) fn run_epoch(
                 engine: engine_id,
                 epoch,
                 code: 1,
-                reason: format!("{error:#}"),
+                reason,
                 sticky_fault: false,
                 wedged_engine: None,
             };
@@ -1124,6 +1130,7 @@ impl EpochLoop {
             state: wire::EngineState::Draining as i32,
             info: None,
             error: String::new(),
+            fault: None,
         }));
         let Some(engine) = self.engine.as_ref() else {
             return;

@@ -43,7 +43,7 @@
 //! through `CUDA_VISIBLE_DEVICES` when the daemon's environment narrows the devices it sees, so
 //! every deployment names one physical GPU alike.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -86,6 +86,16 @@ pub(crate) struct Held {
     pub(crate) gpu: u32,
     /// The holder as its slot names it.
     pub(crate) holder: String,
+}
+
+/// A GPU NVML reports as requiring hardware recovery before serving workloads.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("GPU {gpu} requires hardware recovery ({action}): cannot claim until recovered")]
+pub(crate) struct NeedsRecovery {
+    /// The GPU, by physical node ordinal.
+    pub(crate) gpu: u32,
+    /// Live NVML recovery action.
+    pub(crate) action: storage_server::transfer::GpuRecoveryAction,
 }
 
 /// A rank of the deployment as the node's Storage Server retains its storage: its worker group,
@@ -240,15 +250,33 @@ impl Gpus {
         })
     }
 
-    /// Claims `gpus`, by node ordinal, for this deployment: the GPUs it holds already are kept,
-    /// and each other is locked and named this daemon's.
+    /// Claims `gpus`, by physical node ordinal, for this deployment: before claiming any GPU
+    /// (including one already held by this deployment), reads its live NVML recovery action and
+    /// refuses any GPU requiring hardware recovery. Healthy GPUs already held are kept, and each
+    /// other is locked and named this daemon's.
     ///
     /// # Errors
     ///
-    /// [`Held`] for the first GPU another deployment holds in this file; the GPUs claimed before
-    /// it stay claimed until the next [`Gpus::release`]. Another failure of a file as
-    /// [`io::Error`] in [`Refusal::Io`].
+    /// [`Refusal::NeedsRecovery`] or [`Refusal::HealthCheck`] if NVML reports hardware recovery
+    /// needed (or cannot be queried) for any GPU in `gpus`; [`Refusal::Held`] for the first GPU
+    /// another deployment holds in this file; [`Refusal::Io`] on registration file I/O failure.
     pub(crate) fn claim(&mut self, gpus: &[u32]) -> Result<(), Refusal> {
+        self.claim_with(gpus, storage_server::transfer::gpu_recovery_action)
+    }
+
+    /// Claims `gpus`, by physical node ordinal, using `recovery_action` to read each GPU's live
+    /// hardware recovery state before any lock is taken.
+    pub(crate) fn claim_with<F>(&mut self, gpus: &[u32], recovery_action: F) -> Result<(), Refusal>
+    where
+        F: Fn(u32) -> Result<storage_server::transfer::GpuRecoveryAction, String>,
+    {
+        for &gpu in gpus {
+            let action =
+                recovery_action(gpu).map_err(|reason| Refusal::HealthCheck { gpu, reason })?;
+            if action.requires_recovery() {
+                return Err(Refusal::NeedsRecovery(NeedsRecovery { gpu, action }));
+            }
+        }
         for &gpu in gpus {
             if self.held.contains(&gpu) {
                 continue;
@@ -266,6 +294,36 @@ impl Gpus {
             tracing::info!(gpu, "claimed a GPU for the deployment");
         }
         Ok(())
+    }
+
+    /// Inspects the registration file at `path` for each physical ordinal in `gpus`, returning
+    /// `Some(holder)` for every locked slot (whether held by this daemon or another deployment)
+    /// and `None` for every unlocked slot.
+    pub(crate) fn inspect_file(
+        path: &Path,
+        gpus: &[u32],
+    ) -> io::Result<BTreeMap<u32, Option<String>>> {
+        let mut out = BTreeMap::new();
+        let file = match OpenOptions::new().read(true).open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                for &gpu in gpus {
+                    out.insert(gpu, None);
+                }
+                return Ok(out);
+            }
+            Err(error) => return Err(error),
+        };
+        // A freshly opened `File` has its own open file description, so `F_OFD_GETLK` detects
+        // locks held by both this daemon's `Gpus::file` and every other deployment on the host.
+        for &gpu in gpus {
+            if service::ofd_is_locked(file.as_fd(), offset(gpu), SLOT)? {
+                out.insert(gpu, Some(read_slot(&file, gpu)?));
+            } else {
+                out.insert(gpu, None);
+            }
+        }
+        Ok(out)
     }
 
     /// Records that the ranks `ranks` of `epoch`, each by its scope and the GPU it runs on, were
@@ -376,11 +434,7 @@ impl Gpus {
 
     /// The holder `gpu`'s slot names.
     fn named(&self, gpu: u32) -> io::Result<String> {
-        let mut slot = vec![0; SLOT as usize];
-        let read = self.file.read_at(&mut slot, offset(gpu))?;
-        slot.truncate(read);
-        let named = slot.split(|&byte| byte == 0).next().unwrap_or_default();
-        Ok(String::from_utf8_lossy(named).into_owned())
+        read_slot(&self.file, gpu)
     }
 
     /// Checkpoints the claims in place into `fds`, leaving `self` holding none so its drop keeps
@@ -450,8 +504,128 @@ impl Drop for Gpus {
 pub(crate) enum Refusal {
     #[error(transparent)]
     Held(#[from] Held),
+    #[error(transparent)]
+    NeedsRecovery(#[from] NeedsRecovery),
+    #[error("live NVML health check failed for GPU {gpu}: {reason}")]
+    HealthCheck { gpu: u32, reason: String },
     #[error("the GPU registration file failed: {0}")]
     Io(#[from] io::Error),
+}
+
+/// Reads the NUL-terminated holder description from `gpu`'s slot in `file`.
+fn read_slot(file: &File, gpu: u32) -> io::Result<String> {
+    let mut slot = vec![0; SLOT as usize];
+    let read = file.read_at(&mut slot, offset(gpu))?;
+    slot.truncate(read);
+    let named = slot.split(|&byte| byte == 0).next().unwrap_or_default();
+    Ok(String::from_utf8_lossy(named).into_owned())
+}
+
+/// Maps `(logical_ordinal, physical_ordinal, uuid)` for every GPU visible to this daemon under
+/// `cuda_visible_devices` and the host's `/proc/driver/nvidia/gpus` inventory.
+pub(crate) fn visible_devices_from(
+    cuda_visible_devices: Option<&str>,
+    host_gpus: &[storage_server::transfer::HostDevice],
+) -> Vec<(u32, u32, Option<String>)> {
+    let Some(visible) = cuda_visible_devices else {
+        return host_gpus
+            .iter()
+            .map(|device| {
+                (
+                    device.ordinal,
+                    device.ordinal,
+                    device.uuid.map(|u| u.to_string()),
+                )
+            })
+            .collect();
+    };
+    if matches!(visible.trim(), "" | "NoDevFiles") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (logical, raw) in visible
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .enumerate()
+    {
+        let logical = u32::try_from(logical).unwrap_or(u32::MAX);
+        if let Ok(physical) = raw.parse::<u32>() {
+            let uuid = host_gpus
+                .iter()
+                .find(|device| device.ordinal == physical)
+                .and_then(|device| device.uuid.map(|u| u.to_string()));
+            out.push((logical, physical, uuid));
+        } else if raw.starts_with("GPU-")
+            && let Some(device) = host_gpus.iter().find(|device| {
+                device.uuid.is_some_and(|uuid| {
+                    let text = uuid.to_string();
+                    text == raw || text.starts_with(raw)
+                })
+            })
+        {
+            out.push((logical, device.ordinal, device.uuid.map(|u| u.to_string())));
+        }
+    }
+    out
+}
+
+/// Converts a live `storage_server::transfer::GpuRecoveryAction` into wire fields.
+pub(crate) fn proto_recovery_action(
+    action: storage_server::transfer::GpuRecoveryAction,
+) -> (proto::process::GpuRecoveryAction, u64) {
+    use storage_server::transfer::GpuRecoveryAction as Live;
+    match action {
+        Live::None => (proto::process::GpuRecoveryAction::None, 0),
+        Live::GpuReset => (proto::process::GpuRecoveryAction::GpuReset, 0),
+        Live::NodeReboot => (proto::process::GpuRecoveryAction::NodeReboot, 0),
+        Live::DrainP2p => (proto::process::GpuRecoveryAction::DrainP2p, 0),
+        Live::DrainAndReset => (proto::process::GpuRecoveryAction::DrainAndReset, 0),
+        Live::Unknown(code) => (proto::process::GpuRecoveryAction::Unknown, code),
+    }
+}
+
+/// Reads this node's visible GPUs, their live registration holders in `registration_path`, and
+/// their live NVML hardware recovery actions for inter-node `GpusQuery` replies.
+pub(crate) fn node_gpus_report(host: &str, registration_path: &Path) -> proto::process::GpusReport {
+    let visible_env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let host_gpus = storage_server::transfer::host_gpus();
+    let visible = visible_devices_from(visible_env.as_deref(), &host_gpus);
+    let physicals: Vec<u32> = visible.iter().map(|&(_, physical, _)| physical).collect();
+    let holders = Gpus::inspect_file(registration_path, &physicals).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not inspect GPU registration holders");
+        BTreeMap::new()
+    });
+    let health = storage_server::transfer::host_gpu_recovery_actions(&physicals);
+    let mut gpus = Vec::with_capacity(visible.len());
+    for ((logical, physical, uuid), (_, health_uuid, action_result)) in
+        visible.into_iter().zip(health)
+    {
+        let holder = holders
+            .get(&physical)
+            .and_then(Clone::clone)
+            .unwrap_or_default();
+        let (recovery_action, recovery_code, health_error) = match action_result {
+            Ok(action) => {
+                let (wire, code) = proto_recovery_action(action);
+                (wire as i32, code, String::new())
+            }
+            Err(error) => (proto::process::GpuRecoveryAction::Unknown as i32, 0, error),
+        };
+        gpus.push(proto::process::NodeGpu {
+            ordinal: logical,
+            physical,
+            uuid: uuid.or(health_uuid).unwrap_or_default(),
+            holder,
+            recovery_action,
+            recovery_code,
+            health_error,
+        });
+    }
+    proto::process::GpusReport {
+        host: host.to_owned(),
+        gpus,
+    }
 }
 
 /// Where `gpu`'s slot begins.
@@ -929,5 +1103,165 @@ mod tests {
         } else {
             assert_eq!(physical(5), Ok(5));
         }
+    }
+
+    /// Before claiming any GPU — even one already held by this deployment — live NVML recovery
+    /// state is checked. Any recovery action other than `None` refuses the claim without
+    /// partially locking sibling GPUs; once NVML reports `None` again, claiming succeeds
+    /// immediately with no persisted quarantine state.
+    #[test]
+    fn claim_with_refuses_unhealthy_gpus_even_when_already_held_and_recovers_without_quarantine() {
+        use storage_server::transfer::GpuRecoveryAction;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut claims = Gpus::open(&path, "svc").unwrap();
+
+        // Healthy GPU 0 claims cleanly.
+        claims
+            .claim_with(&[0], |_| Ok(GpuRecoveryAction::None))
+            .unwrap();
+        assert_eq!(claims.held(), &BTreeSet::from([0]));
+
+        // Even though GPU 0 is already held by this deployment, live NVML recovery actions are
+        // refused with the GPU ordinal and action.
+        for action in [
+            GpuRecoveryAction::GpuReset,
+            GpuRecoveryAction::NodeReboot,
+            GpuRecoveryAction::DrainP2p,
+            GpuRecoveryAction::DrainAndReset,
+            GpuRecoveryAction::Unknown(77),
+        ] {
+            let err = claims
+                .claim_with(&[0], |_| Ok(action))
+                .expect_err("unhealthy GPU must be refused");
+            match err {
+                Refusal::NeedsRecovery(needs) => {
+                    assert_eq!(needs.gpu, 0);
+                    assert_eq!(needs.action, action);
+                    assert!(needs.to_string().contains("GPU 0"));
+                }
+                other => panic!("expected NeedsRecovery, got {other:?}"),
+            }
+        }
+
+        // Claiming [1, 2] when GPU 2 needs recovery refuses before claiming GPU 1.
+        let err = claims
+            .claim_with(&[1, 2], |gpu| {
+                Ok(if gpu == 2 {
+                    GpuRecoveryAction::GpuReset
+                } else {
+                    GpuRecoveryAction::None
+                })
+            })
+            .expect_err("unhealthy sibling GPU must refuse entire claim");
+        assert!(matches!(
+            err,
+            Refusal::NeedsRecovery(NeedsRecovery {
+                gpu: 2,
+                action: GpuRecoveryAction::GpuReset
+            })
+        ));
+        assert_eq!(
+            claims.held(),
+            &BTreeSet::from([0]),
+            "GPU 1 must not be partially claimed when GPU 2 needs recovery"
+        );
+
+        // NVML query failure also refuses rather than silently assuming healthy.
+        let err = claims
+            .claim_with(&[1], |_| Err("driver ioctl failed".to_owned()))
+            .expect_err("NVML query error must refuse claim");
+        assert!(matches!(err, Refusal::HealthCheck { gpu: 1, .. }));
+
+        // Once the operator resets GPU 0 and NVML reports None again, claiming succeeds
+        // immediately (no persisted quarantine state).
+        claims
+            .claim_with(&[0, 1], |_| Ok(GpuRecoveryAction::None))
+            .unwrap();
+        assert_eq!(claims.held(), &BTreeSet::from([0, 1]));
+    }
+
+    /// `Gpus::inspect_file` detects OFD locks held by both the calling daemon and other
+    /// deployments, and immediately observes releases.
+    #[test]
+    fn inspect_file_reports_holders_for_own_other_and_free_slots() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(NODE);
+        let mut first = Gpus::open(&path, "alpha").unwrap();
+        let mut second = Gpus::open(&path, "beta").unwrap();
+
+        first.claim(&[0]).unwrap();
+        second.claim(&[2]).unwrap();
+
+        let inspected = Gpus::inspect_file(&path, &[0, 1, 2]).unwrap();
+        assert!(
+            inspected[&0]
+                .as_deref()
+                .is_some_and(|holder| holder.contains("deployment alpha")),
+            "{inspected:?}"
+        );
+        assert_eq!(inspected[&1], None);
+        assert!(
+            inspected[&2]
+                .as_deref()
+                .is_some_and(|holder| holder.contains("deployment beta")),
+            "{inspected:?}"
+        );
+
+        drop(second);
+        let after_drop = Gpus::inspect_file(&path, &[0, 1, 2]).unwrap();
+        assert!(after_drop[&0].is_some());
+        assert_eq!(after_drop[&2], None);
+    }
+
+    /// `visible_devices_from` resolves unset, empty, ordinal-indexed, and UUID-indexed
+    /// `CUDA_VISIBLE_DEVICES` consistently against host procfs devices.
+    #[test]
+    fn visible_devices_from_maps_unset_empty_indices_and_uuids() {
+        use storage_server::transfer::HostDevice;
+
+        let u0 = "GPU-00000000-0000-0000-0000-000000000000".parse().unwrap();
+        let u2 = "GPU-22222222-2222-2222-2222-222222222222".parse().unwrap();
+        let host = vec![
+            HostDevice {
+                ordinal: 0,
+                pci_bus_id: "0008:01:00.0".to_owned(),
+                uuid: Some(u0),
+            },
+            HostDevice {
+                ordinal: 1,
+                pci_bus_id: "0008:02:00.0".to_owned(),
+                uuid: None,
+            },
+            HostDevice {
+                ordinal: 2,
+                pci_bus_id: "0008:03:00.0".to_owned(),
+                uuid: Some(u2),
+            },
+        ];
+
+        assert_eq!(
+            visible_devices_from(None, &host),
+            vec![
+                (0, 0, Some(u0.to_string())),
+                (1, 1, None),
+                (2, 2, Some(u2.to_string())),
+            ]
+        );
+        assert!(visible_devices_from(Some(""), &host).is_empty());
+        assert!(visible_devices_from(Some("NoDevFiles"), &host).is_empty());
+        assert_eq!(
+            visible_devices_from(Some("2, 1, 0"), &host),
+            vec![
+                (0, 2, Some(u2.to_string())),
+                (1, 1, None),
+                (2, 0, Some(u0.to_string())),
+            ]
+        );
+        assert_eq!(
+            visible_devices_from(Some("GPU-22222222"), &host),
+            vec![(0, 2, Some(u2.to_string()))]
+        );
     }
 }

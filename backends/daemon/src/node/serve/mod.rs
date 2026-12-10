@@ -1040,6 +1040,12 @@ impl Node {
             lent_to,
             status_stop.clone(),
         ));
+        let failovers = leader.enable_failover();
+        tokio::spawn(Arc::clone(&self).failover(
+            Arc::clone(&leader),
+            failovers,
+            status_stop.clone(),
+        ));
         let span_leader = Arc::downgrade(&leader);
         self.recorder.store().read_spans(Some(Arc::new(move || {
             let leader = span_leader.upgrade();
@@ -1207,6 +1213,187 @@ impl Node {
         self.recorder.store().read_spans(None);
         info!(deployment = name, "the node serves no deployment");
         ended
+    }
+
+    /// Handles unrecoverable GPU failover notifications emitted by replicas whose lost engine
+    /// ran on a GPU NVML reports as requiring hardware recovery, submitting a `"failover"`
+    /// configuration revision onto healthy free GPUs or closing the replica with the diagnostic
+    /// reason naming the host and GPU that need recovery.
+    async fn failover(
+        self: Arc<Self>,
+        leader: Arc<Leader>,
+        mut requests: tokio::sync::mpsc::UnboundedReceiver<
+            crate::leader::failover::FailoverRequest,
+        >,
+        stop: CancellationToken,
+    ) {
+        loop {
+            let request = tokio::select! {
+                () = stop.cancelled() => return,
+                request = requests.recv() => match request {
+                    Some(request) => request,
+                    None => return,
+                },
+            };
+            if matches!(
+                *service::lock(&self.serving),
+                Serving::Stopping | Serving::Switching
+            ) {
+                info!(
+                    replica = request.replica_ordinal,
+                    "skipping GPU failover while daemon is stopping or switching over"
+                );
+                continue;
+            }
+            self.handle_failover(&leader, request).await;
+        }
+    }
+
+    async fn handle_failover(
+        &self,
+        leader: &Leader,
+        request: crate::leader::failover::FailoverRequest,
+    ) {
+        use crate::leader::failover;
+
+        let Some(replica) = leader.replicas().get(request.replica_ordinal).cloned() else {
+            return;
+        };
+        if replica.client().is_some() {
+            return;
+        }
+        let Some(control) = leader.control() else {
+            tracing::error!(
+                replica = request.replica_ordinal,
+                reason = %request.reason,
+                "cannot run GPU failover without engine control; closing replica"
+            );
+            replica.close(request.reason);
+            return;
+        };
+
+        // Retry once if a concurrent configuration revision landed while planning failover.
+        for attempt in 0..2 {
+            let querying = Arc::clone(&control);
+            let cluster =
+                match tokio::task::spawn_blocking(move || failover::query_cluster_gpus(&querying))
+                    .await
+                {
+                    Ok(Ok(cluster)) => cluster,
+                    Ok(Err(error)) => {
+                        let reason = format!(
+                            "{}; could not query cluster GPU inventory for failover: {error:#}",
+                            request.reason
+                        );
+                        tracing::error!(replica = request.replica_ordinal, %reason);
+                        replica.close(reason);
+                        return;
+                    }
+                    Err(error) => {
+                        let reason = format!(
+                            "{}; cluster GPU inventory query failed: {error}",
+                            request.reason
+                        );
+                        tracing::error!(replica = request.replica_ordinal, %reason);
+                        replica.close(reason);
+                        return;
+                    }
+                };
+
+            let revisions = Arc::clone(&self.revisions);
+            let loaded = revised(move || {
+                let current = revisions
+                    .current()?
+                    .context("the deployment has no serving revision")?;
+                let (serving, _) = revisions.load(current)?;
+                Ok((current, serving))
+            })
+            .await;
+            let (current_rev, serving_pkg) = match loaded {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    let reason = format!(
+                        "{}; could not load serving revision for failover: {}",
+                        request.reason, error.message
+                    );
+                    tracing::error!(replica = request.replica_ordinal, %reason);
+                    replica.close(reason);
+                    return;
+                }
+            };
+
+            let next_config = match failover::select_failover_config(
+                &serving_pkg.config,
+                &request.unusable,
+                &cluster,
+            ) {
+                Ok(config) => config,
+                Err(placement_error) => {
+                    tracing::error!(
+                        replica = request.replica_ordinal,
+                        reason = %placement_error,
+                        "no healthy free GPUs available for failover; leaving replica closed"
+                    );
+                    replica.close(placement_error);
+                    return;
+                }
+            };
+
+            let package = match crate::package::with_config(&serving_pkg, next_config) {
+                Ok(package) => package,
+                Err(error) => {
+                    let reason = format!(
+                        "{}; could not build failover package: {error:#}",
+                        request.reason
+                    );
+                    tracing::error!(replica = request.replica_ordinal, %reason);
+                    replica.close(reason);
+                    return;
+                }
+            };
+
+            match Box::pin(self.apply(
+                package,
+                failover::FAILOVER_SUBMITTER,
+                Some(current_rev),
+                false,
+                None,
+            ))
+            .await
+            {
+                Ok(record) => {
+                    info!(
+                        replica = request.replica_ordinal,
+                        revision = record.revision,
+                        result = ?record.result,
+                        "applied GPU failover configuration revision"
+                    );
+                    return;
+                }
+                Err(error)
+                    if attempt == 0
+                        && error
+                            .message
+                            .contains("the deployment changed since revision") =>
+                {
+                    warn!(
+                        replica = request.replica_ordinal,
+                        reason = %error.message,
+                        "retrying GPU failover against newer deployment revision"
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    let reason = format!(
+                        "{}; failover revision failed: {}",
+                        request.reason, error.message
+                    );
+                    tracing::error!(replica = request.replica_ordinal, %reason);
+                    replica.close(reason);
+                    return;
+                }
+            }
+        }
     }
 
     /// Calls the deployment's controllers while it serves, until `stop`, lending them the
