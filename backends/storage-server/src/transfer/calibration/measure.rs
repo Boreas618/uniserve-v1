@@ -26,16 +26,16 @@
 //! drained, after one untimed round, and the rate is their bytes over that time. An end's duplex
 //! runs its egress copies and its ingress copies together, and counts the bytes of both.
 //!
-//! The host's hardware plugin (`storage::hardware`), chosen by the product name of the GPUs,
-//! states which links share one rate across ends and the row widths at which pitched copies are
-//! timed. Each pool is timed as an end is, every link of it copying its chunks at once, each on a
-//! stream of its own on the GPU whose copy engines run it (`Timing::pool`). Pitched copies are
-//! timed on one link of each class (a GPU to itself, a peer into a GPU, host storage into a GPU,
-//! a GPU into host storage) at each width: rows of the width, each twice its width after the last,
-//! as many as last about one chunk at the rate two short probe copies find, then the method's
-//! timed copies of them between two timing events (`Timing::pitched`); the class's contiguous
-//! rate is its link's chunk rate. A host no plugin describes times neither and records no
-//! platform.
+//! `storage::hardware` derives the platform summary, host-link pools sharing one rate across ends
+//! (`host_link_pools`), and the alignment-based pitched-copy row widths (`row_widths`) directly
+//! from the visible GPU inventory. Each pool is timed as an end is, every link of it copying its
+//! chunks at once, each on a stream of its own on the GPU whose copy engines run it
+//! (`Timing::pool`). Pitched copies are timed on one link of each class (a GPU to itself, a peer
+//! into a GPU, host storage into a GPU, a GPU into host storage) at each width: rows of the width,
+//! each twice its width after the last, as many as last about one chunk at the rate two short
+//! probe copies find, then the method's timed copies of them between two timing events
+//! (`Timing::pitched`); the class's contiguous rate is its link's chunk rate. A host calibrated
+//! without GPUs times neither and records no platform.
 //!
 //! The device storage the Transfer Server's context takes on each GPU is what NVML attributes to
 //! this process once the measurement's storage is released: the contexts, their streams and the
@@ -258,7 +258,7 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
         tracing::info!(
             platform = %platform.name,
             validated = platform.validated,
-            "calibrated the platform a hardware plugin describes"
+            "calibrated host platform topology"
         );
     }
     for measured in &calibration.pools {
@@ -348,21 +348,23 @@ pub fn calibrate(
 
     // The paths from other hosts timed beside the links and ends: a fabric copy into each GPU
     // from each other GPU, and a READ into host storage and each GPU per transport.
-    // The plugin of the host's platform: the pools it times beside the ends, and the row widths
-    // it times pitched copies at, each no wider than half the sample so that rows at twice their
-    // width fit the scratch.
+    // Shared host-interconnect pools are derived directly from OS NUMA affinity, and pitched-copy
+    // row widths span `[FIELD_ALIGNMENT, sample_bytes / 2]` so rows at twice their width fit the
+    // scratch.
     let inventory = gpus.inventory();
-    let plugin = ::storage::hardware::plugin(&inventory)
-        .map_err(|error| Error::Calibration(error.to_string()))?;
-    let pools: Vec<Pool> = plugin.map_or_else(Vec::new, |plugin| plugin.pools(&inventory));
-    let widths: Vec<u64> = plugin.map_or_else(Vec::new, |plugin| {
-        plugin
-            .row_widths()
-            .iter()
-            .copied()
-            .filter(|&width| width.saturating_mul(2) <= method.sample_bytes)
-            .collect()
+    let platform = ::storage::hardware::platform(&inventory).map(|mut platform| {
+        platform.validated = true;
+        platform
     });
+    let pools: Vec<Pool> = ::storage::hardware::host_link_pools(&inventory);
+    let widths: Vec<u64> = if inventory.is_empty() {
+        Vec::new()
+    } else {
+        ::storage::hardware::row_widths(
+            ::storage::manifest::FIELD_ALIGNMENT,
+            method.sample_bytes / 2,
+        )
+    };
 
     let count = gpus.iter().count();
     // Each pool's links copy at once, one chunk each a round; each pitched timing lasts about a
@@ -446,7 +448,7 @@ pub fn calibrate(
         links,
         ends,
         remote,
-        platform: plugin.map(|plugin| plugin.platform()),
+        platform,
         pools: pooled,
         rows,
     };

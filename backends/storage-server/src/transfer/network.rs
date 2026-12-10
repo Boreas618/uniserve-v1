@@ -43,7 +43,7 @@
 //!   its exposures for the process's life ([`Leases`]), since an operation of
 //!   it may still reach their places. The exposures a task makes of
 //!   one host wait while this process's live exposures there and theirs
-//!   would take more than [`STAGING_BYTES`] of its staging, unless none is
+//!   would take more than the configured `peer_staging_bytes` cap of its staging, unless none is
 //!   live: the bound of a peer's staging on a host.
 //!
 //! A source whose creator recorded its device allocation's fabric handle
@@ -83,8 +83,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use ::storage::Client;
 use ::storage::protocol::{
-    Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, STAGING_BYTES, TaskFailure,
-    TaskStatus,
+    Extent, FabricExport, LinkEnd, PeerSecret, Region, Registration, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use hlse::kv::Transport;
@@ -115,6 +114,9 @@ pub(super) struct Network {
     /// The node's name in its deployment, which the other nodes' Transfer Engines reach this
     /// one at.
     node: String,
+    /// Optional per-peer staging cap in bytes (`ServerSettings::peer_staging_bytes`); `None` means
+    /// no fixed cap beyond host/device quota.
+    peer_staging_bytes: Option<u64>,
     /// The agent, or why it could not start, once something needed it.
     agent: OnceLock<Result<nixl::Agent, String>>,
     /// The Transfer Engine, or why it could not start, once something needed it.
@@ -250,12 +252,12 @@ struct HostState {
     busy: bool,
     host: Option<Host>,
     /// The bytes of this process's live exposures at the host, and of those it asked for:
-    /// what its staging there holds for them ([`STAGING_BYTES`]).
+    /// what its staging there holds for them.
     exposed: u64,
     /// Monotonic ticket counter for FIFO fairness across concurrent `reserve` and `acquire` waits.
     next_ticket: u64,
-    /// Strict FIFO queue of tickets waiting for staging capacity (`STAGING_BYTES`), preventing
-    /// condvar wakeup starvation during concurrent migration bursts.
+    /// Strict FIFO queue of tickets waiting for staging capacity when `peer_staging_bytes` is set,
+    /// preventing condvar wakeup starvation during concurrent migration bursts.
     reserve_waiters: VecDeque<u64>,
     /// Priority-ordered FIFO queue of `(is_unexpose, ticket)` waiting for the peer RPC slot so
     /// `unexpose` calls freeing peer staging always cut ahead of queued `expose` RPCs.
@@ -305,19 +307,26 @@ impl Drop for HostGuard<'_> {
 
 impl HostSlot {
     /// Reserves `bytes` of this process's staging at the host for an exposure in strict FIFO
-    /// arrival order, waiting while the live exposures there and these would take more than
-    /// [`STAGING_BYTES`] and some are live; returns at once with an error if `cancelled` becomes
-    /// set while waiting.
-    fn reserve(&self, bytes: u64, cancelled: &AtomicBool) -> Result<(), (TaskFailure, String)> {
+    /// arrival order: when `cap` is `Some(limit)`, waits while live exposures plus `bytes` exceed
+    /// `limit` and some are live; when `cap` is `None`, admits immediately. Returns at once with
+    /// an error if `cancelled` becomes set while waiting.
+    fn reserve(
+        &self,
+        bytes: u64,
+        cap: Option<u64>,
+        cancelled: &AtomicBool,
+    ) -> Result<(), (TaskFailure, String)> {
         let mut state = ::service::lock(&self.state);
         if cancelled.load(Ordering::Acquire) {
             return Err(copy(
                 "the task was cancelled while waiting for room in a staging".into(),
             ));
         }
-        if state.reserve_waiters.is_empty()
-            && (state.exposed == 0 || state.exposed.saturating_add(bytes) <= STAGING_BYTES)
-        {
+        let fits = |exposed: u64| match cap {
+            None => true,
+            Some(limit) => exposed == 0 || exposed.saturating_add(bytes) <= limit,
+        };
+        if state.reserve_waiters.is_empty() && fits(state.exposed) {
             state.exposed = state.exposed.saturating_add(bytes);
             return Ok(());
         }
@@ -336,9 +345,7 @@ impl HostSlot {
                     "the task was cancelled while waiting for room in a staging".into(),
                 ));
             }
-            if state.reserve_waiters.front() == Some(&ticket)
-                && (state.exposed == 0 || state.exposed.saturating_add(bytes) <= STAGING_BYTES)
-            {
+            if state.reserve_waiters.front() == Some(&ticket) && fits(state.exposed) {
                 state.reserve_waiters.pop_front();
                 state.exposed = state.exposed.saturating_add(bytes);
                 let more_waiters = !state.reserve_waiters.is_empty();
@@ -681,14 +688,24 @@ fn copy(message: String) -> (TaskFailure, String) {
 impl Network {
     /// No agent yet; the agent takes `transports` once it starts, and the Transfer Engine is
     /// reached at `node`, the node's name in its deployment.
-    pub(super) fn new(transports: Transports, node: String) -> Self {
-        Self::with_max_hosts(transports, node, MAX_HOSTS)
+    pub(super) fn new(
+        transports: Transports,
+        node: String,
+        peer_staging_bytes: Option<u64>,
+    ) -> Self {
+        Self::with_max_hosts(transports, node, peer_staging_bytes, MAX_HOSTS)
     }
 
-    fn with_max_hosts(transports: Transports, node: String, max_hosts: usize) -> Self {
+    fn with_max_hosts(
+        transports: Transports,
+        node: String,
+        peer_staging_bytes: Option<u64>,
+        max_hosts: usize,
+    ) -> Self {
         Self {
             transports,
             node,
+            peer_staging_bytes,
             agent: OnceLock::new(),
             engine: OnceLock::new(),
             hosts: Mutex::new(HostsTable::new(max_hosts)),
@@ -1110,7 +1127,7 @@ impl Network {
         }
         let secret = self.secret(deployment)?;
         let slot = self.host(endpoint);
-        if let Err(cancelled) = slot.reserve(bytes, cancelled) {
+        if let Err(cancelled) = slot.reserve(bytes, self.peer_staging_bytes, cancelled) {
             drop(slot);
             self.prune_disconnected(endpoint);
             return Err(cancelled);
@@ -1464,7 +1481,7 @@ mod tests {
     /// dialing the remote endpoint.
     #[test]
     fn a_cancelled_exposure_bails_before_contacting_the_peer() {
-        let network = Network::new(Transports::Rdma, "node".to_owned());
+        let network = Network::new(Transports::Rdma, "node".to_owned(), None);
         let cancelled = AtomicBool::new(true);
         let result = network.expose(
             "127.0.0.1:1",
@@ -1481,7 +1498,7 @@ mod tests {
     /// cancellation, even while another task continues holding the peer slot.
     #[test]
     fn a_cancelled_exposure_wakes_immediately_while_peer_is_busy() {
-        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned()));
+        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned(), None));
         network.admit("test".into(), PeerSecret([1; 32]));
         let slot = network.host("127.0.0.1:1");
         let _busy = slot.acquire(None).unwrap();
@@ -1514,21 +1531,28 @@ mod tests {
         );
     }
 
-    /// A peer's exposures of one host wait while they would take more than [`STAGING_BYTES`] of
-    /// its staging there, unless none is live, and go on once a live one ends; a cancelled one
-    /// stops waiting.
+    /// A peer's exposures of one host wait while they would take more than the configured
+    /// `peer_staging_bytes` cap of its staging there (unless none is live), go on once a live one
+    /// ends, stop waiting when cancelled, and admit without a cap when `peer_staging_bytes` is
+    /// `None`.
     #[test]
     fn exposures_wait_for_room_in_the_peer_staging() {
-        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned()));
+        const CAP: u64 = 128 << 20;
+        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned(), Some(CAP)));
         let slot = network.host("127.0.0.1:1");
         let running = AtomicBool::new(false);
+        // Unbounded (`None`) admits concurrent exposures directly.
+        slot.reserve(2 * CAP, None, &running).unwrap();
+        slot.reserve(2 * CAP, None, &running).unwrap();
+        slot.unreserve(4 * CAP);
+
         // One exposure larger than the bound goes on alone.
-        slot.reserve(2 * STAGING_BYTES, &running).unwrap();
+        slot.reserve(2 * CAP, Some(CAP), &running).unwrap();
 
         let (waited, waiting) = std::sync::mpsc::channel();
         let waiter = Arc::clone(&slot);
         let handle = std::thread::spawn(move || {
-            let result = waiter.reserve(1, &AtomicBool::new(false));
+            let result = waiter.reserve(1, Some(CAP), &AtomicBool::new(false));
             waited.send(()).unwrap();
             result
         });
@@ -1538,7 +1562,7 @@ mod tests {
                 .is_err(),
             "an exposure past the bound waits while another is live"
         );
-        slot.unreserve(2 * STAGING_BYTES);
+        slot.unreserve(2 * CAP);
         waiting
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("the exposure goes on once the live one ended");
@@ -1546,9 +1570,9 @@ mod tests {
         slot.unreserve(1);
 
         let cancelled = AtomicBool::new(true);
-        slot.reserve(STAGING_BYTES, &AtomicBool::new(false))
+        slot.reserve(CAP, Some(CAP), &AtomicBool::new(false))
             .unwrap();
-        assert!(slot.reserve(STAGING_BYTES, &cancelled).is_err());
+        assert!(slot.reserve(CAP, Some(CAP), &cancelled).is_err());
     }
 
     /// Dialing an unreachable peer fails and prunes its disconnected slot so ephemeral dead hosts
@@ -1559,7 +1583,7 @@ mod tests {
         let endpoint = listener.local_addr().unwrap().to_string();
         drop(listener);
 
-        let network = Network::new(Transports::Rdma, "node".to_owned());
+        let network = Network::new(Transports::Rdma, "node".to_owned(), None);
         network.admit("test".into(), PeerSecret([1; 32]));
         let cancelled = AtomicBool::new(false);
         let result = network.expose(
@@ -1579,7 +1603,7 @@ mod tests {
     /// Inserting beyond `max_hosts` evicts idle LRU entries while preserving active busy slots.
     #[test]
     fn hosts_table_evicts_lru_idle_entries_beyond_capacity_while_keeping_busy_slots() {
-        let network = Network::with_max_hosts(Transports::Rdma, "node".to_owned(), 2);
+        let network = Network::with_max_hosts(Transports::Rdma, "node".to_owned(), None, 2);
 
         let slot_a = network.host("host-a:1");
         drop(slot_a);
@@ -1620,7 +1644,7 @@ mod tests {
     /// disconnected slot resets the cache.
     #[test]
     fn failed_fabric_import_is_cached_per_peer_until_pruned() {
-        let network = Network::new(Transports::Rdma, "node".to_owned());
+        let network = Network::new(Transports::Rdma, "node".to_owned(), None);
         assert!(network.fabric_reachable("peer-a:41001"));
         assert!(network.fabric_reachable("peer-b:41001"));
 
@@ -1632,16 +1656,17 @@ mod tests {
         assert!(network.fabric_reachable("peer-a:41001"));
     }
 
-    /// Under concurrent burst arrivals exceeding [`STAGING_BYTES`], `HostSlot::reserve` admits
-    /// waiters in strict FIFO arrival order (no condvar starvation or fast-path barging), and
-    /// cancelling the head waiter immediately wakes the next waiter.
+    /// Under concurrent burst arrivals exceeding a configured `peer_staging_bytes` cap,
+    /// `HostSlot::reserve` admits waiters in strict FIFO arrival order (no condvar starvation or
+    /// fast-path barging), and cancelling the head waiter immediately wakes the next waiter.
     #[test]
     fn host_slot_reserve_admits_waiters_in_strict_fifo_order_without_starvation() {
-        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned()));
+        const CAP: u64 = 128 << 20;
+        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned(), Some(CAP)));
         let slot = network.host("127.0.0.1:41007");
-        let hold_bytes = STAGING_BYTES - 1;
+        let hold_bytes = CAP - 1;
         let running = AtomicBool::new(false);
-        slot.reserve(hold_bytes, &running).unwrap();
+        slot.reserve(hold_bytes, Some(CAP), &running).unwrap();
 
         let admitted = Arc::new(Mutex::new(Vec::<usize>::new()));
         let mut handles = Vec::new();
@@ -1657,7 +1682,7 @@ mod tests {
                 Arc::new(AtomicBool::new(false))
             };
             let handle = std::thread::spawn(move || {
-                let res = slot_clone.reserve(hold_bytes, &cancelled);
+                let res = slot_clone.reserve(hold_bytes, Some(CAP), &cancelled);
                 if res.is_ok() {
                     admitted_clone.lock().unwrap().push(id);
                     slot_clone.unreserve(hold_bytes);
@@ -1692,7 +1717,7 @@ mod tests {
     /// releasing remote staging is never blocked behind new incoming exposures.
     #[test]
     fn host_slot_acquire_prioritizes_unexpose_over_queued_expose() {
-        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned()));
+        let network = Arc::new(Network::new(Transports::Rdma, "node".to_owned(), None));
         let slot = network.host("127.0.0.1:41008");
         let initial = slot.acquire(None).unwrap();
 

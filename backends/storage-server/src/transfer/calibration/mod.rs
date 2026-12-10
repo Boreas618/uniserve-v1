@@ -17,14 +17,15 @@
 //! - the rate of copies from another host into each end here ([`RemoteCost`]): over the NVLink
 //!   fabric into a GPU, and NIXL READs through the host's RDMA ports, when the step was asked to
 //!   time them;
-//! - the platform the host's hardware plugin describes (`storage::hardware`), and the rate of
-//!   each pool of links the plugin states share one rate across ends ([`PoolBandwidth`]), timed
-//!   with every link of the pool copying at once: on a Grace platform, the chip-to-chip
-//!   interconnect of each Grace, which both directions of both its GPUs' copies to and from host
-//!   storage share, and each GPU's own port;
+//! - the platform `storage::hardware` derives from the host's GPU inventory, and the rate of
+//!   each host-link pool whose links share one rate across ends ([`PoolBandwidth`]), timed with
+//!   every link of the pool copying at once: each host-node interconnect shared by its GPUs'
+//!   copies to and from host storage (`PoolKind::HostNode`), and each GPU's own host port
+//!   (`PoolKind::HostPort`);
 //! - the rate pitched copies reach on each class of links ([`RowBandwidth`]), at the row widths
-//!   the plugin names, timed on one link of each class: a copy engine moves each row as a
-//!   descriptor of its own, so rows shorter than the link's bound move at a share of its rate.
+//!   `storage::hardware::row_widths` derives from alignment, timed on one link of each class: a
+//!   copy engine moves each row as a descriptor of its own, so rows shorter than the link's bound
+//!   move at a share of its rate.
 //!
 //! Each path's [`Cost`] is its bandwidth and the fixed cost of one copy over it as the host
 //! observes it. The Transfer Server cuts a link's copies into chunks of the configured chunk time
@@ -97,8 +98,8 @@ pub struct Calibration {
     pub ends: Vec<EndBandwidth>,
     /// The rate of copies from another host into each end of this host the step timed.
     pub remote: Vec<RemoteCost>,
-    /// The platform the host's hardware plugin describes; `None` for a host whose GPUs no plugin
-    /// describes, and for one calibrated without GPUs.
+    /// The platform `storage::hardware::platform` derives from the host's GPU inventory; `None`
+    /// for a host calibrated without GPUs.
     ///
     /// This and the next two default to none: the calibration a previous image's Transfer Server
     /// copied by crosses the daemon's exec in the server's state (`crate::server::exec`), and one
@@ -106,10 +107,11 @@ pub struct Calibration {
     /// it is read whole ([`Calibration::current`]), so no record of an earlier format is read so.
     #[serde(default)]
     pub platform: Option<Platform>,
-    /// The rate of each pool of links the plugin states, every link of the pool copying at once.
+    /// The rate of each host-link pool (`storage::hardware::host_link_pools`), every link of the
+    /// pool copying at once.
     #[serde(default)]
     pub pools: Vec<PoolBandwidth>,
-    /// The rate of pitched copies on one link of each class, at the plugin's row widths.
+    /// The rate of pitched copies on one link of each class, at `storage::hardware::row_widths`.
     #[serde(default)]
     pub rows: Vec<RowBandwidth>,
 }
@@ -975,9 +977,6 @@ impl Calibration {
                 stray.end
             ));
         }
-        if self.platform.is_none() && !self.pools.is_empty() {
-            return Err("pools are stated for a host no hardware plugin describes".into());
-        }
         for (index, measured) in self.pools.iter().enumerate() {
             let pool = &measured.pool;
             if pool.links.is_empty() || measured.bytes_per_second == 0 {
@@ -1214,8 +1213,9 @@ mod tests {
         }
     }
 
-    /// A calibration of host storage and one GB200 GPU, with READs into the GPU, its pools (the
-    /// GPU's own port and its Grace) and the rates of pitched copies into host storage.
+    /// A calibration of host storage and one GPU, with READs into the GPU, its host-link pools
+    /// (`PoolKind::HostPort` and `PoolKind::HostNode`) and the rates of pitched copies into host
+    /// storage.
     pub(super) fn calibration() -> Calibration {
         let gpu = LinkEnd::Device { gpu: GPU };
         Calibration {
@@ -1242,12 +1242,12 @@ mod tests {
                 cost: cost(50e9 as u64),
             }],
             platform: Some(Platform {
-                name: "GB200".into(),
+                name: "Accelerator X".into(),
                 validated: true,
             }),
             pools: [
-                ::storage::protocol::PoolKind::C2c { gpu: GPU },
-                ::storage::protocol::PoolKind::Grace { numa_node: 0 },
+                ::storage::protocol::PoolKind::HostPort { gpu: GPU },
+                ::storage::protocol::PoolKind::HostNode { numa_node: 0 },
             ]
             .into_iter()
             .map(|kind| PoolBandwidth {
@@ -1362,8 +1362,9 @@ mod tests {
             destination: LinkEnd::Host,
             cost: cost(1),
         });
-        // A pool that shares a link the record does not calibrate, of no rate, or stated for a host
-        // no plugin describes; pitched rates at widths that do not increase, or stated twice.
+        // A pool that shares a link the record does not calibrate or has no rate; pitched rates at
+        // widths that do not increase, or stated twice. Heterogeneous hosts (`platform: None`) with
+        // OS NUMA-derived pools remain valid.
         let mut pool_of_stranger = calibration();
         pool_of_stranger.pools[0].pool.links.push(Link {
             source: other.clone(),
@@ -1371,8 +1372,9 @@ mod tests {
         });
         let mut idle_pool = calibration();
         idle_pool.pools[1].bytes_per_second = 0;
-        let mut pools_of_no_platform = calibration();
-        pools_of_no_platform.platform = None;
+        let mut heterogeneous_pools = calibration();
+        heterogeneous_pools.platform = None;
+        assert!(heterogeneous_pools.check().is_ok());
         let mut unordered_rows = calibration();
         unordered_rows.rows[0].rows.reverse();
         let mut rows_twice = calibration();
@@ -1386,7 +1388,6 @@ mod tests {
             fabric_into_host,
             pool_of_stranger,
             idle_pool,
-            pools_of_no_platform,
             unordered_rows,
             rows_twice,
         ] {

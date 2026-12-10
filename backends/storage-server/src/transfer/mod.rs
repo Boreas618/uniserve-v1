@@ -149,6 +149,10 @@ pub struct Options {
     /// The node the server serves, by its name in the deployment (an entry of its `hosts`, which
     /// every node resolves): the other nodes' Transfer Engines reach this one there.
     pub node: String,
+    /// Per-peer transfer staging cap on each exposed end, in bytes; unbounded by an explicit cap
+    /// when `None`.
+    #[serde(default)]
+    pub peer_staging_bytes: Option<u64>,
     /// The host's calibration, measured when the server started: the GPUs to copy on (the
     /// CUDA driver loads only when it states one), the device storage the context takes on
     /// each, and the cost of every path it copies over; a copy over a path it does not state
@@ -168,6 +172,7 @@ impl Options {
                 .handoff_transports
                 .contains(&hlse::kv::Transport::Mooncake),
             node: node.to_owned(),
+            peer_staging_bytes: settings.peer_staging_bytes,
             calibration,
         }
     }
@@ -201,7 +206,11 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             wake: Arc::clone(&wake),
         },
     )?);
-    let network = Arc::new(Network::new(options.transports, options.node.clone()));
+    let network = Arc::new(Network::new(
+        options.transports,
+        options.node.clone(),
+        options.peer_staging_bytes,
+    ));
     let mut warmup_handles = Vec::new();
     // A server that serves other hosts starts its agent now, beside the first tasks, so the first
     // READ from or of this host does not wait for UCX to come up (several seconds) inside a

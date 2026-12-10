@@ -128,7 +128,6 @@ pub(super) fn is_high_priority(request: &Request) -> bool {
         | Request::Grant { .. }
         | Request::Withdraw { .. }
         | Request::Segments { .. }
-        | Request::Tail { .. }
         | Request::Retain { .. }
         | Request::Unretain { .. }
         | Request::Release { .. }

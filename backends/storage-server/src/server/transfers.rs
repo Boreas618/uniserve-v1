@@ -97,8 +97,7 @@ use std::sync::Arc;
 use ::storage::protocol::{
     Allocation, ContextBytes, EndBandwidth, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
     LinkBandwidth, LinkDemand, LinkEnd, LinkShare, Move, Priority, Region, Registration, Response,
-    Role, Rounds, STAGING_BYTES, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle,
-    TransferListing,
+    Role, Rounds, Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
 pub(super) use super::exposures::Exposing;
@@ -181,8 +180,8 @@ pub(super) struct HostCalibration {
     ends: Vec<EndBandwidth>,
     /// Timed remote READ rates into each end of this host.
     reads: Vec<::storage::protocol::ReadBandwidth>,
-    /// Host hardware plugin platform description, shared-rate link pools, and pitched-copy row
-    /// rates (`storage::hardware`).
+    /// Host platform topology, shared-rate host-link pools, and pitched-copy row rates
+    /// (`storage::hardware`).
     platform: Option<::storage::protocol::Platform>,
     pools: Vec<::storage::protocol::PoolBandwidth>,
     rows: Vec<::storage::protocol::RowBandwidth>,
@@ -810,9 +809,9 @@ impl Server {
     /// `deployment`'s regions, read and, when `write`, written: each a byte range of a retained
     /// tensor or of a host region's part of the deployment, which lies within it, checked as a
     /// task's span is (a written range of a read-only tensor is refused), and of no lent blocks
-    /// whose borrow is being revoked. The ranges of the peer connection `peer`'s exposures, live
-    /// and these, take at most [`STAGING_BYTES`] of its staging here unless it has none live.
-    /// The Transfer Server is given each allocation it does not hold yet. The request then
+    /// whose borrow is being revoked. When `peer_staging_bytes` is configured, the ranges of the
+    /// peer connection `peer`'s exposures, live and these, take at most that cap unless it has none
+    /// live. The Transfer Server is given each allocation it does not hold yet. The request then
     /// waits for the places ([`Server::begin_exposure`]).
     pub(super) fn expose(
         &mut self,
@@ -881,13 +880,15 @@ impl Server {
                 "an exposed range holds blocks of a lend whose borrow is being revoked",
             ));
         }
-        let staged = self.transfers.exposures.staged_bytes(peer);
-        let asked: u64 = ranges.iter().map(|range| range.bytes).sum();
-        if staged > 0 && staged.saturating_add(asked) > STAGING_BYTES {
-            return Err(invalid(&format!(
-                "the peer's live exposures take {staged} bytes of its staging, and {asked} more \
-                 would pass its {STAGING_BYTES}"
-            )));
+        if let Some(cap) = self.settings.server.peer_staging_bytes {
+            let staged = self.transfers.exposures.staged_bytes(peer);
+            let asked: u64 = ranges.iter().map(|range| range.bytes).sum();
+            if staged > 0 && staged.saturating_add(asked) > cap {
+                return Err(invalid(&format!(
+                    "the peer's live exposures take {staged} bytes of its staging, and {asked} more \
+                     would pass its {cap}"
+                )));
+            }
         }
         for (allocation, mapping) in needed {
             self.give(transfer_server, allocation, &mapping);
@@ -2186,6 +2187,11 @@ impl Server {
     /// Transfer Server measured, in bytes per second.
     pub(super) fn host_link(&self, gpu: [u8; 16]) -> Option<u64> {
         self.transfers.calibration.host_link(gpu)
+    }
+
+    /// Whether a Transfer Server is connected and has reported at least one GPU context.
+    pub(super) fn transfer_ready(&self) -> bool {
+        self.transfers.client.is_some() && !self.transfers.calibration.contexts.is_empty()
     }
 
     /// The Transfer Server in a listing, while it is connected.
