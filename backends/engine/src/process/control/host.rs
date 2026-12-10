@@ -1317,7 +1317,7 @@ mod tests {
         match hello.kind {
             Some(from_host::Kind::Hello(h)) => {
                 assert_eq!(h.initial_engine, 1);
-                assert_eq!(h.newest, proto::EPOCH_SLOTS);
+                assert_eq!(h.newest, proto::ENGINE_INTERFACE.newest());
             }
             other => panic!("expected HostHello, got {other:?}"),
         }

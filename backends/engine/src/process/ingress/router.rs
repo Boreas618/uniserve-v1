@@ -409,6 +409,14 @@ impl Router {
     }
 }
 
+/// Whether [`RouterCore::route_with_mode`] routes a waiting/migrating request for admission or
+/// re-evaluates the decode-phase slot of a live request already held on a serving slot.
+#[derive(Clone, Copy)]
+enum RouteMode {
+    Admit { waiter: Option<u64> },
+    Held(usize),
+}
+
 impl RouterCore {
     /// Checks out a pooled [`Served`] instance matching `packages` (creating one outside the pool
     /// lock if none are idle so concurrent threads never block each other on Wasm instantiation).
@@ -465,16 +473,39 @@ impl RouterCore {
         slots: &[Slot],
         waiter: Option<u64>,
     ) -> Option<(usize, usize)> {
-        self.route_at(
+        self.route_with_mode(
             config,
             packages,
             request,
             slots,
-            waiter,
+            RouteMode::Admit { waiter },
             registry::clock::now(),
         )
     }
 
+    /// Re-evaluates the decode-phase destination of a live request currently held on `current`
+    /// under the installed `Schedule::pick` (`held = Some(current)`), returning
+    /// `Some((current, decode_slot_index))` without waiter starvation tracking or prefix-table
+    /// mutation.
+    pub(super) fn route_held(
+        &self,
+        config: &EngineConfig,
+        packages: (&Package, Option<&Package>),
+        request: &GenerationRequest,
+        slots: &[Slot],
+        current: usize,
+    ) -> Option<(usize, usize)> {
+        self.route_with_mode(
+            config,
+            packages,
+            request,
+            slots,
+            RouteMode::Held(current),
+            registry::clock::now(),
+        )
+    }
+
+    #[cfg(test)]
     fn route_at(
         &self,
         config: &EngineConfig,
@@ -484,7 +515,31 @@ impl RouterCore {
         waiter: Option<u64>,
         now: u64,
     ) -> Option<(usize, usize)> {
+        self.route_with_mode(
+            config,
+            packages,
+            request,
+            slots,
+            RouteMode::Admit { waiter },
+            now,
+        )
+    }
+
+    fn route_with_mode(
+        &self,
+        config: &EngineConfig,
+        packages: (&Package, Option<&Package>),
+        request: &GenerationRequest,
+        slots: &[Slot],
+        mode: RouteMode,
+        now: u64,
+    ) -> Option<(usize, usize)> {
         if slots.is_empty() {
+            return None;
+        }
+        if let RouteMode::Held(current) = mode
+            && current >= slots.len()
+        {
             return None;
         }
         let page = config.kv_cache.block_tokens().max(1);
@@ -517,6 +572,42 @@ impl RouterCore {
         let continues = request.lend.is_some() || !request.generated_token_ids.is_empty();
         let generated = u32::try_from(request.generated_token_ids.len()).unwrap_or(u32::MAX);
         let prompt = u32::try_from(request.prompt_token_ids.len()).unwrap_or(u32::MAX);
+        let waiter = match mode {
+            RouteMode::Held(current) => {
+                // Live post-swap re-evaluation: ask the installed schedule where this request's
+                // decode phase (`generated >= 1`, `computed >= prompt`, `pending = 1`) should run
+                // while currently held on `current`, without mutating waiter or prefix state.
+                let decode_fields = Fields {
+                    priority: request.priority,
+                    arrived_at: now,
+                    prompt,
+                    generated: generated.max(1),
+                    computed: prompt.saturating_add(generated),
+                    pending: 1,
+                    isolation_key: request.cache.isolation_key,
+                };
+                let pick = PickRequest {
+                    id,
+                    fields: decode_fields,
+                    extras: &request.extras,
+                    held: Some(current),
+                };
+                let decided = match Self::decided(&mut served, config, slots, &hits, pick) {
+                    Ok(group) => group,
+                    Err(fault) => {
+                        keep_served &= self.faulted(&fault);
+                        None
+                    }
+                };
+                if keep_served {
+                    self.checkin(epoch, served);
+                } else {
+                    crate::reaper::reap(served);
+                }
+                return decided.map(|decode| (current, decode));
+            }
+            RouteMode::Admit { waiter } => waiter,
+        };
         let fields = Fields {
             priority: request.priority,
             arrived_at: now,
@@ -1378,6 +1469,150 @@ mod tests {
         assert_eq!(
             hlse::objects::Scheduler::request_extra(&host, 7, "absent"),
             None
+        );
+    }
+
+    fn deployment_package(relative: &str) -> Package {
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
+        Package {
+            directory: directory.to_string_lossy().into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        }
+    }
+
+    /// `RouterCore::route_held` asks the installed `Schedule::pick` where a live request's decode
+    /// phase should run while held on `current` across PD (`LatencySplit`, `DemandSplit`) and
+    /// Unified (`Arrival`) schedules, without mutating prefix tables or waiter state.
+    #[test]
+    fn route_held_re_evaluates_pd_and_unified_schedules_without_prefix_mutation() {
+        let config = testkit::serving::launch().engine_config;
+        let four = slots(&[2, 2, 1, 3]);
+
+        let mut decoding = request(10, 32);
+        decoding.generated_token_ids = vec![101, 102, 103];
+        let prefilling = request(11, 32);
+
+        // 1. LatencySplit (2P2D over 4 slots: 0,1 = Prefill; 2,3 = Decode).
+        let pd = deployment_package("../../tests/deployments/pd-schedule");
+        let router = Router::default();
+        let pd_pkgs = (&config.builtins, Some(&pd));
+        for &p_slot in &[0usize, 1] {
+            let dec = router
+                .core
+                .route_held(&config, pd_pkgs, &decoding, &four, p_slot);
+            assert!(
+                matches!(dec, Some((held, dest)) if held == p_slot && (2..4).contains(&dest)),
+                "LatencySplit must move live gen>0 decode off prefill slot {p_slot} to 2..4, got {dec:?}"
+            );
+            let pre = router
+                .core
+                .route_held(&config, pd_pkgs, &prefilling, &four, p_slot);
+            assert!(
+                matches!(pre, Some((held, dest)) if held == p_slot && (2..4).contains(&dest)),
+                "LatencySplit must mark gen==0 prefill on prefill slot {p_slot} to transfer to 2..4, got {pre:?}"
+            );
+        }
+        for &d_slot in &[2usize, 3] {
+            assert_eq!(
+                router
+                    .core
+                    .route_held(&config, pd_pkgs, &decoding, &four, d_slot),
+                Some((d_slot, d_slot)),
+                "LatencySplit must keep decode on decode slot {d_slot} with zero jitter"
+            );
+        }
+        assert_eq!(
+            router
+                .core
+                .route_held(&config, pd_pkgs, &decoding, &four, four.len()),
+            None,
+            "out-of-bounds held slot must return None"
+        );
+        assert!(
+            router.core.prefixes.read().unwrap().is_empty(),
+            "route_held must not mutate prefix cache state"
+        );
+
+        // 2. DemandSplit (`tests/deployments/disaggregation` registers `smoothing = 1.0`,
+        //    `idle_prefill_share = 0.5`): observing a single decode request (`prompts = 0, decodes = 1`)
+        //    with `smoothing = 1.0` adapts immediately to `1P3D` (`slot 0 = Prefill`, `slots 1..4 =
+        //    Decode`), so slot 0 moves to least-loaded D slot 2 while slots 1..4 stay resident.
+        let disagg = deployment_package("../../tests/deployments/disaggregation");
+        let router_disagg = Router::default();
+        let disagg_pkgs = (&config.builtins, Some(&disagg));
+        let moved = router_disagg
+            .core
+            .route_held(&config, disagg_pkgs, &decoding, &four, 0);
+        assert!(
+            matches!(moved, Some((0, dest)) if (1..4).contains(&dest)),
+            "DemandSplit must move live decode off prefill slot 0 to 1..4, got {moved:?}"
+        );
+        for &d_slot in &[1usize, 2, 3] {
+            assert_eq!(
+                router_disagg
+                    .core
+                    .route_held(&config, disagg_pkgs, &decoding, &four, d_slot),
+                Some((d_slot, d_slot)),
+                "DemandSplit must keep decode resident on decode slot {d_slot}"
+            );
+        }
+
+        // 3. Built-in Arrival (Unified DP4): every slot keeps its running request resident.
+        let router_unified = Router::default();
+        let unified_pkgs = (&config.builtins, None);
+        for slot in 0..four.len() {
+            assert_eq!(
+                router_unified
+                    .core
+                    .route_held(&config, unified_pkgs, &decoding, &four, slot),
+                Some((slot, slot)),
+                "Unified Arrival must keep live request resident on slot {slot}"
+            );
+            assert_eq!(
+                router_unified
+                    .core
+                    .route_held(&config, unified_pkgs, &prefilling, &four, slot),
+                Some((slot, slot)),
+                "Unified Arrival must keep in-flight prefill resident on slot {slot}"
+            );
+        }
+    }
+
+    /// `RouterCore::route_held` forwards opaque `request.extras` to custom WASM schedules so
+    /// policy-free schedules can migrate or retain live requests based on arbitrary extras.
+    #[test]
+    fn route_held_respects_custom_request_extras_schedule() {
+        let config = testkit::serving::launch().engine_config;
+        let deployment = ranked();
+        let packages = (&config.builtins, Some(&deployment));
+        let router = Router::default();
+        let two = slots(&[1, 1]);
+
+        let mut move_req = request(20, 16);
+        move_req.generated_token_ids = vec![7, 8];
+        move_req
+            .extras
+            .insert("route_group".to_owned(), "1".to_owned());
+        assert_eq!(
+            router
+                .core
+                .route_held(&config, packages, &move_req, &two, 0),
+            Some((0, 1)),
+            "Ranked must move request with route_group=1 off held slot 0 to slot 1"
+        );
+
+        let mut stay_req = request(21, 16);
+        stay_req.generated_token_ids = vec![9, 10];
+        stay_req
+            .extras
+            .insert("route_group".to_owned(), "0".to_owned());
+        assert_eq!(
+            router
+                .core
+                .route_held(&config, packages, &stay_req, &two, 0),
+            Some((0, 0)),
+            "Ranked must keep request with route_group=0 resident on held slot 0"
         );
     }
 }
