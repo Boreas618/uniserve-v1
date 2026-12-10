@@ -22,7 +22,9 @@ from hlse_testing.servers import Server
 #: The ``main`` of a deployment whose schedule is ``schedules::disaggregation``,
 #: and of one whose schedule is the built-in ``schedules::arrival``, which
 #: hands nothing off.
-DISAGGREGATED = "fn main() {\n    schedules::disaggregation::register();\n}\n"
+DISAGGREGATED = (
+    "fn main() {\n    schedules::disaggregation::register(1.0, 0.5);\n}\n"
+)
 UNDIVIDED = "fn main() {\n    schedules::arrival::register();\n}\n"
 
 #: The decode replica's import counters: the imports responded ``Imported``

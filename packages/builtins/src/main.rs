@@ -9,16 +9,18 @@
 
 fn main() {
     builtin_kernels::register();
-    // Whole decoder-layer steps of Qwen3.8 Flash Next at the tensor-parallel rank shapes their
-    // modules are built for (four and eight ranks), which its model takes on the devices and
-    // shapes they serve.
+    // Fused decoder-layer kernels for the tensor-parallel rank shapes their modules are built for,
+    // which model packages select on matching devices and shapes.
     fused_layers::register();
     // Speculative decoding's acceptance, the kernel package a deployment may replace.
     accept::register();
-    host_tier::register();
+    // Built-in in-instance host-tier byte budget (256 MiB); a deployment overrides this by
+    // registering `host_tier` again in its own `main`.
+    host_tier::register(256 * 1024 * 1024);
     schedules::arrival::register();
-    // The pages of every arena, with a recurrent state's copy kept at the default interval.
-    allocators::slab::register(allocators::slab::DEFAULT_CHECKPOINT_INTERVAL);
+    // The pages of every arena, with a recurrent state's copy kept every 256 positions; a
+    // deployment overrides this by registering `allocators::slab` again in its own `main`.
+    allocators::slab::register(256);
     graph_runner::register();
     qwen3::register();
     qwen36::register();
