@@ -300,12 +300,18 @@ fn next_rpc_retry(leader: &Leader, failures: &mut u32) -> Option<Instant> {
         return None;
     }
     let config = leader.serving_config();
+    let lease = config
+        .service
+        .admin
+        .node_lease
+        .max(Duration::from_millis(1));
     let base = config
         .engine
         .worker
         .report_period
+        .unwrap_or(lease / 10)
         .max(Duration::from_millis(1));
-    let cap = config.service.admin.node_lease.max(base);
+    let cap = lease.max(base);
     let shift = (*failures).min(10);
     *failures = failures.saturating_add(1);
     let delay = base.saturating_mul(1_u32 << shift).min(cap);

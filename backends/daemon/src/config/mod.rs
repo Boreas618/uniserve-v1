@@ -1090,15 +1090,39 @@ fn validate_compute_and_graphs(config: &Config, stated: &Stated) -> anyhow::Resu
 
 /// Validates worker, server, media, and update timing bounds and cross-timeout invariants.
 fn validate_timeouts_and_updates(config: &Config) -> anyhow::Result<()> {
-    // Zero worker bounds would trip watchdogs, rendezvous, or control-loop reports immediately.
+    // Zero worker/scheduler/KV/storage bounds would trip watchdogs, rendezvous, or staging
+    // immediately.
     for (name, value) in [
         ("watchdog_timeout", config.engine.worker.watchdog_timeout),
         ("report_period", config.engine.worker.report_period),
-        ("join_timeout", config.engine.worker.join_timeout),
     ] {
+        if let Some(value) = value {
+            anyhow::ensure!(
+                !value.is_zero(),
+                "invalid `worker_config.{name}`: it must be positive when set"
+            );
+        }
+    }
+    anyhow::ensure!(
+        !config.engine.worker.join_timeout.is_zero(),
+        "invalid `worker_config.join_timeout`: it must be positive"
+    );
+    if let Some(starvation) = config.engine.scheduler.starvation_timeout {
         anyhow::ensure!(
-            !value.is_zero(),
-            "invalid `worker_config.{name}`: it must be positive"
+            !starvation.is_zero(),
+            "invalid `scheduler_config.starvation_timeout`: it must be positive when set"
+        );
+    }
+    if let Some(lease) = config.engine.kv_cache.lease {
+        anyhow::ensure!(
+            !lease.is_zero(),
+            "invalid `kv_cache_config.lease`: it must be positive when set"
+        );
+    }
+    if let Some(bytes) = config.service.storage.peer_staging_bytes {
+        anyhow::ensure!(
+            bytes > 0,
+            "invalid `storage_config.peer_staging_bytes`: it must be positive when set"
         );
     }
     if let Some(request_timeout) = config.service.server.request_timeout {
@@ -1384,6 +1408,31 @@ mod tests {
         zero_join.engine.worker.join_timeout = Duration::ZERO;
         let err = validate(&zero_join, &stated).unwrap_err().to_string();
         assert!(err.contains("worker_config.join_timeout"), "{err}");
+
+        let mut zero_watchdog = valid_config();
+        zero_watchdog.engine.worker.watchdog_timeout = Some(Duration::ZERO);
+        let err = validate(&zero_watchdog, &stated).unwrap_err().to_string();
+        assert!(err.contains("worker_config.watchdog_timeout"), "{err}");
+
+        let mut zero_report = valid_config();
+        zero_report.engine.worker.report_period = Some(Duration::ZERO);
+        let err = validate(&zero_report, &stated).unwrap_err().to_string();
+        assert!(err.contains("worker_config.report_period"), "{err}");
+
+        let mut zero_starvation = valid_config();
+        zero_starvation.engine.scheduler.starvation_timeout = Some(Duration::ZERO);
+        let err = validate(&zero_starvation, &stated).unwrap_err().to_string();
+        assert!(err.contains("scheduler_config.starvation_timeout"), "{err}");
+
+        let mut zero_lease = valid_config();
+        zero_lease.engine.kv_cache.lease = Some(Duration::ZERO);
+        let err = validate(&zero_lease, &stated).unwrap_err().to_string();
+        assert!(err.contains("kv_cache_config.lease"), "{err}");
+
+        let mut zero_staging = valid_config();
+        zero_staging.service.storage.peer_staging_bytes = Some(0);
+        let err = validate(&zero_staging, &stated).unwrap_err().to_string();
+        assert!(err.contains("storage_config.peer_staging_bytes"), "{err}");
 
         let mut zero_request = valid_config();
         zero_request.service.server.request_timeout = Some(Duration::ZERO);

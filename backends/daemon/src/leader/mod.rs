@@ -489,7 +489,7 @@ impl Leader {
 
         let epoch = control.next_engine();
         let launches = epoch_launches(&engine_config, epoch, revision)?;
-        let span = observe_span(&config.service.update);
+        let span = observe_span(config);
         let clients =
             futures::future::join_all(launches.into_iter().enumerate().map(|(index, args)| {
                 let starting = Arc::clone(&control);

@@ -736,9 +736,8 @@ impl Leader {
                 Convergence::Unchanged => {}
             }
         }
-        if target.service.update != current.service.update {
-            self.replicas
-                .retain_observer_span(observe_span(&target.service.update));
+        if observe_span(&target) != observe_span(&current) {
+            self.replicas.retain_observer_span(observe_span(&target));
         }
         let target_name = crate::config::served_model_name(&target);
         if target_name != crate::config::served_model_name(&current) {
@@ -937,9 +936,8 @@ impl Leader {
             "recovered closed replica(s) via live update"
         );
         if closed == replicas.len() {
-            if target.service.update != current.service.update {
-                self.replicas
-                    .retain_observer_span(observe_span(&target.service.update));
+            if observe_span(target) != observe_span(current) {
+                self.replicas.retain_observer_span(observe_span(target));
             }
             let target_name = crate::config::served_model_name(target);
             if target_name != crate::config::served_model_name(current) {
@@ -1073,7 +1071,8 @@ impl Leader {
                 .with_replay_batches(replay_batches)
         };
         let report = self.updates.apply(update)?;
-        self.replicas.retain_observer_span(observe_span(options));
+        self.replicas
+            .retain_observer_span(observe_span(&next.config));
         // The target's program with the modules the first replica's engine built of it, once it
         // built them: what every other replica, and every parked standby, installs.
         let built: Built = Arc::default();
@@ -1488,7 +1487,7 @@ impl Leader {
             Arc::clone(&self.updates),
             options.clone(),
         );
-        self.replicas.retain_observer_span(observe_span(options));
+        self.replicas.retain_observer_span(observe_span(target));
         tokio::spawn(async move {
             Box::pin(registry.follow_epoch(&first, &updater, number, &kept, epoch_target)).await;
         });

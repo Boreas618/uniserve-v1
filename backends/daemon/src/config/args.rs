@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(
             builder.peak_memory,
             proto::config::PeakMemory {
-                cute_dsl: 12 << 30,
+                cute_dsl: Some(12 << 30),
                 ..proto::config::PeakMemory::default()
             }
         );
@@ -840,7 +840,7 @@ mod tests {
         let (config, _) = parse(&package(
             "hosts = [\"host-0\", \"host-1\"]\n\
              [kv_cache_config.mooncake]\nmaster = \"10.0.0.1:50051\"\nsegment_gib = 4\n\
-             [storage_config]\nhost_reserve_gib = 4\n",
+             [storage_config]\nhost_reserve_gib = 4\npeer_staging_bytes = 134217728\n",
         ))
         .unwrap();
         let settings = crate::supervision::storage_settings(&config);
@@ -848,6 +848,7 @@ mod tests {
         assert_eq!(connector.master.to_string(), "10.0.0.1:50051");
         assert_eq!(connector.segment_bytes(), 4 << 30);
         assert_eq!(settings.server.host_reserve_gib, 4);
+        assert_eq!(settings.server.peer_staging_bytes, Some(128 << 20));
         assert_eq!(
             settings.server.tcp.map(|tcp| tcp.to_string()).as_deref(),
             Some("0.0.0.0:0")

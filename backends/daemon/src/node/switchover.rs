@@ -212,8 +212,7 @@ pub(crate) async fn adopt_switchover_replicas(
                     scope.spawn(move || -> anyhow::Result<Adopted> {
                         let options = replica_options(&replica.config, daemon_options)?;
                         let served = replica.served.clone();
-                        let observer =
-                            Arc::new(Observer::new(observe_span(&options.service.update)));
+                        let observer = Arc::new(Observer::new(observe_span(&options)));
                         let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
                         let client = if replica.engine == 0 {
                             None
@@ -522,8 +521,7 @@ pub(super) async fn adopt_replicas(
                     scope.spawn(move || -> anyhow::Result<_> {
                         let options = replica_options(&replica.config, daemon_options)?;
                         let mut served = replica.served.clone();
-                        let observer =
-                            Arc::new(Observer::new(observe_span(&options.service.update)));
+                        let observer = Arc::new(Observer::new(observe_span(&options)));
                         let sink = stats_sink(Arc::clone(&observer), reporting.clone(), index);
                         let client = if replica.engine == 0 {
                             None
