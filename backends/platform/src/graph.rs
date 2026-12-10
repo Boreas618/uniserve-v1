@@ -271,20 +271,28 @@ impl Graph {
         let driver = driver::driver()?;
         let _context = self.core.context.enter()?;
         let mut count = 0usize;
-        driver.check(
-            // SAFETY: a null node array asks only for the count.
-            unsafe { (driver.graph_get_nodes)(self.core.raw, std::ptr::null_mut(), &mut count) },
-            "cuGraphGetNodes",
-        )?;
+        {
+            let _gate = enter_graph_driver_op("cuGraphGetNodes");
+            driver.check(
+                // SAFETY: a null node array asks only for the count.
+                unsafe {
+                    (driver.graph_get_nodes)(self.core.raw, std::ptr::null_mut(), &mut count)
+                },
+                "cuGraphGetNodes",
+            )?;
+        }
         if count == 0 {
             return Ok(Vec::new());
         }
         let mut nodes = vec![std::ptr::null_mut(); count];
-        driver.check(
-            // SAFETY: the array holds `count` handles, which the driver fills.
-            unsafe { (driver.graph_get_nodes)(self.core.raw, nodes.as_mut_ptr(), &mut count) },
-            "cuGraphGetNodes",
-        )?;
+        {
+            let _gate = enter_graph_driver_op("cuGraphGetNodes");
+            driver.check(
+                // SAFETY: the array holds `count` handles, which the driver fills.
+                unsafe { (driver.graph_get_nodes)(self.core.raw, nodes.as_mut_ptr(), &mut count) },
+                "cuGraphGetNodes",
+            )?;
+        }
         nodes.truncate(count);
         Ok(nodes)
     }
@@ -1022,11 +1030,20 @@ mod tests {
 
         // 2. Foreground Side-A priority: while a live `collective_submit` holds Side A, an
         //    incoming `enter_graph_driver_op` must wait cleanly without starving a second Side-A
-        //    `graph_launch` entry, then proceed immediately once Side A exits.
+        //    `graph_launch` entry, then proceed immediately once Side A exits. Use an RAII guard
+        //    so `exit_collective_submit` always runs even on unwind.
+        struct CollectiveSubmitGuard;
+        impl Drop for CollectiveSubmitGuard {
+            fn drop(&mut self) {
+                crate::driver_gate::exit_collective_submit();
+            }
+        }
+
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let graph_entered = Arc::new(AtomicBool::new(false));
 
         crate::driver_gate::enter_collective_submit();
+        let submit_guard = CollectiveSubmitGuard;
         let bg_state = Arc::clone(&state);
         let bg_entered = Arc::clone(&graph_entered);
         let bg = std::thread::spawn(move || {
@@ -1048,12 +1065,13 @@ mod tests {
         // A second concurrent Side-A graph launch must not block while `collective_submit` is held,
         // and the background graph op must not have entered yet.
         let _nested_launch = crate::driver_gate::enter_graph_launch();
-        assert!(!graph_entered.load(Ordering::Acquire));
+        let entered_while_side_a_held = graph_entered.load(Ordering::Acquire);
         drop(_nested_launch);
-        crate::driver_gate::exit_collective_submit();
+        drop(submit_guard);
 
         bg.join()
             .expect("background graph op must finish after Side A exits");
+        assert!(!entered_while_side_a_held);
         assert!(graph_entered.load(Ordering::Acquire));
     }
 }
