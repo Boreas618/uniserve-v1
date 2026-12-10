@@ -100,6 +100,13 @@ fn placed(at: u32, runs: &[Run]) -> (Request, Completion) {
 const FUNCTIONS: [&str; 2] = ["decode", "prefill"];
 const UNSERVED: &str = "denoise";
 
+/// Channel gate shared with a runner's capture instance to pause, release, or fail background
+/// cold-bucket captures deterministically without sleeping.
+struct ColdCaptureGate {
+    entered: Sender<Bucket>,
+    release: Mutex<Receiver<Result<()>>>,
+}
+
 /// What the runners of one test did, in the order they did it.
 type Log = Arc<Mutex<Vec<String>>>;
 
@@ -147,6 +154,12 @@ struct LoggingRunner {
     accept_model: bool,
     /// Optional kept-model handle returned by `take_committed_model` to test off-worker drop.
     kept_model: Option<Box<dyn std::any::Any + Send>>,
+    /// Channel gate invoked in `idle_inputs` during background capture to pause, release, or fail
+    /// cold-bucket captures deterministically without sleeping.
+    cold_gate: Option<Arc<ColdCaptureGate>>,
+    /// When `true`, `missing_buckets` reports uncaptured cold buckets and `execute` appends
+    /// `(graph)` or `(eager)` to its log line based on whether the chosen bucket is installed.
+    report_cold: bool,
 }
 
 impl Drop for LoggingRunner {
@@ -188,6 +201,8 @@ impl LoggingRunner {
             extra_scale: false,
             accept_model: false,
             kept_model: None,
+            cold_gate: None,
+            report_cold: false,
         };
         // A start profiles every runner of a rank before its worker captures the runner's
         // buckets (`process::ranks`), so the workers here are handed profiled runners too.
@@ -219,6 +234,13 @@ impl Forward for LoggingRunner {
     }
 
     fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
+        if let Some(gate) = &self.cold_gate {
+            let _ = gate.entered.send(bucket.clone());
+            match lock(&gate.release).recv() {
+                Ok(outcome) => outcome?,
+                Err(_) => return Err(Error::State("cold capture gate closed")),
+            }
+        }
         // A capture fills the idle inputs of its bucket once, on the capture thread.
         self.state(format!("capture {bucket}"));
         columns.fill(0);
@@ -260,7 +282,27 @@ impl Runner for LoggingRunner {
             extra_scale: self.extra_scale,
             accept_model: self.accept_model,
             kept_model: None,
+            cold_gate: self.cold_gate.clone(),
+            report_cold: self.report_cold,
         }))
+    }
+
+    fn missing_buckets(&self, batch: &ScheduleOutput) -> Vec<(Bucket, u64)> {
+        if !self.report_cold {
+            return Vec::new();
+        }
+        let Some(bucket) = self
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.holds(&batch.shape))
+            .min()
+        else {
+            return Vec::new();
+        };
+        self.graphs
+            .needs_capture(bucket)
+            .map(|generation| vec![(bucket.clone(), generation)])
+            .unwrap_or_default()
     }
 
     fn prepare_inputs(&mut self, batch: &ScheduleOutput, tables: &PageTable) -> Result<Bucket> {
@@ -339,8 +381,26 @@ impl Runner for LoggingRunner {
                 format!(" reading slot {slot} at {entries:?}")
             })
             .collect();
+        let mode = if self.report_cold {
+            let chosen = self
+                .buckets
+                .iter()
+                .filter(|bucket| bucket.holds(&batch.shape))
+                .min();
+            let has_graph = chosen.is_some_and(|bucket| {
+                if self.graphs.served_launches(bucket).is_some() {
+                    self.graphs.record_replay(bucket);
+                    true
+                } else {
+                    false
+                }
+            });
+            if has_graph { " (graph)" } else { " (eager)" }
+        } else {
+            ""
+        };
         self.state(format!(
-            "execute {} at generation {}{read}",
+            "execute {} at generation {}{mode}{read}",
             batch.id.0,
             self.graphs.generation()
         ));
@@ -2142,4 +2202,1280 @@ fn queue_in_flight_tracks_oldest_wait_free_and_disjoint_park_keys() {
     );
     assert_eq!(queue.in_flight(), None);
 }
+
+type ColdGate = (Receiver<Bucket>, Sender<Result<()>>);
+
+/// Builds a `LoggingRunner` whose `decode/2` bucket is warm and whose wider buckets (`decode/4`,
+/// `decode/8`) start cold, wired to a channel-controlled capture gate.
+fn cold_runner(
+    name: &'static str,
+    kernels: &Arc<Generation>,
+    log: &Log,
+) -> (LoggingRunner, ColdGate) {
+    let mut runner = LoggingRunner::new(name, "decode", Arc::clone(kernels), log);
+    let warm = Bucket::decode(2, true);
+    let graph = runner.graphs.capture(&runner, &warm, kernels).unwrap();
+    runner.graphs.install_on_demand(&warm, 1, graph).unwrap();
+    lock(log).clear();
+
+    let (entered_tx, entered_rx) = crossbeam_channel::unbounded::<Bucket>();
+    let (release_tx, release_rx) = crossbeam_channel::unbounded::<Result<()>>();
+    runner.cold_gate = Some(Arc::new(ColdCaptureGate {
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+    }));
+    runner.report_cold = true;
+    (runner, (entered_rx, release_tx))
+}
+
+#[test]
+fn cold_bucket_runs_nonblocking_eager_while_capture_paused_deduplicates_and_switches_to_graph() {
+    let log = Log::default();
+    let kernels = serving();
+    let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(
+        vec![Box::new(runner)],
+        &kernels,
+        &watermark,
+        0,
+        &[DEVICE, HOST],
+    );
+    let cold = Bucket::decode(8, true);
+
+    // Register readiness waiter before releasing capture so direct `Job::InstallCold` enqueueing
+    // happens strictly before this waiter settles.
+    let cold_ready = worker.wait_cold_ready(1, (0, cold.clone()));
+
+    // Four live batches hitting the cold `decode/8` bucket while background capture is paused on
+    // `cold_gate` must all complete immediately via eager without blocking the worker thread.
+    for id in 1..=4_u64 {
+        output_of(&worker.submit(id, batch(id, "decode", 6)).unwrap());
+    }
+    assert_eq!(
+        entered_rx.recv_timeout(LONG).expect("cold capture started"),
+        cold
+    );
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "repeated cold hits must deduplicate to a single background capture"
+    );
+
+    // Release the single paused background capture, wait for readiness + FIFO worker fence so
+    // `Job::InstallCold` has installed the graph, and verify batch 5 switches to graph replay.
+    release_tx.send(Ok(())).unwrap();
+    output_of(&cold_ready);
+    output_of(
+        &worker
+            .control("fence install", Box::new(|_| Ok(())))
+            .unwrap(),
+    );
+    output_of(&worker.submit(5, batch(5, "decode", 6)).unwrap());
+
+    let recorded = entries(&log);
+    let captures: Vec<&String> = recorded
+        .iter()
+        .filter(|entry| entry.contains("capture "))
+        .collect();
+    assert_eq!(
+        captures.len(),
+        1,
+        "cold bucket must be captured exactly once, got {recorded:?}"
+    );
+    for id in 1..=4_u64 {
+        assert!(
+            recorded
+                .iter()
+                .any(|entry| entry == &format!("rank-0: execute {id} at generation 1 (eager)")),
+            "batch {id} must run eager while cold capture is paused: {recorded:?}"
+        );
+    }
+    assert!(
+        recorded
+            .iter()
+            .any(|entry| entry == "rank-0: execute 5 at generation 1 (graph)"),
+        "batch 5 must replay the installed cold graph: {recorded:?}"
+    );
+    worker.close().unwrap();
+}
+
+#[test]
+fn cold_capture_failure_degrades_cleanly_to_eager_without_poisoning_or_retry_storm() {
+    let log = Log::default();
+    let kernels = serving();
+    let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(
+        vec![Box::new(runner)],
+        &kernels,
+        &watermark,
+        0,
+        &[DEVICE, HOST],
+    );
+    let cold = Bucket::decode(8, true);
+    let cold_ready = worker.wait_cold_ready(1, (0, cold.clone()));
+
+    // Trigger cold capture and fail it deterministically on the background thread.
+    output_of(&worker.submit(1, batch(1, "decode", 6)).unwrap());
+    assert_eq!(
+        entered_rx.recv_timeout(LONG).expect("cold capture started"),
+        cold
+    );
+    release_tx
+        .send(Err(Error::Invalid("synthetic cold capture OOM".into())))
+        .unwrap();
+    assert!(
+        failure_of(&cold_ready).contains("synthetic cold capture OOM"),
+        "cold readiness must surface the background capture failure"
+    );
+
+    // Subsequent hits on the failed cold bucket continue serving eagerly with zero retry storm,
+    // while already-warm buckets continue replaying graphs unpoisoned.
+    for id in 2..=4_u64 {
+        output_of(&worker.submit(id, batch(id, "decode", 6)).unwrap());
+    }
+    assert!(
+        entered_rx.try_recv().is_err(),
+        "failed cold bucket must not retry-thrash within the same generation"
+    );
+    output_of(&worker.submit(5, batch(5, "decode", 2)).unwrap());
+
+    let recorded = entries(&log);
+    for id in 1..=4_u64 {
+        assert!(
+            recorded
+                .iter()
+                .any(|entry| entry == &format!("rank-0: execute {id} at generation 1 (eager)")),
+            "batch {id} must run eager cleanly after cold failure: {recorded:?}"
+        );
+    }
+    assert!(
+        recorded
+            .iter()
+            .any(|entry| entry == "rank-0: execute 5 at generation 1 (graph)"),
+        "warm decode/2 must stay hot and unpoisoned: {recorded:?}"
+    );
+
+    // A subsequent generation update must still succeed cleanly without poisoning.
+    let gen2 = replacing(&kernels, 2, "scaled");
+    output_of(&worker.prepare(Arc::clone(&gen2), Change::Kernels).unwrap());
+    // Release any gen-2 background capture (only warm `decode/2` is held for gen 1).
+    let gate_done = std::thread::spawn(move || {
+        while entered_rx.recv().is_ok() {
+            if release_tx.send(Ok(())).is_err() {
+                break;
+            }
+        }
+    });
+    output_of(&worker.ready(2, None));
+    output_of(&worker.switch(2).unwrap());
+    output_of(&worker.commit(2).unwrap());
+    worker.close().unwrap();
+    gate_done.join().unwrap();
+}
+
+#[test]
+fn cold_capture_cancelled_by_prepare_and_shutdown_drops_stashed_graphs_cleanly() {
+    // Part A: `prepare(gen 2)` cancels an in-flight gen-1 cold capture so it never installs stale.
+    {
+        let log = Log::default();
+        let kernels = serving();
+        let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+        let watermark = Watermark::new(GROUP, 1, Vec::new());
+        let worker = spawn(
+            vec![Box::new(runner)],
+            &kernels,
+            &watermark,
+            0,
+            &[DEVICE, HOST],
+        );
+        let cold = Bucket::decode(8, true);
+        let cold_ready = worker.wait_cold_ready(1, (0, cold.clone()));
+
+        output_of(&worker.submit(1, batch(1, "decode", 6)).unwrap());
+        assert_eq!(
+            entered_rx.recv_timeout(LONG).expect("cold capture started"),
+            cold
+        );
+
+        let gen2 = replacing(&kernels, 2, "scaled");
+        output_of(&worker.prepare(Arc::clone(&gen2), Change::Kernels).unwrap());
+        assert!(
+            matches!(cold_ready.wait_timeout(LONG), Some(Status::Cancelled)),
+            "prepare(gen 2) must cancel pending gen-1 cold capture readiness"
+        );
+
+        // Unblock the in-flight gen-1 capture and verify it is discarded rather than installed.
+        release_tx.send(Ok(())).unwrap();
+        output_of(
+            &worker
+                .control("fence after cancel", Box::new(|_| Ok(())))
+                .unwrap(),
+        );
+        let cold_check = cold.clone();
+        let has_stale = worker
+            .call("check stale cold graph was not installed", move |runners| {
+                let graphs = runners[0].graphs();
+                graphs.stamp(1);
+                Ok(graphs.served_launches(&cold_check).is_some())
+            })
+            .unwrap();
+        assert!(
+            !has_stale,
+            "cancelled gen-1 cold capture must never install into serving graphs"
+        );
+        drop(release_tx);
+        worker.close().unwrap();
+    }
+
+    // Part B: Stashed cold graphs waiting for staged cross-node install drop cleanly on shutdown.
+    {
+        let log = Log::default();
+        let kernels = serving();
+        let (runner, (entered_rx, release_tx)) = cold_runner("staged", &kernels, &log);
+        let watermark = Watermark::new(GROUP, 1, Vec::new());
+        let worker = spawn(
+            vec![Box::new(runner)],
+            &kernels,
+            &watermark,
+            0,
+            &[DEVICE, HOST],
+        );
+        worker.set_staged_cold_install(true);
+        let cold = Bucket::decode(8, true);
+        let cold_ready = worker.wait_cold_ready(1, (0, cold.clone()));
+
+        output_of(&worker.submit(1, batch(1, "decode", 6)).unwrap());
+        assert_eq!(
+            entered_rx
+                .recv_timeout(LONG)
+                .expect("staged capture started"),
+            cold
+        );
+        release_tx.send(Ok(())).unwrap();
+        output_of(&cold_ready);
+
+        // Because staged install is enabled, the graph must remain stashed (not yet installed).
+        let cold_check = cold.clone();
+        let installed = worker
+            .call("verify cold graph remains stashed", move |runners| {
+                let graphs = runners[0].graphs();
+                graphs.stamp(1);
+                Ok(graphs.served_launches(&cold_check).is_some())
+            })
+            .unwrap();
+        assert!(
+            !installed,
+            "staged cold graph must remain stashed until ordered InstallCold"
+        );
+        // Closing must drop stashed cold handles cleanly without hanging or leaking.
+        worker.close().unwrap();
+    }
+}
+
+#[test]
+fn multi_node_route_stages_cold_graph_and_installs_atomically_across_leader_and_peer() {
+    let log = Log::default();
+    let kernels = serving();
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+
+    let (peer_runner, (peer_entered, peer_release)) = cold_runner("peer", &kernels, &log);
+    let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
+    let peer_kernels = Arc::clone(&kernels);
+    let peer_thread = std::thread::spawn(move || {
+        let channel = register(&address, 0, 17, LONG).unwrap();
+        let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+        let peer_worker = Arc::new(spawn(
+            vec![Box::new(peer_runner)],
+            &peer_kernels,
+            &peer_wm,
+            0,
+            &[DEVICE, HOST],
+        ));
+        let peer_route =
+            Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+        let _ = peer_closed.recv();
+        upstream.close();
+        peer_worker.close_queue();
+        drop(peer_worker);
+    });
+
+    let (rank, channel) = accept(&listener, 1, 17, LONG).unwrap().pop().unwrap();
+    let liveness = Liveness::new(Arc::new(|| {}));
+    let remote = Remote::spawn(rank, channel, liveness).unwrap();
+
+    let (leader_runner, (leader_entered, leader_release)) = cold_runner("leader", &kernels, &log);
+    let group_wm = Watermark::new(GROUP, 2, Vec::new());
+    let leader_worker = Arc::new(spawn(
+        vec![Box::new(leader_runner)],
+        &kernels,
+        &group_wm,
+        0,
+        &[DEVICE, HOST],
+    ));
+    let route = Route::new(
+        vec![group_wm],
+        vec![Arc::clone(&leader_worker)],
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    )
+    .unwrap();
+    let cold = Bucket::decode(8, true);
+    let leader_ready = leader_worker.wait_cold_ready(1, (0, cold.clone()));
+
+    // Batch 1 hits cold `decode/8`: both hosts execute eagerly and enqueue background captures.
+    output_of(&route.submit(batch(1, "decode", 6)).unwrap());
+    assert_eq!(leader_entered.recv_timeout(LONG).unwrap(), cold);
+    assert_eq!(peer_entered.recv_timeout(LONG).unwrap(), cold);
+
+    // Leader finishes capturing and stashes its cold graph while Peer is still capturing.
+    leader_release.send(Ok(())).unwrap();
+    output_of(&leader_ready);
+
+    // Batch 2 MUST still execute eagerly on BOTH Leader and Peer (zero cross-node split).
+    output_of(&route.submit(batch(2, "decode", 6)).unwrap());
+    let mid = entries(&log);
+    assert!(
+        mid.iter()
+            .any(|e| e == "leader: execute 2 at generation 1 (eager)"),
+        "leader must NOT install ahead of peer: {mid:?}"
+    );
+    assert!(
+        mid.iter()
+            .any(|e| e == "peer: execute 2 at generation 1 (eager)"),
+        "peer must run batch 2 eagerly while capturing: {mid:?}"
+    );
+
+    // Release Peer's capture and wait deterministically for `ColdCoordinator` to complete
+    // `ColdReady` + ordered `InstallCold` across both hosts.
+    peer_release.send(Ok(())).unwrap();
+    route.wait_cold_settled();
+
+    // Batch 3 executes via the atomically installed graph on BOTH Leader and Peer.
+    output_of(&route.submit(batch(3, "decode", 6)).unwrap());
+    let final_log = entries(&log);
+    assert!(
+        final_log
+            .iter()
+            .any(|e| e == "leader: execute 3 at generation 1 (graph)"),
+        "leader must run batch 3 via installed graph: {final_log:?}"
+    );
+    assert!(
+        final_log
+            .iter()
+            .any(|e| e == "peer: execute 3 at generation 1 (graph)"),
+        "peer must run batch 3 via installed graph: {final_log:?}"
+    );
+
+    drop(route);
+    remote.close();
+    let _ = close_peer.send(());
+    leader_worker.close_queue();
+    drop(leader_worker);
+    peer_thread.join().unwrap();
+}
+
+#[test]
+fn multi_node_route_partial_cold_failure_discards_leader_stash_and_degrades_to_eager() {
+    let log = Log::default();
+    let kernels = serving();
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+
+    let (peer_runner, (peer_entered, peer_release)) = cold_runner("peer", &kernels, &log);
+    let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
+    let peer_kernels = Arc::clone(&kernels);
+    let peer_thread = std::thread::spawn(move || {
+        let channel = register(&address, 0, 19, LONG).unwrap();
+        let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+        let peer_worker = Arc::new(spawn(
+            vec![Box::new(peer_runner)],
+            &peer_kernels,
+            &peer_wm,
+            0,
+            &[DEVICE, HOST],
+        ));
+        let peer_route =
+            Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+        let _ = peer_closed.recv();
+        upstream.close();
+        peer_worker.close_queue();
+        drop(peer_worker);
+    });
+
+    let (rank, channel) = accept(&listener, 1, 19, LONG).unwrap().pop().unwrap();
+    let liveness = Liveness::new(Arc::new(|| {}));
+    let remote = Remote::spawn(rank, channel, liveness).unwrap();
+
+    let (leader_runner, (leader_entered, leader_release)) = cold_runner("leader", &kernels, &log);
+    let group_wm = Watermark::new(GROUP, 2, Vec::new());
+    let leader_worker = Arc::new(spawn(
+        vec![Box::new(leader_runner)],
+        &kernels,
+        &group_wm,
+        0,
+        &[DEVICE, HOST],
+    ));
+    let route = Route::new(
+        vec![group_wm],
+        vec![Arc::clone(&leader_worker)],
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    )
+    .unwrap();
+    let cold = Bucket::decode(8, true);
+
+    // Batch 1 triggers cold capture on both hosts.
+    output_of(&route.submit(batch(1, "decode", 6)).unwrap());
+    assert_eq!(leader_entered.recv_timeout(LONG).unwrap(), cold);
+    assert_eq!(peer_entered.recv_timeout(LONG).unwrap(), cold);
+
+    // Leader succeeds and stashes; Peer fails. `ColdCoordinator` must broadcast
+    // `InstallCold { install: false }` so Leader discards its stash and neither host retries.
+    leader_release.send(Ok(())).unwrap();
+    peer_release
+        .send(Err(Error::Invalid("peer cold capture OOM".into())))
+        .unwrap();
+    route.wait_cold_settled();
+
+    for id in 2..=3_u64 {
+        output_of(&route.submit(batch(id, "decode", 6)).unwrap());
+    }
+    output_of(&route.submit(batch(4, "decode", 2)).unwrap());
+
+    assert!(
+        leader_entered.try_recv().is_err(),
+        "leader must not retry-thrash after peer failure discarded cold bucket"
+    );
+    assert!(
+        peer_entered.try_recv().is_err(),
+        "peer must not retry-thrash after cold failure"
+    );
+
+    let recorded = entries(&log);
+    for id in 2..=3_u64 {
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e == &format!("leader: execute {id} at generation 1 (eager)")),
+            "leader must discard stashed cold graph and run batch {id} eagerly: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e == &format!("peer: execute {id} at generation 1 (eager)")),
+            "peer must run batch {id} eagerly after cold failure: {recorded:?}"
+        );
+    }
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e == "leader: execute 4 at generation 1 (graph)")
+            && recorded
+                .iter()
+                .any(|e| e == "peer: execute 4 at generation 1 (graph)"),
+        "warm decode/2 must remain hot on both hosts: {recorded:?}"
+    );
+
+    drop(route);
+    remote.close();
+    let _ = close_peer.send(());
+    leader_worker.close_queue();
+    drop(leader_worker);
+    peer_thread.join().unwrap();
+}
+
+#[test]
+fn cold_capture_resumes_after_prepare_and_rollback_without_bricking() {
+    let log = Log::default();
+    let kernels = serving();
+    let (runner, (entered_rx, release_tx)) = cold_runner("rank-0", &kernels, &log);
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(
+        vec![Box::new(runner)],
+        &kernels,
+        &watermark,
+        0,
+        &[DEVICE, HOST],
+    );
+
+    // Prepare generation 2 (which cancels/pauses gen-1 background work) and immediately roll it
+    // back to generation 1 Steady.
+    let gen2 = replacing(&kernels, 2, "scaled");
+    output_of(&worker.prepare(Arc::clone(&gen2), Change::Kernels).unwrap());
+    // Unblock any gen-2 background capture of warm `decode/2` if it entered `cold_gate` before
+    // rollback drains it, then roll back generation 2.
+    let (stop_drain, draining) = crossbeam_channel::bounded::<()>(1);
+    let drain_enter = entered_rx.clone();
+    let drain_release = release_tx.clone();
+    let drainer = std::thread::spawn(move || {
+        loop {
+            crossbeam_channel::select! {
+                recv(draining) -> _ => break,
+                recv(drain_enter) -> msg => {
+                    let Ok(bucket) = msg else { break };
+                    if bucket == Bucket::decode(2, true) {
+                        let _ = drain_release.send(Ok(()));
+                    }
+                }
+            }
+        }
+    });
+    output_of(&worker.rollback(2).unwrap());
+    let _ = stop_drain.send(());
+    drainer.join().unwrap();
+
+    // After rolling back generation 2, cold bucket `decode/8` on generation 1 must NOT be bricked
+    // by monotonic `is_bg_cancelled(1)`: first hit runs eagerly and starts background capture,
+    // and after installation batch 2 switches to `(graph)`.
+    let cold = Bucket::decode(8, true);
+    let cold_ready = worker.wait_cold_ready(1, (0, cold.clone()));
+    output_of(&worker.submit(1, batch(1, "decode", 6)).unwrap());
+    assert_eq!(
+        entered_rx
+            .recv_timeout(LONG)
+            .expect("gen-1 cold capture must admit after rollback(2)"),
+        cold
+    );
+    release_tx.send(Ok(())).unwrap();
+    output_of(&cold_ready);
+    output_of(
+        &worker
+            .control("fence post-rollback install", Box::new(|_| Ok(())))
+            .unwrap(),
+    );
+    output_of(&worker.submit(2, batch(2, "decode", 6)).unwrap());
+
+    let recorded = entries(&log);
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e == "rank-0: execute 1 at generation 1 (eager)"),
+        "batch 1 must run eagerly while capturing: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e == "rank-0: execute 2 at generation 1 (graph)"),
+        "batch 2 must replay installed graph after rollback: {recorded:?}"
+    );
+    worker.close().unwrap();
+}
+
+#[test]
+fn single_node_multi_rank_tp_stages_cold_install_prevents_held_split_and_discards_on_oom() {
+    // Part A: Single-node 2-rank TP stages cold capture across both ranks so rank-0 never
+    // installs ahead of rank-1 (preventing `Prepare(2)` `held()` divergence).
+    {
+        let log = Log::default();
+        let kernels = serving();
+        let (r0_runner, (r0_entered, r0_release)) = cold_runner("rank-0", &kernels, &log);
+        let (r1_runner, (r1_entered, r1_release)) = cold_runner("rank-1", &kernels, &log);
+        let wm = Watermark::new(GROUP, 2, Vec::new());
+        let w0 = Arc::new(spawn(
+            vec![Box::new(r0_runner)],
+            &kernels,
+            &wm,
+            0,
+            &[DEVICE, HOST],
+        ));
+        let w1 = Arc::new(spawn(
+            vec![Box::new(r1_runner)],
+            &kernels,
+            &wm,
+            1,
+            &[DEVICE, HOST],
+        ));
+        let route =
+            Route::new(vec![wm], vec![Arc::clone(&w0), Arc::clone(&w1)], Vec::new()).unwrap();
+        let cold = Bucket::decode(8, true);
+        let r0_ready = w0.wait_cold_ready(1, (0, cold.clone()));
+
+        output_of(&route.submit(batch(1, "decode", 6)).unwrap());
+        assert_eq!(r0_entered.recv_timeout(LONG).unwrap(), cold);
+        assert_eq!(r1_entered.recv_timeout(LONG).unwrap(), cold);
+
+        // Rank 0 finishes while Rank 1 is still capturing: Rank 0 must remain stashed (not
+        // installed), keeping `held()` identical across both local ranks.
+        r0_release.send(Ok(())).unwrap();
+        output_of(&r0_ready);
+        output_of(&route.submit(batch(2, "decode", 6)).unwrap());
+        let mid = entries(&log);
+        assert!(
+            mid.iter()
+                .any(|e| e == "rank-0: execute 2 at generation 1 (eager)")
+                && mid
+                    .iter()
+                    .any(|e| e == "rank-1: execute 2 at generation 1 (eager)"),
+            "single-node TP must not install rank-0 ahead of rank-1: {mid:?}"
+        );
+
+        // Once Rank 1 finishes, `ColdCoordinator` installs atomically on both ranks.
+        r1_release.send(Ok(())).unwrap();
+        route.wait_cold_settled();
+        output_of(&route.submit(batch(3, "decode", 6)).unwrap());
+        let final_log = entries(&log);
+        assert!(
+            final_log
+                .iter()
+                .any(|e| e == "rank-0: execute 3 at generation 1 (graph)")
+                && final_log
+                    .iter()
+                    .any(|e| e == "rank-1: execute 3 at generation 1 (graph)"),
+            "both local TP ranks must activate the cold graph together: {final_log:?}"
+        );
+        drop(route);
+        w0.close_queue();
+        w1.close_queue();
+    }
+
+    // Part B: Single-node 2-rank TP partial OOM discards rank-0's stashed graph instead of
+    // leaking an unused `CUgraphExec` in VRAM.
+    {
+        let log = Log::default();
+        let kernels = serving();
+        let (r0_runner, (r0_entered, r0_release)) = cold_runner("rank-0", &kernels, &log);
+        let (r1_runner, (r1_entered, r1_release)) = cold_runner("rank-1", &kernels, &log);
+        let wm = Watermark::new(GROUP, 2, Vec::new());
+        let w0 = Arc::new(spawn(
+            vec![Box::new(r0_runner)],
+            &kernels,
+            &wm,
+            0,
+            &[DEVICE, HOST],
+        ));
+        let w1 = Arc::new(spawn(
+            vec![Box::new(r1_runner)],
+            &kernels,
+            &wm,
+            1,
+            &[DEVICE, HOST],
+        ));
+        let route =
+            Route::new(vec![wm], vec![Arc::clone(&w0), Arc::clone(&w1)], Vec::new()).unwrap();
+        let cold = Bucket::decode(8, true);
+
+        output_of(&route.submit(batch(1, "decode", 6)).unwrap());
+        assert_eq!(r0_entered.recv_timeout(LONG).unwrap(), cold);
+        assert_eq!(r1_entered.recv_timeout(LONG).unwrap(), cold);
+
+        r0_release.send(Ok(())).unwrap();
+        r1_release
+            .send(Err(Error::Invalid("rank-1 cold OOM".into())))
+            .unwrap();
+        route.wait_cold_settled();
+
+        output_of(&route.submit(batch(2, "decode", 6)).unwrap());
+        assert!(r0_entered.try_recv().is_err());
+        assert!(r1_entered.try_recv().is_err());
+        let cold_check = cold.clone();
+        let r0_installed = w0
+            .call(
+                "verify rank-0 discarded stashed cold graph",
+                move |runners| {
+                    let graphs = runners[0].graphs();
+                    graphs.stamp(1);
+                    Ok(graphs.served_launches(&cold_check).is_some())
+                },
+            )
+            .unwrap();
+        assert!(
+            !r0_installed,
+            "rank-0 must discard stashed cold graph when rank-1 fails OOM"
+        );
+        drop(route);
+        w0.close_queue();
+        w1.close_queue();
+    }
+}
+
+#[test]
+fn multi_node_cold_ready_succeeds_when_peer_already_installed_bucket() {
+    let log = Log::default();
+    let kernels = serving();
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+
+    // Peer starts with ALL buckets warmed (so `decode/8` is already marked `ready` on Peer),
+    // while Leader only has `decode/2` warmed and `decode/8` cold.
+    let (close_peer, peer_closed) = crossbeam_channel::bounded::<()>(1);
+    let peer_kernels = Arc::clone(&kernels);
+    let peer_log = Arc::clone(&log);
+    let peer_thread = std::thread::spawn(move || {
+        let channel = register(&address, 0, 23, LONG).unwrap();
+        let mut peer_runner =
+            LoggingRunner::new("peer", "decode", Arc::clone(&peer_kernels), &peer_log);
+        peer_runner.report_cold = true;
+        let peer_wm = Watermark::new(GROUP, 1, Vec::new());
+        let peer_worker = Arc::new(spawn(
+            vec![Box::new(peer_runner)],
+            &peer_kernels,
+            &peer_wm,
+            0,
+            &[DEVICE, HOST],
+        ));
+        output_of(
+            &peer_worker
+                .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+                .unwrap(),
+        );
+        let peer_route =
+            Route::new(vec![peer_wm], vec![Arc::clone(&peer_worker)], Vec::new()).unwrap();
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let upstream = Upstream::serve_jobs(channel, Arc::new(peer_route), liveness).unwrap();
+        let _ = peer_closed.recv();
+        upstream.close();
+        peer_worker.close_queue();
+        drop(peer_worker);
+    });
+
+    let (rank, channel) = accept(&listener, 1, 23, LONG).unwrap().pop().unwrap();
+    let liveness = Liveness::new(Arc::new(|| {}));
+    let remote = Remote::spawn(rank, channel, liveness).unwrap();
+
+    let (leader_runner, (leader_entered, leader_release)) = cold_runner("leader", &kernels, &log);
+    let group_wm = Watermark::new(GROUP, 2, Vec::new());
+    let leader_worker = Arc::new(spawn(
+        vec![Box::new(leader_runner)],
+        &kernels,
+        &group_wm,
+        0,
+        &[DEVICE, HOST],
+    ));
+    let route = Route::new(
+        vec![group_wm],
+        vec![Arc::clone(&leader_worker)],
+        vec![(vec![GROUP], Arc::clone(&remote))],
+    )
+    .unwrap();
+    let cold = Bucket::decode(8, true);
+
+    // Batch 1 triggers cold capture ONLY on Leader (Peer already installed `decode/8`).
+    // `ColdCoordinator` sends `ColdReady` to Peer, which must resolve immediately via `is_ready`
+    // without hanging, then install on Leader cleanly.
+    output_of(&route.submit(batch(1, "decode", 6)).unwrap());
+    assert_eq!(leader_entered.recv_timeout(LONG).unwrap(), cold);
+    leader_release.send(Ok(())).unwrap();
+    route.wait_cold_settled();
+
+    output_of(&route.submit(batch(2, "decode", 6)).unwrap());
+    let recorded = entries(&log);
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e == "leader: execute 2 at generation 1 (graph)")
+            && recorded
+                .iter()
+                .any(|e| e == "peer: execute 2 at generation 1 (graph)"),
+        "both hosts must run batch 2 via graph after already-ready peer settled ColdReady: \
+         {recorded:?}"
+    );
+
+    drop(route);
+    remote.close();
+    let _ = close_peer.send(());
+    leader_worker.close_queue();
+    drop(leader_worker);
+    peer_thread.join().unwrap();
+}
+
+#[test]
+fn remote_only_multi_node_route_stages_and_installs_cold_graphs_atomically() {
+    let log = Log::default();
+    let kernels = serving();
+    let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = listener.endpoint().to_string();
+
+    let spawn_peer = |name: &'static str, peer_rank: u32| {
+        let (runner, gate) = cold_runner(name, &kernels, &log);
+        let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
+        let addr = address.clone();
+        let peer_kernels = Arc::clone(&kernels);
+        let handle = std::thread::spawn(move || {
+            let channel = register(&addr, peer_rank, 29, LONG).unwrap();
+            let wm = Watermark::new(GROUP, 1, Vec::new());
+            let worker = Arc::new(spawn(
+                vec![Box::new(runner)],
+                &peer_kernels,
+                &wm,
+                0,
+                &[DEVICE, HOST],
+            ));
+            let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+            let liveness = Liveness::new(Arc::new(|| {}));
+            let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+            let _ = close_rx.recv();
+            upstream.close();
+            worker.close_queue();
+            drop(worker);
+        });
+        (gate, close_tx, handle)
+    };
+
+    let ((a_entered, a_release), close_a, peer_a) = spawn_peer("peer-a", 0);
+    let ((b_entered, b_release), close_b, peer_b) = spawn_peer("peer-b", 1);
+
+    let accepted = accept(&listener, 2, 29, LONG).unwrap();
+    let liveness = Liveness::new(Arc::new(|| {}));
+    let mut remotes = Vec::new();
+    for (rank, channel) in accepted {
+        remotes.push((
+            vec![GROUP],
+            Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap(),
+        ));
+    }
+
+    // Head holds ZERO local workers for `GROUP` and drives two remote peer hosts (`remotes.len() == 2`).
+    let group_wm = Watermark::new(GROUP, 2, Vec::new());
+    let route = Route::new(vec![group_wm], Vec::new(), remotes.clone()).unwrap();
+    let cold = Bucket::decode(8, true);
+
+    // Batch 1 triggers cold capture on both remote peers while running eagerly.
+    output_of(&route.submit(batch(1, "decode", 6)).unwrap());
+    assert_eq!(a_entered.recv_timeout(LONG).unwrap(), cold);
+    assert_eq!(b_entered.recv_timeout(LONG).unwrap(), cold);
+
+    // Release ONLY peer-a while peer-b remains paused: Batch 2 MUST stay eager on BOTH peers.
+    a_release.send(Ok(())).unwrap();
+    output_of(&route.submit(batch(2, "decode", 6)).unwrap());
+    let mid = entries(&log);
+    assert!(
+        mid.iter()
+            .any(|e| e == "peer-a: execute 2 at generation 1 (eager)")
+            && mid
+                .iter()
+                .any(|e| e == "peer-b: execute 2 at generation 1 (eager)"),
+        "remote-only multi-node group must not split Graph vs Eager across peer-a and peer-b: \
+         {mid:?}"
+    );
+
+    // Release peer-b and wait for `ColdCoordinator` to install atomically on both peers.
+    b_release.send(Ok(())).unwrap();
+    route.wait_cold_settled();
+    output_of(&route.submit(batch(3, "decode", 6)).unwrap());
+    let final_log = entries(&log);
+    assert!(
+        final_log
+            .iter()
+            .any(|e| e == "peer-a: execute 3 at generation 1 (graph)")
+            && final_log
+                .iter()
+                .any(|e| e == "peer-b: execute 3 at generation 1 (graph)"),
+        "remote-only multi-node peers must activate cold graph atomically: {final_log:?}"
+    );
+
+    drop(route);
+    for (_, remote) in remotes {
+        remote.close();
+    }
+    let _ = close_a.send(());
+    let _ = close_b.send(());
+    peer_a.join().unwrap();
+    peer_b.join().unwrap();
+}
+
+#[test]
+fn evict_unused_on_prepare_rollback_forces_peer_cold_ready_to_wait_for_recapture() {
+    let log = Log::default();
+    let kernels = serving();
+    let (runner, (entered_rx, release_tx)) = cold_runner("peer", &kernels, &log);
+    let watermark = Watermark::new(GROUP, 1, Vec::new());
+    let worker = spawn(
+        vec![Box::new(runner)],
+        &kernels,
+        &watermark,
+        0,
+        &[DEVICE, HOST],
+    );
+    let cold = Bucket::decode(8, true);
+
+    // 1. Capture and install `decode/8` via on-demand cold capture (batch 1 runs eagerly, so
+    // `uses[decode/8] == 0`, while `InstallCold` calls `Readiness::ready(1, (0, decode/8))`
+    // without inserting gen 1 into `readiness_order`, so a later `Rollback(2)`'s `forget(2)` does
+    // NOT purge `readiness_ready[(1, decode/8)]`).
+    let first_ready = worker.wait_cold_ready(1, (0, cold.clone()));
+    output_of(&worker.submit(1, batch(1, "decode", 6)).unwrap());
+    assert_eq!(entered_rx.recv_timeout(LONG).unwrap(), cold);
+    release_tx.send(Ok(())).unwrap();
+    output_of(&first_ready);
+    output_of(
+        &worker
+            .control("fence first decode/8 install", Box::new(|_| Ok(())))
+            .unwrap(),
+    );
+    assert!(matches!(
+        worker.wait_cold_ready(1, (0, cold.clone())).wait(),
+        Status::Success(_)
+    ));
+
+    // 2. Replay `decode/2` (`uses[decode/2] = 1`, `uses[decode/8] = 0`).
+    output_of(&worker.submit(2, batch(2, "decode", 1)).unwrap());
+
+    // 3. `Prepare(2)` runs `evict_unused()`, evicting unused `decode/8` from `Graphs` and
+    // immediately syncing `cold_evicted` into `Readiness`; `Rollback(2)` restores gen 1 Steady
+    // while `readiness_ready[(1, decode/8)]` is STILL present!
+    let gen2 = replacing(&kernels, 2, "scaled");
+    output_of(&worker.prepare(Arc::clone(&gen2), Change::Kernels).unwrap());
+    let (stop_drain, draining) = crossbeam_channel::bounded::<()>(1);
+    let drain_enter = entered_rx.clone();
+    let drain_release = release_tx.clone();
+    let drainer = std::thread::spawn(move || {
+        loop {
+            crossbeam_channel::select! {
+                recv(draining) -> _ => break,
+                recv(drain_enter) -> msg => {
+                    let Ok(bucket) = msg else { break };
+                    if bucket == Bucket::decode(2, true) {
+                        let _ = drain_release.send(Ok(()));
+                    }
+                }
+            }
+        }
+    });
+    output_of(&worker.rollback(2).unwrap());
+    let _ = stop_drain.send(());
+    drainer.join().unwrap();
+
+    // 4. BEFORE submitting any gen-1 batch for `decode/8` on this worker (exact race where a peer
+    // receives `ColdReady` from another host ahead of its own worker loop): `wait_cold_ready` MUST
+    // stay pending instead of returning a false `Success` from stale `readiness_ready`.
+    let cold_ready = worker.wait_cold_ready(1, (0, cold.clone()));
+    assert!(
+        cold_ready.status().is_none(),
+        "evict_unused during Prepare->Rollback must sync cold_evicted immediately so ColdReady \
+         waits for fresh recapture"
+    );
+
+    // 5. Submit batch 3 hitting `decode/8` -> runs eagerly, recaptures on background thread, then
+    // settles `cold_ready` and switches batch 4 to `(graph)`.
+    output_of(&worker.submit(3, batch(3, "decode", 6)).unwrap());
+    assert_eq!(
+        entered_rx
+            .recv_timeout(LONG)
+            .expect("evicted decode/8 recaptures"),
+        cold
+    );
+    release_tx.send(Ok(())).unwrap();
+    output_of(&cold_ready);
+    output_of(
+        &worker
+            .control("fence post-eviction cold install", Box::new(|_| Ok(())))
+            .unwrap(),
+    );
+    output_of(&worker.submit(4, batch(4, "decode", 6)).unwrap());
+
+    let recorded = entries(&log);
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e == "peer: execute 3 at generation 1 (eager)"),
+        "batch 3 must run eagerly while recapturing evicted bucket: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e == "peer: execute 4 at generation 1 (graph)"),
+        "batch 4 must replay recaptured graph: {recorded:?}"
+    );
+    worker.close().unwrap();
+}
+
+#[test]
+fn remote_only_multi_node_handles_partial_oom_lru_reentry_and_asymmetric_warmup() {
+    // Part A: Partial OOM on remote-only multi-node discards stashed graphs on all peers and keeps
+    // both peers eager with zero retry thrashing.
+    {
+        let log = Log::default();
+        let kernels = serving();
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+
+        let spawn_peer = |name: &'static str, peer_rank: u32| {
+            let (runner, gate) = cold_runner(name, &kernels, &log);
+            let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
+            let addr = address.clone();
+            let peer_kernels = Arc::clone(&kernels);
+            let handle = std::thread::spawn(move || {
+                let channel = register(&addr, peer_rank, 31, LONG).unwrap();
+                let wm = Watermark::new(GROUP, 1, Vec::new());
+                let worker = Arc::new(spawn(
+                    vec![Box::new(runner)],
+                    &peer_kernels,
+                    &wm,
+                    0,
+                    &[DEVICE, HOST],
+                ));
+                let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+                let liveness = Liveness::new(Arc::new(|| {}));
+                let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+                let _ = close_rx.recv();
+                upstream.close();
+                worker.close_queue();
+                drop(worker);
+            });
+            (gate, close_tx, handle)
+        };
+
+        let ((a_entered, a_release), close_a, peer_a) = spawn_peer("peer-a", 0);
+        let ((b_entered, b_release), close_b, peer_b) = spawn_peer("peer-b", 1);
+
+        let accepted = accept(&listener, 2, 31, LONG).unwrap();
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let mut remotes = Vec::new();
+        for (rank, channel) in accepted {
+            remotes.push((
+                vec![GROUP],
+                Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap(),
+            ));
+        }
+
+        let group_wm = Watermark::new(GROUP, 2, Vec::new());
+        let route = Route::new(vec![group_wm], Vec::new(), remotes.clone()).unwrap();
+        let cold = Bucket::decode(8, true);
+
+        output_of(&route.submit(batch(1, "decode", 6)).unwrap());
+        assert_eq!(a_entered.recv_timeout(LONG).unwrap(), cold);
+        assert_eq!(b_entered.recv_timeout(LONG).unwrap(), cold);
+
+        a_release.send(Ok(())).unwrap();
+        b_release
+            .send(Err(Error::Invalid("peer-b OOM on cold capture".into())))
+            .unwrap();
+        route.wait_cold_settled();
+
+        output_of(&route.submit(batch(2, "decode", 6)).unwrap());
+        assert!(a_entered.try_recv().is_err());
+        assert!(b_entered.try_recv().is_err());
+        let recorded = entries(&log);
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e == "peer-a: execute 2 at generation 1 (eager)")
+                && recorded
+                    .iter()
+                    .any(|e| e == "peer-b: execute 2 at generation 1 (eager)"),
+            "both remote peers must discard stash and remain eager on partial OOM: {recorded:?}"
+        );
+
+        drop(route);
+        for (_, remote) in remotes {
+            remote.close();
+        }
+        let _ = close_a.send(());
+        let _ = close_b.send(());
+        peer_a.join().unwrap();
+        peer_b.join().unwrap();
+    }
+
+    // Part B: LRU eviction under `max_resident_graphs = 2` on remote-only multi-node re-triggers
+    // `ColdAdmitted` on subsequent hits of the evicted bucket (no orphaned shape dedup cache).
+    {
+        let log = Log::default();
+        let kernels = serving();
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+
+        let spawn_capped_peer = |name: &'static str, peer_rank: u32| {
+            let (runner, gate) = cold_runner(name, &kernels, &log);
+            runner.graphs.set_max_resident_graphs(Some(2));
+            let (close_tx, close_rx) = crossbeam_channel::bounded::<()>(1);
+            let addr = address.clone();
+            let peer_kernels = Arc::clone(&kernels);
+            let handle = std::thread::spawn(move || {
+                let channel = register(&addr, peer_rank, 32, LONG).unwrap();
+                let wm = Watermark::new(GROUP, 1, Vec::new());
+                let worker = Arc::new(spawn(
+                    vec![Box::new(runner)],
+                    &peer_kernels,
+                    &wm,
+                    0,
+                    &[DEVICE, HOST],
+                ));
+                let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+                let liveness = Liveness::new(Arc::new(|| {}));
+                let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+                let _ = close_rx.recv();
+                upstream.close();
+                worker.close_queue();
+                drop(worker);
+            });
+            (gate, close_tx, handle)
+        };
+
+        let ((a_entered, a_release), close_a, peer_a) = spawn_capped_peer("peer-a", 0);
+        let ((b_entered, b_release), close_b, peer_b) = spawn_capped_peer("peer-b", 1);
+
+        let accepted = accept(&listener, 2, 32, LONG).unwrap();
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let mut remotes = Vec::new();
+        for (rank, channel) in accepted {
+            remotes.push((
+                vec![GROUP],
+                Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap(),
+            ));
+        }
+
+        let group_wm = Watermark::new(GROUP, 2, Vec::new());
+        let route = Route::new(vec![group_wm], Vec::new(), remotes.clone()).unwrap();
+        let b4 = Bucket::decode(4, true);
+        let b8 = Bucket::decode(8, true);
+
+        // 1. Install `decode/4` -> resident = {decode/2, decode/4}.
+        output_of(&route.submit(batch(1, "decode", 4)).unwrap());
+        assert_eq!(a_entered.recv_timeout(LONG).unwrap(), b4);
+        assert_eq!(b_entered.recv_timeout(LONG).unwrap(), b4);
+        a_release.send(Ok(())).unwrap();
+        b_release.send(Ok(())).unwrap();
+        route.wait_cold_settled();
+
+        // Touch `decode/2` so `decode/4` is LRU, then install `decode/8` (evicts `decode/4`).
+        output_of(&route.submit(batch(2, "decode", 1)).unwrap());
+        output_of(&route.submit(batch(3, "decode", 6)).unwrap());
+        assert_eq!(a_entered.recv_timeout(LONG).unwrap(), b8);
+        assert_eq!(b_entered.recv_timeout(LONG).unwrap(), b8);
+        a_release.send(Ok(())).unwrap();
+        b_release.send(Ok(())).unwrap();
+        route.wait_cold_settled();
+
+        // 2. Hit evicted `decode/4` again under the SAME generation 1 -> peers emit fresh
+        // `ColdAdmitted`, coordinate, reinstall `decode/4`, and batch 5 runs `(graph)` on both!
+        output_of(&route.submit(batch(4, "decode", 4)).unwrap());
+        assert_eq!(a_entered.recv_timeout(LONG).unwrap(), b4);
+        assert_eq!(b_entered.recv_timeout(LONG).unwrap(), b4);
+        a_release.send(Ok(())).unwrap();
+        b_release.send(Ok(())).unwrap();
+        route.wait_cold_settled();
+
+        output_of(&route.submit(batch(5, "decode", 4)).unwrap());
+        let recorded = entries(&log);
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e == "peer-a: execute 5 at generation 1 (graph)")
+                && recorded
+                    .iter()
+                    .any(|e| e == "peer-b: execute 5 at generation 1 (graph)"),
+            "LRU-evicted bucket on remote-only multi-node must recapture and reactivate via \
+             ColdAdmitted: {recorded:?}"
+        );
+
+        drop(route);
+        for (_, remote) in remotes {
+            remote.close();
+        }
+        let _ = close_a.send(());
+        let _ = close_b.send(());
+        peer_a.join().unwrap();
+        peer_b.join().unwrap();
+    }
+
+    // Part C: Asymmetric warmup on remote-only multi-node (`peer-a` already warmed `decode/8`,
+    // only `peer-b` starts cold): `peer-b`'s `ColdAdmitted` triggers coordination so `peer-a`
+    // settles immediately via `is_ready` and `peer-b` activates `(graph)` instead of staying
+    // permanently stashed.
+    {
+        let log = Log::default();
+        let kernels = serving();
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+
+        let (close_a, closed_a) = crossbeam_channel::bounded::<()>(1);
+        let addr_a = address.clone();
+        let kernels_a = Arc::clone(&kernels);
+        let log_a = Arc::clone(&log);
+        let peer_a = std::thread::spawn(move || {
+            let channel = register(&addr_a, 0, 33, LONG).unwrap();
+            let mut runner = LoggingRunner::new("peer-a", "decode", Arc::clone(&kernels_a), &log_a);
+            runner.report_cold = true;
+            let wm = Watermark::new(GROUP, 1, Vec::new());
+            let worker = Arc::new(spawn(
+                vec![Box::new(runner)],
+                &kernels_a,
+                &wm,
+                0,
+                &[DEVICE, HOST],
+            ));
+            output_of(
+                &worker
+                    .warm_up(crate::runner::buckets::WarmupProfile::Cold)
+                    .unwrap(),
+            );
+            let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+            let liveness = Liveness::new(Arc::new(|| {}));
+            let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+            let _ = closed_a.recv();
+            upstream.close();
+            worker.close_queue();
+            drop(worker);
+        });
+
+        let (runner_b, (b_entered, b_release)) = cold_runner("peer-b", &kernels, &log);
+        let (close_b, closed_b) = crossbeam_channel::bounded::<()>(1);
+        let addr_b = address.clone();
+        let kernels_b = Arc::clone(&kernels);
+        let peer_b = std::thread::spawn(move || {
+            let channel = register(&addr_b, 1, 33, LONG).unwrap();
+            let wm = Watermark::new(GROUP, 1, Vec::new());
+            let worker = Arc::new(spawn(
+                vec![Box::new(runner_b)],
+                &kernels_b,
+                &wm,
+                0,
+                &[DEVICE, HOST],
+            ));
+            let route = Route::new(vec![wm], vec![Arc::clone(&worker)], Vec::new()).unwrap();
+            let liveness = Liveness::new(Arc::new(|| {}));
+            let upstream = Upstream::serve_jobs(channel, Arc::new(route), liveness).unwrap();
+            let _ = closed_b.recv();
+            upstream.close();
+            worker.close_queue();
+            drop(worker);
+        });
+
+        let accepted = accept(&listener, 2, 33, LONG).unwrap();
+        let liveness = Liveness::new(Arc::new(|| {}));
+        let mut remotes = Vec::new();
+        for (rank, channel) in accepted {
+            remotes.push((
+                vec![GROUP],
+                Remote::spawn(rank, channel, Arc::clone(&liveness)).unwrap(),
+            ));
+        }
+
+        let group_wm = Watermark::new(GROUP, 2, Vec::new());
+        let route = Route::new(vec![group_wm], Vec::new(), remotes.clone()).unwrap();
+        let cold = Bucket::decode(8, true);
+
+        output_of(&route.submit(batch(1, "decode", 6)).unwrap());
+        assert_eq!(b_entered.recv_timeout(LONG).unwrap(), cold);
+        b_release.send(Ok(())).unwrap();
+        route.wait_cold_settled();
+
+        output_of(&route.submit(batch(2, "decode", 6)).unwrap());
+        let recorded = entries(&log);
+        assert!(
+            recorded
+                .iter()
+                .any(|e| e == "peer-a: execute 2 at generation 1 (graph)")
+                && recorded
+                    .iter()
+                    .any(|e| e == "peer-b: execute 2 at generation 1 (graph)"),
+            "asymmetric cold peer must trigger coordination via ColdAdmitted and activate graph: \
+             {recorded:?}"
+        );
+
+        drop(route);
+        for (_, remote) in remotes {
+            remote.close();
+        }
+        let _ = close_a.send(());
+        let _ = close_b.send(());
+        peer_a.join().unwrap();
+        peer_b.join().unwrap();
+    }
+}
+
 mod group;

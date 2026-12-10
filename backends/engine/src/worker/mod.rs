@@ -525,6 +525,15 @@ pub(crate) enum Job {
     /// Install what the capture thread stashed for one bucket of the generation of this number
     /// (a no-op when already popped and installed on demand or when the generation was cancelled).
     Captured { generation: u64, key: Key },
+    /// Install (when `install == true`) or discard (when `install == false`) an asynchronously
+    /// captured, pre-instantiated cold bucket graph for `generation`. Ordered across all ranks of
+    /// a multi-rank group through `Route` so every rank activates the graph at the same batch
+    /// boundary.
+    InstallCold {
+        generation: u64,
+        key: Key,
+        install: bool,
+    },
     /// Switch these buckets to the prepared generation of this number ahead of the others.
     SwitchBuckets(u64, Vec<Key>),
     /// Switch every runner to the prepared generation of this number whole, which then serves
@@ -589,6 +598,7 @@ impl Job {
             Self::Capture { .. } => c"hlse.worker.capture",
             Self::Prepare(..) => c"hlse.worker.prepare",
             Self::Captured { .. } => c"hlse.worker.captured",
+            Self::InstallCold { .. } => c"hlse.worker.install_cold",
             Self::SwitchBuckets(..) => c"hlse.worker.switch_buckets",
             Self::Switch(_) => c"hlse.worker.switch",
             Self::Commit(_) => c"hlse.worker.commit",
@@ -641,6 +651,17 @@ impl std::fmt::Display for Job {
                 formatter,
                 "installing bucket {} of runner {} for generation {generation}",
                 key.1, key.0
+            ),
+            Self::InstallCold {
+                generation,
+                key,
+                install,
+            } => write!(
+                formatter,
+                "{} cold bucket {} of runner {} for generation {generation}",
+                if *install { "installing" } else { "discarding" },
+                key.1,
+                key.0,
             ),
             Self::SwitchBuckets(number, keys) => write!(
                 formatter,
@@ -1250,6 +1271,41 @@ impl Worker {
     /// foreground hot-set count that gates `Prepared` and initial switch.
     pub(crate) fn foreground(&self, number: u64) -> Option<(Vec<Key>, usize)> {
         self.readiness.foreground(number)
+    }
+
+    /// Switches whether asynchronously captured cold graphs stay stashed in `Readiness` for
+    /// cross-node `Route::install_cold` coordination (`true`) or deliver directly to this worker's
+    /// queue (`false`).
+    pub(crate) fn set_staged_cold_install(&self, staged: bool) {
+        self.readiness.set_staged_cold_install(staged);
+    }
+
+    /// Registers or clears the multi-rank `Route` trigger invoked whenever a fresh cold capture is
+    /// admitted on this worker.
+    pub(crate) fn set_cold_notifier(&self, notify: Option<capture::ColdNotify>) {
+        self.readiness.set_cold_notifier(notify);
+    }
+
+    /// Returns a submission settling once cold bucket `key` for `generation` is captured,
+    /// instantiated, and stashed/ready in `Readiness` (or failing/cancelling if background capture
+    /// failed or was cancelled).
+    pub(crate) fn wait_cold_ready(&self, generation: u64, key: Key) -> Submission {
+        self.readiness.wait_cold_ready(generation, &key)
+    }
+
+    /// Submits an ordered job installing (when `install == true`) or discarding (when
+    /// `install == false`) a stashed cold graph for `(generation, key)` between adjacent batches.
+    pub(crate) fn install_cold(
+        &self,
+        generation: u64,
+        key: Key,
+        install: bool,
+    ) -> Result<Submission> {
+        self.queue.submit(Job::InstallCold {
+            generation,
+            key,
+            install,
+        })
     }
 
     /// Submits the switch of `keys`, buckets whose result is installed for the prepared

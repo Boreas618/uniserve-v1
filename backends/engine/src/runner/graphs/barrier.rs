@@ -36,9 +36,12 @@ const GATHERING: u8 = 0;
 const RELEASED: u8 = 1;
 const ABORTED: u8 = 2;
 
-/// Gate acquisition mode for a barrier epoch.
+const MODE_GRAPH: u8 = 0;
+const MODE_EAGER: u8 = 1;
+
+/// Execution mode agreed across all local collective ranks for one step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EpochKind {
+pub(crate) enum StepExecution {
     /// Captured graph replay (`cuGraphLaunch`): acquires `GATE (Side A)` only so background stream
     /// capture (`CAPTURE_PLAN_GATE Side A`) can proceed concurrently.
     GraphLaunch,
@@ -49,26 +52,50 @@ enum EpochKind {
     Eager,
 }
 
+impl StepExecution {
+    const fn to_u8(self) -> u8 {
+        match self {
+            Self::GraphLaunch => MODE_GRAPH,
+            Self::Eager => MODE_EAGER,
+        }
+    }
+
+    const fn from_u8(raw: u8) -> Self {
+        match raw {
+            MODE_GRAPH => Self::GraphLaunch,
+            _ => Self::Eager,
+        }
+    }
+}
+
 /// Per-step rendezvous state shared by the local ranks of one TP group.
 struct Epoch {
     step: u64,
-    kind: EpochKind,
+    /// When `true` (`enter` / `enter_eager`), ranks must supply identical modes or the step aborts.
+    /// When `false` (`enter_consensus`), any rank voting [`StepExecution::Eager`] resolves the
+    /// entire local group to [`StepExecution::Eager`] so cold-bucket background installs never
+    /// split modes across sibling ranks.
+    strict: bool,
+    /// Accumulated step mode (`MODE_GRAPH` or `MODE_EAGER`); updated only under
+    /// [`LaunchBarrier::state`] while `status == GATHERING` and immutable once all parties arrive.
+    kind: AtomicU8,
     arrived: AtomicU32,
     /// Lifecycle state: [`GATHERING`] -> [`RELEASED`] (collective gate acquired) or [`ABORTED`].
     status: AtomicU8,
     /// Ranks that have not yet finished launching after [`RELEASED`]; the drop that brings this
     /// to zero releases the group's `driver_gate` token(s).
     remaining: AtomicU32,
-    /// Exact group gate tokens held for [`EpochKind::Eager`] from `RELEASED` until `remaining`
+    /// Exact group gate tokens held for [`StepExecution::Eager`] from `RELEASED` until `remaining`
     /// reaches zero.
     eager_token: Mutex<Option<platform::driver_gate::CollectiveEagerToken>>,
 }
 
 impl Epoch {
-    fn new(step: u64, kind: EpochKind, parties: u32) -> Self {
+    fn new(step: u64, kind: StepExecution, strict: bool, parties: u32) -> Self {
         Self {
             step,
-            kind,
+            strict,
+            kind: AtomicU8::new(kind.to_u8()),
             arrived: AtomicU32::new(0),
             status: AtomicU8::new(GATHERING),
             remaining: AtomicU32::new(parties),
@@ -79,12 +106,17 @@ impl Epoch {
     fn aborted(step: u64) -> Self {
         Self {
             step,
-            kind: EpochKind::GraphLaunch,
+            strict: true,
+            kind: AtomicU8::new(MODE_GRAPH),
             arrived: AtomicU32::new(0),
             status: AtomicU8::new(ABORTED),
             remaining: AtomicU32::new(0),
             eager_token: Mutex::new(None),
         }
+    }
+
+    fn resolved_kind(&self) -> StepExecution {
+        StepExecution::from_u8(self.kind.load(Ordering::Acquire))
     }
 
     fn is_reclaimable(&self) -> bool {
@@ -122,9 +154,9 @@ impl Drop for LaunchPermit {
         if let Some(epoch) = self.epoch.take()
             && epoch.remaining.fetch_sub(1, Ordering::AcqRel) == 1
         {
-            match epoch.kind {
-                EpochKind::GraphLaunch => platform::driver_gate::exit_collective_submit(),
-                EpochKind::Eager => {
+            match epoch.resolved_kind() {
+                StepExecution::GraphLaunch => platform::driver_gate::exit_collective_submit(),
+                StepExecution::Eager => {
                     if let Some(token) = lock(&epoch.eager_token).take() {
                         platform::driver_gate::exit_collective_eager_group(token);
                     }
@@ -172,7 +204,8 @@ impl LaunchBarrier {
                 epoch: None,
             });
         }
-        self.enter_kind(step, EpochKind::GraphLaunch)
+        self.enter_impl(step, StepExecution::GraphLaunch, true)
+            .map(|(permit, _)| permit)
     }
 
     /// Rendezvous all `parties` local ranks on `step` and acquire
@@ -196,36 +229,82 @@ impl LaunchBarrier {
                 epoch: None,
             });
         }
-        self.enter_kind(step, EpochKind::Eager)
+        self.enter_impl(step, StepExecution::Eager, true)
+            .map(|(permit, _)| permit)
     }
 
-    fn enter_kind(&self, step: u64, kind: EpochKind) -> Result<LaunchPermit> {
-        let epoch = {
+    /// Rendezvous all `parties` local ranks on `step` with deterministic mode consensus: every
+    /// rank reports whether it can replay an installed, already-instantiated CUDA graph
+    /// ([`StepExecution::GraphLaunch`]) or must execute eagerly ([`StepExecution::Eager`]). If
+    /// every rank reports [`StepExecution::GraphLaunch`], all ranks enter `GATE (Side A)` and
+    /// replay together; if any rank reports [`StepExecution::Eager`], all ranks acquire
+    /// `CAPTURE_PLAN_GATE (Side B) -> GATE (Side A)` with [`CollectiveEagerParticipant`] and
+    /// execute eagerly together without splitting modes across sibling ranks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::State`] if a peer aborted `step` or closed the barrier, or
+    /// [`Error::Invariant`] if more than `parties` callers enter the same step.
+    pub(crate) fn enter_consensus(
+        &self,
+        step: u64,
+        requested: StepExecution,
+    ) -> Result<(LaunchPermit, StepExecution)> {
+        if self.parties <= 1 {
+            let solo_eager = (requested == StepExecution::Eager)
+                .then(platform::driver_gate::enter_collective_eager_scope);
+            return Ok((
+                LaunchPermit {
+                    participant: None,
+                    solo_eager,
+                    epoch: None,
+                },
+                requested,
+            ));
+        }
+        self.enter_impl(step, requested, false)
+    }
+
+    fn enter_impl(
+        &self,
+        step: u64,
+        requested: StepExecution,
+        strict: bool,
+    ) -> Result<(LaunchPermit, StepExecution)> {
+        // Hold `self.state` across lookup, mode vote accumulation, and arrival count so every
+        // rank's vote is guaranteed visible before the last arriving rank reads `resolved_kind()`.
+        // `self.state` is strictly released before entering `driver_gate`.
+        let (epoch, resolved_for_last) = {
             let mut state = lock(&self.state);
             if state.closed {
                 return Err(Error::State(
                     "collective launch barrier closed by a peer worker",
                 ));
             }
-            if let Some(existing) = state.epochs.iter().find(|epoch| epoch.step == step) {
+            let epoch = if let Some(existing) = state.epochs.iter().find(|epoch| epoch.step == step)
+            {
                 if existing.status.load(Ordering::Acquire) == ABORTED {
                     return Err(Error::State(
                         "a peer rank failed before entering the collective launch barrier",
                     ));
                 }
-                if existing.kind != kind {
-                    let _ = existing.status.compare_exchange(
-                        GATHERING,
-                        ABORTED,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
-                    self.wake.notify_all();
-                    return Err(Error::Invariant(format!(
-                        "collective launch barrier for step {step} received mixed modes \
-                         ({:?} vs {kind:?})",
-                        existing.kind
-                    )));
+                if strict || existing.strict {
+                    let existing_kind = existing.resolved_kind();
+                    if existing_kind != requested {
+                        let _ = existing.status.compare_exchange(
+                            GATHERING,
+                            ABORTED,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        );
+                        self.wake.notify_all();
+                        return Err(Error::Invariant(format!(
+                            "collective launch barrier for step {step} received mixed modes \
+                             ({existing_kind:?} vs {requested:?})"
+                        )));
+                    }
+                } else if requested == StepExecution::Eager {
+                    existing.kind.store(MODE_EAGER, Ordering::Release);
                 }
                 Arc::clone(existing)
             } else {
@@ -238,27 +317,23 @@ impl LaunchBarrier {
                 {
                     state.epochs.pop_front();
                 }
-                let created = Arc::new(Epoch::new(step, kind, self.parties));
+                let created = Arc::new(Epoch::new(step, requested, strict, self.parties));
                 state.epochs.push_back(Arc::clone(&created));
                 created
+            };
+
+            let order = epoch.arrived.fetch_add(1, Ordering::AcqRel) + 1;
+            if order > self.parties {
+                return Err(Error::Invariant(format!(
+                    "collective launch barrier for step {step} received arrival {order} > {}",
+                    self.parties
+                )));
             }
+            let resolved_for_last = (order == self.parties).then(|| epoch.resolved_kind());
+            (epoch, resolved_for_last)
         };
 
-        if epoch.status.load(Ordering::Acquire) == ABORTED {
-            return Err(Error::State(
-                "a peer rank failed before entering the collective launch barrier",
-            ));
-        }
-
-        let order = epoch.arrived.fetch_add(1, Ordering::AcqRel) + 1;
-        if order > self.parties {
-            return Err(Error::Invariant(format!(
-                "collective launch barrier for step {step} received arrival {order} > {}",
-                self.parties
-            )));
-        }
-
-        if order == self.parties {
+        if let Some(resolved) = resolved_for_last {
             if epoch.status.load(Ordering::SeqCst) == ABORTED {
                 return Err(Error::State(
                     "a peer rank failed before entering the collective launch barrier",
@@ -268,12 +343,12 @@ impl LaunchBarrier {
             // All local ranks have arrived. Enter the process-wide gate(s) in strict acyclic
             // order outside `self.state` so no driver-syncing CUDA call (or capture for eager)
             // can overlap the collective launch.
-            let acquired_eager = match kind {
-                EpochKind::GraphLaunch => {
+            let acquired_eager = match resolved {
+                StepExecution::GraphLaunch => {
                     platform::driver_gate::enter_collective_submit();
                     None
                 }
-                EpochKind::Eager => Some(platform::driver_gate::enter_collective_eager_group()),
+                StepExecution::Eager => Some(platform::driver_gate::enter_collective_eager_group()),
             };
 
             let _guard = lock(&self.state);
@@ -287,9 +362,9 @@ impl LaunchBarrier {
             {
                 let rolled_back = lock(&epoch.eager_token).take();
                 drop(_guard);
-                match kind {
-                    EpochKind::GraphLaunch => platform::driver_gate::exit_collective_submit(),
-                    EpochKind::Eager => {
+                match resolved {
+                    StepExecution::GraphLaunch => platform::driver_gate::exit_collective_submit(),
+                    StepExecution::Eager => {
                         if let Some(token) = rolled_back {
                             platform::driver_gate::exit_collective_eager_group(token);
                         }
@@ -305,11 +380,11 @@ impl LaunchBarrier {
                 solo_eager: None,
                 epoch: Some(epoch),
             };
-            if kind == EpochKind::Eager {
+            if resolved == StepExecution::Eager {
                 permit.participant =
                     Some(platform::driver_gate::enter_collective_eager_participant());
             }
-            return Ok(permit);
+            return Ok((permit, resolved));
         }
 
         // Park cleanly on the condition variable without holding `driver_gate`, so any active
@@ -318,17 +393,18 @@ impl LaunchBarrier {
         loop {
             match epoch.status.load(Ordering::SeqCst) {
                 RELEASED => {
+                    let resolved = epoch.resolved_kind();
                     drop(state);
                     let mut permit = LaunchPermit {
                         participant: None,
                         solo_eager: None,
                         epoch: Some(epoch),
                     };
-                    if kind == EpochKind::Eager {
+                    if resolved == StepExecution::Eager {
                         permit.participant =
                             Some(platform::driver_gate::enter_collective_eager_participant());
                     }
-                    return Ok(permit);
+                    return Ok((permit, resolved));
                 }
                 ABORTED => {
                     return Err(Error::State(
@@ -649,5 +725,184 @@ mod tests {
             !overlap.load(Ordering::Acquire),
             "eager collective overlapped capture or cuLibraryLoadData"
         );
+    }
+
+    #[test]
+    fn consensus_resolves_to_eager_when_any_rank_is_cold_and_graph_when_all_ready() {
+        use super::StepExecution;
+
+        // Solo barrier preserves direct mode selection and solo eager gate semantics.
+        let solo = LaunchBarrier::new(1);
+        {
+            let (_permit, mode) = solo
+                .enter_consensus(1, StepExecution::Eager)
+                .expect("solo eager consensus");
+            assert_eq!(mode, StepExecution::Eager);
+            assert!(platform::driver_gate::in_collective_eager());
+        }
+        assert!(!platform::driver_gate::in_collective_eager());
+        {
+            let (_permit, mode) = solo
+                .enter_consensus(2, StepExecution::GraphLaunch)
+                .expect("solo graph consensus");
+            assert_eq!(mode, StepExecution::GraphLaunch);
+            assert!(!platform::driver_gate::in_collective_eager());
+        }
+
+        // 4 local TP ranks with concurrent background stream capture and driver-syncing
+        // instantiation ops verify mode consensus across all-cold, mixed (3 ready + 1 cold), and
+        // all-ready steps with zero overlap against incompatible driver gates.
+        let barrier = Arc::new(LaunchBarrier::new(4));
+        let in_eager = Arc::new(AtomicUsize::new(0));
+        let in_graph = Arc::new(AtomicUsize::new(0));
+        let in_capture = Arc::new(AtomicUsize::new(0));
+        let in_driver_op = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let c_eager = Arc::clone(&in_eager);
+        let c_cap = Arc::clone(&in_capture);
+        let c_ov = Arc::clone(&overlap);
+        let c_done = Arc::clone(&done);
+        let capture_thread = std::thread::spawn(move || {
+            let mut ops = 0usize;
+            while !c_done.load(Ordering::Acquire) || ops < 10 {
+                let _cap = platform::driver_gate::enter_capture();
+                c_cap.fetch_add(1, Ordering::AcqRel);
+                if c_eager.load(Ordering::Acquire) > 0 {
+                    c_ov.store(true, Ordering::Release);
+                }
+                c_cap.fetch_sub(1, Ordering::AcqRel);
+                ops += 1;
+            }
+            ops
+        });
+
+        let d_eager = Arc::clone(&in_eager);
+        let d_graph = Arc::clone(&in_graph);
+        let d_op = Arc::clone(&in_driver_op);
+        let d_ov = Arc::clone(&overlap);
+        let d_done = Arc::clone(&done);
+        let driver_thread = std::thread::spawn(move || {
+            let mut ops = 0usize;
+            while !d_done.load(Ordering::Acquire) || ops < 10 {
+                let _op = platform::driver_gate::enter_driver_op("cuGraphInstantiateWithFlags");
+                d_op.fetch_add(1, Ordering::AcqRel);
+                if d_eager.load(Ordering::Acquire) > 0 || d_graph.load(Ordering::Acquire) > 0 {
+                    d_ov.store(true, Ordering::Release);
+                }
+                d_op.fetch_sub(1, Ordering::AcqRel);
+                ops += 1;
+            }
+            ops
+        });
+
+        let workers: Vec<_> = (0..4)
+            .map(|rank| {
+                let barrier = Arc::clone(&barrier);
+                let in_eager = Arc::clone(&in_eager);
+                let in_graph = Arc::clone(&in_graph);
+                let in_capture = Arc::clone(&in_capture);
+                let in_driver_op = Arc::clone(&in_driver_op);
+                let overlap = Arc::clone(&overlap);
+                std::thread::spawn(move || {
+                    for step in 0..45_u64 {
+                        let (requested, expected) = match step % 3 {
+                            0 => (StepExecution::Eager, StepExecution::Eager),
+                            1 => {
+                                // Ranks 0..=2 already installed the cold graph; rank 3 is still
+                                // capturing -> all 4 ranks must agree on `Eager`.
+                                let vote = if rank == 3 {
+                                    StepExecution::Eager
+                                } else {
+                                    StepExecution::GraphLaunch
+                                };
+                                (vote, StepExecution::Eager)
+                            }
+                            _ => (StepExecution::GraphLaunch, StepExecution::GraphLaunch),
+                        };
+                        let (permit, resolved) = barrier
+                            .enter_consensus(step, requested)
+                            .expect("consensus rendezvous succeeded");
+                        assert_eq!(resolved, expected, "rank {rank} step {step}");
+                        match resolved {
+                            StepExecution::Eager => {
+                                assert!(platform::driver_gate::in_collective_eager());
+                                in_eager.fetch_add(1, Ordering::AcqRel);
+                                let saw = platform::driver_gate::run_plan_gated(false, || {
+                                    in_capture.load(Ordering::Acquire)
+                                        + in_driver_op.load(Ordering::Acquire)
+                                });
+                                if saw > 0
+                                    || in_capture.load(Ordering::Acquire) > 0
+                                    || in_driver_op.load(Ordering::Acquire) > 0
+                                {
+                                    overlap.store(true, Ordering::Release);
+                                }
+                                in_eager.fetch_sub(1, Ordering::AcqRel);
+                            }
+                            StepExecution::GraphLaunch => {
+                                assert!(!platform::driver_gate::in_collective_eager());
+                                in_graph.fetch_add(1, Ordering::AcqRel);
+                                if in_driver_op.load(Ordering::Acquire) > 0 {
+                                    overlap.store(true, Ordering::Release);
+                                }
+                                in_graph.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
+                        drop(permit);
+                        assert!(!platform::driver_gate::in_collective_eager());
+                    }
+                })
+            })
+            .collect();
+
+        for w in workers {
+            w.join().expect("rank worker finished cleanly");
+        }
+        done.store(true, Ordering::Release);
+        assert!(capture_thread.join().expect("capture thread joined") >= 10);
+        assert!(driver_thread.join().expect("driver thread joined") >= 10);
+        assert!(
+            !overlap.load(Ordering::Acquire),
+            "consensus collective overlapped an excluded driver gate"
+        );
+
+        // Strict `enter` vs `enter_eager` must still abort on mixed modes without poisoning
+        // subsequent consensus steps.
+        let strict_barrier = Arc::new(LaunchBarrier::new(2));
+        let ready = Arc::new(Barrier::new(2));
+        let sb0 = Arc::clone(&strict_barrier);
+        let r0 = Arc::clone(&ready);
+        let t0 = std::thread::spawn(move || {
+            r0.wait();
+            sb0.enter(100).is_err()
+        });
+        let sb1 = Arc::clone(&strict_barrier);
+        let r1 = Arc::clone(&ready);
+        let t1 = std::thread::spawn(move || {
+            r1.wait();
+            sb1.enter_eager(100).is_err()
+        });
+        assert!(t0.join().unwrap(), "strict enter must reject mixed mode");
+        assert!(
+            t1.join().unwrap(),
+            "strict enter_eager must reject mixed mode"
+        );
+
+        let sb0 = Arc::clone(&strict_barrier);
+        let sb1 = Arc::clone(&strict_barrier);
+        let c0 = std::thread::spawn(move || {
+            let (_permit, mode) = sb0
+                .enter_consensus(101, StepExecution::GraphLaunch)
+                .unwrap();
+            mode
+        });
+        let c1 = std::thread::spawn(move || {
+            let (_permit, mode) = sb1.enter_consensus(101, StepExecution::Eager).unwrap();
+            mode
+        });
+        assert_eq!(c0.join().unwrap(), StepExecution::Eager);
+        assert_eq!(c1.join().unwrap(), StepExecution::Eager);
     }
 }
