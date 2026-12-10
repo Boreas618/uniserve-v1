@@ -27,13 +27,15 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use crossbeam_channel::Sender;
+use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
 use super::super::handoff::BlockRanges;
 
 /// A holder owner: the target's owner into which one of the predecessor's running owners'
-/// committed blocks are copied, until the request's continuation takes it at the switch.
+/// committed blocks are copied (or zero-copy pinned from seeded shared prefixes), until the
+/// request's continuation takes it at the switch.
 #[derive(Debug)]
 pub(in crate::scheduler) struct Holder {
     /// The holder's owner in this scheduler's session.
@@ -44,6 +46,14 @@ pub(in crate::scheduler) struct Holder {
     pub(in crate::scheduler) held: BlockRanges,
     /// The runs of the import under way, `(class, at, count)`; empty when none is.
     importing: Vec<(u8, u32, u32)>,
+    /// Number of in-flight zero-copy `Request::Pin` chunks for seeded prefix blocks.
+    pinning_pending: usize,
+}
+
+impl Holder {
+    fn is_busy(&self) -> bool {
+        !self.importing.is_empty() || self.pinning_pending > 0
+    }
 }
 
 /// What one round of a pre-copy listed and copied, for the update's stage table.
@@ -60,7 +70,8 @@ struct Round {
 enum PrecopyReply {
     /// Complete pre-copy rounds completed.
     Run(Sender<()>),
-    /// Demand-only probe returning exact `(region_number, deficit_bytes)` above current capacity.
+    /// Demand-only probe returning exact raw unseeded `(region_number, needed_bytes)` across all
+    /// listed predecessor owners (after deducting blocks already seeded in the target prefix cache).
     Demand(Sender<Vec<(u8, u64)>>),
 }
 
@@ -68,13 +79,21 @@ enum PrecopyReply {
 /// `Message::PrecopyDemand`).
 ///
 /// The pre-copy alternates between listing the predecessor's running owners (`Listing`) and
-/// waiting for the round's holder imports to land (`Importing`), replying once converged, when no
-/// runnable imports fit, on pool refusal, or on cancellation.
+/// waiting for the round's holder pins and imports to land (`Importing`), replying once converged,
+/// when no runnable pins/imports fit, on pool refusal, or on cancellation.
 pub(in crate::scheduler) struct Precopy {
     reply: PrecopyReply,
     began: Instant,
     round: usize,
     previous: Option<u64>,
+    /// Whether the immediately preceding round deliberately submitted only one owner (`seed_only`)
+    /// to warm session-scoped `imported_sources`, so Round 1 must not treat concurrent predecessor
+    /// growth on the uncopied owners as stagnation convergence.
+    seeded_round_zero: bool,
+    /// Whether any zero-copy `Request::Pin` in the immediately preceding round returned short or
+    /// was refused and evicted stale seeded positions, granting the next round one clean
+    /// `Request::Import` fallback pass without tripping stagnation.
+    fallback_pin_evicted: bool,
     total: u64,
     phase: Phase,
 }
@@ -98,15 +117,17 @@ impl Scheduler {
             began: now,
             round: 0,
             previous: None,
+            seeded_round_zero: false,
+            fallback_pin_evicted: false,
             total: 0,
             phase: Phase::Listing,
         });
     }
 
     /// Queries `Completion::Owners` without submitting imports and replies with exact per-region
-    /// KV byte deficits (`(region_number, deficit_bytes)`) above current allocator capacity so
-    /// `precopy_beside` can grow unshared target arenas (triggering predecessor unpinned reclaim)
-    /// before pre-copy begins.
+    /// raw unseeded KV byte demand (`(region_number, needed_bytes)`) after deducting blocks already
+    /// seeded into this target's prefix cache so `precopy_beside` can partition demand across
+    /// sibling target schedulers and grow unshared target arenas before pre-copy begins.
     pub(in crate::scheduler) fn start_precopy_demand(&mut self, reply: Sender<Vec<(u8, u64)>>) {
         self.begin_precopy(PrecopyReply::Demand(reply));
     }
@@ -120,14 +141,14 @@ impl Scheduler {
         self.begin_precopy(PrecopyReply::Run(reply));
     }
 
-    /// Detaches any pre-copy holder whose round import is still in flight so an aborted pre-copy
-    /// leaks neither temporary owners nor `groups[home].held` slots.
+    /// Detaches any pre-copy holder whose round pin or import is still in flight so an aborted
+    /// pre-copy leaks neither temporary owners nor `groups[home].held` slots.
     fn release_importing_holders(&mut self) {
         let in_flight: Vec<(u32, u64)> = self
             .handoff
             .holders
             .iter()
-            .filter(|(_, holder)| !holder.importing.is_empty())
+            .filter(|(_, holder)| holder.is_busy())
             .map(|(&lender, _)| lender)
             .collect();
         for lender in in_flight {
@@ -192,21 +213,84 @@ impl Scheduler {
         missing
     }
 
-    /// Submits one import per listed owner of the runs its holder lacks, attaching a holder for
-    /// an owner that has none on the group with the most free slots, skipping any owner whose
-    /// runs do not fit in the target arena's remaining free bytes so pre-copy never triggers
-    /// doomed `Shortage` round-trips when `rw` is still small before the switch.
-    fn import_missing(&mut self, missing: Missing) {
+    /// Splits `runs` for predecessor `lender` on target `home` into:
+    /// - `pin_runs`: maximal contiguous runs `(class, at, keys)` already resident in this target's
+    ///   prefix cache from cross-layout `prefix_seed` (mounted via zero-copy `Request::Pin`, 0 HBM
+    ///   allocation, 0 DMA copy);
+    /// - `import_runs`: maximal contiguous runs `(class, at, count)` not yet seeded (imported via
+    ///   `Request::Import`).
+    fn split_seeded_and_unseeded(
+        &self,
+        home: usize,
+        lender: (u32, u64),
+        runs: &[ImportRun],
+    ) -> (Vec<PinRun>, Vec<ImportRun>) {
+        if !self.has_seeded_owners() {
+            return (Vec::new(), runs.to_vec());
+        }
+        let mut pin_runs: Vec<PinRun> = Vec::new();
+        let mut import_runs: Vec<ImportRun> = Vec::new();
+        for &(class, at, count) in runs {
+            let mut cur_pin: Option<(u32, Vec<Key>)> = None;
+            let mut cur_imp: Option<(u32, u32)> = None;
+            for offset in 0..count {
+                let pos = at.saturating_add(offset);
+                if let Some(key) = self.seeded_key_for(home, lender, class, pos) {
+                    if let Some((imp_at, imp_count)) = cur_imp.take() {
+                        import_runs.push((class, imp_at, imp_count));
+                    }
+                    match &mut cur_pin {
+                        Some((_, keys)) => keys.push(key),
+                        None => cur_pin = Some((pos, vec![key])),
+                    }
+                } else {
+                    if let Some((pin_at, keys)) = cur_pin.take() {
+                        pin_runs.push((class, pin_at, keys));
+                    }
+                    match &mut cur_imp {
+                        Some((_, imp_count)) => *imp_count = imp_count.saturating_add(1),
+                        None => cur_imp = Some((pos, 1)),
+                    }
+                }
+            }
+            if let Some((pin_at, keys)) = cur_pin {
+                pin_runs.push((class, pin_at, keys));
+            }
+            if let Some((imp_at, imp_count)) = cur_imp {
+                import_runs.push((class, imp_at, imp_count));
+            }
+        }
+        (pin_runs, import_runs)
+    }
+
+    /// Submits zero-copy `Request::Pin` for seeded shared prefix blocks and `Request::Import` for
+    /// unseeded unique tail blocks per listed owner, attaching a holder on the group with the most
+    /// free slots and skipping any owner's `Import` whose unseeded runs do not fit in remaining
+    /// free arena bytes.
+    ///
+    /// Returns `true` iff this round intentionally stopped after 1 owner (`seed_only`) to populate
+    /// `imported_sources` on unseeded cross-layout pre-copy.
+    fn import_missing(&mut self, missing: Missing) -> bool {
         let Some(&transport) = self.handoff.transports.first() else {
             tracing::warn!("the Storage Server states no transport: nothing is pre-copied");
-            return;
+            return false;
         };
         let mut reserved: HashMap<u32, u64> = HashMap::new();
-        // Seed Round 0 with a single holder when multiple predecessor owners are listed so the
-        // pool populates session-scoped `imported_sources` on its completion before Round 1
-        // submits the remaining holders for zero-copy shared-prefix deduplication.
-        let seed_only = self.handoff.holders.is_empty() && missing.len() > 1;
-        for ((session, lent), runs) in missing {
+        // When `prefix_seed` has NOT already seeded shared prefixes, seed Round 0 with a single
+        // holder when multiple predecessor owners are listed so the pool populates session-scoped
+        // `imported_sources` before Round 1 submits the remaining holders.
+        let seed_only =
+            self.handoff.holders.is_empty() && missing.len() > 1 && !self.has_seeded_owners();
+        let mut ordered: Vec<MissingOwner> = missing.into_iter().collect();
+        if ordered.len() > 1 {
+            // Partition starting offsets across sibling multi-DP schedulers sharing `Owners` using
+            // the low-discrepancy bit-reversal (van der Corput) sequence so replicas at indices
+            // `0, 1, 2, 3, ...` start at `0, 1/2, 1/4, 3/4, ...` without knowing sibling count.
+            let offset = rotation_offset(self.policy.index as usize, ordered.len());
+            ordered.rotate_left(offset);
+        }
+        let mut used_seed_only = false;
+        for ((session, lent), runs) in ordered {
             let home = match self.handoff.holders.get(&(session, lent)) {
                 Some(holder) => holder.home,
                 None => match self.holder_home() {
@@ -214,28 +298,39 @@ impl Scheduler {
                     None => continue,
                 },
             };
-            let mut needs: HashMap<u32, u64> = HashMap::new();
-            if let Some(group) = self.groups.get(home) {
-                for &(class, _, count) in &runs {
-                    if let Some(&region) = group.regions(class).first() {
-                        let arena = self.arena(region);
-                        let bytes = u64::from(count).saturating_mul(self.class_block_bytes(class));
-                        if bytes > 0 {
-                            *needs.entry(arena).or_insert(0) += bytes;
+            let (pin_runs, mut import_runs) =
+                self.split_seeded_and_unseeded(home, (session, lent), &runs);
+
+            if !import_runs.is_empty() {
+                let mut needs: HashMap<u32, u64> = HashMap::new();
+                if let Some(group) = self.groups.get(home) {
+                    for &(class, _, count) in &import_runs {
+                        if let Some(&region) = group.regions(class).first() {
+                            let arena = self.arena(region);
+                            let bytes =
+                                u64::from(count).saturating_mul(self.class_block_bytes(class));
+                            if bytes > 0 {
+                                *needs.entry(arena).or_insert(0) += bytes;
+                            }
                         }
                     }
                 }
+                let fits = needs.iter().all(|(&arena, &need)| {
+                    let (held, capacity) = self.allocator.usage(arena);
+                    let in_round = reserved.get(&arena).copied().unwrap_or(0);
+                    need <= capacity.saturating_sub(held).saturating_sub(in_round)
+                });
+                if fits {
+                    for (arena, bytes) in needs {
+                        *reserved.entry(arena).or_insert(0) += bytes;
+                    }
+                } else {
+                    import_runs.clear();
+                }
             }
-            let fits = needs.iter().all(|(&arena, &need)| {
-                let (held, capacity) = self.allocator.usage(arena);
-                let in_round = reserved.get(&arena).copied().unwrap_or(0);
-                need <= capacity.saturating_sub(held).saturating_sub(in_round)
-            });
-            if !fits {
+
+            if pin_runs.is_empty() && import_runs.is_empty() {
                 continue;
-            }
-            for (arena, bytes) in needs {
-                *reserved.entry(arena).or_insert(0) += bytes;
             }
             if !self.handoff.holders.contains_key(&(session, lent)) {
                 let owner = self.alloc_owner();
@@ -249,30 +344,53 @@ impl Scheduler {
                         home,
                         held: BlockRanges::default(),
                         importing: Vec::new(),
+                        pinning_pending: 0,
                     },
                 );
             }
-            let Some(holder) = self.handoff.holders.get_mut(&(session, lent)) else {
+            let Some(owner) = self.handoff.holders.get(&(session, lent)).map(|h| h.owner) else {
                 continue;
             };
-            holder.importing.clone_from(&runs);
-            let owner = holder.owner;
-            self.pair.submit(runtime::Request::Import {
-                owner,
-                tables: runs,
-                lender: runtime::Lender {
-                    endpoint: None,
-                    session,
-                    owner: OwnerId(lent),
-                },
-                push: false,
-                transport,
-                trace: 0,
-            });
+            let mut pin_chunks = 0usize;
+            for (class, at, keys) in pin_runs {
+                let pin_chunk = self.pair.max_pin_keys(class);
+                for (chunk_idx, chunk) in keys.chunks(pin_chunk).enumerate() {
+                    let chunk_at = at.saturating_add((chunk_idx * pin_chunk) as u32);
+                    self.pair.submit(runtime::Request::Pin {
+                        owner,
+                        class,
+                        at: chunk_at,
+                        keys: chunk.to_vec(),
+                    });
+                    pin_chunks += 1;
+                }
+            }
+            if let Some(holder) = self.handoff.holders.get_mut(&(session, lent)) {
+                holder.pinning_pending += pin_chunks;
+                if !import_runs.is_empty() {
+                    holder.importing.clone_from(&import_runs);
+                }
+            }
+            if !import_runs.is_empty() {
+                self.pair.submit(runtime::Request::Import {
+                    owner,
+                    tables: import_runs,
+                    lender: runtime::Lender {
+                        endpoint: None,
+                        session,
+                        owner: OwnerId(lent),
+                    },
+                    push: false,
+                    transport,
+                    trace: 0,
+                });
+            }
             if seed_only {
+                used_seed_only = true;
                 break;
             }
         }
+        used_seed_only
     }
 
     /// The bytes every holder holds, in this session's representation.
@@ -356,12 +474,16 @@ impl Scheduler {
 
         let missing = self.missing(&runs);
         if let PrecopyReply::Demand(tx) = precopy.reply {
-            // Sum exact needed bytes per primary device region across all listed predecessor
-            // owners, then subtract currently available capacity in each region's arena.
+            // Sum exact raw UNSEEDED bytes per primary device region across all listed predecessor
+            // owners (deducting every shared prefix block already seeded into this target's prefix
+            // cache). `epoch::ready_promotion` partitions this session-wide raw total across
+            // sibling target schedulers and subtracts available capacity so multi-DP replicas do
+            // not 4x over-grow.
             let mut needed_by_region: BTreeMap<u8, u64> = BTreeMap::new();
             if let Some(group) = self.groups.first() {
-                for runs in missing.values() {
-                    for &(class, _, count) in runs {
+                for (&lender, runs) in &missing {
+                    let (_, unseeded) = self.split_seeded_and_unseeded(0, lender, runs);
+                    for (class, _, count) in unseeded {
                         if let Some(&region) = group.regions(class).first() {
                             let bytes =
                                 u64::from(count).saturating_mul(self.class_block_bytes(class));
@@ -372,22 +494,19 @@ impl Scheduler {
                     }
                 }
             }
-            let deficits: Vec<(u8, u64)> = needed_by_region
+            let needed: Vec<(u8, u64)> = needed_by_region
                 .into_iter()
-                .filter_map(|(region, needed)| {
-                    let (held, capacity) = self.allocator.usage(self.arena(region));
-                    let free = capacity.saturating_sub(held);
-                    let deficit = needed.saturating_sub(free);
+                .filter_map(|(region, bytes)| {
                     let region_num = self
                         .arenas
                         .region_numbers
                         .get(usize::from(region))
                         .copied()
                         .unwrap_or(region);
-                    (deficit > 0).then_some((region_num, deficit))
+                    (bytes > 0).then_some((region_num, bytes))
                 })
                 .collect();
-            let _ = tx.send(deficits);
+            let _ = tx.send(needed);
             return;
         }
         let now = self.clock.now();
@@ -399,13 +518,19 @@ impl Scheduler {
                 stated.residue_bytes += u64::from(count) * self.class_block_bytes(class);
             }
         }
-        // The residue no longer shrinks: the predecessor commits as fast as the copies run,
-        // and the switch's imports move what is left.
-        let converged = stated.residue_blocks == 0
-            || precopy
+        // The residue no longer shrinks: the predecessor commits as fast as the copies run, and
+        // the switch's imports move what is left. Skip stagnation detection immediately after a
+        // deliberate 1-owner `seed_only` Round 0 (so concurrent growth on uncopied owners does not
+        // abort Round 1) or immediately after a stale zero-copy `Pin` fell back to `Import`.
+        let skip_stagnation = precopy.seeded_round_zero || precopy.fallback_pin_evicted;
+        precopy.fallback_pin_evicted = false;
+        let stagnated = !skip_stagnation
+            && precopy
                 .previous
                 .is_some_and(|previous| stated.residue_blocks >= previous);
+        let converged = stated.residue_blocks == 0 || stagnated;
         if converged {
+            self.clear_seeded_owners();
             tracing::info!(
                 round = precopy.round,
                 residue_blocks = stated.residue_blocks,
@@ -421,16 +546,17 @@ impl Scheduler {
         }
         precopy.previous = Some(stated.residue_blocks);
 
-        // What the round copied is what its holders hold after its imports were answered more
+        // What the round copied is what its holders hold after its pins/imports were answered more
         // than before: an import the pool answers without its pages copies nothing.
         let before = self.held_bytes();
-        self.import_missing(missing);
+        precopy.seeded_round_zero = self.import_missing(missing);
         if self
             .handoff
             .holders
             .values()
-            .all(|holder| holder.importing.is_empty())
+            .all(|holder| !holder.is_busy())
         {
+            self.clear_seeded_owners();
             tracing::info!(
                 round = precopy.round,
                 residue_blocks = stated.residue_blocks,
@@ -448,17 +574,75 @@ impl Scheduler {
         self.handoff.precopy = Some(precopy);
     }
 
-    /// Whether `owner` is a holder whose import is under way.
+    /// Whether `owner` is a holder whose import or zero-copy pin is under way.
     pub(super) fn holder_importing(&self, owner: OwnerId) -> bool {
         self.handoff
             .holders
             .values()
-            .any(|holder| holder.owner == owner && !holder.importing.is_empty())
+            .any(|holder| holder.owner == owner && holder.is_busy())
+    }
+
+    /// Intercepts `Completion::Pinned` (or refusal) for a pre-copy holder's zero-copy seeded
+    /// prefix pins before `Scheduler::responded`. Any unpinned tail is removed from the passive
+    /// seeded-owner index so the next round imports it cleanly via `Request::Import`. Returns
+    /// `true` if consumed.
+    pub(in crate::scheduler) fn handle_holder_pin_completion(
+        &mut self,
+        request: Option<&runtime::Request>,
+        completion: &Completion,
+    ) -> bool {
+        let Some(runtime::Request::Pin {
+            owner,
+            class,
+            at,
+            keys,
+        }) = request
+        else {
+            return false;
+        };
+        let requested = u32::try_from(keys.len()).unwrap_or(0);
+        let matched = self
+            .handoff
+            .holders
+            .iter_mut()
+            .find(|(_, holder)| holder.owner == *owner && holder.pinning_pending > 0);
+        let Some((&lender, holder)) = matched else {
+            return false;
+        };
+        holder.pinning_pending -= 1;
+        let home = holder.home;
+        let pinned = if let Completion::Pinned { blocks, .. } = completion {
+            let count = u32::try_from(blocks.len()).unwrap_or(0).min(requested);
+            if count > 0 {
+                holder.held.insert_range(*class, *at, count);
+            }
+            count
+        } else {
+            tracing::info!(
+                owner = owner.0,
+                class,
+                at,
+                ?completion,
+                "a pre-copy zero-copy prefix pin was not answered with pages: remaining blocks will import"
+            );
+            0
+        };
+        if pinned < requested {
+            let missing_start = at.saturating_add(pinned);
+            let missing_count = requested - pinned;
+            if self.evict_seeded_positions(home, lender, *class, missing_start, missing_count)
+                && let Some(precopy) = self.handoff.precopy.as_mut()
+            {
+                precopy.fallback_pin_evicted = true;
+            }
+        }
+        self.advance_precopy_round_if_done();
+        true
     }
 
     /// The pool's answer to a holder's import: `Imported` adds the imported positions to what the
-    /// holder holds; any other answer leaves them to the switch. Once every import of the active
-    /// pre-copy round is answered, starts the next listing round to check convergence.
+    /// holder holds; any other answer leaves them to the switch. Once every pin and import of the
+    /// active pre-copy round is answered, starts the next listing round to check convergence.
     pub(super) fn holder_imported(&mut self, owner: OwnerId, completion: &Completion) {
         let Some(holder) = self
             .handoff
@@ -480,7 +664,12 @@ impl Scheduler {
                 "a pre-copy import was not answered with its pages: they move at the switch"
             );
         }
+        self.advance_precopy_round_if_done();
+    }
 
+    /// Advances an active pre-copy round to the next `Request::Owners` listing once every holder
+    /// finishes both its zero-copy pins and its unseeded imports.
+    fn advance_precopy_round_if_done(&mut self) {
         let round_done = matches!(
             self.handoff.precopy.as_ref().map(|precopy| &precopy.phase),
             Some(Phase::Importing { .. })
@@ -488,7 +677,7 @@ impl Scheduler {
             .handoff
             .holders
             .values()
-            .all(|holder| holder.importing.is_empty());
+            .all(|holder| !holder.is_busy());
         if !round_done {
             return;
         }
@@ -563,13 +752,51 @@ pub(super) fn lacking(
     }
 }
 
+/// Low-discrepancy bit-reversal (van der Corput) starting offset in `[0, len)` for scheduler
+/// `index`, spreading multi-DP replicas evenly (`0, 1/2, 1/4, 3/4, ...`) without knowing `N`.
+fn rotation_offset(index: usize, len: usize) -> usize {
+    if index == 0 || len <= 1 {
+        return 0;
+    }
+    let bits = usize::BITS - index.leading_zeros();
+    let rev = index.reverse_bits() >> (usize::BITS - bits);
+    let denom = 1_usize << bits;
+    (len.saturating_mul(rev)) / denom
+}
+
 /// A run of a running owner's committed positions the pool lists (`Completion::Owners`):
 /// `(session, owner, class, at, count)`.
 type OwnerRun = (u32, OwnerId, u8, u32, u32);
 
+/// A contiguous run of seeded prefix blocks mounted via zero-copy `Request::Pin`:
+/// `(class, at, keys)`.
+type PinRun = (u8, u32, Vec<Key>);
+
+/// A contiguous run of unseeded blocks copied via `Request::Import`: `(class, at, count)`.
+type ImportRun = (u8, u32, u32);
+
+/// One predecessor owner's missing block runs: `((session, owner), runs)`.
+type MissingOwner = ((u32, u64), Vec<ImportRun>);
+
 /// The runs `(class, at, count)` each running owner's holder lacks, by the owner's
 /// `(session, owner)`.
-type Missing = BTreeMap<(u32, u64), Vec<(u8, u32, u32)>>;
+type Missing = BTreeMap<(u32, u64), Vec<ImportRun>>;
 
 /// The holders of a scheduler, by the `(session, owner)` of the predecessor's owner each copies.
 pub(in crate::scheduler) type Holders = HashMap<(u32, u64), Holder>;
+
+#[cfg(test)]
+mod tests {
+    use super::rotation_offset;
+
+    #[test]
+    fn rotation_offset_spreads_multi_dp_schedulers_across_low_discrepancy_quarters() {
+        // PD S7 shape: 4 DP target schedulers over 68 predecessor owners -> 0, 34, 17, 51.
+        assert_eq!(rotation_offset(0, 68), 0);
+        assert_eq!(rotation_offset(1, 68), 34);
+        assert_eq!(rotation_offset(2, 68), 17);
+        assert_eq!(rotation_offset(3, 68), 51);
+        assert_eq!(rotation_offset(0, 0), 0);
+        assert_eq!(rotation_offset(3, 1), 0);
+    }
+}

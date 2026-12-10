@@ -271,25 +271,10 @@ impl Thread {
 
         if let Some(device) = self.device
             && let Some(hub) = crate::process::control::host::current_turnstile_hub()
-            && let Some(scope) = crate::process::control::host::current_epoch_worker_scope()
             && let Ok(uuid) = device.uuid()
         {
-            use crate::process::sanitizer::turnstile::{GroupKey, WorkerMode, WorkerTurnstile};
-            let mode = match (scope.all_local_groups, scope.expert_union) {
-                (true, false) => WorkerMode::LocalGroup,
-                (true, true) => WorkerMode::LocalUnion,
-                (false, false) => WorkerMode::CoordinatedGroup,
-                (false, true) => WorkerMode::CoordinatedUnion,
-            };
-            self.turnstile = Some(WorkerTurnstile::new(
-                hub,
-                uuid.0,
-                GroupKey {
-                    engine: scope.engine,
-                    group: u32::from(self.tables.group().0),
-                },
-                mode,
-            ));
+            use crate::process::sanitizer::turnstile::WorkerTurnstile;
+            self.turnstile = Some(WorkerTurnstile::new(hub, uuid.0));
         }
 
         while let Some(Entry {
@@ -549,38 +534,11 @@ impl Thread {
 
         let gpu_batch_job = matches!(&job, Job::Execute { batch, .. } if !empty(batch))
             || matches!(&job, Job::Resume { .. });
-        if let Job::Execute {
-            batch, sequence, ..
-        } = &job
+        if let Job::Execute { batch, .. } = &job
             && !empty(batch)
             && let Some(turnstile) = &mut self.turnstile
         {
-            use crate::process::sanitizer::turnstile::StepKind;
-            let is_union_token_forward = forwards(batch)
-                && !batch.shape.is_media()
-                && batch.media.is_empty()
-                && matches!(batch.shape.extent, crate::batch::BatchExtent::None)
-                && !matches!(batch.shape.mode, crate::batch::StepMode::Default)
-                && self.runners.iter().any(|r| r.serves(&batch.shape));
-            let kind = if batch.shape.is_expert_join() {
-                StepKind::ExpertJoin {
-                    asked_round: batch.id.0.saturating_add(1),
-                }
-            } else if alone(batch).ok().flatten().is_some()
-                || (turnstile.is_union() && !is_union_token_forward)
-            {
-                StepKind::Solo
-            } else if let Some(seq) = *sequence {
-                StepKind::Collective(seq)
-            } else {
-                StepKind::Solo
-            };
-            let device = self.device;
-            turnstile.before_execute(kind, || {
-                if let Some(device) = device {
-                    let _ = platform::quiesce(device);
-                }
-            });
+            turnstile.before_execute();
         }
 
         let is_batch = matches!(job, Job::Execute { .. } | Job::Resume { .. });

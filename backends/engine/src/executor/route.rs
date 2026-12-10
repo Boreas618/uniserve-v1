@@ -50,7 +50,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 
 use crossbeam_channel::Sender;
@@ -61,8 +61,6 @@ use crate::batch::ScheduleOutput;
 use storage::runtime::{Completion, GroupId, Request, RequestId};
 
 use super::peers::Remote;
-use crate::process::control::host::{current_epoch_worker_scope, current_turnstile_hub};
-use crate::process::sanitizer::turnstile::{GroupKey, TurnstileHub};
 use crate::worker::capture::{ColdNotify, Key};
 use crate::worker::completion::{Fault, Status, Submission};
 use crate::worker::{Error, Result};
@@ -213,194 +211,9 @@ impl Drop for ColdCoordinator {
     }
 }
 
-/// Cross-host GPU turnstile step-boundary coordinator owned by a multi-host [`Route`].
-///
-/// Only constructed when `Route` runs inside a resident `Process` (`current_turnstile_hub()` is
-/// `Some`) AND at least one group spans remote hosts (`!remotes.is_empty()`). Steady-state
-/// overhead with zero active sanitizers is a single `Ordering::Relaxed` atomic load plus an O(1)
-/// non-blocking `Submission::status()` check.
-struct TurnstileCoord {
-    hub: Arc<TurnstileHub>,
-    engine: u64,
-    expert_union: bool,
-    /// Reader/writer drain fence for multi-host Expert Union (`TEP8`): normal union submissions
-    /// take a shared read lock (lock-order: strictly `union_fence -> group.next`), while a
-    /// sanitizer turn takes the exclusive write lock, drains all already-dispatched union batches
-    /// across all hosts via `QuiesceTurnstile`, and awaits turn completion before releasing.
-    union_fence: RwLock<()>,
-    state: Mutex<TurnstileCoordState>,
-}
-
-struct TurnstileCoordState {
-    /// `(remote, active_watch, peer_epoch)` for each unique peer link in this `Route`.
-    /// `peer_epoch` increments monotonically every time `WatchTurnstile` completes on `remote`.
-    remote_watches: Vec<(Arc<Remote>, Option<Submission>, u64)>,
-    last_union_local_token: Option<(u64, u32)>,
-    last_union_peer_epoch: u64,
-}
-
-impl TurnstileCoord {
-    fn new(
-        hub: Arc<TurnstileHub>,
-        engine: u64,
-        expert_union: bool,
-        remotes: Vec<Arc<Remote>>,
-    ) -> Self {
-        let remote_watches = remotes.into_iter().map(|r| (r, None, 0)).collect();
-        Self {
-            hub,
-            engine,
-            expert_union,
-            union_fence: RwLock::new(()),
-            state: Mutex::new(TurnstileCoordState {
-                remote_watches,
-                last_union_local_token: None,
-                last_union_peer_epoch: 0,
-            }),
-        }
-    }
-
-    /// Polls and lazily arms `WatchTurnstile` long-polls on remotes matching `filter` (all remotes
-    /// when `None`), returning the cumulative `peer_epoch` sum across the matched remotes.
-    fn poll_remote_watches(&self, filter: Option<&[Arc<Remote>]>) -> u64 {
-        let mut state = lock(&self.state);
-        let mut epoch_sum = 0_u64;
-        for (remote, watch, peer_epoch) in &mut state.remote_watches {
-            if let Some(allowed) = filter
-                && !allowed.iter().any(|r| Arc::ptr_eq(r, remote))
-            {
-                continue;
-            }
-            let need_arm = match watch.as_ref().and_then(Submission::status) {
-                Some(Status::Success(_)) => {
-                    *peer_epoch = peer_epoch.wrapping_add(1);
-                    true
-                }
-                Some(Status::Failed(_) | Status::Cancelled) => false,
-                None => watch.is_none(),
-            };
-            if need_arm {
-                *watch = remote.send(MainProcessRequest::WatchTurnstile, None).ok();
-            }
-            epoch_sum = epoch_sum.wrapping_add(*peer_epoch);
-        }
-        epoch_sum
-    }
-
-    /// For a non-union multi-host group (`TP8` or any group inside `DP2×TP4`), decides whether to
-    /// mark host-independent `yield_step = true` right before `sequence`, enforcing per-group 1:1
-    /// fairness (`sequence > order.last_yield_seq`) and per-group token deduplication under
-    /// `queue_depth >= 2`.
-    ///
-    /// Always evaluates BOTH the leader's local `TurnstileHub` (covering local and multi-host
-    /// leader sanitizers) AND `group_remotes`'s `WatchTurnstile` watches (covering peer-only solo
-    /// sanitizers) without short-circuiting so neither host can starve the other.
-    fn decide_group_yield(
-        &self,
-        sequence: u64,
-        group_remotes: &[Arc<Remote>],
-        order: &mut GroupOrder,
-    ) -> bool {
-        if sequence <= order.last_yield_seq {
-            return false;
-        }
-        let mut should_yield = false;
-        if let Some(token) = self.hub.pending_request_token()
-            && order.last_local_token != Some(token)
-        {
-            order.last_local_token = Some(token);
-            should_yield = true;
-        }
-        if !group_remotes.is_empty() {
-            let peer_epoch = self.poll_remote_watches(Some(group_remotes));
-            if peer_epoch != order.last_peer_epoch {
-                order.last_peer_epoch = peer_epoch;
-                should_yield = true;
-            }
-        }
-        if should_yield {
-            order.last_yield_seq = sequence;
-        }
-        should_yield
-    }
-
-    /// For a multi-host Expert Union (`TEP8`), gates entry into a union forward batch behind the
-    /// cluster-wide `union_fence`.
-    ///
-    /// When a new local/leader or peer-only sanitizer request is observed, takes the exclusive
-    /// write lock (blocking new union dispatches across ALL groups), drains all already-dispatched
-    /// union batches naturally to completion via [`Route::quiesce_for_turnstile`] (passing
-    /// `wait_peer_turn = peer_yield` so peers with pending standalone/leader sanitizers await turn
-    /// completion while `union_fence.write()` is held), and for local/leader sanitizers waits
-    /// event-driven on [`TurnstileHub::wait_turn_complete`].
-    fn enter_union_step(&self, route: &Route) -> RwLockReadGuard<'_, ()> {
-        let local = self.hub.pending_request_token();
-        let peer_epoch = self.poll_remote_watches(None);
-        let needs_drain = {
-            let state = lock(&self.state);
-            local.is_some_and(|token| state.last_union_local_token != Some(token))
-                || peer_epoch != state.last_union_peer_epoch
-        };
-        if !needs_drain {
-            return self
-                .union_fence
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-
-        let write_guard = self
-            .union_fence
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (wait_local, peer_yield) = {
-            let local_now = self.hub.pending_request_token();
-            let peer_now = self.poll_remote_watches(None);
-            let mut state = lock(&self.state);
-            let wait_local = if let Some(token) = local_now
-                && state.last_union_local_token != Some(token)
-            {
-                state.last_union_local_token = Some(token);
-                Some(token)
-            } else {
-                None
-            };
-            let peer_yield = if peer_now != state.last_union_peer_epoch {
-                state.last_union_peer_epoch = peer_now;
-                true
-            } else {
-                false
-            };
-            (wait_local, peer_yield)
-        };
-
-        if wait_local.is_some() || peer_yield {
-            route.quiesce_for_turnstile(peer_yield);
-            if let Some((session_id, turn_gen)) = wait_local {
-                self.hub.wait_turn_complete(session_id, turn_gen);
-            }
-        }
-        drop(write_guard);
-
-        self.union_fence
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
-
-/// Whether `batch` is a non-media token forward participating in an Expert Union round.
-fn is_union_route_forward(batch: &ScheduleOutput, named: Option<u32>) -> bool {
-    named.is_none()
-        && !batch.requests.is_empty()
-        && !batch.shape.is_media()
-        && batch.media.is_empty()
-        && matches!(batch.shape.extent, crate::batch::BatchExtent::None)
-        && !matches!(batch.shape.mode, crate::batch::StepMode::Default)
-}
-
 /// A node's workers and peer links, by worker group, as the engine hands them its jobs.
 pub struct Route {
     groups: Vec<Arc<Group>>,
-    turnstile: Option<Arc<TurnstileCoord>>,
     _cold: Option<ColdCoordinator>,
 }
 
@@ -424,14 +237,6 @@ impl Drop for Route {
 /// Serialized sequencing state of one worker group.
 struct GroupOrder {
     sequencer: Sequencer,
-    /// Last `sequence` stamped with a cross-host coordinated GPU turnstile yield (enforces 1:1
-    /// step-boundary fairness).
-    last_yield_seq: u64,
-    /// Last local `(session_id, turn_gen)` scheduled for this group (deduplicates under
-    /// `queue_depth >= 2` while allowing each group in `DP2×TP4` to schedule independently).
-    last_local_token: Option<(u64, u32)>,
-    /// Last cumulative `WatchTurnstile` epoch across this group's remotes already scheduled.
-    last_peer_epoch: u64,
     /// Set once a fan-out fails after already dispatching to at least one rank; subsequent
     /// operations fail fast instead of deadlocking collectives on diverged rank sequence numbers.
     faulted: Option<String>,
@@ -441,9 +246,6 @@ impl GroupOrder {
     fn new() -> Self {
         Self {
             sequencer: Sequencer::new(),
-            last_yield_seq: 0,
-            last_local_token: None,
-            last_peer_epoch: 0,
             faulted: None,
         }
     }
@@ -554,28 +356,6 @@ impl Route {
             )));
         }
 
-        let mut unique_remotes: Vec<Arc<Remote>> = Vec::new();
-        for group in &groups {
-            for remote in &group.remotes {
-                if !unique_remotes.iter().any(|r| Arc::ptr_eq(r, remote)) {
-                    unique_remotes.push(Arc::clone(remote));
-                }
-            }
-        }
-        let turnstile = if !unique_remotes.is_empty()
-            && let Some(hub) = current_turnstile_hub()
-            && let Some(scope) = current_epoch_worker_scope()
-        {
-            Some(Arc::new(TurnstileCoord::new(
-                hub,
-                scope.engine,
-                scope.expert_union,
-                unique_remotes,
-            )))
-        } else {
-            None
-        };
-
         // Enable staged, ordered cold-graph installation for EVERY multi-rank group
         // (`workers.len() + remotes.len() > 1`): single-node multi-rank TP, local+remote
         // multi-node TP, and remote-only multi-node TP (`workers.is_empty() && remotes.len() >= 2`).
@@ -598,7 +378,6 @@ impl Route {
         // during handshake deterministically detaches worker/remote callbacks via `Drop for Route`.
         let route = Self {
             groups,
-            turnstile,
             _cold: cold,
         };
         if let Some(coordinator) = &route._cold {
@@ -699,20 +478,6 @@ impl Route {
         let group = self.group(batch.group)?;
         let named = alone(&batch)?;
 
-        // For multi-host Expert Union (`TEP8`), acquire `union_fence` strictly BEFORE `group.next`
-        // so `quiesce_for_turnstile()` can safely lock every group in canonical order without any
-        // lock-order cycle. `TEP8` converges 100% on `union_fence` + `QuiesceTurnstile`, never
-        // stamping per-group `yield_step`.
-        let (_union_guard, hand_turnstile) = match self.turnstile.as_deref() {
-            Some(coord) if coord.expert_union => {
-                let guard =
-                    is_union_route_forward(&batch, named).then(|| coord.enter_union_step(self));
-                (guard, HandTurnstile::None)
-            }
-            Some(coord) => (None, HandTurnstile::Group(coord)),
-            None => (None, HandTurnstile::None),
-        };
-
         let mut order = lock(&group.next);
         order.ensure_healthy(group.watermark.group())?;
 
@@ -724,7 +489,7 @@ impl Route {
                 group.watermark.group().0
             )));
         };
-        group.hand(sequence, batch, named, false, &mut order, hand_turnstile)
+        group.hand(sequence, batch, named, false, &mut order)
     }
 
     /// Hands `batch`, which the scheduler node numbered `sequence`, to this process's ranks of
@@ -758,33 +523,7 @@ impl Route {
 
         group.check(&batch, named, pass)?;
         order.sequencer.follow(sequence);
-        group.hand(
-            sequence,
-            Arc::new(batch),
-            named,
-            pass,
-            &mut order,
-            HandTurnstile::None,
-        )
-    }
-
-    /// Enqueues an ordered device-quiescing barrier behind all previously dispatched jobs across
-    /// every local worker and peer link (used by `TEP8` `TurnstileCoord` and `Upstream`).
-    pub(super) fn quiesce_turnstile(&self, wait_peer_turn: bool) -> Result<Option<Submission>> {
-        if self.groups.is_empty() {
-            return Ok(None);
-        }
-        self.everywhere(
-            |worker| worker.control("turnstile union drain", Box::new(|_| Ok(()))),
-            || MainProcessRequest::QuiesceTurnstile { wait_peer_turn },
-        )
-        .map(Some)
-    }
-
-    fn quiesce_for_turnstile(&self, wait_peer_turn: bool) {
-        if let Ok(Some(submission)) = self.quiesce_turnstile(wait_peer_turn) {
-            let _ = submission.wait();
-        }
+        group.hand(sequence, Arc::new(batch), named, pass, &mut order)
     }
 
     /// Maps `completion`, the buffer pool's response to `request` numbered `id`, into the device
@@ -1093,12 +832,6 @@ impl Route {
     }
 }
 
-/// Turnstile coordination mode handed to [`Group::hand`].
-enum HandTurnstile<'a> {
-    None,
-    Group(&'a TurnstileCoord),
-}
-
 impl Group {
     /// Returns a joined submission completing once every serving local worker and remote peer of
     /// this group has captured, instantiated, and stashed cold bucket `key` for `generation`.
@@ -1264,31 +997,8 @@ impl Group {
         named: Option<u32>,
         pass: bool,
         order: &mut GroupOrder,
-        turnstile: HandTurnstile<'_>,
     ) -> Result<Submission> {
         let host = self.host_work(&batch, named, pass)?;
-
-        // Cross-host GPU turnstile step-boundary coordination:
-        // - For multi-host Expert Union (`TEP8`), `Route::numbered` already drained all in-flight
-        //   union batches and awaited any local/peer sanitizer turn under `union_fence.write()`.
-        // - For multi-host TP/PP (`TP8` / `DP2×TP4`), stamp host-independent `yield_step: bool`
-        //   onto this collective `sequence` locally and on every peer's `Submit` frame.
-        let yield_step = match turnstile {
-            HandTurnstile::Group(coord) if !pass && named.is_none() && host.is_none() => {
-                let decision = coord.decide_group_yield(sequence, &self.remotes, order);
-                if decision && !self.workers.is_empty() {
-                    coord.hub.schedule_coordinated_yield(
-                        GroupKey {
-                            engine: coord.engine,
-                            group: u32::from(self.watermark.group().0),
-                        },
-                        sequence,
-                    );
-                }
-                decision
-            }
-            _ => false,
-        };
 
         // Which peer links run the batch: none for a batch one rank here runs alone; for host
         // work, every link when each process runs its own part, otherwise the first link and
@@ -1315,12 +1025,7 @@ impl Group {
 
         for (index, link) in self.remotes.iter().enumerate() {
             let link_pass = !link_runs(index);
-            let frame = MainProcessRequest::submit_with_yield(
-                sequence,
-                link_pass,
-                (*batch).clone(),
-                !link_pass && yield_step,
-            );
+            let frame = MainProcessRequest::submit(sequence, link_pass, (*batch).clone());
             let reporting = (&self.watermark, self.workers.len() + index);
             let part = match link.send(frame, Some(reporting)) {
                 Ok(part) => part,

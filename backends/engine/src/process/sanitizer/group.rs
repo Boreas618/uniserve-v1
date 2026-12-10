@@ -511,24 +511,20 @@ impl Peers {
         }
     }
 
-    /// Runs ordered two-phase cross-host GPU turnstile acquisition across `Leader` and `Member`s:
+    /// Passively waits for idle GPUs on every participating host in parallel, agrees across
+    /// `Leader` and `Member`s, and immediately rechecks that EVERY host is still simultaneously
+    /// idle and unrevoked before entering a cross-host NCCL replay step.
     ///
-    /// 1. **Pre-request (`Member`s -> `Leader`)**: every `Member` posts `PHASE_REQUESTED` on its
-    ///    local [`super::turnstile::TurnstileClient`] via an RAII `PendingRequestGuard` (never
-    ///    jumping straight to `PHASE_GRANTED`) so peer hosts always see `PHASE_REQUESTED` before
-    ///    `Leader` acquires or `Route` stamps a coordinated yield boundary.
-    /// 2. **Leader acquire (`Leader` -> `Member`s)**: `Leader` acquires its local `TurnGuard`
-    ///    (`PHASE_GRANTED`) and broadcasts `Ok / Err` to `Member`s. On failure, every `Member`
-    ///    immediately drops its `PendingRequestGuard`, cancelling `PHASE_REQUESTED` in microseconds.
-    /// 3. **Member acquire & commit (`Member`s <-> `Leader`)**: every `Member` upgrades its
-    ///    `PendingRequestGuard` into a `TurnGuard` (`PHASE_GRANTED`) and reports `Ok / Err`. If
-    ///    ANY host fails, revokes, or times out, `Leader` immediately drops its own `TurnGuard`
-    ///    and broadcasts `Err` so no host ever enters cross-host NCCL holding `PHASE_GRANTED`.
-    pub(super) fn coordinate_turnstile_step<'a>(
+    /// Live serving `Engine` threads NEVER wait for or yield to `Sanitizer`. If any host's idle
+    /// gate is revoked (either before or during the cross-host barrier), every host aborts cleanly
+    /// before entering collectives; if any host became busy again while waiting for a slower peer,
+    /// all hosts retry together within the shared `timeout` deadline.
+    pub(super) fn coordinate_turnstile_step(
         &self,
-        client: Option<&'a super::turnstile::TurnstileClient>,
+        client: Option<&super::turnstile::TurnstileClient>,
         timeout: Duration,
-    ) -> Result<Option<super::turnstile::TurnGuard<'a>>> {
+    ) -> Result<()> {
+        let deadline = Instant::now() + timeout;
         let first_err = |parts: Vec<Option<String>>| -> std::result::Result<(), String> {
             match parts.into_iter().flatten().next() {
                 Some(err) => Err(err),
@@ -536,98 +532,57 @@ impl Peers {
             }
         };
         match self {
-            Self::Alone => client.map(|c| c.acquire(timeout)).transpose(),
-            Self::Leader(_) => {
-                // Phase 1: confirm every member posted `PHASE_REQUESTED` on its host first.
-                let pre = self
-                    .agree(None::<String>, first_err)
+            Self::Alone => client.map_or(Ok(()), |c| c.wait_idle(timeout)),
+            Self::Leader(_) | Self::Member(_) => loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let local_res = client.map_or(Ok(()), |c| c.wait_idle(remaining));
+                let local_err = local_res.as_ref().err().map(|e| format!("{e:#}"));
+                let decided = self
+                    .agree(local_err, first_err)
                     .map_err(|f| anyhow!(f.reason))?;
-                if let Err(reason) = pre {
-                    bail!("cross-host sanitizer turnstile pre-request failed: {reason}");
-                }
-
-                // Phase 2: acquire Leader's local GPU gang window and broadcast result to members.
-                let leader_res = client.map(|c| c.acquire(timeout)).transpose();
-                let leader_err = leader_res.as_ref().err().map(|e| format!("{e:#}"));
-                let leader_decided = self
-                    .agree(leader_err, first_err)
-                    .map_err(|f| anyhow!(f.reason))?;
-                let leader_guard = match (leader_res, leader_decided) {
-                    (Ok(guard), Ok(())) => guard,
-                    (Ok(guard), Err(reason)) => {
-                        drop(guard);
-                        bail!("cross-host sanitizer leader turnstile aborted: {reason}");
+                match (local_res, decided) {
+                    (Ok(()), Ok(())) => {}
+                    (Ok(()), Err(reason)) => {
+                        bail!("cross-host sanitizer idle gate aborted: {reason}")
                     }
                     (Err(error), _) => return Err(error),
-                };
-
-                // Phase 3: collect every member's `PHASE_GRANTED` acquisition; if any member
-                // failed or was revoked, drop `leader_guard` immediately before returning.
-                let members_decided = match self.agree(None::<String>, first_err) {
-                    Ok(decided) => decided,
-                    Err(failure) => {
-                        drop(leader_guard);
-                        return Err(anyhow!(failure.reason));
-                    }
-                };
-                if let Err(reason) = members_decided {
-                    drop(leader_guard);
-                    bail!(
-                        "cross-host sanitizer member turnstile failed (released leader turnstile): \
-                         {reason}"
-                    );
                 }
-                Ok(leader_guard)
-            }
-            Self::Member(_) => {
-                // Phase 1: post `PHASE_REQUESTED` via RAII guard before Leader acquires.
-                let pending_res = client.map(|c| c.post_request()).transpose();
-                let pending_err = pending_res.as_ref().err().map(|e| format!("{e:#}"));
-                let pre = self
-                    .agree(pending_err, first_err)
+
+                // Atomically recheck local idle/revoked state after the barrier so a host that
+                // became busy or was revoked while waiting on its peer never enters cross-host
+                // collectives blindly.
+                let recheck = client.map_or(Ok(true), |c| c.check_idle());
+                let recheck_msg: std::result::Result<bool, String> =
+                    recheck.as_ref().copied().map_err(|e| format!("{e:#}"));
+                let all_status = self
+                    .agree(recheck_msg, |parts| {
+                        let mut all_idle = true;
+                        for part in parts {
+                            match part {
+                                Ok(true) => {}
+                                Ok(false) => all_idle = false,
+                                Err(reason) => return Err(reason),
+                            }
+                        }
+                        Ok(all_idle)
+                    })
                     .map_err(|f| anyhow!(f.reason))?;
-                let pending = match (pending_res, pre) {
-                    (Ok(pending), Ok(())) => pending,
-                    (Ok(pending), Err(reason)) => {
-                        drop(pending);
-                        bail!("cross-host sanitizer turnstile pre-request aborted: {reason}");
-                    }
+                match (recheck, all_status) {
+                    (Ok(true), Ok(true)) => return Ok(()),
                     (Err(error), _) => return Err(error),
-                };
-
-                // Phase 2: await Leader's acquisition decision; drop `pending` immediately if
-                // Leader failed or link dropped so peer live workers wake in microseconds.
-                let leader_decided = match self.agree(None::<String>, first_err) {
-                    Ok(decided) => decided,
-                    Err(failure) => {
-                        drop(pending);
-                        return Err(anyhow!(failure.reason));
+                    (_, Err(reason)) => {
+                        bail!("cross-host sanitizer idle gate revoked before entry: {reason}")
                     }
-                };
-                if let Err(reason) = leader_decided {
-                    drop(pending);
-                    bail!("cross-host sanitizer leader turnstile failed: {reason}");
+                    (Ok(_), Ok(_)) => {
+                        if Instant::now() >= deadline {
+                            bail!(
+                                "timed out after {}ms waiting for simultaneous cross-host idle GPUs",
+                                timeout.as_millis()
+                            );
+                        }
+                    }
                 }
-
-                // Phase 3: upgrade `pending` to exclusive `TurnGuard` and report to Leader.
-                let member_res = pending.map(|p| p.acquire(timeout)).transpose();
-                let member_err = member_res.as_ref().err().map(|e| format!("{e:#}"));
-                let members_decided = match self.agree(member_err, first_err) {
-                    Ok(decided) => decided,
-                    Err(failure) => {
-                        drop(member_res);
-                        return Err(anyhow!(failure.reason));
-                    }
-                };
-                match (member_res, members_decided) {
-                    (Ok(guard), Ok(())) => Ok(guard),
-                    (Ok(guard), Err(reason)) => {
-                        drop(guard);
-                        bail!("cross-host sanitizer turnstile aborted by peer: {reason}");
-                    }
-                    (Err(error), _) => Err(error),
-                }
-            }
+            },
         }
     }
 }
@@ -875,11 +830,11 @@ mod tests {
         );
     }
 
-    /// Regression test for Defect 2b (success path): real TCP loopback `Leader` + `Member`
-    /// coordinate two-phase turnstile acquisition across two independent host `TurnstileHub`s so
-    /// both hosts acquire `PHASE_GRANTED` together, run `work()`, and release back to idle.
+    /// Real TCP loopback `Leader` + `Member` passively wait for idle GPUs on both independent
+    /// host `TurnstileHub`s and enter `work()` together once both hosts are idle (without ever
+    /// blocking live Engine workers).
     #[test]
-    fn cross_host_rank_gang_coordinates_two_phase_acquire_across_leader_and_member() {
+    fn cross_host_rank_gang_waits_for_idle_gpus_across_leader_and_member() {
         use std::collections::BTreeSet;
 
         use super::super::turnstile::{RankGang, TurnstileClient, TurnstileHub};
@@ -891,15 +846,13 @@ mod tests {
         let hub_leader = Arc::new(TurnstileHub::default());
         let hub_member = Arc::new(TurnstileHub::default());
         let reg_leader = hub_leader
-            .register_session(BTreeSet::from([[1_u8; 16]]), Duration::from_secs(5))
+            .register_session(BTreeSet::from([[1_u8; 16]]))
             .expect("register leader");
         let reg_member = hub_member
-            .register_session(BTreeSet::from([[2_u8; 16]]), Duration::from_secs(5))
+            .register_session(BTreeSet::from([[2_u8; 16]]))
             .expect("register member");
-        let cli_leader =
-            TurnstileClient::from_dup_fds(reg_leader.raw_fd(), reg_leader.event_fd()).unwrap();
-        let cli_member =
-            TurnstileClient::from_dup_fds(reg_member.raw_fd(), reg_member.event_fd()).unwrap();
+        let cli_leader = TurnstileClient::from_dup_fd(reg_leader.raw_fd()).unwrap();
+        let cli_member = TurnstileClient::from_dup_fd(reg_member.raw_fd()).unwrap();
 
         let gang_leader = RankGang::new(
             1,
@@ -934,17 +887,12 @@ mod tests {
             m.join().unwrap().expect("member step ok");
         });
         assert_eq!(ran.load(Ordering::SeqCst), 2);
-        // Both hosts released their turnstiles cleanly (no pending request remains).
-        assert!(hub_leader.pending_request_token().is_none());
-        assert!(hub_member.pending_request_token().is_none());
     }
 
-    /// Regression test for Defect 2b (single-host revocation/failure path): when Member's host
-    /// revokes its turnstile while Leader's host is healthy, `Peers` immediately aborts the step,
-    /// releases Leader's turnstile back to idle (`pending_request_token == None`), and neither
-    /// host enters `work()` (zero 300s cross-host NCCL freeze).
+    /// When Member's host revokes its idle gate while Leader's host is healthy, `Peers`
+    /// immediately aborts the step and neither host enters cross-host GPU work.
     #[test]
-    fn cross_host_rank_gang_releases_leader_turnstile_immediately_when_member_revoked() {
+    fn cross_host_rank_gang_aborts_immediately_when_member_revoked() {
         use std::collections::BTreeSet;
 
         use super::super::turnstile::{RankGang, TurnstileClient, TurnstileHub};
@@ -956,17 +904,15 @@ mod tests {
         let hub_leader = Arc::new(TurnstileHub::default());
         let hub_member = Arc::new(TurnstileHub::default());
         let reg_leader = hub_leader
-            .register_session(BTreeSet::from([[3_u8; 16]]), Duration::from_secs(5))
+            .register_session(BTreeSet::from([[3_u8; 16]]))
             .expect("register leader");
         let reg_member = hub_member
-            .register_session(BTreeSet::from([[4_u8; 16]]), Duration::from_secs(5))
+            .register_session(BTreeSet::from([[4_u8; 16]]))
             .expect("register member");
-        let cli_leader =
-            TurnstileClient::from_dup_fds(reg_leader.raw_fd(), reg_leader.event_fd()).unwrap();
-        let cli_member =
-            TurnstileClient::from_dup_fds(reg_member.raw_fd(), reg_member.event_fd()).unwrap();
+        let cli_leader = TurnstileClient::from_dup_fd(reg_leader.raw_fd()).unwrap();
+        let cli_member = TurnstileClient::from_dup_fd(reg_member.raw_fd()).unwrap();
 
-        // Revoke Member's host turnstile before the step starts.
+        // Revoke Member's host idle gate before the step starts.
         reg_member.revoke();
 
         let gang_leader = RankGang::new(
@@ -1008,11 +954,146 @@ mod tests {
         );
         assert!(
             !work_entered.load(Ordering::SeqCst),
-            "neither host may enter cross-host GPU work when one host failed to acquire"
+            "neither host may enter cross-host GPU work when one host was revoked"
         );
-        assert!(
-            hub_leader.pending_request_token().is_none(),
-            "leader turnstile must be released immediately so live Engine resumes"
-        );
+    }
+
+    /// Regression test for cross-host TOCTOU & mid-barrier revocation:
+    /// 1. Host A passes `wait_idle` while Host B is busy; before Host B finishes, Host A becomes
+    ///    busy again (`active_workers == 1`). The post-barrier recheck MUST catch Host A being
+    ///    busy and retry until BOTH hosts are simultaneously idle!
+    /// 2. Host A passes `wait_idle` while Host B is busy; before Host B finishes, Host A is
+    ///    revoked. The post-barrier recheck MUST abort BOTH hosts cleanly without entering `work()`.
+    #[test]
+    fn cross_host_rank_gang_rechecks_idle_and_revocation_after_barrier() {
+        use std::collections::BTreeSet;
+
+        use super::super::turnstile::{RankGang, TurnstileClient, TurnstileHub, WorkerTurnstile};
+
+        // Case 1: Host A becomes busy while waiting on Host B in `agree()`, forcing a retry until
+        // BOTH hosts are simultaneously idle.
+        {
+            let (leader, member, _requests, _leader_lost, _member_lost) = connect_pair(73);
+            let leader_peers = Peers::Leader(Arc::new(leader));
+            let member_peers = Peers::Member(member);
+
+            let dev_a = [5_u8; 16];
+            let dev_b = [6_u8; 16];
+            let hub_a = Arc::new(TurnstileHub::default());
+            let hub_b = Arc::new(TurnstileHub::default());
+            let mut worker_a = WorkerTurnstile::new(Arc::clone(&hub_a), dev_a);
+            let mut worker_b = WorkerTurnstile::new(Arc::clone(&hub_b), dev_b);
+            let reg_a = hub_a
+                .register_session(BTreeSet::from([dev_a]))
+                .expect("register a");
+            let reg_b = hub_b
+                .register_session(BTreeSet::from([dev_b]))
+                .expect("register b");
+            let cli_a = TurnstileClient::from_dup_fd(reg_a.raw_fd()).unwrap();
+            let cli_b = TurnstileClient::from_dup_fd(reg_b.raw_fd()).unwrap();
+
+            // Host B starts busy; Host A starts idle so Host A enters `agree()` first.
+            worker_b.before_execute();
+            let gang_a =
+                RankGang::new(1, Some(&cli_a), Some(&leader_peers), Duration::from_secs(5));
+            let gang_b =
+                RankGang::new(1, Some(&cli_b), Some(&member_peers), Duration::from_secs(5));
+
+            let leader_entered = Arc::new(AtomicBool::new(false));
+            let leader_entered_bg = Arc::clone(&leader_entered);
+            let member_entered = Arc::new(AtomicBool::new(false));
+            let member_entered_bg = Arc::clone(&member_entered);
+
+            std::thread::scope(|scope| {
+                let l = scope.spawn(move || {
+                    gang_a.run_step(0, || {
+                        leader_entered_bg.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                });
+                let m = scope.spawn(move || {
+                    gang_b.run_step(0, || {
+                        member_entered_bg.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                });
+
+                // Before releasing Host B, make Host A busy so post-barrier recheck sees Host A
+                // busy (`active_workers == 1`)!
+                worker_a.before_execute();
+                worker_b.after_step_completed();
+                // Wait briefly on a tight local recheck timeout: because Host A is busy, neither
+                // host may enter `work()` yet until Host A finishes its step!
+                assert!(!cli_a.check_idle().expect("a unrevoked"));
+                assert!(!leader_entered.load(Ordering::SeqCst));
+                assert!(!member_entered.load(Ordering::SeqCst));
+
+                // Now let Host A go idle too -> both hosts become simultaneously idle and succeed.
+                worker_a.after_step_completed();
+                l.join().unwrap().expect("leader succeeds once both idle");
+                m.join().unwrap().expect("member succeeds once both idle");
+            });
+            assert!(leader_entered.load(Ordering::SeqCst));
+            assert!(member_entered.load(Ordering::SeqCst));
+        }
+
+        // Case 2: Host A passes `wait_idle` while Host B is busy, then Host A is revoked before
+        // Host B finishes -> post-barrier recheck MUST abort BOTH hosts cleanly.
+        {
+            let (leader, member, _requests, _leader_lost, _member_lost) = connect_pair(74);
+            let leader_peers = Peers::Leader(Arc::new(leader));
+            let member_peers = Peers::Member(member);
+
+            let dev_a = [7_u8; 16];
+            let dev_b = [8_u8; 16];
+            let hub_a = Arc::new(TurnstileHub::default());
+            let hub_b = Arc::new(TurnstileHub::default());
+            let mut worker_b = WorkerTurnstile::new(Arc::clone(&hub_b), dev_b);
+            let reg_a = hub_a
+                .register_session(BTreeSet::from([dev_a]))
+                .expect("register a");
+            let reg_b = hub_b
+                .register_session(BTreeSet::from([dev_b]))
+                .expect("register b");
+            let cli_a = TurnstileClient::from_dup_fd(reg_a.raw_fd()).unwrap();
+            let cli_b = TurnstileClient::from_dup_fd(reg_b.raw_fd()).unwrap();
+
+            worker_b.before_execute();
+            let gang_a =
+                RankGang::new(1, Some(&cli_a), Some(&leader_peers), Duration::from_secs(5));
+            let gang_b =
+                RankGang::new(1, Some(&cli_b), Some(&member_peers), Duration::from_secs(5));
+
+            let work_entered = Arc::new(AtomicBool::new(false));
+            let w_a = Arc::clone(&work_entered);
+            let w_b = Arc::clone(&work_entered);
+            std::thread::scope(|scope| {
+                let l = scope.spawn(move || {
+                    gang_a.run_step(0, || {
+                        w_a.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                });
+                let m = scope.spawn(move || {
+                    gang_b.run_step(0, || {
+                        w_b.store(true, Ordering::SeqCst);
+                        Ok(())
+                    })
+                });
+
+                // Revoke Host A while Host B is still busy, then let Host B finish `wait_idle`.
+                reg_a.revoke();
+                worker_b.after_step_completed();
+                assert!(l.join().unwrap().is_err(), "revoked leader must abort");
+                assert!(
+                    m.join().unwrap().is_err(),
+                    "member must abort on leader revoke"
+                );
+            });
+            assert!(
+                !work_entered.load(Ordering::SeqCst),
+                "neither host may enter cross-host work after mid-barrier revocation"
+            );
+        }
     }
 }
