@@ -564,6 +564,63 @@ pub(crate) fn expand_arena(
     }
 
     if rw_sessions > 1 || ro_sessions > 1 {
+        // Cross-frontier `kv_ro <-> kv_rw` migration is strictly forbidden while another session
+        // shares `kv_ro` (`ExpandSingleSession`). However, `kv_rw` (`column = 3`) is always
+        // epoch-private (`rw_sessions <= 1`): when `kv_rw` is the target and unallocated
+        // numbering remains below `max_dual`, allocate new epoch-private `kv_rw` segments
+        // directly from GPU quota (triggering Storage Server reclaim against any draining
+        // predecessor's idle `kv_rw` without touching shared `kv_ro`).
+        if !target_is_ro && rw_sessions <= 1 && !reclaim_active {
+            let ro_segs = ro_units / seg_units;
+            let rw_segs = rw_units / seg_units;
+            let max_segs = max_dual / seg_units;
+            let max_rw_segs = max_segs.saturating_sub(ro_segs);
+            let target_rw_segs = rw_segs.saturating_add(want_segs).min(max_rw_segs);
+            if target_rw_segs > rw_segs {
+                let grown = match try_grow_private_rw_under_shared_ro(
+                    head,
+                    binding,
+                    &groups,
+                    rw_num,
+                    (rw_units, rw_segs, target_rw_segs),
+                ) {
+                    Ok(grown) => grown,
+                    Err(error) => {
+                        cancel_local(0, false);
+                        return Err(error);
+                    }
+                };
+                if let Some((new_ro, new_rw, new_free)) = grown {
+                    let total_units = new_ro
+                        .saturating_add(new_rw)
+                        .saturating_add(new_free)
+                        .min(max_dual);
+                    let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
+                    let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+                    let reached = match send_resize(rw_num, new_rw.saturating_sub(rw_reserved)) {
+                        Ok(reached) => reached,
+                        Err(error) => {
+                            cancel_local(new_free, false);
+                            return Err(error);
+                        }
+                    };
+                    let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+                    tracing::info!(
+                        target,
+                        donor,
+                        rw_sessions,
+                        ro_sessions,
+                        grown_segs = (new_rw / seg_units).saturating_sub(rw_segs),
+                        reached,
+                        new_ro,
+                        new_rw,
+                        new_free,
+                        "grew epoch-private kv_rw segments while kv_ro remained shared"
+                    );
+                    return Ok(());
+                }
+            }
+        }
         // Settle locally without issuing `Message::Resize` (`Request::Lease`), preventing any
         // shared-ledger lease theft from a peer epoch's concurrent `Promote`, while zeroing any
         // phantom `free_units` so `DualExpandPolicy` immediately enforces `SharedSession`.
@@ -877,4 +934,83 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
     binding.place_peers(head, Some(groups))?;
     let updated = binding.dual_layout(groups, ro_region)?.unwrap_or(*info);
     Ok(Some((from, updated)))
+}
+
+/// Allocates epoch-private `kv_rw` (`column = 3`) segments up to `target_rw_segs` while sibling
+/// `kv_ro` remains shared across coexisting sessions (`ro_sessions > 1`), without touching shared
+/// `kv_ro` segments (`ExpandSingleSession`).
+///
+/// Uses `create_segments` directly so Storage Server `Allocate` can reclaim idle `kv_rw` segments
+/// from a draining predecessor during `trial` coexistence. If a multi-segment batch hits a quota
+/// refusal, falls back once to growing a single segment (`rw_segs + 1`) before reporting `None`
+/// (quota exhausted, handled without spinning by `ArenaState::rw_quota_grow_exhausted`).
+fn try_grow_private_rw_under_shared_ro(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    groups: &[GroupId],
+    rw_num: u8,
+    (rw_units, rw_segs, target_rw_segs): (u32, u32, u32),
+) -> Result<Option<(u32, u32, u32)>> {
+    binding.set_dual_rw_demand(groups, rw_num, target_rw_segs)?;
+    let created = match binding.create_segments(groups, rw_num, Some(target_rw_segs)) {
+        Ok(_) => true,
+        Err(error) if is_quota_refusal(&error) && target_rw_segs > rw_segs.saturating_add(1) => {
+            let one = rw_segs.saturating_add(1);
+            binding.set_dual_rw_demand(groups, rw_num, one)?;
+            match binding.create_segments(groups, rw_num, Some(one)) {
+                Ok(_) => true,
+                Err(single_err) if is_quota_refusal(&single_err) => {
+                    let _ = binding.set_dual_rw_demand(groups, rw_num, rw_segs);
+                    false
+                }
+                Err(single_err) => {
+                    let _ = binding.set_dual_rw_demand(groups, rw_num, rw_segs);
+                    return Err(single_err.into());
+                }
+            }
+        }
+        Err(error) if is_quota_refusal(&error) => {
+            let _ = binding.set_dual_rw_demand(groups, rw_num, rw_segs);
+            false
+        }
+        Err(error) => {
+            let _ = binding.set_dual_rw_demand(groups, rw_num, rw_segs);
+            return Err(error.into());
+        }
+    };
+    if !created {
+        return Ok(None);
+    }
+
+    if let Some(after_rw) = binding.dual_layout(groups, rw_num)?
+        && after_rw.parked_owned > 0
+    {
+        let _ = binding.map_free_segments(groups, rw_num, after_rw.parked_owned)?;
+    }
+    binding.place_peers(head, Some(groups))?;
+    let Some((new_ro, new_rw, new_free, _)) = binding.dual_pool_units(groups, rw_num)? else {
+        return Ok(None);
+    };
+    Ok((new_rw > rw_units).then_some((new_ro, new_rw, new_free)))
+}
+
+fn is_quota_refusal(error: &crate::worker::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(storage::Error::Server {
+            kind: storage::protocol::ErrorKind::Quota,
+            ..
+        }) = current.downcast_ref::<storage::Error>()
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    matches!(
+        error,
+        crate::worker::Error::Transport {
+            source: None,
+            what,
+        } if what.contains("quota") || what.contains("Quota")
+    )
 }

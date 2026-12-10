@@ -733,6 +733,15 @@ fn reclaim_claimed_regions(
         .iter()
         .filter(|c| c.retained && has_unshared_tail(&c.table, c.retained))
         .count();
+    // Retained (`kv_ro`) candidates that have not yet finished their Stage-1 unpinned harvest.
+    // Because `reclaimable_tail_order` places all retained candidates strictly ahead of non-retained
+    // (`kv_rw`) candidates, once every retained candidate has either exhausted its unshared tail or
+    // deferred its remaining pinned tail to Stage 2, `retained_unpinned_remaining` drops to `0` and
+    // Stage 1 immediately harvests idle `kv_rw` tail segments strictly above `running_reach`
+    // (preserving both `NoReclaimRwBeforeRoReleasable` for unpinned `kv_ro` and `NoStarveWriteArena`
+    // for active `kv_rw` decode). Meanwhile `retained_releasable` continues tracking any pinned
+    // retained tail queued for Stage 2 so `exhausted` reporting stays exact.
+    let mut retained_unpinned_remaining = retained_releasable;
 
     // Stage 1: harvest every unpinned / empty tail across all candidates before waiting on any
     // pinned region.
@@ -761,11 +770,12 @@ fn reclaim_claimed_regions(
         {
             if had_retained {
                 retained_releasable = retained_releasable.saturating_sub(1);
+                retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
             }
             continue;
         }
         any_unshared = true;
-        if !candidate.retained && retained_releasable > 0 {
+        if !candidate.retained && retained_unpinned_remaining > 0 {
             held_by_running = true;
             continue;
         }
@@ -777,10 +787,16 @@ fn reclaim_claimed_regions(
         {
             PeerReturn::Ready(info) => info,
             PeerReturn::Held => {
+                if had_retained {
+                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                }
                 pinned.push(candidate);
                 continue;
             }
             PeerReturn::HeldWritable => {
+                if had_retained {
+                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                }
                 held_by_running = true;
                 continue;
             }
@@ -811,8 +827,11 @@ fn reclaim_claimed_regions(
             candidate.unit_bytes,
             remaining,
         ) else {
-            if had_retained && !has_unshared_tail(&candidate.table, true) {
-                retained_releasable = retained_releasable.saturating_sub(1);
+            if had_retained {
+                retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                if !has_unshared_tail(&candidate.table, true) {
+                    retained_releasable = retained_releasable.saturating_sub(1);
+                }
             }
             continue;
         };
@@ -846,7 +865,7 @@ fn reclaim_claimed_regions(
                 let partial_kept_bytes = u64::from(partial_kept).saturating_mul(part);
                 if hlse_core::buffer_pool::allows_switch_reclaim_bound(
                     candidate.retained,
-                    retained_releasable > 0,
+                    retained_unpinned_remaining > 0,
                     running_reach_bytes,
                     partial_kept_bytes,
                 ) {
@@ -915,8 +934,11 @@ fn reclaim_claimed_regions(
         } else {
             Some((first, kept))
         }) else {
-            if had_retained && !has_unshared_tail(&candidate.table, true) {
-                retained_releasable = retained_releasable.saturating_sub(1);
+            if had_retained {
+                retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                if !has_unshared_tail(&candidate.table, true) {
+                    retained_releasable = retained_releasable.saturating_sub(1);
+                }
             }
             continue;
         };
@@ -930,19 +952,23 @@ fn reclaim_claimed_regions(
         });
         let kept_bytes = u64::from(kept).saturating_mul(candidate.part_bytes.max(1));
 
-        // If running requests pin pages past `kept`, harvest any unpinned cached tail strictly
-        // above `running_reach` on retained regions first, then defer the pinned remainder to
-        // concurrent Stage 2 waiting.
+        // If running requests pin pages past `kept`, harvest any unpinned tail strictly above
+        // `running_reach` (both cached tail on retained `kv_ro` and non-running idle/closing tail
+        // strictly above `running_reach` on `kv_rw`), then defer any pinned remainder to Stage 2.
         if past_running > 0 {
-            if candidate.retained
-                && let Some(ref state) = tail
-            {
+            if let Some(ref state) = tail {
                 let part = candidate.part_bytes.max(1);
                 let safe_bytes = hlse_core::buffer_pool::safe_reclaim_bound(
                     u64::from(state.running_reach).saturating_mul(part),
                     u64::from(kept).saturating_mul(part),
                 );
-                let safe_units = u32::try_from(safe_bytes.div_ceil(part)).unwrap_or(u32::MAX);
+                let mut safe_units = u32::try_from(safe_bytes.div_ceil(part)).unwrap_or(u32::MAX);
+                if !candidate.retained
+                    && state.running_reach > 0
+                    && safe_units <= state.running_reach
+                {
+                    safe_units = state.running_reach.saturating_add(1);
+                }
                 let unpinned_end = candidate.reserved.saturating_add(safe_units);
                 let unpinned_pos = candidate
                     .table
@@ -957,89 +983,101 @@ fn reclaim_claimed_regions(
                     });
                 if let Some(pos) = unpinned_pos {
                     let unpinned_kept = candidate.table[pos].1.saturating_sub(candidate.reserved);
-                    if let Some(unpinned_state) =
-                        inspect_candidate_tail(inbox, &candidate, unpinned_kept)?
-                        && !offload_tail_unheld(
-                            &release_ctx,
+                    let unpinned_kept_bytes = u64::from(unpinned_kept).saturating_mul(part);
+                    if hlse_core::buffer_pool::allows_switch_reclaim_bound(
+                        candidate.retained,
+                        retained_unpinned_remaining > 0,
+                        running_reach_bytes,
+                        unpinned_kept_bytes,
+                    ) {
+                        if candidate.retained
+                            && let Some(unpinned_state) =
+                                inspect_candidate_tail(inbox, &candidate, unpinned_kept)?
+                            && !offload_tail_unheld(
+                                &release_ctx,
+                                inbox,
+                                candidate.number,
+                                unpinned_kept,
+                                &unpinned_state,
+                            )?
+                        {
+                            return Ok(None);
+                        }
+                        let outcome = release_ctx.ask_bound(
                             inbox,
+                            candidate.scheduler,
                             candidate.number,
                             unpinned_kept,
-                            &unpinned_state,
-                        )?
-                    {
-                        return Ok(None);
-                    }
-                    let outcome = release_ctx.ask_bound(
-                        inbox,
-                        candidate.scheduler,
-                        candidate.number,
-                        unpinned_kept,
-                        deadline,
-                    )?;
-                    match outcome {
-                        Some(Bounded::Reached(reached_units)) => {
-                            let bounded = epoch::bounded_mapped_segments(
-                                &candidate.table,
-                                candidate.reserved,
-                                reached_units,
-                            );
-                            let release_from = pos.max(bounded as usize);
-                            if release_from < candidate.table.len() {
+                            deadline,
+                        )?;
+                        match outcome {
+                            Some(Bounded::Reached(reached_units)) => {
+                                let bounded = epoch::bounded_mapped_segments(
+                                    &candidate.table,
+                                    candidate.reserved,
+                                    reached_units,
+                                );
+                                let release_from = pos.max(bounded as usize);
+                                if release_from < candidate.table.len() {
+                                    let released = release_region_tail(
+                                        &release_ctx,
+                                        inbox,
+                                        &mut candidate,
+                                        (release_from, bounded),
+                                        dual_peer,
+                                        "unpinned_tail",
+                                        &mut credited_peers,
+                                    )?;
+                                    freed_bytes = freed_bytes.saturating_add(released);
+                                }
+                            }
+                            None => {
+                                let bounded = u32::try_from(pos).unwrap_or(u32::MAX);
                                 let released = release_region_tail(
                                     &release_ctx,
                                     inbox,
                                     &mut candidate,
-                                    (release_from, bounded),
+                                    (pos, bounded),
                                     dual_peer,
                                     "unpinned_tail",
                                     &mut credited_peers,
                                 )?;
                                 freed_bytes = freed_bytes.saturating_add(released);
                             }
-                        }
-                        None => {
-                            let bounded = u32::try_from(pos).unwrap_or(u32::MAX);
-                            let released = release_region_tail(
-                                &release_ctx,
-                                inbox,
-                                &mut candidate,
-                                (pos, bounded),
-                                dual_peer,
-                                "unpinned_tail",
-                                &mut credited_peers,
-                            )?;
-                            freed_bytes = freed_bytes.saturating_add(released);
-                        }
-                        Some(Bounded::Held { units, reach, .. }) => {
-                            if let Some((partial, bounded)) = partial_release_from(
-                                inbox,
-                                &candidate,
-                                unpinned_kept,
-                                units,
-                                reach,
-                            )? {
-                                let released = release_region_tail(
-                                    &release_ctx,
+                            Some(Bounded::Held { units, reach, .. }) => {
+                                if let Some((partial, bounded)) = partial_release_from(
                                     inbox,
-                                    &mut candidate,
-                                    (partial, bounded),
-                                    dual_peer,
-                                    "unpinned_tail_partial",
-                                    &mut credited_peers,
-                                )?;
-                                freed_bytes = freed_bytes.saturating_add(released);
+                                    &candidate,
+                                    unpinned_kept,
+                                    units,
+                                    reach,
+                                )? {
+                                    let released = release_region_tail(
+                                        &release_ctx,
+                                        inbox,
+                                        &mut candidate,
+                                        (partial, bounded),
+                                        dual_peer,
+                                        "unpinned_tail_partial",
+                                        &mut credited_peers,
+                                    )?;
+                                    freed_bytes = freed_bytes.saturating_add(released);
+                                }
                             }
+                            Some(Bounded::Ended(_)) => return Ok(None),
+                            Some(Bounded::Unkept { .. }) => {}
                         }
-                        Some(Bounded::Ended(_)) => return Ok(None),
-                        Some(Bounded::Unkept { .. }) => {}
-                    }
-                    if freed_bytes >= bytes {
-                        break;
+                        if freed_bytes >= bytes {
+                            break;
+                        }
                     }
                 }
             }
-            if had_retained && !has_unshared_tail(&candidate.table, true) {
-                retained_releasable = retained_releasable.saturating_sub(1);
+            if had_retained {
+                retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                if !has_unshared_tail(&candidate.table, true) {
+                    retained_releasable = retained_releasable.saturating_sub(1);
+                }
             }
             let mut allows_wait = false;
             if let Some((_, exact_kept)) = tail_plan(
@@ -1069,7 +1107,7 @@ fn reclaim_claimed_regions(
 
         if !hlse_core::buffer_pool::allows_switch_reclaim_bound(
             candidate.retained,
-            retained_releasable > 0,
+            retained_unpinned_remaining > 0,
             running_reach_bytes,
             kept_bytes,
         ) {
@@ -1117,8 +1155,11 @@ fn reclaim_claimed_regions(
                     )?;
                     freed_bytes = freed_bytes.saturating_add(released);
                 }
-                if had_retained && !has_unshared_tail(&candidate.table, true) {
-                    retained_releasable = retained_releasable.saturating_sub(1);
+                if had_retained {
+                    retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+                    if !has_unshared_tail(&candidate.table, true) {
+                        retained_releasable = retained_releasable.saturating_sub(1);
+                    }
                 }
                 let allows_wait = requests > 0
                     && bytes > freed_bytes
@@ -1153,8 +1194,11 @@ fn reclaim_claimed_regions(
             )?;
             freed_bytes = freed_bytes.saturating_add(released);
         }
-        if had_retained && !has_unshared_tail(&candidate.table, true) {
-            retained_releasable = retained_releasable.saturating_sub(1);
+        if had_retained {
+            retained_unpinned_remaining = retained_unpinned_remaining.saturating_sub(1);
+            if !has_unshared_tail(&candidate.table, true) {
+                retained_releasable = retained_releasable.saturating_sub(1);
+            }
         }
     }
 

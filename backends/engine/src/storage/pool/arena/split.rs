@@ -401,12 +401,22 @@ pub(crate) struct StepLayout {
 
 /// Shared atomic + mutex state for incremental `column = 1` step-page chunk mapping on one rank.
 ///
-/// Lock hierarchy invariant: `Mutex<KvStorage>` may acquire `gate` on the worker demand-paging
-/// path, while off-worker background growth acquires ONLY `gate` and NEVER locks
-/// `Mutex<KvStorage>` while holding `gate` (eliminating any lock-order inversion).
+/// Lock hierarchy invariant: `StepGrowHandle::map_to` and `StepGrowHandle::release_all` execute
+/// completely outside `Mutex<KvStorage>`, and `release_all` NEVER holds `gate` while waiting on
+/// [`Extent::wait_all_returned`] so in-flight forward launches and concurrent demand-paging calls
+/// cannot self-deadlock on `gate`.
 pub(crate) struct StepChunkState {
     gate: Mutex<()>,
     mapped: AtomicUsize,
+    /// Number of active `release_all` invocations draining step-page leases; background growth
+    /// (`wait == true`) yields cleanly rather than racing a drain release.
+    releasing: AtomicUsize,
+    /// Number of active `release_all` invocations currently awaiting `Extent::wait_all_returned`
+    /// outside `gate`.
+    waiting_leases: AtomicUsize,
+    /// Number of active foreground on-demand `map_to(..., wait == false)` calls; background growth
+    /// yields between chunks so it never stalls a serving step behind multi-chunk pre-mapping.
+    foreground_waiters: AtomicUsize,
 }
 
 impl StepChunkState {
@@ -414,11 +424,30 @@ impl StepChunkState {
         Self {
             gate: Mutex::new(()),
             mapped: AtomicUsize::new(mapped),
+            releasing: AtomicUsize::new(0),
+            waiting_leases: AtomicUsize::new(0),
+            foreground_waiters: AtomicUsize::new(0),
         }
     }
 
     pub(crate) fn mapped(&self) -> usize {
         self.mapped.load(Ordering::Acquire)
+    }
+}
+
+/// RAII counter decrementing an [`AtomicUsize`] on every exit path (normal return, `?`, or panic).
+struct AtomicCounterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> AtomicCounterGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for AtomicCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -477,6 +506,26 @@ impl StepGrowHandle {
         self.chunk_lengths[..mapped].iter().sum()
     }
 
+    /// Whether a `release_all` call is currently parked in `Extent::wait_all_returned` outside
+    /// `StepChunkState::gate`.
+    #[cfg(test)]
+    pub(crate) fn is_waiting_for_leases(&self) -> bool {
+        self.state.waiting_leases.load(Ordering::Acquire) > 0
+    }
+
+    /// Number of foreground `map_to(..., wait = false)` callers currently active.
+    #[cfg(test)]
+    pub(crate) fn foreground_waiters(&self) -> usize {
+        self.state.foreground_waiters.load(Ordering::Acquire)
+    }
+
+    /// Acquires `StepChunkState::gate` directly so tests can deterministically hold a concurrent
+    /// `map_to` at the VMM gate while asserting `Mutex<KvStorage>` stays unlocked.
+    #[cfg(test)]
+    pub(crate) fn lock_gate(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock(&self.state.gate)
+    }
+
     /// Maps and zeroes any unmapped leading step-page chunks up to `target_chunks`.
     ///
     /// - When `wait` is `true` (off-worker background growth on `rank.stream`), awaits each chunk's
@@ -495,18 +544,36 @@ impl StepGrowHandle {
         if self.state.mapped() >= target {
             return Ok((0, None));
         }
-        let _guard = lock(&self.state.gate);
-        let mut current = self.state.mapped();
-        if current >= target {
-            return Ok((0, None));
-        }
 
-        let mut offset =
-            self.step_va_start + self.chunk_lengths[..current].iter().copied().sum::<u64>();
+        let _fg_guard = (!wait).then(|| AtomicCounterGuard::enter(&self.state.foreground_waiters));
         let mut mapped_now = 0usize;
         let mut pending_zero: Option<Event<Recording>> = None;
 
-        while current < target {
+        // Acquire `state.gate` one chunk at a time so background `grow_step_pages` (`wait == true`)
+        // yields cleanly between chunks whenever a foreground demand-paging call or drain
+        // `release_all` arrives.
+        loop {
+            if self.state.mapped() >= target {
+                break;
+            }
+            if wait
+                && (self.state.releasing.load(Ordering::Acquire) > 0
+                    || self.state.foreground_waiters.load(Ordering::Acquire) > 0)
+            {
+                break;
+            }
+
+            let _guard = lock(&self.state.gate);
+            let current = self.state.mapped();
+            if current >= target {
+                break;
+            }
+            if wait && self.state.releasing.load(Ordering::Acquire) > 0 {
+                break;
+            }
+
+            let offset =
+                self.step_va_start + self.chunk_lengths[..current].iter().copied().sum::<u64>();
             let length = self.chunk_lengths[current];
             if let Some(storage) = &self.storage {
                 let part_idx = self.part_start + current;
@@ -548,17 +615,16 @@ impl StepGrowHandle {
                 }
             }
 
-            current += 1;
-            offset += length;
+            let next = current + 1;
             mapped_now += 1;
-            self.state.mapped.store(current, Ordering::Release);
-            self.extent.set_step_end(offset);
+            self.state.mapped.store(next, Ordering::Release);
+            self.extent.set_step_end(offset + length);
         }
 
         if mapped_now > 0 {
             tracing::info!(
                 mapped_now,
-                mapped_chunks = current,
+                mapped_chunks = self.state.mapped(),
                 total_chunks = self.chunk_lengths.len(),
                 mapped_bytes = self.mapped_bytes(),
                 background = wait,
@@ -574,65 +640,93 @@ impl StepGrowHandle {
     /// resumed (`KvStorage::ensure_step_slots`).
     ///
     /// Callers must ensure no forward batch or GPU kernel on this rank is accessing step pages
-    /// (`running == 0 && in_flight == 0` and worker stream drained) before calling.
+    /// (`running == 0 && in_flight == 0` and worker stream drained) before calling. Any blocking
+    /// wait on [`Extent::wait_all_returned`] executes strictly outside `state.gate` so concurrent
+    /// demand-paging or resumption never deadlocks behind an in-flight lease.
     pub(crate) fn release_all(&self) -> Result<(usize, u64)> {
-        let _guard = lock(&self.state.gate);
-        let current = self.state.mapped();
-        let chunks_to_release = match &self.storage {
-            Some(storage) => collect_step_release_chunks(current, self.chunk_lengths.len(), |i| {
-                storage.segment_mapped(self.part_start + i).unwrap_or(false)
-            }),
-            None => (0..current).collect(),
-        };
-        if chunks_to_release.is_empty() {
-            return Ok((0, 0));
-        }
+        self.release_all_within(RETURN_BOUND)
+    }
 
-        let current_bytes: u64 = self.chunk_lengths[..current].iter().copied().sum();
-        let released_bytes: u64 = chunks_to_release
-            .iter()
-            .map(|&i| self.chunk_lengths[i])
-            .sum();
-        self.extent.set_step_end(self.step_va_start);
-        self.state.mapped.store(0, Ordering::Release);
+    /// [`Self::release_all`] with an explicit lease-drain timeout bound (used by deterministic
+    /// unit tests without 60-second waits).
+    pub(crate) fn release_all_within(&self, bound: std::time::Duration) -> Result<(usize, u64)> {
+        let _releasing = AtomicCounterGuard::enter(&self.state.releasing);
+        let deadline = std::time::Instant::now() + bound;
 
-        // Drain any finishing forward launch or copy lease on this arena before unmapping
-        // `column = 1` physical segments (fast path: empty ledger returns immediately).
-        if let Err(error) = self.extent.wait_all_returned(RETURN_BOUND) {
-            self.state.mapped.store(current, Ordering::Release);
-            self.extent.set_step_end(self.step_va_start + current_bytes);
-            return Err(error);
-        }
-
-        if let Some(storage) = &self.storage {
-            let indices: Vec<usize> = chunks_to_release
-                .iter()
-                .map(|&i| self.part_start + i)
-                .collect();
-            if let Err(error) = storage.release_segments(&indices) {
-                // Expose only the contiguous leading mapped prefix to `Extent::step_end` so
-                // kernels can never fault on an unmapped lower chunk; any non-prefix residual
-                // chunk past a hole is picked up cleanly by a retry `release_all` or reused and
-                // zeroed by `map_to`.
-                let surviving = contiguous_mapped_prefix(self.chunk_lengths.len(), |i| {
-                    storage.segment_mapped(self.part_start + i).unwrap_or(false)
-                });
-                let surviving_bytes: u64 = self.chunk_lengths[..surviving].iter().copied().sum();
-                self.state.mapped.store(surviving, Ordering::Release);
-                self.extent
-                    .set_step_end(self.step_va_start + surviving_bytes);
-                return Err(error);
+        loop {
+            let guard = lock(&self.state.gate);
+            let current = self.state.mapped();
+            let chunks_to_release = match &self.storage {
+                Some(storage) => {
+                    collect_step_release_chunks(current, self.chunk_lengths.len(), |i| {
+                        storage.segment_mapped(self.part_start + i).unwrap_or(false)
+                    })
+                }
+                None => (0..current).collect(),
+            };
+            if chunks_to_release.is_empty() {
+                return Ok((0, 0));
             }
-        }
 
-        let released_chunks = chunks_to_release.len();
-        tracing::info!(
-            released_chunks,
-            total_chunks = self.chunk_lengths.len(),
-            released_bytes,
-            "released idle chunked VMM step pages"
-        );
-        Ok((released_chunks, released_bytes))
+            let current_bytes: u64 = self.chunk_lengths[..current].iter().copied().sum();
+            let released_bytes: u64 = chunks_to_release
+                .iter()
+                .map(|&i| self.chunk_lengths[i])
+                .sum();
+
+            // Publish the hidden extent (`mapped = 0`, `step_end = step_va_start`) under
+            // `state.gate`, then perform a non-blocking lease check. If any launch lease is still
+            // live, restore visibility, DROP `state.gate`, and await `wait_all_returned` completely
+            // outside the mutex so concurrent `map_to` never stalls for `RETURN_BOUND`.
+            self.extent.set_step_end(self.step_va_start);
+            self.state.mapped.store(0, Ordering::SeqCst);
+
+            if self
+                .extent
+                .wait_all_returned(std::time::Duration::ZERO)
+                .is_err()
+            {
+                self.state.mapped.store(current, Ordering::Release);
+                self.extent.set_step_end(self.step_va_start + current_bytes);
+                let _waiting = AtomicCounterGuard::enter(&self.state.waiting_leases);
+                drop(guard);
+
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                self.extent.wait_all_returned(remaining)?;
+                continue;
+            }
+
+            if let Some(storage) = &self.storage {
+                let indices: Vec<usize> = chunks_to_release
+                    .iter()
+                    .map(|&i| self.part_start + i)
+                    .collect();
+                if let Err(error) = storage.release_segments(&indices) {
+                    // Expose only the contiguous leading mapped prefix to `Extent::step_end` so
+                    // kernels can never fault on an unmapped lower chunk; any non-prefix residual
+                    // chunk past a hole is picked up cleanly by a retry `release_all` or reused
+                    // and zeroed by `map_to`.
+                    let surviving = contiguous_mapped_prefix(self.chunk_lengths.len(), |i| {
+                        storage.segment_mapped(self.part_start + i).unwrap_or(false)
+                    });
+                    let surviving_bytes: u64 =
+                        self.chunk_lengths[..surviving].iter().copied().sum();
+                    self.state.mapped.store(surviving, Ordering::Release);
+                    self.extent
+                        .set_step_end(self.step_va_start + surviving_bytes);
+                    return Err(error);
+                }
+            }
+
+            let released_chunks = chunks_to_release.len();
+            tracing::info!(
+                released_chunks,
+                total_chunks = self.chunk_lengths.len(),
+                released_bytes,
+                "released idle chunked VMM step pages"
+            );
+            return Ok((released_chunks, released_bytes));
+        }
     }
 }
 
@@ -702,36 +796,68 @@ pub(crate) const fn balanced_dual_rw(total: u32) -> u32 {
     }
 }
 
-/// Computes initial or grown `(target_ro, target_rw)` segment counts summing to `target_total`
-/// for a dual-arena (`"always"`) rank whose full region spans `units` segments and currently
-/// holds `existing = (existing_ro, existing_rw)` segments in the buffer pool's segment tables.
+/// Computes the physical segment count for `MutableArena` (`kv_rw`) derived purely from the
+/// rank's [`CacheLayout`], active `slots`, pipeline `queue_depth`, physical segment size
+/// `seg_bytes`, and total dual-arena capacity `total_segments` (zero magic numbers, zero model or
+/// hardware special cases).
 ///
-/// Enforces the symmetric 1:1 dual-arena bisection invariant (`balanced_dual_rw(target_total)`):
-/// - Fresh arenas (`existing == (0, 0)`) divide `target_total` symmetrically between
-///   `ImmutableArena` (`ro`) and `MutableArena` (`rw`), giving `rw` the single segment when
-///   `target_total == 1`.
-/// - Existing arenas preserve `existing_ro` and `existing_rw` without shrinking either and direct
-///   newly added segments into `MutableArena` (`rw`) first until `rw >= balanced_dual_rw(target_total)`
-///   before funding additional `ImmutableArena` (`ro`) segments.
-pub(crate) fn initial_dual_seed(
-    units: u32,
-    (existing_ro, existing_rw): (u32, u32),
-    target_total: u32,
-) -> (u32, u32) {
-    if target_total == 0 {
-        return (0, 0);
+/// `MutableArena` holds only active in-flight mutable working pages — not long-lived prefix cache
+/// (which publishes into zero-copy shareable `ImmutableArena`). Each active request slot holds up
+/// to `1 + queue_depth.max(1)` concurrent pages per context class (its live page plus in-flight
+/// newly grown and retiring checkpoint/tail pages awaiting async GPU completion). Grouping by
+/// distinct slab page size and adding one spare headroom segment per distinct page size accounts
+/// for per-size slab-cell isolation without hoarding 50% of a large GPU in idle `kv_rw`. Clamped
+/// to `[1, balanced_dual_rw(total_segments)]` so small pools never starve `ImmutableArena`.
+pub(crate) fn dual_rw_working_segments(
+    layout: &crate::storage::pool::CacheLayout,
+    slots: u32,
+    queue_depth: usize,
+    seg_bytes: u64,
+    total_segments: u32,
+) -> u32 {
+    if total_segments == 0 {
+        return 0;
     }
-    let balanced_rw = balanced_dual_rw(target_total);
-    if existing_ro == 0 && existing_rw == 0 {
-        (target_total.saturating_sub(balanced_rw), balanced_rw)
-    } else {
-        let rw_floor = existing_rw.max(balanced_rw).max(u32::from(units > 0));
-        let ro = existing_ro.min(target_total.saturating_sub(existing_rw));
-        let extra = target_total.saturating_sub(ro.saturating_add(existing_rw));
-        let rw_extra = rw_floor.saturating_sub(existing_rw).min(extra);
-        let rw = existing_rw.saturating_add(rw_extra);
-        (target_total.saturating_sub(rw), rw)
+    let ceiling = balanced_dual_rw(total_segments);
+    if total_segments == 1 || seg_bytes == 0 {
+        return ceiling;
     }
+
+    let concurrent_pages_per_slot =
+        u64::from(slots.max(1)).saturating_mul((queue_depth.max(1) as u64).saturating_add(1));
+    let mut pages_by_size: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+    for class in &layout.classes {
+        for (page_bytes, _) in class.pages() {
+            if page_bytes == 0 {
+                continue;
+            }
+            *pages_by_size.entry(page_bytes).or_insert(0) = pages_by_size
+                .get(&page_bytes)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(concurrent_pages_per_slot);
+        }
+    }
+    if pages_by_size.is_empty() {
+        return 1_u32.min(ceiling);
+    }
+
+    let mut working_segs: u64 = 0;
+    for (page_bytes, total_pages) in pages_by_size {
+        let segs_for_size = if page_bytes > seg_bytes {
+            total_pages.saturating_mul(page_bytes.div_ceil(seg_bytes))
+        } else {
+            let pages_per_seg = (seg_bytes / page_bytes).max(1);
+            total_pages.div_ceil(pages_per_seg)
+        };
+        // Add one spare headroom segment per distinct page size so the slab allocator can open a
+        // fresh cell while an earlier cell retires without stalling active decode.
+        working_segs = working_segs.saturating_add(segs_for_size).saturating_add(1);
+    }
+    u32::try_from(working_segs)
+        .unwrap_or(u32::MAX)
+        .max(1)
+        .min(ceiling)
 }
 
 /// Takes the arena of `parts` segments of units of `unit_bytes` and chunked `step_layout` of step
@@ -755,7 +881,14 @@ pub(super) fn split(
     let ro_create_cap = match (protection.mode, protection.initial_rw_segments) {
         (WriteProtection::Always, Some(_)) => count as u32,
         (WriteProtection::Always, None) => {
-            initial_dual_seed(count as u32, (0, 0), requested_total).0
+            let rw_cap = protection
+                .rw_warm_segments
+                .map(|warm| {
+                    warm.min(balanced_dual_rw(requested_total))
+                        .max(u32::from(requested_total > 0))
+                })
+                .unwrap_or_else(|| balanced_dual_rw(requested_total));
+            requested_total.saturating_sub(rw_cap)
         }
         (WriteProtection::Off, _) => count as u32,
     };
@@ -1010,6 +1143,14 @@ pub(super) fn split(
 
     let all_ro_segments: Vec<CacheSegment> = parts.iter().map(|part| part.segment).collect();
     let dual = if let Some(ro_held) = dual_ro_held {
+        let total_segs = count as u32;
+        let rw_warm_segments = protection
+            .rw_warm_segments
+            .map(|warm| {
+                warm.max(u32::from(total_segs > 0))
+                    .min(balanced_dual_rw(total_segs))
+            })
+            .unwrap_or_else(|| balanced_dual_rw(total_segs));
         let mut shell = DualShell {
             pool: DualPool::new(count),
             mut_va_start: region_bytes + guard_bytes,
@@ -1019,6 +1160,7 @@ pub(super) fn split(
             rw_runs: Vec::new(),
             ro_table_segments: Vec::new(),
             rw_table_segments: Vec::new(),
+            rw_warm_segments,
             rw_demand_segments: 0,
             last_detach: None,
             vmm_in_flight: false,

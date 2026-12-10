@@ -344,6 +344,23 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     // while `kv_ro` receives the shared `ImmutableArena` segments (`ro = 2` out of `HELD = 3`),
     // and its head grants `ro_segments`.
     let mut ranks = loaded(&launch);
+    let (cache_layout, unit_bytes, slots, queue_depth) = {
+        let text = ranks[0].text().unwrap();
+        (
+            Arc::clone(service::lock(&text.cache).layout()),
+            text.unit,
+            ranks[0].model_runner.slots(),
+            ranks[0].model_runner.queue_depth().unwrap_or(2),
+        )
+    };
+    let least = super::memory::fewest_units(&cache_layout, unit_bytes);
+    let warm_rw = crate::storage::pool::dual_rw_working_segments(
+        &cache_layout,
+        slots,
+        queue_depth,
+        unit_bytes,
+        NUMBERING,
+    );
     text_rank(&mut ranks).units = NUMBERING;
     text_rank(&mut ranks).first = HELD;
     let open = stated(&launch, &ranks);
@@ -357,7 +374,11 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
     let (region, segments) = created[0].clone();
     let (ro_region, ro_segments) = created[1].clone();
     assert!(segments.is_empty(), "dual kv_rw must stay unsegmented");
-    let (expected_ro, _) = crate::storage::pool::initial_dual_seed(NUMBERING, (0, 0), HELD);
+    let initial_rw = warm_rw
+        .min(crate::storage::pool::balanced_dual_rw(HELD))
+        .max(least.min(HELD))
+        .min(HELD);
+    let expected_ro = HELD.saturating_sub(initial_rw);
     assert_eq!(ro_segments.len(), expected_ro as usize);
     let ro_held = ro_segments.len() as u32;
     lost.grant(&region, &segments).unwrap();
@@ -415,7 +436,11 @@ fn a_relaunch_maps_the_segments_its_lost_predecessor_left_and_creates_none_past_
 
     let created = open_ranks(&mut successors, &successor_open, &successor_opened).unwrap();
     assert_eq!(created.len(), 2);
-    let (target_ro, _) = crate::storage::pool::initial_dual_seed(NUMBERING, (0, 0), NUMBERING);
+    let seed_rw = warm_rw.max(least.max(1)).min(NUMBERING.saturating_sub(1));
+    let target_ro = NUMBERING
+        .saturating_sub(seed_rw)
+        .max(ro_held)
+        .min(NUMBERING.saturating_sub(seed_rw));
     assert!(created[0].1.is_empty(), "dual kv_rw must stay unsegmented");
     let past_ro: Vec<(u64, u32)> = created[1]
         .1

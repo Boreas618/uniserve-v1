@@ -777,6 +777,128 @@ fn dual_arena_sync_host_accepts_imported_blocks_moved_to_immutable_and_direct_ro
     );
 }
 
+/// Regression for MNNVL `E06` 29.9s + Fig2 `#2` 150.3ms `segments.rs:953` `Mutex<KvStorage>`
+/// contention: `KvStorage::sync_tables_unlocked` releases `Mutex<KvStorage>` BEFORE entering
+/// `StepGrowHandle::map_to`, so concurrent readers (`segments.rs:953` `dual_pool_units`) acquire
+/// `Mutex<KvStorage>` immediately even while `map_to` blocks on Storage Server / CUDA VMM.
+#[test]
+fn sync_tables_unlocked_maps_step_chunks_outside_cache_mutex() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use proto::config::WriteProtection;
+    use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId};
+
+    use crate::storage::pool::step::{STEP_CHUNK_SLOTS, StepCounts};
+
+    let layout = hybrid_gpu_layout();
+    let unit_bytes = super::layout::MAX_ALIGN;
+    let slots = STEP_CHUNK_SLOTS * 2 + 4;
+    let spares_per_slot = 3u32;
+    let config = super::KvCacheConfig {
+        layout: Arc::clone(&layout),
+        units: 4,
+        unit_bytes,
+        slots,
+        width: 4,
+        segments: None,
+        workspace_bytes: 1 << 20,
+        step: StepCounts {
+            pages: slots * spares_per_slot,
+        },
+        queue_depth: 2,
+        write_protection: WriteProtection::Off,
+    };
+    let cache = KvStorage::meta_with_step_chunks(config, Some(1)).expect("meta chunked cache");
+    let handle = cache.step_grow_handle().expect("chunked step handle");
+    assert!(
+        handle.total_chunks() >= 3,
+        "expected >= 3 step chunks for {slots} slots"
+    );
+    assert_eq!(handle.mapped_chunks(), 1);
+
+    let target_slot = STEP_CHUNK_SLOTS + 1;
+    assert!(
+        cache.pending_step_grow(target_slot).is_some(),
+        "slot in chunk 2 must report pending step grow before sync"
+    );
+
+    let (ovw_class, ovw) = layout.overwritten().next().unwrap();
+    let mut host = super::PageTable::new(GroupId(0), &[(0, unit_bytes)], &[1, 1]);
+    host.map(
+        target_slot,
+        RequestId(1),
+        Some(&Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        }),
+        &Completion::Attached { slot: target_slot },
+    )
+    .expect("attach slot");
+    let page = Page {
+        arena: 0,
+        offset: 0,
+        bytes: ovw.bytes,
+    };
+    host.map(
+        target_slot,
+        RequestId(2),
+        Some(&Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(ovw_class, 16)])],
+        }),
+        &Completion::Place {
+            owner: OwnerId(1),
+            through: 16,
+            blocks: vec![(ovw_class, 0, vec![page])],
+        },
+    )
+    .expect("map overwritten slot into host table");
+
+    let cache = Arc::new(Mutex::new(cache));
+    let gate = handle.lock_gate();
+    let cache_bg = Arc::clone(&cache);
+    let worker =
+        std::thread::spawn(move || KvStorage::sync_tables_unlocked(&cache_bg, &host, None));
+
+    // Wait deterministically until `sync_tables_unlocked` has dropped `Mutex<KvStorage>` and
+    // entered `StepGrowHandle::map_to` (parked on `gate`).
+    let entered = Instant::now();
+    while handle.foreground_waiters() == 0 {
+        assert!(
+            entered.elapsed() < Duration::from_secs(2),
+            "sync_tables_unlocked never entered StepGrowHandle::map_to"
+        );
+        std::hint::spin_loop();
+    }
+
+    // Prove `Mutex<KvStorage>` is completely unlocked while `map_to` is blocked!
+    {
+        let probe = cache
+            .try_lock()
+            .expect("Mutex<KvStorage> must NOT be held while StepGrowHandle::map_to blocks");
+        assert_eq!(probe.step_grow_handle().unwrap().mapped_chunks(), 1);
+    }
+
+    drop(gate);
+    worker
+        .join()
+        .expect("worker thread joined")
+        .expect("sync_tables_unlocked succeeds");
+    assert_eq!(
+        handle.mapped_chunks(),
+        2,
+        "sync_tables_unlocked must map chunk 2 for slot {target_slot}"
+    );
+    assert!(
+        service::lock(&cache)
+            .pending_step_grow(target_slot)
+            .is_none(),
+        "steady-state fast path sees mapped_chunks >= needed after sync"
+    );
+}
+
 /// Hybrid full-attention + gated-delta layout used by the Layer 3 GPU tests.
 fn hybrid_gpu_layout() -> std::sync::Arc<super::CacheLayout> {
     let kv_field = |name: &str| StateField {

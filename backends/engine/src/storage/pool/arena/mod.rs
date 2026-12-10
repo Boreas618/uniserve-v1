@@ -72,7 +72,7 @@ use storage::runtime::Page;
 pub(crate) use extent::Extent;
 pub(crate) use split::{
     SplitRelease, SplitRestore, StepChunkState, StepGrowHandle, StepLayout, balanced_dual_rw,
-    initial_dual_seed,
+    dual_rw_working_segments,
 };
 pub(crate) use view::Spare;
 pub use view::View;
@@ -94,8 +94,12 @@ pub(crate) struct ArenaProtection {
     pub mode: WriteProtection,
     /// Optional explicit initial `MutableArena` local segment count (supplied by `open_rank` when
     /// `kv_ro` and `kv_rw` segment tables are already partitioned across epochs/relaunch). When
-    /// `None`, `Arena::open` partitions `requested_total` via [`initial_dual_seed`].
+    /// `None`, `Arena::open` partitions `requested_total` using `rw_warm_segments`.
     pub initial_rw_segments: Option<u32>,
+    /// Optional layout-derived steady working-set target (in segments) for `MutableArena`
+    /// (`kv_rw`). When `None` (synthetic tests without a `CacheLayout`), falls back to
+    /// `balanced_dual_rw(total_segments)`.
+    pub rw_warm_segments: Option<u32>,
     /// Optional prefix cap on predecessor-owned retained segments mapped immediately during
     /// `Arena::open`. When `Some(prefix)`, segments `prefix..` owned by an earlier epoch stay
     /// unmapped (and therefore unshared on the predecessor) while `step_pages`, `Slots`,
@@ -109,6 +113,7 @@ impl Default for ArenaProtection {
         Self {
             mode: WriteProtection::Always,
             initial_rw_segments: None,
+            rw_warm_segments: None,
             defer_shared_prefix: None,
         }
     }

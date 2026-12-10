@@ -1602,10 +1602,13 @@ pub(crate) mod wiring {
     ///   (`KvStorage::holds`).
     pub(crate) fn page_work(cache: Arc<Mutex<KvStorage>>, stream: Option<Stream>) -> PageWorkHook {
         Box::new(move |work: PageWork<'_>| {
+            if let PageWork::Tables(tables) = work {
+                return KvStorage::sync_tables_unlocked(&cache, tables, stream.as_ref());
+            }
             let mut cache = lock(&cache);
 
             match work {
-                PageWork::Tables(tables) => cache.sync_tables(tables, stream.as_ref())?,
+                PageWork::Tables(_) => unreachable!(),
                 PageWork::Moves(moves, completion) => {
                     *completion = cache.move_pages(moves, stream.as_ref())?;
                 }
