@@ -10,9 +10,8 @@ installation places the executable in ``<prefix>/bin`` and the libraries in
 so the installation works wherever its prefix lies.
 
 The package is built from a tree laid out as the HLSE repository is: the
-repository itself, or the component's source release
-(``tools/release/media_source.sh``), whose ``backends/media/archives`` holds
-the source archives so that the build fetches none. It has no source
+repository itself, or an offline source release whose ``backends/media/archives``
+holds the source archives so that the build fetches none. It has no source
 distribution of its own: its Corresponding Source is that source release.
 """
 
@@ -169,9 +168,8 @@ class sdist_refused(sdist):  # noqa: N801
     def run(self) -> None:
         raise SystemExit(
             "hlse-media has no source distribution of its own: its "
-            "Corresponding Source is the source release that "
-            "tools/release/media_source.sh makes; build a wheel from this "
-            "directory instead (`pip wheel`, `uv build --wheel`)"
+            "Corresponding Source is the complete repository source release; "
+            "build a wheel from this directory instead (`pip wheel`, `uv build --wheel`)"
         )
 
 

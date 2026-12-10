@@ -11,7 +11,7 @@ use proto::media::ArtifactMedia as _;
 use service::Connection;
 
 use crate::codec;
-use crate::limits::{CALL_DEADLINE, elements};
+use crate::limits::{ChildLimits, STREAM_CHUNK_BYTES, elements_within};
 use crate::mux::Mp4Muxer;
 use crate::probe;
 use crate::read;
@@ -28,6 +28,7 @@ pub struct Service {
     containers: Mutex<BTreeMap<u64, Mp4Muxer>>,
     /// The CPU time each request may use, armed before it runs; `None` arms nothing.
     cpu_per_call: Option<Duration>,
+    limits: ChildLimits,
 }
 
 impl Service {
@@ -36,10 +37,17 @@ impl Service {
         Self::default()
     }
 
+    /// Configures the resource limits enforced by this service.
+    #[must_use]
+    pub fn with_limits(mut self, limits: ChildLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Before each request, limits this process's CPU time (`RLIMIT_CPU`) to what earlier
     /// requests used plus `limit`, so one request that runs away is killed by the kernel
     /// (`SIGXCPU`) however its deadline fares. For the process the service owns: the
-    /// `hlse-media` binary arms [`crate::limits::CALL_CPU`].
+    /// `hlse-media` binary arms [`crate::limits::ChildLimits::cpu_limit`].
     #[must_use]
     pub fn cpu_per_call(mut self, limit: Duration) -> Self {
         self.cpu_per_call = Some(limit);
@@ -102,7 +110,7 @@ impl Service {
             }
             Request::RequireCodecs => {
                 ensure_no_descriptors(&descriptors)?;
-                codec::require_codecs()?;
+                codec::require_codecs_with_limits(&self.limits)?;
                 Ok((Response::Ok, Vec::new()))
             }
             Request::ProbeContainer {
@@ -113,14 +121,14 @@ impl Service {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
                 let refs: Vec<&str> = formats.iter().map(String::as_str).collect();
-                let timeout = Duration::from_millis(timeout_ms).min(CALL_DEADLINE);
+                let timeout = Duration::from_millis(timeout_ms).min(self.limits.call_deadline);
                 let container = probe::probe_container(slice, &refs, timeout)?;
                 Ok((Response::Container(container), Vec::new()))
             }
             Request::DecodedTrack { bytes } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let slice = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let track = probe::decoded_track(slice)?;
+                let track = probe::decoded_track_with_limits(slice, &self.limits)?;
                 Ok((Response::AudioTrack(track), Vec::new()))
             }
             Request::EncodeVideoUnit {
@@ -131,13 +139,14 @@ impl Service {
             } => {
                 let mapped = map_optional_payload(bytes, descriptors)?;
                 let pixels = mapped.as_ref().map_or(&[][..], |media| media.bytes());
-                let unit = codec::encode_video_unit(
+                let unit = codec::encode_video_unit_with_limits(
                     Rgb24Frames {
                         pixels,
                         width,
                         height,
                     },
                     frame_rate,
+                    &self.limits,
                 )?;
                 media_reply(&unit)
             }
@@ -163,12 +172,17 @@ impl Service {
                 }
                 // Decode directly into the exact target sample count (truncating or zero-padding
                 // in one allocation) so `codec::encode_audio_track` never makes a second padded copy.
-                let total_elements = elements::<i16>("an audio track", &[samples, channels])?;
+                let total_elements = elements_within::<i16>(
+                    "an audio track",
+                    &[samples, channels],
+                    self.limits.output_bytes,
+                )?;
                 let mut pcm = vec![0_i16; total_elements];
                 for (slot, chunk) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
                     *slot = i16::from_le_bytes(*chunk);
                 }
-                let track = codec::encode_audio_track(&pcm, samples, rate)?;
+                let track =
+                    codec::encode_audio_track_with_limits(&pcm, samples, rate, &self.limits)?;
                 media_reply(&track)
             }
             Request::OpenContainer {
@@ -189,7 +203,8 @@ impl Service {
                         return Err(Error::invalid(format!("container {id} is already open")));
                     }
                 }
-                let container = Mp4Muxer::open(slice, frame_rate, audio_rate)?;
+                let container =
+                    Mp4Muxer::open_with_limits(slice, frame_rate, audio_rate, &self.limits)?;
                 let mut containers = self
                     .containers
                     .lock()
@@ -214,7 +229,7 @@ impl Service {
                 let container = containers
                     .get_mut(&id)
                     .ok_or_else(|| Error::invalid(format!("container {id} is not open")))?;
-                let next = container.append(slice, offset)?;
+                let next = container.append_with_limits(slice, offset, &self.limits)?;
                 Ok((Response::Offset { next }, Vec::new()))
             }
             Request::FinishContainer { id, audio_bytes } => {
@@ -226,7 +241,7 @@ impl Service {
                     .unwrap_or_else(|error| error.into_inner())
                     .remove(&id)
                     .ok_or_else(|| Error::invalid(format!("container {id} is not open")))?;
-                let mp4 = container.finish(slice)?;
+                let mp4 = container.finish_with_limits(slice, &self.limits)?;
                 media_reply(&mp4)
             }
             Request::CloseContainer { id } => {
@@ -254,12 +269,13 @@ impl Service {
                     samples,
                     rate,
                 };
-                let out_samples = elements::<f32>(
+                let out_samples = elements_within::<f32>(
                     "a stereo audio track",
                     &[samples, codec::PCM_CHANNELS as usize],
+                    self.limits.output_bytes,
                 )?;
                 let mut pcm = vec![0.0_f32; out_samples];
-                read::read_audio(slice, &transform, &mut pcm)?;
+                read::read_audio_with_limits(slice, &transform, &mut pcm, &self.limits)?;
                 f32_media_reply(&pcm)
             }
             Request::ReadVideo {
@@ -282,7 +298,7 @@ impl Service {
                     vae_frames,
                     start_frame,
                 };
-                let out_bytes = elements::<u8>(
+                let out_bytes = elements_within::<u8>(
                     "a video clip",
                     &[
                         frames as usize,
@@ -290,9 +306,10 @@ impl Service {
                         resolution.1 as usize,
                         3,
                     ],
+                    self.limits.output_bytes,
                 )?;
                 let mut pixels = vec![0_u8; out_bytes];
-                read::read_video(&file, &clip, &mut pixels)?;
+                read::read_video_with_limits(&file, &clip, &mut pixels, &self.limits)?;
                 media_reply(&pixels)
             }
         }
@@ -323,8 +340,8 @@ fn f32_media_reply(samples: &[f32]) -> Result<(Response, Vec<OwnedFd>)> {
         .checked_mul(size_of::<f32>())
         .ok_or_else(|| Error::invalid("audio reply byte count exceeds address space"))?;
     let fd = seal_from_writer(byte_len, |file| {
-        const CHUNK_FLOATS: usize = 16_384;
-        let mut scratch = [0_u8; CHUNK_FLOATS * size_of::<f32>()];
+        const CHUNK_FLOATS: usize = STREAM_CHUNK_BYTES / size_of::<f32>();
+        let mut scratch = [0_u8; STREAM_CHUNK_BYTES];
         for chunk in samples.chunks(CHUNK_FLOATS) {
             for (slot, &sample) in scratch
                 .as_chunks_mut::<{ size_of::<f32>() }>()

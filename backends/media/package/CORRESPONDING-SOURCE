@@ -9,9 +9,8 @@ release
 where VERSION is this package's version. The source release is offered for
 copying, at no further charge, from the same place as this package (GPLv3
 section 6(d)): whoever conveys this package offers that source release beside
-it, for as long as they offer the package. It is made from the HLSE
-repository at the revision this package is built from, by
-tools/release/media_source.sh, and holds:
+it, for as long as they offer the package. It is assembled from the HLSE
+repository at the revision this package is built from and holds:
 
 - the HLSE sources the executable is built from: the media crate
   (backends/media) and every crate of the repository it depends on by path,

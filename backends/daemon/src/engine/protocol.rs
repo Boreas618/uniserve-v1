@@ -364,12 +364,27 @@ pub enum Stats {
     },
     /// The main process's allocators: each device's budget and the bytes each
     /// of its pools has mapped now.
-    Memory(Vec<wire::DeviceMemory>),
+    Memory {
+        /// The epoch the engine serves.
+        epoch: u64,
+        /// Per-device budget and pool mappings.
+        devices: Vec<wire::DeviceMemory>,
+    },
     /// Where each of the main process's ranks took its weights from since it started.
-    Weights(Vec<wire::WeightLoad>),
+    Weights {
+        /// The epoch the engine serves.
+        epoch: u64,
+        /// Per-rank weight loading byte breakdown.
+        ranks: Vec<wire::WeightLoad>,
+    },
     /// The routing answers of the deployment's schedule the main process
     /// refused since its previous report.
-    RoutingRefusals(u64),
+    RoutingRefusals {
+        /// The epoch the engine serves.
+        epoch: u64,
+        /// Number of schedule routing refusals in this interval.
+        refusals: u64,
+    },
     /// What each checker of the device interface the main process runs checked and refused
     /// since the process started: the region permission map always, the device ledger with
     /// `worker_config.device_check`.
@@ -381,11 +396,19 @@ pub enum Stats {
     },
     /// Shared-memory lock-free atomic counter pages attached by a local engine's schedulers,
     /// in scheduler index order (`0..schedulers`).
-    LivePages(Vec<std::sync::Arc<service::AtomicPage>>),
+    LivePages {
+        /// The epoch the engine serves.
+        epoch: u64,
+        /// Scheduler shared-memory atomic counter pages in scheduler-index order.
+        pages: Vec<std::sync::Arc<service::AtomicPage>>,
+    },
     /// The engine's request link ended, and every request it carried was answered: the engine
     /// reports nothing more, and what it reported no longer stands. The last report a sink
     /// receives.
-    Ended,
+    Ended {
+        /// The epoch the engine served.
+        epoch: u64,
+    },
 }
 
 /// Receives what the engine reports of itself.

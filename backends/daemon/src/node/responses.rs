@@ -7,12 +7,13 @@
 //! the next image (or this one, when the exec does not happen) resumes it.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tracing::warn;
 
-use super::checkpoint::{StreamPauser, StreamSnapshot};
+use super::checkpoint::StreamSnapshot;
 use super::choices::{ChoiceSnapshot, Choices};
 use crate::clock;
 use crate::connections::ConnectionManager;
@@ -39,98 +40,158 @@ struct ActiveStream {
     task: tokio::task::JoinHandle<()>,
 }
 
-#[derive(Default)]
-struct ActiveStreamsState {
-    paused: bool,
-    /// The identity the next response takes: responses are keyed by their own identity, so two
-    /// responses of one connection (a pipelined request's after another's) never collide.
-    next: u64,
-    entries: BTreeMap<u64, ActiveStream>,
-}
-
-/// Registry of in-flight compute response tasks that can pause at a clean event boundary and
-/// serialize their state across an in-place daemon `exec`.
-#[derive(Default)]
+/// Registry of in-flight response tasks and concurrent compute-request admissions.
+///
+/// Tracks every active response so an in-place daemon `exec` or leader switchover can pause
+/// compute responses at a clean event boundary (`pause_all`) and resume them (`resume_paused`) if
+/// the transition does not complete, while also bounding concurrent compute requests and
+/// signalling graceful shutdown once all in-flight compute tasks finish (`drained`).
 pub(crate) struct ActiveStreams {
-    state: Mutex<ActiveStreamsState>,
+    /// `Some(entries)` while accepting responses; `None` once frozen by [`Self::pause_all`] until
+    /// [`Self::resume_paused`] re-opens the registry.
+    entries: Mutex<Option<BTreeMap<u64, ActiveStream>>>,
+    /// Monotonic identity for each registered response so pipelined responses on one connection
+    /// never collide.
+    next: AtomicU64,
+    /// Number of admitted in-flight compute responses.
+    in_flight: AtomicUsize,
+    /// Signalled whenever `in_flight` transitions to zero.
+    drained: tokio::sync::Notify,
     /// What resumes the responses a failed exec had handed over; installed while a deployment
     /// serves.
     resume: Mutex<Option<Resume>>,
 }
 
-/// The responses paused for a daemon `exec` ([`ActiveStreams::pause_all`]). A successful exec
-/// replaces the process and drops nothing; dropping it means the exec did not happen: the
-/// registry takes responses again, and every response handed over goes on in this image.
-pub(crate) struct ActiveStreamsPauseGuard {
-    streams: Arc<ActiveStreams>,
-    snapshots: Vec<StreamSnapshot>,
+impl Default for ActiveStreams {
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(Some(BTreeMap::new())),
+            next: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            drained: tokio::sync::Notify::new(),
+            resume: Mutex::new(None),
+        }
+    }
 }
 
-impl Drop for ActiveStreamsPauseGuard {
+/// Single RAII permit owned by an active response task: releases its [`ActiveStreams`] entry (if
+/// spawned) and decrements the in-flight compute counter (if admitted) on drop.
+pub(super) struct StreamPermit {
+    streams: Arc<ActiveStreams>,
+    entry_id: Option<u64>,
+    counts_in_flight: bool,
+}
+
+impl Drop for StreamPermit {
     fn drop(&mut self) {
-        service::lock(&self.streams.state).paused = false;
-        let resume = service::lock(&self.streams.resume).clone();
-        let snapshots = std::mem::take(&mut self.snapshots);
-        match resume {
-            Some(resume) => {
-                for stream in snapshots {
-                    resume(&self.streams, stream);
-                }
-            }
-            None => {
-                if !snapshots.is_empty() {
-                    warn!(
-                        responses = snapshots.len(),
-                        "responses checkpointed for an exec that did not happen have no deployment to go on in"
-                    );
-                }
-            }
+        if let Some(id) = self.entry_id
+            && let Some(entries) = service::lock(&self.streams.entries).as_mut()
+        {
+            entries.remove(&id);
+        }
+        if self.counts_in_flight && self.streams.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.streams.drained.notify_waiters();
         }
     }
 }
 
 impl ActiveStreams {
+    /// Current number of admitted in-flight compute responses.
+    pub(crate) fn count(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Admits one compute response if fewer than `limit` are currently in flight.
+    pub(super) fn try_admit(self: &Arc<Self>, limit: usize) -> Option<StreamPermit> {
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(StreamPermit {
+                        streams: Arc::clone(self),
+                        entry_id: None,
+                        counts_in_flight: true,
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    /// Admits one already-accepted compute response (e.g. resumed after exec) past any limit.
+    pub(super) fn admit_unbounded(self: &Arc<Self>) -> StreamPermit {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        StreamPermit {
+            streams: Arc::clone(self),
+            entry_id: None,
+            counts_in_flight: true,
+        }
+    }
+
+    /// Waits until every admitted in-flight compute response has dropped its permit.
+    pub(crate) async fn drained(&self) {
+        loop {
+            let notified = self.drained.notified();
+            if self.count() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Starts the response `task` makes for `conn_id`, registered so that an exec's pause
-    /// reaches it; `streamed` says whether its head already left. Returns `false`, starting
-    /// nothing, once [`Self::pause_all`] froze the registry for an exec.
+    /// reaches it; `streamed` says whether its head already left, and `permit` carries any
+    /// pre-acquired compute admission slot. Returns `false`, starting nothing (and releasing any
+    /// `permit`), once [`Self::pause_all`] froze the registry for an exec.
     pub(super) fn spawn<F, Fut>(
         self: &Arc<Self>,
         conn_id: hlse_core::connections::ConnId,
         streamed: bool,
+        permit: Option<StreamPermit>,
         task: F,
     ) -> bool
     where
-        F: FnOnce(PauseRx, ActiveStreamGuard) -> Fut,
+        F: FnOnce(PauseRx, StreamPermit) -> Fut,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let id = {
-            let mut state = service::lock(&self.state);
-            if state.paused {
-                return false;
-            }
-            state.next += 1;
-            state.next - 1
-        };
-        let (pause, pause_rx) = tokio::sync::oneshot::channel();
-        // Made outside the lock: a task that drops its registration at once removes it then.
-        let future = task(
-            pause_rx,
-            ActiveStreamGuard {
-                streams: Arc::clone(self),
-                id,
-            },
-        );
-        let mut state = service::lock(&self.state);
-        if state.paused {
-            // An exec's pause came meanwhile: the response does not start.
-            drop(state);
-            drop(future);
+        if service::lock(&self.entries).is_none() {
             return false;
         }
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let permit = match permit {
+            Some(mut permit) => {
+                permit.entry_id = Some(id);
+                permit
+            }
+            None => StreamPermit {
+                streams: Arc::clone(self),
+                entry_id: Some(id),
+                counts_in_flight: false,
+            },
+        };
+        let (pause, pause_rx) = tokio::sync::oneshot::channel();
+        // Built outside the lock: a task that drops its permit immediately removes its entry then.
+        let future = task(pause_rx, permit);
+        let mut entries = service::lock(&self.entries);
+        let Some(entries) = entries.as_mut() else {
+            // Release the entries mutex before dropping `future`: `future` owns `StreamPermit`
+            // whose `Drop` re-acquires `self.entries`.
+            drop(entries);
+            drop(future);
+            return false;
+        };
         // Spawned under the lock: the task's registration, which its end removes, is in place
         // before it can end.
         let task = tokio::spawn(future);
-        state.entries.insert(
+        entries.insert(
             id,
             ActiveStream {
                 conn_id,
@@ -157,12 +218,11 @@ impl ActiveStreams {
     pub(crate) async fn pause_all(
         self: &Arc<Self>,
         conns: &Arc<ConnectionManager>,
-    ) -> (Vec<StreamSnapshot>, ActiveStreamsPauseGuard) {
-        let pending: Vec<ActiveStream> = {
-            let mut state = service::lock(&self.state);
-            state.paused = true;
-            std::mem::take(&mut state.entries).into_values().collect()
-        };
+    ) -> Vec<StreamSnapshot> {
+        let pending: Vec<ActiveStream> = service::lock(&self.entries)
+            .take()
+            .map(|entries| entries.into_values().collect())
+            .unwrap_or_default();
         let paused = pending.into_iter().map(|stream| async move {
             let ActiveStream {
                 conn_id,
@@ -202,89 +262,32 @@ impl ActiveStreams {
                 }
             }
         });
-        let snapshots: Vec<StreamSnapshot> = futures::future::join_all(paused)
+        futures::future::join_all(paused)
             .await
             .into_iter()
             .flatten()
-            .collect();
-        let guard = ActiveStreamsPauseGuard {
-            streams: Arc::clone(self),
-            snapshots: snapshots.clone(),
-        };
-        (snapshots, guard)
-    }
-}
-
-impl StreamPauser for ActiveStreams {
-    fn pause<'a>(
-        self: Arc<Self>,
-        connections: &'a Arc<ConnectionManager>,
-    ) -> futures::future::BoxFuture<'a, (Vec<StreamSnapshot>, Box<dyn Send + Sync>)> {
-        Box::pin(async move {
-            let (streams, guard) = self.pause_all(connections).await;
-            (streams, Box::new(guard) as Box<dyn Send + Sync>)
-        })
-    }
-}
-
-/// Unconditional in-flight compute-task tracker enforcing optional concurrency limits and
-/// signalling graceful shutdown once all active responder tasks finish.
-#[derive(Default)]
-pub(super) struct InFlightTracker {
-    count: std::sync::atomic::AtomicUsize,
-    drained: tokio::sync::Notify,
-}
-
-impl InFlightTracker {
-    pub(super) fn count(&self) -> usize {
-        self.count.load(std::sync::atomic::Ordering::Acquire)
+            .collect()
     }
 
-    pub(super) fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<InFlightGuard> {
-        let mut current = self.count.load(std::sync::atomic::Ordering::Acquire);
-        loop {
-            if current >= limit {
-                return None;
+    /// Re-opens the registry after a failed exec or refused switchover and resumes every
+    /// checkpointed response in this image.
+    pub(crate) fn resume_paused(self: &Arc<Self>, snapshots: Vec<StreamSnapshot>) {
+        service::lock(&self.entries).get_or_insert_with(BTreeMap::new);
+        let resume = service::lock(&self.resume).clone();
+        match resume {
+            Some(resume) => {
+                for stream in snapshots {
+                    resume(self, stream);
+                }
             }
-            match self.count.compare_exchange_weak(
-                current,
-                current + 1,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(InFlightGuard(Arc::clone(self))),
-                Err(observed) => current = observed,
+            None => {
+                if !snapshots.is_empty() {
+                    warn!(
+                        responses = snapshots.len(),
+                        "responses checkpointed for an exec that did not happen have no deployment to go on in"
+                    );
+                }
             }
-        }
-    }
-
-    pub(super) fn acquire_unbounded(self: &Arc<Self>) -> InFlightGuard {
-        self.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        InFlightGuard(Arc::clone(self))
-    }
-
-    pub(super) async fn drained(&self) {
-        loop {
-            let notified = self.drained.notified();
-            if self.count() == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-pub(super) struct InFlightGuard(Arc<InFlightTracker>);
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        if self
-            .0
-            .count
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
-            == 1
-        {
-            self.0.drained.notify_waiters();
         }
     }
 }
@@ -340,39 +343,23 @@ pub(super) fn end_unfinished(
     conns.close_connection(conn_id);
 }
 
-/// A response's registration in [`ActiveStreams`], which its end removes.
-pub(super) struct ActiveStreamGuard {
-    streams: Arc<ActiveStreams>,
-    id: u64,
-}
-
-impl Drop for ActiveStreamGuard {
-    fn drop(&mut self) {
-        service::lock(&self.streams.state).entries.remove(&self.id);
-    }
-}
-
 /// What every response the daemon drives holds while it runs: its connection, the deployment's
-/// leader and recorder, the connections it writes to, and its registration in [`ActiveStreams`]
-/// with the pause an exec sends it there.
+/// leader and recorder, the connections it writes to, and its [`StreamPermit`] in
+/// [`ActiveStreams`] with the pause an exec sends it there.
 pub(super) struct Response {
     pub(super) conn_id: hlse_core::connections::ConnId,
     pub(super) leader: Arc<Leader>,
     pub(super) recorder: Recorder,
     pub(super) conns: Arc<ConnectionManager>,
     pub(super) pause: PauseRx,
-    pub(super) registration: ActiveStreamGuard,
+    pub(super) permit: StreamPermit,
 }
 
 /// How many times one formatting is attempted again after the serving engines changed under it.
-/// `Leader::wait_client` already waits for a serving engine, so each attempt formats on the
-/// engines serving after one change; the bound ends a formatting whose engines keep changing (a
-/// crash loop) instead of retrying it forever.
+/// `Leader::wait_client_other_than` waits event-driven for a replacement serving engine, so each
+/// attempt formats on a distinct live engine; the bound ends a formatting whose engines keep
+/// changing (a crash loop) instead of retrying it forever.
 const FORMAT_ATTEMPTS: u32 = 8;
-
-/// The pause before a formatting that failed on an engine being replaced is attempted again: a
-/// few scheduler ticks, for the replica's status to name the engine that replaces it.
-const FORMAT_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 struct FormatResult {
     session: Vec<u8>,
@@ -416,9 +403,13 @@ async fn send_format_with(
     // serving engines changed meanwhile the machine refuses it, nothing is written, and the same
     // events are formatted again under the engines serving now.
     let mut attempt = 0u32;
+    let mut replaced: Option<Arc<crate::engine::client::EngineClient>> = None;
     loop {
         let generation = conns.serving_generation().await;
-        let client = match leader.wait_client().await {
+        let client = match match replaced.take() {
+            Some(previous) => leader.wait_client_other_than(&previous).await,
+            None => leader.wait_client().await,
+        } {
             Ok(client) => client,
             Err(error) => {
                 warn!(conn_id, %error, "no serving engine available to format a response");
@@ -482,7 +473,7 @@ async fn send_format_with(
             {
                 warn!(conn_id, attempt, %error, "formatting hit a replaced or ended engine; waiting for a live engine");
                 attempt += 1;
-                tokio::time::sleep(FORMAT_RETRY_DELAY).await;
+                replaced = Some(client);
             }
             Err(error) => {
                 warn!(conn_id, %error, "formatting failed on the serving engine");
@@ -522,7 +513,7 @@ pub(super) async fn drive_subscription(
         recorder,
         conns,
         pause: mut pause_rx,
-        registration: _registration,
+        permit: _permit,
     } = response;
 
     let proto::request::wire::Subscription {
@@ -612,7 +603,7 @@ pub(super) async fn serve_job(
         recorder,
         conns,
         pause: mut pause_rx,
-        registration: _registration,
+        permit: _permit,
     } = response;
 
     let proto::request::wire::JobRequest { session, kind } = job;
@@ -812,7 +803,6 @@ pub(super) async fn drive_compute_request(
     response: Response,
     task: proto::request::wire::ComputeTask,
     routes: Vec<ChoiceRoute>,
-    _permit: InFlightGuard,
     request_timeout: Option<Duration>,
     arrived: std::time::SystemTime,
 ) {
@@ -824,7 +814,7 @@ pub(super) async fn drive_compute_request(
         recorder,
         conns,
         pause: pause_rx,
-        registration: _registration,
+        permit,
     } = response;
 
     // Per `ServerConfig::request_timeout`, timeout bounds time until response head is sent,
@@ -926,7 +916,7 @@ pub(super) async fn drive_compute_request(
             recorder,
             conns,
             pause: pause_rx,
-            registration: _registration,
+            permit,
         },
         Choices::new(streams),
         session,
@@ -974,7 +964,6 @@ pub(super) async fn refuse_compute(
 pub(super) async fn resume_compute_request(
     response: Response,
     stream: StreamSnapshot,
-    _permit: InFlightGuard,
     request_timeout: Option<Duration>,
 ) {
     use proto::request::{Request as EngineRequest, RequestId, wire};
@@ -985,7 +974,7 @@ pub(super) async fn resume_compute_request(
         recorder,
         conns,
         pause: pause_rx,
-        registration: _registration,
+        permit,
     } = response;
 
     let arrived = std::time::UNIX_EPOCH + Duration::from_nanos(stream.arrival);
@@ -1062,7 +1051,7 @@ pub(super) async fn resume_compute_request(
             recorder,
             conns,
             pause: pause_rx,
-            registration: _registration,
+            permit,
         },
         Choices::new(streams),
         stream.session,
@@ -1103,7 +1092,7 @@ async fn run_compute_loop(
         recorder,
         conns,
         pause: mut pause_rx,
-        registration: _registration,
+        permit: _permit,
     } = response;
     // A response ends once nobody can receive it: its client closed the connection, or the
     // peer of a dialed connection asked to end it. Its choices are cancelled then, which ends
@@ -1486,7 +1475,7 @@ mod tests {
     async fn checkpointing(
         conn_id: hlse_core::connections::ConnId,
         pause: PauseRx,
-        _guard: ActiveStreamGuard,
+        _permit: StreamPermit,
     ) {
         if let Ok(reply) = pause.await {
             let _ = reply.send(Some(snapshot(conn_id)));
@@ -1522,14 +1511,16 @@ mod tests {
 
         // Its response waits on something that never ends (a submission or a formatting
         // call), never reaching a boundary at which it reads the pause.
-        assert!(streams.spawn(slow, false, |pause, guard| async move {
-            let _held = (pause, guard);
-            std::future::pending::<()>().await;
+        assert!(
+            streams.spawn(slow, false, None, |pause, permit| async move {
+                let _held = (pause, permit);
+                std::future::pending::<()>().await;
+            })
+        );
+        assert!(streams.spawn(quick, true, None, move |pause, permit| {
+            checkpointing(quick, pause, permit)
         }));
-        assert!(streams.spawn(quick, true, move |pause, guard| {
-            checkpointing(quick, pause, guard)
-        }));
-        let (handed, paused) = streams.pause_all(&conns).await;
+        let handed = streams.pause_all(&conns).await;
 
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0].conn_id, quick);
@@ -1548,8 +1539,6 @@ mod tests {
         );
         assert!(!conns.is_live(slow));
         assert!(conns.is_live(quick));
-        // The exec replaces this image: nothing is resumed here.
-        let _replaced = std::mem::ManuallyDrop::new(paused);
         shutdown.cancel();
     }
 
@@ -1569,16 +1558,51 @@ mod tests {
             },
         )));
 
-        assert!(streams.spawn(id, true, move |pause, guard| checkpointing(
-            id, pause, guard
-        )));
-        let (handed, paused) = streams.pause_all(&conns).await;
+        assert!(streams.spawn(id, true, None, move |pause, permit| {
+            checkpointing(id, pause, permit)
+        }));
+        let handed = streams.pause_all(&conns).await;
         assert_eq!(handed.len(), 1);
-        assert!(!streams.spawn(id, true, |_pause, _guard| async {}));
+        assert!(!streams.spawn(id, true, None, |_pause, _permit| async {}));
 
-        drop(paused);
+        streams.resume_paused(handed);
         assert_eq!(*service::lock(&resumed), vec![id]);
-        assert!(streams.spawn(id, true, |_pause, _guard| async {}));
+        assert!(streams.spawn(id, true, None, |_pause, _permit| async {}));
+        shutdown.cancel();
+    }
+
+    /// Regression test: if `pause_all` freezes `ActiveStreams::entries` after `spawn`'s initial
+    /// check and before registration, dropping the unspawned future (which owns `StreamPermit`)
+    /// must not re-acquire `self.entries` under the same lock or leak the in-flight permit.
+    #[tokio::test]
+    async fn spawn_racing_with_pause_all_releases_permit_without_deadlock() {
+        let shutdown = CancellationToken::new();
+        let conns = ConnectionManager::new(64 * 1024);
+        let streams = Arc::new(ActiveStreams::default());
+        let (id, _client) = connection(&conns, &shutdown);
+
+        let permit = streams.try_admit(1).expect("admit one compute slot");
+        assert_eq!(streams.count(), 1);
+
+        let racing_streams = Arc::clone(&streams);
+        let spawned = streams.spawn(id, false, Some(permit), move |_pause, held_permit| {
+            // Deterministically simulate `pause_all` freezing `entries` while `task` builds its
+            // future outside the lock.
+            service::lock(&racing_streams.entries).take();
+            async move {
+                let _keep = held_permit;
+            }
+        });
+
+        assert!(
+            !spawned,
+            "spawn must reject registration once entries is frozen"
+        );
+        assert_eq!(
+            streams.count(),
+            0,
+            "dropped future must release its StreamPermit in-flight slot"
+        );
         shutdown.cancel();
     }
 }

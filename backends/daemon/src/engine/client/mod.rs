@@ -140,6 +140,30 @@ struct WriteQueue {
     wake: Condvar,
 }
 
+/// Returns whether `outbound` carries bulk payloads (media conditions, SQL fetch chunks,
+/// observation series pushes, subscription notifications, controller/program payloads) that
+/// must yield to latency-sensitive hot-path traffic (`Submit`, `Cancel`, `FormatEvents`, `Route`,
+/// `Shutdown`, `Attach`).
+fn is_bulk_outbound(outbound: &Outbound) -> bool {
+    if !outbound.media.is_empty() {
+        return true;
+    }
+    matches!(
+        outbound.frame.kind,
+        Some(to_engine::Kind::Engine(wire::EngineCommand {
+            kind: Some(
+                wire::engine_command::Kind::FetchResponse(_)
+                    | wire::engine_command::Kind::MediaFetched(_)
+                    | wire::engine_command::Kind::Series(_)
+                    | wire::engine_command::Kind::Notify(_)
+                    | wire::engine_command::Kind::TuneControllers(_)
+                    | wire::engine_command::Kind::ApplyProgram(_)
+                    | wire::engine_command::Kind::HoldSanitizer(_)
+            ),
+        }))
+    )
+}
+
 impl WriteQueue {
     fn new() -> Self {
         Self {
@@ -153,10 +177,10 @@ impl WriteQueue {
         if state.closing || state.aborted {
             return false;
         }
-        if outbound.media.is_empty() {
-            state.priority.push_back(outbound);
-        } else {
+        if is_bulk_outbound(&outbound) {
             state.bulk.push_back(outbound);
+        } else {
+            state.priority.push_back(outbound);
         }
         drop(state);
         self.wake.notify_one();
@@ -269,6 +293,9 @@ struct Shared {
     requests: Mutex<Requests>,
     /// Notified whenever the last request in flight ends ([`EngineClient::drained`]).
     drained: tokio::sync::Notify,
+    /// Monotonic counter incremented whenever any request completes or aborts, waking waiters
+    /// blocked on scheduler admission capacity without fixed-interval polling.
+    completions: watch::Sender<u64>,
     state: watch::Sender<EngineState>,
     next_id: AtomicU64,
     /// The engine commands awaiting their response, by identity.
@@ -564,6 +591,7 @@ impl EngineClient {
             socket_fd,
             requests: Mutex::default(),
             drained: tokio::sync::Notify::new(),
+            completions: watch::Sender::new(0),
             state,
             next_id: AtomicU64::new(1),
             responses: Mutex::default(),
@@ -743,6 +771,11 @@ impl EngineClient {
     /// operations (including while parked/asleep or draining).
     pub fn is_alive(&self) -> bool {
         !matches!(self.state(), EngineState::Stopped | EngineState::Failed(_))
+    }
+
+    /// Monotonic request-completion counter, changing whenever any pending request finishes.
+    pub fn completions(&self) -> watch::Receiver<u64> {
+        self.shared.completions.subscribe()
     }
 
     /// The engine's state, observed as it changes.
@@ -1229,11 +1262,8 @@ impl EngineClient {
         }
 
         let deadline = tokio::time::Instant::now() + timeout;
-        // Post-timeout supervision stop budget: covers supervisor SIGTERM -> TERMINATE_GRACE ->
-        // SIGKILL -> reap even when `timeout` is tiny in tests, without hanging forever if the
-        // process socket stalls.
-        let terminate_bound =
-            timeout.max(crate::config::TERMINATE_GRACE + std::time::Duration::from_secs(5));
+        // Post-timeout supervision stop budget unified with `supervisor::STOP_BOUND`.
+        let terminate_bound = timeout.max(crate::supervision::STOP_BOUND);
         let mut first_error: Option<String> = None;
 
         for client in clients {
@@ -1487,12 +1517,21 @@ fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink
     for report in reports {
         match report {
             Report::Scheduler(report) => forward_scheduler_stats(epoch, stats, *report),
-            Report::LivePages(pages) => stats(Stats::LivePages(pages)),
+            Report::LivePages(pages) => stats(Stats::LivePages { epoch, pages }),
             Report::Process(metrics) => {
-                stats(Stats::Memory(metrics.memory));
-                stats(Stats::Weights(metrics.weights));
+                stats(Stats::Memory {
+                    epoch,
+                    devices: metrics.memory,
+                });
+                stats(Stats::Weights {
+                    epoch,
+                    ranks: metrics.weights,
+                });
                 if metrics.schedule_refusals > 0 {
-                    stats(Stats::RoutingRefusals(metrics.schedule_refusals));
+                    stats(Stats::RoutingRefusals {
+                        epoch,
+                        refusals: metrics.schedule_refusals,
+                    });
                 }
                 if !metrics.conformance.is_empty() {
                     stats(Stats::Conformance {
@@ -1503,7 +1542,7 @@ fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink
             }
         }
     }
-    stats(Stats::Ended);
+    stats(Stats::Ended { epoch });
 }
 
 /// Files the engine's frames until its request link ends, then ends what the link carried
@@ -1897,6 +1936,9 @@ fn end_link(shared: &Shared, ended: &str, processes: &ProcessSocket, engine: u64
         .map(|(_, pending)| pending)
         .collect();
     shared.drained.notify_waiters();
+    shared
+        .completions
+        .send_modify(|count| *count = count.wrapping_add(1));
     for request in pending {
         let event = match &gone {
             Ok(()) => Event::Migratable {
@@ -1968,6 +2010,9 @@ fn file(shared: &Shared, id: RequestId, events: Vec<Event>) {
     let _ = pending.events.send(events);
     if terminal {
         requests.pending.remove(&id);
+        shared
+            .completions
+            .send_modify(|count| *count = count.wrapping_add(1));
         if requests.pending.is_empty() {
             shared.drained.notify_waiters();
         }

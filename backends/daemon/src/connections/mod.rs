@@ -288,11 +288,10 @@ pub(crate) struct ConnectionManager {
     /// wakes the accept loops when an exec stops or resumes the intake, and an exec's stop once
     /// every granted take and dial settled.
     intake: watch::Sender<(bool, u64)>,
-    /// Tracks whether `drive_accept` may initiate new `AcceptStart` cycles and how many
-    /// `drive_accept` iterations are currently in flight (`(accept_open, accept_inflight)`).
-    /// Stopped and drained before daemon `exec` so no handler call is in flight across the
-    /// handover and every accepted compute request is registered before `ActiveStreams::pause_all`.
-    accept_gate: watch::Sender<(bool, usize)>,
+    /// Write-locked by [`ConnectionManager::stop_accepting`] during daemon `exec` while every
+    /// `drive_accept` cycle holds a read lock (`try_read_owned`), ensuring no handler call runs
+    /// across the handover and every accepted compute request registers before stream pause.
+    accept_gate: Arc<tokio::sync::RwLock<()>>,
     /// The engine generation the machine states alive, `None` while it states no engine alive:
     /// what a response formatted by an engine waits on before it is written under it.
     engine: watch::Sender<Option<EngineGen>>,
@@ -315,55 +314,25 @@ impl Drop for Take {
     }
 }
 
-/// The intake of a [`ConnectionManager`]'s listeners stopped for a daemon `exec`
+/// The intake and accept-driving of a [`ConnectionManager`] stopped for a daemon `exec`
 /// ([`ConnectionManager::stop_accepting`]); dropped before the exec's handover, as when the exec
-/// does not happen, it resumes the intake ([`Input::ResumeIntake`]).
+/// does not happen, it resumes listener intake and wakes buffered connections.
 pub(crate) struct AcceptStop {
     manager: Arc<ConnectionManager>,
+    accept_write: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
 }
 
 impl Drop for AcceptStop {
     fn drop(&mut self) {
-        self.manager.step_intake(Input::ResumeIntake);
-    }
-}
-
-/// Stops `drive_accept` from initiating further `AcceptStart` cycles during a daemon `exec`
-/// ([`ConnectionManager::stop_driving_accepts`]); if dropped before `exec` replaces the process,
-/// re-enables accept driving and wakes any buffered connections.
-pub(crate) struct AcceptDriveStop {
-    manager: Arc<ConnectionManager>,
-}
-
-impl Drop for AcceptDriveStop {
-    fn drop(&mut self) {
-        let published = {
+        {
             let mut state = service::lock(&self.manager.state);
-            state.accept_open = true;
             if state.abandon.is_cancelled() {
                 state.abandon = CancellationToken::new();
             }
-            (state.accept_open, state.accept_inflight)
-        };
-        self.manager.accept_gate.send_replace(published);
+        }
+        drop(self.accept_write.take());
+        self.manager.step_intake(Input::ResumeIntake);
         self.manager.drive_pending();
-    }
-}
-
-/// RAII guard decrementing `ManagerState::accept_inflight` when one `drive_accept` cycle finishes
-/// (`AcceptCommit`, `AcceptNeedMore`, or `Close`).
-struct AcceptFlightGuard {
-    manager: Arc<ConnectionManager>,
-}
-
-impl Drop for AcceptFlightGuard {
-    fn drop(&mut self) {
-        let published = {
-            let mut state = service::lock(&self.manager.state);
-            state.accept_inflight = state.accept_inflight.saturating_sub(1);
-            (state.accept_open, state.accept_inflight)
-        };
-        self.manager.accept_gate.send_replace(published);
     }
 }
 
@@ -391,8 +360,6 @@ struct ManagerState {
     machine: Connections,
     live: BTreeMap<ConnId, LiveConnection>,
     next_id: u64,
-    accept_open: bool,
-    accept_inflight: usize,
     /// Cancelled once an exec's grace for the handler calls in flight ran out: each call still
     /// waiting is abandoned, its bytes left unread.
     abandon: CancellationToken,
@@ -505,14 +472,12 @@ impl ConnectionManager {
                 machine,
                 live: BTreeMap::new(),
                 next_id: 1,
-                accept_open: true,
-                accept_inflight: 0,
                 abandon: CancellationToken::new(),
                 consumer: None,
             }),
             max_buffer_bytes: AtomicUsize::new(max_buffer_bytes),
             intake: watch::Sender::new((true, 0)),
-            accept_gate: watch::Sender::new((true, 0)),
+            accept_gate: Arc::new(tokio::sync::RwLock::new(())),
             engine: watch::Sender::new(engine),
         })
     }
@@ -565,14 +530,12 @@ impl ConnectionManager {
                 machine,
                 live: BTreeMap::new(),
                 next_id,
-                accept_open: true,
-                accept_inflight: 0,
                 abandon: CancellationToken::new(),
                 consumer: None,
             }),
             max_buffer_bytes: AtomicUsize::new(default_limit),
             intake: watch::Sender::new(intake),
-            accept_gate: watch::Sender::new((true, 0)),
+            accept_gate: Arc::new(tokio::sync::RwLock::new(())),
             engine: watch::Sender::new(engine),
         });
 
@@ -654,6 +617,7 @@ impl ConnectionManager {
         accepting: CancellationToken,
     ) -> io::Result<()> {
         let mut intake = self.intake.subscribe();
+        let mut exhaust_backoff = Duration::from_millis(10);
         loop {
             let Some(take) = self.take(listener_id) else {
                 tokio::select! {
@@ -673,14 +637,43 @@ impl ConnectionManager {
             };
             match stream {
                 Ok(stream) => {
+                    exhaust_backoff = Duration::from_millis(10);
                     if let Err(error) = self.register(take, stream, accepting.clone()) {
                         warn!(listener = listener_id, %error, "registering accepted connection failed");
                     }
                 }
                 Err(error) => {
                     drop(take);
-                    warn!(listener = listener_id, %error, "accepting on listener failed");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    match error.kind() {
+                        // Peer aborted before accept completed or syscall was interrupted: retry immediately.
+                        io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock => continue,
+                        _ if matches!(
+                            error.raw_os_error(),
+                            Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
+                        ) =>
+                        {
+                            warn!(
+                                listener = listener_id,
+                                %error,
+                                backoff_ms = exhaust_backoff.as_millis() as u64,
+                                "accepting on listener hit fd/memory exhaustion; backing off"
+                            );
+                            tokio::select! {
+                                () = accepting.cancelled() => return Ok(()),
+                                () = tokio::time::sleep(exhaust_backoff) => {}
+                            }
+                            exhaust_backoff = exhaust_backoff
+                                .saturating_mul(2)
+                                .min(Duration::from_secs(1));
+                        }
+                        _ => {
+                            warn!(listener = listener_id, %error, "accepting on listener failed fatally");
+                            return Err(error);
+                        }
+                    }
                 }
             }
         }
@@ -892,46 +885,28 @@ impl ConnectionManager {
         .await;
     }
 
-    /// Stops the listeners' intake for an in-place daemon `exec` (the machine's
-    /// [`Input::StopIntake`], the exec's first transition) and waits until every take the machine
-    /// granted before it settled, so the handover ([`ConnectionManager::hand_over`]) holds every
-    /// connection the kernel gave this image and the next image accepts every later one from the
-    /// inherited listeners. Dropping the returned stop before the handover resumes the intake:
-    /// an exec that does not happen gives the listeners back to this image.
+    /// Stops the listeners' intake and `drive_accept` cycles for an in-place daemon `exec`, waiting
+    /// until every granted take settles and every in-flight handler call finishes (abandoning any
+    /// still running past [`ACCEPT_GRACE`], leaving their bytes unread). Dropping the returned
+    /// [`AcceptStop`] resumes both if the exec does not replace the process.
     pub(crate) async fn stop_accepting(self: &Arc<Self>) -> AcceptStop {
         let mut intake = self.intake.subscribe();
         self.step_intake(Input::StopIntake);
-        let stop = AcceptStop {
+        let mut stop = AcceptStop {
             manager: Arc::clone(self),
+            accept_write: None,
         };
         let _ = intake.wait_for(|(_, outstanding)| *outstanding == 0).await;
-        stop
-    }
-
-    /// Stops initiating new `drive_accept` cycles and settles every handler call in flight: each
-    /// has [`ACCEPT_GRACE`] to end, and the rest are abandoned (their bytes stay unread, for the
-    /// image that goes on with the connection), so no call is in flight across the handover and
-    /// every compute request whose bytes were committed is registered before daemon `exec`
-    /// pauses active streams.
-    pub(crate) async fn stop_driving_accepts(self: &Arc<Self>) -> AcceptDriveStop {
-        let mut gate = self.accept_gate.subscribe();
-        let published = {
-            let mut state = service::lock(&self.state);
-            state.accept_open = false;
-            (state.accept_open, state.accept_inflight)
+        let write_fut = Arc::clone(&self.accept_gate).write_owned();
+        tokio::pin!(write_fut);
+        let guard = match tokio::time::timeout(ACCEPT_GRACE, &mut write_fut).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                service::lock(&self.state).abandon.cancel();
+                write_fut.await
+            }
         };
-        self.accept_gate.send_replace(published);
-        let stop = AcceptDriveStop {
-            manager: Arc::clone(self),
-        };
-        let settled =
-            tokio::time::timeout(ACCEPT_GRACE, gate.wait_for(|(_, inflight)| *inflight == 0))
-                .await
-                .is_ok();
-        if !settled {
-            service::lock(&self.state).abandon.cancel();
-            let _ = gate.wait_for(|(_, inflight)| *inflight == 0).await;
-        }
+        stop.accept_write = Some(guard);
         stop
     }
 
@@ -947,19 +922,19 @@ impl ConnectionManager {
     /// # Errors
     ///
     /// Fails when accepts are still driven (the exec stops them first,
-    /// [`Self::stop_driving_accepts`]), when the machine refuses the checkpoint, or when a memfd
+    /// [`Self::stop_accepting`]), when the machine refuses the checkpoint, or when a memfd
     /// or a descriptor cannot be made; the connections are given back then.
     pub(crate) async fn checkpoint(
         self: &Arc<Self>,
         fds: &mut service::FdTable,
     ) -> io::Result<(ConnectionsSnapshot, Held)> {
         let stopped: Vec<(ConnId, JoinHandle<Vec<Write>>)> = {
-            let mut state = service::lock(&self.state);
-            if state.accept_open || state.accept_inflight > 0 {
+            if self.accept_gate.try_read().is_ok() {
                 return Err(io::Error::other(
                     "the connections cannot be checkpointed while handler calls are driven",
                 ));
             }
+            let mut state = service::lock(&self.state);
             state
                 .live
                 .iter_mut()
@@ -1429,14 +1404,16 @@ impl ConnectionManager {
     /// call.
     async fn drive_accept(self: &Arc<Self>, id: ConnId) {
         loop {
-            let (call, frame, consumer, abandon, _flight) = {
+            let Ok(_flight) = Arc::clone(&self.accept_gate).try_read_owned() else {
+                return;
+            };
+            let (call, frame, consumer, abandon) = {
                 let mut state = service::lock(&self.state);
                 // A dialed connection's bytes are the package's to read, never a handler's.
-                if !state.accept_open
-                    || !state
-                        .live
-                        .get(&id)
-                        .is_some_and(|conn| conn.dialed.is_none())
+                if !state
+                    .live
+                    .get(&id)
+                    .is_some_and(|conn| conn.dialed.is_none())
                 {
                     return;
                 }
@@ -1472,20 +1449,8 @@ impl ConnectionManager {
                     .unwrap_or_default();
                 frame.truncate(call.peek_off());
                 frame.extend_from_slice(call.bytes());
-                state.accept_inflight += 1;
-                let published = (state.accept_open, state.accept_inflight);
                 let abandon = state.abandon.clone();
-                drop(state);
-                self.accept_gate.send_replace(published);
-                (
-                    call,
-                    frame,
-                    consumer,
-                    abandon,
-                    AcceptFlightGuard {
-                        manager: Arc::clone(self),
-                    },
-                )
+                (call, frame, consumer, abandon)
             };
             let generation = call.generation();
 

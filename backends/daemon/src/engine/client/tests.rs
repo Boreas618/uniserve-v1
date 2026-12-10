@@ -490,7 +490,7 @@ async fn an_engines_sink_is_told_last_that_the_engine_ended() {
         engine_info(),
         EngineState::Serving,
         Box::new(move |report| {
-            let _ = lock(&reports).send(matches!(report, Stats::Ended));
+            let _ = lock(&reports).send(matches!(report, Stats::Ended { .. }));
         }),
         supervised(7, &supervision),
     )
@@ -542,7 +542,7 @@ async fn state_announcement_transfers_live_atomic_pages_over_unix_socket() {
         engine_info(),
         EngineState::Starting,
         Box::new(move |report| {
-            if let Stats::LivePages(pages) = report {
+            if let Stats::LivePages { pages, .. } = report {
                 let _ = lock(&pages_tx).send(pages);
             }
         }),

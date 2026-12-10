@@ -24,7 +24,7 @@ use std::sync::Arc;
 use super::core::Core;
 use super::events::Event;
 use super::stats::Labels;
-use super::{event_row, write_stat_row_json};
+use super::{StatJsonWriter, event_row};
 
 /// A cursor over the rows of an observation table ([`super::Store::cursor`]).
 pub struct Cursor {
@@ -114,7 +114,7 @@ impl Cursor {
     }
 
     /// The cursor's next rows as a JSON array of at most `max_bytes` and at most `max_rows` rows,
-    /// in the schema of the table's rows ([`write_stat_row_json`], [`event_row`]); an empty array
+    /// in the schema of the table's rows ([`StatJsonWriter::push`], [`event_row`]); an empty array
     /// once it read every row. A row longer than `max_bytes` goes alone, so every fetch before
     /// the last moves the cursor on.
     pub fn fetch(&mut self, max_bytes: usize, max_rows: usize) -> Vec<u8> {
@@ -160,12 +160,10 @@ impl Cursor {
                     return false;
                 };
                 self.core
-                    .read_series((&name, &labels, revision), |instrument, bucket| {
+                    .read_series((&name, &labels, revision), |instrument, bucket, end_ns| {
                         // Each row is written alone; the batch places the separators.
-                        let mut alone = true;
-                        write_stat_row_json(
-                            rest, &mut alone, &name, instrument, &labels, revision, bucket,
-                        );
+                        StatJsonWriter::new(rest)
+                            .push(&name, instrument, &labels, revision, bucket, end_ns);
                         ends.push_back(rest.len());
                     });
                 true
@@ -174,14 +172,13 @@ impl Cursor {
                 if std::mem::replace(read, true) {
                     return false;
                 }
-                self.core
-                    .visit_prometheus_rows(|name, instrument, labels, revision, bucket| {
-                        let mut alone = true;
-                        write_stat_row_json(
-                            rest, &mut alone, name, instrument, labels, revision, bucket,
-                        );
+                self.core.visit_prometheus_rows(
+                    |name, instrument, labels, revision, bucket, end_ns| {
+                        StatJsonWriter::new(rest)
+                            .push(name, instrument, labels, revision, bucket, end_ns);
                         ends.push_back(rest.len());
-                    });
+                    },
+                );
                 true
             }
             Source::Events {

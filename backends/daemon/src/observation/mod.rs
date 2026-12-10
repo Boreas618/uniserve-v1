@@ -29,14 +29,14 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 
-pub use self::core::{Clock, SUBMITTER, System, WRITER};
+pub use self::core::{Clock, ExportPolicy, SUBMITTER, System, WRITER};
 pub use self::cursor::Cursor;
 pub use self::events::{Event, Fields, Kind};
 pub use self::stats::{Error, Instrument, Labels, Retention, Tier};
 pub use self::view::{Events, Series, Stats, Window};
 pub use proto::histogram::Histogram;
 
-use self::core::{Core, nanos};
+use self::core::{Core, ROOT_TARGET, nanos};
 
 /// The observation store: a handle that clones to share one store.
 #[derive(Clone)]
@@ -76,8 +76,29 @@ impl Store {
         }
     }
 
-    /// Adds `delta` (finite, not negative) to a counter.
+    /// Declares a metric's instrument and `/metrics` [`ExportPolicy`].
+    pub fn register_metric(
+        &self,
+        name: &str,
+        instrument: Instrument,
+        export: ExportPolicy,
+    ) -> Result<(), Error> {
+        self.core.register_metric(name, instrument, export)
+    }
+
+    /// Adds `delta` (finite, not negative) to a counter on the deployment root target.
     pub fn add(&self, name: &str, labels: &Labels, revision: u64, delta: f64) -> Result<(), Error> {
+        self.add_for(ROOT_TARGET, name, labels, revision, delta)
+    }
+
+    pub(super) fn add_for(
+        &self,
+        target_id: u64,
+        name: &str,
+        labels: &Labels,
+        revision: u64,
+        delta: f64,
+    ) -> Result<(), Error> {
         Self::check(name, delta)?;
         if delta < 0.0 {
             return Err(Error::Value {
@@ -85,7 +106,8 @@ impl Store {
                 value: delta,
             });
         }
-        self.core.record(
+        self.core.record_for(
+            target_id,
             name,
             labels,
             revision,
@@ -94,10 +116,22 @@ impl Store {
         )
     }
 
-    /// Records a gauge's reading.
+    /// Records a gauge's reading on the deployment root target.
     pub fn set(&self, name: &str, labels: &Labels, revision: u64, value: f64) -> Result<(), Error> {
+        self.set_for(ROOT_TARGET, name, labels, revision, value)
+    }
+
+    pub(super) fn set_for(
+        &self,
+        target_id: u64,
+        name: &str,
+        labels: &Labels,
+        revision: u64,
+        value: f64,
+    ) -> Result<(), Error> {
         Self::check(name, value)?;
-        self.core.record(
+        self.core.record_for(
+            target_id,
             name,
             labels,
             revision,
@@ -117,7 +151,8 @@ impl Store {
         Self::check(name, value)?;
         let mut histogram = Histogram::new();
         histogram.observe(value);
-        self.core.record(
+        self.core.record_for(
+            ROOT_TARGET,
             name,
             labels,
             revision,
@@ -138,7 +173,8 @@ impl Store {
         if histogram.count() == 0 {
             return Ok(());
         }
-        self.core.record(
+        self.core.record_for(
+            ROOT_TARGET,
             name,
             labels,
             revision,
@@ -154,16 +190,28 @@ impl Store {
         revision: u64,
         entries: &[(Labels, f64)],
     ) -> Result<(), Error> {
-        self.core.record_counters_batch(name, revision, entries)
+        self.record_counters_batch_for(ROOT_TARGET, name, revision, entries)
+    }
+
+    pub(super) fn record_counters_batch_for(
+        &self,
+        target_id: u64,
+        name: &str,
+        revision: u64,
+        entries: &[(Labels, f64)],
+    ) -> Result<(), Error> {
+        self.core
+            .record_counters_batch_for(target_id, name, revision, entries)
     }
 
     /// Records a batch of mixed-instrument observations lock-free with a single timestamp read.
-    pub(crate) fn record_batch<'a>(
+    pub(crate) fn record_batch_for<'a>(
         &self,
+        target_id: u64,
         revision: u64,
         entries: impl IntoIterator<Item = (&'a str, Labels, Instrument, stats::Value)>,
     ) -> Result<(), Error> {
-        self.core.record_batch(revision, entries)
+        self.core.record_batch_for(target_id, revision, entries)
     }
 
     /// Records a counter delta into historical time buckets only (when a local engine's
@@ -186,58 +234,48 @@ impl Store {
             .record_history_counter(name, labels, revision, delta)
     }
 
-    /// Attaches a local scheduler's shared-memory [`service::AtomicPage`] for wait-free `/metrics`
-    /// overlays.
+    /// Attaches a local scheduler's shared-memory [`service::AtomicPage`] to `target_id` under
+    /// `(replica, scheduler, epoch)`.
     pub(super) fn attach_live_page(
         &self,
         target_id: u64,
-        at: (u32, u32),
+        key: (u32, u32, u64),
         page: Arc<service::AtomicPage>,
-        pre_attach: [u64; core::LIVE_COUNTER_COUNT],
         revision: u64,
     ) {
-        self.core
-            .attach_live_page(target_id, at, page, pre_attach, revision);
+        self.core.attach_live_page(target_id, key, page, revision);
     }
 
-    /// Returns whether `target_id` currently owns an attached [`service::AtomicPage`] on `at`,
-    /// advancing its tracked revision when present.
-    pub(super) fn touch_live_page(&self, target_id: u64, at: (u32, u32), revision: u64) -> bool {
-        self.core.touch_live_page(target_id, at, revision)
-    }
-
-    /// Updates remote-peer gauge contributions on `at` for mixed local+remote switchovers.
-    pub(super) fn set_remote_gauges(
-        &self,
-        at: (u32, u32),
-        running: u64,
-        waiting: u64,
-        in_flight: u64,
-    ) {
-        self.core.set_remote_gauges(at, running, waiting, in_flight);
-    }
-
-    /// Atomically detaches all [`service::AtomicPage`]s owned by `target_id`, carrying final
-    /// counter totals forward while any target remains live in the deployment and clearing all
-    /// retired carries once the final deployment target exits.
-    pub(super) fn detach_live_pages(
+    /// Updates live scheduler occupancy and returns `(has_live_page, delta_steps)`.
+    fn update_scheduler_state(
         &self,
         target_id: u64,
-        emptied_slots: &[(u32, u32)],
-        has_queue_survivors: impl FnOnce() -> bool,
-    ) {
-        self.core
-            .detach_live_pages(target_id, emptied_slots, has_queue_survivors);
+        key: (u32, u32, u64),
+        reading: core::SchedulerReading,
+    ) -> (bool, u64) {
+        self.core.update_scheduler_state(target_id, key, reading)
     }
 
-    /// Wait-free lookup of a metric's registered [`Instrument`] (`None` before its first write).
-    pub(super) fn instrument(&self, name: &str) -> Option<Instrument> {
-        self.core.instrument(name)
+    /// Wait-free snapshot of active scheduler occupancy `(running, waiting, average_cache_usage)`.
+    pub(super) fn scheduler_occupancy_summary(&self) -> (u64, u64, f64) {
+        self.core.scheduler_occupancy_summary()
+    }
+
+    /// Atomically retires an engine target partition in O(1), removing all of its live series,
+    /// attached `AtomicPage`s, and scheduler occupancy while keeping historical buckets intact.
+    pub(super) fn retire_target(&self, target_id: u64) {
+        self.core.retire_target(target_id);
     }
 
     /// Appends an event recorded now and returns its id.
     pub fn append(&self, kind: Kind, labels: Labels, fields: Fields, revision: u64) -> u64 {
         self.core.append(kind, labels, fields, revision)
+    }
+
+    /// Clears the current value of every series of `name` whose labels satisfy `matches` until it
+    /// is written again, keeping historical buckets intact.
+    pub fn expire(&self, name: &str, matches: impl Fn(&Labels) -> bool) {
+        self.core.expire(name, matches);
     }
 
     /// Marks stale every series of the metric `name` whose labels `matches` admits and that was
@@ -254,9 +292,9 @@ impl Store {
         self.core.forget(revision);
     }
 
-    /// Sets the span source for reading distributed spans from serving processes.
-    pub(crate) fn read_spans(&self, source: Option<Arc<dyn spans::Source>>) {
-        self.core.read_spans(source);
+    /// Sets the span reader for collecting distributed spans from serving processes.
+    pub(crate) fn read_spans(&self, reader: Option<spans::Reader>) {
+        self.core.read_spans(reader);
     }
 
     /// The `stats` view.
@@ -336,10 +374,10 @@ impl Store {
     pub fn prometheus_snapshot_json(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64 * 1024);
         out.push(b'[');
-        let mut first = true;
+        let mut writer = StatJsonWriter::new(&mut out);
         self.core
-            .visit_prometheus_rows(|name, inst, labels, revision, bucket| {
-                write_stat_row_json(&mut out, &mut first, name, inst, labels, revision, bucket);
+            .visit_prometheus_rows(|name, inst, labels, revision, bucket, end_ns| {
+                writer.push(name, inst, labels, revision, bucket, end_ns);
             });
         out.push(b']');
         out
@@ -347,7 +385,7 @@ impl Store {
 
     /// A cursor over the rows of `table` that `filter` admits, which reads them a bounded batch
     /// at a time ([`Cursor::fetch`]): over `stats`, the rows of the series the metrics `filter`
-    /// names (every metric when empty) hold now, as [`write_stat_row_json`] writes a row; over
+    /// names (every metric when empty) hold now, as [`StatJsonWriter::push`] writes a row; over
     /// `events`, the events of the kinds `filter` names (every kind when empty) appended up to now
     /// and the spans the deployment's processes hold now when those kinds admit spans, as
     /// [`event_row`] states a row; over `metrics`, the series the deployment
@@ -462,59 +500,70 @@ struct StatRowJson<'a> {
     revision: u64,
 }
 
-/// Streams one observation stat row directly as JSON without building intermediate
-/// `serde_json::Value` trees while holding the stats table lock.
-pub(super) fn write_stat_row_json(
-    out: &mut Vec<u8>,
-    first: &mut bool,
-    name: &str,
-    inst: Instrument,
-    labels: &Labels,
-    revision: u64,
-    bucket: &stats::Bucket,
-) {
-    let instrument = match inst {
-        Instrument::Counter => "counter",
-        Instrument::Gauge => "gauge",
-        Instrument::Histogram => "histogram",
-    };
-    let histogram = bucket.value.histogram().map(|h| {
-        let exp = h.exponential();
-        let buckets = h
-            .buckets()
-            .map(|(lower, upper, count)| StatBucketJson {
-                lower,
-                upper,
-                count,
-            })
-            .collect();
-        StatHistogramJson {
-            count: h.count(),
-            sum: h.sum(),
-            min: h.min(),
-            max: h.max(),
-            scale: proto::histogram::EXPONENTIAL_SCALE,
-            zero_count: exp.zero_count,
-            positive_offset: exp.positive.0,
-            positive_counts: exp.positive.1,
-            negative_offset: exp.negative.0,
-            negative_counts: exp.negative.1,
-            buckets,
-        }
-    });
-    let row = StatRowJson {
-        time: bucket.start,
-        end_ns: bucket.start.saturating_add(1_000_000_000),
-        name,
-        instrument,
-        labels,
-        value: bucket.value.number(),
-        histogram,
-        revision,
-    };
-    if !*first {
-        out.push(b',');
+/// Streaming JSON writer for observation stat rows, avoiding intermediate `serde_json::Value`
+/// trees while holding table locks.
+pub(super) struct StatJsonWriter<'a> {
+    out: &'a mut Vec<u8>,
+    first: bool,
+}
+
+impl<'a> StatJsonWriter<'a> {
+    pub(super) fn new(out: &'a mut Vec<u8>) -> Self {
+        Self { out, first: true }
     }
-    *first = false;
-    let _ = serde_json::to_writer(out, &row);
+
+    pub(super) fn push(
+        &mut self,
+        name: &str,
+        inst: Instrument,
+        labels: &Labels,
+        revision: u64,
+        bucket: &stats::Bucket,
+        end_ns: i64,
+    ) {
+        let instrument = match inst {
+            Instrument::Counter => "counter",
+            Instrument::Gauge => "gauge",
+            Instrument::Histogram => "histogram",
+        };
+        let histogram = bucket.value.histogram().map(|h| {
+            let exp = h.exponential();
+            let buckets = h
+                .buckets()
+                .map(|(lower, upper, count)| StatBucketJson {
+                    lower,
+                    upper,
+                    count,
+                })
+                .collect();
+            StatHistogramJson {
+                count: h.count(),
+                sum: h.sum(),
+                min: h.min(),
+                max: h.max(),
+                scale: proto::histogram::EXPONENTIAL_SCALE,
+                zero_count: exp.zero_count,
+                positive_offset: exp.positive.0,
+                positive_counts: exp.positive.1,
+                negative_offset: exp.negative.0,
+                negative_counts: exp.negative.1,
+                buckets,
+            }
+        });
+        let row = StatRowJson {
+            time: bucket.start,
+            end_ns,
+            name,
+            instrument,
+            labels,
+            value: bucket.value.number(),
+            histogram,
+            revision,
+        };
+        if !self.first {
+            self.out.push(b',');
+        }
+        self.first = false;
+        let _ = serde_json::to_writer(&mut *self.out, &row);
+    }
 }

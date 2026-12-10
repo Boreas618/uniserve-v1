@@ -100,38 +100,35 @@ fn supervise(
     };
     let child = Child::spawn(shell(), image(program).as_fd(), command, records).unwrap();
     let pid = child.id();
-    let host_id = supervisor.next_host;
-    supervisor.next_host += 1;
-    let mut slots = HashMap::new();
-    slots.insert(
-        Key {
-            owner: Owner::Head,
-            asker: Asker::Connection(connection),
-            group: "engine".to_owned(),
-            rank: 0,
-            generation,
-        },
-        HostedSlot {
-            gpus: BTreeSet::new(),
-        },
-    );
-    supervisor.hosts.insert(
-        host_id,
-        HostProcess {
-            id: host_id,
+    let process_id = supervisor.next_process;
+    supervisor.next_process += 1;
+    supervisor.processes.insert(
+        process_id,
+        Process {
+            id: process_id,
             build: String::new(),
+            shared: false,
             child,
-            channel: None,
-            phase: HostPhase::Standalone,
-            slots,
-            ending_slots: Vec::new(),
-            spawning_slots: HashMap::new(),
+            control: None,
+            ready: false,
+            draining: None,
+            epochs: vec![Epoch {
+                key: Key {
+                    owner: Owner::Head,
+                    asker: Asker::Connection(connection),
+                    group: "engine".to_owned(),
+                    rank: 0,
+                    generation,
+                },
+                gpus: BTreeSet::new(),
+                state: EpochState::Running,
+            }],
         },
     );
     pid
 }
 
-/// The exits `supervisor` reports within `within`, polled as the service polls it.
+/// The exits `supervisor` reports within `within`, driven by `poll_fds()` + `next_look()`.
 fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(Asker, Exit)> {
     let deadline = Instant::now() + within;
     loop {
@@ -143,7 +140,12 @@ fn exits_within(supervisor: &mut Supervisor, within: Duration) -> Vec<(Asker, Ex
         if !exits.is_empty() || Instant::now() >= deadline {
             return exits;
         }
-        std::thread::sleep(ENDING_POLL);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = supervisor
+            .next_look()
+            .map_or(remaining, |next| next.min(remaining));
+        let mut fds = supervisor.poll_fds();
+        let _ = ::service::wait_ready(&mut fds, Some(wait));
     }
 }
 
@@ -219,10 +221,10 @@ fn a_gpu_is_released_once_its_processes_were_reaped_and_its_epoch_retired() {
             &storage_claim(epoch, &[0], &[]),
         );
         supervise(&mut supervisor, "/bin/sleep", &["60"], 7, epoch);
-        for host in supervisor.hosts.values_mut() {
-            for (key, slot) in &mut host.slots {
-                if key.generation == epoch {
-                    slot.gpus = BTreeSet::from([gpu]);
+        for process in supervisor.processes.values_mut() {
+            for hosted in &mut process.epochs {
+                if hosted.key.generation == epoch {
+                    hosted.gpus = BTreeSet::from([gpu]);
                 }
             }
         }
@@ -315,7 +317,13 @@ fn a_stop_returns_at_once_and_is_replied_to_once_its_process_ended() {
         supervisor.stopped().is_empty(),
         "no reply while the process runs"
     );
-    assert_eq!(supervisor.next_look(), Some(ENDING_POLL));
+    let next_look = supervisor
+        .next_look()
+        .expect("stop sets exact grace/stop deadline");
+    assert!(
+        next_look <= TERMINATE_GRACE && next_look > Duration::from_secs(1),
+        "next_look should return exact remaining TERMINATE_GRACE, not a 50ms poll: {next_look:?}"
+    );
 
     let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(20));
     assert!(
@@ -643,12 +651,12 @@ fn spawning_selects_the_matching_daemon_image_and_refuses_mismatched_builds() {
     );
 }
 
-/// Inserts a live `/bin/sleep 60` process as a resident host with an attached in-process
+/// Inserts a live `/bin/sleep 60` process as a shared process with an attached in-process
 /// `--host-control` `UnixStream` peer end so unit tests can drive `FromHost`/`ToHost` frames
 /// deterministically without timing dependence.
-fn supervise_resident_host(
+fn supervise_shared_process(
     supervisor: &mut Supervisor,
-    phase: HostPhase,
+    ready: bool,
     generation: u64,
     gpus: BTreeSet<u32>,
 ) -> (u32, ::service::Connection) {
@@ -665,49 +673,48 @@ fn supervise_resident_host(
     let (daemon_end, host_end) = UnixStream::pair().unwrap();
     let daemon_conn = ::service::Connection::new(daemon_end).unwrap();
     let host_conn = ::service::Connection::new(host_end).unwrap();
-    let host_id = supervisor.next_host;
-    supervisor.next_host += 1;
-    let mut slots = HashMap::new();
-    slots.insert(
-        Key {
-            owner: Owner::Head,
-            asker: Asker::Updater,
-            group: "engine".to_owned(),
-            rank: 0,
-            generation,
-        },
-        HostedSlot { gpus },
-    );
-    supervisor.hosts.insert(
-        host_id,
-        HostProcess {
-            id: host_id,
+    let process_id = supervisor.next_process;
+    supervisor.next_process += 1;
+    supervisor.processes.insert(
+        process_id,
+        Process {
+            id: process_id,
             build: supervisor.build.clone(),
+            shared: true,
             child,
-            channel: Some(daemon_conn),
-            phase,
-            slots,
-            ending_slots: Vec::new(),
-            spawning_slots: HashMap::new(),
+            control: Some(daemon_conn),
+            ready,
+            draining: None,
+            epochs: vec![Epoch {
+                key: Key {
+                    owner: Owner::Head,
+                    asker: Asker::Updater,
+                    group: "engine".to_owned(),
+                    rank: 0,
+                    generation,
+                },
+                gpus,
+                state: EpochState::Running,
+            }],
         },
     );
     (pid, host_conn)
 }
 
-/// Checkpointing and restoring a `Supervisor` with a `HostPhase::Ready` resident host preserves
-/// its `--host-control` channel in `FdTable`, reports every hosted slot's PID in the snapshot, and
+/// Checkpointing and restoring a `Supervisor` with a ready shared process preserves its
+/// `--host-control` channel in `FdTable`, reports every hosted epoch's PID in the snapshot, and
 /// continues multiplexing subsequent same-build spawns into the adopted OS process after restore.
 #[test]
-fn resident_host_checkpoint_and_restore_preserves_channel_and_continues_multiplexing() {
+fn shared_process_checkpoint_and_restore_preserves_channel_and_continues_multiplexing() {
     use std::io::Read as _;
 
     let _ = shell();
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
     let build = supervisor.build.clone();
-    let (pid, mut host_peer) =
-        supervise_resident_host(&mut supervisor, HostPhase::Ready, 1, BTreeSet::new());
+    let (pid, mut host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
     assert!(supervisor.can_checkpoint());
+    assert_eq!(supervisor.next_look(), None);
 
     let mut fds = ::service::FdTable::new();
     let snap = ::service::Checkpointable::checkpoint(supervisor, &mut fds).unwrap();
@@ -718,7 +725,7 @@ fn resident_host_checkpoint_and_restore_preserves_channel_and_continues_multiple
             .unwrap();
     assert_eq!(restored.pid_of("engine", 0, 1), Some(pid));
 
-    // A same-build spawn after restore multiplexes onto the adopted resident host over the
+    // A same-build spawn after restore multiplexes onto the adopted shared process over the
     // preserved `--host-control` socketpair.
     let outcome = restored
         .spawn_or_defer(Owner::Head, Asker::Updater, 42, &build_spawn(2, &build))
@@ -727,6 +734,11 @@ fn resident_host_checkpoint_and_restore_preserves_channel_and_continues_multiple
     assert!(
         !restored.can_checkpoint(),
         "checkpointing must wait while SpawnEpoch is in flight"
+    );
+    assert_eq!(
+        restored.next_look(),
+        None,
+        "event-driven SpawnEpoch must not wake on a fixed poll timer"
     );
 
     let (frame, mut received_fds) = host_peer.recv_next_with::<ToHost>().unwrap();
@@ -744,11 +756,13 @@ fn resident_host_checkpoint_and_restore_preserves_channel_and_continues_multiple
 
     host_peer
         .deliver(&FromHost {
-            kind: Some(from_host::Kind::EpochSpawned(process::EpochSpawned {
-                request_id: req.request_id,
-                engine: 2,
-                error: String::new(),
-            })),
+            kind: Some(from_host::Kind::EpochSpawned(
+                proto::process::EpochSpawned {
+                    request_id: req.request_id,
+                    engine: 2,
+                    error: String::new(),
+                },
+            )),
         })
         .unwrap();
 
@@ -765,29 +779,24 @@ fn resident_host_checkpoint_and_restore_preserves_channel_and_continues_multiple
     assert!(restored.can_checkpoint());
 }
 
-/// Stopping a queued `DeferredSpawn` while a newly started same-build host is still in
-/// `HostPhase::Starting` cancels it immediately with an error reply and prevents it from ever
-/// dispatching `SpawnEpoch` once `HostHello` arrives.
+/// Stopping a queued spawn while a newly started same-build shared process is still awaiting
+/// `HostHello` cancels it immediately with an error reply and prevents it from ever dispatching
+/// `SpawnEpoch` once `HostHello` arrives.
 #[test]
-fn stopping_a_deferred_spawn_cancels_it_without_starting_a_process() {
+fn stopping_a_queued_spawn_cancels_it_without_starting_a_process() {
     let _ = shell();
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
     let build = supervisor.build.clone();
-    let (_pid, mut host_peer) = supervise_resident_host(
-        &mut supervisor,
-        HostPhase::Starting {
-            started_at: Instant::now(),
-        },
-        1,
-        BTreeSet::new(),
-    );
+    let (_pid, mut host_peer) =
+        supervise_shared_process(&mut supervisor, false, 1, BTreeSet::new());
 
     let outcome = supervisor
         .spawn_or_defer(Owner::Head, Asker::Updater, 77, &build_spawn(2, &build))
         .unwrap();
     assert_eq!(outcome, SpawnOutcome::Pending);
     assert!(!supervisor.can_checkpoint());
+    assert_eq!(supervisor.next_look(), None);
 
     supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 78);
     let replies = supervisor.spawned();
@@ -802,10 +811,10 @@ fn stopping_a_deferred_spawn_cancels_it_without_starting_a_process() {
     assert_eq!(stopped.len(), 1);
     assert_eq!(stopped[0].1.id, 78);
 
-    // HostHello now arrives: no SpawnEpoch may be dispatched for the cancelled slot 2.
+    // HostHello now arrives: no SpawnEpoch may be dispatched for the cancelled epoch 2.
     host_peer
         .deliver(&FromHost {
-            kind: Some(from_host::Kind::Hello(process::HostHello {
+            kind: Some(from_host::Kind::Hello(proto::process::HostHello {
                 oldest: proto::ENGINE_INTERFACE.oldest(),
                 newest: proto::ENGINE_INTERFACE.newest(),
                 build,
@@ -818,11 +827,11 @@ fn stopping_a_deferred_spawn_cancels_it_without_starting_a_process() {
     assert!(supervisor.can_checkpoint());
 }
 
-/// While a current-build `HostPhase::Ready` resident host is running, a launch naming the
-/// retained previous build must still execute the previous image as a separate standalone OS
-/// process and never multiplex into the current-build resident host.
+/// While a current-build ready shared process is running, a launch naming the retained previous
+/// build must still execute the previous image as a separate isolated OS process (`shared = false`)
+/// and never multiplex into the current-build shared process.
 #[test]
-fn cross_build_launch_runs_standalone_while_same_build_resident_host_is_ready() {
+fn cross_build_launch_runs_isolated_while_same_build_shared_process_is_ready() {
     let _ = shell();
     let dir = tempfile::tempdir().unwrap();
     let previous_marker = dir.path().join("previous.out");
@@ -839,18 +848,18 @@ fn cross_build_launch_runs_standalone_while_same_build_resident_host_is_ready() 
         ))),
     });
     let (resident_pid, mut host_peer) =
-        supervise_resident_host(&mut supervisor, HostPhase::Ready, 1, BTreeSet::new());
+        supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
 
     let outcome = supervisor
         .spawn_or_defer(Owner::Head, Asker::Updater, 91, &build_spawn(2, old_build))
         .unwrap();
     let SpawnOutcome::Spawned(old_pid) = outcome else {
-        panic!("expected cross-build launch to spawn standalone immediately, got {outcome:?}");
+        panic!("expected cross-build launch to spawn isolated immediately, got {outcome:?}");
     };
     assert_ne!(old_pid, resident_pid);
     assert!(
         host_peer.try_recv::<ToHost>().unwrap().is_none(),
-        "cross-build launch must not send SpawnEpoch to the current-build resident host"
+        "cross-build launch must not send SpawnEpoch to the current-build shared process"
     );
 
     let exits = exits_within(&mut supervisor, Duration::from_secs(30));
@@ -862,12 +871,156 @@ fn cross_build_launch_runs_standalone_while_same_build_resident_host_is_ready() 
     );
 }
 
-/// When a shared resident host hosting multiple GPU slots reports `EpochExited { sticky_fault:
-/// true }` and exits, `Supervisor` fans out `Exit` reports for every hosted slot carrying the
-/// sticky fault reason and releases every GPU held by that dead host only once the OS process is
+/// Standby failover launches (same non-zero epoch as their predecessor) always start in an
+/// isolated OS process (`shared = false`) even while a same-build shared process is ready.
+#[test]
+fn standby_launch_runs_isolated_while_same_build_shared_process_is_ready() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let current_marker = dir.path().join("standby.out");
+    let current_bin = dir.path().join("hlse-standby");
+    marker_script(&current_bin, "standby", &current_marker);
+
+    let gpus =
+        crate::supervision::gpus::Gpus::open(&dir.path().join("gpus"), "deployment").unwrap();
+    let mut supervisor = Supervisor::new("n0".to_owned(), gpus, current_bin);
+    let build = supervisor.build.clone();
+    let (shared_pid, mut host_peer) =
+        supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    let mut standby_spawn = build_spawn(2, &build);
+    let mut launch: proto::config::EngineArgs =
+        serde_json::from_slice(&standby_spawn.launch).unwrap();
+    launch.predecessor = Some(proto::request::wire::Predecessor {
+        epoch: launch.epoch,
+        ..Default::default()
+    });
+    standby_spawn.launch = serde_json::to_vec(&launch).unwrap();
+
+    let outcome = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 92, &standby_spawn)
+        .unwrap();
+    let SpawnOutcome::Spawned(standby_pid) = outcome else {
+        panic!("standby launch must start in an isolated OS process, got {outcome:?}");
+    };
+    assert_ne!(standby_pid, shared_pid);
+    assert!(
+        host_peer.try_recv::<ToHost>().unwrap().is_none(),
+        "standby launch must never multiplex onto a shared process"
+    );
+    let standby_proc = supervisor
+        .processes
+        .values()
+        .find(|p| p.child.id() == standby_pid)
+        .unwrap();
+    assert!(!standby_proc.shared);
+    assert!(standby_proc.control.is_none());
+
+    let exits = exits_within(&mut supervisor, Duration::from_secs(30));
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0].1.generation, 2);
+}
+
+/// Logical `EpochExited` inside a still-running shared process is reported with
+/// `ExitKind::EpochExited`, while an OS process exit is reported with `ExitKind::ProcessReaped`.
+#[test]
+fn epoch_exited_distinguished_from_process_reaped() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let (pid, mut host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+    let process_id = *supervisor.processes.keys().next().unwrap();
+    supervisor
+        .processes
+        .get_mut(&process_id)
+        .unwrap()
+        .epochs
+        .push(Epoch {
+            key: Key {
+                owner: Owner::Head,
+                asker: Asker::Updater,
+                group: "engine".to_owned(),
+                rank: 0,
+                generation: 2,
+            },
+            gpus: BTreeSet::new(),
+            state: EpochState::Running,
+        });
+
+    host_peer
+        .deliver(&FromHost {
+            kind: Some(from_host::Kind::EpochExited(proto::process::EpochExited {
+                engine: 1,
+                code: 0,
+                reason: String::new(),
+                sticky_fault: false,
+            })),
+        })
+        .unwrap();
+    let exits = supervisor.exits();
+    assert_eq!(exits.len(), 1);
+    assert_eq!(exits[0].1.exit().generation, 1);
+    assert_eq!(exits[0].1.kind(), ExitKind::EpochExited);
+    assert_eq!(supervisor.pid_of("engine", 0, 2), Some(pid));
+
+    let _ = ::service::signal_process(pid, libc::SIGKILL);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let reaped = loop {
+        let batch = supervisor.exits();
+        if !batch.is_empty() {
+            break batch;
+        }
+        assert!(Instant::now() < deadline, "OS process did not reap");
+        let mut fds = supervisor.poll_fds();
+        let _ = ::service::wait_ready(&mut fds, Some(Duration::from_millis(50)));
+    };
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].1.exit().generation, 2);
+    assert_eq!(reaped[0].1.kind(), ExitKind::ProcessReaped);
+}
+
+/// If `--host-control` closes unexpectedly while `SpawnEpoch` is in flight and the OS process is
+/// still alive, `Supervisor` fails the spawn explicitly (`lost: true`) instead of launching a
+/// duplicate split-brain OS process.
+#[test]
+fn control_eof_while_spawn_in_flight_refuses_split_brain_duplicate() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (_pid, host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    let outcome = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 88, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(outcome, SpawnOutcome::Pending);
+    assert_eq!(supervisor.processes.len(), 1);
+
+    // Peer drops `--host-control` while the OS process remains alive.
+    drop(host_peer);
+    assert!(supervisor.exits().is_empty());
+    let replies = supervisor.spawned();
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0].1.id, 88);
+    assert!(replies[0].1.lost);
+    assert!(
+        replies[0].1.error.contains("OS process still alive"),
+        "{:?}",
+        replies[0].1
+    );
+    assert_eq!(
+        supervisor.processes.len(),
+        1,
+        "must not fork a duplicate OS process while the original process is still alive"
+    );
+}
+
+/// When a shared process hosting multiple GPU epochs reports `EpochExited { sticky_fault: true }`
+/// and exits, `Supervisor` fans out `Exit` reports for every hosted epoch carrying the sticky
+/// fault reason and releases every GPU held by that dead process only once the OS process is
 /// reaped.
 #[test]
-fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
+fn shared_process_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     let _ = shell();
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
@@ -876,21 +1029,25 @@ fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     supervisor.gpus.claim(&[0, 1]).unwrap();
 
     let (pid, mut host_peer) =
-        supervise_resident_host(&mut supervisor, HostPhase::Ready, 1, BTreeSet::from([0]));
-    // Attach a second active slot (generation 2, GPU 1) inside the same resident host.
-    let host_id = *supervisor.hosts.keys().next().unwrap();
-    supervisor.hosts.get_mut(&host_id).unwrap().slots.insert(
-        Key {
-            owner: Owner::Head,
-            asker: Asker::Connection(9),
-            group: "replica-b".to_owned(),
-            rank: 0,
-            generation: 2,
-        },
-        HostedSlot {
+        supervise_shared_process(&mut supervisor, true, 1, BTreeSet::from([0]));
+    // Attach a second active epoch (generation 2, GPU 1) inside the same shared process.
+    let process_id = *supervisor.processes.keys().next().unwrap();
+    supervisor
+        .processes
+        .get_mut(&process_id)
+        .unwrap()
+        .epochs
+        .push(Epoch {
+            key: Key {
+                owner: Owner::Head,
+                asker: Asker::Connection(9),
+                group: "replica-b".to_owned(),
+                rank: 0,
+                generation: 2,
+            },
             gpus: BTreeSet::from([1]),
-        },
-    );
+            state: EpochState::Running,
+        });
     assert!(matches!(
         other.claim(&[0]),
         Err(crate::supervision::gpus::Refusal::Held(_))
@@ -900,10 +1057,10 @@ fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
         Err(crate::supervision::gpus::Refusal::Held(_))
     ));
 
-    // Slot 1 reports a sticky CUDA fault; GPUs stay held until the OS process actually dies.
+    // Epoch 1 reports a sticky CUDA fault; GPUs stay held until the OS process actually dies.
     host_peer
         .deliver(&FromHost {
-            kind: Some(from_host::Kind::EpochExited(process::EpochExited {
+            kind: Some(from_host::Kind::EpochExited(proto::process::EpochExited {
                 engine: 1,
                 code: 1,
                 reason: "CUDA_ERROR_ILLEGAL_ADDRESS on device 0".to_owned(),
@@ -913,14 +1070,13 @@ fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
         .unwrap();
     assert!(
         supervisor.exits().is_empty(),
-        "exits must not settle before the sticky-faulted OS host process exits and releases GPUs"
+        "exits must not settle before the sticky-faulted OS process exits and releases GPUs"
     );
     assert!(matches!(
         other.claim(&[0]),
         Err(crate::supervision::gpus::Refusal::Held(_))
     ));
 
-    // The host aborts immediately as `EngineHost` does after sending `sticky_fault: true`.
     let _ = ::service::signal_process(pid, libc::SIGKILL);
 
     let mut collected = Vec::new();
@@ -935,7 +1091,7 @@ fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     for (_, exit) in &collected {
         assert!(
             crate::leader::wal::is_hard_gpu_fault(&exit.reason),
-            "every slot on the sticky-faulted host must surface the hard GPU fault reason: {exit:?}"
+            "every epoch on the sticky-faulted process must surface the hard GPU fault reason: {exit:?}"
         );
     }
 
@@ -945,67 +1101,274 @@ fn shared_host_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     assert!(reaped(pid));
 }
 
-/// A real multi-GPU `hlse engine` opens `CudaRuntime` (retaining primary contexts and enabling
-/// P2P across GPUs) for several seconds before delivering `HostHello`. `Supervisor` must keep the
-/// `--host-control` channel open across that startup window and transition cleanly to
-/// `HostPhase::Ready` once `HostHello` arrives.
+/// `HostHello` is purely event-driven over `--host-control` + `pidfd` with no artificial grace
+/// timer: a real multi-GPU process that spends arbitrary time initializing CUDA still transitions
+/// cleanly to `ready = true` once `HostHello` arrives and dispatches any queued spawns.
 #[test]
 fn host_hello_arriving_after_cuda_init_delay_transitions_to_ready() {
     let _ = shell();
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
     let build = supervisor.build.clone();
-    let started_at = Instant::now()
-        .checked_sub(Duration::from_secs(5))
-        .unwrap_or_else(Instant::now);
-    let (pid, mut host_peer) = supervise_resident_host(
-        &mut supervisor,
-        HostPhase::Starting { started_at },
-        1,
-        BTreeSet::new(),
-    );
+    let (pid, mut host_peer) = supervise_shared_process(&mut supervisor, false, 1, BTreeSet::new());
 
-    // Polling after 5 seconds of startup must NOT expire `HOST_HELLO_GRACE` or close the channel.
     assert!(supervisor.exits().is_empty());
-    let host_id = *supervisor.hosts.keys().next().unwrap();
-    assert!(matches!(
-        supervisor.hosts[&host_id].phase,
-        HostPhase::Starting { .. }
-    ));
-    assert!(supervisor.hosts[&host_id].channel.is_some());
+    let process_id = *supervisor.processes.keys().next().unwrap();
+    assert!(!supervisor.processes[&process_id].ready);
+    assert!(supervisor.processes[&process_id].control.is_some());
+    assert_eq!(supervisor.next_look(), None);
 
-    // Delivering `HostHello` after that startup delay transitions the host to `HostPhase::Ready`
-    // and multiplexes the next same-build spawn into the same OS PID.
+    // Queue a second same-build spawn while awaiting `HostHello`.
+    let outcome = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 55, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(outcome, SpawnOutcome::Pending);
+
+    // Delivering `HostHello` transitions the process to ready and immediately dispatches `SpawnEpoch`.
     host_peer
         .deliver(&FromHost {
-            kind: Some(from_host::Kind::Hello(process::HostHello {
+            kind: Some(from_host::Kind::Hello(proto::process::HostHello {
                 oldest: proto::ENGINE_INTERFACE.oldest(),
                 newest: proto::ENGINE_INTERFACE.newest(),
-                build: build.clone(),
+                build,
                 initial_engine: 1,
             })),
         })
         .unwrap();
     assert!(supervisor.exits().is_empty());
-    assert_eq!(supervisor.hosts[&host_id].phase, HostPhase::Ready);
+    assert!(supervisor.processes[&process_id].ready);
 
-    let outcome = supervisor
-        .spawn_or_defer(Owner::Head, Asker::Updater, 55, &build_spawn(2, &build))
-        .unwrap();
-    assert_eq!(outcome, SpawnOutcome::Pending);
     let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
     let Some(to_host::Kind::SpawnEpoch(req)) = frame.kind else {
-        panic!("expected SpawnEpoch on ready host, got {frame:?}");
+        panic!("expected SpawnEpoch on ready process, got {frame:?}");
     };
     host_peer
         .deliver(&FromHost {
-            kind: Some(from_host::Kind::EpochSpawned(process::EpochSpawned {
-                request_id: req.request_id,
-                engine: 2,
-                error: String::new(),
-            })),
+            kind: Some(from_host::Kind::EpochSpawned(
+                proto::process::EpochSpawned {
+                    request_id: req.request_id,
+                    engine: 2,
+                    error: String::new(),
+                },
+            )),
         })
         .unwrap();
     assert!(supervisor.exits().is_empty());
     assert_eq!(supervisor.pid_of("engine", 0, 2), Some(pid));
+}
+
+/// Regression test: if `--host-control` closes (EOF) while the OS process is still alive and an
+/// in-flight `SpawnEpoch` was cancelled by `stop()`, the supervisor must NOT mark that epoch
+/// stopped or release its GPU/port ownership prematurely before the OS process exits and is
+/// reaped — preventing split-brain duplicate launches. Instead it retains the epoch as
+/// `Stopping`, signals `SIGTERM` to terminate the uncontrollable process, and settles only once
+/// the OS process is reaped.
+#[test]
+fn host_control_eof_on_live_process_retains_cancelled_in_flight_spawn_until_os_reap() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (pid, mut host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    // Dispatch epoch 2 onto the ready shared process, then cancel it with `stop()` while
+    // `SpawnEpoch` is still in flight.
+    let outcome = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 71, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(outcome, SpawnOutcome::Pending);
+    let (frame, _) = host_peer.recv_next_with::<ToHost>().unwrap();
+    assert!(matches!(frame.kind, Some(to_host::Kind::SpawnEpoch(_))));
+
+    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(2)), 99);
+    assert!(
+        supervisor.stopped().is_empty(),
+        "stop must wait while SpawnEpoch is in flight on a live OS process"
+    );
+
+    // Close `--host-control` while `/bin/sleep 60` is still alive.
+    drop(host_peer);
+    let _ = supervisor.exits();
+    // Epoch 2 must remain tracked (not prematurely marked stopped before OS reap) and the
+    // uncontrollable OS process must now be draining (`SIGTERM` sent).
+    assert!(
+        supervisor.stopped().is_empty(),
+        "cancelled in-flight SpawnEpoch must NOT settle stopped while OS process is still alive"
+    );
+    let process = supervisor
+        .processes
+        .values()
+        .next()
+        .expect("live OS process must remain supervised until reaped");
+    assert!(
+        process.draining.is_some(),
+        "uncontrollable live process with orphaned stopping epoch must enter draining immediately"
+    );
+    assert!(
+        process
+            .epochs
+            .iter()
+            .any(|e| e.key.generation == 2 && e.is_stopping()),
+        "orphaned epoch 2 must stay retained in Stopping until OS reap"
+    );
+
+    // Once `/bin/sleep 60` exits from SIGTERM (or SIGKILL), it is reaped and the stop settles.
+    let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert!(
+        exits.iter().any(|(_, exit)| exit.generation == 2),
+        "reaped process must report epoch 2 exit: {exits:?}"
+    );
+    let stopped = supervisor.stopped();
+    assert!(
+        stopped
+            .iter()
+            .any(|(_, reply)| reply.id == 99 && reply.error.is_empty()),
+        "stop request 99 must settle cleanly after OS reap: {stopped:?}"
+    );
+    assert!(reaped(pid));
+}
+
+/// Regression test: when a shared process holds multiple running epochs and its `--host-control`
+/// channel is already broken, stopping one epoch cannot send `StopEpoch` selectively; the
+/// supervisor must immediately terminate the uncontrollable OS process rather than leaving the
+/// stopped epoch wedged in `Stopping` until `STOP_BOUND`.
+#[test]
+fn stop_on_multi_epoch_shared_process_with_dead_control_terminates_immediately() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let (pid, host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    // Add a second running epoch on the same shared OS process, then break its control channel.
+    let process = supervisor.processes.values_mut().next().unwrap();
+    process.epochs.push(Epoch {
+        key: Key {
+            owner: Owner::Head,
+            asker: Asker::Updater,
+            group: "engine".to_owned(),
+            rank: 0,
+            generation: 2,
+        },
+        gpus: BTreeSet::new(),
+        state: EpochState::Running,
+    });
+    drop(host_peer);
+    let _ = supervisor.exits();
+    assert!(
+        supervisor
+            .processes
+            .values()
+            .next()
+            .unwrap()
+            .draining
+            .is_none(),
+        "process with only running epochs keeps serving until a stop is requested"
+    );
+
+    // Stopping epoch 1 alone cannot be delivered over the dead channel, so the supervisor must
+    // terminate the OS process immediately instead of wedging epoch 1 in Stopping.
+    supervisor.stop(Owner::Head, Asker::Updater, ("engine", Some(1)), 101);
+    assert!(
+        supervisor
+            .processes
+            .values()
+            .next()
+            .unwrap()
+            .draining
+            .is_some(),
+        "unsent StopEpoch on a multi-epoch process must start draining immediately"
+    );
+
+    let exits = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert_eq!(exits.len(), 2, "both epochs end when the OS process exits");
+    let stopped = supervisor.stopped();
+    assert!(
+        stopped
+            .iter()
+            .any(|(_, reply)| reply.id == 101 && reply.error.is_empty()),
+        "stop request 101 must settle cleanly: {stopped:?}"
+    );
+    assert!(reaped(pid));
+}
+
+/// Regression test: when `dispatch_spawn_epoch` fails to write to a broken `--host-control`
+/// socket on a shared process that already carries another in-flight `EpochState::Spawning`, that
+/// concurrent spawn must not wedge forever — it must transition to `Stopping`, receive an
+/// immediate `lost: true` reply, and drive the uncontrollable OS process into `Draining`.
+#[test]
+fn dispatch_spawn_epoch_send_failure_settles_concurrent_in_flight_spawn() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (pid, host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    // Dispatch epoch 2 onto the shared process (leaves epoch 2 in `EpochState::Spawning` with
+    // `host_request = Some(_)`), then drop the peer end so the next send fails immediately.
+    let first = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 201, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(first, SpawnOutcome::Pending);
+    drop(host_peer);
+
+    // Dispatching epoch 3 triggers send failure on `control`: epoch 2 must immediately fail with
+    // `lost: true` and drive the old OS process into `Draining`, while epoch 3 launches fresh.
+    let second = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 202, &build_spawn(3, &build))
+        .unwrap();
+    let SpawnOutcome::Spawned(fresh_pid) = second else {
+        panic!("expected fresh OS process after control send failure, got {second:?}");
+    };
+    assert_ne!(fresh_pid, pid);
+
+    let replies = supervisor.spawned();
+    assert!(
+        replies
+            .iter()
+            .any(|(_, reply)| reply.id == 201 && reply.lost && !reply.error.is_empty()),
+        "concurrent in-flight spawn 201 must receive lost reply immediately: {replies:?}"
+    );
+    let old_proc = supervisor
+        .processes
+        .values()
+        .find(|p| p.child.id() == pid)
+        .expect("old process stays supervised until OS reap");
+    assert!(old_proc.control.is_none());
+    assert!(old_proc.draining.is_some());
+
+    // Stop the fresh process too and wait for both to reap cleanly.
+    supervisor.terminate_all();
+    let _ = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert!(reaped(pid));
+    assert!(reaped(fresh_pid));
+}
+
+/// Regression test: an exited draining process never makes `next_look()` return `Some(ZERO)` in a
+/// tight `/proc` spin when `session_wait` is empty or waiting on deferred reap.
+#[test]
+fn exited_draining_process_next_look_never_spins_at_zero() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let (pid, _host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    let process = supervisor.processes.values_mut().next().unwrap();
+    let mut draining = Draining::killed(true, false);
+    draining.session_retry_at = None;
+    process.draining = Some(draining);
+    // Purely event-driven (`session_retry_at == None`): `next_look()` returns `None`, not `ZERO`.
+    assert_eq!(supervisor.next_look(), None);
+
+    // Deferred retry (`session_retry_at` in the future): `next_look()` returns a positive wait.
+    let process = supervisor.processes.values_mut().next().unwrap();
+    process.draining.as_mut().unwrap().session_retry_at = Some(Instant::now() + TERMINATE_GRACE);
+    let look = supervisor.next_look().expect("scheduled retry deadline");
+    assert!(look > Duration::ZERO && look <= TERMINATE_GRACE, "{look:?}");
+
+    // Kill the synthetic child process and clear the synthetic retry delay so it reaps at once.
+    let _ = ::service::signal_process(pid, libc::SIGKILL);
+    let process = supervisor.processes.values_mut().next().unwrap();
+    process.draining.as_mut().unwrap().session_retry_at = None;
+    let _ = exits_within(&mut supervisor, Duration::from_secs(5));
+    assert!(reaped(pid));
 }
