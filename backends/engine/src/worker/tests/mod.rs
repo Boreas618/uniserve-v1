@@ -1514,7 +1514,7 @@ fn closing_a_worker_drains_stashed_graphs_before_teardown_and_cancels_waiters() 
     // retains `Arc<Readiness>` until `worker.close()` finishes joining the worker thread.
     let shared_readiness = Arc::clone(&worker.readiness);
     let bucket = Bucket::decode(2, true);
-    shared_readiness.begin(2, vec![(0, bucket.clone())], 1, 1);
+    shared_readiness.begin_with_preplans(2, vec![(0, bucket.clone())], 1, 1, false);
     let waiter = shared_readiness.wait(2, None);
     assert!(shared_readiness.finish_bg_capture(2, &(0, bucket), Ok(Some(stashed_graph))));
     assert_eq!(
@@ -3476,6 +3476,181 @@ fn remote_only_multi_node_handles_partial_oom_lru_reentry_and_asymmetric_warmup(
         peer_a.join().unwrap();
         peer_b.join().unwrap();
     }
+}
+
+/// A `Change::Model` update whose held serving bucket is unchanged (`order.is_empty()`) must
+/// still run `Work::preplans` for uncaptured cold tiers and block both `Worker::ready` and
+/// `Worker::switch` until all pre-plan tiers complete.
+#[test]
+fn change_model_with_empty_order_gates_switch_and_ready_on_preplan_tiers() {
+    use std::sync::mpsc;
+
+    use crate::batch::StepMode;
+
+    struct GatedModelCandidate {
+        inner: LoggingRunner,
+        gated_bucket: Bucket,
+        entered: mpsc::SyncSender<Bucket>,
+        release: Mutex<mpsc::Receiver<Result<()>>>,
+    }
+    impl Forward for GatedModelCandidate {
+        fn buckets(&self) -> Vec<Bucket> {
+            self.inner.buckets()
+        }
+        fn forward(&self, bucket: &Bucket) -> Result<Vec<Tensor>> {
+            if *bucket == self.gated_bucket {
+                let _ = self.entered.send(bucket.clone());
+                lock(&self.release)
+                    .recv()
+                    .unwrap_or_else(|_| Err(Error::State("preplan gate closed")))?;
+            }
+            self.inner.forward(bucket)
+        }
+        fn idle_inputs(&self, bucket: &Bucket, columns: &mut [u8]) -> Result<()> {
+            self.inner.idle_inputs(bucket, columns)
+        }
+        fn graphs(&self) -> &Graphs {
+            self.inner.graphs()
+        }
+        fn packages(&self) -> Arc<dyn ops::Packages> {
+            self.inner.packages()
+        }
+    }
+
+    // Open `TestkitPlannedMedia` over `MetaWeights` on pure CPU so `Replacement` carries a
+    // real `PackageModel`.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures":["TestkitPlannedMedia"]}"#,
+    )
+    .unwrap();
+    let deployment_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/crates/testkit/tests/deployment");
+    let deployment = crate::package::module(&proto::config::Package {
+        directory: deployment_dir.to_string_lossy().into_owned(),
+        digest: String::new(),
+        kernels: proto::config::Kernels::new(),
+    })
+    .unwrap();
+    let builtins = registry::tree_builtins().unwrap();
+    let checkpoint = Arc::new(crate::package::config_checkpoint(dir.path(), None).unwrap());
+    let store = weights::MetaWeights::new();
+    let loader = crate::package::loader(&checkpoint, &store).unwrap();
+    let blocks =
+        std::collections::BTreeMap::from([("block".to_owned(), hlse::mesh::DeviceMesh::WHOLE)]);
+    let package_model = crate::package::load_with_format(
+        (builtins, Some(&deployment)),
+        "TestkitPlannedMedia",
+        (
+            &checkpoint,
+            hlse::mesh::DeviceMesh::WHOLE,
+            (&blocks, &[]),
+            &ops::family::ExpertOrder::new(),
+        ),
+        &loader,
+        &[],
+        "safetensors",
+        (0, &hlse::progress::Acceptance::default()),
+    )
+    .unwrap();
+    let model = crate::runner::model::Model::from_text(package_model);
+
+    let log = Log::default();
+    let gen1 = serving();
+    let gen2 = Arc::new(gen1.next(2));
+    let hot = Bucket::decode(8, true);
+    let cold_prefill = Bucket::prefill(8, 512, StepMode::PREFILL_GREEDY);
+
+    let mut runner = LoggingRunner::new("srv", "decode", Arc::clone(&gen1), &log);
+    runner.buckets = vec![hot.clone(), cold_prefill.clone()];
+    runner.accept_model = true;
+    runner.graphs.profile_run(&runner).unwrap();
+    // Capture ONLY `hot` (`decode/8`) under gen 1; `cold_prefill` remains uncaptured.
+    let g_hot = runner.graphs.capture(&runner, &hot, &gen1).unwrap();
+    runner.graphs.install_on_demand(&hot, 1, g_hot).unwrap();
+    let (hot_launches, _) = runner
+        .graphs
+        .forward_launches(&runner, &hot, &gen1)
+        .unwrap();
+
+    let worker = Worker::spawn(
+        None,
+        vec![Box::new(runner)],
+        Arc::clone(&gen1),
+        PageTable::new(GROUP, &[(DEVICE, UNIT)], &[0; 4]),
+        Watermark::new(GROUP, 1, Vec::new()),
+        0,
+    )
+    .unwrap();
+
+    // Build candidate instances with identical `hot` launches (`order.is_empty()`) and an
+    // unprofiled `cold_prefill` tier gated on a deterministic channel barrier.
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let mut cap_inner = LoggingRunner::new("cand-cap", "decode", Arc::clone(&gen2), &log);
+    cap_inner.buckets = vec![hot.clone(), cold_prefill.clone()];
+    cap_inner.graphs = Graphs::meta(Arc::clone(&gen2), INPUTS);
+    // Profile ONLY `hot` so `run_preplans` must call `forward(&cold_prefill)` via
+    // `refresh_profile_if_stale`.
+    cap_inner
+        .graphs
+        .forward_launches(&cap_inner, &hot, &gen2)
+        .unwrap();
+
+    let mut plan_inner = LoggingRunner::new("cand-plan", "decode", Arc::clone(&gen2), &log);
+    plan_inner.buckets = vec![hot.clone(), cold_prefill.clone()];
+    plan_inner.graphs = Graphs::meta(Arc::clone(&gen2), INPUTS);
+
+    let profiled = super::Profiled {
+        instances: (
+            Box::new(GatedModelCandidate {
+                inner: cap_inner,
+                gated_bucket: cold_prefill.clone(),
+                entered: entered_tx,
+                release: Mutex::new(release_rx),
+            }),
+            Box::new(plan_inner),
+        ),
+        launches: std::collections::BTreeMap::from([(hot.clone(), hot_launches)]),
+        moved: false,
+        keys: BTreeSet::new(),
+        fits: true,
+    };
+
+    output_of(
+        &worker
+            .prepare(
+                Arc::clone(&gen2),
+                Change::Model(Box::new(Replacement {
+                    model,
+                    runners: vec![Some(profiled)],
+                    recapture: false,
+                })),
+            )
+            .unwrap(),
+    );
+    // Confirm `order` is empty (the exact corner case where `ready_first` skips `ready()`).
+    assert!(worker.order(2).unwrap().0.is_empty());
+
+    // Capture thread has entered `run_preplans` on `cold_prefill` and is paused on our gate.
+    assert_eq!(entered_rx.recv().unwrap(), cold_prefill);
+
+    // `worker.ready(2, None)`, `worker.switch_buckets(2, ...)`, and `worker.switch(2)` must all
+    // stay pending until the cold preplan tier finishes.
+    let ready = worker.ready(2, None);
+    assert!(ready.status().is_none());
+    let switch_bucket = worker.switch_buckets(2, vec![(0, hot.clone())]).unwrap();
+    assert!(switch_bucket.status().is_none());
+    let switch = worker.switch(2).unwrap();
+    assert!(switch.status().is_none());
+
+    // Release the cold preplan tier: all three settle cleanly and gen 2 begins serving.
+    release_tx.send(Ok(())).unwrap();
+    output_of(&ready);
+    output_of(&switch_bucket);
+    output_of(&switch);
+    assert_eq!(generations(&worker), [2]);
 }
 
 mod group;

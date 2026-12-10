@@ -1971,17 +1971,17 @@ impl Graphs {
         ))
     }
 
-    /// Re-profiles `bucket` against `runner` when no profile is held or the held profile
-    /// references kernel keys absent from `next` (for example, an uncaptured or `evict_unused`-
-    /// dropped bucket whose cached startup profile still points at a replaced model generation's
-    /// kernel keys). Callers still invoke [`Self::first_uses`] afterwards, so a generation that
-    /// genuinely lacks a kernel launched by `runner` is still refused.
+    /// Re-profiles `bucket` against `runner` under `next` when no profile is held or the held
+    /// profile references kernel keys absent from `next` (for example, an uncaptured or
+    /// `evict_unused`-dropped bucket whose cached startup profile still points at a replaced model
+    /// generation's kernel keys). Callers still invoke [`Self::first_uses`] afterwards, so a
+    /// generation that genuinely lacks a kernel launched by `runner` is still refused.
     pub(crate) fn refresh_profile_if_stale(
         &self,
         runner: &dyn Forward,
         bucket: &Bucket,
         serving: Option<&Generation>,
-        next: &Generation,
+        next: &Arc<Generation>,
     ) -> Result<()> {
         let stale = {
             let state = self.state.borrow();
@@ -1993,7 +1993,7 @@ impl Graphs {
             }
         };
         if stale {
-            self.profile(runner, bucket)?;
+            self.forward_launches(runner, bucket, next)?;
         }
         Ok(())
     }

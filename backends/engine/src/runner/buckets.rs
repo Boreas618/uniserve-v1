@@ -55,6 +55,22 @@ pub struct Bucket {
     pub microbatches: u32,
 }
 
+/// Native-plan class key identifying one distinct kernel family (function, step mode, expert-union
+/// capacity, microbatch split, and media extent).
+pub(crate) type PlanModeClass = (Cow<'static, str>, StepMode, u32, u32, BatchExtent);
+
+/// Native-plan key covering every hidden, attention, MLP, and MoE kernel whose leading dimension
+/// and decode-vs-prefill dispatch branch are determined by `(function, stride, tokens, capacity,
+/// microbatches, extent)` (`stride == 0` for prefill, `1` for single-token decode, `1 + drafts`
+/// for speculative verify).
+pub(crate) type PlanTokenTier = (Cow<'static, str>, u32, u32, u32, u32, BatchExtent);
+
+/// Native-plan key covering `lm_head` shapes whose leading dimension is [`Bucket::logits`] and
+/// whose projection path depends on whether the mode is greedy (`StepMode::is_greedy()`, which may
+/// take the fused `LmHeadArgmax` path for small row counts and skip `cuBLASLt` `lm_head` GEMM) or
+/// projects full logits (`SAMPLED` / `OUTPUT` / `SCORED`, which always invoke `cuBLASLt` GEMM).
+pub(crate) type PlanLogitsTier = (Cow<'static, str>, u32, bool, u32, u32, BatchExtent);
+
 impl Bucket {
     /// A bucket for opaque `function` with `mode` over `rows` rows and `tokens` tokens.
     pub fn step(
@@ -114,6 +130,44 @@ impl Bucket {
             true => self.tokens,
             false => self.rows,
         }
+    }
+
+    /// The native-plan kernel class for this bucket (`(function, mode, capacity, microbatches,
+    /// extent)`).
+    pub(crate) fn mode_class(&self) -> PlanModeClass {
+        (
+            self.function.clone(),
+            self.mode,
+            self.capacity,
+            self.microbatches,
+            self.extent,
+        )
+    }
+
+    /// The native-plan token-dimension tier for this bucket (`(function, stride, tokens, capacity,
+    /// microbatches, extent)`).
+    pub(crate) fn token_tier(&self) -> PlanTokenTier {
+        (
+            self.function.clone(),
+            self.stride(),
+            self.tokens,
+            self.capacity,
+            self.microbatches,
+            self.extent,
+        )
+    }
+
+    /// The native-plan logits-dimension tier for this bucket (`(function, logits, is_greedy,
+    /// capacity, microbatches, extent)`).
+    pub(crate) fn logits_tier(&self) -> PlanLogitsTier {
+        (
+            self.function.clone(),
+            self.logits(),
+            self.mode.is_greedy(),
+            self.capacity,
+            self.microbatches,
+            self.extent,
+        )
     }
 
     /// Whether this bucket is an ingest (prefill) bucket.
@@ -536,15 +590,31 @@ fn select_rows_up_to(group: &[&Bucket], active_rows: u32, selected: &mut BTreeSe
     }
 }
 
-/// Picks the buckets walked by a rank's synchronous load planning pass before quota division:
-/// [`hot_startup_buckets`] for `profile` union the single widest bucket per distinct
-/// `(function, mode, capacity, microbatches, extent)` kernel class so every native kernel family's
-/// first-use plan and exact peak workspace scratch are measured without redundant intermediate
-/// walks. Preserves the relative order of `buckets`.
-pub(crate) fn load_plan_buckets(buckets: &[Bucket], profile: WarmupProfile) -> Vec<Bucket> {
-    let mut selected: BTreeSet<Bucket> =
-        hot_startup_buckets(buckets, profile).into_iter().collect();
-    let widest = widest_by(
+/// Picks the minimal representative subset of `buckets` whose native planning walks cover every
+/// independent GEMM, MoE, attention, `lm_head`, and mode-specific kernel shape on the device:
+///
+/// 1. The single widest `(tokens, rows)` bucket per distinct
+///    `(function, mode, capacity, microbatches, extent)` class (covers every mode-specific kernel
+///    family and exact peak workspace scratch).
+/// 2. One representative per distinct `(function, stride, tokens, capacity, microbatches, extent)`
+///    tier (preferring logits-computing greedy modes, then widest `rows`) so every distinct
+///    token-row matrix shape `M = tokens` and decode-vs-prefill branch has its native tactics tuned
+///    and cubins loaded before serving or eager fallback.
+/// 3. One representative per distinct
+///    `(function, logits, is_greedy, capacity, microbatches, extent)` tier among
+///    `StepMode::has_outputs()` buckets not already covered by (1)–(2) (preferring non-scored
+///    modes and smallest `tokens`) so low-row greedy fused `LmHeadArgmax` buckets never shadow
+///    non-greedy (`SAMPLED` / `OUTPUT` / `SCORED`) `cuBLASLt` `lm_head` GEMM shapes.
+/// 4. For `StepMode::PREFILL_SCORED` buckets whose prompt-scoring tail `tokens % max_logits` is
+///    non-zero and not yet covered as a non-greedy (`is_greedy = false`) logits tier of that
+///    function, the smallest scored bucket producing that tail chunk.
+///
+/// Preserves the relative order of `buckets`.
+pub(crate) fn plan_tier_buckets(buckets: &[Bucket]) -> Vec<Bucket> {
+    let mut selected: BTreeSet<Bucket> = BTreeSet::new();
+
+    // 1. Widest bucket per distinct `(function, mode, capacity, microbatches, extent)` class.
+    let widest_modes = widest_by(
         buckets.iter(),
         |b| {
             (
@@ -557,7 +627,135 @@ pub(crate) fn load_plan_buckets(buckets: &[Bucket], profile: WarmupProfile) -> V
         },
         |b| (b.tokens, b.rows),
     );
-    selected.extend(widest.into_iter().cloned());
+    selected.extend(widest_modes.into_iter().cloned());
+
+    // 2. One representative per distinct `(function, stride, tokens, capacity, microbatches,
+    //    extent)` tier. Prefer logits-computing greedy modes so one walk covers both hidden
+    //    (`M = tokens`) and greedy `lm_head` shapes.
+    let mut covered_tokens: BTreeSet<PlanTokenTier> =
+        selected.iter().map(Bucket::token_tier).collect();
+    let mut best_by_token: std::collections::BTreeMap<PlanTokenTier, &Bucket> =
+        std::collections::BTreeMap::new();
+    for bucket in buckets {
+        let tier = bucket.token_tier();
+        if covered_tokens.contains(&tier) {
+            continue;
+        }
+        let rank = (
+            bucket.mode.has_outputs() && bucket.mode.is_greedy(),
+            bucket.mode.has_outputs(),
+            bucket.rows,
+        );
+        best_by_token
+            .entry(tier)
+            .and_modify(|held| {
+                let held_rank = (
+                    held.mode.has_outputs() && held.mode.is_greedy(),
+                    held.mode.has_outputs(),
+                    held.rows,
+                );
+                if rank > held_rank {
+                    *held = bucket;
+                }
+            })
+            .or_insert(bucket);
+    }
+    for (tier, bucket) in best_by_token {
+        covered_tokens.insert(tier);
+        selected.insert(bucket.clone());
+    }
+
+    // 3. One representative per distinct
+    //    `(function, logits, is_greedy, capacity, microbatches, extent)` tier among buckets that
+    //    project logits (`has_outputs()`). Separating `is_greedy` guarantees low-row greedy fused
+    //    `LmHeadArgmax` buckets never mask non-greedy `cuBLASLt` `lm_head` GEMM shapes. Within a
+    //    tier, prefer non-scored modes and smallest `tokens` to keep the walk lightweight.
+    let mut covered_logits: BTreeSet<PlanLogitsTier> = selected
+        .iter()
+        .filter(|b| b.mode.has_outputs())
+        .map(Bucket::logits_tier)
+        .collect();
+    let mut best_by_logits: std::collections::BTreeMap<PlanLogitsTier, &Bucket> =
+        std::collections::BTreeMap::new();
+    for bucket in buckets {
+        if !bucket.mode.has_outputs() {
+            continue;
+        }
+        let tier = bucket.logits_tier();
+        if covered_logits.contains(&tier) {
+            continue;
+        }
+        let rank = (!bucket.mode.is_scores(), std::cmp::Reverse(bucket.tokens));
+        best_by_logits
+            .entry(tier)
+            .and_modify(|held| {
+                let held_rank = (!held.mode.is_scores(), std::cmp::Reverse(held.tokens));
+                if rank > held_rank {
+                    *held = bucket;
+                }
+            })
+            .or_insert(bucket);
+    }
+    for (tier, bucket) in best_by_logits {
+        covered_logits.insert(tier);
+        selected.insert(bucket.clone());
+    }
+
+    // 4. `PREFILL_SCORED` chunks prompt scoring by `max_logits` across all buckets
+    //    (`ModelRunner::score_prompt`), invoking non-greedy `compute_logits` (`is_greedy = false`)
+    //    with any non-zero tail `tokens % max_logits`. Cover any tail not already represented as a
+    //    non-greedy logits tier in `covered_logits`.
+    let max_logits = buckets.iter().map(Bucket::logits).max().unwrap_or(1).max(1);
+    let mut best_by_tail: std::collections::BTreeMap<PlanLogitsTier, &Bucket> =
+        std::collections::BTreeMap::new();
+    for bucket in buckets {
+        if !bucket.mode.is_scores() {
+            continue;
+        }
+        let rem = bucket.tokens % max_logits;
+        if rem == 0 {
+            continue;
+        }
+        let tail_tier = (
+            bucket.function.clone(),
+            rem,
+            false,
+            bucket.capacity,
+            bucket.microbatches,
+            bucket.extent,
+        );
+        if covered_logits.contains(&tail_tier) {
+            continue;
+        }
+        best_by_tail
+            .entry(tail_tier)
+            .and_modify(|held| {
+                if (bucket.tokens, bucket.rows) < (held.tokens, held.rows) {
+                    *held = bucket;
+                }
+            })
+            .or_insert(bucket);
+    }
+    for bucket in best_by_tail.into_values() {
+        selected.insert(bucket.clone());
+    }
+
+    buckets
+        .iter()
+        .filter(|bucket| selected.contains(*bucket))
+        .cloned()
+        .collect()
+}
+
+/// Picks the buckets walked by a rank's synchronous load planning pass before quota division:
+/// [`hot_startup_buckets`] for `profile` union [`plan_tier_buckets`] so every native kernel
+/// family's first-use plan, exact peak workspace scratch, and every independent `(tokens, logits)`
+/// GEMM/attention/MoE shape tier are tuned before serving begins without capturing extra graphs.
+/// Preserves the relative order of `buckets`.
+pub(crate) fn load_plan_buckets(buckets: &[Bucket], profile: WarmupProfile) -> Vec<Bucket> {
+    let mut selected: BTreeSet<Bucket> =
+        hot_startup_buckets(buckets, profile).into_iter().collect();
+    selected.extend(plan_tier_buckets(buckets));
 
     buckets
         .iter()
@@ -1145,15 +1343,39 @@ mod tests {
         }
         assert!(!hot.iter().any(Bucket::is_prefill));
 
-        // `load_plan_buckets` plans the startup decode set plus the widest bucket per distinct
-        // `(function, mode, capacity, microbatches, extent)` kernel class.
+        // `load_plan_buckets` plans the startup decode set plus every independent
+        // `(mode, stride, tokens, logits, is_greedy)` native-plan tier without inflating
+        // `hot_startup_buckets`: 5 decode greedy + 5 decode sampled + 4 prefill mode widest +
+        // 8 remaining prefill token tiers (32..4096) + 5 remaining greedy prefill logits tiers
+        // (rows 1, 2, 4, 8, 16) + 6 remaining non-greedy prefill logits tiers (rows 1..32) = 33
+        // out of >260 buckets.
         let planned = load_plan_buckets(&all, WarmupProfile::Cold);
-        assert_eq!(planned.len(), 10);
-        assert!(planned.contains(&Bucket::decode(64, false)));
+        assert_eq!(planned.len(), 33);
+        for rows in [1, 8, 16, 32, 64] {
+            assert!(planned.contains(&Bucket::decode(rows, true)));
+            assert!(planned.contains(&Bucket::decode(rows, false)));
+        }
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
         assert!(planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
+        for tokens in [32, 64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+            assert!(
+                planned.iter().any(|b| b.is_prefill() && b.tokens == tokens),
+                "missing prefill token tier {tokens}"
+            );
+        }
+        for rows in [1, 2, 4, 8, 16, 32, 64] {
+            for greedy in [true, false] {
+                assert!(
+                    planned.iter().any(|b| b.is_prefill()
+                        && b.mode.has_outputs()
+                        && b.mode.is_greedy() == greedy
+                        && b.logits() == rows),
+                    "missing prefill logits tier rows={rows} greedy={greedy}"
+                );
+            }
+        }
 
         let replace_planned = load_plan_buckets(
             &all,
@@ -1162,8 +1384,11 @@ mod tests {
                 active_rows: 16,
             },
         );
-        assert_eq!(replace_planned.len(), 9);
+        // Every independent decode/prefill tier is still pre-planned even when `hot_startup_buckets`
+        // only pre-captures decode rows <= 16.
+        assert_eq!(replace_planned.len(), 33);
         assert!(replace_planned.contains(&Bucket::decode(16, true)));
+        assert!(replace_planned.contains(&Bucket::decode(32, true)));
         assert!(replace_planned.contains(&Bucket::decode(64, true)));
         assert!(replace_planned.contains(&Bucket::decode(64, false)));
         assert!(replace_planned.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
@@ -1270,7 +1495,12 @@ mod tests {
         assert!(!sampled_c8.contains(&verify(16, false)));
         assert!(!sampled_c8.iter().any(Bucket::is_prefill));
 
-        // `load_plan_buckets` adds only the widest bucket of each distinct kernel class.
+        // `load_plan_buckets` covers every independent `(mode, stride, tokens, logits, is_greedy)`
+        // native-plan tier (all 9 verify greedy + all 9 verify sampled tiers, all 16 prefill token
+        // tiers, all 4 greedy + 4 non-greedy prefill logits tiers, and the scored tail chunk
+        // `128 % 256`) while leaving `hot_startup_buckets` at 8 captured buckets:
+        // 9 verify_greedy + 9 verify_sampled + 4 prefill widest + 15 remaining prefill token tiers
+        // + 3 remaining non-greedy prefill logits tiers (8, 16, 32) + 1 scored tail (128) = 41.
         let planned_c8 = load_plan_buckets(
             &all,
             WarmupProfile::Replace {
@@ -1278,12 +1508,149 @@ mod tests {
                 active_rows: 8,
             },
         );
-        assert_eq!(planned_c8.len(), 14);
+        assert_eq!(planned_c8.len(), 41);
         assert!(planned_c8.contains(&verify(64, true)));
         assert!(planned_c8.contains(&verify(64, false)));
         assert!(planned_c8.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_GREEDY)));
         assert!(planned_c8.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_WRITE)));
         assert!(planned_c8.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_OUTPUT)));
         assert!(planned_c8.contains(&Bucket::prefill(64, 8192, StepMode::PREFILL_SCORED)));
+        for tokens in [
+            8, 16, 32, 64, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+        ] {
+            assert!(
+                planned_c8
+                    .iter()
+                    .any(|b| b.is_prefill() && b.tokens == tokens),
+                "missing prefill token tier {tokens}"
+            );
+        }
+        for rows in [1, 2, 4, 8, 16, 24, 32, 48, 64] {
+            assert!(
+                planned_c8.contains(&verify(rows, true)),
+                "missing verify greedy tier {rows}"
+            );
+            assert!(
+                planned_c8.contains(&verify(rows, false)),
+                "missing verify sampled tier {rows}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_tier_buckets_separates_greedy_and_non_greedy_lm_head_and_stride() {
+        // 1. Low-row `DECODE_SAMPLED` (1, 2, 4, 8) and `PREFILL_SCORED` tails <= 8 must never be
+        //    shadowed by greedy `LmHeadArgmax` buckets under `WarmupProfile::Cold`.
+        let all = vec![
+            Bucket::decode(1, true),
+            Bucket::decode(1, false),
+            Bucket::decode(2, true),
+            Bucket::decode(2, false),
+            Bucket::decode(4, true),
+            Bucket::decode(4, false),
+            Bucket::decode(8, true),
+            Bucket::decode(8, false),
+            Bucket::decode(16, true),
+            Bucket::decode(16, false),
+            // Prefill with `PREFILL_GREEDY(4, 4)` + `PREFILL_SCORED(16, 20)` (`20 % 16 = 4`) and
+            // NO `PREFILL_OUTPUT(4, *)`: Step 4 must select `PREFILL_SCORED(16, 20)` because
+            // greedy `PREFILL_GREEDY(4, 4)` does not cover non-greedy `compute_logits(M = 4)`.
+            Bucket::prefill(4, 4, StepMode::PREFILL_GREEDY),
+            Bucket::prefill(16, 20, StepMode::PREFILL_SCORED),
+            Bucket::prefill(16, 32, StepMode::PREFILL_SCORED),
+            Bucket::prefill(16, 32, StepMode::PREFILL_GREEDY),
+            // Single-function model sharing `"step"` across decode (`stride = 1`) and prefill
+            // (`stride = 0`) at identical `tokens = 8`: `PlanTokenTier` must keep both strides.
+            Bucket::step("step", StepMode::DECODE_GREEDY, 8, 8),
+            Bucket::step("step", StepMode::DECODE_GREEDY, 16, 16),
+            Bucket::step("step", StepMode::PREFILL_WRITE, 4, 8),
+            Bucket::step("step", StepMode::PREFILL_WRITE, 4, 16),
+        ];
+        let ordered: Vec<Bucket> = Buckets::new(all).capture_order().cloned().collect();
+        let planned = load_plan_buckets(&ordered, WarmupProfile::Cold);
+
+        for rows in [1, 2, 4, 8, 16] {
+            assert!(
+                planned.contains(&Bucket::decode(rows, false)),
+                "low-row DECODE_SAMPLED({rows}) must not be masked by greedy LmHeadArgmax"
+            );
+        }
+        assert!(
+            planned.contains(&Bucket::prefill(16, 20, StepMode::PREFILL_SCORED)),
+            "PREFILL_SCORED tail rem=4 must not be masked by PREFILL_GREEDY(4, 4)"
+        );
+        assert!(planned.contains(&Bucket::step("step", StepMode::DECODE_GREEDY, 8, 8)));
+        assert!(planned.contains(&Bucket::step("step", StepMode::PREFILL_WRITE, 4, 8)));
+    }
+
+    #[test]
+    fn plan_tier_buckets_covers_every_independent_token_logits_capacity_and_microbatch_tier() {
+        let mut all = Vec::new();
+        for capacity in [0, 32, 128] {
+            for microbatches in [1, 2] {
+                all.push(
+                    Bucket::decode(8, true)
+                        .at_capacity(capacity)
+                        .in_parts(microbatches),
+                );
+                all.push(
+                    Bucket::decode(8, false)
+                        .at_capacity(capacity)
+                        .in_parts(microbatches),
+                );
+                all.push(
+                    Bucket::decode(32, true)
+                        .at_capacity(capacity)
+                        .in_parts(microbatches),
+                );
+                all.push(
+                    Bucket::decode(32, false)
+                        .at_capacity(capacity)
+                        .in_parts(microbatches),
+                );
+            }
+            for rows in [4, 16, 32] {
+                for tokens in [16, 64, 512] {
+                    for mode in [
+                        StepMode::PREFILL_WRITE,
+                        StepMode::PREFILL_OUTPUT,
+                        StepMode::PREFILL_GREEDY,
+                        StepMode::PREFILL_SCORED,
+                    ] {
+                        all.push(Bucket::prefill(rows, tokens, mode).at_capacity(capacity));
+                    }
+                }
+            }
+        }
+        let ordered: Vec<Bucket> = Buckets::new(all).capture_order().cloned().collect();
+        let planned = plan_tier_buckets(&ordered);
+
+        // Must strictly shrink the bucket set (only representatives, not all sibling modes).
+        assert!(planned.len() < ordered.len() / 2, "{}", planned.len());
+
+        // Every mode class, token tier, and output-bearing logits tier of `ordered` is covered.
+        let planned_modes: BTreeSet<_> = planned.iter().map(Bucket::mode_class).collect();
+        let planned_tokens: BTreeSet<_> = planned.iter().map(Bucket::token_tier).collect();
+        let planned_logits: BTreeSet<_> = planned
+            .iter()
+            .filter(|b| b.mode.has_outputs())
+            .map(Bucket::logits_tier)
+            .collect();
+        for bucket in &ordered {
+            assert!(
+                planned_modes.contains(&bucket.mode_class()),
+                "uncovered mode class for {bucket}"
+            );
+            assert!(
+                planned_tokens.contains(&bucket.token_tier()),
+                "uncovered token tier for {bucket}"
+            );
+            if bucket.mode.has_outputs() {
+                assert!(
+                    planned_logits.contains(&bucket.logits_tier()),
+                    "uncovered logits tier for {bucket}"
+                );
+            }
+        }
     }
 }

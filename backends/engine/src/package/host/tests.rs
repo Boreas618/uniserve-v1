@@ -1222,3 +1222,148 @@ fn shared_wire_dispatch_enforces_borrow_and_abi_parity_across_cuda_and_meta_host
     assert_eq!(hist_shape, [1, 8]);
     assert_eq!(service::lock(&meta_host).summary().history, Some((8, 99)));
 }
+
+/// During cached `Model::open` reopen (`Runtime::cloned_from` / `enter_cached_reopen`), open-time
+/// `compute::module` / `launch` / `plan` calls referencing kernel files that exist ONLY in a
+/// hot-update generation's `Generation::with_sources` (absent from gen-0 `SourceScope::sources()`)
+/// must succeed on both the model's `Runtime` and a base-dispatched `Kernels` `Runtime`, while
+/// reusing a cached-reopen placeholder outside cached reopen must fail explicitly.
+#[test]
+fn cached_reopen_isolates_open_time_kernel_sources_from_stale_gen0_scope() {
+    let scope = ops::SourceScope::new();
+    let _scope_guard = scope.enter();
+
+    let source = hlse::compute::Source::Cuda {
+        files: &[hlse::compute::File {
+            path: "pack_hot.cu",
+            package: "hot_update_pkg",
+            file: "pack_hot.cu",
+        }],
+        module: "pack_hot",
+    };
+    let encoded = hlse::abi::encode(&(source, Vec::<(&str, hlse::compute::Value)>::new())).unwrap();
+
+    // Verify gen-0 `SourceScope` genuinely lacks the hot-update kernel source, whereas gen 2's
+    // `Generation::with_sources` resolves it cleanly.
+    let gen0 = std::sync::Arc::new(crate::modules::kernels::generation_in(&scope, 0));
+    let gen2_sources = ops::compute::Sources::of([(
+        "hot_update_pkg",
+        "pack_hot.cu",
+        "extern \"C\" __global__ void pack_hot() {}",
+    )]);
+    let gen2 = std::sync::Arc::new(gen0.next(2).with_sources(std::sync::Arc::new(gen2_sources)));
+
+    let ctx_gen0 = ops::Context::meta(None);
+    ctx_gen0.set_kernels(std::sync::Arc::clone(&gen0));
+    let ctx_gen2 = ops::Context::meta(None);
+    ctx_gen2.set_kernels(std::sync::Arc::clone(&gen2));
+
+    let mut plain_handles = registry::Handles::new();
+    let mut plain_host = Runtime::new(Files::default());
+    {
+        let _g2 = ctx_gen2.enter();
+        plain_host
+            .compile_module(&mut plain_handles, &encoded)
+            .expect("gen-2 with_sources resolves hot-update kernel source");
+    }
+    {
+        let _g0 = ctx_gen0.enter();
+        let err = plain_host
+            .compile_module(&mut plain_handles, &encoded)
+            .expect_err(
+                "stale gen-0 scope must reject hot-update-only source outside cached reopen",
+            );
+        assert!(
+            err.contains("hot_update_pkg") || err.contains("pack_hot.cu"),
+            "{err}"
+        );
+    }
+
+    // 1. Model host in cached reopen (`cloned_from` sets `opening` with `loader: None`) under
+    //    stale gen-0 context: `compile_module`, `issue_module`, and `plan_module` all succeed.
+    let _g0 = ctx_gen0.enter();
+    let mut reopened_host = plain_host.cloned_from(
+        Files::default(),
+        Vec::new(),
+        hlse::mesh::DeviceMesh::WHOLE,
+        ops::family::ExpertOrder::new(),
+    );
+    let mut reopened_handles = registry::Handles::new();
+    let placeholder = reopened_host
+        .compile_module(&mut reopened_handles, &encoded)
+        .expect("cached reopen model host must not consult stale gen-0 SourceScope");
+    assert_eq!(
+        reopened_host
+            .issue_module(
+                &mut reopened_handles,
+                placeholder,
+                [1, 1, 1],
+                &[],
+                (
+                    super::super::compute::Issue::Launch,
+                    super::super::compute::Reach::Rank,
+                ),
+            )
+            .expect("cached reopen issue_module is a safe no-op"),
+        0
+    );
+    assert_eq!(
+        reopened_host
+            .plan_module(&mut reopened_handles, placeholder, &[])
+            .expect("cached reopen plan_module is a safe no-op"),
+        0
+    );
+
+    // Leaving cached reopen (`opening = None`) without `end_call` must explicitly refuse any
+    // attempt to launch or plan the placeholder handle.
+    reopened_host.opening = None;
+    let launch_err = reopened_host
+        .issue_module(
+            &mut reopened_handles,
+            placeholder,
+            [1, 1, 1],
+            &[],
+            (
+                super::super::compute::Issue::Launch,
+                super::super::compute::Reach::Rank,
+            ),
+        )
+        .expect_err("placeholder module must fail outside cached reopen");
+    assert!(
+        launch_err.contains("outside cached Model::open"),
+        "{launch_err}"
+    );
+    let plan_err = reopened_host
+        .plan_module(&mut reopened_handles, placeholder, &[])
+        .expect_err("placeholder plan must fail outside cached reopen");
+    assert!(
+        plan_err.contains("outside cached Model::open"),
+        "{plan_err}"
+    );
+
+    // 2. Base-dispatched `Kernels` host (whose own `opening` is `None`) invoked inside
+    //    `enter_cached_reopen()` under stale gen-0 context also succeeds cleanly.
+    let mut kernels_host = Runtime::new(Files::default());
+    let mut kernels_handles = registry::Handles::new();
+    let guard = super::enter_cached_reopen();
+    let k_placeholder = kernels_host
+        .compile_module(&mut kernels_handles, &encoded)
+        .expect("Kernels host under enter_cached_reopen must not consult stale gen-0 scope");
+    assert_eq!(
+        kernels_host
+            .issue_module(
+                &mut kernels_handles,
+                k_placeholder,
+                [1, 1, 1],
+                &[],
+                (
+                    super::super::compute::Issue::Launch,
+                    super::super::compute::Reach::Rank,
+                ),
+            )
+            .unwrap(),
+        0
+    );
+    drop(guard);
+    kernels_handles.end_call();
+}
