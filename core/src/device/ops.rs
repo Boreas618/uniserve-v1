@@ -131,7 +131,6 @@ impl DeviceModel {
                         direct: direct@[k],
                         read_only: false,
                         guard: false,
-                        table_slot: false,
                         mapping: if direct@[k] { Mapping::Free } else { Mapping::Owned },
                         epoch: 0,
                         written: None,
@@ -149,7 +148,6 @@ impl DeviceModel {
                 direct: leased,
                 read_only: false,
                 guard: false,
-                table_slot: false,
                 mapping: if leased { Mapping::Free } else { Mapping::Owned },
                 epoch: 0,
                 written: None,
@@ -165,7 +163,6 @@ impl DeviceModel {
                         direct: direct@[k],
                         read_only: false,
                         guard: false,
-                        table_slot: false,
                         mapping: if direct@[k] { Mapping::Free } else { Mapping::Owned },
                         epoch: 0,
                         written: None,
@@ -302,7 +299,6 @@ impl DeviceModel {
             reveal(sourced);
             reveal(issued_after_remap);
             reveal(no_ro_writes);
-            reveal(table_overwrite_after_leased);
             reveal(stream_ordered);
             reveal(tables_shape);
             reveal(uses_tables_valid);
@@ -481,66 +477,6 @@ impl DeviceModel {
         None
     }
 
-    fn has_other_live_lease(&self, x: usize, my_lease: usize) -> (other: bool)
-        requires
-            self.inv(),
-            x < self.spec_ranges().len(),
-        ensures
-            other == exists|l: int|
-                0 <= l < self.spec_leases().len()
-                    && l != my_lease as int
-                    && self.spec_leases()[l].range == x
-                    && self.spec_leases()[l].live,
-    {
-        proof {
-            reveal(leases_compacted);
-            self.live_leases.lemma_wf_lens();
-        }
-        let mut idx = 0;
-        while idx < self.live_leases.len()
-            invariant
-                self.inv(),
-                x < self.spec_ranges().len(),
-                self.live_leases.wf(),
-                idx <= self.live_leases.keys_spec().len(),
-                forall|k: int| 0 <= k < idx ==>
-                    #[trigger] self.live_leases.keys_spec()[k] == my_lease
-                        || self.live_leases.vals_spec()[k].range != x,
-            decreases self.live_leases.keys_spec().len() - idx,
-        {
-            let key = *self.live_leases.key_at(idx);
-            let rec = *self.live_leases.val_at(idx);
-            if key != my_lease && rec.range == x {
-                proof {
-                    self.live_leases.lemma_map_view_at(idx as int);
-                    reveal(leases_compacted);
-                    assert((key as int) < self.spec_leases().len());
-                    assert(self.spec_leases()[key as int] == rec);
-                    assert(self.spec_leases()[key as int].live);
-                }
-                return true;
-            }
-            idx += 1;
-        }
-        proof {
-            reveal(leases_compacted);
-            assert forall|l: int| 0 <= l < self.spec_leases().len()
-                && l != my_lease as int && self.spec_leases()[l].range == x implies
-                !self.spec_leases()[l].live by {
-                if self.spec_leases()[l].live {
-                    let lu = l as usize;
-                    assert(self.live_leases.dom_spec().contains(lu));
-                    assert(self.live_leases.keys_spec().contains(lu));
-                    let k = choose|k: int| 0 <= k < self.live_leases.keys_spec().len()
-                        && self.live_leases.keys_spec()[k] == lu;
-                    self.live_leases.lemma_map_view_at(k);
-                    assert(self.live_leases.vals_spec()[k] == self.spec_leases()[l]);
-                }
-            };
-        }
-        false
-    }
-
     fn check_issue_refusal(&self, args: IssueArgs) -> (res: Option<Rule>)
         requires
             self.inv(),
@@ -611,20 +547,8 @@ impl DeviceModel {
         } else if l.is_some() {
             return Some(Rule::Lease);
         }
-        if w && self.ranges[x].table_slot {
-            proof {
-                reveal(ranges_valid);
-            }
-            let my_lease = match l {
-                Some(lease) => lease,
-                None => return Some(Rule::Lease),
-            };
-            if self.has_other_live_lease(x, my_lease) {
-                return Some(Rule::TableLease);
-            }
-        }
         let last = self.ranges[x].written;
-        if !w && last.is_none() {
+        if !w && !self.ranges[x].read_only && last.is_none() {
             return Some(Rule::Unwritten);
         }
         if self.unordered_use(s, x, w).is_some() {
@@ -679,7 +603,7 @@ impl DeviceModel {
         let pos = self.items_len[s];
         let number = self.uses_len;
         let epoch = self.ranges[x].epoch;
-        let source = if w { None } else { last };
+        let source = if w || self.ranges[x].read_only { None } else { last };
         let reads_tables = tables && self.stream_has_entries[s];
         let use_ = UseRecord {
             stream: s,
@@ -2014,7 +1938,6 @@ impl DeviceModel {
             range.direct == old(self).spec_ranges()[x as int].direct,
             range.read_only == old(self).spec_ranges()[x as int].read_only,
             range.guard == old(self).spec_ranges()[x as int].guard,
-            range.table_slot == old(self).spec_ranges()[x as int].table_slot,
             !range.direct ==> range.mapping == Mapping::Owned,
             range.guard ==> range.mapping == Mapping::Free,
             range.epoch == old(self).spec_ranges()[x as int].epoch ==>
@@ -2070,7 +1993,6 @@ impl DeviceModel {
                 direct: true,
                 read_only: range.read_only,
                 guard: range.guard,
-                table_slot: range.table_slot,
                 mapping: Mapping::Owned,
                 epoch: range.epoch + 1,
                 written: None,
@@ -2699,7 +2621,6 @@ impl DeviceModel {
                         direct,
                         read_only: false,
                         guard: false,
-                        table_slot: false,
                         mapping: if direct { Mapping::Free } else { Mapping::Owned },
                         epoch: 0,
                         written: None,
@@ -2708,11 +2629,11 @@ impl DeviceModel {
                 None => *final(self) == *old(self),
             },
     {
-        self.add_range_with(direct, false, false, false)
+        self.add_range_with(direct, false, false)
     }
 
-    /// Dynamically registers a hardware read-only alias range (`ImmutableArena` `ro` /
-    /// `TableRing` `table_ro`), preserving `inv()`.
+    /// Dynamically registers a hardware read-only alias range (`ImmutableArena` `ro`, retained
+    /// weights), preserving `inv()`.
     pub fn add_read_only_range(&mut self, direct: bool) -> (range: Option<usize>)
         requires
             old(self).inv(),
@@ -2724,7 +2645,6 @@ impl DeviceModel {
                         direct,
                         read_only: true,
                         guard: false,
-                        table_slot: false,
                         mapping: if direct { Mapping::Free } else { Mapping::Owned },
                         epoch: 0,
                         written: None,
@@ -2733,7 +2653,7 @@ impl DeviceModel {
                 None => *final(self) == *old(self),
             },
     {
-        self.add_range_with(direct, true, false, false)
+        self.add_range_with(direct, true, false)
     }
 
     /// Dynamically registers a permanently unmapped `GuardPage` boundary range, preserving `inv()`.
@@ -2748,7 +2668,6 @@ impl DeviceModel {
                         direct: true,
                         read_only: false,
                         guard: true,
-                        table_slot: false,
                         mapping: Mapping::Free,
                         epoch: 0,
                         written: None,
@@ -2757,32 +2676,7 @@ impl DeviceModel {
                 None => *final(self) == *old(self),
             },
     {
-        self.add_range_with(true, false, true, false)
-    }
-
-    /// Dynamically registers a `TableRing` slot range (direct, exclusive-write against other live
-    /// read leases), preserving `inv()`.
-    pub fn add_table_slot_range(&mut self) -> (range: Option<usize>)
-        requires
-            old(self).inv(),
-        ensures
-            final(self).inv(),
-            match range {
-                Some(x) => x as nat == old(self).spec_ranges().len()
-                    && final(self).spec_ranges() == old(self).spec_ranges().push(RangeRecord {
-                        direct: true,
-                        read_only: false,
-                        guard: false,
-                        table_slot: true,
-                        mapping: Mapping::Free,
-                        epoch: 0,
-                        written: None,
-                        remapped: 0,
-                    }),
-                None => *final(self) == *old(self),
-            },
-    {
-        self.add_range_with(true, false, false, true)
+        self.add_range_with(true, false, true)
     }
 
     fn add_range_with(
@@ -2790,12 +2684,10 @@ impl DeviceModel {
         direct: bool,
         read_only: bool,
         guard: bool,
-        table_slot: bool,
     ) -> (range: Option<usize>)
         requires
             old(self).inv(),
             guard ==> direct,
-            table_slot ==> direct,
         ensures
             final(self).inv(),
             match range {
@@ -2804,7 +2696,6 @@ impl DeviceModel {
                         direct,
                         read_only,
                         guard,
-                        table_slot,
                         mapping: if direct { Mapping::Free } else { Mapping::Owned },
                         epoch: 0,
                         written: None,
@@ -2822,7 +2713,6 @@ impl DeviceModel {
             direct,
             read_only,
             guard,
-            table_slot,
             mapping: if direct { Mapping::Free } else { Mapping::Owned },
             epoch: 0,
             written: None,
@@ -2895,7 +2785,6 @@ impl DeviceModel {
                 assert forall|y: int| #![trigger self.spec_ranges()[y]] 0 <= y < self.spec_ranges().len() implies {
                     &&& (!self.spec_ranges()[y].direct ==> self.spec_ranges()[y].mapping == Mapping::Owned)
                     &&& (self.spec_ranges()[y].guard ==> self.spec_ranges()[y].direct && self.spec_ranges()[y].mapping == Mapping::Free)
-                    &&& (self.spec_ranges()[y].table_slot ==> self.spec_ranges()[y].direct)
                 } by {
                     if y < pre.spec_ranges().len() {
                         assert(self.spec_ranges()[y] == pre.spec_ranges()[y]);
@@ -2904,6 +2793,21 @@ impl DeviceModel {
             };
             assert(sourced(self.spec_uses(), self.spec_ranges())) by {
                 reveal(sourced);
+                reveal(uses_valid);
+                assert forall|u: int| #![trigger self.spec_uses()[u]] 0 <= u < self.spec_uses().len() implies
+                    if self.spec_uses()[u].write || self.spec_ranges()[self.spec_uses()[u].range as int].read_only {
+                        self.spec_uses()[u].source is None
+                    } else {
+                        match self.spec_uses()[u].source {
+                            Some(w) => w < u && self.spec_uses()[w as int].write && self.spec_uses()[w as int].fill
+                                && self.spec_uses()[w as int].range == self.spec_uses()[u].range
+                                && self.spec_uses()[w as int].epoch == self.spec_uses()[u].epoch,
+                            None => false,
+                        }
+                    } by {
+                    assert(self.spec_ranges()[self.spec_uses()[u].range as int]
+                        == pre.spec_ranges()[pre.spec_uses()[u].range as int]);
+                };
                 assert forall|y: int| #![trigger self.spec_ranges()[y]] 0 <= y < self.spec_ranges().len() implies match self.spec_ranges()[y].written {
                     Some(k) => k < self.spec_uses().len() && self.spec_uses()[k as int].write && self.spec_uses()[k as int].fill
                         && self.spec_uses()[k as int].range == y
@@ -2955,19 +2859,6 @@ impl DeviceModel {
                     &&& !self.spec_ranges()[self.spec_uses()[u].range as int].guard
                     &&& (self.spec_ranges()[self.spec_uses()[u].range as int].read_only ==> !self.spec_uses()[u].write)
                 } by {
-                    assert(self.spec_ranges()[self.spec_uses()[u].range as int] == pre.spec_ranges()[pre.spec_uses()[u].range as int]);
-                };
-            };
-            assert(table_overwrite_after_leased(self.spec_uses(), self.spec_ranges(), self.spec_passed())) by {
-                reveal(table_overwrite_after_leased);
-                reveal(uses_valid);
-                assert forall|r: int, u: int| #![trigger self.spec_uses()[r], self.spec_uses()[u]]
-                    0 <= r < u < self.spec_uses().len()
-                        && self.spec_ranges()[self.spec_uses()[u].range as int].table_slot
-                        && self.spec_uses()[u].range == self.spec_uses()[r].range
-                        && self.spec_uses()[u].write
-                        && self.spec_uses()[r].lease != self.spec_uses()[u].lease implies
-                    use_passed(self.spec_uses(), self.spec_passed(), r) by {
                     assert(self.spec_ranges()[self.spec_uses()[u].range as int] == pre.spec_ranges()[pre.spec_uses()[u].range as int]);
                 };
             };
@@ -3628,6 +3519,72 @@ impl DeviceModel {
             len == self.spec_tbl().len(),
     {
         self.tbl.len()
+    }
+
+    /// The owning stream of device-table entry `e`, if any.
+    pub fn entry_stream(&self, e: usize) -> (stream: Option<usize>)
+        requires
+            self.inv(),
+        ensures
+            stream == if e < self.spec_entry_streams().len() {
+                Some(self.spec_entry_streams()[e as int])
+            } else {
+                None
+            },
+    {
+        if e < self.entry_streams.len() {
+            Some(self.entry_streams[e])
+        } else {
+            None
+        }
+    }
+
+    /// The number of registered ranks.
+    pub fn ranks_len(&self) -> (len: usize)
+        ensures
+            len == self.spec_reported().len(),
+    {
+        self.reported.len()
+    }
+
+    /// The number of registered ranges.
+    pub fn ranges_len(&self) -> (len: usize)
+        ensures
+            len == self.spec_ranges().len(),
+    {
+        self.ranges.len()
+    }
+
+    /// The number of registered arena units.
+    pub fn units_len(&self) -> (len: usize)
+        ensures
+            len == self.spec_units().len(),
+    {
+        self.units.len()
+    }
+
+    /// Whether range `x` is directly addressed.
+    pub fn is_direct(&self, x: usize) -> (direct: bool)
+        ensures
+            direct == (x < self.spec_ranges().len() && self.spec_ranges()[x as int].direct),
+    {
+        x < self.ranges.len() && self.ranges[x].direct
+    }
+
+    /// Whether range `x` is hardware read-only.
+    pub fn is_read_only(&self, x: usize) -> (read_only: bool)
+        ensures
+            read_only == (x < self.spec_ranges().len() && self.spec_ranges()[x as int].read_only),
+    {
+        x < self.ranges.len() && self.ranges[x].read_only
+    }
+
+    /// Whether range `x` is a permanently unmapped guard page.
+    pub fn is_guard(&self, x: usize) -> (guard: bool)
+        ensures
+            guard == (x < self.spec_ranges().len() && self.spec_ranges()[x as int].guard),
+    {
+        x < self.ranges.len() && self.ranges[x].guard
     }
 
     /// Whether the device ever passed a table-reading step over a stale entry (`!NoStaleEntry`).

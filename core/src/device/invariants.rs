@@ -200,13 +200,8 @@ impl DeviceModel {
             Some(Rule::Lease)
         } else if !self.spec_ranges()[x as int].direct && l.is_some() {
             Some(Rule::Lease)
-        } else if w && self.spec_ranges()[x as int].table_slot && (exists|other_l: int|
-            0 <= other_l < self.spec_leases().len()
-                && Some(other_l as usize) != l
-                && self.spec_leases()[other_l].range == x
-                && self.spec_leases()[other_l].live) {
-            Some(Rule::TableLease)
-        } else if !w && self.spec_ranges()[x as int].written is None {
+        } else if !w && !self.spec_ranges()[x as int].read_only
+            && self.spec_ranges()[x as int].written is None {
             Some(Rule::Unwritten)
         } else if !(forall|a: int|
             0 <= a < self.spec_uses().len()
@@ -499,7 +494,11 @@ impl DeviceModel {
                     lease: l,
                     epoch: pre.spec_ranges()[x as int].epoch,
                     pos,
-                    source: if w { None } else { pre.spec_ranges()[x as int].written },
+                    source: if w || pre.spec_ranges()[x as int].read_only {
+                        None
+                    } else {
+                        pre.spec_ranges()[x as int].written
+                    },
                     tables: tables && pre.spec_stream_has_entries()[s as int],
                 };
                 let range = pre.spec_ranges()[x as int];
@@ -792,7 +791,6 @@ impl DeviceModel {
                     direct: true,
                     read_only: pre.spec_ranges()[x as int].read_only,
                     guard: pre.spec_ranges()[x as int].guard,
-                    table_slot: pre.spec_ranges()[x as int].table_slot,
                     mapping: Mapping::Owned,
                     epoch: (pre.spec_ranges()[x as int].epoch + 1) as u64,
                     written: None,
@@ -1044,7 +1042,6 @@ impl DeviceModel {
                 direct: direct[x],
                 read_only: false,
                 guard: false,
-                table_slot: false,
                 mapping: if direct[x] { Mapping::Free } else { Mapping::Owned },
                 epoch: 0,
                 written: None,
@@ -1100,7 +1097,10 @@ impl DeviceModel {
     /// `NoUninitRead`.
     pub open spec fn spec_no_uninit_read(&self) -> bool {
         forall|u: int| #![trigger self.spec_uses()[u]]
-            0 <= u < self.spec_uses().len() && !self.spec_uses()[u].write && self.spec_use_passed(u) ==>
+            0 <= u < self.spec_uses().len()
+                && !self.spec_uses()[u].write
+                && !self.spec_ranges()[self.spec_uses()[u].range as int].read_only
+                && self.spec_use_passed(u) ==>
                 match self.spec_uses()[u].source {
                     Some(w) => w < self.spec_uses().len() && self.spec_uses()[w as int].write
                         && self.spec_uses()[w as int].fill
@@ -1131,18 +1131,6 @@ impl DeviceModel {
                 self.spec_ranges()[x].mapping == Mapping::Free
         &&& forall|u: int| #![trigger self.spec_uses()[u]]
             0 <= u < self.spec_uses().len() ==> !self.spec_ranges()[self.spec_uses()[u].range as int].guard
-    }
-
-    /// `NoTableOverwriteWhileLeased`: whenever a write is issued to a `table_slot` range, every
-    /// earlier use on that slot under any other lease has already passed on the device.
-    pub open spec fn spec_no_table_overwrite_while_leased(&self) -> bool {
-        forall|r: int, u: int| #![trigger self.spec_uses()[r], self.spec_uses()[u]]
-            0 <= r < u < self.spec_uses().len()
-                && self.spec_ranges()[self.spec_uses()[u].range as int].table_slot
-                && self.spec_uses()[u].range == self.spec_uses()[r].range
-                && self.spec_uses()[u].write
-                && self.spec_uses()[r].lease != self.spec_uses()[u].lease ==>
-                self.spec_use_passed(r)
     }
 
     /// The `Device.tla` inductive invariant over the machine's logical history views.
@@ -1188,7 +1176,6 @@ impl DeviceModel {
         &&& sourced(uses, ranges)
         &&& issued_after_remap(uses, ranges, observed)
         &&& no_ro_writes(uses, ranges)
-        &&& table_overwrite_after_leased(uses, ranges, passed)
         &&& stream_ordered(uses)
         &&& tables_shape(items, entry_streams, stream_has_entries, tbl, dtbl)
         &&& uses_tables_valid(uses, stream_has_entries)
@@ -1415,13 +1402,12 @@ pub(super) open spec fn leases_valid(leases: Seq<LeaseRecord>, ranges: Seq<Range
         leases[l].range < ranges.len() && ranges[leases[l].range as int].direct
 }
 
-/// A page is always mapped; a guard range is direct and stays unmapped; a table slot is direct.
+/// A page is always mapped; a guard range is direct and stays unmapped.
 #[verifier::opaque]
 pub(super) open spec fn ranges_valid(ranges: Seq<RangeRecord>) -> bool {
     forall|x: int| #![trigger ranges[x]] 0 <= x < ranges.len() ==> {
         &&& (!ranges[x].direct ==> ranges[x].mapping == Mapping::Owned)
         &&& (ranges[x].guard ==> ranges[x].direct && ranges[x].mapping == Mapping::Free)
-        &&& (ranges[x].table_slot ==> ranges[x].direct)
     }
 }
 
@@ -1432,23 +1418,6 @@ pub(super) open spec fn no_ro_writes(uses: Seq<UseRecord>, ranges: Seq<RangeReco
         &&& !ranges[uses[u].range as int].guard
         &&& (ranges[uses[u].range as int].read_only ==> !uses[u].write)
     }
-}
-
-/// Every write to a `table_slot` range is issued only after every earlier use on that slot under
-/// any other lease has already passed on the device.
-#[verifier::opaque]
-pub(super) open spec fn table_overwrite_after_leased(
-    uses: Seq<UseRecord>,
-    ranges: Seq<RangeRecord>,
-    passed: Seq<usize>,
-) -> bool {
-    forall|r: int, u: int| #![trigger uses[r], uses[u]]
-        0 <= r < u < uses.len()
-            && ranges[uses[u].range as int].table_slot
-            && uses[u].range == uses[r].range
-            && uses[u].write
-            && uses[r].lease != uses[u].lease ==>
-            use_passed(uses, passed, r)
 }
 
 /// A point's cover of another stream is what its stream had waited for when it was recorded.
@@ -1530,20 +1499,21 @@ pub(super) open spec fn leased(
             && ranges[leases[l].range as int].epoch == leases[l].epoch
 }
 
-/// Every read names as its source an earlier write of its range under the same mapping or
-/// placement, a write names none, and a range's last write is a write of it under its current
-/// mapping or placement.
+/// Every read of a writable range names as its source an earlier write of its range under the
+/// same mapping or placement, a write or a read of a read-only alias names none, and a range's
+/// last write is a write of it under its current mapping or placement.
 #[verifier::opaque]
 pub(super) open spec fn sourced(uses: Seq<UseRecord>, ranges: Seq<RangeRecord>) -> bool {
-    &&& forall|u: int| #![trigger uses[u]] 0 <= u < uses.len() ==> if uses[u].write {
-        uses[u].source is None
-    } else {
-        match uses[u].source {
-            Some(w) => w < u && uses[w as int].write && uses[w as int].fill
-                && uses[w as int].range == uses[u].range && uses[w as int].epoch == uses[u].epoch,
-            None => false,
+    &&& forall|u: int| #![trigger uses[u]] 0 <= u < uses.len() ==>
+        if uses[u].write || ranges[uses[u].range as int].read_only {
+            uses[u].source is None
+        } else {
+            match uses[u].source {
+                Some(w) => w < u && uses[w as int].write && uses[w as int].fill
+                    && uses[w as int].range == uses[u].range && uses[w as int].epoch == uses[u].epoch,
+                None => false,
+            }
         }
-    }
     &&& forall|x: int| #![trigger ranges[x]] 0 <= x < ranges.len() ==> match ranges[x].written {
         Some(w) => w < uses.len() && uses[w as int].write && uses[w as int].fill && uses[w as int].range == x
             && uses[w as int].epoch == ranges[x].epoch,

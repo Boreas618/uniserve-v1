@@ -35,10 +35,6 @@ impl StreamPoints {
         }
     }
 
-    pub(super) fn stream_count(&self) -> usize {
-        self.streams.len()
-    }
-
     pub(super) fn get_stream(&self, handle: usize) -> Option<usize> {
         self.streams.get(&handle).copied()
     }

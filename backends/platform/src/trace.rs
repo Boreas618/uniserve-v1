@@ -24,7 +24,7 @@
 //! | `report` | `rank`, `batch` | `rank` stated every batch up to `batch` ended |
 //! | `grant` | `l`, `range` | lease `l` of `range`'s mapping was taken |
 //! | `return` | `l` | lease `l` was given back |
-//! | `map`, `release`, `unmap` | `range` | `range` was mapped; its owner gave it up; it was unmapped |
+//! | `map`, `release`, `remap`, `unmap` | `range` (`bytes`, `access` on `map`/`remap`) | `range` was mapped (`rw`/`ro`/`guard`); its owner gave it up; its backing/access changed in place; it was unmapped |
 //! | `place` | `range` | page `range` was given to a new holder, whose bytes it is not until written |
 //! | `entry` | `s`, `arena`, `e`, `unit` | the host wrote entry `e` (class.slot.position) of the device tables of the arena at `arena`, read by later work on `s`, to name the arena unit at `unit` (`-`: none) |
 //! | `issue … tables=1` | as `issue` | a step that reads the device tables written on its stream |
@@ -41,7 +41,6 @@
 //! raises is stored, a return after the release it permits is decided.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
 use std::io::{LineWriter, Write as _};
@@ -50,6 +49,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use hlse_core::regions::RegionAccess;
+
+use crate::ledger::{DeviceLedger, Mode, RangeHeld, RangeRegistry, Refusal};
 use crate::lock;
 
 /// The variable that names the directory a traced process writes its trace into.
@@ -111,61 +113,32 @@ pub fn instance() -> u32 {
     u32::try_from(NEXT.fetch_add(1, Ordering::Relaxed)).unwrap_or(u32::MAX)
 }
 
-/// Maximum unmapped-address tombstones retained by [`Trace`] to suppress immediate duplicate
-/// `release`/`unmap` records without growing unboundedly over long runs.
-const MAX_UNMAPPED_TOMBSTONES: usize = 4096;
-
-/// The live state of a directly addressed range as the trace stated it, so a block a pool gives
-/// out again is stated unmapped before it is stated mapped.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Held {
-    Owned,
-    Retiring,
-}
-
 struct Trace {
     file: Option<LineWriter<File>>,
-    /// Live directly addressed ranges (`Owned | Retiring`) stated mapped and not yet unmapped.
-    mapped: HashMap<u64, Held>,
-    /// Bounded FIFO of recently unmapped addresses suppressing immediate duplicate teardown calls.
-    unmapped_order: VecDeque<u64>,
-    unmapped_set: HashSet<u64>,
+    /// Single shared range and mapping-lifecycle registry owned by the process trace and borrowed
+    /// by the live [`DeviceLedger`], so file tracing works identically whether or not the ledger
+    /// is enabled.
+    ranges: RangeRegistry,
     /// Optional live device-interface ledger checked under the same lock as the trace file so the
     /// ledger and the trace observe the exact same cross-thread total order.
-    ledger: Option<crate::ledger::DeviceLedger>,
+    ledger: Option<DeviceLedger>,
 }
 
 impl Trace {
-    fn new(file: Option<LineWriter<File>>, ledger: Option<crate::ledger::DeviceLedger>) -> Self {
+    fn new(file: Option<LineWriter<File>>, ledger: Option<DeviceLedger>) -> Self {
         Self {
             file,
-            mapped: HashMap::new(),
-            unmapped_order: VecDeque::new(),
-            unmapped_set: HashSet::new(),
+            ranges: RangeRegistry::new(),
             ledger,
         }
     }
+}
 
-    fn mark_unmapped(&mut self, address: u64) {
-        self.mapped.remove(&address);
-        if self.unmapped_set.insert(address) {
-            self.unmapped_order.push_back(address);
-            while self.unmapped_set.len() > MAX_UNMAPPED_TOMBSTONES {
-                if let Some(oldest) = self.unmapped_order.pop_front() {
-                    self.unmapped_set.remove(&oldest);
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    fn clear_unmapped(&mut self, address: u64) {
-        self.unmapped_set.remove(&address);
-    }
-
-    fn is_unmapped(&self, address: u64) -> bool {
-        self.unmapped_set.contains(&address)
+fn access_label(access: RegionAccess) -> &'static str {
+    match access {
+        RegionAccess::ReadWrite => "rw",
+        RegionAccess::ReadOnly => "ro",
+        RegionAccess::Guard => "guard",
     }
 }
 
@@ -178,7 +151,7 @@ struct ProcessTrace {
 }
 
 impl ProcessTrace {
-    fn new(file: Option<LineWriter<File>>, ledger: Option<crate::ledger::DeviceLedger>) -> Self {
+    fn new(file: Option<LineWriter<File>>, ledger: Option<DeviceLedger>) -> Self {
         let file_active = file.is_some();
         let ledger_active = ledger.is_some();
         Self {
@@ -202,8 +175,8 @@ impl ProcessTrace {
         (file, ledger)
     }
 
-    /// Dynamically attaches a reporting [`crate::ledger::DeviceLedger`] unless real device
-    /// operations have already executed without one.
+    /// Dynamically attaches a reporting [`DeviceLedger`] unless real device operations have
+    /// already executed without one.
     fn enable_device_check(&self) -> crate::Result<()> {
         let mut trace = lock(&self.state);
         if trace.ledger.is_some() {
@@ -215,9 +188,7 @@ impl ProcessTrace {
                  which this process made already",
             ));
         }
-        trace.ledger = Some(crate::ledger::DeviceLedger::with_mode(
-            crate::ledger::Mode::Report,
-        ));
+        trace.ledger = Some(DeviceLedger::live(Mode::Report));
         self.ledger_active.store(true, Ordering::Release);
         Ok(())
     }
@@ -266,7 +237,7 @@ fn process() -> &'static ProcessTrace {
         });
         // The environment's ledger enforces (a GPU suite's); a deployment's reports.
         let ledger = crate::ledger::parse_enabled(ledger_env.as_deref(), full_trace)
-            .then(|| crate::ledger::DeviceLedger::with_mode(crate::ledger::Mode::Enforce));
+            .then(|| DeviceLedger::live(Mode::Enforce));
         ProcessTrace::new(file, ledger)
     })
 }
@@ -348,6 +319,11 @@ pub struct Conformance {
     pub refused: Vec<Refused>,
 }
 
+/// How many refusals a checker keeps with their operation: the first ones, which name the defect;
+/// the later ones are counted alone, since one defect on a serving path refuses again at every
+/// step and a kept record of each would grow without bound.
+pub const KEPT: usize = 16;
+
 /// One refused operation a checker kept: the operation, the rule it broke, and its input in the
 /// process's names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +331,39 @@ pub struct Refused {
     pub operation: &'static str,
     pub rule: String,
     pub input: String,
+}
+
+/// Bounded refusal counter and first-[`KEPT`] diagnostic log shared by [`crate::regions`] and
+/// [`DeviceLedger`].
+#[derive(Default)]
+pub(crate) struct RefusalLog {
+    total: u64,
+    kept: Vec<Refused>,
+}
+
+impl RefusalLog {
+    pub(crate) fn record(&mut self, operation: &'static str, rule: String, input: String) {
+        self.total += 1;
+        if self.kept.len() < KEPT {
+            self.kept.push(Refused {
+                operation,
+                rule,
+                input,
+            });
+        }
+    }
+
+    pub(crate) fn record_overflow(&mut self) {
+        self.total += 1;
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub(crate) fn kept(&self) -> &[Refused] {
+        &self.kept
+    }
 }
 
 /// What each checker of this process's device interface found since the process started: the
@@ -366,14 +375,7 @@ pub fn conformance() -> Vec<Conformance> {
         checker: "permission_map",
         inputs,
         refusals,
-        refused: refused
-            .into_iter()
-            .map(|(operation, rule, input)| Refused {
-                operation,
-                rule,
-                input,
-            })
-            .collect(),
+        refused,
     };
 
     let Some(process) = PROCESS.get() else {
@@ -387,20 +389,11 @@ pub fn conformance() -> Vec<Conformance> {
         return vec![permissions];
     };
 
-    let stats = ledger.stats();
     let device = Conformance {
         checker: "device_model",
-        inputs: stats.inputs as u64,
-        refusals: stats.refusals as u64,
-        refused: ledger
-            .kept()
-            .iter()
-            .map(|refused| Refused {
-                operation: refused.refusal.op,
-                rule: format!("{:?}", refused.refusal.rule),
-                input: refused.input.clone(),
-            })
-            .collect(),
+        inputs: ledger.inputs(),
+        refusals: ledger.refusals(),
+        refused: ledger.kept().to_vec(),
     };
     vec![device, permissions]
 }
@@ -476,7 +469,7 @@ fn apply_model_checked(
     kind: &str,
     pre_effect: bool,
     fields: impl FnOnce(&mut String),
-    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
 ) -> crate::Result<()> {
     let process = process();
     let (file_active, run_ledger) = process.begin_device_op();
@@ -489,15 +482,16 @@ fn apply_model_checked(
     let pending = trace
         .ledger
         .as_mut()
-        .and_then(crate::ledger::DeviceLedger::take_pending_refusal);
+        .and_then(DeviceLedger::take_pending_refusal);
     if pre_effect && let Some(refusal) = pending {
         return Err(crate::Error::Ledger(refusal));
     }
     if write_file {
         write_record(process, trace, kind, fields);
     }
-    if let Some(ledger) = trace.ledger.as_mut() {
-        let result = op(ledger);
+    let Trace { ranges, ledger, .. } = trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = op(ledger, ranges);
         let result = ledger.verdict(result);
         if let Some(refusal) = pending {
             return Err(crate::Error::Ledger(refusal));
@@ -515,7 +509,7 @@ fn apply_checked_batch(
     kind: &str,
     format_batch: impl FnOnce(u64, &mut String),
     capacity_hint: usize,
-    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
 ) -> crate::Result<()> {
     let process = process();
     let (file_active, run_ledger) = process.begin_device_op();
@@ -536,8 +530,9 @@ fn apply_checked_batch(
         format_batch(t, &mut buf);
         process.write_bytes(trace, buf.as_bytes());
     }
-    if let Some(ledger) = trace.ledger.as_mut() {
-        let result = op(ledger);
+    let Trace { ranges, ledger, .. } = trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = op(ledger, ranges);
         ledger.verdict(result)?;
     }
     Ok(())
@@ -547,7 +542,7 @@ fn apply_checked_batch(
 fn apply_model(
     kind: &str,
     fields: impl FnOnce(&mut String),
-    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
 ) -> crate::Result<()> {
     apply_model_checked(kind, true, fields, op)
 }
@@ -556,7 +551,7 @@ fn apply_model(
 fn apply_model_observed(
     kind: &str,
     fields: impl FnOnce(&mut String),
-    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
 ) -> crate::Result<()> {
     apply_model_checked(kind, false, fields, op)
 }
@@ -566,7 +561,7 @@ fn apply_model_observed(
 fn apply_model_infallible(
     kind: &str,
     fields: impl FnOnce(&mut String),
-    op: impl FnOnce(&mut crate::ledger::DeviceLedger) -> std::result::Result<(), crate::ledger::Refusal>,
+    op: impl FnOnce(&mut DeviceLedger, &mut RangeRegistry) -> std::result::Result<(), Refusal>,
 ) {
     let process = process();
     let (file_active, run_ledger) = process.begin_device_op();
@@ -578,8 +573,9 @@ fn apply_model_infallible(
     if write_file {
         write_record(process, &mut trace, kind, fields);
     }
-    if let Some(ledger) = trace.ledger.as_mut() {
-        let result = op(ledger);
+    let Trace { ranges, ledger, .. } = &mut *trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = op(ledger, ranges);
         ledger.note_infallible(result);
     }
 }
@@ -748,7 +744,7 @@ pub fn try_entry_batch(stream: usize, arena: u64, entries: &[EntryWrite]) -> cra
             }
         },
         entries.len().saturating_mul(80),
-        |ledger| ledger.entry_batch(stream, arena, entries),
+        |ledger, ranges| ledger.entry_batch(ranges, stream, arena, entries),
     )
 }
 
@@ -780,7 +776,7 @@ pub fn try_step(stream: usize, range: Range, lease: u64) -> crate::Result<()> {
                 let _ = write!(line, " lease={lease}");
             }
         },
-        |ledger| ledger.issue(stream, batch, op, true),
+        |ledger, ranges| ledger.issue(ranges, stream, batch, op, true),
     )
 }
 
@@ -842,7 +838,7 @@ pub fn try_issue(
                 let _ = write!(line, " lease={lease}");
             }
         },
-        |ledger| ledger.issue(stream, batch, op, false),
+        |ledger, ranges| ledger.issue(ranges, stream, batch, op, false),
     )
 }
 
@@ -886,7 +882,7 @@ pub fn try_issue_batch(stream: usize, ops: &[IssueOp]) -> crate::Result<()> {
             }
         },
         ops.len().saturating_mul(96),
-        |ledger| ledger.issue_batch(stream, batch, ops),
+        |ledger, ranges| ledger.issue_batch(ranges, stream, batch, ops),
     )
 }
 
@@ -904,7 +900,7 @@ pub fn try_record(stream: usize) -> crate::Result<u64> {
         |line| {
             let _ = write!(line, " s={stream:#x} p={point}");
         },
-        |ledger| ledger.record(stream, point),
+        |ledger, ranges| ledger.record(ranges, stream, point),
     )?;
     Ok(point)
 }
@@ -920,7 +916,7 @@ pub fn try_wait(stream: usize, point: u64) -> crate::Result<()> {
         |line| {
             let _ = write!(line, " s={stream:#x} p={point}");
         },
-        |ledger| ledger.wait(stream, point),
+        |ledger, ranges| ledger.wait(ranges, stream, point),
     )
 }
 
@@ -935,7 +931,7 @@ pub fn try_observe(point: u64) -> crate::Result<()> {
         |line| {
             let _ = write!(line, " p={point}");
         },
-        |ledger| ledger.observe(point),
+        |ledger, ranges| ledger.observe(ranges, point),
     )
 }
 
@@ -968,8 +964,101 @@ pub fn report(rank: Rank, batch: u64) {
         |line| {
             let _ = write!(line, " rank={rank} batch={batch}");
         },
-        |ledger| ledger.report(rank, batch),
+        |ledger, ranges| ledger.report(ranges, rank, batch),
     );
+}
+
+/// Declares a guard VA region `[start, start + bytes)` recorded by [`crate::regions::Region::map`]
+/// so the live ledger and offline traces enforce `Rule::Guard` on any access to it.
+pub(crate) fn declare_guard(start: u64, bytes: u64) {
+    let process = process();
+    let file_active = process.file_active.load(Ordering::Acquire);
+    let run_ledger = process.ledger_active.load(Ordering::Acquire);
+    if !file_active && !run_ledger {
+        return;
+    }
+    let write_map = file_active && file_wants("map");
+    let mut trace = lock(&process.state);
+    if write_map {
+        write_record(process, &mut trace, "map", |line| {
+            let _ = write!(
+                line,
+                " range={} bytes={bytes} access=guard",
+                Range::Address(start)
+            );
+        });
+    }
+    let Trace { ranges, ledger, .. } = &mut *trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = ledger.declare_guard(ranges, start, bytes);
+        ledger.note_infallible(result);
+    } else {
+        ranges.clear_unmapped(start);
+        ranges.insert_span(start, bytes, RegionAccess::Guard);
+    }
+}
+
+/// Notifies the trace and live ledger that [`crate::regions::Region::rebind_many`] changed the
+/// access permission of `[start, start + bytes)` to `access` under `Quiet`.
+pub(crate) fn on_region_rebind(start: u64, bytes: u64, access: RegionAccess) {
+    let process = process();
+    let file_active = process.file_active.load(Ordering::Acquire);
+    let run_ledger = process.ledger_active.load(Ordering::Acquire);
+    if !file_active && !run_ledger {
+        return;
+    }
+    let write_remap = file_active && file_wants("remap");
+    let mut trace = lock(&process.state);
+    // Implicitly-followed regions (such as `DeviceAllocation::protect` or
+    // `ImportedAllocation::protect`) do not emit a separate `trace::remap` call: emit one here
+    // only when an interior address is already tracked and not explicitly mapped.
+    let emit_implicit_remap = write_remap
+        && trace.ranges.mapping_state(start).is_none()
+        && trace
+            .ranges
+            .has_direct_in(start, start.saturating_add(bytes));
+    if emit_implicit_remap {
+        write_record(process, &mut trace, "remap", |line| {
+            let _ = write!(
+                line,
+                " range={} bytes={bytes} access={}",
+                Range::Address(start),
+                access_label(access)
+            );
+        });
+    }
+    let Trace { ranges, ledger, .. } = &mut *trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = ledger.on_region_rebind(ranges, start, bytes, access);
+        ledger.note_infallible(result);
+    } else {
+        ranges.insert_span(start, bytes, access);
+    }
+}
+
+/// Notifies the trace and live ledger that [`crate::regions::Region`] unmapped
+/// `[start, start + bytes)` with `access`.
+pub(crate) fn on_region_unmap(start: u64, bytes: u64, access: RegionAccess) {
+    let process = process();
+    let file_active = process.file_active.load(Ordering::Acquire);
+    let run_ledger = process.ledger_active.load(Ordering::Acquire);
+    if !file_active && !run_ledger {
+        return;
+    }
+    let write_unmap = access == RegionAccess::Guard && file_active && file_wants("unmap");
+    let mut trace = lock(&process.state);
+    if write_unmap {
+        write_record(process, &mut trace, "unmap", |line| {
+            let _ = write!(line, " range={}", Range::Address(start));
+        });
+    }
+    let Trace { ranges, ledger, .. } = &mut *trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = ledger.on_region_unmap(ranges, start, bytes, access);
+        ledger.note_infallible(result);
+    } else {
+        ranges.remove_span(start);
+    }
 }
 
 /// States that `range` was mapped for a new holder. A range a pool gave out before and took back
@@ -984,27 +1073,43 @@ pub fn map(range: Range) {
     if !file_active && !run_ledger {
         return;
     }
+    let (bytes, access) = match crate::regions::lookup(address) {
+        Some((start, span_bytes, access)) => {
+            (if start == address { span_bytes } else { 0 }, access)
+        }
+        None => (0, RegionAccess::ReadWrite),
+    };
     let write_unmap = file_active && file_wants("unmap");
     let write_map = file_active && file_wants("map");
     let mut trace = lock(&process.state);
-    if trace.mapped.get(&address) == Some(&Held::Retiring) {
-        trace.mark_unmapped(address);
-        if write_unmap {
-            write_record(process, &mut trace, "unmap", |line| {
-                let _ = write!(line, " range={range}");
-            });
-        }
-    }
-    trace.clear_unmapped(address);
-    trace.mapped.insert(address, Held::Owned);
-    if write_map {
-        write_record(process, &mut trace, "map", |line| {
+    let was_retiring = trace.ranges.mapping_state(address) == Some(RangeHeld::Retiring);
+    if was_retiring && write_unmap {
+        write_record(process, &mut trace, "unmap", |line| {
             let _ = write!(line, " range={range}");
         });
     }
-    if let Some(ledger) = trace.ledger.as_mut() {
-        let result = ledger.map(range);
+    if write_map {
+        write_record(process, &mut trace, "map", |line| {
+            let _ = write!(line, " range={range}");
+            if bytes > 0 {
+                let _ = write!(line, " bytes={bytes}");
+            }
+            let _ = write!(line, " access={}", access_label(access));
+        });
+    }
+    let Trace { ranges, ledger, .. } = &mut *trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = ledger.map_with(ranges, range, bytes, access);
         ledger.note_infallible(result);
+    } else {
+        if was_retiring {
+            ranges.mark_unmapped(address);
+        }
+        ranges.clear_unmapped(address);
+        ranges.set_mapping(address, RangeHeld::Owned);
+        if bytes > 0 {
+            ranges.insert_span(address, bytes, access);
+        }
     }
 }
 
@@ -1022,7 +1127,7 @@ pub fn try_place_batch(ranges: &[Range]) -> crate::Result<()> {
             }
         },
         ranges.len().saturating_mul(48),
-        |ledger| ledger.place_batch(ranges),
+        |ledger, registry| ledger.place_batch(registry, ranges),
     )
 }
 
@@ -1039,18 +1144,22 @@ pub fn release(range: Range) {
     }
     let write_release = file_active && file_wants("release");
     let mut trace = lock(&process.state);
-    if trace.mapped.get(&address) == Some(&Held::Retiring) || trace.is_unmapped(address) {
+    if trace.ranges.mapping_state(address) == Some(RangeHeld::Retiring)
+        || trace.ranges.is_unmapped(address)
+    {
         return;
     }
-    trace.mapped.insert(address, Held::Retiring);
     if write_release {
         write_record(process, &mut trace, "release", |line| {
             let _ = write!(line, " range={range}");
         });
     }
-    if let Some(ledger) = trace.ledger.as_mut() {
-        let result = ledger.release(range);
+    let Trace { ranges, ledger, .. } = &mut *trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = ledger.release(ranges, range);
         ledger.note_infallible(result);
+    } else {
+        ranges.set_mapping(address, RangeHeld::Retiring);
     }
 }
 
@@ -1059,15 +1168,31 @@ pub fn release(range: Range) {
 /// expert weight rebind). The ledger refuses it (`Rule::Unended`) while a use of the range is not
 /// observed ended; leases of the range stay live across it.
 pub fn remap(range: Range) {
-    let Range::Address(_) = range else {
+    let Range::Address(address) = range else {
         return;
+    };
+    let region_info = crate::regions::lookup(address);
+    let (bytes, access) = match region_info {
+        Some((start, span_bytes, access)) => {
+            (if start == address { span_bytes } else { 0 }, Some(access))
+        }
+        None => (0, None),
     };
     apply_model_infallible(
         "remap",
         |line| {
             let _ = write!(line, " range={range}");
+            if bytes > 0 {
+                let _ = write!(line, " bytes={bytes}");
+            }
+            if let Some(access) = access {
+                let _ = write!(line, " access={}", access_label(access));
+            }
         },
-        |ledger| ledger.remap(range),
+        |ledger, ranges| match access {
+            Some(access) => ledger.remap_with(ranges, range, bytes, access),
+            None => ledger.remap(ranges, range),
+        },
     );
 }
 
@@ -1095,10 +1220,9 @@ fn unmapped(range: Range, dropped: bool) {
     }
     let write_unmap = file_active && file_wants("unmap");
     let mut trace = lock(&process.state);
-    if trace.is_unmapped(address) {
+    if trace.ranges.is_unmapped(address) {
         return;
     }
-    trace.mark_unmapped(address);
     if write_unmap {
         write_record(process, &mut trace, "unmap", |line| {
             let _ = write!(line, " range={range}");
@@ -1107,9 +1231,13 @@ fn unmapped(range: Range, dropped: bool) {
             }
         });
     }
-    if let Some(ledger) = trace.ledger.as_mut() {
-        let result = ledger.unmap(range, dropped);
+    let Trace { ranges, ledger, .. } = &mut *trace;
+    if let Some(ledger) = ledger.as_mut() {
+        let result = ledger.unmap(ranges, range, dropped);
         ledger.note_infallible(result);
+    } else {
+        ranges.remove_span(address);
+        ranges.mark_unmapped(address);
     }
 }
 
@@ -1139,7 +1267,7 @@ impl TraceId {
             |line| {
                 let _ = write!(line, " l={id} range={range}");
             },
-            |ledger| ledger.grant(id, range),
+            |ledger, ranges| ledger.grant(ranges, id, range),
         );
         Self { id, behind: None }
     }
@@ -1168,7 +1296,7 @@ fn return_trace_lease(id: u64) {
         |line| {
             let _ = write!(line, " l={id}");
         },
-        |ledger| ledger.return_lease(id),
+        |ledger, ranges| ledger.return_lease(ranges, id),
     );
 }
 
@@ -1239,17 +1367,23 @@ mod tests {
         }
         assert!(!pt.file_active.load(Ordering::Acquire));
 
-        // 10,000 map/release/unmap cycles must bound `mapped` and `unmapped_set`.
+        // 10,000 map/release/unmap cycles must bound `mapped` and `unmapped_set` in the shared
+        // `RangeRegistry`.
         let mut trace = Trace::new(None, None);
         for i in 0..10_000u64 {
             let addr = 0x1000_0000 + i * 0x1000;
-            trace.clear_unmapped(addr);
-            trace.mapped.insert(addr, Held::Owned);
-            trace.mapped.insert(addr, Held::Retiring);
-            trace.mark_unmapped(addr);
+            trace.ranges.clear_unmapped(addr);
+            trace.ranges.set_mapping(addr, RangeHeld::Owned);
+            trace.ranges.set_mapping(addr, RangeHeld::Retiring);
+            trace.ranges.mark_unmapped(addr);
         }
-        assert!(trace.mapped.is_empty());
-        assert_eq!(trace.unmapped_set.len(), MAX_UNMAPPED_TOMBSTONES);
-        assert_eq!(trace.unmapped_order.len(), MAX_UNMAPPED_TOMBSTONES);
+        assert!(trace.ranges.mapped_is_empty());
+        assert_eq!(
+            trace.ranges.tombstone_counts(),
+            (
+                crate::ledger::MAX_UNMAPPED_TOMBSTONES,
+                crate::ledger::MAX_UNMAPPED_TOMBSTONES
+            )
+        );
     }
 }

@@ -19,7 +19,8 @@
 //! checks. A deployment that states `worker_config.device_check` activates it in its engine
 //! processes ([`crate::trace::check_device_interface`]) to [report](Mode::Report): a refused
 //! operation is counted and its first instances kept with the operation in the process's names
-//! ([`Refused`]), and serving goes on, so a live server is checked without being disturbed.
+//! ([`crate::trace::Refused`]), and serving goes on, so a live server is checked without being
+//! disturbed.
 
 mod format;
 mod points;
@@ -29,18 +30,25 @@ mod tables;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::io::Write;
 
 use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Item};
 use hlse_core::machine::Machine;
 
 use self::points::StreamPoints;
 use self::ranges::{
-    FLAG_FOLLOWED, FLAG_IMPLICIT_FOLLOWED, FLAG_UNOBSERVED_WRITE, FLAG_WRITTEN, Held, RangeRegistry,
+    FLAG_FOLLOWED, FLAG_IMPLICIT_FOLLOWED, FLAG_UNOBSERVED_WRITE, FLAG_WRITTEN, Held,
 };
 use self::tables::{TableRegistry, UNSET_ENTRY};
-use crate::trace::{EntryWrite, IssueOp, Range, Rank};
+use crate::trace::{EntryWrite, IssueOp, KEPT, Range, Rank, RefusalLog, Refused};
 
+pub use self::ranges::RangeRegistry;
 pub use hlse_core::device::Rule;
+pub use hlse_core::regions::RegionAccess;
+
+pub(crate) use self::ranges::Held as RangeHeld;
+#[cfg(test)]
+pub(crate) use self::ranges::MAX_UNMAPPED_TOMBSTONES;
 
 /// What a refused operation does to the operation itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,20 +57,6 @@ pub enum Mode {
     Enforce,
     /// The operation goes on; the refusal is only counted and kept.
     Report,
-}
-
-/// How many refusals a ledger keeps with their operation: the first ones, which name the defect;
-/// the later ones are counted alone, since one defect on a serving path refuses again at every
-/// step and a kept record of each would grow without bound.
-pub const KEPT: usize = 16;
-
-/// A refusal kept with the operation it refused: the operation as the memory trace would record
-/// it, in the process's names (streams by driver handle, ranges by address or page, points and
-/// leases by their process numbers), so the record reads beside a trace of the same run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Refused {
-    pub refusal: Refusal,
-    pub input: String,
 }
 
 /// Fast non-cryptographic hasher for trusted internal ledger keys (handles, addresses, offsets).
@@ -167,26 +161,6 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// Snapshot of counters and live container sizes inside a [`DeviceLedger`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LedgerStats {
-    pub inputs: usize,
-    pub refusals: usize,
-    pub passes: usize,
-    pub untracked_maps: usize,
-    pub untracked_fills: usize,
-    pub unknown_points: usize,
-    pub own_waits: usize,
-    pub streams: usize,
-    pub ranges: usize,
-    pub units: usize,
-    pub entries: usize,
-    pub pending_items: usize,
-    pub live_points: usize,
-    pub live_uses: usize,
-    pub live_leases: usize,
-}
-
 /// Bidirectional mapping between process [`Rank`] keys and `DeviceModel` rank ids.
 struct RankIndex {
     ids: FastMap<Rank, usize>,
@@ -215,74 +189,42 @@ impl RankIndex {
     }
 }
 
-/// Refusal policy, cumulative count, bounded diagnostic log, and latched infallible refusal.
-struct RefusalLog {
-    mode: Mode,
-    count: usize,
-    kept: Vec<Refused>,
-    pending: Option<Refusal>,
-}
-
-impl RefusalLog {
-    fn new(mode: Mode) -> Self {
-        Self {
-            mode,
-            count: 0,
-            kept: Vec::new(),
-            pending: None,
-        }
-    }
-
-    fn record(&mut self, refusal: Refusal, format_input: impl FnOnce() -> String) {
-        self.count += 1;
-        if self.kept.len() < KEPT {
-            self.kept.push(Refused {
-                refusal,
-                input: format_input(),
-            });
-        }
-    }
-
-    fn record_infallible(&mut self, refusal: Refusal) {
-        // A reporting ledger fails no later operation for an earlier refusal.
-        if self.mode == Mode::Enforce && self.pending.is_none() {
-            self.pending = Some(refusal);
-        }
-    }
-
-    fn verdict(
-        &self,
-        result: std::result::Result<(), Refusal>,
-    ) -> std::result::Result<(), Refusal> {
-        match self.mode {
-            Mode::Enforce => result,
-            Mode::Report => Ok(()),
-        }
-    }
-}
-
-/// Operational event counters reported via [`DeviceLedger::stats`].
+/// Operational event counters summarized by [`DeviceLedger::summary`] and [`DeviceLedger::inputs`].
 #[derive(Default)]
 struct LedgerCounters {
-    inputs: usize,
-    passes: usize,
-    untracked_maps: usize,
-    untracked_fills: usize,
-    unknown_points: usize,
-    own_waits: usize,
+    inputs: u64,
+    uses: u64,
+    moves: u64,
+    reports: u64,
+    observations: u64,
+    leases: u64,
+    unmaps: u64,
+    passes: u64,
+    untracked_maps: u64,
+    untracked_fills: u64,
+    unknown_points: u64,
+    own_waits: u64,
 }
 
-/// Live in-process state machine checking device operations against [`DeviceModel`].
+/// Live and offline device-interface checker backed by [`DeviceModel`].
 pub struct DeviceLedger {
     model: DeviceModel,
     streams: StreamPoints,
-    ranges: RangeRegistry,
     tables: TableRegistry,
     ranks: RankIndex,
-    /// Live process lease id -> `model_lease_id`.
-    leases: FastMap<u64, usize>,
+    /// Live process lease id -> `(model_lease_id, model_range_id)`.
+    leases: FastMap<u64, (usize, usize)>,
+    mode: Mode,
     refusals: RefusalLog,
+    pending: Option<Refusal>,
     counters: LedgerCounters,
+    /// Whether `resolve_access` consults the process-wide `PermissionMap` (`crate::regions`).
+    /// Enabled for the process live ledger (`Self::live`), disabled for standalone unit tests and
+    /// offline trace replay (`Self::new` / `Self::with_mode`).
+    use_permission_map: bool,
+    /// Optional buffer of every `(DeviceInput, refused)` step sent to `DeviceModel`, written out
+    /// by [`Self::write_steps`] for `tools/verification/device/scripts/trace.py`.
+    steps: Option<Vec<(DeviceInput, bool)>>,
 }
 
 impl Default for DeviceLedger {
@@ -297,33 +239,123 @@ impl DeviceLedger {
         Self::with_mode(Mode::Enforce)
     }
 
-    /// Creates an empty ledger in `mode`, with stream 0 reserved for untracked-content fills.
+    /// Creates an empty standalone ledger in `mode`, with stream 0 reserved for untracked-content
+    /// fills (does not consult process-global [`crate::regions`] state).
     pub fn with_mode(mode: Mode) -> Self {
+        Self::build(mode, false)
+    }
+
+    /// Creates the process-wide live ledger in `mode`, consulting [`crate::regions`] to resolve
+    /// read-only and guard region permissions for directly addressed ranges on first sight.
+    pub(crate) fn live(mode: Mode) -> Self {
+        Self::build(mode, true)
+    }
+
+    fn build(mode: Mode, use_permission_map: bool) -> Self {
         let model = DeviceModel::new(1, 0, &Vec::new(), 0, &Vec::new());
         Self {
             model,
             streams: StreamPoints::new(),
-            ranges: RangeRegistry::new(),
             tables: TableRegistry::new(),
             ranks: RankIndex::new(),
             leases: FastMap::default(),
-            refusals: RefusalLog::new(mode),
+            mode,
+            refusals: RefusalLog::default(),
+            pending: None,
             counters: LedgerCounters::default(),
+            use_permission_map,
+            steps: None,
         }
     }
 
-    fn take(&mut self, op: &'static str, input: DeviceInput) -> std::result::Result<(), Refusal> {
+    /// Enables recording of every [`DeviceInput`] step (and whether `DeviceModel` refused it) so
+    /// [`Self::write_steps`] can emit a `.steps` file for `tools/verification/device/scripts/trace.py`.
+    pub fn enable_step_recording(&mut self) {
+        self.steps = Some(Vec::new());
+    }
+
+    /// Writes the model header (`streams=... ranks=... direct=... read_only=... guard=... units=...
+    /// entries=...`) followed by every recorded step line.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O errors from `writer`.
+    pub fn write_steps(&self, writer: &mut dyn Write) -> std::io::Result<()> {
+        let streams = self.model.counts().0;
+        let ranks = self.model.ranks_len();
+        let ranges_len = self.model.ranges_len();
+        let units = self.model.units_len();
+        let entries_len = self.model.entries_len();
+
+        let mut direct = String::with_capacity(ranges_len);
+        let mut read_only = String::with_capacity(ranges_len);
+        let mut guard = String::with_capacity(ranges_len);
+        for range in 0..ranges_len {
+            direct.push(if self.model.is_direct(range) {
+                '1'
+            } else {
+                '0'
+            });
+            read_only.push(if self.model.is_read_only(range) {
+                '1'
+            } else {
+                '0'
+            });
+            guard.push(if self.model.is_guard(range) { '1' } else { '0' });
+        }
+
+        let entries = if entries_len == 0 {
+            "-".to_owned()
+        } else {
+            (0..entries_len)
+                .map(|entry| self.model.entry_stream(entry).unwrap_or(0).to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+
+        writeln!(
+            writer,
+            "streams={streams} ranks={ranks} direct={direct} read_only={read_only} guard={guard} \
+             units={units} entries={entries}",
+        )?;
+        if let Some(steps) = self.steps.as_deref() {
+            for (input, refused) in steps {
+                let mark = if *refused { " refused" } else { "" };
+                writeln!(writer, "{}{mark}", format_step(input))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_refusal(&mut self, refusal: Refusal, format_input: impl FnOnce() -> String) {
+        if self.refusals.kept().len() < KEPT {
+            self.refusals
+                .record(refusal.op, format!("{:?}", refusal.rule), format_input());
+        } else {
+            self.refusals.record_overflow();
+        }
+    }
+
+    fn take(
+        &mut self,
+        ranges: &RangeRegistry,
+        op: &'static str,
+        input: DeviceInput,
+    ) -> std::result::Result<(), Refusal> {
         self.counters.inputs += 1;
         self.model.take(input);
         let mut refused = None;
         while let Some(DeviceOutput::Refused { rule }) = self.model.next() {
             refused = Some(rule);
         }
+        if let Some(steps) = self.steps.as_mut() {
+            steps.push((input, refused.is_some()));
+        }
         if let Some(rule) = refused {
             let refusal = Refusal { op, rule };
-            let formatted = (self.refusals.kept.len() < KEPT).then(|| self.describe(op, &input));
-            self.refusals
-                .record(refusal, || formatted.unwrap_or_default());
+            let formatted =
+                (self.refusals.kept().len() < KEPT).then(|| self.describe(ranges, op, &input));
+            self.record_refusal(refusal, || formatted.unwrap_or_default());
             return Err(refusal);
         }
         Ok(())
@@ -339,12 +371,69 @@ impl DeviceLedger {
         &self,
         result: std::result::Result<(), Refusal>,
     ) -> std::result::Result<(), Refusal> {
-        self.refusals.verdict(result)
+        match self.mode {
+            Mode::Enforce => result,
+            Mode::Report => Ok(()),
+        }
     }
 
     /// Takes and clears any refusal previously recorded at an infallible (e.g. `Drop`) site.
     pub fn take_pending_refusal(&mut self) -> Option<Refusal> {
-        self.refusals.pending.take()
+        self.pending.take()
+    }
+
+    fn range_access(&self, range_id: usize) -> RegionAccess {
+        if self.model.is_guard(range_id) {
+            RegionAccess::Guard
+        } else if self.model.is_read_only(range_id) {
+            RegionAccess::ReadOnly
+        } else {
+            RegionAccess::ReadWrite
+        }
+    }
+
+    fn resolve_access(
+        &self,
+        ranges: &RangeRegistry,
+        address: u64,
+        hint: Option<RegionAccess>,
+    ) -> RegionAccess {
+        if let Some(access) = hint {
+            return access;
+        }
+        if self.use_permission_map
+            && let Some((_, _, access)) = crate::regions::lookup(address)
+        {
+            return access;
+        }
+        ranges
+            .span_containing(address)
+            .map_or(RegionAccess::ReadWrite, |(_, _, access)| access)
+    }
+
+    fn alloc_direct_range(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        address: u64,
+        access: RegionAccess,
+    ) -> std::result::Result<usize, Refusal> {
+        let added = match access {
+            RegionAccess::ReadWrite => self.model.add_range(true),
+            RegionAccess::ReadOnly => self.model.add_read_only_range(true),
+            RegionAccess::Guard => self.model.add_guard_range(),
+        };
+        let Some(id) = added else {
+            let refusal = Refusal {
+                op: "range",
+                rule: Rule::Capacity,
+            };
+            self.record_refusal(refusal, || {
+                format!("range range={}", Range::Address(address))
+            });
+            return Err(refusal);
+        };
+        ranges.insert_direct(address, id);
+        Ok(id)
     }
 
     fn ensure_stream(&mut self, handle: usize) -> std::result::Result<usize, Refusal> {
@@ -356,8 +445,7 @@ impl DeviceLedger {
                 op: "stream",
                 rule: Rule::Capacity,
             };
-            self.refusals
-                .record(refusal, || format!("stream s={handle:#x}"));
+            self.record_refusal(refusal, || format!("stream s={handle:#x}"));
             return Err(refusal);
         };
         self.streams.insert_stream(handle, id);
@@ -373,50 +461,63 @@ impl DeviceLedger {
                 op: "rank",
                 rule: Rule::Capacity,
             };
-            self.refusals
-                .record(refusal, || format!("rank rank={rank}"));
+            self.record_refusal(refusal, || format!("rank rank={rank}"));
             return Err(refusal);
         };
         self.ranks.insert(rank, id);
         Ok(id)
     }
 
-    fn ensure_range(&mut self, range: Range) -> std::result::Result<usize, Refusal> {
-        match range {
-            Range::Address(address) => {
-                if let Some(id) = self.ranges.get_direct(address) {
-                    return Ok(id);
-                }
-                let Some(id) = self.model.add_range(true) else {
-                    let refusal = Refusal {
-                        op: "range",
-                        rule: Rule::Capacity,
-                    };
-                    self.refusals
-                        .record(refusal, || format!("range range={range}"));
-                    return Err(refusal);
-                };
-                self.ranges.insert_direct(address, id);
-                Ok(id)
+    fn ensure_direct_range(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        address: u64,
+        hint: Option<RegionAccess>,
+    ) -> std::result::Result<usize, Refusal> {
+        let desired = self.resolve_access(ranges, address, hint);
+        if let Some(id) = ranges.get_direct(address) {
+            if self.range_access(id) == desired {
+                return Ok(id);
             }
+            if ranges.flags(id) & FLAG_FOLLOWED == 0 && !self.model.is_guard(id) {
+                // Previously unmapped at a different permission (for example a freed read-only
+                // VA reused as read-write): allocate a fresh model range with `desired` access.
+                ranges.remove_direct(address);
+            } else {
+                // Still live (mapped or active guard): keep the live model range so the model
+                // enforces `Rule::Guard`, `Rule::Address`, or `Rule::ReadOnly`.
+                return Ok(id);
+            }
+        }
+        self.alloc_direct_range(ranges, address, desired)
+    }
+
+    fn ensure_range(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: Range,
+    ) -> std::result::Result<usize, Refusal> {
+        match range {
+            Range::Address(address) => self.ensure_direct_range(ranges, address, None),
             Range::Page {
                 base,
                 arena,
                 offset,
             } => {
-                if let Some(id) = self.ranges.get_page(base, arena, offset) {
+                if let Some(id) = ranges.get_page(base, arena, offset) {
                     return Ok(id);
                 }
+                // Logical KV/state pages stay writable regardless of the surrounding arena VA's
+                // kernel-alias protection.
                 let Some(id) = self.model.add_range(false) else {
                     let refusal = Refusal {
                         op: "range",
                         rule: Rule::Capacity,
                     };
-                    self.refusals
-                        .record(refusal, || format!("range range={range}"));
+                    self.record_refusal(refusal, || format!("range range={range}"));
                     return Err(refusal);
                 };
-                self.ranges.insert_page(base, arena, offset, id);
+                ranges.insert_page(base, arena, offset, id);
                 Ok(id)
             }
         }
@@ -431,7 +532,7 @@ impl DeviceLedger {
                 op: "unit",
                 rule: Rule::Capacity,
             };
-            self.refusals.record(refusal, || {
+            self.record_refusal(refusal, || {
                 format!("unit unit={}", Range::Address(unit_address))
             });
             return Err(refusal);
@@ -456,7 +557,7 @@ impl DeviceLedger {
                 op: "entry",
                 rule: Rule::Capacity,
             };
-            self.refusals.record(refusal, || {
+            self.record_refusal(refusal, || {
                 format!(
                     "entry s={stream_handle:#x} arena={} e={class}.{slot}.{position}",
                     Range::Address(arena)
@@ -469,31 +570,94 @@ impl DeviceLedger {
         Ok(id)
     }
 
-    fn follow(&mut self, range: usize) -> std::result::Result<(), Refusal> {
-        if self.ranges.flags(range) & FLAG_FOLLOWED == 0 {
-            self.ranges
-                .add_flags(range, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+    fn follow(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: usize,
+    ) -> std::result::Result<(), Refusal> {
+        if ranges.flags(range) & FLAG_FOLLOWED == 0 {
             self.counters.untracked_maps += 1;
-            self.take("map", DeviceInput::Map { range })?;
+            self.take(ranges, "map", DeviceInput::Map { range })?;
+            ranges.add_flags(range, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
         }
         Ok(())
     }
 
-    fn pass_one(&mut self, stream: usize) -> std::result::Result<bool, Refusal> {
+    /// Migrates an already-registered direct range at `address` from `old_id` to a new model
+    /// range carrying `new_access` while preserving all live traced leases across the change.
+    ///
+    /// When `old_id` is mapped, executes `Remap(old_id)` first so `Rule::Owner` and
+    /// `Rule::Unended` are enforced before returning leases, releasing and unmapping `old_id`,
+    /// mapping `new_id`, and re-granting each live lease on `new_id`. Every step emitted is a
+    /// legal `Device.tla` transition.
+    fn migrate_range_access(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        address: u64,
+        old_id: usize,
+        new_access: RegionAccess,
+    ) -> std::result::Result<usize, Refusal> {
+        if ranges.flags(old_id) & FLAG_FOLLOWED == 0 {
+            return self.alloc_direct_range(ranges, address, new_access);
+        }
+
+        // Enforce `Rule::Owner` and `Rule::Unended` on `old_id` before changing any state.
+        self.take(ranges, "remap", DeviceInput::Remap { range: old_id })?;
+
+        let mut live_leases: Vec<(u64, usize)> = self
+            .leases
+            .iter()
+            .filter_map(|(&traced, &(model_lease, rid))| {
+                (rid == old_id).then_some((traced, model_lease))
+            })
+            .collect();
+        live_leases.sort_unstable_by_key(|&(traced, _)| traced);
+
+        for &(_, model_lease) in &live_leases {
+            self.take(ranges, "return", DeviceInput::Return { lease: model_lease })?;
+        }
+        self.take(ranges, "release", DeviceInput::Release { range: old_id })?;
+        self.take(ranges, "unmap", DeviceInput::Unmap { range: old_id })?;
+        let old_flags = ranges.flags(old_id);
+        ranges.clear_flags(old_id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+
+        let new_id = self.alloc_direct_range(ranges, address, new_access)?;
+        self.take(ranges, "map", DeviceInput::Map { range: new_id })?;
+        // `new_id` starts unwritten in `DeviceModel`; leave `FLAG_WRITTEN` clear so a read after
+        // transitioning back to `ReadWrite` synthesizes an untracked fill cleanly.
+        ranges.set_flags(new_id, FLAG_FOLLOWED | (old_flags & FLAG_IMPLICIT_FOLLOWED));
+
+        for &(traced, _) in &live_leases {
+            let new_model_lease = self.model.counts().3;
+            self.take(ranges, "grant", DeviceInput::Grant { range: new_id })?;
+            self.leases.insert(traced, (new_model_lease, new_id));
+        }
+        Ok(new_id)
+    }
+
+    fn pass_one(
+        &mut self,
+        ranges: &RangeRegistry,
+        stream: usize,
+    ) -> std::result::Result<bool, Refusal> {
         if self.model.is_lost(stream) {
             return Ok(false);
         }
         while let Some(blocker) = self.model.next_wait_blocker(stream) {
-            if !self.pass_one(blocker)? {
+            if !self.pass_one(ranges, blocker)? {
                 return Ok(false);
             }
         }
         self.counters.passes += 1;
-        self.take("pass", DeviceInput::Pass { stream })?;
+        self.take(ranges, "pass", DeviceInput::Pass { stream })?;
         Ok(true)
     }
 
-    fn pass_to(&mut self, point: usize) -> std::result::Result<bool, Refusal> {
+    fn pass_to(
+        &mut self,
+        ranges: &RangeRegistry,
+        point: usize,
+    ) -> std::result::Result<bool, Refusal> {
         loop {
             let Some((stream, passed)) = self.model.point(point) else {
                 return Ok(false);
@@ -501,7 +665,7 @@ impl DeviceLedger {
             if passed {
                 return Ok(true);
             }
-            if !self.pass_one(stream)? {
+            if !self.pass_one(ranges, stream)? {
                 return Ok(false);
             }
         }
@@ -509,19 +673,21 @@ impl DeviceLedger {
 
     fn fill_untracked(
         &mut self,
+        ranges: &mut RangeRegistry,
         on_stream: usize,
         range: usize,
         lease: Option<usize>,
     ) -> std::result::Result<(), Refusal> {
-        if self.ranges.flags(range) & FLAG_WRITTEN != 0 {
+        if ranges.flags(range) & FLAG_WRITTEN != 0 {
             return Ok(());
         }
         self.counters.untracked_fills += 1;
-        if self.ranges.flags(range) & FLAG_UNOBSERVED_WRITE != 0 {
+        if ranges.flags(range) & FLAG_UNOBSERVED_WRITE != 0 {
             // An unobserved partial write (such as a forward `step` on its runner region) already
             // exists on `range`: issue the synthetic fill on the reader's own stream so same-stream
             // readback succeeds while a cross-stream read without a wait still triggers Rule::Order.
             self.take(
+                ranges,
                 "untracked-fill",
                 DeviceInput::Issue {
                     stream: on_stream,
@@ -535,10 +701,11 @@ impl DeviceLedger {
                     tables: false,
                 },
             )?;
-            self.ranges.add_flags(range, FLAG_WRITTEN);
+            ranges.add_flags(range, FLAG_WRITTEN);
             return Ok(());
         }
         self.take(
+            ranges,
             "untracked-fill",
             DeviceInput::Issue {
                 stream: UNTRACKED_STREAM,
@@ -552,23 +719,28 @@ impl DeviceLedger {
                 tables: false,
             },
         )?;
-        self.ranges.add_flags(range, FLAG_WRITTEN);
+        ranges.add_flags(range, FLAG_WRITTEN);
         let point = self.model.counts().1;
         self.take(
+            ranges,
             "untracked-record",
             DeviceInput::Record {
                 stream: UNTRACKED_STREAM,
             },
         )?;
-        self.pass_to(point)?;
-        self.take("untracked-observe", DeviceInput::Observe { point })?;
+        self.pass_to(ranges, point)?;
+        self.take(ranges, "untracked-observe", DeviceInput::Observe { point })?;
         self.model.forget_point(point);
         Ok(())
     }
 
     /// Passes table writes sitting at the head of streams whose host entries already cleared
     /// `unit`, before a `Grow` of `unit` (`Grow` requires neither `tbl` nor `dtbl` to name it).
-    fn pass_cleared_tables(&mut self, unit: usize) -> std::result::Result<(), Refusal> {
+    fn pass_cleared_tables(
+        &mut self,
+        ranges: &RangeRegistry,
+        unit: usize,
+    ) -> std::result::Result<(), Refusal> {
         if self.model.unit_dtbl_refs(unit) == 0 {
             return Ok(());
         }
@@ -580,7 +752,7 @@ impl DeviceLedger {
                     && matches!(self.model.next_item(stream), Some(Item::Table(_)))
                 {
                     self.counters.passes += 1;
-                    self.take("pass", DeviceInput::Pass { stream })?;
+                    self.take(ranges, "pass", DeviceInput::Pass { stream })?;
                     if self.model.dtbl_unit(entry) != Some(unit) {
                         break;
                     }
@@ -598,28 +770,44 @@ impl DeviceLedger {
     }
 
     /// Shared core for [`Self::issue`] and [`Self::issue_batch`]: resolves the lease, updates
-    /// range fill/write flags, synthesizes untracked fills for pre-existing contents, and feeds
-    /// `DeviceInput::Issue` to `DeviceModel`.
+    /// range fill/write flags, synthesizes untracked fills for writable pre-existing contents,
+    /// and feeds `DeviceInput::Issue` to `DeviceModel`.
     fn apply_issue(
         &mut self,
+        ranges: &mut RangeRegistry,
         stream: usize,
-        rank: Option<usize>,
-        batch: u64,
+        rank_batch: Option<(usize, u64)>,
         range_id: usize,
         op: IssueOp,
         tables: bool,
     ) -> std::result::Result<(), Refusal> {
-        let lease =
-            (op.lease != 0).then(|| self.leases.get(&op.lease).copied().unwrap_or(usize::MAX));
-        if op.fill {
-            let flags = (self.ranges.flags(range_id) | FLAG_WRITTEN) & !FLAG_UNOBSERVED_WRITE;
-            self.ranges.set_flags(range_id, flags);
-        } else if op.write {
-            self.ranges.add_flags(range_id, FLAG_UNOBSERVED_WRITE);
-        } else if self.ranges.flags(range_id) & FLAG_WRITTEN == 0 {
-            self.fill_untracked(stream, range_id, lease)?;
+        let (rank, batch) = match rank_batch {
+            Some((r, b)) => (Some(r), b),
+            None => (None, 0),
+        };
+        let lease = (op.lease != 0).then(|| {
+            self.leases
+                .get(&op.lease)
+                .map_or(usize::MAX, |&(model_lease, _)| model_lease)
+        });
+        // Read-only and guard ranges never accept synthetic writes: reads of read-only ranges are
+        // allowed directly by `DeviceModel` without a prior write, while any access to a guard
+        // range or write to a read-only range flows directly to `DeviceModel` to produce the
+        // exact `Rule::Guard` / `Rule::ReadOnly` refusal on `"issue"`.
+        if !self.model.is_read_only(range_id) && !self.model.is_guard(range_id) {
+            if op.fill {
+                let flags = (ranges.flags(range_id) | FLAG_WRITTEN) & !FLAG_UNOBSERVED_WRITE;
+                ranges.set_flags(range_id, flags);
+            } else if op.write {
+                ranges.add_flags(range_id, FLAG_UNOBSERVED_WRITE);
+            } else if ranges.flags(range_id) & FLAG_WRITTEN == 0 {
+                self.fill_untracked(ranges, stream, range_id, lease)?;
+            }
         }
+        self.counters.uses += 1;
+        self.counters.moves += u64::from(op.moved);
         self.take(
+            ranges,
             if tables { "step" } else { "issue" },
             DeviceInput::Issue {
                 stream,
@@ -639,18 +827,19 @@ impl DeviceLedger {
     /// table-reading forward steps.
     pub fn issue(
         &mut self,
+        ranges: &mut RangeRegistry,
         stream: usize,
         rank: Option<(Rank, u64)>,
         op: IssueOp,
         tables: bool,
     ) -> std::result::Result<(), Refusal> {
         let stream = self.ensure_stream(stream)?;
-        let range_id = self.ensure_range(op.range)?;
-        let (rank, batch) = match rank {
-            Some((r, b)) => (Some(self.ensure_rank(r)?), b),
-            None => (None, 0),
+        let range_id = self.ensure_range(ranges, op.range)?;
+        let rank_batch = match rank {
+            Some((r, b)) => Some((self.ensure_rank(r)?, b)),
+            None => None,
         };
-        self.apply_issue(stream, rank, batch, range_id, op, tables)
+        self.apply_issue(ranges, stream, rank_batch, range_id, op, tables)
     }
 
     /// Issues a batch of non-table uses on `stream` for `(rank, batch)`, resolving `stream` and
@@ -658,6 +847,7 @@ impl DeviceLedger {
     /// consecutive page ops in the same `(base, arena)`.
     pub fn issue_batch(
         &mut self,
+        ranges: &mut RangeRegistry,
         stream: usize,
         rank: Option<(Rank, u64)>,
         ops: &[IssueOp],
@@ -666,9 +856,9 @@ impl DeviceLedger {
             return Ok(());
         }
         let stream = self.ensure_stream(stream)?;
-        let (rank, batch) = match rank {
-            Some((r, b)) => (Some(self.ensure_rank(r)?), b),
-            None => (None, 0),
+        let rank_batch = match rank {
+            Some((r, b)) => Some((self.ensure_rank(r)?, b)),
+            None => None,
         };
         let mut idx = 0;
         while idx < ops.len() {
@@ -687,7 +877,7 @@ impl DeviceLedger {
                     }
                     end += 1;
                 }
-                let mut table = self.ranges.take_page_table(base, arena);
+                let mut table = ranges.take_page_table(base, arena);
                 let result = (|| -> std::result::Result<(), Refusal> {
                     for &op in &ops[idx..end] {
                         let Range::Page { offset, .. } = op.range else {
@@ -701,36 +891,42 @@ impl DeviceLedger {
                                     op: "range",
                                     rule: Rule::Capacity,
                                 };
-                                self.refusals
-                                    .record(refusal, || format!("range range={}", op.range));
+                                self.record_refusal(refusal, || {
+                                    format!("range range={}", op.range)
+                                });
                                 return Err(refusal);
                             };
                             table.insert(offset, id);
-                            self.ranges.push_range_slot(op.range);
+                            ranges.push_range_slot(op.range);
                             id
                         };
-                        self.apply_issue(stream, rank, batch, range_id, op, false)?;
+                        self.apply_issue(ranges, stream, rank_batch, range_id, op, false)?;
                     }
                     Ok(())
                 })();
-                self.ranges.restore_page_table(base, arena, table);
+                ranges.restore_page_table(base, arena, table);
                 result?;
                 idx = end;
                 continue;
             }
             let op = ops[idx];
-            let range_id = self.ensure_range(op.range)?;
-            self.apply_issue(stream, rank, batch, range_id, op, false)?;
+            let range_id = self.ensure_range(ranges, op.range)?;
+            self.apply_issue(ranges, stream, rank_batch, range_id, op, false)?;
             idx += 1;
         }
         Ok(())
     }
 
     /// Records traced point `point` on `stream`.
-    pub fn record(&mut self, stream: usize, point: u64) -> std::result::Result<(), Refusal> {
+    pub fn record(
+        &mut self,
+        ranges: &RangeRegistry,
+        stream: usize,
+        point: u64,
+    ) -> std::result::Result<(), Refusal> {
         let stream = self.ensure_stream(stream)?;
         let model_point = self.model.counts().1;
-        self.take("record", DeviceInput::Record { stream })?;
+        self.take(ranges, "record", DeviceInput::Record { stream })?;
         if let Some(previous) = self.streams.record(point, model_point, stream) {
             self.model.forget_point(previous);
         }
@@ -738,7 +934,12 @@ impl DeviceLedger {
     }
 
     /// Orders `stream` behind traced `point`.
-    pub fn wait(&mut self, stream: usize, point: u64) -> std::result::Result<(), Refusal> {
+    pub fn wait(
+        &mut self,
+        ranges: &RangeRegistry,
+        stream: usize,
+        point: u64,
+    ) -> std::result::Result<(), Refusal> {
         let stream = self.ensure_stream(stream)?;
         let Some((model_point, on_stream)) = self.streams.get_point(point) else {
             self.counters.unknown_points += 1;
@@ -749,6 +950,7 @@ impl DeviceLedger {
             return Ok(());
         }
         self.take(
+            ranges,
             "wait",
             DeviceInput::Wait {
                 stream,
@@ -759,13 +961,22 @@ impl DeviceLedger {
 
     /// Observes that the device passed traced `point`, advancing stream items up to it and
     /// sweeping any retired overwritten points on the same stream that this observation covers.
-    pub fn observe(&mut self, point: u64) -> std::result::Result<(), Refusal> {
+    pub fn observe(
+        &mut self,
+        ranges: &RangeRegistry,
+        point: u64,
+    ) -> std::result::Result<(), Refusal> {
         let Some((model_point, stream)) = self.streams.get_point(point) else {
             self.counters.unknown_points += 1;
             return Ok(());
         };
-        self.pass_to(model_point)?;
-        self.take("observe", DeviceInput::Observe { point: model_point })?;
+        self.counters.observations += 1;
+        self.pass_to(ranges, model_point)?;
+        self.take(
+            ranges,
+            "observe",
+            DeviceInput::Observe { point: model_point },
+        )?;
         self.streams
             .mark_observed_and_sweep(point, model_point, stream, |old_mp| {
                 self.model.forget_point(old_mp);
@@ -793,105 +1004,331 @@ impl DeviceLedger {
     }
 
     /// Reports that `rank` ended every batch up to `batch`.
-    pub fn report(&mut self, rank: Rank, batch: u64) -> std::result::Result<(), Refusal> {
+    pub fn report(
+        &mut self,
+        ranges: &RangeRegistry,
+        rank: Rank,
+        batch: u64,
+    ) -> std::result::Result<(), Refusal> {
         let rank = self.ensure_rank(rank)?;
-        self.take("report", DeviceInput::Report { rank, batch })
+        self.counters.reports += 1;
+        self.take(ranges, "report", DeviceInput::Report { rank, batch })
     }
 
     /// Grants traced lease `lease` of directly addressed `range`.
-    pub fn grant(&mut self, lease: u64, range: Range) -> std::result::Result<(), Refusal> {
-        let range_id = self.ensure_range(range)?;
+    pub fn grant(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        lease: u64,
+        range: Range,
+    ) -> std::result::Result<(), Refusal> {
+        let range_id = self.ensure_range(ranges, range)?;
         if let Range::Address(address) = range {
-            self.ranges.clear_unmapped(address);
+            ranges.clear_unmapped(address);
         }
-        self.follow(range_id)?;
+        self.follow(ranges, range_id)?;
         let model_lease = self.model.counts().3;
-        self.take("grant", DeviceInput::Grant { range: range_id })?;
-        self.leases.insert(lease, model_lease);
+        self.counters.leases += 1;
+        self.take(ranges, "grant", DeviceInput::Grant { range: range_id })?;
+        self.leases.insert(lease, (model_lease, range_id));
         Ok(())
     }
 
     /// Returns traced lease `lease`, removing it from live lease state when accepted.
-    pub fn return_lease(&mut self, lease: u64) -> std::result::Result<(), Refusal> {
-        let model_lease = self.leases.get(&lease).copied().unwrap_or(usize::MAX);
-        self.take("return", DeviceInput::Return { lease: model_lease })?;
+    pub fn return_lease(
+        &mut self,
+        ranges: &RangeRegistry,
+        lease: u64,
+    ) -> std::result::Result<(), Refusal> {
+        let model_lease = self
+            .leases
+            .get(&lease)
+            .map_or(usize::MAX, |&(model_lease, _)| model_lease);
+        self.take(ranges, "return", DeviceInput::Return { lease: model_lease })?;
         self.leases.remove(&lease);
         Ok(())
     }
 
-    /// Maps directly addressed `range` for a new holder, unmapping a retiring block first if a pool
-    /// reused it, and issuing `Grow` when a previously given-back arena unit is mapped again.
-    pub fn map(&mut self, range: Range) -> std::result::Result<(), Refusal> {
+    /// Declares an unmapped guard VA region `[start, start + bytes)` so any subsequent `map`,
+    /// `grant`, or `issue` addressing `[start, start + bytes)` is refused with [`Rule::Guard`].
+    pub fn declare_guard(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        start: u64,
+        bytes: u64,
+    ) -> std::result::Result<(), Refusal> {
+        ranges.clear_unmapped(start);
+        let end = start.saturating_add(bytes);
+        if bytes > 0 {
+            let stale: Vec<(u64, usize)> = ranges
+                .direct_addresses_in(start, end)
+                .into_iter()
+                .filter(|&(_, id)| {
+                    !self.model.is_guard(id) && ranges.flags(id) & FLAG_FOLLOWED == 0
+                })
+                .collect();
+            for (addr, _) in stale {
+                ranges.remove_direct(addr);
+            }
+            ranges.insert_span(start, bytes, RegionAccess::Guard);
+        }
+        if let Some(old_id) = ranges.get_direct(start)
+            && !self.model.is_guard(old_id)
+            && ranges.flags(old_id) & FLAG_IMPLICIT_FOLLOWED != 0
+        {
+            ranges.clear_flags(old_id, FLAG_IMPLICIT_FOLLOWED);
+            self.take(ranges, "release", DeviceInput::Release { range: old_id })?;
+            self.take(ranges, "unmap", DeviceInput::Unmap { range: old_id })?;
+            ranges.clear_flags(old_id, FLAG_FOLLOWED);
+            ranges.remove_direct(start);
+        }
+        let _ = self.ensure_direct_range(ranges, start, Some(RegionAccess::Guard))?;
+        Ok(())
+    }
+
+    /// Maps directly addressed `range` for a new holder, resolving its access permission from the
+    /// live permission map or recorded region spans.
+    pub fn map(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: Range,
+    ) -> std::result::Result<(), Refusal> {
         let Range::Address(address) = range else {
             return Ok(());
         };
-        if self.ranges.mapping_state(address) == Some(Held::Retiring) {
-            self.unmap(range, false)?;
+        let access = self.resolve_access(ranges, address, None);
+        self.map_with(ranges, range, 0, access)
+    }
+
+    /// Maps directly addressed `range` covering `bytes` with `access` for a new holder, unmapping
+    /// a retiring block first if a pool reused it and issuing `Grow` when a previously given-back
+    /// arena unit is mapped again.
+    pub fn map_with(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: Range,
+        bytes: u64,
+        access: RegionAccess,
+    ) -> std::result::Result<(), Refusal> {
+        let Range::Address(address) = range else {
+            return Ok(());
+        };
+        if ranges.mapping_state(address) == Some(Held::Retiring) {
+            self.unmap(ranges, range, false)?;
         }
-        self.ranges.clear_unmapped(address);
+        ranges.clear_unmapped(address);
         if let Some(unit) = self.tables.get_unit(address) {
             let first_seen = self.tables.mark_unit_seen(unit);
             if !(first_seen && self.model.unit_held(unit)) {
-                self.pass_cleared_tables(unit)?;
-                self.take("grow", DeviceInput::Grow { unit })?;
+                self.pass_cleared_tables(ranges, unit)?;
+                self.take(ranges, "grow", DeviceInput::Grow { unit })?;
             }
         }
-        let range_id = self.ensure_range(range)?;
-        if self.ranges.flags(range_id) & FLAG_IMPLICIT_FOLLOWED != 0 {
-            self.ranges.clear_flags(range_id, FLAG_IMPLICIT_FOLLOWED);
-            self.take("release", DeviceInput::Release { range: range_id })?;
-            self.ranges.set_mapping(address, Held::Retiring);
-            self.take("unmap", DeviceInput::Unmap { range: range_id })?;
-            self.ranges.clear_flags(range_id, FLAG_FOLLOWED);
+        // Keep `Guard` if an active guard region already covers `address` so `DeviceModel::map`
+        // refuses with `Rule::Guard` rather than overwriting the guard span.
+        let effective_access = if self.resolve_access(ranges, address, None) == RegionAccess::Guard
+        {
+            RegionAccess::Guard
+        } else {
+            access
+        };
+        let range_id = self.ensure_direct_range(ranges, address, Some(effective_access))?;
+        if ranges.flags(range_id) & FLAG_IMPLICIT_FOLLOWED != 0 {
+            ranges.clear_flags(range_id, FLAG_IMPLICIT_FOLLOWED);
+            self.take(ranges, "release", DeviceInput::Release { range: range_id })?;
+            ranges.set_mapping(address, Held::Retiring);
+            self.take(ranges, "unmap", DeviceInput::Unmap { range: range_id })?;
+            ranges.clear_flags(range_id, FLAG_FOLLOWED);
         }
-        self.take("map", DeviceInput::Map { range: range_id })?;
-        self.ranges.set_mapping(address, Held::Owned);
+        let range_id = self.ensure_direct_range(ranges, address, Some(effective_access))?;
+        self.take(ranges, "map", DeviceInput::Map { range: range_id })?;
+        ranges.set_mapping(address, Held::Owned);
+        if bytes > 0 {
+            ranges.insert_span(address, bytes, effective_access);
+        }
         // Direct ranges may be populated by uninstrumented CUDA kernels, CPU writes into
         // page-locked buffers, or imported cross-epoch storage; do not prohibit their first read
         // via `fill_untracked`, while `place` on pages still enforces strict `NoUninitRead`.
         let flags =
-            (self.ranges.flags(range_id) | FLAG_FOLLOWED) & !(FLAG_WRITTEN | FLAG_UNOBSERVED_WRITE);
-        self.ranges.set_flags(range_id, flags);
+            (ranges.flags(range_id) | FLAG_FOLLOWED) & !(FLAG_WRITTEN | FLAG_UNOBSERVED_WRITE);
+        ranges.set_flags(range_id, flags);
         Ok(())
     }
 
     /// Gives up directly addressed `range` (stays mapped until `unmap`).
-    pub fn release(&mut self, range: Range) -> std::result::Result<(), Refusal> {
+    pub fn release(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: Range,
+    ) -> std::result::Result<(), Refusal> {
         let Range::Address(address) = range else {
             return Ok(());
         };
-        if self.ranges.mapping_state(address) == Some(Held::Retiring)
-            || self.ranges.is_unmapped(address)
-        {
+        if ranges.mapping_state(address) == Some(Held::Retiring) || ranges.is_unmapped(address) {
             return Ok(());
         }
-        let range_id = self.ensure_range(range)?;
-        self.follow(range_id)?;
-        self.ranges.set_mapping(address, Held::Retiring);
-        self.take("release", DeviceInput::Release { range: range_id })
+        let range_id = self.ensure_range(ranges, range)?;
+        self.follow(ranges, range_id)?;
+        self.take(ranges, "release", DeviceInput::Release { range: range_id })?;
+        ranges.set_mapping(address, Held::Retiring);
+        Ok(())
     }
 
     /// Replaces the backing of directly addressed `range` in place, at unchanged addresses: refused
     /// with `Rule::Unended` while a use of the range is not observed ended, and with
-    /// `Rule::Owner` unless its owner holds it mapped. Its mapping, contents and leases stay as
-    /// they were, so the range's fill state is left unchanged.
-    pub fn remap(&mut self, range: Range) -> std::result::Result<(), Refusal> {
-        if !matches!(range, Range::Address(_)) {
+    /// `Rule::Owner` unless its owner holds it mapped.
+    pub fn remap(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: Range,
+    ) -> std::result::Result<(), Refusal> {
+        let Range::Address(address) = range else {
+            return Ok(());
+        };
+        let access = ranges
+            .get_direct(address)
+            .map(|id| self.range_access(id))
+            .unwrap_or_else(|| self.resolve_access(ranges, address, None));
+        self.remap_with(ranges, range, 0, access)
+    }
+
+    /// Replaces the backing and/or access permission of directly addressed `range` (and any
+    /// registered sub-slices inside `[address, address + bytes)`) in place while preserving live
+    /// leases.
+    pub fn remap_with(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: Range,
+        bytes: u64,
+        access: RegionAccess,
+    ) -> std::result::Result<(), Refusal> {
+        let Range::Address(address) = range else {
+            return Ok(());
+        };
+        if access == RegionAccess::Guard {
+            let refusal = Refusal {
+                op: "remap",
+                rule: Rule::Guard,
+            };
+            self.record_refusal(refusal, || format!("remap range={range}"));
+            return Err(refusal);
+        }
+        let range_id = self.ensure_range(ranges, range)?;
+        self.follow(ranges, range_id)?;
+        if self.range_access(range_id) != access {
+            let _ = self.migrate_range_access(ranges, address, range_id, access)?;
+        } else {
+            self.take(ranges, "remap", DeviceInput::Remap { range: range_id })?;
+        }
+        if bytes > 0 {
+            ranges.insert_span(address, bytes, access);
+            let mut subs = ranges.direct_addresses_in(address, address.saturating_add(bytes));
+            subs.sort_unstable_by_key(|&(addr, _)| addr);
+            for (sub_addr, sub_id) in subs {
+                if sub_addr == address {
+                    continue;
+                }
+                if self.range_access(sub_id) != access {
+                    let _ = self.migrate_range_access(ranges, sub_addr, sub_id, access)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates the recorded span `[start, start + bytes)` to `access` after `PermissionMap`
+    /// authorized an in-place rebind, migrating only already-registered direct addresses inside
+    /// that span so untouched reservations emit zero model inputs.
+    pub(crate) fn on_region_rebind(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        start: u64,
+        bytes: u64,
+        access: RegionAccess,
+    ) -> std::result::Result<(), Refusal> {
+        if bytes == 0 || access == RegionAccess::Guard {
             return Ok(());
         }
-        let range_id = self.ensure_range(range)?;
-        self.follow(range_id)?;
-        self.take("remap", DeviceInput::Remap { range: range_id })
+        ranges.insert_span(start, bytes, access);
+        let mut entries = ranges.direct_addresses_in(start, start.saturating_add(bytes));
+        entries.sort_unstable_by_key(|&(addr, _)| addr);
+        for (addr, id) in entries {
+            if self.range_access(id) != access {
+                let _ = self.migrate_range_access(ranges, addr, id, access)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cleans up a region span `[start, start + bytes)` after `PermissionMap` granted its unmap.
+    ///
+    /// Guard ranges and implicitly-followed sub-slices with no live leases are retired so future
+    /// VA reuse starts clean; explicitly-mapped ranges are left for the immediately following
+    /// `trace::release` / `trace::unmap` calls.
+    pub(crate) fn on_region_unmap(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        start: u64,
+        bytes: u64,
+        access: RegionAccess,
+    ) -> std::result::Result<(), Refusal> {
+        ranges.remove_span(start);
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut entries = ranges.direct_addresses_in(start, start.saturating_add(bytes));
+        entries.sort_unstable_by_key(|&(addr, _)| addr);
+        for (addr, id) in entries {
+            if self.model.is_guard(id) || access == RegionAccess::Guard {
+                ranges.remove_direct(addr);
+                continue;
+            }
+            let flags = ranges.flags(id);
+            if flags & FLAG_FOLLOWED == 0 {
+                ranges.remove_direct(addr);
+            } else if flags & FLAG_IMPLICIT_FOLLOWED != 0 {
+                let has_lease = self.leases.values().any(|&(_, rid)| rid == id);
+                if !has_lease {
+                    if ranges.mapping_state(addr) != Some(Held::Retiring) {
+                        self.take(ranges, "release", DeviceInput::Release { range: id })?;
+                        ranges.set_mapping(addr, Held::Retiring);
+                    }
+                    self.take(ranges, "unmap", DeviceInput::Unmap { range: id })?;
+                    ranges.clear_mapping(addr);
+                    ranges.clear_flags(id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+                    ranges.remove_direct(addr);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Unmaps directly addressed `range`. When `dropped` is true (owner teardown), entries still
     /// naming an arena unit at `range` are cleared before `GiveBack`, so in-flight steps still
     /// enforce `Rule::Stamp` while teardown does not spuriously trip `Rule::Table`.
-    pub fn unmap(&mut self, range: Range, dropped: bool) -> std::result::Result<(), Refusal> {
+    pub fn unmap(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: Range,
+        dropped: bool,
+    ) -> std::result::Result<(), Refusal> {
         let Range::Address(address) = range else {
             return Ok(());
         };
-        if self.ranges.is_unmapped(address) {
+        if ranges.is_unmapped(address) {
+            return Ok(());
+        }
+        // Teardown of a declared guard region (emitted when a guard `Region` drops): guards stay
+        // `Mapping::Free` in `DeviceModel`, so clear the guard span and its registered addresses
+        // without issuing an illegal `DeviceInput::Unmap` on a free range.
+        if let Some((end, RegionAccess::Guard)) = ranges.span_starting_at(address) {
+            ranges.remove_span(address);
+            for (addr, id) in ranges.direct_addresses_in(address, end) {
+                if self.model.is_guard(id) {
+                    ranges.remove_direct(addr);
+                }
+            }
+            ranges.mark_unmapped(address);
             return Ok(());
         }
         if let Some(unit) = self.tables.get_unit(address) {
@@ -899,7 +1336,7 @@ impl DeviceLedger {
             if dropped && self.model.unit_tbl_refs(unit) != 0 {
                 for entry in self.tables.unit_entries_snapshot(unit) {
                     if self.model.tbl_unit(entry) == Some(unit) {
-                        self.take("entry", DeviceInput::SetEntry { entry, unit: None })?;
+                        self.take(ranges, "entry", DeviceInput::SetEntry { entry, unit: None })?;
                     }
                     if self.model.tbl_unit(entry) != Some(unit)
                         && self.model.dtbl_unit(entry) != Some(unit)
@@ -911,29 +1348,55 @@ impl DeviceLedger {
                     }
                 }
             }
-            self.take("giveback", DeviceInput::GiveBack { unit })?;
+            self.take(ranges, "giveback", DeviceInput::GiveBack { unit })?;
         }
-        let range_id = self.ensure_range(range)?;
-        self.follow(range_id)?;
-        self.take("unmap", DeviceInput::Unmap { range: range_id })?;
-        self.ranges.mark_unmapped(address);
-        self.ranges
-            .clear_flags(range_id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+        // Retire any implicitly-followed sub-slices inside this region span first so an active
+        // sub-slice lease is caught by `Rule::Leased` and clean sub-slices are freed for reuse.
+        if let Some((end, _)) = ranges.span_starting_at(address) {
+            let mut subs = ranges.direct_addresses_in(address, end);
+            subs.sort_unstable_by_key(|&(addr, _)| addr);
+            for (sub_addr, sub_id) in subs {
+                if sub_addr == address {
+                    continue;
+                }
+                if ranges.flags(sub_id) & FLAG_IMPLICIT_FOLLOWED != 0 {
+                    if ranges.mapping_state(sub_addr) != Some(Held::Retiring) {
+                        self.take(ranges, "release", DeviceInput::Release { range: sub_id })?;
+                        ranges.set_mapping(sub_addr, Held::Retiring);
+                    }
+                    self.take(ranges, "unmap", DeviceInput::Unmap { range: sub_id })?;
+                    ranges.clear_mapping(sub_addr);
+                    ranges.clear_flags(sub_id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
+                }
+            }
+        }
+        let range_id = self.ensure_range(ranges, range)?;
+        self.follow(ranges, range_id)?;
+        self.counters.unmaps += 1;
+        self.take(ranges, "unmap", DeviceInput::Unmap { range: range_id })?;
+        ranges.remove_span(address);
+        ranges.mark_unmapped(address);
+        ranges.clear_flags(range_id, FLAG_FOLLOWED | FLAG_IMPLICIT_FOLLOWED);
         Ok(())
     }
 
     /// Places page `range` for a new holder: its contents are uninitialized until a filling write
     /// covers it.
-    pub fn place(&mut self, range: Range) -> std::result::Result<(), Refusal> {
-        let range_id = self.ensure_range(range)?;
-        self.ranges.add_flags(range_id, FLAG_WRITTEN);
-        self.take("place", DeviceInput::Place { range: range_id })
+    pub fn place(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        range: Range,
+    ) -> std::result::Result<(), Refusal> {
+        let range_id = self.ensure_range(ranges, range)?;
+        ranges.add_flags(range_id, FLAG_WRITTEN);
+        self.take(ranges, "place", DeviceInput::Place { range: range_id })
     }
 
     /// Writes device-table `entry` of `arena` on `stream` to name arena unit `unit` (`None` clears
     /// the entry).
     pub fn entry(
         &mut self,
+        ranges: &RangeRegistry,
         stream: usize,
         arena: u64,
         entry: (u8, u32, u32),
@@ -950,6 +1413,7 @@ impl DeviceLedger {
             None => None,
         };
         self.take(
+            ranges,
             "entry",
             DeviceInput::SetEntry {
                 entry: entry_id,
@@ -959,9 +1423,13 @@ impl DeviceLedger {
     }
 
     /// Places a batch of pages for new holders.
-    pub fn place_batch(&mut self, ranges: &[Range]) -> std::result::Result<(), Refusal> {
-        for &range in ranges {
-            self.place(range)?;
+    pub fn place_batch(
+        &mut self,
+        ranges: &mut RangeRegistry,
+        pages: &[Range],
+    ) -> std::result::Result<(), Refusal> {
+        for &range in pages {
+            self.place(ranges, range)?;
         }
         Ok(())
     }
@@ -971,6 +1439,7 @@ impl DeviceLedger {
     /// indexing per `(class, slot)` position array directly.
     pub fn entry_batch(
         &mut self,
+        ranges: &RangeRegistry,
         stream: usize,
         arena: u64,
         entries: &[EntryWrite],
@@ -1013,7 +1482,7 @@ impl DeviceLedger {
                                 op: "entry",
                                 rule: Rule::Capacity,
                             };
-                            self.refusals.record(refusal, || {
+                            self.record_refusal(refusal, || {
                                 format!(
                                     "entry s={stream:#x} arena={} e={class}.{slot}.{position}",
                                     Range::Address(arena)
@@ -1044,6 +1513,7 @@ impl DeviceLedger {
                         None => None,
                     };
                     self.take(
+                        ranges,
                         "entry",
                         DeviceInput::SetEntry {
                             entry: entry_id,
@@ -1064,8 +1534,11 @@ impl DeviceLedger {
     /// enforcing ledger keeps the first refusal so the next fallible device call surfaces it as an
     /// error; a reporting one counted and kept it already.
     pub fn note_infallible(&mut self, result: std::result::Result<(), Refusal>) {
-        if let Err(refusal) = result {
-            self.refusals.record_infallible(refusal);
+        if let Err(refusal) = result
+            && self.mode == Mode::Enforce
+            && self.pending.is_none()
+        {
+            self.pending = Some(refusal);
         }
     }
 
@@ -1076,34 +1549,91 @@ impl DeviceLedger {
 
     /// What a refusal does to the operation it refused.
     pub fn mode(&self) -> Mode {
-        self.refusals.mode
+        self.mode
+    }
+
+    /// Total operations fed to [`DeviceModel`] since this ledger was created.
+    pub fn inputs(&self) -> u64 {
+        self.counters.inputs
+    }
+
+    /// Total operations refused since this ledger was created.
+    pub fn refusals(&self) -> u64 {
+        self.refusals.total()
     }
 
     /// The first [`KEPT`] refusals, with the operations they refused, in the order they came.
     pub fn kept(&self) -> &[Refused] {
-        &self.refusals.kept
+        self.refusals.kept()
     }
 
-    /// Counters and current compacted live sizes.
-    pub fn stats(&self) -> LedgerStats {
-        let (pending_items, live_points, live_uses, live_leases) = self.model.live_counts();
-        LedgerStats {
-            inputs: self.counters.inputs,
-            refusals: self.refusals.count,
-            passes: self.counters.passes,
-            untracked_maps: self.counters.untracked_maps,
-            untracked_fills: self.counters.untracked_fills,
-            unknown_points: self.counters.unknown_points,
-            own_waits: self.counters.own_waits,
-            streams: self.streams.stream_count(),
-            ranges: self.ranges.len(),
-            units: self.tables.unit_count(),
-            entries: self.tables.entry_count(),
-            pending_items,
-            live_points,
-            live_uses,
-            live_leases,
-        }
+    /// Current compacted live counts `(pending_items, live_points, live_uses, live_leases)`.
+    pub fn live_counts(&self) -> (usize, usize, usize, usize) {
+        self.model.live_counts()
+    }
+
+    /// One-line summary of the operations checked over `records` trace records.
+    pub fn summary(&self, records: usize) -> String {
+        format!(
+            "{records} records, {} inputs ({} uses of which {} page-move copies, {} reports, {} \
+             observations, {} leases, {} unmaps, {} passes added), {} untracked mappings, {} \
+             untracked contents, {} unknown points, {} own-stream waits",
+            self.counters.inputs,
+            self.counters.uses,
+            self.counters.moves,
+            self.counters.reports,
+            self.counters.observations,
+            self.counters.leases,
+            self.counters.unmaps,
+            self.counters.passes,
+            self.counters.untracked_maps,
+            self.counters.untracked_fills,
+            self.counters.unknown_points,
+            self.counters.own_waits,
+        )
+    }
+}
+
+/// Formats one [`DeviceInput`] as a line of the `.steps` file read by
+/// `tools/verification/device/scripts/trace.py`.
+fn format_step(input: &DeviceInput) -> String {
+    let optional = |value: Option<usize>| value.map_or("-".to_owned(), |value| value.to_string());
+    match *input {
+        DeviceInput::Issue {
+            stream,
+            rank,
+            batch,
+            range,
+            write,
+            fill,
+            moved,
+            lease,
+            tables,
+        } => format!(
+            "issue {stream} {} {batch} {range} {} {} {} {} {}",
+            optional(rank),
+            u8::from(write),
+            u8::from(fill),
+            u8::from(moved),
+            optional(lease),
+            u8::from(tables)
+        ),
+        DeviceInput::Record { stream } => format!("record {stream}"),
+        DeviceInput::Wait { stream, point } => format!("wait {stream} {point}"),
+        DeviceInput::Pass { stream } => format!("pass {stream}"),
+        DeviceInput::Lose { stream } => format!("lose {stream}"),
+        DeviceInput::Observe { point } => format!("observe {point}"),
+        DeviceInput::Report { rank, batch } => format!("report {rank} {batch}"),
+        DeviceInput::Grant { range } => format!("grant {range}"),
+        DeviceInput::Return { lease } => format!("return {lease}"),
+        DeviceInput::Map { range } => format!("map {range}"),
+        DeviceInput::Release { range } => format!("release {range}"),
+        DeviceInput::Unmap { range } => format!("unmap {range}"),
+        DeviceInput::Place { range } => format!("place {range}"),
+        DeviceInput::Remap { range } => format!("remap {range}"),
+        DeviceInput::SetEntry { entry, unit } => format!("entry {entry} {}", optional(unit)),
+        DeviceInput::GiveBack { unit } => format!("giveback {unit}"),
+        DeviceInput::Grow { unit } => format!("grow {unit}"),
     }
 }
 

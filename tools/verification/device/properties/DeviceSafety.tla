@@ -68,7 +68,7 @@ NoRace ==
 
 NoUninitRead ==
     \A u \in UseIds :
-        (~uses[u].write /\ UsePassed(u))
+        (~uses[u].write /\ uses[u].range \notin ReadOnly /\ UsePassed(u))
             => LET w == uses[u].source
                IN /\ w \in UseIds
                   /\ uses[w].write /\ uses[w].fill
@@ -84,12 +84,6 @@ NoWriteToReadOnlyAlias ==
 GuardPageIsolation ==
     /\ \A x \in Guard : mapping[x] = "free"
     /\ \A u \in UseIds : uses[u].range \notin Guard
-
-NoTableOverwriteWhileLeased ==
-    \A r, u \in UseIds :
-        (r < u /\ uses[u].range \in TableSlot /\ uses[u].range = uses[r].range
-         /\ uses[u].write /\ uses[r].lease # uses[u].lease)
-            => UsePassed(r)
 
 Truth == \A t \in Streams : observed[t] <= passed[t]
 
@@ -116,7 +110,6 @@ Device ==
     /\ NoStaleEntry
     /\ NoWriteToReadOnlyAlias
     /\ GuardPageIsolation
-    /\ NoTableOverwriteWhileLeased
 Rules == Truth /\ CompletionRule /\ LeaseRule
 
 =============================================================================

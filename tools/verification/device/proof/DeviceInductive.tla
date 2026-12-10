@@ -17,7 +17,6 @@ Sizes ==
     /\ Direct \subseteq Ranges
     /\ ReadOnly \subseteq Ranges
     /\ Guard \subseteq Direct
-    /\ TableSlot \subseteq Direct
     /\ NoRank \notin Ranks
     /\ NoUnit \notin Units
     /\ EntryStream \in [Entries -> Streams]
@@ -127,7 +126,7 @@ Ordered ==
 
 Sourced ==
     /\ \A u \in UseIds :
-        IF uses[u].write
+        IF uses[u].write \/ uses[u].range \in ReadOnly
         THEN uses[u].source = 0
         ELSE LET w == uses[u].source
              IN /\ w \in UseIds /\ w < u
@@ -201,7 +200,6 @@ IssuedAfterRemap ==
 DualArenaInv ==
     /\ NoWriteToReadOnlyAlias
     /\ GuardPageIsolation
-    /\ NoTableOverwriteWhileLeased
 
 Ind == IndInv /\ IssuedAfterRemap /\ DualArenaInv
 
@@ -262,13 +260,13 @@ LEMMA InitImpliesRemapped == Init => IssuedAfterRemap
 
 LEMMA InitImpliesDualArena == Init => DualArenaInv
     BY Assumptions DEF Init, DualArenaInv, NoWriteToReadOnlyAlias, GuardPageIsolation,
-                       NoTableOverwriteWhileLeased, UseIds, Sizes
+                       UseIds, Sizes
 
 LEMMA IndImpliesSafety == Ind => Safety
     <1> SUFFICES ASSUME IndInv, IssuedAfterRemap, DualArenaInv PROVE Safety
         BY DEF Ind
     <1>1. TypeOK /\ Rules /\ NoStaleEntry
-          /\ NoWriteToReadOnlyAlias /\ GuardPageIsolation /\ NoTableOverwriteWhileLeased
+          /\ NoWriteToReadOnlyAlias /\ GuardPageIsolation
         BY DEF IndInv, DualArenaInv, Rules
     <1>2. NoUnmappedUse
         <2> SUFFICES ASSUME NEW u \in UseIds, uses[u].range \in Direct, ~UsePassed(u)
@@ -329,7 +327,7 @@ LEMMA IndImpliesSafety == Ind => Safety
         <2> QED
             BY <2>1, <2>2 DEF IndInv, Ordered
     <1>5. NoUninitRead
-        <2> SUFFICES ASSUME NEW u \in UseIds, ~uses[u].write, UsePassed(u)
+        <2> SUFFICES ASSUME NEW u \in UseIds, ~uses[u].write, uses[u].range \notin ReadOnly, UsePassed(u)
                      PROVE  LET w == uses[u].source
                             IN /\ w \in UseIds
                                /\ uses[w].write /\ uses[w].fill

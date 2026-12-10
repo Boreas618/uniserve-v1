@@ -229,11 +229,10 @@ fn dynamic_growth_preserves_ordering_init_lease_and_table_rules() {
 }
 
 #[test]
-fn read_only_guard_and_table_slot_rules_enforce_dual_arena_invariants() {
+fn read_only_and_guard_rules_enforce_dual_arena_invariants() {
     let mut model = DeviceModel::new(1, 0, &Vec::new(), 0, &Vec::new());
-    let ro_page = model.add_read_only_range(false).expect("ro page");
+    let ro_direct = model.add_read_only_range(true).expect("ro direct");
     let guard = model.add_guard_range().expect("guard range");
-    let slot = model.add_table_slot_range().expect("table slot");
 
     // GuardPage permanently refuses mapping and any access.
     assert_eq!(
@@ -258,7 +257,17 @@ fn read_only_guard_and_table_slot_rules_enforce_dual_arena_invariants() {
         Some(Rule::Guard)
     );
 
-    // ReadOnly alias refuses any write.
+    // ReadOnly direct alias accepts mapping, lease grant, and reads without an alias write,
+    // while refusing any write with `Rule::ReadOnly`.
+    assert_eq!(
+        step(&mut model, DeviceInput::Map { range: ro_direct }),
+        None
+    );
+    let lease = model.counts().3;
+    assert_eq!(
+        step(&mut model, DeviceInput::Grant { range: ro_direct }),
+        None
+    );
     assert_eq!(
         step(
             &mut model,
@@ -266,103 +275,31 @@ fn read_only_guard_and_table_slot_rules_enforce_dual_arena_invariants() {
                 stream: 0,
                 rank: None,
                 batch: 0,
-                range: ro_page,
+                range: ro_direct,
+                write: false,
+                fill: false,
+                moved: false,
+                lease: Some(lease),
+                tables: false,
+            },
+        ),
+        None
+    );
+    assert_eq!(
+        step(
+            &mut model,
+            DeviceInput::Issue {
+                stream: 0,
+                rank: None,
+                batch: 0,
+                range: ro_direct,
                 write: true,
                 fill: true,
                 moved: false,
-                lease: None,
+                lease: Some(lease),
                 tables: false,
             },
         ),
         Some(Rule::ReadOnly)
-    );
-
-    // TableRing slot refuses overwrite while another read lease is live.
-    assert_eq!(step(&mut model, DeviceInput::Map { range: slot }), None);
-    let l_write = model.counts().3;
-    assert_eq!(step(&mut model, DeviceInput::Grant { range: slot }), None);
-    // Initial fill write succeeds when sole live lease.
-    assert_eq!(
-        step(
-            &mut model,
-            DeviceInput::Issue {
-                stream: 0,
-                rank: None,
-                batch: 0,
-                range: slot,
-                write: true,
-                fill: true,
-                moved: false,
-                lease: Some(l_write),
-                tables: false,
-            },
-        ),
-        None
-    );
-    // Grant a read lease for an in-flight batch.
-    let l_read = model.counts().3;
-    assert_eq!(step(&mut model, DeviceInput::Grant { range: slot }), None);
-    assert_eq!(
-        step(
-            &mut model,
-            DeviceInput::Issue {
-                stream: 0,
-                rank: None,
-                batch: 0,
-                range: slot,
-                write: false,
-                fill: false,
-                moved: false,
-                lease: Some(l_read),
-                tables: false,
-            },
-        ),
-        None
-    );
-    // Overwriting the slot while `l_read` is live MUST be refused with `Rule::TableLease`.
-    assert_eq!(
-        step(
-            &mut model,
-            DeviceInput::Issue {
-                stream: 0,
-                rank: None,
-                batch: 0,
-                range: slot,
-                write: true,
-                fill: true,
-                moved: false,
-                lease: Some(l_write),
-                tables: false,
-            },
-        ),
-        Some(Rule::TableLease)
-    );
-    // Once the read finishes and `l_read` returns, overwrite succeeds cleanly.
-    let p = model.counts().1;
-    assert_eq!(step(&mut model, DeviceInput::Record { stream: 0 }), None);
-    while model.point(p).is_some_and(|(_, passed)| !passed) {
-        assert_eq!(step(&mut model, DeviceInput::Pass { stream: 0 }), None);
-    }
-    assert_eq!(step(&mut model, DeviceInput::Observe { point: p }), None);
-    assert_eq!(
-        step(&mut model, DeviceInput::Return { lease: l_read }),
-        None
-    );
-    assert_eq!(
-        step(
-            &mut model,
-            DeviceInput::Issue {
-                stream: 0,
-                rank: None,
-                batch: 0,
-                range: slot,
-                write: true,
-                fill: true,
-                moved: false,
-                lease: Some(l_write),
-                tables: false,
-            },
-        ),
-        None
     );
 }

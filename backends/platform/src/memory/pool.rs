@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::vmm::{HandleType, OwnedAllocationHandle, ShareableHandle};
 use crate::driver::{in_context, reserve_addresses};
-use crate::regions::Region;
+use crate::regions::{Region, RegionAccess};
 use crate::sys::cuda as sys;
 use crate::{
     DeviceId, Drained, Error, PinnedBuffer, PrimaryContext, Quiet, Result, Stream, reclaim,
@@ -408,7 +408,12 @@ impl VirtualPool {
             )));
         }
         let offset = self.used as u64;
-        let region = Region::map(self.device, self.address + offset, bytes)?;
+        let region = Region::map(
+            self.device,
+            self.address + offset,
+            bytes,
+            RegionAccess::ReadWrite,
+        )?;
         let handle = match self.map_chunk(offset, bytes) {
             Ok(mapped) => mapped.commit(),
             Err(error) => {
@@ -481,17 +486,22 @@ impl VirtualPool {
         let mut given = Vec::with_capacity(parts);
         for _ in 0..parts {
             let offset = self.used as u64;
-            let mapped =
-                Region::map(self.device, self.address + offset, bytes).and_then(|region| {
-                    match self.map_chunk(offset, bytes) {
-                        Ok(mapped) => Ok((region, mapped.commit())),
-                        Err(error) => {
-                            // Nothing was mapped there and nothing leased it.
-                            let _ = region.release_owned();
-                            Err(error)
-                        }
+            let mapped = Region::map(
+                self.device,
+                self.address + offset,
+                bytes,
+                RegionAccess::ReadWrite,
+            )
+            .and_then(|region| {
+                match self.map_chunk(offset, bytes) {
+                    Ok(mapped) => Ok((region, mapped.commit())),
+                    Err(error) => {
+                        // Nothing was mapped there and nothing leased it.
+                        let _ = region.release_owned();
+                        Err(error)
                     }
-                });
+                }
+            });
             let (region, handle) = match mapped {
                 Ok(mapped) => mapped,
                 Err(error) => {
@@ -585,7 +595,12 @@ impl VirtualPool {
             Err(error) => {
                 // The driver kept the block mapped: the map takes its addresses back as a held
                 // region, which nothing else can hold, since they lie in this pool's reservation.
-                let region = Region::map(self.device, self.address + chunk.offset, chunk.bytes)?;
+                let region = Region::map(
+                    self.device,
+                    self.address + chunk.offset,
+                    chunk.bytes,
+                    RegionAccess::ReadWrite,
+                )?;
                 self.chunks.insert(index, Chunk { region, ..chunk });
                 return Err(error);
             }

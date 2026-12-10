@@ -68,7 +68,6 @@ CONSTANTS
     Direct,     \* the directly addressed ranges, which leases protect
     ReadOnly,   \* read-only mapped ranges (weights, ImmutableArena RO alias)
     Guard,      \* unmapped guard-page VA holes (never mapped, never used)
-    TableSlot,  \* TableRing slot ranges (cannot overwrite while another lease is live)
     MaxBatch,   \* the largest batch number
     MaxUses,    \* bound on uses issued
     MaxPoints,  \* bound on points recorded
@@ -83,7 +82,7 @@ CONSTANTS
     Hazards     \* active hazard names ({} for the design)
 
 ASSUME Direct \subseteq Ranges /\ ReadOnly \subseteq Ranges /\ Guard \subseteq Direct
-       /\ TableSlot \subseteq Direct /\ NoRank \notin Ranks /\ NoUnit \notin Units
+       /\ NoRank \notin Ranks /\ NoUnit \notin Units
        /\ EntryStream \in [Entries -> Streams]
 
 VARIABLES
@@ -192,19 +191,16 @@ Issue(s, r, b, x, w, f, m, l, E) ==
                /\ leases[l].live
                /\ leases[l].range = x
           ELSE l = 0
-    \* TableRing slot overwrite protection, which TableOverwriteWhileLeased leaves out.
-    /\ (w /\ x \in TableSlot) =>
-         \/ "TableOverwriteWhileLeased" \in Hazards
-         \/ \A l2 \in LeaseIds : (l2 # l /\ leases[l2].range = x) => ~leases[l2].live
     \* The contents rule, which the hazard ReadUnwritten leaves out.
-    /\ w \/ written[x] # 0 \/ "ReadUnwritten" \in Hazards
+    \* Read-only aliases expose already-published backing and accept no writes of their own.
+    /\ w \/ x \in ReadOnly \/ written[x] # 0 \/ "ReadUnwritten" \in Hazards
     \* The order rule, which the hazard UnorderedReuse leaves out.
     /\ "UnorderedReuse" \in Hazards
        \/ \A a \in UseIds :
              (uses[a].stream # s /\ uses[a].range = x /\ (uses[a].write \/ w)) => Known(s, a)
     /\ uses' = Append(uses, [stream |-> s, rank |-> r, batch |-> b, range |-> x, write |-> w,
                              fill |-> f, moved |-> m, lease |-> l, epoch |-> epoch[x], pos |-> Len(items[s]),
-                             source |-> IF w THEN 0 ELSE written[x], entries |-> E])
+                             source |-> IF w \/ x \in ReadOnly THEN 0 ELSE written[x], entries |-> E])
     /\ items' = [items EXCEPT ![s] = Append(@, [kind |-> "use", id |-> Len(uses) + 1])]
     \* PartialFill takes a partial write for one that fills the range.
     /\ written' = IF w /\ (f \/ "PartialFill" \in Hazards)

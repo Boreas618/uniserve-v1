@@ -32,6 +32,7 @@ fn parse_enabled_respects_explicit_override_and_full_trace_fallback() {
 #[test]
 fn catches_uninitialized_placed_page_read_even_after_partial_write() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let page = Range::Page {
         base: 0x1000_0000,
         arena: 0,
@@ -39,10 +40,11 @@ fn catches_uninitialized_placed_page_read_even_after_partial_write() {
     };
     let stream = 0x10;
 
-    assert_eq!(ledger.place(page), Ok(()));
+    assert_eq!(ledger.place(&mut ranges, page), Ok(()));
     // Partial write does not fill every byte of a placed block.
     assert_eq!(
         ledger.issue(
+            &mut ranges,
             stream,
             Some((rank(0), 1)),
             op(page, (true, false), false, 0),
@@ -53,6 +55,7 @@ fn catches_uninitialized_placed_page_read_even_after_partial_write() {
     // Reading the placed page before a filling write breaks NoUninitRead.
     assert_eq!(
         ledger.issue(
+            &mut ranges,
             stream,
             Some((rank(0), 1)),
             op(page, (false, false), false, 0),
@@ -65,11 +68,18 @@ fn catches_uninitialized_placed_page_read_even_after_partial_write() {
     );
     // Clearing/filling the page initializes it so reads succeed.
     assert_eq!(
-        ledger.issue(stream, None, op(page, (true, true), false, 0), false),
+        ledger.issue(
+            &mut ranges,
+            stream,
+            None,
+            op(page, (true, true), false, 0),
+            false
+        ),
         Ok(())
     );
     assert_eq!(
         ledger.issue(
+            &mut ranges,
             stream,
             Some((rank(0), 1)),
             op(page, (false, false), false, 0),
@@ -82,6 +92,7 @@ fn catches_uninitialized_placed_page_read_even_after_partial_write() {
 #[test]
 fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let s1 = 0x20;
     let page = Range::Page {
@@ -92,13 +103,20 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
     let direct = Range::Address(0x7f00_0000);
 
     // Move read+write on s0 cannot be reported before observed.
-    assert_eq!(ledger.place(page), Ok(()));
+    assert_eq!(ledger.place(&mut ranges, page), Ok(()));
     assert_eq!(
-        ledger.issue(s0, None, op(page, (true, true), false, 0), false),
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(page, (true, true), false, 0),
+            false
+        ),
         Ok(())
     );
     assert_eq!(
         ledger.issue(
+            &mut ranges,
             s0,
             Some((rank(0), 1)),
             op(page, (false, false), true, 0),
@@ -107,7 +125,7 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
         Ok(())
     );
     assert_eq!(
-        ledger.report(rank(0), 1),
+        ledger.report(&ranges, rank(0), 1),
         Err(Refusal {
             op: "report",
             rule: Rule::Completion,
@@ -116,7 +134,13 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
 
     // Conflicting write on s1 without waiting a point from s0 breaks Order.
     assert_eq!(
-        ledger.issue(s1, None, op(page, (true, true), false, 0), false),
+        ledger.issue(
+            &mut ranges,
+            s1,
+            None,
+            op(page, (true, true), false, 0),
+            false
+        ),
         Err(Refusal {
             op: "issue",
             rule: Rule::Order,
@@ -124,31 +148,43 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
     );
 
     // Recording p1 on s0 and waiting s1 on p1 orders the cross-stream write.
-    assert_eq!(ledger.record(s0, 1), Ok(()));
-    assert_eq!(ledger.wait(s1, 1), Ok(()));
+    assert_eq!(ledger.record(&ranges, s0, 1), Ok(()));
+    assert_eq!(ledger.wait(&ranges, s1, 1), Ok(()));
     assert_eq!(
-        ledger.issue(s1, None, op(page, (true, true), false, 0), false),
+        ledger.issue(
+            &mut ranges,
+            s1,
+            None,
+            op(page, (true, true), false, 0),
+            false
+        ),
         Ok(())
     );
 
     // Direct range lease cannot return while a use holding it has not been observed.
-    assert_eq!(ledger.map(direct), Ok(()));
-    assert_eq!(ledger.grant(10, direct), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, direct), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 10, direct), Ok(()));
     assert_eq!(
-        ledger.issue(s1, None, op(direct, (true, true), false, 10), false),
+        ledger.issue(
+            &mut ranges,
+            s1,
+            None,
+            op(direct, (true, true), false, 10),
+            false
+        ),
         Ok(())
     );
     assert_eq!(
-        ledger.return_lease(10),
+        ledger.return_lease(&ranges, 10),
         Err(Refusal {
             op: "return",
             rule: Rule::Return,
         })
     );
     // Unmap while lease lives breaks Leased (after release).
-    assert_eq!(ledger.release(direct), Ok(()));
+    assert_eq!(ledger.release(&mut ranges, direct), Ok(()));
     assert_eq!(
-        ledger.unmap(direct, false),
+        ledger.unmap(&mut ranges, direct, false),
         Err(Refusal {
             op: "unmap",
             rule: Rule::Leased,
@@ -156,31 +192,38 @@ fn catches_unawaited_move_report_early_lease_return_and_cross_stream_race() {
     );
 
     // Observe s1 behind all work; now report, lease return, and unmap succeed.
-    assert_eq!(ledger.record(s1, 2), Ok(()));
-    assert_eq!(ledger.observe(2), Ok(()));
+    assert_eq!(ledger.record(&ranges, s1, 2), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 2), Ok(()));
     ledger.forget_point(1);
     ledger.forget_point(2);
-    assert_eq!(ledger.report(rank(0), 1), Ok(()));
-    assert_eq!(ledger.return_lease(10), Ok(()));
-    assert_eq!(ledger.unmap(direct, false), Ok(()));
+    assert_eq!(ledger.report(&ranges, rank(0), 1), Ok(()));
+    assert_eq!(ledger.return_lease(&ranges, 10), Ok(()));
+    assert_eq!(ledger.unmap(&mut ranges, direct, false), Ok(()));
 }
 
 #[test]
 fn refuses_remap_under_unobserved_use_and_keeps_leases_across_it() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let direct = Range::Address(0x7f00_0000);
 
-    assert_eq!(ledger.map(direct), Ok(()));
-    assert_eq!(ledger.grant(1, direct), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, direct), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 1, direct), Ok(()));
     assert_eq!(
-        ledger.issue(s0, None, op(direct, (true, true), false, 1), false),
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(direct, (true, true), false, 1),
+            false
+        ),
         Ok(())
     );
 
     // A use of the range is in flight: its backing cannot be replaced.
     assert_eq!(
-        ledger.remap(direct),
+        ledger.remap(&mut ranges, direct),
         Err(Refusal {
             op: "remap",
             rule: Rule::Unended,
@@ -189,19 +232,25 @@ fn refuses_remap_under_unobserved_use_and_keeps_leases_across_it() {
 
     // Once the use is observed ended the backing is replaced while lease 1 stays live, and a
     // later use under that lease is taken.
-    assert_eq!(ledger.record(s0, 1), Ok(()));
-    assert_eq!(ledger.observe(1), Ok(()));
+    assert_eq!(ledger.record(&ranges, s0, 1), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 1), Ok(()));
     ledger.forget_point(1);
-    assert_eq!(ledger.remap(direct), Ok(()));
+    assert_eq!(ledger.remap(&mut ranges, direct), Ok(()));
     assert_eq!(
-        ledger.issue(s0, None, op(direct, (false, false), false, 1), false),
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(direct, (false, false), false, 1),
+            false
+        ),
         Ok(())
     );
 
     // A range given up is no longer its owner's to remap.
-    assert_eq!(ledger.release(direct), Ok(()));
+    assert_eq!(ledger.release(&mut ranges, direct), Ok(()));
     assert_eq!(
-        ledger.remap(direct),
+        ledger.remap(&mut ranges, direct),
         Err(Refusal {
             op: "remap",
             rule: Rule::Owner,
@@ -212,21 +261,23 @@ fn refuses_remap_under_unobserved_use_and_keeps_leases_across_it() {
 #[test]
 fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let region = Range::Address(0x1000_0000);
     let unit_addr = 0x2000_0000;
     let unit_range = Range::Address(unit_addr);
     let arena_addr = 0x2000_0000;
 
-    assert_eq!(ledger.map(region), Ok(()));
-    assert_eq!(ledger.map(unit_range), Ok(()));
-    assert_eq!(ledger.grant(1, region), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, region), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, unit_range), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 1, region), Ok(()));
     assert_eq!(
-        ledger.entry(s0, arena_addr, (0, 0, 0), Some(unit_addr)),
+        ledger.entry(&ranges, s0, arena_addr, (0, 0, 0), Some(unit_addr)),
         Ok(())
     );
     assert_eq!(
         ledger.issue(
+            &mut ranges,
             s0,
             Some((rank(0), 1)),
             op(region, (true, false), false, 1),
@@ -236,9 +287,9 @@ fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
     );
 
     // Unmapping the unit while an entry still names it breaks Rule::Table.
-    assert_eq!(ledger.release(unit_range), Ok(()));
+    assert_eq!(ledger.release(&mut ranges, unit_range), Ok(()));
     assert_eq!(
-        ledger.unmap(unit_range, false),
+        ledger.unmap(&mut ranges, unit_range, false),
         Err(Refusal {
             op: "giveback",
             rule: Rule::Table,
@@ -246,9 +297,12 @@ fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
     );
 
     // Clearing the entry without observing the step breaks Rule::Stamp.
-    assert_eq!(ledger.entry(s0, arena_addr, (0, 0, 0), None), Ok(()));
     assert_eq!(
-        ledger.unmap(unit_range, false),
+        ledger.entry(&ranges, s0, arena_addr, (0, 0, 0), None),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.unmap(&mut ranges, unit_range, false),
         Err(Refusal {
             op: "giveback",
             rule: Rule::Stamp,
@@ -256,13 +310,13 @@ fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
     );
 
     // Observing a point behind the step and clear permits give-back and subsequent grow.
-    assert_eq!(ledger.record(s0, 1), Ok(()));
-    assert_eq!(ledger.observe(1), Ok(()));
+    assert_eq!(ledger.record(&ranges, s0, 1), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 1), Ok(()));
     ledger.forget_point(1);
-    assert_eq!(ledger.unmap(unit_range, false), Ok(()));
-    assert_eq!(ledger.map(unit_range), Ok(()));
+    assert_eq!(ledger.unmap(&mut ranges, unit_range, false), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, unit_range), Ok(()));
     assert_eq!(
-        ledger.entry(s0, arena_addr, (0, 0, 0), Some(unit_addr)),
+        ledger.entry(&ranges, s0, arena_addr, (0, 0, 0), Some(unit_addr)),
         Ok(())
     );
 }
@@ -270,11 +324,12 @@ fn catches_stale_table_giveback_and_allows_regrow_after_clear_and_observe() {
 #[test]
 fn retiring_overwritten_points_and_compaction_keep_live_state_bounded() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let region = Range::Address(0x3000_0000);
 
-    assert_eq!(ledger.map(region), Ok(()));
-    assert_eq!(ledger.grant(1, region), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, region), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 1, region), Ok(()));
 
     // Simulate 10,000 steps reusing an event (some overwritten before observation, some
     // observed normally) and confirm live_points, live_uses, and pending_items stay O(1).
@@ -282,6 +337,7 @@ fn retiring_overwritten_points_and_compaction_keep_live_state_bounded() {
     for step in 1..=10_000u64 {
         assert_eq!(
             ledger.issue(
+                &mut ranges,
                 s0,
                 Some((rank(0), step)),
                 op(region, (true, false), false, 1),
@@ -292,28 +348,25 @@ fn retiring_overwritten_points_and_compaction_keep_live_state_bounded() {
         // Record an unobserved fence point that gets overwritten by the step's completion point.
         let fence = pid;
         pid += 1;
-        assert_eq!(ledger.record(s0, fence), Ok(()));
+        assert_eq!(ledger.record(&ranges, s0, fence), Ok(()));
         ledger.retire_point(fence);
 
         let done = pid;
         pid += 1;
-        assert_eq!(ledger.record(s0, done), Ok(()));
-        assert_eq!(ledger.observe(done), Ok(()));
+        assert_eq!(ledger.record(&ranges, s0, done), Ok(()));
+        assert_eq!(ledger.observe(&ranges, done), Ok(()));
         ledger.retire_point(done);
-        assert_eq!(ledger.report(rank(0), step), Ok(()));
+        assert_eq!(ledger.report(&ranges, rank(0), step), Ok(()));
     }
 
-    let stats = ledger.stats();
-    assert_eq!(stats.refusals, 0);
-    assert_eq!(stats.pending_items, 0);
-    assert_eq!(stats.live_uses, 0);
-    assert_eq!(stats.live_points, 0);
-    assert_eq!(stats.live_leases, 1);
+    assert_eq!(ledger.refusals(), 0);
+    assert_eq!(ledger.live_counts(), (0, 0, 0, 1));
 }
 
 #[test]
 fn multi_rank_pages_with_distinct_bases_do_not_collide_while_same_base_does() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let rank0_page = Range::Page {
         base: 0x1000_0000,
         arena: 0,
@@ -325,17 +378,35 @@ fn multi_rank_pages_with_distinct_bases_do_not_collide_while_same_base_does() {
         offset: 4096,
     };
     assert_eq!(
-        ledger.issue(0x10, None, op(rank0_page, (true, true), false, 0), false),
+        ledger.issue(
+            &mut ranges,
+            0x10,
+            None,
+            op(rank0_page, (true, true), false, 0),
+            false
+        ),
         Ok(())
     );
     // Distinct arena bases on distinct streams (TP ranks in one process) do not conflict.
     assert_eq!(
-        ledger.issue(0x20, None, op(rank1_page, (true, true), false, 0), false),
+        ledger.issue(
+            &mut ranges,
+            0x20,
+            None,
+            op(rank1_page, (true, true), false, 0),
+            false
+        ),
         Ok(())
     );
     // Same base and offset on another stream without waiting still conflicts.
     assert_eq!(
-        ledger.issue(0x20, None, op(rank0_page, (true, true), false, 0), false),
+        ledger.issue(
+            &mut ranges,
+            0x20,
+            None,
+            op(rank0_page, (true, true), false, 0),
+            false
+        ),
         Err(Refusal {
             op: "issue",
             rule: Rule::Order,
@@ -346,17 +417,30 @@ fn multi_rank_pages_with_distinct_bases_do_not_collide_while_same_base_does() {
 #[test]
 fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_race() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let region = Range::Address(0x5000_0000);
-    assert_eq!(ledger.map(region), Ok(()));
-    assert_eq!(ledger.grant(1, region), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, region), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 1, region), Ok(()));
     // Forward step writes region partially on s0.
     assert_eq!(
-        ledger.issue(0x10, None, op(region, (true, false), false, 1), false),
+        ledger.issue(
+            &mut ranges,
+            0x10,
+            None,
+            op(region, (true, false), false, 1),
+            false
+        ),
         Ok(())
     );
     // Unordered read on s1 refuses with Order.
     assert_eq!(
-        ledger.issue(0x20, None, op(region, (false, false), false, 1), false),
+        ledger.issue(
+            &mut ranges,
+            0x20,
+            None,
+            op(region, (false, false), false, 1),
+            false
+        ),
         Err(Refusal {
             op: "untracked-fill",
             rule: Rule::Order,
@@ -364,7 +448,13 @@ fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_
     );
     // Same-stream readback on s0 succeeds cleanly.
     assert_eq!(
-        ledger.issue(0x10, None, op(region, (false, false), false, 1), false),
+        ledger.issue(
+            &mut ranges,
+            0x10,
+            None,
+            op(region, (false, false), false, 1),
+            false
+        ),
         Ok(())
     );
 }
@@ -372,18 +462,19 @@ fn direct_range_partial_write_permits_same_stream_read_and_refuses_cross_stream_
 #[test]
 fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_map() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let va = Range::Address(0x6000_0000);
 
     // Untracked allocation grants and returns a lease at `va`.
-    assert_eq!(ledger.grant(1, va), Ok(()));
-    assert_eq!(ledger.return_lease(1), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 1, va), Ok(()));
+    assert_eq!(ledger.return_lease(&ranges, 1), Ok(()));
 
     // Tracked mapping reusing `va` retires the implicit mapping and maps cleanly.
-    assert_eq!(ledger.map(va), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, va), Ok(()));
 
     // Double explicit map of a tracked mapping still refuses `Rule::Address`.
     assert_eq!(
-        ledger.map(va),
+        ledger.map(&mut ranges, va),
         Err(Refusal {
             op: "map",
             rule: Rule::Address,
@@ -391,15 +482,15 @@ fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_ma
     );
 
     // Explicit release + unmap frees `va`.
-    assert_eq!(ledger.release(va), Ok(()));
-    assert_eq!(ledger.unmap(va, false), Ok(()));
+    assert_eq!(ledger.release(&mut ranges, va), Ok(()));
+    assert_eq!(ledger.unmap(&mut ranges, va, false), Ok(()));
 
     // A later untracked allocation reusing `va` can grant a lease without hitting `Rule::Owner`.
-    assert_eq!(ledger.grant(2, va), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 2, va), Ok(()));
 
     // While lease 2 is still live, a tracked map over `va` refuses `Rule::Leased`.
     assert_eq!(
-        ledger.map(va),
+        ledger.map(&mut ranges, va),
         Err(Refusal {
             op: "unmap",
             rule: Rule::Leased,
@@ -407,22 +498,24 @@ fn va_reuse_between_untracked_and_tracked_mappings_enforces_leases_and_double_ma
     );
 
     // Once lease 2 returns, the tracked map succeeds.
-    assert_eq!(ledger.return_lease(2), Ok(()));
-    assert_eq!(ledger.map(va), Ok(()));
+    assert_eq!(ledger.return_lease(&ranges, 2), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, va), Ok(()));
 }
 
 #[test]
 fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report_refuses() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let host = Range::Address(0x7000_0000);
     let dev = Range::Address(0x7100_0000);
 
-    assert_eq!(ledger.grant(1, host), Ok(()));
-    assert_eq!(ledger.grant(2, dev), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 1, host), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 2, dev), Ok(()));
     // An unawaited copy tagged with batch 1 prevents reporting batch 1 completed.
     assert_eq!(
         ledger.issue(
+            &mut ranges,
             s0,
             Some((rank(0), 1)),
             op(dev, (false, false), false, 2),
@@ -432,6 +525,7 @@ fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report
     );
     assert_eq!(
         ledger.issue(
+            &mut ranges,
             s0,
             Some((rank(0), 1)),
             op(host, (true, true), false, 1),
@@ -440,7 +534,7 @@ fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report
         Ok(())
     );
     assert_eq!(
-        ledger.report(rank(0), 1),
+        ledger.report(&ranges, rank(0), 1),
         Err(Refusal {
             op: "report",
             rule: Rule::Completion,
@@ -449,35 +543,48 @@ fn between_batches_copy_after_report_is_allowed_while_batched_copy_before_report
 
     // Once the point behind batch 1 is observed, batch 1 reports cleanly and a subsequent
     // between-batches (`None`) async copy may remain in flight while batch 2 runs and ends.
-    assert_eq!(ledger.record(s0, 1), Ok(()));
-    assert_eq!(ledger.observe(1), Ok(()));
-    assert_eq!(ledger.return_lease(1), Ok(()));
-    assert_eq!(ledger.return_lease(2), Ok(()));
-    assert_eq!(ledger.report(rank(0), 1), Ok(()));
+    assert_eq!(ledger.record(&ranges, s0, 1), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 1), Ok(()));
+    assert_eq!(ledger.return_lease(&ranges, 1), Ok(()));
+    assert_eq!(ledger.return_lease(&ranges, 2), Ok(()));
+    assert_eq!(ledger.report(&ranges, rank(0), 1), Ok(()));
 
-    assert_eq!(ledger.grant(3, host), Ok(()));
-    assert_eq!(ledger.grant(4, dev), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 3, host), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 4, dev), Ok(()));
     assert_eq!(
-        ledger.issue(s0, None, op(dev, (false, false), false, 4), false),
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(dev, (false, false), false, 4),
+            false
+        ),
         Ok(())
     );
     assert_eq!(
-        ledger.issue(s0, None, op(host, (true, true), false, 3), false),
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(host, (true, true), false, 3),
+            false
+        ),
         Ok(())
     );
     // Batch 2 can report completed without waiting for the unbatched background copy.
-    assert_eq!(ledger.report(rank(0), 2), Ok(()));
+    assert_eq!(ledger.report(&ranges, rank(0), 2), Ok(()));
 
     // Observing the background copy's point lets its leases return cleanly.
-    assert_eq!(ledger.record(s0, 2), Ok(()));
-    assert_eq!(ledger.observe(2), Ok(()));
-    assert_eq!(ledger.return_lease(3), Ok(()));
-    assert_eq!(ledger.return_lease(4), Ok(()));
+    assert_eq!(ledger.record(&ranges, s0, 2), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 2), Ok(()));
+    assert_eq!(ledger.return_lease(&ranges, 3), Ok(()));
+    assert_eq!(ledger.return_lease(&ranges, 4), Ok(()));
 }
 
 #[test]
 fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let s0 = 0x10;
     let s1 = 0x20;
     let arena = 0x5000_0000;
@@ -492,7 +599,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
         offset: 4096,
     };
 
-    assert_eq!(ledger.place_batch(&[p0, p1]), Ok(()));
+    assert_eq!(ledger.place_batch(&mut ranges, &[p0, p1]), Ok(()));
     let page_op = |range, write, fill| IssueOp {
         range,
         write,
@@ -502,7 +609,12 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
     };
     // Reading placed pages before a filling write must still refuse `Rule::Unwritten`.
     assert_eq!(
-        ledger.issue_batch(s0, Some((rank(0), 1)), &[page_op(p0, false, false)]),
+        ledger.issue_batch(
+            &mut ranges,
+            s0,
+            Some((rank(0), 1)),
+            &[page_op(p0, false, false)]
+        ),
         Err(Refusal {
             op: "issue",
             rule: Rule::Unwritten,
@@ -512,6 +624,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
     // Filling writes + entries + reads on `s0` succeed cleanly.
     assert_eq!(
         ledger.issue_batch(
+            &mut ranges,
             s0,
             Some((rank(0), 1)),
             &[page_op(p0, true, true), page_op(p1, true, true)]
@@ -520,6 +633,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
     );
     assert_eq!(
         ledger.entry_batch(
+            &ranges,
             s0,
             arena,
             &[
@@ -537,6 +651,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
     );
     assert_eq!(
         ledger.issue_batch(
+            &mut ranges,
             s0,
             Some((rank(0), 1)),
             &[page_op(p0, false, false), page_op(p1, false, false)]
@@ -546,7 +661,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
 
     // Unordered cross-stream read of `p1` on `s1` while `s0`'s fill is live must refuse `Order`.
     assert_eq!(
-        ledger.issue_batch(s1, None, &[page_op(p1, false, false)]),
+        ledger.issue_batch(&mut ranges, s1, None, &[page_op(p1, false, false)]),
         Err(Refusal {
             op: "issue",
             rule: Rule::Order,
@@ -554,11 +669,11 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
     );
 
     // Observing `s0` ends all live uses and allows `s1` to read `p1`.
-    assert_eq!(ledger.record(s0, 1), Ok(()));
-    assert_eq!(ledger.observe(1), Ok(()));
-    assert_eq!(ledger.stats().live_uses, 0);
+    assert_eq!(ledger.record(&ranges, s0, 1), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 1), Ok(()));
+    assert_eq!(ledger.live_counts().2, 0);
     assert_eq!(
-        ledger.issue_batch(s1, None, &[page_op(p1, false, false)]),
+        ledger.issue_batch(&mut ranges, s1, None, &[page_op(p1, false, false)]),
         Ok(())
     );
 }
@@ -566,6 +681,7 @@ fn batched_place_issue_and_entry_enforce_uninit_read_and_cross_stream_order() {
 #[test]
 fn batched_reads_of_registered_pages_compact_once_observed() {
     let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
     let blocks = 7_808usize;
     let ranks = 4usize;
 
@@ -606,11 +722,11 @@ fn batched_reads_of_registered_pages_compact_once_observed() {
             });
         }
         assert_eq!(
-            ledger.issue_batch(stream, Some((rank(r as u32), 1)), &fills),
+            ledger.issue_batch(&mut ranges, stream, Some((rank(r as u32), 1)), &fills),
             Ok(())
         );
-        assert_eq!(ledger.record(stream, (r + 1) as u64), Ok(()));
-        assert_eq!(ledger.observe((r + 1) as u64), Ok(()));
+        assert_eq!(ledger.record(&ranges, stream, (r + 1) as u64), Ok(()));
+        assert_eq!(ledger.observe(&ranges, (r + 1) as u64), Ok(()));
         rank_entries.push(entries);
         rank_reads.push(reads);
     }
@@ -621,23 +737,23 @@ fn batched_reads_of_registered_pages_compact_once_observed() {
         for (r, entries) in rank_entries.iter().enumerate() {
             let stream = 0x100 + r;
             let base = 0x1000_0000_0000u64 + (r as u64) * 0x1_0000_0000u64;
-            assert_eq!(ledger.entry_batch(stream, base, entries), Ok(()));
+            assert_eq!(ledger.entry_batch(&ranges, stream, base, entries), Ok(()));
         }
         for (r, reads) in rank_reads.iter().enumerate() {
             let stream = 0x100 + r;
             assert_eq!(
-                ledger.issue_batch(stream, Some((rank(r as u32), 2 + wave)), reads),
+                ledger.issue_batch(&mut ranges, stream, Some((rank(r as u32), 2 + wave)), reads),
                 Ok(())
             );
         }
-        assert_eq!(ledger.stats().live_uses, blocks * ranks);
+        assert_eq!(ledger.live_counts().2, blocks * ranks);
         for r in 0..ranks {
             let stream = 0x100 + r;
             let pt = ((wave as usize + 1) * ranks + r + 1) as u64;
-            assert_eq!(ledger.record(stream, pt), Ok(()));
-            assert_eq!(ledger.observe(pt), Ok(()));
+            assert_eq!(ledger.record(&ranges, stream, pt), Ok(()));
+            assert_eq!(ledger.observe(&ranges, pt), Ok(()));
         }
-        assert_eq!(ledger.stats().live_uses, 0);
+        assert_eq!(ledger.live_counts().2, 0);
     }
 }
 
@@ -646,24 +762,23 @@ fn batched_reads_of_registered_pages_compact_once_observed() {
 #[test]
 fn a_reporting_ledger_counts_and_keeps_a_refusal_an_enforcing_one_fails() {
     let va = Range::Address(0x6000_0000);
-    let unmap_leased = |ledger: &mut DeviceLedger| {
-        assert_eq!(ledger.map(va), Ok(()));
-        assert_eq!(ledger.grant(1, va), Ok(()));
-        assert_eq!(ledger.release(va), Ok(()));
-        let refused = ledger.unmap(va, false);
+    let unmap_leased = |ledger: &mut DeviceLedger, ranges: &mut RangeRegistry| {
+        assert_eq!(ledger.map(ranges, va), Ok(()));
+        assert_eq!(ledger.grant(ranges, 1, va), Ok(()));
+        assert_eq!(ledger.release(ranges, va), Ok(()));
+        let refused = ledger.unmap(ranges, va, false);
         ledger.verdict(refused)
     };
 
     let mut reporting = DeviceLedger::with_mode(Mode::Report);
-    assert_eq!(unmap_leased(&mut reporting), Ok(()));
-    assert_eq!(reporting.stats().refusals, 1);
+    let mut reporting_ranges = RangeRegistry::new();
+    assert_eq!(unmap_leased(&mut reporting, &mut reporting_ranges), Ok(()));
+    assert_eq!(reporting.refusals(), 1);
     assert_eq!(
         reporting.kept(),
         [Refused {
-            refusal: Refusal {
-                op: "unmap",
-                rule: Rule::Leased,
-            },
+            operation: "unmap",
+            rule: "Leased".to_owned(),
             input: "unmap range=addr:0x60000000".to_owned(),
         }]
     );
@@ -675,32 +790,424 @@ fn a_reporting_ledger_counts_and_keeps_a_refusal_an_enforcing_one_fails() {
     assert_eq!(reporting.take_pending_refusal(), None);
 
     let mut enforcing = DeviceLedger::with_mode(Mode::Enforce);
+    let mut enforcing_ranges = RangeRegistry::new();
     assert_eq!(
-        unmap_leased(&mut enforcing),
+        unmap_leased(&mut enforcing, &mut enforcing_ranges),
         Err(Refusal {
             op: "unmap",
             rule: Rule::Leased,
         })
     );
-    assert_eq!(enforcing.stats().refusals, 1);
+    assert_eq!(enforcing.refusals(), 1);
 }
 
 /// Past its first [`KEPT`] refusals a ledger counts each refusal without keeping it.
 #[test]
 fn a_ledger_keeps_its_first_refusals_and_counts_the_rest() {
     let mut ledger = DeviceLedger::with_mode(Mode::Report);
+    let mut ranges = RangeRegistry::new();
     let va = Range::Address(0x7000_0000);
-    assert_eq!(ledger.map(va), Ok(()));
+    assert_eq!(ledger.map(&mut ranges, va), Ok(()));
 
     // Every map of a mapped range is refused by the address rule.
     let refused = KEPT + 3;
     for _ in 0..refused {
-        let result = ledger.map(va);
+        let result = ledger.map(&mut ranges, va);
         assert_eq!(ledger.verdict(result), Ok(()));
     }
-    assert_eq!(ledger.stats().refusals, refused);
+    assert_eq!(ledger.refusals(), refused as u64);
     assert_eq!(ledger.kept().len(), KEPT);
-    assert!(ledger.kept().iter().all(
-        |kept| kept.refusal.rule == Rule::Address && kept.input == "map range=addr:0x70000000"
-    ));
+    assert!(ledger.kept().iter().all(|kept| {
+        kept.operation == "map"
+            && kept.rule == "Address"
+            && kept.input == "map range=addr:0x70000000"
+    }));
+}
+
+#[test]
+fn read_only_region_refuses_sub_slice_write_allows_read_and_permits_write_after_writable_remap() {
+    let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
+    let s0 = 0x10;
+    let base = 0x8000_0000u64;
+    let sub = Range::Address(base + 0x1000);
+
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(base),
+            0x10_0000,
+            RegionAccess::ReadOnly
+        ),
+        Ok(())
+    );
+    assert_eq!(ledger.grant(&mut ranges, 1, sub), Ok(()));
+
+    // Reading a read-only sub-slice succeeds without any prior write on that alias.
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub, (false, false), false, 1),
+            false
+        ),
+        Ok(())
+    );
+    // Writing a read-only sub-slice is refused with `Rule::ReadOnly`.
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub, (true, true), false, 1),
+            false
+        ),
+        Err(Refusal {
+            op: "issue",
+            rule: Rule::ReadOnly,
+        })
+    );
+
+    // Observe the read, return the sub-slice lease, unmap the region, and remap it writable.
+    assert_eq!(ledger.record(&ranges, s0, 1), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 1), Ok(()));
+    assert_eq!(ledger.return_lease(&ranges, 1), Ok(()));
+    assert_eq!(ledger.release(&mut ranges, Range::Address(base)), Ok(()));
+    assert_eq!(
+        ledger.unmap(&mut ranges, Range::Address(base), false),
+        Ok(())
+    );
+
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(base),
+            0x10_0000,
+            RegionAccess::ReadWrite
+        ),
+        Ok(())
+    );
+    assert_eq!(ledger.grant(&mut ranges, 2, sub), Ok(()));
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub, (true, true), false, 2),
+            false
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn guard_region_refuses_read_write_grant_and_map_until_released() {
+    let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
+    let s0 = 0x10;
+    let base = 0x9000_0000u64;
+    let bytes = 0x20_0000u64;
+    let sub = Range::Address(base + 0x1000);
+
+    assert_eq!(ledger.declare_guard(&mut ranges, base, bytes), Ok(()));
+
+    // Any access, lease grant, or mapping into the guard region is refused with `Rule::Guard`.
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(Range::Address(base), (false, false), false, 0),
+            false
+        ),
+        Err(Refusal {
+            op: "issue",
+            rule: Rule::Guard,
+        })
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub, (true, true), false, 0),
+            false
+        ),
+        Err(Refusal {
+            op: "issue",
+            rule: Rule::Guard,
+        })
+    );
+    assert_eq!(
+        ledger.grant(&mut ranges, 1, sub),
+        Err(Refusal {
+            op: "map",
+            rule: Rule::Guard,
+        })
+    );
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(base),
+            bytes,
+            RegionAccess::ReadWrite
+        ),
+        Err(Refusal {
+            op: "map",
+            rule: Rule::Guard,
+        })
+    );
+    assert_eq!(
+        ledger.map_with(&mut ranges, sub, 0x1000, RegionAccess::ReadWrite),
+        Err(Refusal {
+            op: "map",
+            rule: Rule::Guard,
+        })
+    );
+
+    // Releasing the guard region frees the virtual address range for a normal writable mapping.
+    assert_eq!(
+        ledger.on_region_unmap(&mut ranges, base, bytes, RegionAccess::Guard),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(base),
+            bytes,
+            RegionAccess::ReadWrite
+        ),
+        Ok(())
+    );
+    assert_eq!(ledger.grant(&mut ranges, 2, sub), Ok(()));
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub, (true, true), false, 2),
+            false
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn in_place_rebind_switches_read_write_and_read_only_while_preserving_live_leases() {
+    let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
+    let s0 = 0x10;
+    let base = 0xa000_0000u64;
+    let bytes = 0x10_0000u64;
+    let base_range = Range::Address(base);
+    let sub_range = Range::Address(base + 0x2000);
+
+    // An untouched region rebound to ReadOnly emits zero model inputs while updating its span.
+    let untouched = 0xa800_0000u64;
+    assert_eq!(
+        ledger.on_region_rebind(&mut ranges, untouched, 0x10_0000, RegionAccess::ReadOnly),
+        Ok(())
+    );
+    assert_eq!(ledger.inputs(), 0);
+    assert_eq!(ledger.map(&mut ranges, Range::Address(untouched)), Ok(()));
+    assert_eq!(
+        ledger.grant(&mut ranges, 99, Range::Address(untouched)),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(Range::Address(untouched), (true, true), false, 99),
+            false
+        ),
+        Err(Refusal {
+            op: "issue",
+            rule: Rule::ReadOnly,
+        })
+    );
+
+    // Map `base` writable, grant leases on base and sub-slice, and write to both.
+    assert_eq!(
+        ledger.map_with(&mut ranges, base_range, bytes, RegionAccess::ReadWrite),
+        Ok(())
+    );
+    assert_eq!(ledger.grant(&mut ranges, 1, base_range), Ok(()));
+    assert_eq!(ledger.grant(&mut ranges, 2, sub_range), Ok(()));
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(base_range, (true, true), false, 1),
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub_range, (true, true), false, 2),
+            false
+        ),
+        Ok(())
+    );
+
+    // Switching protection while a use is unobserved refuses `Rule::Unended`.
+    assert_eq!(
+        ledger.remap_with(&mut ranges, base_range, bytes, RegionAccess::ReadOnly),
+        Err(Refusal {
+            op: "remap",
+            rule: Rule::Unended,
+        })
+    );
+
+    // Once quiet, rebinding to ReadOnly succeeds while keeping leases 1 and 2 live.
+    assert_eq!(ledger.record(&ranges, s0, 1), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 1), Ok(()));
+    assert_eq!(
+        ledger.remap_with(&mut ranges, base_range, bytes, RegionAccess::ReadOnly),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(base_range, (true, true), false, 1),
+            false
+        ),
+        Err(Refusal {
+            op: "issue",
+            rule: Rule::ReadOnly,
+        })
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub_range, (true, true), false, 2),
+            false
+        ),
+        Err(Refusal {
+            op: "issue",
+            rule: Rule::ReadOnly,
+        })
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(base_range, (false, false), false, 1),
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub_range, (false, false), false, 2),
+            false
+        ),
+        Ok(())
+    );
+
+    // Observe reads, then rebind back to ReadWrite: writes through the same leases succeed again.
+    assert_eq!(ledger.record(&ranges, s0, 2), Ok(()));
+    assert_eq!(ledger.observe(&ranges, 2), Ok(()));
+    assert_eq!(
+        ledger.remap_with(&mut ranges, base_range, bytes, RegionAccess::ReadWrite),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(base_range, (true, true), false, 1),
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(sub_range, (true, true), false, 2),
+            false
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn logical_pages_remain_writable_inside_read_only_arena_base() {
+    let mut ledger = DeviceLedger::new();
+    let mut ranges = RangeRegistry::new();
+    let s0 = 0x10;
+    let arena_base = 0xb000_0000u64;
+    let page = Range::Page {
+        base: arena_base,
+        arena: 0,
+        offset: 4096,
+    };
+    let direct_sub = Range::Address(arena_base + 4096);
+
+    assert_eq!(
+        ledger.map_with(
+            &mut ranges,
+            Range::Address(arena_base),
+            0x10_0000,
+            RegionAccess::ReadOnly
+        ),
+        Ok(())
+    );
+
+    // Logical KV/state pages remain writable even when the arena VA is ReadOnly.
+    assert_eq!(ledger.place(&mut ranges, page), Ok(()));
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(page, (true, true), false, 0),
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(page, (false, false), false, 0),
+            false
+        ),
+        Ok(())
+    );
+
+    // Direct addressing into the same ReadOnly VA still refuses writes.
+    assert_eq!(ledger.grant(&mut ranges, 1, direct_sub), Ok(()));
+    assert_eq!(
+        ledger.issue(
+            &mut ranges,
+            s0,
+            None,
+            op(direct_sub, (true, true), false, 1),
+            false
+        ),
+        Err(Refusal {
+            op: "issue",
+            rule: Rule::ReadOnly,
+        })
+    );
 }
