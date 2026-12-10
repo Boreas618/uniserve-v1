@@ -203,8 +203,8 @@ __global__ __launch_bounds__(256, 2) void projection_four_kernel(const bf16* x, 
 /// all-reduce for all multi-row steps (`4 < rows <= 256`).
 ///
 /// Each 128-thread CTA owns a `BM x BN` output tile (`BM = 64` for `rows <= 128`, `BM = 128` with
-/// `BN = 64` for `129..=256`, keeping `grid <= 80` CTAs so 1 CTA/SM cooperative execution always
-/// fits on GB200), preloads immutable `o_proj` weight TMA stages before
+/// `BN = 64` for `129..=256`, keeping `grid <= 80` CTAs for single-wave 1 CTA/SM cooperative
+/// execution), preloads immutable `o_proj` weight TMA stages before
 /// `cudaGridDependencySynchronize()`, computes the exact BF16 product via `SM100_MMA_F16BF16_SS`,
 /// and immediately broadcasts + reduces via Lamport NVSwitch multicast without materializing the
 /// intermediate `[rows, 2560]` matrix or breaking PDL with a cuBLASLt launch.

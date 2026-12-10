@@ -5,7 +5,7 @@ use hlse::kernel::{Kernel, Op, listed};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
-use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, is_sm10x, launch, warps};
 
 /// The rotation a layer's programs turn its rows by.
 #[derive(Clone, Copy)]
@@ -197,7 +197,7 @@ impl Kernel<RopeHeads> for RopeHeadsKernel {
         }
 
         let rope_dim = 2 * a.rotation.freq.len();
-        if is_sm100()?
+        if is_sm10x()?
             && !a.quantize
             && rope_dim == 64
             && dim >= rope_dim
@@ -306,7 +306,7 @@ impl Kernel<RopeHeadsIndex> for RopeHeadsIndexKernel {
         if tokens == 0 {
             return Ok(());
         }
-        if is_sm100()?
+        if is_sm10x()?
             && heads == 32
             && dim == 128
             && a.rotation.freq.len() == 32
@@ -448,7 +448,7 @@ impl Kernel<SplitQKvNorm> for SplitQKvNormKernel {
                 )));
             }
         }
-        if is_sm100()?
+        if is_sm10x()?
             && q_dim == 1280
             && kv_dim == 512
             && a.rotation.freq.len() == 32

@@ -15,7 +15,7 @@ use layers::prelude::*;
 use crate::kernels::{
     BlockLinear, BlockLinearArgs, BlockLinearPublish, BlockLinearPublishArgs, BlockLinearQuant,
     BlockLinearQuantArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
-    Quantize, QuantizeArgs, is_sm100, lamport_publish_fits,
+    Quantize, QuantizeArgs, is_sm10x, lamport_publish_fits,
 };
 
 /// Quantizes `x` `[rows, width]` BF16 to E4M3 codes `[rows, width]` and E8M0 exponent scales
@@ -42,7 +42,7 @@ pub fn quantize_swizzled(x: &Tensor) -> Result<(Tensor, Tensor)> {
     let use_swz = rows > 16
         && width.is_multiple_of(32)
         && x.dtype() == DType::Bf16
-        && hlse::compute::properties().is_ok_and(|p| p.capability >= (10, 0));
+        && is_sm10x().unwrap_or(false);
     let mut scales = if use_swz {
         Tensor::temporary(
             &[rows.next_multiple_of(128) * (width / 32).next_multiple_of(4)],
@@ -162,9 +162,8 @@ impl BlockScaled {
             // When `rows > 16`, downstream `wo_b` dispatches to cuBLASLt `Mxfp8Gemm`; emit 1D
             // 128x4 pre-swizzled `VEC32_UE8M0` scales directly on sm_100+ to eliminate 43
             // `swizzle_a_scale` launches per step while preserving 2D scales for `rows <= 16`.
-            let swizzle_scales = rows > 16
-                && self.features().is_multiple_of(32)
-                && hlse::compute::properties().is_ok_and(|p| p.capability >= (10, 0));
+            let swizzle_scales =
+                rows > 16 && self.features().is_multiple_of(32) && is_sm10x().unwrap_or(false);
             let mut out_scales = if swizzle_scales {
                 Tensor::temporary(
                     &[rows.next_multiple_of(128) * (self.features() / 32).next_multiple_of(4)],
@@ -210,10 +209,11 @@ impl BlockScaled {
     }
 
     /// Local E4M3 `codes · weightᵀ` over 1 group for `wo_b` (`width == 5120, depth == 2048`),
-    /// fusing NVSwitch Lamport `multimem.st` publish directly into the epilogue across BS=1..16
-    /// (`rows <= 16` WarpSplitK `op=6` with 2D scales; `17 <= rows <= 76` `tcgen05` `op=8` or
-    /// split-K `op=9+10` with 1D swizzled scales) on Blackwell `sm_100+` (`returns (out, true)`),
-    /// or falling back to standard local linear (`returns (out, false)`).
+    /// fusing NVSwitch Lamport `multimem.st` publish directly into the epilogue whenever the step
+    /// fits the Lamport ring lane and the device's multiprocessor 1-shot cluster capacity
+    /// (`rows <= 16` WarpSplitK `op=6` with 2D scales; `rows > 16` `tcgen05` `op=8` or split-K
+    /// `op=9+10` with 1D swizzled scales) on Blackwell SM10x (`returns (out, true)`), or falling
+    /// back to standard local linear (`returns (out, false)`).
     pub fn local_quantized_publish(
         &self,
         axis: Axis,
@@ -227,18 +227,17 @@ impl BlockScaled {
         };
         let rows = codes.len();
         let depth = codes.width();
-        let scale_layout_ok = (rows <= 16 && a_scale.shape().len() == 2)
-            || ((17..=76).contains(&rows) && a_scale.shape().len() == 1);
+        let scale_layout_ok =
+            (rows <= 16 && a_scale.shape().len() == 2) || (rows > 16 && a_scale.shape().len() == 1);
         if self.reduces
             && rows > 0
-            && rows <= 76
             && self.features() == 5120
             && depth == 2048
             && scale_layout_ok
             && codes.dtype() == DType::Fp8
             && a_scale.dtype() == DType::E8m0
             && scale.len() == self.features() / 32
-            && is_sm100()?
+            && is_sm10x()?
             && lamport_publish_fits(axis, rows)?
         {
             let mut out = Tensor::temporary(&[rows, self.features()], DType::Bf16);
@@ -364,18 +363,17 @@ impl BlockScaled {
         // cluster split-K=4 `BM=32/64/128` across BS=16..64 with 0 partials and full PDL),
         // keeping `rows <= 64` for narrow deep shapes (`indexer.wk`) and reserving 2SM cuBLASLt
         // `Mxfp8Gemm` for prefill.
-        let max_block_linear_rows =
-            if hlse::compute::properties().is_ok_and(|p| p.capability >= (10, 0)) {
-                let shallow = depth <= 2048;
-                let wide_deep = self.features() >= 1024 && depth.is_multiple_of(512);
-                if shallow || wide_deep {
-                    256usize
-                } else {
-                    64usize
-                }
+        let max_block_linear_rows = if is_sm10x().unwrap_or(false) {
+            let shallow = depth <= 2048;
+            let wide_deep = self.features() >= 1024 && depth.is_multiple_of(512);
+            if shallow || wide_deep {
+                256usize
             } else {
-                16usize
-            };
+                64usize
+            }
+        } else {
+            16usize
+        };
         if !codes.is_empty()
             && groups == 1
             && depth.is_multiple_of(32)

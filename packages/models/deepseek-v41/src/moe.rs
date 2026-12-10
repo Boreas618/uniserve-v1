@@ -28,12 +28,13 @@ pub use crate::hyper::RoutedSum;
 use crate::kernels::{
     Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
     ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, Route, RouteArgs,
-    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, SharedDownCombine,
-    SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine, SharedOverlapCombineArgs,
-    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, routed_record_len,
-    router_is_overlapped, router_records, router_route_align_is_overlapped, router_scratch,
-    shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
-    start_shared_expert, supports_routed_experts, supports_sm100_moe,
+    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, SHARED_OVERLAP_MAX_TOKENS,
+    SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine,
+    SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant,
+    SwigluQuantArgs, device_sms, routed_record_len, router_is_overlapped, router_records,
+    router_route_align_is_overlapped, router_scratch, shared_down_is_overlapped,
+    shared_is_overlapped, start_router, start_shared_down, start_shared_expert,
+    supports_down_accum, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::BlockScaled;
 
@@ -460,21 +461,18 @@ impl Experts {
             None => false,
         };
 
-        // At high BS (`tokens > 64`, `tile == 16`, TP4 `intermediate == 576`), skip BF16
-        // `products`: the shared expert's FP32 `accum_f32` and the routed experts' FP32 rows
-        // ([`Self::down_onto_shared`]) are summed in route order by their consumer. When
-        // `overlap_shared_down` is active (`129 <= tokens <= 256`), `SharedUpSwigluQuant` writes
-        // linear 2D `[tokens, inter / 32]` UE8M0 scales and `SharedDown -> accum_f32` runs
-        // concurrently with `ExpertUp`, started beside the forward (`start_shared_down`);
+        // When the shared expert is not started whole beside the forward (`!overlap_shared`) and
+        // `ExpertDownAccum` serves this expert layout, skip BF16 `products`: the shared expert's
+        // FP32 `accum_f32` and the routed experts' FP32 rows ([`Self::down_onto_shared`]) are
+        // summed in route order by their consumer. When `overlap_shared_down` is active,
+        // `SharedUpSwigluQuant` writes linear 2D `[tokens, inter / 32]` UE8M0 scales and
+        // `SharedDown -> accum_f32` runs concurrently with `ExpertUp` (`start_shared_down`);
         // otherwise `sh_scales` is pre-swizzled into 1D `128x4 VEC32_UE8M0` for cuBLASLt
         // `Mxfp8Gemm`.
         let use_down_accum = !overlap_shared
-            && tokens > 64
-            && grouping.tile == 16
-            && intermediate == 576
             && x.dtype() == DType::Bf16
             && shared_fused.is_some()
-            && supports_sm100_moe(held, hidden, intermediate, grouping.tile);
+            && supports_down_accum(held, hidden, intermediate, top, grouping.tile);
         let overlap_shared_down = use_down_accum
             && (overlap_router || overlap_route_align)
             && match shared_fused {
@@ -703,7 +701,7 @@ impl Experts {
             drop(logits);
             up_work_ctr = Some(counters);
             shared_ready = Some((sh_codes, sh_scales));
-            if tokens <= 128
+            if tokens <= SHARED_OVERLAP_MAX_TOKENS
                 && let Some(wait_spread) = before_combine.take()
             {
                 wait_spread()?;
@@ -857,14 +855,12 @@ impl Experts {
                 return Err(Error::new("a started shared expert holds no buffers"));
             };
             drop((sh_codes, sh_scales));
-            // `shared_out` is already unrounded FP32 `[tokens, hidden]` hot in L2: the routed
-            // experts' FP32 rows are summed onto it in route order ([`Self::down_onto_shared`]),
-            // eliminating `[tokens * top, hidden]` BF16 `products`, `SharedOverlapCombine`, and
-            // both intermediate BF16 roundings across BS=1..16 (`tokens <= 64`).
-            if grouping.tile == 16
-                && intermediate == 576
-                && x.dtype() == DType::Bf16
-                && supports_sm100_moe(held, hidden, intermediate, grouping.tile)
+            // `shared_out` is already unrounded FP32 `[tokens, hidden]` hot in L2: when
+            // `ExpertDownAccum` serves this expert layout, sum the routed experts' FP32 rows onto
+            // it in route order ([`Self::down_onto_shared`]), eliminating `[tokens * top, hidden]`
+            // BF16 `products`, `SharedOverlapCombine`, and both intermediate BF16 roundings.
+            if x.dtype() == DType::Bf16
+                && supports_down_accum(held, hidden, intermediate, top, grouping.tile)
             {
                 if let Some(wait_spread) = before_combine.take() {
                     wait_spread()?;
@@ -874,7 +870,10 @@ impl Experts {
                 return Ok(out);
             }
             shared_out_ready = Some(shared_out);
-            if tokens <= 32
+            // When `ExpertDown` fits inside one wave of the device's multiprocessors, join the
+            // auxiliary spread now so `ExpertDown -> SharedOverlapCombine` stays back-to-back.
+            let down_ctas = grouping.tiles.saturating_mul(hidden.div_ceil(128));
+            if down_ctas <= device_sms()?
                 && let Some(wait_spread) = before_combine.take()
             {
                 wait_spread()?;

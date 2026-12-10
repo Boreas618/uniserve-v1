@@ -3807,7 +3807,7 @@ cudaError_t dispatch_hc_mode(
     }
   }
 
-  if (call->rows_or_count <= 14LL && call->rows_or_count <= kLlMaxRows &&
+  if (call->rows_or_count <= kLlMaxRows &&
       call->rows_or_count * 10LL <= static_cast<int64_t>(sms) &&
       call->rows_or_count * 10LL <= static_cast<int64_t>(kArrivalStride)) {
     if constexpr (DoNorm) {
@@ -3838,7 +3838,7 @@ cudaError_t dispatch_hc_mode(
       }
     }
   }
-  if (call->rows_or_count <= 30LL && call->rows_or_count <= kLlMaxRows &&
+  if (call->rows_or_count <= kLlMaxRows &&
       call->rows_or_count * 5LL <= static_cast<int64_t>(sms) &&
       call->rows_or_count * 5LL <= static_cast<int64_t>(kArrivalStride)) {
     if constexpr (DoNorm) {
@@ -3885,7 +3885,7 @@ cudaError_t dispatch_hc_mode(
           f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
     }
   }
-  if (call->rows_or_count <= 38LL && call->rows_or_count <= kLlMaxRows &&
+  if (call->rows_or_count <= kLlMaxRows &&
       call->rows_or_count * 4LL <= static_cast<int64_t>(sms) &&
       call->rows_or_count * 4LL <= static_cast<int64_t>(kArrivalStride)) {
     if constexpr (DoNorm) {
@@ -3933,7 +3933,7 @@ cudaError_t dispatch_hc_mode(
     }
   }
 
-  if (call->rows_or_count <= 76LL && call->rows_or_count <= kLlMaxRows &&
+  if (call->rows_or_count <= kLlMaxRows &&
       call->rows_or_count * 2LL <= static_cast<int64_t>(sms) &&
       call->rows_or_count * 2LL <= static_cast<int64_t>(kArrivalStride)) {
     if constexpr (DoNorm) {
@@ -3986,12 +3986,13 @@ cudaError_t dispatch_hc_mode(
 
   // 2a) Single-kernel 1-wave fused 256-bit Peer-Unicast BT 2-Shot (`NRanks <= 4`, `rows <= 2 * sms`,
   //     co-resident at 2 CTAs/SM <= 96 regs):
-  //       - Plain BF16/F32 (`!HasRoutes`): `rows = 77..min(kBtMaxRows, 2*sms)` (BS=32 draft 96 /
-  //         verify 128, BS=64 draft 192 / verify 256).
-  //       - MoE routed (`HasRoutes`): `rows = 201..min(kBtMaxRows, 2*sms)` (BS=64 verify 256;
-  //         at `rows = 96..192` the pipelined 6-route 2-kernel BT / 1-shot LL stays faster).
+  //       - Plain BF16/F32 (`!HasRoutes`): runs across all rows up to `min(kBtMaxRows, 2 * sms)`.
+  //       - MoE routed (`HasRoutes`): enabled once rows fill past 4/3 of one SM wave
+  //         (`rows * 3 > 4 * sms`) so the 2-CTA/SM fused launch has low wave tail; below that, the
+  //         pipelined 2-kernel BT / 1-shot LL stays in a single wave.
   if constexpr (NRanks <= 4 && DoNorm) {
-    const bool use_bt_fused = HasRoutes ? (call->rows_or_count > 200LL) : true;
+    const bool use_bt_fused =
+        HasRoutes ? (call->rows_or_count * 3LL > static_cast<int64_t>(sms) * 4LL) : true;
     if (use_bt_fused && call->peers != nullptr && call->rows_or_count <= kBtMaxRows &&
         call->rows_or_count <= static_cast<int64_t>(2 * sms)) {
       constexpr auto fn = &dsv41_bt_fused_320<NRanks, WriteHOut, DoQuant, HasRoutes>;
@@ -4031,7 +4032,7 @@ cudaError_t dispatch_hc_mode(
       owned_rows_i64 <= static_cast<int64_t>(sms)) {
     cudaError_t st = cudaSuccess;
     const unsigned owned_rows = static_cast<unsigned>(owned_rows_i64);
-    if (owned_rows_i64 <= 30LL && owned_rows_i64 * 5LL <= static_cast<int64_t>(sms)) {
+    if (owned_rows_i64 * 5LL <= static_cast<int64_t>(sms)) {
       constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 128, HasRoutes>;
       ensure_kernel_attrs<fn_pub>(false);
       st = (U == Use::kPlan) ? cudaSuccess : launch_pdl(
@@ -4041,7 +4042,7 @@ cudaError_t dispatch_hc_mode(
           stream,
           f, routes, top, call->peers, uc_base, mc_base, lstate, call->region_bytes,
           call->rank, call->rows_or_count, flags);
-    } else if (owned_rows_i64 <= 37LL && owned_rows_i64 * 4LL <= static_cast<int64_t>(sms)) {
+    } else if (owned_rows_i64 * 4LL <= static_cast<int64_t>(sms)) {
       constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 160, HasRoutes>;
       ensure_kernel_attrs<fn_pub>(false);
       st = (U == Use::kPlan) ? cudaSuccess : launch_pdl(

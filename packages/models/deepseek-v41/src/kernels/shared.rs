@@ -8,7 +8,16 @@ use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Result, register};
 
-use super::is_sm100;
+use super::{SHARED_OVERLAP_TCGEN05_BM, is_sm10x};
+
+/// Maximum tokens served by the full auxiliary shared-expert path (`phase = 0`: `SharedUp` +
+/// `SharedDown`): up to two `kTcgen05BM` M-tiles so the auxiliary `<= 20`-CTA launch completes
+/// inside `ExpertUp`.
+pub(crate) const SHARED_OVERLAP_MAX_TOKENS: usize = 2 * SHARED_OVERLAP_TCGEN05_BM;
+
+/// Maximum tokens served by the `SharedDown`-only auxiliary path (`phase = 3`): up to four
+/// `kTcgen05BM` M-tiles (`(SHARED_OVERLAP_MAX_TOKENS + 1)..=SHARED_DOWN_OVERLAP_MAX_TOKENS`).
+const SHARED_DOWN_OVERLAP_MAX_TOKENS: usize = 4 * SHARED_OVERLAP_TCGEN05_BM;
 
 /// Native Blackwell `sm_100a` non-TMEM PDL shared-expert overlap module.
 const SHARED_OVERLAP_SM100: Source = Source::Cuda {
@@ -137,10 +146,10 @@ pub(crate) fn shared_is_overlapped(
     let (x_codes, x_scales) = x;
     let (up_weight, up_scale) = up;
     let (down_weight, down_scale) = down;
-    if tokens == 0 || tokens > 128 {
+    if tokens == 0 || tokens > SHARED_OVERLAP_MAX_TOKENS {
         return Ok(false);
     }
-    Ok(is_sm100()?
+    Ok(is_sm10x()?
         && hidden > 0
         && hidden.is_multiple_of(128)
         && inter >= 64
@@ -177,10 +186,10 @@ pub(crate) fn shared_down_is_overlapped(
     down_weight: &Tensor,
     down_scale: &Tensor,
 ) -> Result<bool> {
-    if !(129..=256).contains(&tokens) {
+    if tokens <= SHARED_OVERLAP_MAX_TOKENS || tokens > SHARED_DOWN_OVERLAP_MAX_TOKENS {
         return Ok(false);
     }
-    Ok(is_sm100()?
+    Ok(is_sm10x()?
         && hidden > 0
         && hidden.is_multiple_of(128)
         && inter >= 64

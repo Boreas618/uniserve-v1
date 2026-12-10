@@ -141,26 +141,28 @@ pub(super) struct RequestVariables<'a> {
 impl RequestVariables<'_> {
     /// The names of the variables, as the template sees them: each field's serialized name.
     ///
-    /// They are read from a value in which every variable is present, so a field added to this
-    /// type is a reserved name without a list to extend.
-    #[expect(
-        clippy::expect_used,
-        reason = "a struct of slices and booleans serializes as a JSON object"
-    )]
-    pub(super) fn names() -> Vec<String> {
-        let every = RequestVariables {
-            messages: &[],
-            add_generation_prompt: false,
-            continue_final_message: false,
-            tools: Some(&[]),
-            documents: Some(&[]),
-        };
-        let variables: serde_json::Map<String, serde_json::Value> = serde_json::to_value(every)
-            .and_then(serde_json::from_value)
-            .expect("the request variables serialize as an object");
-        variables.into_iter().map(|(name, _)| name).collect()
-    }
+    /// A compile-time exhaustive destructuring of [`RequestVariables`] below ensures any field
+    /// added to the struct forces this table to be updated.
+    pub(super) const NAMES: &[&str] = &[
+        "messages",
+        "add_generation_prompt",
+        "continue_final_message",
+        "tools",
+        "documents",
+    ];
 }
+
+// Compile-time guard: fails to compile if a field is added to `RequestVariables` without updating
+// `RequestVariables::NAMES`.
+const _: fn(&RequestVariables<'_>) = |vars| {
+    let RequestVariables {
+        messages: _,
+        add_generation_prompt: _,
+        continue_final_message: _,
+        tools: _,
+        documents: _,
+    } = vars;
+};
 
 /// One compiled chat template with its Jinja environment and resolved content format.
 pub(super) struct CompiledChatTemplate {
@@ -272,5 +274,20 @@ mod tests {
             render("{% if bos_token is defined %}{{ bos_token }}{% endif %}hello"),
             "hello"
         );
+    }
+
+    #[test]
+    fn request_variable_names_match_serialized_fields() {
+        let every = RequestVariables {
+            messages: &[],
+            add_generation_prompt: false,
+            continue_final_message: false,
+            tools: Some(&[]),
+            documents: Some(&[]),
+        };
+        let serialized: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::to_value(every).unwrap()).unwrap();
+        let expected: Vec<&str> = serialized.keys().map(String::as_str).collect();
+        assert_eq!(RequestVariables::NAMES, expected.as_slice());
     }
 }

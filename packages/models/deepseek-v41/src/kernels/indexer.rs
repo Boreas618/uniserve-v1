@@ -16,7 +16,7 @@ pub use reindex::*;
 use sources::{INDEX_SCORE_SM100, RADIX_TOPK_CUDA};
 
 use super::kv::{Place, SourceRows, page_stride};
-use super::{Param, device_sms, is_sm100, launch, warps};
+use super::{Param, device_sms, is_sm10x, launch, warps};
 
 /// The arguments of [`IndexScoreFull`].
 pub struct IndexScoreFullArgs<'a> {
@@ -232,7 +232,7 @@ impl Kernel<IndexScoreFull> for IndexScoreFullKernel {
         let page_size = a.src_plane.shape()[1];
         let wave = 2 * device_sms()?;
 
-        if is_sm100()?
+        if is_sm10x()?
             && heads == 32
             && index == 128
             && page_size == 64

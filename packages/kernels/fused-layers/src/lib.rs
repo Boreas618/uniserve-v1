@@ -75,7 +75,7 @@ mod tests {
 
     use super::*;
 
-    struct CapDevice(u32, u32);
+    struct CapDevice(u32, u32, u32);
 
     impl Dispatcher for CapDevice {
         fn call(
@@ -93,7 +93,7 @@ mod tests {
             ) {
                 ("Device", Some("properties")) => output(&Properties {
                     capability: (self.0, self.1),
-                    multiprocessors: 148,
+                    multiprocessors: self.2,
                 }),
                 other => Err(Error::new(format!("unexpected call {other:?}"))),
             }
@@ -109,10 +109,19 @@ mod tests {
 
     #[test]
     fn require_sm10x_accepts_sm10x_steppings_and_rejects_other_majors() -> Result<()> {
-        for (major, minor, expected_ok) in [(10, 0, true), (10, 3, true), (9, 0, false)] {
-            let (_, res) =
-                test_objects::scope(Box::new(CapDevice(major, minor)), || require_sm10x("test"));
+        for (major, minor, sms, expected_ok) in [
+            (10, 0, 128, true),
+            (10, 3, 160, true),
+            (9, 0, 132, false),
+            (11, 0, 192, false),
+        ] {
+            let (_, res) = test_objects::scope(Box::new(CapDevice(major, minor, sms)), || {
+                require_sm10x("test")
+            });
             assert_eq!(res.is_ok(), expected_ok);
+            if let Ok(props) = res {
+                assert_eq!(props.multiprocessors, sms);
+            }
         }
         Ok(())
     }

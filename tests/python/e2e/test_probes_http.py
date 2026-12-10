@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -401,8 +400,23 @@ def test_a_probe_is_a_package_attached_and_detached_by_an_update(
             )
             admin.revision(detached)
             traffic.served(traffic.completed + len(PROMPTS))
-            before = kernel_counts(metrics(server))
-            time.sleep(3)
+            before = admin.settled(
+                server,
+                lambda: kernel_counts(metrics(server)),
+                "detached kernel counts",
+            )
+            before_tokens = (
+                total(metrics(server), "iteration_tokens_total") or 0
+            )
+            traffic.served(traffic.completed + len(PROMPTS))
+            server.wait_until(
+                lambda: (
+                    (total(metrics(server), "iteration_tokens_total") or 0)
+                    > before_tokens
+                ),
+                30.0,
+                "step metrics did not advance after detaching latency",
+            )
             after = kernel_counts(metrics(server))
             assert after == before, (before, after)
             record_property("detach_output", detached.output)

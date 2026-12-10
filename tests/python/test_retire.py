@@ -7,7 +7,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -20,7 +19,7 @@ pytestmark = pytest.mark.unit
 # holder), ignores SIGTERM as a daemon stuck in its shutdown does, starts a
 # child that inherits its environment as an engine does, and waits.
 DAEMON = """
-import ctypes, fcntl, os, signal, subprocess, sys, time
+import ctypes, fcntl, os, signal, subprocess, sys
 
 class Flock(ctypes.Structure):
     _fields_ = [("l_type", ctypes.c_short), ("l_whence", ctypes.c_short),
@@ -34,9 +33,16 @@ lock = Flock(fcntl.F_WRLCK, 0, slot * 256, 256, 0)
 fcntl.fcntl(fd, fcntl.F_OFD_SETLK, bytes(lock))
 name = f"deployment case of user 0, daemon process {os.getpid()}".encode()
 os.pwrite(fd, name.ljust(256, b"\\0"), slot * 256)
-subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+child_code = "import sys; print('ready', flush=True); sys.stdin.read()"
+child = subprocess.Popen(
+    [sys.executable, "-c", child_code],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    text=True,
+)
+assert child.stdout is not None and child.stdout.readline() == "ready\\n"
 print("claimed", flush=True)
-time.sleep(600)
+sys.stdin.read()
 """
 
 
@@ -53,6 +59,7 @@ def start_daemon(
     daemon = subprocess.Popen(
         [sys.executable, "-c", DAEMON, str(claims), str(slot)],
         env=environment,
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -77,10 +84,9 @@ def test_every_process_under_the_runtime_ends_and_its_claims_are_released(
 ) -> None:
     runtime = str(tmp_path / "runtime")
     daemon = start_daemon(claims, 2, runtime)
-    # The daemon's child (the engine's stand-in) is under the runtime too.
-    deadline = time.monotonic() + 10
-    while len(retire.processes(runtime)) < 2 and time.monotonic() < deadline:
-        time.sleep(0.05)
+    # The daemon synchronized on its child before signaling readiness, so both
+    # processes are already visible under the runtime directory.
+    assert len(retire.processes(runtime)) == 2
     assert retire.claims([daemon.pid]) == [
         f"GPU 2: deployment case of user 0, daemon process {daemon.pid}"
     ]
@@ -135,14 +141,24 @@ def test_kill_oldest_engine_targets_only_matching_runtime(
     cmd = [
         sys.executable,
         "-c",
-        "import time; time.sleep(600)",
+        "import sys; print('ready', flush=True); sys.stdin.read()",
         "engine",
         "--launch",
     ]
-    first_a = subprocess.Popen(cmd, env=env_a)
-    time.sleep(0.05)
-    second_a = subprocess.Popen(cmd, env=env_a)
-    other_b = subprocess.Popen(cmd, env=env_b)
+    first_a = subprocess.Popen(
+        cmd, env=env_a, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    assert first_a.stdout is not None and first_a.stdout.readline() == "ready\n"
+    second_a = subprocess.Popen(
+        cmd, env=env_a, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    assert (
+        second_a.stdout is not None and second_a.stdout.readline() == "ready\n"
+    )
+    other_b = subprocess.Popen(
+        cmd, env=env_b, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+    )
+    assert other_b.stdout is not None and other_b.stdout.readline() == "ready\n"
     try:
         assert retire.engine_processes(rt_a) == [first_a.pid, second_a.pid]
         assert retire.engine_processes(rt_b) == [other_b.pid]

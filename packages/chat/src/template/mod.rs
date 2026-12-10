@@ -125,9 +125,9 @@ impl HfChatRenderer {
 
         // Template arguments may not replace the variables the render takes from the request.
         if let Some(kwargs) = request.template_kwargs.as_ref()
-            && let Some(name) = RequestVariables::names()
-                .into_iter()
-                .find(|name| kwargs.contains_key(name))
+            && let Some(&name) = RequestVariables::NAMES
+                .iter()
+                .find(|&&name| kwargs.contains_key(name))
         {
             return Err(Refusal::of(
                 "chat_template_kwargs",

@@ -7,7 +7,7 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 
 use super::rope::{Rotation, SplitQKvNormArgs, SplitQKvNormKernel};
-use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
+use super::{HC_ROPE_QUANT_SM100, Param, is_sm10x, launch, request_lanes, warps};
 
 /// Where a compressing source's values lie across the 16-plane compact context layout.
 #[derive(Clone, Copy, Debug)]
@@ -362,7 +362,7 @@ impl Kernel<Compress> for CompressKernel {
             return Ok(());
         }
         let source = a.source;
-        if is_sm100()?
+        if is_sm10x()?
             && matches!(source.ratio, 1 | 2)
             && dim == 512
             && a.wk.len() == 128
@@ -567,7 +567,7 @@ impl Op for SplitQKvNormCommit {
 /// rank 1280, KV width 512, 32 RoPE frequencies, BF16 `q_kv`, MXFP8 `qr` and FP32 projections.
 fn fused_split_serves(a: &SplitQKvNormCommitArgs<'_>) -> Result<bool> {
     let q_dim = a.qr_codes.width();
-    Ok(is_sm100()?
+    Ok(is_sm10x()?
         && q_dim == 1280
         && a.q_kv.width().saturating_sub(q_dim) == 512
         && a.rotation.freq.len() == 32

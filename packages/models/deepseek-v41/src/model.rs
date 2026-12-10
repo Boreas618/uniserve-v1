@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::dspark::{Captures, Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, EngramPlan, Hashing};
 use crate::hyper::{Connection, NormQuant, Spread, Streams};
-use crate::kernels::ENGRAM_LATE_LEAD;
+use crate::kernels::{ENGRAM_LATE_LEAD, is_sm10x};
 use crate::linear::{BlockScaled, Head};
 use crate::moe::Experts;
 
@@ -160,7 +160,7 @@ impl Block {
         lent: &mut Lent<'_>,
     ) -> Result<AttnOut> {
         let (pre_spread, pre_input) = pre;
-        let sm100 = compute::properties().is_ok_and(|p| p.capability >= (10, 0));
+        let sm100 = is_sm10x().unwrap_or(false);
         let engram_h = match (engram, &self.engram) {
             (EngramInput::Ready(out), _) => Some(out),
             (EngramInput::Hashes(hashes), Some(engram)) => Some(engram.forward(h, hashes)?),
@@ -226,7 +226,7 @@ impl Block {
         tail: BlockTail<'_>,
         streams: &Streams,
     ) -> Result<BlockOut> {
-        let sm100 = compute::properties().is_ok_and(|p| p.capability >= (10, 0));
+        let sm100 = is_sm10x().unwrap_or(false);
         let AttnOut {
             h_mid,
             x,

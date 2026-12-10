@@ -55,6 +55,25 @@ const RLIN_ROWS: usize = EXPERTS + GATE_STRIDE + (NRANKS as usize) * 2 * LOCAL_S
 /// `[router (256) | sg_pad (8) | own_shared_gu (256)]` = 520 columns.
 const COMBINED_COLS: usize = EXPERTS + GATE_STRIDE + 2 * LOCAL_SHARED;
 
+/// Column tile width of `hlse_fold_route_lin_bf16` (256 threads, one column per thread).
+const FOLD_COL_TILE: usize = 256;
+/// Number of column tiles covering `W_rlin [RLIN_ROWS, RLIN_K]` (`1536 / 256 = 6`).
+const FOLD_COL_TILES: usize = RLIN_K / FOLD_COL_TILE;
+
+/// `hlse_oproj_rlin_publish_bf16` grid (N=8 rows/CTA, `tokens <= 16`): `out_proj` + `router+sg`
+/// + all ranks' `shared_gu` (`256 + 33 + 4 * 32 = 417` CTAs).
+const PUBLISH_N8_MAX_TOKENS: usize = 16;
+const PUBLISH_N8_CTAS: usize = OUT_UINT4 + ROUTER_UINT4 + (NRANKS as usize) * SHARED_GU_UINT4;
+
+/// `hlse_oproj_rlin_publish_{32,64}_bf16` grid (N=16 rows/CTA, matching `kRouterN16Ctas`,
+/// `kSharedN16Ctas`, and `OUT_UINT4 / 2` in `route_lin.cu`: `17 + 64 + 128 = 209` CTAs).
+const PUBLISH_N16_SINGLE_MAX_TOKENS: usize = 32;
+const PUBLISH_N16_PASS_TOKENS: usize = 64;
+const ROUTER_N16_CTAS: usize = ROUTER_UINT4.div_ceil(2);
+const SHARED_N16_CTAS: usize = (NRANKS as usize) * (SHARED_GU_UINT4 / 2);
+const OUT_N16_CTAS: usize = OUT_UINT4 / 2;
+const PUBLISH_N16_CTAS: usize = ROUTER_N16_CTAS + SHARED_N16_CTAS + OUT_N16_CTAS;
+
 /// Maximum token count served by the fused Tensor-Core `route_lin` path: a verification of
 /// three drafts (four tokens a row) over 32 rows.
 pub(crate) const MAX_TOKENS: usize = 128;
@@ -180,7 +199,7 @@ impl RouteLin {
         )?;
         compute::launch(
             &fold,
-            Grid::new([RLIN_ROWS, 6, 1]),
+            Grid::new([RLIN_ROWS, FOLD_COL_TILES, 1]),
             &mut [
                 Arg::Read(&w_lin),
                 Arg::Read(post_attention_layernorm.weight()),
@@ -260,24 +279,23 @@ impl RouteLin {
 
         // The publish kernel by token count. The 64-token kernel also takes the ring position of
         // its first token: a step of 65..=128 tokens launches it twice, rows `64..` second.
-        const PASS: usize = 64;
-        let (publish_kernel, publish_grid, passes) = if tokens <= 16 {
+        let (publish_kernel, publish_grid, passes) = if tokens <= PUBLISH_N8_MAX_TOKENS {
             (
                 "hlse_oproj_rlin_publish_bf16",
-                Grid::linear(256 + 33 + 128),
+                Grid::linear(PUBLISH_N8_CTAS),
                 None,
             )
-        } else if tokens <= 32 {
+        } else if tokens <= PUBLISH_N16_SINGLE_MAX_TOKENS {
             (
                 "hlse_oproj_rlin_publish_32_bf16",
-                Grid::linear(17 + 64 + 128),
+                Grid::linear(PUBLISH_N16_CTAS),
                 None,
             )
         } else {
             (
                 "hlse_oproj_rlin_publish_64_bf16",
-                Grid::linear(17 + 64 + 128),
-                Some(tokens.div_ceil(PASS)),
+                Grid::linear(PUBLISH_N16_CTAS),
+                Some(tokens.div_ceil(PUBLISH_N16_PASS_TOKENS)),
             )
         };
         let publish =
@@ -302,8 +320,8 @@ impl RouteLin {
             )?,
             Some(passes) => {
                 for pass in 0..passes {
-                    let first = pass * PASS;
-                    let count = PASS.min(tokens - first);
+                    let first = pass * PUBLISH_N16_PASS_TOKENS;
+                    let count = PUBLISH_N16_PASS_TOKENS.min(tokens - first);
                     let z_pass = z_r.narrow(0, first, count)?;
                     let h0_pass = residual.narrow(0, first, count)?;
                     collective::launch(

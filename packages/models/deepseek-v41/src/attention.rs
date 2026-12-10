@@ -40,7 +40,7 @@ use crate::kernels::{
     SelectCandidateBlocksBlkmax, SelectCandidateBlocksBlkmaxArgs, SelectTopkAndBlocks,
     SelectTopkAndBlocksArgs, SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull,
     SelectTopkFullArgs, SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows,
-    SplitQKvNormCommit, SplitQKvNormCommitArgs, start_compress,
+    SplitQKvNormCommit, SplitQKvNormCommitArgs, is_sm10x, start_compress,
     start_select_candidate_blocks_blkmax, start_select_topk_candidates,
     start_select_topk_full_blkmax, start_weights_proj,
 };
@@ -472,7 +472,7 @@ impl Attention {
         let tokens = x_codes.len();
         let (heads, dim) = (self.heads, self.head_dim);
         let rotation = batch.rope.of(self.rows.ratio > 0);
-        let sm100 = hlse::compute::properties()?.capability >= (10, 0);
+        let sm100 = is_sm10x()?;
 
         // Fused `wq_a` + `wkv` projection using pre-quantized activations, plus optional
         // compressor pool projections, followed by a single fused `SplitQKvNormCommit` kernel
@@ -881,7 +881,7 @@ impl Indexer {
             (src_plane.shape()[1], src_plane.width())
         };
         let requests = batch.offsets.len().saturating_sub(1);
-        let sm100 = hlse::compute::properties()?.capability >= (10, 0);
+        let sm100 = is_sm10x()?;
         let use_blkmax = sm100
             && self.heads == 32
             && self.dim == 128

@@ -3677,18 +3677,20 @@ int32_t use_block_linear(hlse_block_linear_call* call, void* raw_stream) {
   }
 
   if (call->op == 8) {
-    // Single-pass publishing `tcgen05` (`wo_b`, `rows in 17..76`, `width == 5120`, `depth == 2048`,
-    // 1D 128x4 pre-swizzled `a_scale`): `out_scales_ptr = multicast`, `part_ptr = local`,
-    // `bm = rank`, `splits = ranks`, `chunk_k = tile_bm in {32, 64}`.
-    const int64_t tile_bm = call->chunk_k;
-    if (call->rows <= 0 || call->rows > 76 || call->groups != 1 || call->width != 5120 ||
-        call->depth != 2048 || call->out_pitch != 5120 || (call->a_pitch & 127) != 0 ||
-        call->s_pitch != (call->a_pitch >> 7) || (tile_bm != 32 && tile_bm != 64)) {
-      return fail(call, "block_linear_sm100: invalid shape for op=8 publish tcgen05");
-    }
+    // Single-pass publishing `tcgen05` (`wo_b`, `width == 5120`, `depth == 2048`, 1D 128x4
+    // pre-swizzled `a_scale`, rows bounded by the Lamport per-rank lane capacity):
+    // `out_scales_ptr = multicast`, `part_ptr = local`, `bm = rank`, `splits = ranks`,
+    // `chunk_k = tile_bm in {32, 64}`.
     if ((call->splits != 2 && call->splits != 4 && call->splits != 8) || call->bm < 0 ||
         call->bm >= call->splits) {
       return fail(call, "block_linear_sm100: op=8 requires ranks in {2,4,8} and 0<=rank<ranks");
+    }
+    const int64_t tile_bm = call->chunk_k;
+    const int64_t ll_max_rows = (lamport_rings::kBtInBytes / call->splits) / (call->width * 2LL);
+    if (call->rows <= 0 || call->rows > ll_max_rows || call->groups != 1 || call->width != 5120 ||
+        call->depth != 2048 || call->out_pitch != 5120 || (call->a_pitch & 127) != 0 ||
+        call->s_pitch != (call->a_pitch >> 7) || (tile_bm != 32 && tile_bm != 64)) {
+      return fail(call, "block_linear_sm100: invalid shape for op=8 publish tcgen05");
     }
     if (call->a_ptr == nullptr || call->a_sc_ptr == nullptr || call->w_ptr == nullptr ||
         call->w_sc_ptr == nullptr || call->out_ptr == nullptr || call->out_scales_ptr == nullptr ||

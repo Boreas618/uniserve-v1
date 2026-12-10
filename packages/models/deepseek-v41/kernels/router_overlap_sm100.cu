@@ -5554,7 +5554,7 @@ cudaError_t launch_route_align_multi_sk(const hlse_router_overlap_call* call,
       tokens, experts, stride_n, splits, first, held, capacity, block_count, scale);
 }
 
-cudaError_t launch_gate(const hlse_router_overlap_call* call, cudaStream_t stream) {
+cudaError_t launch_gate(const hlse_router_overlap_call* call, int device, cudaStream_t stream) {
   const auto* x = static_cast<const __nv_bfloat16*>(call->x);
   const auto* w = static_cast<const __nv_bfloat16*>(call->weight);
   float* logits = call->logits;
@@ -5601,25 +5601,30 @@ cudaError_t launch_gate(const hlse_router_overlap_call* call, cudaStream_t strea
     return launch_pdl(fn, grid, 128, 0, stream, x, w, logits, m, n, k);
   }
 
-  // Large M & wide N: 32x32x64 cooperative XOR-swizzled MMA once CTA count >= 64 (avoids
-  // multi-wave pressure of m16n16 at 384+ CTAs while keeping m16n16 at 48..192 CTAs).
+  const int sms = hlse_device::sm_count(device);
+  if (sms <= 0) {
+    return cudaErrorInvalidDevice;
+  }
+
+  // Large M & wide N: switch to 32x32x64 cooperative XOR-swizzled MMA once 16x16 tiles exceed two
+  // waves of the device's multiprocessors (`2 * sms` CTAs).
   const int tiles_m32 = (m + 31) / 32;
   const int tiles_n32 = (n + 31) / 32;
-  if ((k % 64) == 0 && tiles_m32 * tiles_n32 >= 64) {
+  const int tiles_m16 = (m + 15) / 16;
+  const int tiles_n16 = (n + 15) / 16;
+  if ((k % 64) == 0 && tiles_m16 * tiles_n16 > 2 * sms) {
     const dim3 grid(static_cast<unsigned>(tiles_n32), static_cast<unsigned>(tiles_m32), 1);
     return launch_pdl(router_gate_mma_m32n32_f32, grid, 128, 0, stream, x, w, logits, m, n, k);
   }
 
-  // Medium M: zero-mainloop-barrier 4-warp split-K MMA (`m16n16` once >= 72 CTAs, e.g. M=64
-  // N=384 -> 96 CTAs; `m16n8` below that so M=32 N=384 fills 96 SMs instead of 48).
-  const int tiles_m16 = (m + 15) / 16;
-  const int tiles_n16 = (n + 15) / 16;
-  if (tiles_m16 * tiles_n16 >= 72) {
+  // Medium M: switch from 16x8 to 16x16 zero-mainloop-barrier split-K MMA once 16x8 tiles would
+  // spill past a single SM wave (`sms` CTAs); below one wave, 16x8 doubles SM occupancy.
+  const int tiles_n8 = (n + 7) / 8;
+  if (tiles_m16 * tiles_n8 > sms) {
     const dim3 grid(static_cast<unsigned>(tiles_n16), static_cast<unsigned>(tiles_m16), 1);
     return launch_pdl(router_gate_mma_m16n16_f32, grid, 128, 0, stream, x, w, logits, m, n, k);
   }
 
-  const int tiles_n8 = (n + 7) / 8;
   const dim3 grid(static_cast<unsigned>(tiles_n8), static_cast<unsigned>(tiles_m16), 1);
   return launch_pdl(router_gate_mma_m16n8_f32, grid, 128, 0, stream, x, w, logits, m, n, k);
 }
@@ -5924,7 +5929,7 @@ cudaError_t launch_router_pipeline(const hlse_router_overlap_call* call,
   if (status != cudaSuccess) {
     return status;
   }
-  status = launch_gate(call, stream);
+  status = launch_gate(call, device, stream);
   if (status != cudaSuccess) {
     return status;
   }

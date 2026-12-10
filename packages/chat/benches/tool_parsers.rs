@@ -12,6 +12,7 @@
 //! with debug assertions and are compiled out of the release-profile build `cargo bench` times.
 
 use chat::ToolCallFormat;
+use chat::output::Result as OutputResult;
 use chat::output::tools::{JsonToolParser, ToolParser, ToolParserOutput};
 use criterion::{
     BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
@@ -45,19 +46,15 @@ fn text_fixture() -> String {
 }
 
 /// The visible text and the number of calls a new parser reads from `chunks`.
-#[expect(
-    clippy::unwrap_used,
-    reason = "a parser failure on a well-formed fixture invalidates the bench"
-)]
-fn parse(chunks: &[String]) -> (String, usize) {
+fn parse(chunks: &[String]) -> OutputResult<(String, usize)> {
     let mut parser = JsonToolParser::new();
     let mut output = ToolParserOutput::default();
     for chunk in chunks {
-        parser.parse_into(chunk, &mut output).unwrap();
+        parser.parse_into(chunk, &mut output)?;
     }
-    output.append(parser.finish().unwrap());
+    output.append(parser.finish()?);
     let output = output.coalesce_calls();
-    (output.normal_text(), output.calls().count())
+    Ok((output.normal_text(), output.calls().count()))
 }
 
 /// One group of the fixture `text`, whose visible text is `text_out` and which holds `calls`
@@ -72,14 +69,22 @@ fn stream_group(c: &mut Criterion, name: &str, text: &str, text_out: &str, calls
             .into_iter()
             .map(String::from_iter)
             .collect();
+        match parse(&chunks) {
+            Ok((observed_text, observed_calls)) => {
+                assert_eq!(observed_text, text_out);
+                assert_eq!(observed_calls, calls);
+            }
+            Err(error) => panic!("well-formed bench fixture failed to parse: {error}"),
+        }
         group.bench_with_input(BenchmarkId::from_parameter(size), &chunks, |b, chunks| {
             b.iter_batched(
                 || chunks.clone(),
                 |chunks| {
                     let result = parse(black_box(&chunks));
-                    debug_assert_eq!(result.0, text_out);
-                    debug_assert_eq!(result.1, calls);
-                    black_box(result);
+                    debug_assert!(
+                        matches!(&result, Ok((observed, count)) if observed == text_out && *count == calls)
+                    );
+                    let _ = black_box(result);
                 },
                 BatchSize::SmallInput,
             );

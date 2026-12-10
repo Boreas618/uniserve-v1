@@ -7,7 +7,7 @@ use hlse::kernel::Kernel;
 use hlse::tensor::{DType, Tensor};
 use hlse::{Result, register};
 
-use super::{Grouping, ROUTER_COUNTERS, ROUTER_PARTIALS, ROUTER_RECORD_TOKENS, is_sm100};
+use super::{Grouping, ROUTER_COUNTERS, ROUTER_PARTIALS, ROUTER_RECORD_TOKENS, is_sm10x};
 
 /// Native Blackwell `sm_100a` non-TMEM PDL MoE router module.
 const ROUTER_OVERLAP_SM100: Source = Source::Cuda {
@@ -166,7 +166,7 @@ pub(crate) fn router_is_overlapped(
         return Ok(false);
     }
     let grouping = Grouping::new(tokens * top, count);
-    Ok(is_sm100()?
+    Ok(is_sm10x()?
         && hidden > 0
         && hidden.is_multiple_of(32)
         && experts > 0
@@ -196,7 +196,7 @@ pub(crate) fn router_route_align_is_overlapped(
         return Ok(false);
     }
     let grouping = Grouping::new(tokens * top, held);
-    Ok(is_sm100()?
+    Ok(is_sm10x()?
         && hidden > 0
         && hidden.is_multiple_of(32)
         && experts > 0
