@@ -29,14 +29,26 @@ use crate::storage::pool::{BlockCopy, PageTable};
 /// The retarget plans of a generation's modules, each by the key of the module it replaces.
 type Retargets = Vec<(Key, crate::runner::graphs::RetargetPlan)>;
 
-/// Result of preparing one runner for a generation: buckets to capture, retarget plans, optional
-/// capture/planning instances, and `(hot_captures, hot_retargets)` foreground counts.
-type PreparedRunner = (
-    Vec<capture::Handed>,
-    Retargets,
-    Option<capture::Pair>,
-    (usize, usize),
-);
+/// Result of preparing one runner for a generation: pre-plan tiers, buckets to capture, retarget
+/// plans, optional capture/planning instances, and foreground counts.
+struct PreparedRunner {
+    preplans: Vec<Key>,
+    sent: Vec<capture::Handed>,
+    retargets: Retargets,
+    instances: Option<capture::Pair>,
+    hot_sent: usize,
+    hot_retargets: usize,
+}
+
+/// Computes the rank-sharded representative native-plan tiers (`plan_tier_buckets`) for runner
+/// `index` so peer ranks tune disjoint stripes concurrently before switching.
+fn sharded_preplans(index: usize, buckets: &[Bucket], rank: usize, ranks: usize) -> Vec<Key> {
+    let tiers = crate::runner::buckets::plan_tier_buckets(buckets);
+    crate::runner::buckets::rank_sharded_order(&tiers, rank, ranks)
+        .into_iter()
+        .map(|bucket| (index, bucket))
+        .collect()
+}
 
 /// Off-worker completion task for a [`Job::Stamp`] whose state-ring settle event is still in
 /// flight on the device stream.
@@ -1612,8 +1624,7 @@ impl Thread {
         self.hand_with_retargets(
             kernels,
             None,
-            buckets,
-            Vec::new(),
+            (Vec::new(), buckets, Vec::new()),
             (capture::Instances::new(), false),
             (hot_len, false),
         )
@@ -1664,6 +1675,7 @@ impl Thread {
 
         // The device prepares a generation on all of its runners or on none: a runner that
         // refuses it ends the preparation of the runners before it.
+        let mut preplans = Vec::new();
         let mut hot_buckets = Vec::new();
         let mut cold_buckets = Vec::new();
         let mut retargets = Vec::new();
@@ -1674,22 +1686,22 @@ impl Thread {
                 let profiled = replacement.runners.get_mut(index).and_then(Option::take);
                 (&replacement.model, profiled)
             });
-            let prepared = self.prepare_runner(index, next, reshape.as_deref(), remodel, recapture);
-            let (mut sent, runner_retargets, shaped, (runner_hot_sent, runner_hot_retargets)) =
-                match prepared {
+            let mut prepared =
+                match self.prepare_runner(index, next, reshape.as_deref(), remodel, recapture) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         self.rollback_prepared_runners(index + 1, number);
                         return Err(error);
                     }
                 };
-            let split = runner_hot_sent.min(sent.len());
-            let rest = sent.split_off(split);
-            hot_buckets.extend(sent);
+            preplans.extend(prepared.preplans);
+            let split = prepared.hot_sent.min(prepared.sent.len());
+            let rest = prepared.sent.split_off(split);
+            hot_buckets.extend(prepared.sent);
             cold_buckets.extend(rest);
-            retargets.extend(runner_retargets);
-            foreground_retargets += runner_hot_retargets;
-            if let Some(shaped) = shaped {
+            retargets.extend(prepared.retargets);
+            foreground_retargets += prepared.hot_retargets;
+            if let Some(shaped) = prepared.instances {
                 instances.insert(index, shaped);
             }
         }
@@ -1714,6 +1726,7 @@ impl Thread {
         tracing::info!(
             device = ?self.device,
             generation = number,
+            preplans = preplans.len(),
             buckets = buckets.len(),
             retargets = retargets.len(),
             foreground,
@@ -1724,8 +1737,7 @@ impl Thread {
         if let Err(error) = self.hand_with_retargets(
             Arc::clone(next),
             Some(serving),
-            buckets,
-            retargets,
+            (preplans, buckets, retargets),
             (instances, recapture),
             (foreground, force_replan),
         ) {
@@ -1874,9 +1886,19 @@ impl Thread {
             }));
         }
 
+        let rank = self.rank;
+        let ranks = self.watermark.ranks();
+        let preplans: Vec<Key> = self
+            .runners
+            .iter()
+            .enumerate()
+            .flat_map(|(index, runner)| sharded_preplans(index, &runner.buckets(), rank, ranks))
+            .collect();
+
         tracing::info!(
             device = ?self.device,
             generation = number,
+            preplans = preplans.len(),
             copied = ?copies,
             captured = buckets.len(),
             foreground,
@@ -1885,8 +1907,7 @@ impl Thread {
         if let Err(error) = self.hand_with_retargets(
             Arc::clone(next),
             Some(serving),
-            buckets,
-            retargets,
+            (preplans, buckets, retargets),
             (capture::Instances::new(), false),
             (foreground, false),
         ) {
@@ -2012,12 +2033,15 @@ impl Thread {
             } else {
                 active_retargets.max(1).min(retargets.len())
             };
-            return Ok((
+            let preplans = sharded_preplans(index, &profiled.instances.0.buckets(), rank, ranks);
+            return Ok(PreparedRunner {
+                preplans,
                 sent,
                 retargets,
-                Some(profiled.instances),
-                (hot_sent, hot_retargets),
-            ));
+                instances: Some(profiled.instances),
+                hot_sent,
+                hot_retargets,
+            });
         }
 
         let region = reshape.map(|reshape| reshape.regions.get(index).cloned().unwrap_or_default());
@@ -2064,7 +2088,15 @@ impl Thread {
                     ((index, bucket), launches, false)
                 })
                 .collect();
-            return Ok((sent, Vec::new(), None, (hot_sent, 0)));
+            let preplans = sharded_preplans(index, &runner.buckets(), rank, ranks);
+            return Ok(PreparedRunner {
+                preplans,
+                sent,
+                retargets: Vec::new(),
+                instances: None,
+                hot_sent,
+                hot_retargets: 0,
+            });
         }
 
         // The serving graphs hold the generation beside their own until the switch to the shape;
@@ -2082,10 +2114,8 @@ impl Thread {
         if let Some(profiles) = adopted_profiles {
             graphs.adopt_profiles(profiles);
         }
-        let capture = runner.reshaped_capturer(graphs.beside()?)?;
         // The shape's graphs hold the planning region its measure sized (`Graphs::over`).
-        let all_buckets = capture.buckets();
-        let planning = runner.reshaped_capturer(graphs.planning(&all_buckets)?)?;
+        let ((capture, planning), all_buckets) = runner.reshaped_capture_pair()?;
         let (ordered, hot_count) =
             crate::runner::buckets::order_for_update(&all_buckets, &uses, rank, ranks, true);
         let examined = adopted_profiles.is_some();
@@ -2093,15 +2123,26 @@ impl Thread {
             .into_iter()
             .map(|bucket| ((index, bucket), None, examined))
             .collect();
-        Ok((sent, Vec::new(), Some((capture, planning)), (hot_count, 0)))
+        let preplans = sharded_preplans(index, &all_buckets, rank, ranks);
+        Ok(PreparedRunner {
+            preplans,
+            sent,
+            retargets: Vec::new(),
+            instances: Some((capture, planning)),
+            hot_sent: hot_count,
+            hot_retargets: 0,
+        })
     }
 
     fn hand_with_retargets(
         &mut self,
         kernels: Arc<Generation>,
         serving: Option<Arc<Generation>>,
-        buckets: Vec<capture::Handed>,
-        retargets: Vec<(Key, crate::runner::graphs::RetargetPlan)>,
+        (preplans, buckets, retargets): (
+            Vec<Key>,
+            Vec<capture::Handed>,
+            Vec<(Key, crate::runner::graphs::RetargetPlan)>,
+        ),
         (instances, recapture): (capture::Instances, bool),
         (foreground, force_replan): (usize, bool),
     ) -> Result<()> {
@@ -2121,7 +2162,8 @@ impl Thread {
             0
         };
         let foreground = foreground.min(order.len());
-        self.readiness.begin(number, order, fresh, foreground);
+        self.readiness
+            .begin_with_preplans(number, order, fresh, foreground, !preplans.is_empty());
 
         // The serving generation's resident set: every bucket whose serving graph is
         // instantiated. Only these buckets are pre-instantiated beside serving; cold uninstantiated
@@ -2142,10 +2184,10 @@ impl Thread {
         self.capturer()?.submit(Work {
             kernels,
             serving,
+            preplans,
             buckets,
             retargets,
             instances,
-            promoted_runners: BTreeSet::new(),
             recapture,
             force_replan,
             resident,
@@ -2254,6 +2296,13 @@ impl Thread {
     /// If any runner fails mid-switch, trial write-protection and runner switches already applied
     /// are compensated in reverse order so the worker never remains in a split generation state.
     fn switch(&mut self, number: u64) -> Result<()> {
+        // Ensure every independent native-plan tier (`Work::preplans`) has finished cleanly on the
+        // isolated planning stream before switching any runner to `number`. Normally `ready_first`
+        // already waited through `Readiness::wait`, making this a fast check; when `order` is
+        // empty (e.g. cold-only `Change::Model` or a direct `switch`), this guarantees no live
+        // collective eager forward can ever enter with an un-planned shape or a failed pre-plan.
+        self.readiness.wait_preplans_ready(number)?;
+
         // A shape switches whole: every bucket of it is captured before the switch, which the
         // engine waits for, so the shape's graphs serve every batch from here on.
         for (index, runner) in self.runners.iter().enumerate() {
@@ -2376,10 +2425,8 @@ impl Thread {
                         profiles: graphs.profiles(),
                     })
                 } else {
-                    let pair = (
-                        runner.capturer(graphs.beside()?)?,
-                        runner.capturer(super::planning(runner.as_ref())?)?,
-                    );
+                    let pair =
+                        runner.capture_pair(graphs.beside()?, super::planning(runner.as_ref())?)?;
                     Ok(capture::RenewAction::Install {
                         runner: index,
                         pair,

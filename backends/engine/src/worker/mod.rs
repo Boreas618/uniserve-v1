@@ -871,10 +871,7 @@ impl Worker {
             }
             instances.insert(
                 index,
-                (
-                    runner.capturer(graphs.beside()?)?,
-                    runner.capturer(planning(runner.as_ref())?)?,
-                ),
+                runner.capture_pair(graphs.beside()?, planning(runner.as_ref())?)?,
             );
         }
         let readiness = Arc::new(Readiness::default());

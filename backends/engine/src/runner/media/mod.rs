@@ -645,7 +645,18 @@ impl Runner for MediaRunner {
     }
 
     fn capturer(&self, graphs: Graphs) -> Result<Box<dyn Forward>> {
-        Ok(Box::new(HostForward::new(graphs, self.model.packages())))
+        Ok(Box::new(HostForward::new(
+            graphs,
+            self.model.clone_packages()?,
+        )))
+    }
+
+    fn capture_pair(&self, capture: Graphs, planning: Graphs) -> Result<crate::runner::Pair> {
+        let packages = self.model.clone_packages()?;
+        Ok((
+            Box::new(HostForward::new(capture, Arc::clone(&packages))),
+            Box::new(HostForward::new(planning, packages)),
+        ))
     }
 
     fn warm(&mut self) -> Result<()> {
