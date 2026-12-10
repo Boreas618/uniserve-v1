@@ -96,6 +96,18 @@ impl Executable {
         Ok(ops::clone_templates(&*self.recording)?)
     }
 
+    /// Clones the uninstantiated templates and held kernel images into a fresh uninstantiated
+    /// [`Executable`] without invoking CUDA, so off-worker instantiation can build `CUgraphExec`
+    /// handles without mutating or blocking the worker's serving state.
+    pub(super) fn clone_for_instantiation(&self) -> Result<Self> {
+        let recording = self.clone_templates()?;
+        Ok(Self {
+            recording,
+            _kernels: self._kernels.clone(),
+            renewals: None,
+        })
+    }
+
     /// Replays the executable through `device` on the stream of the context installed on this
     /// thread, after the work already queued on it.
     ///
@@ -183,6 +195,11 @@ impl Executable {
     /// instantiation.
     pub(crate) fn renewed(&self) -> Option<u64> {
         self.renewals
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_renewed(&mut self, renewed: Option<u64>) {
+        self.renewals = renewed;
     }
 
     /// The kernel nodes one replay launches.

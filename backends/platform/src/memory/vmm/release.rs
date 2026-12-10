@@ -1,4 +1,4 @@
-//! Batched VMM unmap/access coalescing and out-of-lock physical handle release.
+//! Out-of-lock physical VMM handle release and deferred handle transfer.
 
 use std::sync::Arc;
 
@@ -8,80 +8,6 @@ use super::physical::{PhysicalAllocation, count_created};
 use super::range::VirtualRange;
 use crate::driver::driver;
 use crate::{DeviceId, Result, reclaim};
-
-/// Coalesces ascending `(offset, bytes, tag)` spans into maximal contiguous runs whenever adjacent
-/// spans carry the same `tag` (e.g. [`super::Protection`]), amortizing `cuMemSetAccess` calls.
-pub(super) fn coalesce_access_runs<T: Copy + Eq>(
-    spans: impl IntoIterator<Item = (usize, usize, T)>,
-) -> Vec<(usize, usize, T)> {
-    let mut runs: Vec<(usize, usize, T)> = Vec::new();
-    for (offset, bytes, tag) in spans {
-        if bytes == 0 {
-            continue;
-        }
-        match runs.last_mut() {
-            Some((start, len, run_tag))
-                if start.checked_add(*len) == Some(offset)
-                    && *run_tag == tag
-                    && len.checked_add(bytes).is_some() =>
-            {
-                *len += bytes;
-            }
-            _ => runs.push((offset, bytes, tag)),
-        }
-    }
-    runs
-}
-
-/// Coalesces an arbitrary set of `(address, bytes)` virtual-address spans into sorted maximal
-/// contiguous runs so `cuMemUnmap` amortizes GPU MMU TLB shootdowns.
-pub(super) fn coalesce_unmap_runs(mut spans: Vec<(u64, usize)>) -> Vec<(u64, usize)> {
-    spans.retain(|&(_, len)| len > 0);
-    if spans.len() <= 1 {
-        return spans;
-    }
-    spans.sort_unstable_by_key(|&(addr, _)| addr);
-    let mut runs: Vec<(u64, usize)> = Vec::with_capacity(spans.len());
-    for (addr, len) in spans {
-        match runs.last_mut() {
-            Some((run_addr, run_len))
-                if run_addr.checked_add(*run_len as u64) == Some(addr)
-                    && run_len.checked_add(len).is_some() =>
-            {
-                *run_len += len;
-            }
-            _ => runs.push((addr, len)),
-        }
-    }
-    runs
-}
-
-/// As [`coalesce_unmap_runs`], preserving each coalesced run's constituent caller-supplied tags
-/// so callers commit metadata and physical handle detachment only for segments whose `cuMemUnmap`
-/// run actually succeeded.
-pub(super) fn coalesce_unmap_runs_indexed(
-    mut spans: Vec<(u64, usize, usize)>,
-) -> Vec<(u64, usize, Vec<usize>)> {
-    spans.retain(|&(_, len, _)| len > 0);
-    if spans.is_empty() {
-        return Vec::new();
-    }
-    spans.sort_unstable_by_key(|&(addr, _, _)| addr);
-    let mut runs: Vec<(u64, usize, Vec<usize>)> = Vec::with_capacity(spans.len());
-    for (addr, len, tag) in spans {
-        match runs.last_mut() {
-            Some((run_addr, run_len, tags))
-                if run_addr.checked_add(*run_len as u64) == Some(addr)
-                    && run_len.checked_add(len).is_some() =>
-            {
-                *run_len += len;
-                tags.push(tag);
-            }
-            _ => runs.push((addr, len, vec![tag])),
-        }
-    }
-    runs
-}
 
 pub(super) enum ReleasedItem {
     Dual {
@@ -287,56 +213,6 @@ fn defer_physical_arc(range: &mut VirtualRange, created: Arc<PhysicalAllocation>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn coalesce_unmap_runs_merges_contiguous_spans_regardless_of_order() {
-        let desc = vec![(0x3000, 0x1000), (0x2000, 0x1000), (0x1000, 0x1000)];
-        assert_eq!(coalesce_unmap_runs(desc), vec![(0x1000, 0x3000)]);
-
-        let mixed = vec![
-            (0x8000, 0x2000),
-            (0x1000, 0x1000),
-            (0x4000, 0),
-            (0xA000, 0x1000),
-            (0x2000, 0x2000),
-        ];
-        assert_eq!(
-            coalesce_unmap_runs(mixed),
-            vec![(0x1000, 0x3000), (0x8000, 0x3000)]
-        );
-        assert!(coalesce_unmap_runs(vec![]).is_empty());
-    }
-
-    #[test]
-    fn coalesce_unmap_runs_indexed_tracks_exact_segment_membership() {
-        let spans = vec![
-            (0x3000, 0x1000, 3),
-            (0x1000, 0x1000, 1),
-            (0x2000, 0x1000, 2),
-            (0x8000, 0x2000, 8),
-        ];
-        assert_eq!(
-            coalesce_unmap_runs_indexed(spans),
-            vec![(0x1000, 0x3000, vec![1, 2, 3]), (0x8000, 0x2000, vec![8])]
-        );
-    }
-
-    #[test]
-    fn coalesce_access_runs_merges_contiguous_same_tag_spans() {
-        let mixed = vec![
-            (0, 64, 1),
-            (64, 64, 1),
-            (128, 64, 2),
-            (192, 0, 2),
-            (192, 64, 2),
-            (512, 300, 1),
-            (812, 64, 1),
-        ];
-        assert_eq!(
-            coalesce_access_runs(mixed),
-            vec![(0, 128, 1), (128, 128, 2), (512, 364, 1)]
-        );
-    }
 
     #[test]
     fn extract_release_handles_skips_shared_arcs_and_disarms_unique_owned_handles() {

@@ -515,6 +515,49 @@ pub struct Graph {
     pub(super) at_first_replay: bool,
 }
 
+/// Off-worker plan for instantiating one serving graph without calling CUDA, NVML, or Storage
+/// Server RPCs on the owning worker thread.
+///
+/// Created on the worker thread by [`Graphs::plan_instantiate`] (cloning only template handles and
+/// held kernel image `Arc`s), executed off-worker via [`PendingInstantiation::execute`], and
+/// committed back on the worker thread in microseconds via [`Graphs::install_instantiated`].
+pub(crate) struct PendingInstantiation {
+    key: (Bucket, u64),
+    device: platform::DeviceId,
+    executable: Executable,
+    first: bool,
+}
+
+/// Instantiated executable and measured first-instantiation costs produced off-worker by
+/// [`PendingInstantiation::execute`].
+pub(crate) struct InstantiatedGraph {
+    key: (Bucket, u64),
+    executable: Executable,
+    first: bool,
+    instantiate: std::time::Duration,
+    bytes: Option<u64>,
+}
+
+impl PendingInstantiation {
+    /// Instantiates the cloned template on `self.device` inside `self.device`'s exclusive per-GPU
+    /// measurement window without blocking the owning worker thread.
+    ///
+    /// # Errors
+    ///
+    /// When the driver refuses instantiation or device memory cannot be sampled.
+    pub(crate) fn execute(mut self) -> Result<InstantiatedGraph> {
+        let mut costs = Costs::default();
+        self.executable.refresh_costs(self.device, &mut costs)?;
+        Ok(InstantiatedGraph {
+            key: self.key,
+            executable: self.executable,
+            first: self.first,
+            instantiate: costs.instantiate,
+            bytes: costs.bytes,
+        })
+    }
+}
+
 /// Off-thread plan for retargeting one serving graph to a new kernel-source generation.
 ///
 /// Created on the worker thread without calling CUDA (`ops::clone_templates` clones only template
@@ -1516,6 +1559,97 @@ impl Graphs {
         buckets
     }
 
+    /// Builds off-worker [`PendingInstantiation`] plans for every graph held by these graphs that
+    /// is eligible for eager warm-up instantiation (`!at_first_replay`) and currently needs
+    /// instantiation or renewal. Performs zero CUDA, NVML, or Storage Server calls.
+    ///
+    /// Graphs that hold no device return an empty plan.
+    ///
+    /// # Errors
+    ///
+    /// When cloning a graph's template handles fails.
+    pub(crate) fn plan_instantiate(&self) -> Result<Vec<PendingInstantiation>> {
+        let Some(cuda) = &self.device else {
+            return Ok(Vec::new());
+        };
+        self.plan_instantiate_on(cuda.stream.device())
+    }
+
+    /// As [`Self::plan_instantiate`], targeting an explicit `device` so unit tests can exercise
+    /// the split plan/execute/install flow without a live CUDA stream.
+    pub(super) fn plan_instantiate_on(
+        &self,
+        device: platform::DeviceId,
+    ) -> Result<Vec<PendingInstantiation>> {
+        let state = self.state.borrow();
+        let mut keys: Vec<(Bucket, u64)> = state
+            .graphs
+            .iter()
+            .filter_map(|(key, graph)| {
+                if graph.at_first_replay {
+                    return None;
+                }
+                let executable = graph.executable.as_ref()?;
+                executable.needs_refresh().then(|| key.clone())
+            })
+            .collect();
+        keys.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut plans = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(graph) = state.graphs.get(&key) else {
+                continue;
+            };
+            let Some(executable) = graph.executable.as_ref() else {
+                continue;
+            };
+            let first = executable.renewed().is_none();
+            let cloned = executable.clone_for_instantiation()?;
+            plans.push(PendingInstantiation {
+                key,
+                device,
+                executable: cloned,
+                first,
+            });
+        }
+        Ok(plans)
+    }
+
+    /// Installs off-worker instantiated executables produced by [`PendingInstantiation::execute`]
+    /// back into `self.state` in microseconds (zero CUDA/NVML/RPC calls on the worker thread).
+    ///
+    /// Skips any graph that was evicted or already instantiated at a newer renewal count in the
+    /// meantime, returning replaced executables outside the `RefCell` borrow.
+    pub(crate) fn install_instantiated(&self, installed: Vec<InstantiatedGraph>) {
+        if installed.is_empty() {
+            return;
+        }
+        let mut replaced = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            for item in installed {
+                let Some(graph) = state.graphs.get_mut(&item.key) else {
+                    replaced.push(item.executable);
+                    continue;
+                };
+                let existing_renewed = graph.executable.as_ref().and_then(Executable::renewed);
+                let incoming_renewed = item.executable.renewed();
+                if existing_renewed.is_some() && existing_renewed >= incoming_renewed {
+                    replaced.push(item.executable);
+                    continue;
+                }
+                if let Some(old) = graph.executable.replace(item.executable) {
+                    replaced.push(old);
+                }
+                if item.first && graph.costs.bytes.is_none() {
+                    graph.costs.instantiate = item.instantiate;
+                    graph.costs.bytes = item.bytes;
+                }
+            }
+        }
+        drop(replaced);
+    }
+
     /// Instantiates every graph these graphs hold that is not instantiated, each measuring the
     /// device bytes its instantiation takes ([`Costs::bytes`]): what a worker does at the end of
     /// its warm-up, before it serves (`Worker::instantiate`). No replay then instantiates a
@@ -1528,21 +1662,15 @@ impl Graphs {
     ///
     /// When the driver refuses an instantiation or the device's memory cannot be read.
     pub fn instantiate(&self) -> Result<()> {
-        let Some(cuda) = &self.device else {
+        let plans = self.plan_instantiate()?;
+        if plans.is_empty() {
             return Ok(());
-        };
-        let device = cuda.stream.device();
-
-        let mut state = self.state.borrow_mut();
-        for graph in state
-            .graphs
-            .values_mut()
-            .filter(|graph| !graph.at_first_replay)
-        {
-            if let Some(executable) = graph.executable.as_mut() {
-                executable.refresh_costs(device, &mut graph.costs)?;
-            }
         }
+        let mut done = Vec::with_capacity(plans.len());
+        for plan in plans {
+            done.push(plan.execute()?);
+        }
+        self.install_instantiated(done);
         Ok(())
     }
 

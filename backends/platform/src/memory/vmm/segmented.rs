@@ -9,9 +9,7 @@ use super::handle::{
 };
 use super::physical::PhysicalAllocation;
 use super::range::{VirtualRange, grant_devices};
-use super::release::{
-    ReleasedItem, ReleasedSegments, coalesce_access_runs, coalesce_unmap_runs_indexed,
-};
+use super::release::{ReleasedItem, ReleasedSegments};
 use crate::driver::driver;
 use crate::{DeviceId, Error, PrimaryContext, Quiet, Result};
 
@@ -491,19 +489,19 @@ impl SegmentedMapping {
             // after every unmap succeeds.
             let mut spans = Vec::with_capacity(segments.len());
             for (index, &(offset, bytes, ref handle, _)) in segments.iter().enumerate() {
-                if handle.is_some() {
+                if handle.is_some() && bytes > 0 {
                     spans.push((base_addr + offset as u64, bytes, index));
                 }
             }
-            let runs = coalesce_unmap_runs_indexed(spans);
-            let mut unmapped_indices = Vec::new();
-            for (addr, bytes, tags) in runs {
+            spans.sort_unstable_by_key(|&(addr, _, _)| addr);
+            let mut unmapped_indices = Vec::with_capacity(spans.len());
+            for (addr, bytes, index) in spans {
                 {
                     let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                    // SAFETY: `[addr, addr + bytes)` is a contiguous run mapped by this mapping.
+                    // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
                     driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")?;
                 }
-                unmapped_indices.extend(tags);
+                unmapped_indices.push(index);
             }
             let mut old_items = Vec::with_capacity(unmapped_indices.len());
             for index in unmapped_indices {
@@ -553,12 +551,10 @@ impl SegmentedMapping {
                 }
                 mapped_prefix.push((offset, bytes, handle));
             }
-            let access_runs = coalesce_access_runs(
-                mapped_prefix
-                    .iter()
-                    .map(|&(offset, bytes, _)| (offset, bytes, ())),
-            );
-            for &(offset, bytes, ()) in &access_runs {
+            for &(offset, bytes, _) in &mapped_prefix {
+                if bytes == 0 {
+                    continue;
+                }
                 if let Err(error) =
                     grant_devices(base_addr + offset as u64, bytes, access, protection)
                 {
@@ -1023,12 +1019,12 @@ impl SegmentedImportPlan {
             staged.push((index, offset, bytes, handle));
         }
 
-        let runs = coalesce_access_runs(
-            staged
-                .iter()
-                .map(|&(_, offset, bytes, _)| (offset, bytes, ())),
-        );
-        for &(offset, bytes, ()) in &runs {
+        let mut access_spans: Vec<(usize, usize)> = staged
+            .iter()
+            .filter_map(|&(_, offset, bytes, _)| (bytes > 0).then_some((offset, bytes)))
+            .collect();
+        access_spans.sort_unstable_by_key(|&(offset, _)| offset);
+        for (offset, bytes) in access_spans {
             if let Err(error) = grant_devices(
                 self.address + offset as u64,
                 bytes,
@@ -1051,7 +1047,8 @@ impl SegmentedImportPlan {
 }
 
 impl SegmentedUnmapPlan {
-    /// Executes coalesced `cuMemUnmap` runs completely outside any [`SegmentedMapping`] mutex.
+    /// Executes per-segment `cuMemUnmap` operations completely outside any [`SegmentedMapping`]
+    /// mutex, releasing `driver_gate` after each segment.
     pub fn execute(self) -> SegmentedUnmapOutcome {
         if self.indices.is_empty() {
             return SegmentedUnmapOutcome {
@@ -1091,17 +1088,19 @@ impl SegmentedUnmapPlan {
             }
         };
 
-        let runs = coalesce_unmap_runs_indexed(self.spans);
+        let mut spans = self.spans;
+        spans.retain(|&(_, bytes, _)| bytes > 0);
+        spans.sort_unstable_by_key(|&(addr, _, _)| addr);
         let mut unmap_result = Ok(());
         let mut unmapped_indices: Vec<usize> = Vec::with_capacity(self.indices.len());
-        for (address, bytes, tags) in runs {
+        for (address, bytes, tag) in spans {
             let unmapped = {
                 let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                // SAFETY: `[address, address + bytes)` is a contiguous run mapped by this mapping.
+                // SAFETY: `[address, address + bytes)` is one mapped segment owned by this mapping.
                 driver.check(unsafe { driver.mem_unmap(address, bytes) }, "cuMemUnmap")
             };
             if unmapped.is_ok() {
-                unmapped_indices.extend(tags);
+                unmapped_indices.push(tag);
             }
             unmap_result = unmap_result.and(unmapped);
         }

@@ -1116,28 +1116,110 @@ impl WeightBinding {
         both(here, expect_unit(responses)).map(drop)
     }
 
-    /// [`Self::instantiate_graphs`] on this process's ranks. Individual `cuGraphInstantiate` calls
-    /// coordinate with serving collectives through `platform::driver_gate::enter_driver_op`.
+    /// [`Self::instantiate_graphs`] on this process's ranks.
+    ///
+    /// Extracts lightweight uninstantiated template handles on each rank's worker thread in
+    /// microseconds (zero CUDA/NVML/RPC calls inside `hlse.worker.control`), executes
+    /// `cuGraphInstantiateWithFlags` and per-GPU `MeasuredWindow` sampling off-worker in the
+    /// capture jemalloc arena (`crate::heap::on_capture_side`) so worker control loops never stall
+    /// while `platform::Graph` serializes leaf driver calls outside `driver_gate`, and installs
+    /// the completed executables back in microseconds.
     fn instantiate_here(&self) -> Result<()> {
-        self.each("instantiating the warm-up's graphs", |_, rank| {
+        if self.ranks.is_empty() {
+            return Ok(());
+        }
+
+        // Phase 1: extract uninstantiated templates off each rank's runners on the worker thread
+        // without calling CUDA, NVML, or Storage Server RPCs.
+        let planned = self.each("preparing warm-up graph templates", |_, rank| {
             let (number, device) = (rank.rank, rank.device);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
-                let before = platform::private::process_bytes(device);
-                // The driver's host memory of the warm-up's graphs lies in the capture arena with
-                // that of every later generation's, so the boundary that replaces them returns it
-                // (`crate::heap`); the worker allocates in its own arena again once they are done.
-                crate::heap::on_capture_side(|| {
-                    runners
-                        .iter()
-                        .try_for_each(|runner| runner.graphs().instantiate())
-                })?;
-                let took = platform::private::process_bytes(device).saturating_sub(before);
-                tracing::info!(
-                    rank = number,
-                    device = device.0,
-                    took,
-                    "the warm-up instantiated its graphs"
-                );
+                let mut per_runner = Vec::new();
+                for (runner_index, runner) in runners.iter().enumerate() {
+                    let items = runner.graphs().plan_instantiate()?;
+                    if !items.is_empty() {
+                        per_runner.push((runner_index, items));
+                    }
+                }
+                Ok((number, device, per_runner))
+            })
+        })?;
+
+        if planned
+            .iter()
+            .all(|(_, _, per_runner)| per_runner.is_empty())
+        {
+            return Ok(());
+        }
+
+        // Phase 2: instantiate off-worker (one scoped thread per rank) under the capture jemalloc
+        // arena so the driver's host allocations live with later generations' graphs and never
+        // stall `hlse.worker.control`.
+        let instantiated = std::thread::scope(|scope| {
+            let handles: Vec<_> = planned
+                .into_iter()
+                .map(|(number, device, per_runner)| {
+                    scope.spawn(move || {
+                        let before = platform::private::process_bytes(device);
+                        let mut done = Vec::with_capacity(per_runner.len());
+                        crate::heap::on_capture_side(|| -> Result<()> {
+                            for (runner_index, items) in per_runner {
+                                let mut built = Vec::with_capacity(items.len());
+                                for item in items {
+                                    built.push(item.execute()?);
+                                }
+                                done.push((runner_index, built));
+                            }
+                            Ok(())
+                        })?;
+                        let took = platform::private::process_bytes(device).saturating_sub(before);
+                        tracing::info!(
+                            rank = number,
+                            device = device.0,
+                            took,
+                            "the warm-up instantiated its graphs"
+                        );
+                        Ok(done)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Error::State(
+                            "a warm-up graph instantiation thread panicked",
+                        ))
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let mut failure = None;
+        let mut ready = Vec::with_capacity(instantiated.len());
+        for result in instantiated {
+            match result {
+                Ok(done) => ready.push(Mutex::new(Some(done))),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    ready.push(Mutex::new(None));
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+
+        // Phase 3: install the instantiated executables and measured costs back into each rank's
+        // runners in microseconds.
+        self.each("installing instantiated warm-up graphs", |index, _| {
+            let done = lock(&ready[index]).take().unwrap_or_default();
+            Box::new(move |runners: &mut [Box<dyn Runner>]| {
+                for (runner_index, items) in done {
+                    if let Some(runner) = runners.get(runner_index) {
+                        runner.graphs().install_instantiated(items);
+                    }
+                }
                 Ok(())
             })
         })?;

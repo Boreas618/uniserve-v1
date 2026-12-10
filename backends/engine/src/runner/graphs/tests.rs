@@ -1842,3 +1842,126 @@ fn faulted_front_stream_point_freezes_queue_without_returning_faulted_graph_leas
     );
     assert_eq!(passed, 0);
 }
+
+#[test]
+fn plan_instantiate_executes_off_worker_in_deterministic_order_and_guards_renewals() {
+    let (runner, serving) = captured();
+    let buckets = runner.buckets();
+    assert!(
+        buckets.len() >= 2,
+        "test runner must hold at least 2 captured buckets"
+    );
+    let gen_num = serving.number();
+    let meta_backend = match ops::meta() {
+        Device::Backend(backend) => backend,
+        Device::Cpu => panic!("ops::meta() must return a backend device"),
+    };
+
+    // Attach real uninstantiated `MetaRecording` executables to every captured graph, marking the
+    // last bucket `at_first_replay = true` so we verify eager warm-up filtering.
+    let deferred_bucket = buckets.last().unwrap().clone();
+    {
+        let mut state = runner.graphs.state.borrow_mut();
+        for bucket in &buckets {
+            let graph = state.graphs.get_mut(&(bucket.clone(), gen_num)).unwrap();
+            let recording = meta_backend.capture(&mut || Ok(())).unwrap();
+            graph.executable = Some(super::capture::Executable::new(recording, Vec::new()));
+            graph.at_first_replay = *bucket == deferred_bucket;
+        }
+    }
+
+    let device = platform::DeviceId(9_300);
+    let plans = runner.graphs.plan_instantiate_on(device).unwrap();
+    let mut expected_buckets: Vec<Bucket> = buckets
+        .iter()
+        .filter(|bucket| **bucket != deferred_bucket)
+        .cloned()
+        .collect();
+    expected_buckets.sort();
+    assert_eq!(plans.len(), expected_buckets.len());
+
+    // Execute every plan off-worker on a separate OS thread (compile-time proof that
+    // `PendingInstantiation` and `InstantiatedGraph` are `Send`), leaving `Graphs` untouched until
+    // `install_instantiated` runs.
+    let built = std::thread::spawn(move || {
+        plans
+            .into_iter()
+            .map(super::update::PendingInstantiation::execute)
+            .collect::<Result<Vec<_>>>()
+    })
+    .join()
+    .expect("off-worker instantiation thread must not panic")
+    .unwrap();
+
+    // Before install, the runner's originals remain uninstantiated (abort-safe).
+    assert!(runner.graphs.resident().is_empty());
+
+    runner.graphs.install_instantiated(built);
+
+    // Every non-deferred bucket is now instantiated and reported by `resident()`, while the
+    // `at_first_replay` bucket remains uninstantiated.
+    let resident_buckets: Vec<Bucket> = runner
+        .graphs
+        .resident()
+        .into_iter()
+        .map(|(bucket, _)| bucket)
+        .collect();
+    assert_eq!(resident_buckets, expected_buckets);
+    {
+        let state = runner.graphs.state.borrow();
+        let deferred = state
+            .graphs
+            .get(&(deferred_bucket.clone(), gen_num))
+            .unwrap();
+        assert!(deferred.executable.as_ref().unwrap().renewed().is_none());
+    }
+
+    // Idempotent once current: planning again produces no work.
+    assert!(
+        runner
+            .graphs
+            .plan_instantiate_on(device)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Simulate a concurrent newer renewal already installed on the worker (`renewals = Some(r + 1)`)
+    // and verify that an older off-worker batch (`renewals = Some(r)`) cannot regress `renewed()`
+    // or overwrite recorded `costs.bytes`.
+    let current = crate::profiling::graph_renewals();
+    let newer = current + 1;
+    let first_bucket = expected_buckets[0].clone();
+    {
+        let mut state = runner.graphs.state.borrow_mut();
+        let graph = state
+            .graphs
+            .get_mut(&(first_bucket.clone(), gen_num))
+            .unwrap();
+        graph.costs.bytes = Some(4096);
+        graph.executable.as_mut().unwrap().set_renewed(None);
+    }
+    let stale_plans = runner.graphs.plan_instantiate_on(device).unwrap();
+    assert_eq!(stale_plans.len(), 1);
+    let stale_built: Vec<_> = stale_plans
+        .into_iter()
+        .map(|plan| plan.execute().unwrap())
+        .collect();
+
+    // Advance the worker's installed renewal ahead of `stale_built` before installing `stale_built`.
+    {
+        let mut state = runner.graphs.state.borrow_mut();
+        let graph = state
+            .graphs
+            .get_mut(&(first_bucket.clone(), gen_num))
+            .unwrap();
+        graph.executable.as_mut().unwrap().set_renewed(Some(newer));
+    }
+    runner.graphs.install_instantiated(stale_built);
+
+    {
+        let state = runner.graphs.state.borrow();
+        let graph = state.graphs.get(&(first_bucket, gen_num)).unwrap();
+        assert_eq!(graph.executable.as_ref().unwrap().renewed(), Some(newer));
+        assert_eq!(graph.costs.bytes, Some(4096));
+    }
+}
