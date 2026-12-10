@@ -75,11 +75,7 @@ VARIABLES
     phase,
     nextGen,
     keptGen,
-    examined,
-    pending,
-    switched,
-    held,
-    unexamined,
+    role,
     active,
     evictedUnexamined,
     \* 3. Capture coordinator state (`capVars`)
@@ -125,7 +121,7 @@ VARIABLES
     tWait
 
 leaseVars == <<mapped, epoch, owned, gstate, names, leases, launched, observed, queue, replays, retargeted>>
-lcVars == <<serving, phase, nextGen, keptGen, examined, pending, switched, held, unexamined, active, evictedUnexamined>>
+lcVars == <<serving, phase, nextGen, keptGen, role, active, evictedUnexamined>>
 capVars == <<activeWork, queuedWork, defaultInst, stash, bgCancelled, retired, pendingDrains, drained,
              renewPending, staleInstallViolation, renewBlockedViolation>>
 gateVars == <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
@@ -136,6 +132,7 @@ gateVars == <<cpActiveA, cpActiveB, cpWaitA, cpWaitB, cpDeferB, cpPreferA,
               tGroupGraph, tGroupEager, tDrvDepth, tWait>>
 vars == <<leaseVars, lcVars, capVars, gateVars>>
 
+BucketRoles == {"none", "pending", "held", "switched", "unexamined"}
 Items == [kind : {"replay", "point"}, g : Graphs]
 WorkerKeys == Runners \X WorkerBuckets
 MaxGateActive == Cardinality(Threads)
@@ -160,9 +157,9 @@ CapGenLeaseHeld(g) ==
 \* Dual-generation lifecycle `computes_at(b, stamp)`.
 LcComputesAt(b, stamp) ==
     LET base ==
-            CASE phase = "preparing" /\ b \in switched -> nextGen
-              [] phase = "trial"     /\ b \in held     -> keptGen
-              [] OTHER                                 -> serving
+            IF phase = "preparing" /\ role[b] = "switched" THEN nextGen
+            ELSE IF phase = "trial" /\ role[b] \in {"pending", "held"} THEN keptGen
+            ELSE serving
     IN IF stamp < base THEN stamp ELSE base
 
 \* Newest active generation <= top holding a graph for `b` (0 if none).
@@ -175,7 +172,7 @@ LcChosen(b, stamp) ==
     LET top == LcComputesAt(b, stamp)
     IN IF /\ phase = "trial"
           /\ top = serving
-          /\ b \in unexamined
+          /\ role[b] = "unexamined"
           /\ "UnexaminedUsedAsTrial" \notin Hazards
        THEN IF <<b, top>> \in active THEN top ELSE 0
        ELSE LcServedGen(b, top)
@@ -290,11 +287,7 @@ TypeOK ==
     /\ phase \in {"steady", "preparing", "trial"}
     /\ nextGen \in 0..MaxGen
     /\ keptGen \in 0..MaxGen
-    /\ examined \in SUBSET Buckets
-    /\ pending \in SUBSET Buckets
-    /\ switched \in SUBSET Buckets
-    /\ held \in SUBSET Buckets
-    /\ unexamined \in SUBSET Buckets
+    /\ role \in [Buckets -> BucketRoles]
     /\ active \in SUBSET (Buckets \X (1..MaxGen))
     /\ evictedUnexamined \in SUBSET (Buckets \X (1..MaxGen))
     \* 3. Capture coordinator
@@ -353,11 +346,7 @@ Init ==
     /\ phase = "steady"
     /\ nextGen = 0
     /\ keptGen = 0
-    /\ examined = {}
-    /\ pending = {}
-    /\ switched = {}
-    /\ held = {}
-    /\ unexamined = {}
+    /\ role = [b \in Buckets |-> "none"]
     /\ active = {}
     /\ evictedUnexamined = {}
     \* 3. Capture coordinator
@@ -499,7 +488,7 @@ LcInstallSteady(b) ==
     /\ phase = "steady"
     /\ <<b, serving>> \notin active
     /\ active' = active \cup {<<b, serving>>}
-    /\ UNCHANGED <<serving, phase, nextGen, keptGen, examined, pending, switched, held, unexamined, evictedUnexamined>>
+    /\ UNCHANGED <<serving, phase, nextGen, keptGen, role, evictedUnexamined>>
     /\ UNCHANGED <<leaseVars, capVars, gateVars>>
 
 \* Begin preparing generation `n > serving` over examined subset `E \subseteq Buckets`.
@@ -510,23 +499,19 @@ LcPrepare(n, E) ==
     /\ phase' = "preparing"
     /\ nextGen' = n
     /\ keptGen' = 0
-    /\ examined' = E
-    /\ pending' = E
-    /\ switched' = {}
-    /\ held' = {}
-    /\ unexamined' = {}
+    /\ role' = [b \in Buckets |-> IF b \in E THEN "pending" ELSE "none"]
     /\ UNCHANGED <<serving, active, evictedUnexamined>>
     /\ UNCHANGED <<leaseVars, capVars, gateVars>>
 
 \* Background capture installs examined bucket `b` for the preparing or trial generation.
 LcInstallBg(b, g) ==
     /\ EnableLifecycle
-    /\ b \in pending
+    /\ role[b] = "pending"
     /\ \/ (phase = "preparing" /\ g = nextGen)
        \/ (phase = "trial" /\ g = serving)
-    /\ pending' = pending \ {b}
+    /\ role' = [role EXCEPT ![b] = "held"]
     /\ active' = active \cup {<<b, g>>}
-    /\ UNCHANGED <<serving, phase, nextGen, keptGen, examined, switched, held, unexamined, evictedUnexamined>>
+    /\ UNCHANGED <<serving, phase, nextGen, keptGen, evictedUnexamined>>
     /\ UNCHANGED <<leaseVars, capVars, gateVars>>
 
 \* On-demand cold capture during `Preparing` or `Trial` (for serving, next, or kept).
@@ -534,35 +519,30 @@ LcInstallOnDemand(b, g) ==
     /\ EnableLifecycle
     /\ <<b, g>> \notin active
     /\ \/ /\ phase = "preparing" /\ g = serving
-          /\ unexamined' = IF b \notin examined THEN unexamined \cup {b} ELSE unexamined
-          /\ UNCHANGED <<pending, held>>
+          /\ role' = IF role[b] = "none" THEN [role EXCEPT ![b] = "unexamined"] ELSE role
        \/ /\ phase = "preparing" /\ g = nextGen
-          /\ pending' = pending \ {b}
-          /\ UNCHANGED <<held, unexamined>>
+          /\ role' = IF role[b] = "pending" THEN [role EXCEPT ![b] = "held"] ELSE role
        \/ /\ phase = "trial" /\ g = serving
-          /\ pending' = pending \ {b}
-          /\ held' = held \ {b}
-          /\ unexamined' = unexamined \ {b}
+          /\ role' = [role EXCEPT ![b] = "none"]
        \/ /\ phase = "trial" /\ g = keptGen
-          /\ UNCHANGED <<pending, held, unexamined>>
+          /\ UNCHANGED role
     /\ active' = active \cup {<<b, g>>}
-    /\ UNCHANGED <<serving, phase, nextGen, keptGen, examined, switched, evictedUnexamined>>
+    /\ UNCHANGED <<serving, phase, nextGen, keptGen, evictedUnexamined>>
     /\ UNCHANGED <<leaseVars, capVars, gateVars>>
 
 \* Switch an installed examined bucket ahead (hot subset) or release a held bucket during trial.
 LcSwitchBucket(b) ==
     /\ EnableLifecycle
-    /\ b \notin pending
-    /\ \/ /\ phase = "preparing" /\ b \in examined /\ b \notin switched
-          /\ switched' = switched \cup {b}
-          /\ UNCHANGED held
-       \/ /\ phase = "trial" /\ b \in held
-          /\ held' = held \ {b}
-          /\ UNCHANGED switched
-    /\ UNCHANGED <<serving, phase, nextGen, keptGen, examined, pending, unexamined, active, evictedUnexamined>>
+    /\ role[b] = "held"
+    /\ \/ /\ phase = "preparing"
+          /\ role' = [role EXCEPT ![b] = "switched"]
+       \/ /\ phase = "trial"
+          /\ role' = [role EXCEPT ![b] = "none"]
+    /\ UNCHANGED <<serving, phase, nextGen, keptGen, active, evictedUnexamined>>
     /\ UNCHANGED <<leaseVars, capVars, gateVars>>
 
-\* Switch whole into `Trial` once the hot subset is switched; unswitched examined buckets enter `held`.
+\* Switch whole into `Trial` once the hot subset is switched; switched buckets leave `role` while
+\* pending, held, and unexamined buckets retain their role.
 LcSwitch ==
     /\ EnableLifecycle
     /\ phase = "preparing"
@@ -570,20 +550,19 @@ LcSwitch ==
     /\ serving' = nextGen
     /\ phase' = "trial"
     /\ nextGen' = 0
-    /\ held' = examined \ switched
-    /\ examined' = {}
-    /\ switched' = {}
-    /\ UNCHANGED <<pending, unexamined, active, evictedUnexamined>>
+    /\ role' = [b \in Buckets |-> IF role[b] = "switched" THEN "none" ELSE role[b]]
+    /\ UNCHANGED <<active, evictedUnexamined>>
     /\ UNCHANGED <<leaseVars, capVars, gateVars>>
 
-\* Commit `Trial`: requires `pending = {}`. Evicts superseded graphs AND unexamined older-gen
-\* cold buckets. Hazard `UnexaminedLeakedAtCommit`: omits evicting unexamined older-gen buckets.
+\* Commit `Trial`: requires no bucket with role `"pending"`. Evicts superseded graphs AND
+\* unexamined older-gen cold buckets. Hazard `UnexaminedLeakedAtCommit`: omits evicting unexamined
+\* older-gen buckets.
 LcCommit ==
     /\ EnableLifecycle
     /\ phase = "trial"
-    /\ pending = {}
+    /\ \A b \in Buckets : role[b] # "pending"
     /\ LET superseded == {x \in active : \E y \in active : y[1] = x[1] /\ y[2] > x[2]}
-           staleUnex  == {x \in active : x[1] \in unexamined /\ x[2] # serving}
+           staleUnex  == {x \in active : role[x[1]] = "unexamined" /\ x[2] # serving}
            evicted    == IF "UnexaminedLeakedAtCommit" \in Hazards
                          THEN superseded
                          ELSE superseded \cup staleUnex
@@ -592,11 +571,7 @@ LcCommit ==
     /\ phase' = "steady"
     /\ nextGen' = 0
     /\ keptGen' = 0
-    /\ examined' = {}
-    /\ pending' = {}
-    /\ switched' = {}
-    /\ held' = {}
-    /\ unexamined' = {}
+    /\ role' = [b \in Buckets |-> "none"]
     /\ UNCHANGED <<serving>>
     /\ UNCHANGED <<leaseVars, capVars, gateVars>>
 
@@ -612,11 +587,7 @@ LcRollback ==
     /\ phase' = "steady"
     /\ nextGen' = 0
     /\ keptGen' = 0
-    /\ examined' = {}
-    /\ pending' = {}
-    /\ switched' = {}
-    /\ held' = {}
-    /\ unexamined' = {}
+    /\ role' = [b \in Buckets |-> "none"]
     /\ UNCHANGED evictedUnexamined
     /\ UNCHANGED <<leaseVars, capVars, gateVars>>
 
@@ -1472,16 +1443,15 @@ RetargetLeaseInherited ==
 
 UnexaminedNeverServedAsTrial ==
     phase = "trial" =>
-        \A b \in unexamined :
-            LcComputesAt(b, serving) = serving => LcChosen(b, serving) \in {0, serving}
+        \A b \in Buckets :
+            (role[b] = "unexamined" /\ LcComputesAt(b, serving) = serving) => LcChosen(b, serving) \in {0, serving}
 
 UnexaminedEvictedOnCommit ==
     active \cap evictedUnexamined = {}
 
 PendingEmptyBeforeCommit ==
-    /\ (phase = "steady" => pending = {})
-    /\ (phase = "preparing" => pending \subseteq examined /\ switched \subseteq examined /\ switched \cap pending = {})
-    /\ (phase = "trial" => pending \subseteq held)
+    /\ (phase = "steady" => \A b \in Buckets : role[b] = "none")
+    /\ (phase = "trial" => \A b \in Buckets : role[b] # "switched")
 
 NoStaleInstallAfterCancel ==
     /\ ~staleInstallViolation
@@ -1560,7 +1530,7 @@ NoDropBeforeLastReplay == ~\E g \in Graphs : gstate[g] = "dropped" /\ \E i \in 1
 NoRemapAfterGraph == ~\E r \in Ranges, g \in Graphs : epoch[r] > 0 /\ \E e \in 0..MaxMaps : <<r, e>> \in names[g]
 NoRetargetWitness == retargeted = {}
 NoUnexaminedCommitWitness == evictedUnexamined = {}
-NoUnexaminedTrialWitness == ~(phase = "trial" /\ unexamined # {})
+NoUnexaminedTrialWitness == ~(phase = "trial" /\ \E b \in Buckets : role[b] = "unexamined")
 NoDrainedWitness == drained = {}
 NoRenewWitness == ~\E r \in Runners : defaultInst[r] # (IF CaptureGens = {} THEN 1 ELSE CHOOSE g \in CaptureGens : \A g2 \in CaptureGens : g <= g2)
 NoValidNestingWitness == ~\E t \in Threads : tDevWin[t] /\ tPlanDepth[t] > 0 /\ tGraphDrv[t] /\ tDrvDepth[t] > 0

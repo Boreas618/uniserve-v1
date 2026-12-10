@@ -10,8 +10,8 @@
 //!    - Inductive proof of `NoUnmappedUse` and `RetargetLeaseInherited`.
 //! 2. **Dual-generation hot-first / lazy-cold bucket lifecycle** (`runner/graphs/update.rs`):
 //!    - `Phase::{Steady, Preparing, Trial}`, `serving`, `next_gen`, `kept_gen`;
-//!    - `examined`, `pending`, `switched`, `held`, and `unexamined` cold buckets captured on-demand
-//!      under `serving`/`kept` after preparation began;
+//!    - Single `roles: DenseMap<BucketId, BucketRole>` table assigning each in-flight bucket at
+//!      most one mutually exclusive role (`Pending`, `Held`, `Switched`, or `Unexamined`);
 //!    - Inductive proofs of `UnexaminedNeverServedAsTrial`, `UnexaminedEvictedOnCommit`,
 //!      `UnexaminedPreservedOnRollback`, `PendingEmptyBeforeCommit`, and `IdempotentInstall`.
 
@@ -38,6 +38,26 @@ pub enum Phase {
     Preparing,
     /// `serving` (the newly switched generation) serves on trial while `kept_gen` is retained.
     Trial,
+}
+
+/// Role of a bucket within an in-flight generation update (`Preparing` or `Trial`).
+///
+/// Every bucket holds at most one role at any time (buckets not participating in the update are
+/// absent from [`GraphLifecycle::roles`]), making subset and disjointness invariants structural.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BucketRole {
+    /// Examined bucket whose capture or retarget result is not yet installed; continues to serve
+    /// the previous generation (`serving` in `Preparing`, `kept_gen` in `Trial`).
+    Pending,
+    /// Examined bucket whose result is installed but still held on the previous generation until
+    /// switched via [`GraphLifecycle::switch_buckets`].
+    Held,
+    /// Examined bucket switched ahead to `next_gen` during `Preparing` (cleared when entering
+    /// `Trial`, where `serving` is the new generation).
+    Switched,
+    /// Cold bucket captured on-demand under the previous generation after preparation began and
+    /// never examined for the preparing/trial generation.
+    Unexamined,
 }
 
 /// Lifecycle state of an individual captured graph handle.
@@ -196,17 +216,8 @@ pub struct GraphLifecycle {
     pub next_gen: Option<GenId>,
     /// Generation replaced when entering trial (`Some` iff `phase == Phase::Trial`).
     pub kept_gen: Option<GenId>,
-    /// Buckets examined by the in-flight preparation (`Preparing` only).
-    pub examined: DenseMap<BucketId, bool>,
-    /// Examined buckets whose capture/retarget result has not yet been installed.
-    pub pending: DenseMap<BucketId, bool>,
-    /// Examined buckets switched ahead during `Preparing`.
-    pub switched: DenseMap<BucketId, bool>,
-    /// Examined buckets still held on `kept_gen` during `Trial`.
-    pub held: DenseMap<BucketId, bool>,
-    /// Cold buckets captured on-demand under `serving`/`kept` after preparation began and never
-    /// examined for the preparing/trial generation.
-    pub unexamined: DenseMap<BucketId, bool>,
+    /// Per-bucket update role table (empty in `Steady`; never contains `Switched` in `Trial`).
+    pub roles: DenseMap<BucketId, BucketRole>,
     /// Active installed graphs: `(bucket, generation) -> GraphId`.
     pub active: DenseMap<(BucketId, GenId), GraphId>,
     /// Monotonic counter allocating unique [`GraphId`] values.
@@ -226,12 +237,23 @@ pub struct GraphLifecycle {
 }
 
 impl GraphLifecycle {
+    /// Spec helper: whether `bucket` currently holds `role` in [`Self::roles`].
+    pub open spec fn spec_role_is(&self, bucket: BucketId, role: BucketRole) -> bool {
+        self.roles.dom_spec().contains(bucket) && self.roles.map_view()[bucket] == role
+    }
+
+    /// Spec helper: whether any bucket currently has role [`BucketRole::Pending`].
+    pub open spec fn spec_has_pending(&self) -> bool {
+        exists|b: BucketId|
+            self.roles.dom_spec().contains(b) && self.roles.map_view()[b] == BucketRole::Pending
+    }
+
     /// Spec helper: generation `bucket` computes at under optional batch `stamp`.
     pub closed spec fn spec_computes_at(&self, bucket: BucketId, stamp: Option<GenId>) -> GenId {
         let base = match self.phase {
             Phase::Preparing => {
                 match self.next_gen {
-                    Some(next) => if self.switched.dom_spec().contains(bucket) {
+                    Some(next) => if self.spec_role_is(bucket, BucketRole::Switched) {
                         next
                     } else {
                         self.serving
@@ -241,7 +263,9 @@ impl GraphLifecycle {
             }
             Phase::Trial => {
                 match self.kept_gen {
-                    Some(kept) => if self.held.dom_spec().contains(bucket) {
+                    Some(kept) => if self.spec_role_is(bucket, BucketRole::Pending)
+                        || self.spec_role_is(bucket, BucketRole::Held)
+                    {
                         kept
                     } else {
                         self.serving
@@ -356,16 +380,13 @@ impl GraphLifecycle {
                 && self.active.dom_spec().contains(k2)
                 && k1 != k2
                 ==> self.active.map_view()[k1] != self.active.map_view()[k2]
-        // Phase-specific structural invariants.
+        // Phase-specific structural invariants. Disjointness among `Pending`, `Held`, `Switched`,
+        // and `Unexamined` holds automatically from the single `roles` map.
         &&& match self.phase {
             Phase::Steady => {
                 &&& self.next_gen.is_none()
                 &&& self.kept_gen.is_none()
-                &&& self.examined.dom_spec().is_empty()
-                &&& self.pending.dom_spec().is_empty()
-                &&& self.switched.dom_spec().is_empty()
-                &&& self.held.dom_spec().is_empty()
-                &&& self.unexamined.dom_spec().is_empty()
+                &&& self.roles.dom_spec().is_empty()
             }
             Phase::Preparing => {
                 &&& match self.next_gen {
@@ -373,19 +394,6 @@ impl GraphLifecycle {
                     None => false,
                 }
                 &&& self.kept_gen.is_none()
-                &&& self.held.dom_spec().is_empty()
-                &&& forall|b: BucketId|
-                    #![trigger self.pending.dom_spec().contains(b)]
-                    self.pending.dom_spec().contains(b) ==> self.examined.dom_spec().contains(b)
-                &&& forall|b: BucketId|
-                    #![trigger self.switched.dom_spec().contains(b)]
-                    self.switched.dom_spec().contains(b) ==> (
-                        self.examined.dom_spec().contains(b)
-                            && !self.pending.dom_spec().contains(b)
-                    )
-                &&& forall|b: BucketId|
-                    #![trigger self.unexamined.dom_spec().contains(b)]
-                    self.unexamined.dom_spec().contains(b) ==> !self.examined.dom_spec().contains(b)
             }
             Phase::Trial => {
                 &&& self.next_gen.is_none()
@@ -393,14 +401,10 @@ impl GraphLifecycle {
                     Some(k) => k != self.serving,
                     None => false,
                 }
-                &&& self.examined.dom_spec().is_empty()
-                &&& self.switched.dom_spec().is_empty()
                 &&& forall|b: BucketId|
-                    #![trigger self.pending.dom_spec().contains(b)]
-                    self.pending.dom_spec().contains(b) ==> self.held.dom_spec().contains(b)
-                &&& forall|b: BucketId|
-                    #![trigger self.unexamined.dom_spec().contains(b)]
-                    self.unexamined.dom_spec().contains(b) ==> !self.held.dom_spec().contains(b)
+                    #![trigger self.roles.dom_spec().contains(b)]
+                    self.roles.dom_spec().contains(b)
+                        ==> self.roles.map_view()[b] != BucketRole::Switched
             }
         }
     }
@@ -453,11 +457,7 @@ impl GraphLifecycle {
             phase: Phase::Steady,
             next_gen: None,
             kept_gen: None,
-            examined: DenseMap::new(),
-            pending: DenseMap::new(),
-            switched: DenseMap::new(),
-            held: DenseMap::new(),
-            unexamined: DenseMap::new(),
+            roles: DenseMap::new(),
             active: DenseMap::new(),
             next_graph_id: 1,
             ranges: DenseMap::new(),
@@ -676,11 +676,7 @@ impl GraphLifecycle {
             final(self).phase == old(self).phase,
             final(self).next_gen == old(self).next_gen,
             final(self).kept_gen == old(self).kept_gen,
-            final(self).examined == old(self).examined,
-            final(self).pending == old(self).pending,
-            final(self).switched == old(self).switched,
-            final(self).held == old(self).held,
-            final(self).unexamined == old(self).unexamined,
+            final(self).roles == old(self).roles,
             final(self).active == old(self).active,
             final(self).outputs == old(self).outputs,
             match res {
@@ -730,11 +726,7 @@ impl GraphLifecycle {
                 self.phase == old(self).phase,
                 self.next_gen == old(self).next_gen,
                 self.kept_gen == old(self).kept_gen,
-                self.examined == old(self).examined,
-                self.pending == old(self).pending,
-                self.switched == old(self).switched,
-                self.held == old(self).held,
-                self.unexamined == old(self).unexamined,
+                self.roles == old(self).roles,
                 self.active == old(self).active,
                 self.ranges == old(self).ranges,
                 gid == old(self).next_graph_id,
@@ -776,11 +768,7 @@ impl GraphLifecycle {
             final(self).phase == old(self).phase,
             final(self).next_gen == old(self).next_gen,
             final(self).kept_gen == old(self).kept_gen,
-            final(self).examined == old(self).examined,
-            final(self).pending == old(self).pending,
-            final(self).switched == old(self).switched,
-            final(self).held == old(self).held,
-            final(self).unexamined == old(self).unexamined,
+            final(self).roles == old(self).roles,
             final(self).active == old(self).active,
             final(self).ranges == old(self).ranges,
             final(self).graph_names == old(self).graph_names,
@@ -1221,14 +1209,17 @@ impl GraphLifecycle {
         match self.phase {
             Phase::Preparing => {
                 if let Some(next) = self.next_gen {
-                    if self.switched.contains_key(&bucket) {
+                    if matches!(self.roles.get(&bucket), Some(BucketRole::Switched)) {
                         top = next;
                     }
                 }
             }
             Phase::Trial => {
                 if let Some(kept) = self.kept_gen {
-                    if self.held.contains_key(&bucket) {
+                    if matches!(
+                        self.roles.get(&bucket),
+                        Some(BucketRole::Pending | BucketRole::Held)
+                    ) {
                         top = kept;
                     }
                 }
@@ -1341,7 +1332,7 @@ impl GraphLifecycle {
             },
             (self.phase == Phase::Trial
                 && self.spec_computes_at(bucket, stamp) == self.serving
-                && self.unexamined.dom_spec().contains(bucket)) ==> match res {
+                && self.spec_role_is(bucket, BucketRole::Unexamined)) ==> match res {
                 Some(g) => g == self.serving,
                 None => true,
             },
@@ -1351,7 +1342,7 @@ impl GraphLifecycle {
         // Prepare began must not be served as a valid graph of the trial generation.
         if matches!(self.phase, Phase::Trial)
             && top == self.serving
-            && self.unexamined.contains_key(&bucket)
+            && matches!(self.roles.get(&bucket), Some(BucketRole::Unexamined))
         {
             return if self.active.contains_key(&(bucket, top)) {
                 Some(top)
@@ -1432,14 +1423,11 @@ impl GraphLifecycle {
                 self.next_gen == Some(next),
                 self.serving == old(self).serving,
                 next != old(self).serving,
-                self.switched.dom_spec().is_empty(),
-                self.unexamined.dom_spec().is_empty(),
                 0 <= i <= buckets@.len(),
             decreases buckets@.len() - i,
         {
             let b = buckets[i];
-            let _ = self.examined.insert(b, true);
-            let _ = self.pending.insert(b, true);
+            let _ = self.roles.insert(b, BucketRole::Pending);
             i = i + 1;
         }
         Ok(())
@@ -1485,7 +1473,7 @@ impl GraphLifecycle {
                 if self.next_gen != Some(number) {
                     return Err(LifecycleError::WrongGeneration);
                 }
-                if !self.pending.contains_key(&bucket) {
+                if !matches!(self.roles.get(&bucket), Some(BucketRole::Pending)) {
                     if already {
                         return Ok(InstallOutcome::AlreadyInstalled);
                     }
@@ -1496,7 +1484,7 @@ impl GraphLifecycle {
                 if serving != number {
                     return Err(LifecycleError::WrongGeneration);
                 }
-                if !self.pending.contains_key(&bucket) {
+                if !matches!(self.roles.get(&bucket), Some(BucketRole::Pending)) {
                     if already {
                         return Ok(InstallOutcome::AlreadyInstalled);
                     }
@@ -1516,7 +1504,7 @@ impl GraphLifecycle {
             }
         }
 
-        // Validate and create graph handle before consuming `pending` so a refused range leaves
+        // Validate and create graph handle before consuming `Pending` so a refused range leaves
         // state completely unchanged.
         let gid = if has_graph && !already {
             Some(self.create_live_graph(ranges)?)
@@ -1524,7 +1512,7 @@ impl GraphLifecycle {
             None
         };
         if !matches!(self.phase, Phase::Steady) {
-            let _ = self.pending.remove(&bucket);
+            let _ = self.roles.insert(bucket, BucketRole::Held);
         }
         if let Some(id) = gid {
             let _ = self.active.insert((bucket, number), id);
@@ -1563,18 +1551,18 @@ impl GraphLifecycle {
             Phase::Steady => {}
             Phase::Preparing => {
                 if serving == number {
-                    if !self.examined.contains_key(&bucket) {
-                        let _ = self.unexamined.insert(bucket, true);
+                    // Buckets already in `roles` are either examined (`Pending`/`Held`/`Switched`)
+                    // or already `Unexamined`; only absent cold buckets enter `Unexamined`.
+                    if !self.roles.contains_key(&bucket) {
+                        let _ = self.roles.insert(bucket, BucketRole::Unexamined);
                     }
-                } else {
-                    let _ = self.pending.remove(&bucket);
+                } else if matches!(self.roles.get(&bucket), Some(BucketRole::Pending)) {
+                    let _ = self.roles.insert(bucket, BucketRole::Held);
                 }
             }
             Phase::Trial => {
                 if serving == number {
-                    let _ = self.pending.remove(&bucket);
-                    let _ = self.held.remove(&bucket);
-                    let _ = self.unexamined.remove(&bucket);
+                    let _ = self.roles.remove(&bucket);
                 }
             }
         }
@@ -1593,11 +1581,7 @@ impl GraphLifecycle {
             final(self).phase == old(self).phase,
             final(self).next_gen == old(self).next_gen,
             final(self).kept_gen == old(self).kept_gen,
-            final(self).examined == old(self).examined,
-            final(self).pending == old(self).pending,
-            final(self).switched == old(self).switched,
-            final(self).held == old(self).held,
-            final(self).unexamined == old(self).unexamined,
+            final(self).roles == old(self).roles,
             final(self).active == old(self).active,
             final(self).outputs == old(self).outputs,
             match res {
@@ -1688,11 +1672,7 @@ impl GraphLifecycle {
                 self.phase == old(self).phase,
                 self.next_gen == old(self).next_gen,
                 self.kept_gen == old(self).kept_gen,
-                self.examined == old(self).examined,
-                self.pending == old(self).pending,
-                self.switched == old(self).switched,
-                self.held == old(self).held,
-                self.unexamined == old(self).unexamined,
+                self.roles == old(self).roles,
                 self.active == old(self).active,
                 dst_gid == old(self).next_graph_id,
                 !old(self).graphs.dom_spec().contains(dst_gid),
@@ -1746,7 +1726,7 @@ impl GraphLifecycle {
         if self.active.contains_key(&(bucket, next)) {
             return Err(LifecycleError::BucketNotPending);
         }
-        if !self.pending.contains_key(&bucket) {
+        if !matches!(self.roles.get(&bucket), Some(BucketRole::Pending)) {
             return Err(LifecycleError::BucketNotPending);
         }
         let Some(src_gen) = self.served_gen(bucket, self.serving) else {
@@ -1756,13 +1736,13 @@ impl GraphLifecycle {
             return Err(LifecycleError::SourceGraphMissing);
         };
         let dst_gid = self.retarget_graph(src_gid)?;
-        let _ = self.pending.remove(&bucket);
+        let _ = self.roles.insert(bucket, BucketRole::Held);
         let _ = self.active.insert((bucket, next), dst_gid);
         Ok(dst_gid)
     }
 
     /// Switches `buckets` to `number` ahead of the remaining buckets (during `Preparing`) or
-    /// releases them from `held` (during `Trial`). Refuses if any target bucket is still pending.
+    /// releases them from `Held` (during `Trial`). Refuses if any target bucket is still `Pending`.
     pub fn switch_buckets(
         &mut self,
         number: GenId,
@@ -1786,12 +1766,11 @@ impl GraphLifecycle {
                         self.inv(),
                         0 <= ci <= buckets@.len(),
                         forall|j: int|
-                            0 <= j < ci ==> !(self.examined.dom_spec().contains(buckets@[j])
-                                && self.pending.dom_spec().contains(buckets@[j])),
+                            0 <= j < ci ==> !self.spec_role_is(buckets@[j], BucketRole::Pending),
                     decreases buckets@.len() - ci,
                 {
                     let b = buckets[ci];
-                    if self.examined.contains_key(&b) && self.pending.contains_key(&b) {
+                    if matches!(self.roles.get(&b), Some(BucketRole::Pending)) {
                         return Err(LifecycleError::BucketPending);
                     }
                     ci = ci + 1;
@@ -1803,14 +1782,13 @@ impl GraphLifecycle {
                         self.phase == Phase::Preparing,
                         0 <= i <= buckets@.len(),
                         forall|j: int|
-                            0 <= j < buckets@.len() ==> !(self.examined.dom_spec().contains(
-                                buckets@[j],
-                            ) && self.pending.dom_spec().contains(buckets@[j])),
+                            0 <= j < buckets@.len()
+                                ==> !self.spec_role_is(buckets@[j], BucketRole::Pending),
                     decreases buckets@.len() - i,
                 {
                     let b = buckets[i];
-                    if self.examined.contains_key(&b) {
-                        let _ = self.switched.insert(b, true);
+                    if matches!(self.roles.get(&b), Some(BucketRole::Held)) {
+                        let _ = self.roles.insert(b, BucketRole::Switched);
                     }
                     i = i + 1;
                 }
@@ -1826,12 +1804,11 @@ impl GraphLifecycle {
                         self.inv(),
                         0 <= ci <= buckets@.len(),
                         forall|j: int|
-                            0 <= j < ci ==> !(self.held.dom_spec().contains(buckets@[j])
-                                && self.pending.dom_spec().contains(buckets@[j])),
+                            0 <= j < ci ==> !self.spec_role_is(buckets@[j], BucketRole::Pending),
                     decreases buckets@.len() - ci,
                 {
                     let b = buckets[ci];
-                    if self.held.contains_key(&b) && self.pending.contains_key(&b) {
+                    if matches!(self.roles.get(&b), Some(BucketRole::Pending)) {
                         return Err(LifecycleError::BucketPending);
                     }
                     ci = ci + 1;
@@ -1843,13 +1820,13 @@ impl GraphLifecycle {
                         self.phase == Phase::Trial,
                         0 <= i <= buckets@.len(),
                         forall|j: int|
-                            0 <= j < buckets@.len() ==> !(self.held.dom_spec().contains(buckets@[j])
-                                && self.pending.dom_spec().contains(buckets@[j])),
+                            0 <= j < buckets@.len()
+                                ==> !self.spec_role_is(buckets@[j], BucketRole::Pending),
                     decreases buckets@.len() - i,
                 {
                     let b = buckets[i];
-                    if self.held.contains_key(&b) {
-                        let _ = self.held.remove(&b);
+                    if matches!(self.roles.get(&b), Some(BucketRole::Held)) {
+                        let _ = self.roles.remove(&b);
                     }
                     i = i + 1;
                 }
@@ -1878,44 +1855,97 @@ impl GraphLifecycle {
         if !matches!(self.phase, Phase::Preparing) || self.next_gen != Some(number) {
             return Err(LifecycleError::NotPreparing);
         }
-        let mut next_held: DenseMap<BucketId, bool> = DenseMap::new();
-        let n = self.examined.len();
+        // Buckets switched ahead during `Preparing` now serve `number` (`serving` in `Trial`),
+        // so only `Switched` entries leave `roles`; `Pending`, `Held`, and `Unexamined` remain.
+        let mut clear_switched: Vec<BucketId> = Vec::new();
+        let n = self.roles.len();
         let mut i: usize = 0;
         while i < n
             invariant
                 self.inv(),
                 self.phase == Phase::Preparing,
-                next_held.wf(),
-                n == self.examined.keys_spec().len(),
+                n == self.roles.keys_spec().len(),
                 0 <= i <= n,
-                forall|b: BucketId|
-                    next_held.dom_spec().contains(b) ==> (
-                        self.examined.dom_spec().contains(b)
-                            && !self.switched.dom_spec().contains(b)
-                    ),
                 forall|j: int|
-                    0 <= j < i && !self.switched.dom_spec().contains(self.examined.keys_spec()[j])
-                        ==> next_held.dom_spec().contains(self.examined.keys_spec()[j]),
+                    0 <= j < i && self.roles.vals_spec()[j] == BucketRole::Switched
+                        ==> clear_switched@.contains(#[trigger] self.roles.keys_spec()[j]),
             decreases n - i,
         {
-            let b = *self.examined.key_at(i);
-            if !self.switched.contains_key(&b) {
-                let _ = next_held.insert(b, true);
+            let b = *self.roles.key_at(i);
+            let r = *self.roles.val_at(i);
+            let ghost prev = clear_switched@;
+            if matches!(r, BucketRole::Switched) {
+                clear_switched.push(b);
+                proof {
+                    assert forall|j: int|
+                        0 <= j < i && self.roles.vals_spec()[j] == BucketRole::Switched
+                        implies clear_switched@.contains(#[trigger] self.roles.keys_spec()[j]) by {
+                        let x = self.roles.keys_spec()[j];
+                        let m = choose|m: int| 0 <= m < prev.len() && prev[m] == x;
+                        assert(clear_switched@[m] == x);
+                    };
+                    assert(clear_switched@[prev.len() as int] == b);
+                }
             }
             i = i + 1;
         }
+        let mut ri: usize = 0;
+        while ri < clear_switched.len()
+            invariant
+                self.inv(),
+                self.phase == Phase::Preparing,
+                self.serving == old(self).serving,
+                self.active == old(self).active,
+                self.graphs == old(self).graphs,
+                self.outputs == old(self).outputs,
+                old(self).roles.wf(),
+                0 <= ri <= clear_switched@.len(),
+                forall|j: int|
+                    0 <= j < ri ==> !self.roles.dom_spec().contains(#[trigger] clear_switched@[j]),
+                forall|b: BucketId|
+                    #![trigger self.roles.dom_spec().contains(b)]
+                    self.roles.dom_spec().contains(b) ==> (
+                        old(self).roles.dom_spec().contains(b)
+                            && self.roles.map_view()[b] == old(self).roles.map_view()[b]
+                    ),
+                forall|j: int|
+                    0 <= j < old(self).roles.keys_spec().len()
+                        && old(self).roles.vals_spec()[j] == BucketRole::Switched
+                        ==> clear_switched@.contains(#[trigger] old(self).roles.keys_spec()[j]),
+            decreases clear_switched@.len() - ri,
+        {
+            let b = clear_switched[ri];
+            let ghost prev_roles = self.roles;
+            let _ = self.roles.remove(&b);
+            proof {
+                assert forall|b2: BucketId|
+                    #![trigger self.roles.dom_spec().contains(b2)]
+                    self.roles.dom_spec().contains(b2) implies (
+                        old(self).roles.dom_spec().contains(b2)
+                            && self.roles.map_view()[b2] == old(self).roles.map_view()[b2]
+                    ) by {
+                    assert(b2 != b);
+                    assert(prev_roles.dom_spec().contains(b2));
+                    assert(self.roles.map_view()[b2] == prev_roles.map_view()[b2]);
+                };
+            }
+            ri = ri + 1;
+        }
         proof {
             assert forall|b: BucketId|
-                self.pending.dom_spec().contains(b) implies next_held.dom_spec().contains(b) by {
-                assert(self.examined.dom_spec().contains(b));
-                assert(!self.switched.dom_spec().contains(b));
-                let idx = choose|j: int|
-                    0 <= j < self.examined.keys_spec().len() && self.examined.keys_spec()[j] == b;
-                assert(next_held.dom_spec().contains(self.examined.keys_spec()[idx]));
-            };
-            assert forall|b: BucketId|
-                self.unexamined.dom_spec().contains(b) implies !next_held.dom_spec().contains(b) by {
-                assert(!self.examined.dom_spec().contains(b));
+                self.roles.dom_spec().contains(b)
+                implies self.roles.map_view()[b] != BucketRole::Switched by {
+                if self.roles.map_view()[b] == BucketRole::Switched {
+                    let idx = choose|j: int|
+                        0 <= j < old(self).roles.keys_spec().len()
+                            && old(self).roles.keys_spec()[j] == b;
+                    old(self).roles.lemma_map_view_at(idx);
+                    assert(old(self).roles.vals_spec()[idx] == BucketRole::Switched);
+                    assert(clear_switched@.contains(b));
+                    let rj = choose|j: int|
+                        0 <= j < clear_switched@.len() && clear_switched@[j] == b;
+                    assert(!self.roles.dom_spec().contains(clear_switched@[rj]));
+                }
             };
         }
         let kept = self.serving;
@@ -1923,19 +1953,61 @@ impl GraphLifecycle {
         self.phase = Phase::Trial;
         self.next_gen = None;
         self.kept_gen = Some(kept);
-        self.examined.clear();
-        self.switched.clear();
-        self.held = next_held;
         Ok(())
+    }
+
+    /// Whether any bucket currently has role [`BucketRole::Pending`].
+    fn has_pending(&self) -> (res: bool)
+        requires
+            self.roles.wf(),
+        ensures
+            res <==> self.spec_has_pending(),
+    {
+        let n = self.roles.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.roles.wf(),
+                n == self.roles.keys_spec().len(),
+                0 <= i <= n,
+                forall|j: int| 0 <= j < i ==> self.roles.vals_spec()[j] != BucketRole::Pending,
+            decreases n - i,
+        {
+            if matches!(*self.roles.val_at(i), BucketRole::Pending) {
+                proof {
+                    self.roles.lemma_map_view_at(i as int);
+                    let b = self.roles.keys_spec()[i as int];
+                    assert(self.roles.dom_spec().contains(b));
+                    assert(self.roles.map_view()[b] == BucketRole::Pending);
+                }
+                return true;
+            }
+            i = i + 1;
+        }
+        proof {
+            assert forall|b: BucketId|
+                !(self.roles.dom_spec().contains(b)
+                    && self.roles.map_view()[b] == BucketRole::Pending) by {
+                if self.roles.dom_spec().contains(b)
+                    && self.roles.map_view()[b] == BucketRole::Pending
+                {
+                    let idx = choose|j: int|
+                        0 <= j < self.roles.keys_spec().len() && self.roles.keys_spec()[j] == b;
+                    self.roles.lemma_map_view_at(idx);
+                    assert(self.roles.vals_spec()[idx] != BucketRole::Pending);
+                }
+            };
+        }
+        false
     }
 
     /// Commits the trial of generation `number`.
     ///
     /// Proves:
-    /// - `PendingEmptyBeforeCommit`: refuses if any bucket is still pending;
-    /// - `UnexaminedEvictedOnCommit`: evicts every `(bucket, g)` where `bucket` was captured
-    ///   on-demand under `kept` after Prepare began (`bucket in unexamined`) and `g != number`,
-    ///   as well as every graph superseded by a newer generation for the same bucket.
+    /// - `PendingEmptyBeforeCommit`: refuses if any bucket is still `Pending`;
+    /// - `UnexaminedEvictedOnCommit`: evicts every `(bucket, g)` where `bucket` has role
+    ///   `Unexamined` and `g != number`, as well as every graph superseded by a newer generation
+    ///   for the same bucket.
     pub fn commit(&mut self, number: GenId) -> (res: Result<CommitPlan, LifecycleError>)
         requires
             old(self).inv(),
@@ -1945,11 +2017,11 @@ impl GraphLifecycle {
             res.is_ok() ==> (
                 old(self).phase == Phase::Trial
                     && old(self).serving == number
-                    && old(self).pending.dom_spec().is_empty()
+                    && !old(self).spec_has_pending()
                     && final(self).phase == Phase::Steady
                     && final(self).serving == number
                     && forall|b: BucketId, g: GenId|
-                        old(self).unexamined.dom_spec().contains(b) && g != number
+                        old(self).spec_role_is(b, BucketRole::Unexamined) && g != number
                             ==> !final(self).active.dom_spec().contains((b, g))
             ),
     {
@@ -1957,11 +2029,8 @@ impl GraphLifecycle {
             return Err(LifecycleError::NotTrial);
         }
         // Guard (`PendingEmptyBeforeCommit`): all examined buckets must be installed before commit.
-        if !self.pending.is_empty() {
+        if self.has_pending() {
             return Err(LifecycleError::PendingNotEmpty);
-        }
-        proof {
-            assert(self.pending.dom_spec() =~= Set::empty());
         }
 
         // Precompute the highest active generation per bucket in O(|active|) so supersession
@@ -2002,7 +2071,7 @@ impl GraphLifecycle {
                 forall|j: int|
                     0 <= j < i ==> {
                         let k = #[trigger] self.active.keys_spec()[j];
-                        (self.unexamined.dom_spec().contains(k.0) && k.1 != number)
+                        (self.spec_role_is(k.0, BucketRole::Unexamined) && k.1 != number)
                             ==> evict@.contains(k)
                     },
             decreases n - i,
@@ -2013,18 +2082,19 @@ impl GraphLifecycle {
                 None => false,
             };
             // Guard (`UnexaminedLeakedAtCommit`): evict unexamined cold buckets of older gens.
-            let stale_unexamined = self.unexamined.contains_key(&k.0) && k.1 != number;
+            let stale_unexamined =
+                matches!(self.roles.get(&k.0), Some(BucketRole::Unexamined)) && k.1 != number;
             let ghost prev_ev = evict@;
             if superseded || stale_unexamined {
                 evict.push(k);
                 proof {
                     assert forall|j: int| 0 <= j < i implies {
                         let key = #[trigger] self.active.keys_spec()[j];
-                        (self.unexamined.dom_spec().contains(key.0) && key.1 != number)
+                        (self.spec_role_is(key.0, BucketRole::Unexamined) && key.1 != number)
                             ==> evict@.contains(key)
                     } by {
                         let key = self.active.keys_spec()[j];
-                        if self.unexamined.dom_spec().contains(key.0) && key.1 != number {
+                        if self.spec_role_is(key.0, BucketRole::Unexamined) && key.1 != number {
                             let m = choose|m: int| 0 <= m < prev_ev.len() && prev_ev[m] == key;
                             assert(evict@[m] == key);
                         }
@@ -2043,7 +2113,7 @@ impl GraphLifecycle {
                 self.outputs == old(self).outputs,
                 self.phase == Phase::Trial,
                 self.serving == number,
-                self.unexamined == old(self).unexamined,
+                self.roles == old(self).roles,
                 0 <= ei <= evict@.len(),
                 forall|j: int|
                     0 <= j < ei ==> !self.active.dom_spec().contains(evict@[j]),
@@ -2052,7 +2122,7 @@ impl GraphLifecycle {
                 forall|j: int|
                     0 <= j < old(self).active.keys_spec().len() ==> {
                         let k = #[trigger] old(self).active.keys_spec()[j];
-                        (old(self).unexamined.dom_spec().contains(k.0) && k.1 != number)
+                        (old(self).spec_role_is(k.0, BucketRole::Unexamined) && k.1 != number)
                             ==> evict@.contains(k)
                     },
             decreases evict@.len() - ei,
@@ -2073,7 +2143,7 @@ impl GraphLifecycle {
 
         proof {
             assert forall|b: BucketId, g: GenId|
-                old(self).unexamined.dom_spec().contains(b) && g != number
+                old(self).spec_role_is(b, BucketRole::Unexamined) && g != number
                 implies !self.active.dom_spec().contains((b, g)) by {
                 if self.active.dom_spec().contains((b, g)) {
                     assert(old(self).active.dom_spec().contains((b, g)));
@@ -2090,11 +2160,7 @@ impl GraphLifecycle {
         self.phase = Phase::Steady;
         self.next_gen = None;
         self.kept_gen = None;
-        self.examined.clear();
-        self.pending.clear();
-        self.switched.clear();
-        self.held.clear();
-        self.unexamined.clear();
+        self.roles.clear();
         Ok(CommitPlan { evict })
     }
 
@@ -2220,11 +2286,7 @@ impl GraphLifecycle {
         self.phase = Phase::Steady;
         self.next_gen = None;
         self.kept_gen = None;
-        self.examined.clear();
-        self.pending.clear();
-        self.switched.clear();
-        self.held.clear();
-        self.unexamined.clear();
+        self.roles.clear();
         Ok(RollbackPlan {
             restored_serving,
             evict,
@@ -2237,16 +2299,18 @@ impl GraphLifecycle {
             self.inv(),
     {
         let mut out: Vec<BucketId> = Vec::new();
-        let n = self.pending.len();
+        let n = self.roles.len();
         let mut i: usize = 0;
         while i < n
             invariant
-                self.pending.wf(),
-                n == self.pending.keys_spec().len(),
+                self.roles.wf(),
+                n == self.roles.keys_spec().len(),
                 0 <= i <= n,
             decreases n - i,
         {
-            out.push(*self.pending.key_at(i));
+            if matches!(*self.roles.val_at(i), BucketRole::Pending) {
+                out.push(*self.roles.key_at(i));
+            }
             i = i + 1;
         }
         out
@@ -2258,7 +2322,24 @@ impl GraphLifecycle {
         requires
             self.inv(),
     {
-        matches!(self.phase, Phase::Trial) && !self.unexamined.is_empty()
+        if !matches!(self.phase, Phase::Trial) {
+            return false;
+        }
+        let n = self.roles.len();
+        let mut i: usize = 0;
+        while i < n
+            invariant
+                self.roles.wf(),
+                n == self.roles.keys_spec().len(),
+                0 <= i <= n,
+            decreases n - i,
+        {
+            if matches!(*self.roles.val_at(i), BucketRole::Unexamined) {
+                return true;
+            }
+            i = i + 1;
+        }
+        false
     }
 
     /// Behavioral step relation for [`Self::step`] covering every [`LifecycleInput`] variant.
@@ -2342,11 +2423,11 @@ impl GraphLifecycle {
             LifecycleInput::Commit { generation } => match out {
                 LifecycleOutput::Committed(_) => pre.phase == Phase::Trial
                     && pre.serving == generation
-                    && pre.pending.dom_spec().is_empty()
+                    && !pre.spec_has_pending()
                     && post.phase == Phase::Steady
                     && post.serving == generation
                     && (forall|b: BucketId, g: GenId|
-                        pre.unexamined.dom_spec().contains(b) && g != generation
+                        pre.spec_role_is(b, BucketRole::Unexamined) && g != generation
                             ==> !post.active.dom_spec().contains((b, g))),
                 LifecycleOutput::Refused(_) => true,
                 _ => false,
@@ -2478,11 +2559,7 @@ impl Machine for GraphLifecycle {
     type Output = LifecycleOutput;
 
     closed spec fn inv(&self) -> bool {
-        &&& self.examined.wf()
-        &&& self.pending.wf()
-        &&& self.switched.wf()
-        &&& self.held.wf()
-        &&& self.unexamined.wf()
+        &&& self.roles.wf()
         &&& self.active.wf()
         &&& self.ranges.wf()
         &&& self.graphs.wf()
