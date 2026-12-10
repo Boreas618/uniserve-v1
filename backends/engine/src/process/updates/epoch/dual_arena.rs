@@ -564,6 +564,75 @@ pub(crate) fn expand_arena(
     }
 
     if rw_sessions > 1 || ro_sessions > 1 {
+        // Cross-frontier `kv_ro <-> kv_rw` migration is strictly forbidden while another session
+        // shares `kv_ro` (`ExpandSingleSession`). However, `kv_rw` (`column = 3`) is always
+        // epoch-private (`rw_sessions <= 1`): when `kv_rw` is the target and unallocated
+        // numbering remains below `max_dual`, allocate new epoch-private `kv_rw` segments
+        // directly from GPU quota (triggering Storage Server reclaim against any draining
+        // predecessor's idle `kv_rw` without touching shared `kv_ro`).
+        if !target_is_ro && rw_sessions <= 1 && !reclaim_active {
+            let rw_segs = rw_units / seg_units;
+            let (rw_owned, ro_owned) = match (
+                binding.dual_layout(&groups, rw_num),
+                binding.dual_layout(&groups, ro_num),
+            ) {
+                (Ok(rw_layout), Ok(ro_layout)) => (
+                    rw_layout.map_or(rw_segs, |layout| layout.owned),
+                    ro_layout.map_or(ro_units / seg_units, |layout| layout.owned),
+                ),
+                (Err(error), _) | (_, Err(error)) => {
+                    cancel_local(0, false);
+                    return Err(error.into());
+                }
+            };
+            let max_segs = max_dual / seg_units;
+            let max_rw_owned = max_segs.saturating_sub(ro_owned);
+            let target_rw_owned = rw_owned.saturating_add(want_segs).min(max_rw_owned);
+            if target_rw_owned > rw_owned {
+                let grown = match try_grow_private_rw_under_shared_ro(
+                    head,
+                    binding,
+                    &groups,
+                    rw_num,
+                    (rw_units, rw_owned, target_rw_owned),
+                ) {
+                    Ok(grown) => grown,
+                    Err(error) => {
+                        cancel_local(0, false);
+                        return Err(error);
+                    }
+                };
+                if let Some((new_ro, new_rw, new_free)) = grown {
+                    let total_units = new_ro
+                        .saturating_add(new_rw)
+                        .saturating_add(new_free)
+                        .min(max_dual);
+                    let _ = inbox.send(Message::PoolCapacity(rw_num, total_units));
+                    let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+                    let reached = match send_resize(rw_num, new_rw.saturating_sub(rw_reserved)) {
+                        Ok(reached) => reached,
+                        Err(error) => {
+                            cancel_local(new_free, false);
+                            return Err(error);
+                        }
+                    };
+                    let _ = inbox.send(Message::PoolFree(rw_num, new_free));
+                    tracing::info!(
+                        target,
+                        donor,
+                        rw_sessions,
+                        ro_sessions,
+                        grown_segs = (new_rw / seg_units).saturating_sub(rw_segs),
+                        reached,
+                        new_ro,
+                        new_rw,
+                        new_free,
+                        "grew epoch-private kv_rw segments while kv_ro remained shared"
+                    );
+                    return Ok(());
+                }
+            }
+        }
         // Settle locally without issuing `Message::Resize` (`Request::Lease`), preventing any
         // shared-ledger lease theft from a peer epoch's concurrent `Promote`, while zeroing any
         // phantom `free_units` so `DualExpandPolicy` immediately enforces `SharedSession`.
@@ -877,4 +946,400 @@ pub(in crate::process::updates) fn try_rehome_unmapped_ro_tail(
     binding.place_peers(head, Some(groups))?;
     let updated = binding.dual_layout(groups, ro_region)?.unwrap_or(*info);
     Ok(Some((from, updated)))
+}
+
+/// Allocates epoch-private `kv_rw` (`column = 3`) segments up to `target_rw_owned` (measured in
+/// `DualPool` `Mutable`-owned segments to match `prepare_restore_subregion`) while sibling `kv_ro`
+/// remains shared across coexisting sessions (`ro_sessions > 1`), without touching shared `kv_ro`
+/// segments (`ExpandSingleSession`).
+///
+/// Uses `create_segments` directly so Storage Server `Allocate` can reclaim idle `kv_rw` segments
+/// from a draining predecessor during `trial` coexistence. If a multi-segment batch hits a quota
+/// refusal, falls back once to growing a single segment (`rw_owned + 1`) before reporting `None`
+/// (quota exhausted, handled without spinning by `ArenaState::rw_quota_grow_exhausted`). Every exit
+/// path (success, zero-growth `Ok(None)`, or `Err`) synchronizes `rw_demand_segments` back to
+/// actual `DualPool` `owned` segments so `rw_demand_segments` never leaks inflated.
+fn try_grow_private_rw_under_shared_ro(
+    head: &StorageClient,
+    binding: &WeightBinding,
+    groups: &[GroupId],
+    rw_num: u8,
+    (rw_units, rw_owned, target_rw_owned): (u32, u32, u32),
+) -> Result<Option<(u32, u32, u32)>> {
+    let sync_demand = |fallback: u32| {
+        let actual = binding
+            .dual_layout(groups, rw_num)
+            .ok()
+            .flatten()
+            .map_or(fallback, |layout| layout.owned);
+        let _ = binding.set_dual_rw_demand(groups, rw_num, actual);
+    };
+
+    binding.set_dual_rw_demand(groups, rw_num, target_rw_owned)?;
+    let created = match binding.create_segments(groups, rw_num, Some(target_rw_owned)) {
+        Ok(_) => true,
+        Err(error) if is_quota_refusal(&error) && target_rw_owned > rw_owned.saturating_add(1) => {
+            let one = rw_owned.saturating_add(1);
+            if let Err(err) = binding.set_dual_rw_demand(groups, rw_num, one) {
+                sync_demand(rw_owned);
+                return Err(err.into());
+            }
+            match binding.create_segments(groups, rw_num, Some(one)) {
+                Ok(_) => true,
+                Err(single_err) if is_quota_refusal(&single_err) => {
+                    sync_demand(rw_owned);
+                    false
+                }
+                Err(single_err) => {
+                    sync_demand(rw_owned);
+                    return Err(single_err.into());
+                }
+            }
+        }
+        Err(error) if is_quota_refusal(&error) => {
+            sync_demand(rw_owned);
+            false
+        }
+        Err(error) => {
+            sync_demand(rw_owned);
+            return Err(error.into());
+        }
+    };
+    if !created {
+        return Ok(None);
+    }
+
+    let outcome = (|| -> Result<Option<(u32, u32, u32)>> {
+        if let Some(after_rw) = binding.dual_layout(groups, rw_num)?
+            && after_rw.parked_owned > 0
+        {
+            let _ = binding.map_free_segments(groups, rw_num, after_rw.parked_owned)?;
+        }
+        binding.place_peers(head, Some(groups))?;
+        let Some((new_ro, new_rw, new_free, _)) = binding.dual_pool_units(groups, rw_num)? else {
+            return Ok(None);
+        };
+        Ok((new_rw > rw_units).then_some((new_ro, new_rw, new_free)))
+    })();
+    sync_demand(rw_owned);
+    outcome
+}
+
+fn is_quota_refusal(error: &crate::worker::Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if let Some(storage::Error::Server {
+            kind: storage::protocol::ErrorKind::Quota,
+            ..
+        }) = current.downcast_ref::<storage::Error>()
+        {
+            return true;
+        }
+        source = current.source();
+    }
+    matches!(
+        error,
+        crate::worker::Error::Transport {
+            source: None,
+            what,
+        } if what.contains("quota") || what.contains("Quota")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use storage::runtime::{self, Class, GroupId, Medium, Open, Region};
+    use testkit::LONG;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
+
+    use super::expand_arena;
+    use crate::executor::messages::{
+        DataOperation, FromPeer, MainProcessRequest, MainProcessResponse, MainProcessResponseError,
+        OperatedReply, ToPeer,
+    };
+    use crate::executor::peers::{Liveness, Remote, accept, register};
+    use crate::process::topology::binding::{Target, WeightBinding};
+    use crate::scheduler::Message;
+    use crate::storage::client::StorageClient;
+    use crate::storage::pool::info::DualLayout;
+
+    /// Regression: under shared `kv_ro` (`ro_sessions == 2`), `expand_arena` for epoch-private
+    /// `kv_rw` must target `DualPool` `owned` count (`rw_owned + want_segs`, NOT `rw_mapped +
+    /// want_segs`) when `kv_ro` has borrowed `Mutable` segments (`rw_owned > rw_mapped`), AND
+    /// must synchronize `rw_demand_segments` back to actual `owned` on both zero-growth `Ok(None)`
+    /// and post-create `Err` paths so `rw_demand_segments` never leaks inflated.
+    #[test]
+    fn shared_ro_private_rw_grow_targets_owned_count_and_resets_demand_on_no_growth_or_error() {
+        const SEG_UNITS: u32 = 16;
+        const UNIT_BYTES: u64 = 4096;
+        const MAX_SEGS: u32 = 10;
+        const G0: GroupId = GroupId(0);
+
+        let server = StorageServer::start();
+        let make_open = |epoch: u64, rw_name: &str| Open {
+            oldest: runtime::VERSIONS.oldest(),
+            newest: Some(runtime::VERSIONS.newest()),
+            epoch,
+            trial: false,
+            regions: vec![
+                Region {
+                    name: rw_name.to_owned(),
+                    tier: Medium::Device,
+                    space: rw_name.to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 1,
+                    units: MAX_SEGS * SEG_UNITS - 1,
+                    limit: MAX_SEGS * SEG_UNITS,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "kv-ro-shared".to_owned(),
+                    tier: Medium::Device,
+                    space: "kv-ro-shared".to_owned(),
+                    unit_bytes: UNIT_BYTES,
+                    part_bytes: UNIT_BYTES,
+                    reserved: 1,
+                    units: MAX_SEGS * SEG_UNITS - 1,
+                    limit: MAX_SEGS * SEG_UNITS,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+                Region {
+                    name: "slots".to_owned(),
+                    tier: Medium::Device,
+                    space: "slots".to_owned(),
+                    unit_bytes: 256,
+                    part_bytes: 256,
+                    reserved: 1,
+                    units: 4,
+                    limit: 5,
+                    segments: Vec::new(),
+                    memory: String::new(),
+                },
+            ],
+            classes: vec![
+                Class {
+                    units: 1,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+                Class {
+                    units: 0,
+                    host: None,
+                    tensors: [0; 32],
+                    encoding: [0; 32],
+                    context: None,
+                    pages: Vec::new(),
+                },
+            ],
+            trajectory: 1,
+            groups: vec![runtime::Group {
+                id: G0,
+                memory: "m0".to_owned(),
+                slots: 2,
+                regions: vec![vec![0, 1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            }],
+            schedulers: vec![vec![G0]],
+        };
+
+        let head1 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 1, 1, server.claim(1))
+            .expect("head 1");
+        let _pairs1 = head1.open(make_open(1, "kv-rw-1")).expect("open 1");
+        // Second live epoch sharing `kv-ro-shared` so `ro_sessions == 2, rw_sessions == 1`.
+        let head2 = StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2))
+            .expect("head 2");
+        let _pairs2 = head2.open(make_open(2, "kv-rw-2")).expect("open 2");
+        let (_, opened) = head1.session().expect("session 1");
+        let rw_num = opened.regions[0].0;
+        let ro_num = opened.regions[1].0;
+
+        // `kv_rw` has `mapped = 2` but `owned = 4` (2 `Mutable`-owned handles borrowed by `ro`,
+        // which has `mapped = 4, owned = 2`).
+        let rw_mapped = Arc::new(AtomicU32::new(2));
+        let rw_owned = Arc::new(AtomicU32::new(4));
+        let ro_mapped = Arc::new(AtomicU32::new(4));
+        let ro_owned = Arc::new(AtomicU32::new(2));
+        let fail_places = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let grant_on_create = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let create_targets = Arc::new(Mutex::new(Vec::<Option<u32>>::new()));
+        let demand_history = Arc::new(Mutex::new(Vec::<u32>::new()));
+
+        let rw_mapped_bg = Arc::clone(&rw_mapped);
+        let rw_owned_bg = Arc::clone(&rw_owned);
+        let ro_mapped_bg = Arc::clone(&ro_mapped);
+        let ro_owned_bg = Arc::clone(&ro_owned);
+        let fail_places_bg = Arc::clone(&fail_places);
+        let grant_on_create_bg = Arc::clone(&grant_on_create);
+        let create_targets_bg = Arc::clone(&create_targets);
+        let demand_history_bg = Arc::clone(&demand_history);
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data { operation } => {
+                        let response = match &operation {
+                            DataOperation::DualPoolUnits { .. } => MainProcessResponse::Operated {
+                                reply: OperatedReply::DualPool(Some((
+                                    ro_mapped_bg.load(Ordering::Acquire) * SEG_UNITS,
+                                    rw_mapped_bg.load(Ordering::Acquire) * SEG_UNITS,
+                                    0,
+                                    SEG_UNITS,
+                                ))),
+                            },
+                            DataOperation::DualLayout { region, .. } => {
+                                let (mapped, peer_mapped, owned, peer_region) = if *region == rw_num
+                                {
+                                    (
+                                        rw_mapped_bg.load(Ordering::Acquire),
+                                        ro_mapped_bg.load(Ordering::Acquire),
+                                        rw_owned_bg.load(Ordering::Acquire),
+                                        ro_num,
+                                    )
+                                } else {
+                                    (
+                                        ro_mapped_bg.load(Ordering::Acquire),
+                                        rw_mapped_bg.load(Ordering::Acquire),
+                                        ro_owned_bg.load(Ordering::Acquire),
+                                        rw_num,
+                                    )
+                                };
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::DualLayout(Some(DualLayout {
+                                        peer_region,
+                                        mapped,
+                                        peer_mapped,
+                                        peer_borrowed: 0,
+                                        peer_borrowed_floor: 0,
+                                        parked_owned: 0,
+                                        peer_parked_owned: 0,
+                                        borrowed_tail: 0,
+                                        owned,
+                                        seg_units: SEG_UNITS,
+                                    })),
+                                }
+                            }
+                            DataOperation::SetDualRwDemand {
+                                demand_segments, ..
+                            } => {
+                                demand_history_bg.lock().unwrap().push(*demand_segments);
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Unit,
+                                }
+                            }
+                            DataOperation::CreateSegments { to, .. } => {
+                                create_targets_bg.lock().unwrap().push(*to);
+                                if grant_on_create_bg.load(Ordering::Acquire)
+                                    && let Some(target) = *to
+                                {
+                                    let prev = rw_owned_bg.swap(target, Ordering::AcqRel);
+                                    rw_mapped_bg
+                                        .fetch_add(target.saturating_sub(prev), Ordering::AcqRel);
+                                }
+                                MainProcessResponse::Operated {
+                                    reply: OperatedReply::Tables(vec![None]),
+                                }
+                            }
+                            DataOperation::Places { .. } => {
+                                if fail_places_bg.load(Ordering::Acquire) {
+                                    MainProcessResponse::Error {
+                                        error: MainProcessResponseError {
+                                            message: "simulated place_peers failure".to_owned(),
+                                            code: None,
+                                            fatal: false,
+                                            phase: None,
+                                            route: None,
+                                        },
+                                        requests: Vec::new(),
+                                        ended: 0,
+                                    }
+                                } else {
+                                    MainProcessResponse::Operated {
+                                        reply: OperatedReply::Places(Vec::new()),
+                                    }
+                                }
+                            }
+                            other => panic!("unexpected peer op: {other:?}"),
+                        };
+                        channel
+                            .deliver(&FromPeer { id, response })
+                            .expect("deliver reply");
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer req: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+        let config = testkit::serving::launch().engine_config;
+        let binding = WeightBinding::new(
+            Vec::new(),
+            Target::of(&config, BTreeMap::new()),
+            vec![(vec![G0], Arc::clone(&remote))],
+        );
+        let (tx, rx) = crossbeam_channel::unbounded();
+
+        // Case 1: `CreateSegments` succeeds with zero growth (`grant_on_create == false`).
+        // Must pass `target = rw_owned (4) + 1 = 5` (NOT `rw_mapped (2) + 1 = 3 <= rw_owned`),
+        // reset `rw_demand_segments` back to `4`, and deliver `CancelExpand`.
+        expand_arena(&tx, &head1, &binding, false, rw_num, ro_num, SEG_UNITS).unwrap();
+        assert_eq!(*create_targets.lock().unwrap(), vec![Some(5)]);
+        assert_eq!(*demand_history.lock().unwrap(), vec![5, 4]);
+        let mut saw_cancel = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, Message::CancelExpand { target, .. } if target == rw_num) {
+                saw_cancel = true;
+            }
+        }
+        assert!(
+            saw_cancel,
+            "zero-growth shared-ro attempt must emit CancelExpand"
+        );
+
+        // Case 2: Post-create `place_peers` returns `Err`. Must still reset `rw_demand_segments`
+        // to actual `owned` (`5`) and deliver `CancelExpand` before returning `Err`.
+        create_targets.lock().unwrap().clear();
+        demand_history.lock().unwrap().clear();
+        grant_on_create.store(true, Ordering::Release);
+        fail_places.store(true, Ordering::Release);
+        let err = expand_arena(&tx, &head1, &binding, false, rw_num, ro_num, SEG_UNITS);
+        assert!(err.is_err());
+        assert_eq!(*create_targets.lock().unwrap(), vec![Some(5)]);
+        assert_eq!(*demand_history.lock().unwrap(), vec![5, 5]);
+        let mut saw_cancel_err = false;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(msg, Message::CancelExpand { target, .. } if target == rw_num) {
+                saw_cancel_err = true;
+            }
+        }
+        assert!(
+            saw_cancel_err,
+            "post-create error must emit CancelExpand so rw_quota_grow_in_flight never leaks"
+        );
+
+        drop(binding);
+        remote.close();
+        peer_thread.join().unwrap();
+        drop(head2);
+        drop(head1);
+        drop(server);
+    }
 }

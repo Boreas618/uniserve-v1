@@ -52,6 +52,11 @@ pub(super) struct DualShell {
     /// Derived segment table slices for `Arena::subregion_segments` (conserving `ro + rw == N`).
     pub(super) ro_table_segments: Vec<CacheSegment>,
     pub(super) rw_table_segments: Vec<CacheSegment>,
+    /// Layout-derived steady working-set target (in segments) for `MutableArena` (`kv_rw`),
+    /// capped at `balanced_dual_rw(capacity)`. Steady growth funds `kv_rw` up to
+    /// `rw_warm_segments.max(rw_demand_segments)` first and directs remaining GPU capacity into
+    /// zero-copy shareable `ImmutableArena` (`kv_ro`) instead of hoarding 50% in idle `kv_rw`.
+    pub(super) rw_warm_segments: u32,
     /// Live demand floor (in segments) observed by the scheduler for `MutableArena` (`kv_rw`),
     /// allowing demand-driven `epoch::grow` to fund active `kv_rw` demand directly before filling
     /// `ImmutableArena` (`kv_ro`) without hard-coding a larger cold-start `kv_rw` budget.
@@ -180,13 +185,17 @@ impl DualShell {
         // Physical conservation for `create_fitting` / `whole` / `fitting_segments`:
         // `rw_table_segments.len() + ro_table_segments.len() == pool.capacity() == N`,
         // `rw_owned <= rw_table_segments.len()`, and `ro_owned <= ro_table_segments.len()`.
-        // Enforce the symmetric 1:1 bisection floor (`balanced_dual_rw(total)`) so steady growth
-        // splits capacity evenly between `ImmutableArena` (`ro`) and `MutableArena` (`rw`) rather
-        // than freezing `rw` at its initial seed while pouring the rest into `ro`.
+        // Budget `MutableArena` (`rw`) to its layout-derived working set (`rw_warm_segments`) or
+        // live demand floor (`rw_demand_segments`) rather than rigidly pinning 50% of large GPUs
+        // in non-shareable `kv_rw`; remaining capacity flows into shareable `ImmutableArena` (`ro`).
         let total = self.pool.capacity() as u32;
         let ro_owned = self.pool.owned_count(Subregion::Immutable) as u32;
         let rw_owned = self.pool.owned_count(Subregion::Mutable) as u32;
-        let rw_target = balanced_dual_rw(total)
+        let warm_floor = self
+            .rw_warm_segments
+            .min(balanced_dual_rw(total))
+            .max(u32::from(total > 0));
+        let rw_target = warm_floor
             .max(self.rw_demand_segments)
             .max(rw_owned)
             .min(total.saturating_sub(ro_owned));
@@ -543,8 +552,8 @@ impl Arena {
 
     /// Plans cold-start / post-grow working-buffer pre-mapping counts `(want_rw, want_ro)` from
     /// [`DualPool`]'s free pool without running any CUDA VMM call: maps `Mutable`-owned parked
-    /// handles into `Mutable` up to `balanced_dual_rw(total)` (plus any active `rw_demand_segments`
-    /// or 1-segment floor), and only leading `Immutable`-owned (`column = 0`) parked handles into
+    /// handles into `Mutable` up to `rw_warm_segments` (plus any active `rw_demand_segments` or
+    /// 1-segment floor), and only leading `Immutable`-owned (`column = 0`) parked handles into
     /// `Immutable`.
     pub(crate) fn plan_premap_initial_buffers(&self) -> (u32, u32) {
         let Some(segments) = self.device.as_ref().and_then(|d| d.segments.as_ref()) else {
@@ -560,13 +569,15 @@ impl Arena {
         let total = dual.pool.capacity() as u32;
         let rw_held = dual.pool.rw_held() as u32;
         let rw_parked_owned = dual.pool.parked_owned(Subregion::Mutable) as u32;
-        let balanced_rw_need = balanced_dual_rw(total)
-            .saturating_sub(rw_held)
-            .min(rw_parked_owned);
+        let warm_target = dual
+            .rw_warm_segments
+            .min(balanced_dual_rw(total))
+            .max(u32::from(total > 0));
+        let warm_rw_need = warm_target.saturating_sub(rw_held).min(rw_parked_owned);
         let demand_rw_need = u32::from(total > 0)
             .max(dual.rw_demand_segments)
             .saturating_sub(rw_held);
-        let want_rw = balanced_rw_need.max(demand_rw_need).min(free);
+        let want_rw = warm_rw_need.max(demand_rw_need).min(free);
         let remaining = free.saturating_sub(want_rw);
         let ro_owned_front = dual
             .pool

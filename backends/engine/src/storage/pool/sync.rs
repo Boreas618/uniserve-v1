@@ -57,6 +57,53 @@ impl KvStorage {
         self.sync_entries(host.pending(), stream)
     }
 
+    /// Two-phase lock-safe wrapper around [`Self::sync_tables`] for callers holding a shared
+    /// `Mutex<KvStorage>`: inspects whether any pending overwritten-class slot requires mapping
+    /// new `column = 1` step-page VMM chunks, releases `Mutex<KvStorage>` BEFORE invoking
+    /// [`StepGrowHandle::map_to`] (which performs `private::reserve` RPC, `cuMemMap`, and
+    /// `fill_u8`), then re-acquires the lock only to retain any async zeroing event and apply
+    /// device page-table updates. On the steady-state fast path where step chunks are already
+    /// mapped, executes in a single lock acquisition with zero extra synchronization.
+    pub fn sync_tables_unlocked(
+        cache: &std::sync::Mutex<Self>,
+        host: &PageTable,
+        stream: Option<&Stream>,
+    ) -> Result<()> {
+        let mut pending_zero: Vec<Event<Recording>> = Vec::new();
+        loop {
+            let mut guard = service::lock(cache);
+            for event in pending_zero.drain(..) {
+                guard.retain_work(event)?;
+            }
+
+            let classes = &guard.config.layout.classes;
+            let mut max_overwritten_slot: u32 = 0;
+            for entry in host.pending() {
+                if !entry.pages.is_empty()
+                    && matches!(
+                        classes.get(usize::from(entry.class)),
+                        Some(layout::Class::Overwritten(_))
+                    )
+                {
+                    max_overwritten_slot = max_overwritten_slot.max(entry.slot);
+                }
+            }
+
+            if max_overwritten_slot > 0
+                && let Some((handle, needed)) = guard.pending_step_grow(max_overwritten_slot)
+            {
+                drop(guard);
+                let (_, zero_event) = handle.map_to(needed, stream, false)?;
+                if let Some(event) = zero_event {
+                    pending_zero.push(event);
+                }
+                continue;
+            }
+
+            return guard.sync_tables(host, stream);
+        }
+    }
+
     /// Synchronizes borrowed [`PendingEntry`] updates into this rank's device page tables and
     /// per-page state on `stream` (`None` for a meta arena): validates every page against its
     /// sub-arena's held extent, enforces that writable entries never address hardware-RO

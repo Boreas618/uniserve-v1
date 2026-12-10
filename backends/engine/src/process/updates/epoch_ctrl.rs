@@ -744,8 +744,14 @@ impl EpochLoop {
         let schedulers = engine.inboxes();
         let head = engine.execution.head.clone();
         let binding = Arc::clone(&engine.execution.binding);
-        let (epoch, shrink, release_steps) =
-            (drain.epoch, drain.shrink, drain.shrink || !drain.complete);
+        // Only the leader process that owns the epoch's schedulers may trigger
+        // `binding.release_step_pages()` (which fans out `DataOperation::ReleaseStepPages` to all
+        // peer processes after every scheduler reaches `running == 0 && in_flight == 0`). A peer
+        // process has `schedulers.is_empty()`: firing `release_step_pages()` locally on an empty
+        // scheduler list would unmap `column = 1` step pages immediately while the leader is still
+        // launching GPU steps on the peer (`CUDA_ERROR_ILLEGAL_ADDRESS`).
+        let release_steps = !schedulers.is_empty() && (drain.shrink || !drain.complete);
+        let (epoch, shrink) = (drain.epoch, drain.shrink);
         self.dispatch(FnJob::new(
             Lane::Serial,
             move || {
@@ -849,7 +855,8 @@ impl EpochLoop {
                 );
             }
         };
-        if let Some(idle_replies) = idle_replies {
+        let has_schedulers = !replies.is_empty();
+        if let Some(idle_replies) = idle_replies.filter(|waiters| !waiters.is_empty()) {
             self.dispatch(FnJob::new(
                 Lane::Detached("work"),
                 move || {
@@ -916,14 +923,16 @@ impl EpochLoop {
                     return;
                 }
                 proc.outputs_sent();
-                let binding =
-                    if release_steps && matches!(proc.lifecycle, Lifecycle::Draining { .. }) {
-                        proc.engine
-                            .as_ref()
-                            .map(|engine| Arc::clone(&engine.execution.binding))
-                    } else {
-                        None
-                    };
+                let binding = if release_steps
+                    && has_schedulers
+                    && matches!(proc.lifecycle, Lifecycle::Draining { .. })
+                {
+                    proc.engine
+                        .as_ref()
+                        .map(|engine| Arc::clone(&engine.execution.binding))
+                } else {
+                    None
+                };
                 proc.dispatch(FnJob::new(
                     Lane::Serial,
                     move || {
@@ -1342,6 +1351,142 @@ mod tests {
             let finish = done.recv_timeout(LONG).expect("Drain #3 finish");
             finish.apply(&mut main);
         }
+
+        drop(main);
+        remote.close();
+        peer_thread.join().unwrap();
+    }
+
+    /// Regression for MNNVL `E02`/`E04`/`E06` 3/3 `CUDA_ERROR_ILLEGAL_ADDRESS (700)`:
+    /// a multi-node peer engine (`schedulers.threads.is_empty()`) receiving `Drain` MUST NEVER
+    /// unilaterally call `binding.release_step_pages()` on its empty scheduler list; only the
+    /// leader owning schedulers may fan out `DataOperation::ReleaseStepPages` once every
+    /// scheduler actually reaches `running == 0 && in_flight == 0`.
+    #[test]
+    fn peer_drain_never_unilaterally_releases_step_pages() {
+        let release_calls = Arc::new(AtomicUsize::new(0));
+        let release_calls_bg = Arc::clone(&release_calls);
+
+        let listener = service::Listener::bind(&"127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = listener.endpoint().to_string();
+        let peer_thread = std::thread::spawn(move || {
+            let mut channel = register(&address, 1, 1, LONG).expect("register peer");
+            loop {
+                let Some(ToPeer { id, request }) = channel.recv::<ToPeer>(LONG).unwrap() else {
+                    continue;
+                };
+                match request {
+                    MainProcessRequest::Data {
+                        operation: DataOperation::ReleaseStepPages,
+                    } => {
+                        release_calls_bg.fetch_add(1, Ordering::AcqRel);
+                        channel
+                            .deliver(&FromPeer {
+                                id,
+                                response: MainProcessResponse::Operated {
+                                    reply: OperatedReply::StepReleased {
+                                        devices: vec![0],
+                                        bytes: 1 << 20,
+                                    },
+                                },
+                            })
+                            .expect("deliver StepReleased");
+                    }
+                    MainProcessRequest::Close => return,
+                    other => panic!("unexpected peer request: {other:?}"),
+                }
+            }
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 1, LONG).unwrap().pop().unwrap();
+        let remote = Remote::spawn(accepted, channel, Liveness::new(Arc::new(|| {}))).unwrap();
+
+        let (engine_requests, _daemon_requests) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (engine_process, _daemon_process) = std::os::unix::net::UnixStream::pair().unwrap();
+        let launch = testkit::serving::launch();
+        let config = &launch.engine_config;
+        let mut main = EpochLoop::new(
+            Connection::new(engine_requests).unwrap(),
+            NonZeroU32::MIN,
+            proto::Version(proto::ENGINE_INTERFACE.newest()),
+            Connection::new(engine_process).unwrap(),
+            launch.clone(),
+        )
+        .unwrap();
+
+        let scheduling = proto::config::SchedulerConfig::of(
+            config,
+            config.scheduler.max_batch.get(),
+            config
+                .max_num_batched_tokens
+                .map_or(1024, std::num::NonZeroUsize::get),
+        );
+        main.engine = Some(Engine {
+            schedulers: SchedulerPlane {
+                threads: Vec::new(),
+                bounds: Bounds::of(
+                    Vec::new(),
+                    crate::scheduler::ceilings(std::iter::empty::<&crate::batch::Capacity>()),
+                    config.model.generation_limits.clone(),
+                    (scheduling, None),
+                ),
+                tuning: Arc::new(arc_swap::ArcSwap::from_pointee(proto::config::Tuning::of(
+                    config, 0,
+                ))),
+                max_running_requests: config.scheduler.max_batch.get(),
+                served: Arc::new(crate::batch::Generations::new(0, 0)),
+                numerics: crate::batch::Numerics(storage::Key([0_u8; 32])),
+            },
+            execution: ExecutionPlane {
+                workers: Vec::new(),
+                groups: None,
+                binding: Arc::new(WeightBinding::new(
+                    Vec::new(),
+                    LoadTarget::of(config, BTreeMap::new()),
+                    vec![(vec![GroupId(0)], Arc::clone(&remote))],
+                )),
+                head: None,
+                session: Box::new(|| Ok(())),
+            },
+            peers: PeerLinks::standalone(),
+            transition: EpochTransition::none(),
+            observability: Observability::for_config(config, None),
+        });
+        main.requests.warmed = true;
+        main.lifecycle = Lifecycle::Serving;
+        let done = main.jobs.completions();
+
+        // Peer node receives `Drain { shrink: true, lend: true, complete: false }` while
+        // `schedulers.threads` is empty.
+        main.drain(proto::process::Drain {
+            epoch: 1,
+            shrink: true,
+            lend: true,
+            complete: false,
+        });
+        while main.lifecycle != Lifecycle::Parked {
+            let finish = done.recv_timeout(LONG).expect("peer drain completion");
+            finish.apply(&mut main);
+        }
+
+        // Flush `Lane::Serial` to guarantee no delayed `release_step_pages` job was queued.
+        let (flushed_tx, flushed_rx) = crossbeam_channel::bounded(1);
+        main.dispatch(FnJob::new(
+            Lane::Serial,
+            || (),
+            move |(), _| {
+                let _ = flushed_tx.send(());
+            },
+        ));
+        while flushed_rx.try_recv().is_err() {
+            let finish = done.recv_timeout(LONG).expect("serial flush completion");
+            finish.apply(&mut main);
+        }
+        assert_eq!(
+            release_calls.load(Ordering::Acquire),
+            0,
+            "peer engine with empty scheduler list must never unilaterally release step pages"
+        );
 
         drop(main);
         remote.close();

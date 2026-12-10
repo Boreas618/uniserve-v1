@@ -51,6 +51,7 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
         ArenaProtection {
             mode: WriteProtection::Off,
             initial_rw_segments: None,
+            rw_warm_segments: None,
             defer_shared_prefix: None,
         },
     )
@@ -69,6 +70,7 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
         ArenaProtection {
             mode: WriteProtection::Always,
             initial_rw_segments: None,
+            rw_warm_segments: None,
             defer_shared_prefix: None,
         },
     )
@@ -93,42 +95,6 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
     );
     assert_eq!(dual.classify_range(step_start, 4097), None, "past step end");
     assert_eq!(dual.classify_range(u64::MAX, 1), None, "overflowing span");
-}
-
-/// `initial_dual_seed` conserves exact physical segments (`ro + rw == target_total`), splits
-/// capacity symmetrically 1:1 (`ro` / `rw`, giving `rw` the sole segment when `target_total == 1`)
-/// on fresh regions, preserves existing shared counts on same-layout updates, and fills `rw` up to
-/// `balanced_dual_rw(target_total)` during growth so `rw` never freezes at its initial seed.
-#[test]
-fn initial_dual_seed_enforces_symmetric_50_50_split_on_cold_start_and_growth() {
-    use super::split::{balanced_dual_rw, initial_dual_seed};
-
-    assert_eq!(initial_dual_seed(0, (0, 0), 0), (0, 0));
-    assert_eq!(initial_dual_seed(10, (0, 0), 1), (0, 1));
-    assert_eq!(initial_dual_seed(10, (0, 0), 2), (1, 1));
-    assert_eq!(initial_dual_seed(511, (0, 0), 511), (256, 255));
-    assert_eq!(initial_dual_seed(7_928, (0, 0), 7_928), (3_964, 3_964));
-    assert_eq!(initial_dual_seed(26_900, (0, 0), 991), (496, 495));
-    assert_eq!(initial_dual_seed(8_042, (0, 0), 125), (63, 62));
-    for total in [2_u32, 3, 4, 8, 10, 63, 64, 511, 1_000] {
-        let (ro, rw) = initial_dual_seed(total, (0, 0), total);
-        assert_eq!(ro + rw, total, "total={total}");
-        assert_eq!(rw, balanced_dual_rw(total), "total={total}");
-        assert_eq!(ro, total - rw, "total={total}");
-    }
-
-    // No growth: preserves existing shared `(ro, rw)` verbatim.
-    assert_eq!(initial_dual_seed(26_900, (3_400, 958), 4_358), (3_400, 958));
-
-    // Growth from small initial seed `(1, 1)` or `(100, 5)` must fill `rw` evenly to 50/50
-    // (`target_total / 2`) rather than freezing `rw` and pouring 100% of new segments into `ro`.
-    assert_eq!(initial_dual_seed(511, (1, 1), 511), (256, 255));
-    assert_eq!(initial_dual_seed(511, (100, 5), 511), (256, 255));
-    // Skewed legacy `ro` preserves all 400 shared `ro` segments and directs all 106 added segments
-    // into `rw`.
-    assert_eq!(initial_dual_seed(511, (400, 5), 511), (400, 111));
-    // Already `rw`-heavy growth balances `ro` up to 50/50 without shrinking `rw`.
-    assert_eq!(initial_dual_seed(100, (1, 50), 100), (50, 50));
 }
 
 /// `Extent::wait_ro_returned` drains only launches issued before `ImmutableArena` shrank.
@@ -173,6 +139,7 @@ fn dual_plan_restore_parts_skips_retained_parked_and_foreign_slots() {
             rw_runs: Vec::new(),
             ro_table_segments: Vec::new(),
             rw_table_segments: Vec::new(),
+            rw_warm_segments: super::split::balanced_dual_rw(capacity as u32),
             rw_demand_segments: 0,
             last_detach: None,
             vmm_in_flight: false,
@@ -522,6 +489,7 @@ fn dual_reconcile_preserves_free_slots_and_metadata_across_partial_release_failu
             rw_runs: Vec::new(),
             ro_table_segments: Vec::new(),
             rw_table_segments: Vec::new(),
+            rw_warm_segments: super::split::balanced_dual_rw(6),
             rw_demand_segments: 0,
             last_detach: None,
             vmm_in_flight: false,
@@ -673,6 +641,7 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
         ArenaProtection {
             mode: WriteProtection::Always,
             initial_rw_segments: None,
+            rw_warm_segments: None,
             defer_shared_prefix: None,
         },
     )
@@ -785,11 +754,12 @@ fn chunked_step_pages_bounds_and_extent_advance_monotonically() {
     assert_eq!(super::split::contiguous_mapped_prefix(4, |i| i < 2), 2);
 }
 
-/// `DualShell::sync_views` budgets `rw_table_segments` and `ro_table_segments` symmetrically
-/// (50/50) even when `rw_demand_segments == 0` and only a small cold-start seed is currently owned,
-/// preventing `create_fitting` from locking 99% of KV segments into `ImmutableArena` (`ro`).
+/// `DualShell::sync_views` budgets `rw_table_segments` to its layout-derived `rw_warm_segments`
+/// (and live `rw_demand_segments`) instead of statically hoarding 50% of large GPUs in
+/// non-shareable `kv_rw`, directing all remaining capacity into zero-copy shareable `kv_ro` while
+/// conserving `rw + ro == capacity`.
 #[test]
-fn dual_shell_sync_views_budgets_50_50_split_without_freezing_rw() {
+fn dual_shell_sync_views_budgets_working_set_rw_and_expands_on_live_demand() {
     use std::collections::HashMap;
 
     use crate::storage::exclusive::CacheSegment;
@@ -806,6 +776,7 @@ fn dual_shell_sync_views_budgets_50_50_split_without_freezing_rw() {
         rw_runs: Vec::new(),
         ro_table_segments: Vec::new(),
         rw_table_segments: Vec::new(),
+        rw_warm_segments: 17,
         rw_demand_segments: 0,
         last_detach: None,
         vmm_in_flight: false,
@@ -839,12 +810,19 @@ fn dual_shell_sync_views_budgets_50_50_split_without_freezing_rw() {
     }
 
     shell.sync_views(&all_ro, 1);
-    assert_eq!(shell.rw_table_segments.len(), 255);
-    assert_eq!(shell.ro_table_segments.len(), 256);
+    assert_eq!(shell.rw_table_segments.len(), 17);
+    assert_eq!(shell.ro_table_segments.len(), capacity - 17);
     assert_eq!(
         shell.rw_table_segments.len() + shell.ro_table_segments.len(),
         capacity
     );
+
+    // Raising live `rw_demand_segments` expands `rw_table_segments` immediately while conserving
+    // total physical segments.
+    shell.rw_demand_segments = 40;
+    shell.sync_views(&all_ro, 1);
+    assert_eq!(shell.rw_table_segments.len(), 40);
+    assert_eq!(shell.ro_table_segments.len(), capacity - 40);
 }
 
 /// `pre_reclaim_created_bytes` counts newly created `column == 0` segments plus ONLY `create: true`
@@ -950,6 +928,7 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
         rw_runs: Vec::new(),
         ro_table_segments: Vec::new(),
         rw_table_segments: Vec::new(),
+        rw_warm_segments: super::split::balanced_dual_rw(6),
         rw_demand_segments: 0,
         last_detach: None,
         vmm_in_flight: false,
@@ -1066,4 +1045,244 @@ fn dual_prepare_and_commit_keep_pool_live_prefix_unchanged_until_commit() {
     assert_eq!((ro, rw), (1, 3));
     assert!(!shell.vmm_in_flight);
     assert!(shell.pool.pending().is_none());
+}
+
+/// Regression for MNNVL `E02`/`E04`/`E06` 60s `split.rs:498` self-deadlock:
+/// `StepGrowHandle::release_all_within` MUST NOT hold `StepChunkState::gate` while awaiting
+/// `Extent::wait_all_returned`, so a concurrent foreground `map_to(..., wait = false)` completes
+/// immediately instead of deadlocking behind an in-flight lease, and once the lease drops
+/// `release_all_within` unmaps every mapped chunk cleanly.
+#[test]
+fn step_release_all_drops_gate_while_waiting_for_in_flight_leases() {
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Barrier};
+
+    use super::StepLayout;
+
+    let chunk = super::super::layout::MAX_ALIGN;
+    let step_layout = StepLayout {
+        total_bytes: 4 * chunk,
+        chunk_lengths: vec![chunk; 4],
+        initial_chunks: Some(1),
+    };
+    let arena =
+        Arena::meta_with_step_layout(4, chunk, &step_layout, ArenaProtection::default()).unwrap();
+    let handle = arena.step_grow_handle().expect("chunked step handle");
+    let extent = arena.extent();
+
+    // Hold a live forward lease on `extent` so `release_all_within` must wait outside `gate`
+    // without ever transiently zeroing `extent.step_end()` or `handle.mapped_chunks()`.
+    let lease = extent.lease().expect("live forward lease");
+    let step_base = arena.step_va_start();
+    assert_eq!(extent.step_end(), step_base + chunk);
+    assert_eq!(handle.mapped_chunks(), 1);
+
+    let stop_probe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_zero_dip = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_probe_bg = Arc::clone(&stop_probe);
+    let saw_zero_dip_bg = Arc::clone(&saw_zero_dip);
+    let probe_extent = extent.clone();
+    let probe_handle = handle.clone();
+    let probe = std::thread::spawn(move || {
+        while !stop_probe_bg.load(Ordering::Acquire) {
+            if probe_extent.step_end() <= step_base || probe_handle.mapped_chunks() == 0 {
+                saw_zero_dip_bg.store(true, Ordering::Release);
+            }
+            std::hint::spin_loop();
+        }
+    });
+
+    let started = Arc::new(Barrier::new(2));
+    let started_bg = Arc::clone(&started);
+    let handle_bg = handle.clone();
+    let releaser = std::thread::spawn(move || {
+        started_bg.wait();
+        handle_bg.release_all_within(Duration::from_secs(5))
+    });
+    started.wait();
+
+    // Wait deterministically until `release_all_within` has dropped `gate` and parked in
+    // `Extent::wait_all_returned` before testing concurrent foreground and background `map_to`.
+    let wait_enter = std::time::Instant::now();
+    while !handle.is_waiting_for_leases() {
+        assert!(
+            wait_enter.elapsed() < Duration::from_secs(2),
+            "release_all_within never entered wait_all_returned"
+        );
+        std::hint::spin_loop();
+    }
+    assert_eq!(handle.mapped_chunks(), 1);
+    assert_eq!(extent.step_end(), step_base + chunk);
+
+    // Background growth (`wait = true`) must yield cleanly rather than fighting `release_all`.
+    assert!(matches!(
+        handle.map_to(4, None, true).expect("background yield"),
+        (0, None)
+    ));
+
+    // Foreground `map_to` acquires `gate` immediately without deadlocking behind `release_all`.
+    let map_started = std::time::Instant::now();
+    let (mapped_now, _) = handle
+        .map_to(3, None, false)
+        .expect("foreground map_to must acquire gate immediately without deadlocking");
+    assert_eq!(mapped_now, 2);
+    assert_eq!(handle.mapped_chunks(), 3);
+    assert_eq!(extent.step_end(), step_base + 3 * chunk);
+    assert!(
+        map_started.elapsed() < Duration::from_millis(500),
+        "foreground map_to stalled behind release_all: {:?}",
+        map_started.elapsed()
+    );
+
+    stop_probe.store(true, Ordering::Release);
+    probe.join().expect("probe thread joined");
+    assert!(
+        !saw_zero_dip.load(Ordering::Acquire),
+        "step_end() and mapped_chunks() must never dip to zero while a forward lease is live"
+    );
+
+    // Dropping the live forward lease wakes `release_all_within` immediately and unmaps all 3
+    // chunks cleanly.
+    drop(lease);
+    let (released_chunks, released_bytes) = releaser
+        .join()
+        .expect("releaser thread joined")
+        .expect("release_all succeeds once lease returns");
+    assert_eq!(released_chunks, 3);
+    assert_eq!(released_bytes, 3 * chunk);
+    assert_eq!(handle.mapped_chunks(), 0);
+    assert_eq!(extent.step_end(), step_base);
+}
+
+/// First-principles dual-arena working-set sizing (`dual_rw_working_segments`): derives `kv_rw`
+/// directly from `CacheLayout` page sizes, active `slots`, `queue_depth`, and `seg_bytes` without
+/// hoarding 50% of large GPUs in idle epoch-private `kv_rw` while covering active hybrid GDN+KV
+/// working sets and never starving `kv_ro` on small pools.
+#[test]
+fn dual_rw_working_segments_sizes_hybrid_and_transformer_without_50_percent_hoarding() {
+    use super::split::{balanced_dual_rw, dual_rw_working_segments};
+    use crate::storage::context::{ContextLayout, StateField};
+    use crate::storage::pool::{CacheLayout, Stored};
+    use tensor::DType;
+
+    const SEG_256M: u64 = 256 << 20;
+
+    // Hybrid recurrent + paged-KV layout with two appended classes and one overwritten state class:
+    // - 10 full-attention layers of 64-token KV blocks (~640 KiB block)
+    // - 1 small auxiliary appended context (~64 KiB block)
+    // - 30 recurrent state layers (~15.35 MiB overwritten state block)
+    let kv_field = |name: &str, dims: Vec<usize>| StateField {
+        name: name.to_owned(),
+        dtype: DType::BF16,
+        dims,
+    };
+    let gdn_layer = vec![
+        StateField {
+            name: "conv".to_owned(),
+            dtype: DType::BF16,
+            dims: vec![3, 2048],
+        },
+        StateField {
+            name: "recurrent".to_owned(),
+            dtype: DType::F32,
+            dims: vec![8, 128, 128],
+        },
+    ];
+    let hybrid = CacheLayout::new(
+        &[
+            ContextLayout::appended_planes(
+                "kv",
+                (0, 0),
+                10,
+                vec![kv_field("k", vec![2, 128]), kv_field("v", vec![2, 128])],
+            ),
+            ContextLayout::appended_planes("aux", (0, 0), 1, vec![kv_field("k", vec![2, 256])]),
+            ContextLayout::overwritten("gdn", 0, vec![gdn_layer; 30]),
+        ],
+        64,
+        Stored::from(DType::BF16),
+    )
+    .expect("hybrid layout");
+
+    // 64 active slots on a 533-segment GPU: 17 segments (~4.56 GiB) vs old 266 segments (71.4 GiB).
+    assert_eq!(dual_rw_working_segments(&hybrid, 64, 2, SEG_256M, 533), 17);
+    // 16 active slots per DP rank (DEP4): 8 segments (~2.15 GiB) vs old 254 segments (68.19 GiB).
+    assert_eq!(dual_rw_working_segments(&hybrid, 16, 2, SEG_256M, 508), 8);
+    // 128 active slots: 29 segments (~7.78 GiB), still < 6% of a 533-segment GPU.
+    assert_eq!(dual_rw_working_segments(&hybrid, 128, 2, SEG_256M, 533), 29);
+    // Small pool never starves `kv_ro`: clamped by `balanced_dual_rw(10) == 5`.
+    assert_eq!(
+        dual_rw_working_segments(&hybrid, 64, 2, SEG_256M, 10),
+        balanced_dual_rw(10)
+    );
+    assert_eq!(dual_rw_working_segments(&hybrid, 64, 2, SEG_256M, 1), 1);
+    assert_eq!(dual_rw_working_segments(&hybrid, 64, 2, SEG_256M, 0), 0);
+
+    // Pure appended transformer layout (zero recurrent state): stays minimal (~2 segments) so
+    // >99% of HBM feeds shareable `kv_ro`.
+    let transformer = CacheLayout::new(
+        &[ContextLayout::appended_planes(
+            "kv",
+            (0, 0),
+            8,
+            vec![kv_field("k", vec![2, 128]), kv_field("v", vec![2, 128])],
+        )],
+        64,
+        Stored::from(DType::BF16),
+    )
+    .expect("transformer layout");
+    assert_eq!(
+        dual_rw_working_segments(&transformer, 128, 2, SEG_256M, 533),
+        2
+    );
+}
+
+/// Regression: when `initial_rw_segments = Some(rw_n)` is supplied (including same-epoch rollback
+/// where `defer_shared_prefix = None` and `ro_table` holds `525` of `533` segments), `split` must
+/// cap initial `ImmutableArena` mappings at `count - rw_n` (`516`) so `MutableArena` never has
+/// its pre-reclaimed working set (`17`) silently truncated.
+#[test]
+fn dual_ro_create_cap_reserves_initial_rw_budget_on_same_epoch_rollback() {
+    use super::split::dual_ro_create_cap;
+    use proto::config::WriteProtection;
+
+    let rollback = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: Some(17),
+        rw_warm_segments: Some(17),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(rollback, 533, 525), 516);
+
+    let standby = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: Some(0),
+        rw_warm_segments: Some(17),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(standby, 533, 525), 533);
+
+    let tiny = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: Some(1),
+        rw_warm_segments: Some(1),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(tiny, 1, 1), 0);
+
+    let implicit_warm = ArenaProtection {
+        mode: WriteProtection::Always,
+        initial_rw_segments: None,
+        rw_warm_segments: Some(17),
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(implicit_warm, 533, 63), 46);
+
+    let linear = ArenaProtection {
+        mode: WriteProtection::Off,
+        initial_rw_segments: None,
+        rw_warm_segments: None,
+        defer_shared_prefix: None,
+    };
+    assert_eq!(dual_ro_create_cap(linear, 533, 525), 533);
 }

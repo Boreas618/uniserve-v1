@@ -385,7 +385,8 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     open_admission(&engine);
     let mut successor = launch.clone();
     successor.epoch = 2;
-    let next_open = layout(&successor, &loaded(&successor)).unwrap();
+    let next_ranks = loaded(&successor);
+    let next_open = layout(&successor, &next_ranks).unwrap();
     let next =
         StorageClient::connect_head(&server.socket, DEPLOYMENT, 2, 2, server.claim(2)).unwrap();
     let _pairs = next.open(next_open).unwrap();
@@ -398,13 +399,40 @@ fn a_meta_start_builds_one_engine_whose_close_ends_the_session() {
     assert_eq!(next_opened.regions[kv].0, opened.regions[kv].0);
     assert_eq!(next_opened.regions[kv_ro].0, opened.regions[kv_ro].0);
     // Epoch-private `kv_rw` stays unsegmented; shared `kv_ro` holds the granted ImmutableArena
-    // segments (`ro_units == limit - warm_rw`).
+    // segments (`ro_units == limit - expected_rw`).
     assert!(next_opened.segments[kv].is_empty());
     let ro_units: u32 = next_opened.segments[kv_ro]
         .iter()
         .map(|(_, _, units)| units)
         .sum();
-    let (expected_ro, _) = crate::storage::pool::initial_dual_seed(limit, (0, 0), limit);
+    let (cache_layout, unit_bytes, slots, queue_depth) = {
+        let text = next_ranks[0].text().unwrap();
+        (
+            Arc::clone(service::lock(&text.cache).layout()),
+            text.unit,
+            next_ranks[0].model_runner.slots(),
+            next_ranks[0].model_runner.queue_depth().unwrap_or(2),
+        )
+    };
+    let least = u32::try_from(
+        cache_layout
+            .fewest_bytes()
+            .div_ceil(unit_bytes.max(1))
+            .max(1),
+    )
+    .unwrap_or(u32::MAX);
+    let warm_rw = crate::storage::pool::dual_rw_working_segments(
+        &cache_layout,
+        slots,
+        queue_depth,
+        unit_bytes,
+        limit,
+    );
+    let expected_rw = warm_rw
+        .min(crate::storage::pool::balanced_dual_rw(limit))
+        .max(least.min(limit))
+        .min(limit);
+    let expected_ro = limit.saturating_sub(expected_rw);
     assert_eq!(ro_units, expected_ro);
     assert!(
         next_opened.segments[kv_ro]
