@@ -286,22 +286,33 @@ pub(in crate::process::updates) fn ask_resizes(
     };
 
     // Bound every group's `slots` region to the leading request slots whose `column = 1` step
-    // pages are pre-mapped off the hot path: if a rollback or drain previously released all step
-    // pages (`mapped_step_slots == 0`), attempt one off-hotpath pre-map first; whatever fits
-    // becomes the authoritative slot ceiling so `BufferPool` and `Scheduler` never schedule a
-    // batch onto an unmapped step-page slot.
-    if slot_regions
-        .iter()
-        .any(|(_, _, _, groups)| binding.mapped_step_slots(groups) == 0)
-        && let Err(error) = binding.grow_step_pages()
-    {
-        tracing::warn!(
-            %error,
-            "off-hotpath step-page pre-mapping before slot resize encountered an error"
-        );
+    // pages are pre-mapped off the hot path across all local and peer ranks: if a rollback or
+    // drain previously released all step pages (`mapped_step_slots == 0`), attempt one
+    // off-hotpath pre-map first; whatever fits becomes the authoritative slot ceiling so
+    // `BufferPool` and `Scheduler` never schedule a batch onto an unmapped step-page slot.
+    let mut mapped_by_region = Vec::with_capacity(slot_regions.len());
+    let mut needs_grow = false;
+    for (_, _, _, groups) in &slot_regions {
+        let mapped = binding.mapped_step_slots(groups)?;
+        if mapped == 0 {
+            needs_grow = true;
+        }
+        mapped_by_region.push(mapped);
     }
-    for (scheduler, number, active, groups) in slot_regions {
-        let mapped_slots = binding.mapped_step_slots(&groups);
+    if needs_grow {
+        if let Err(error) = binding.grow_step_pages() {
+            tracing::warn!(
+                %error,
+                "off-hotpath step-page pre-mapping before slot resize encountered an error"
+            );
+        }
+        for (mapped, (_, _, _, groups)) in mapped_by_region.iter_mut().zip(&slot_regions) {
+            *mapped = binding.mapped_step_slots(groups)?;
+        }
+    }
+    for ((scheduler, number, active, _), mapped_slots) in
+        slot_regions.into_iter().zip(mapped_by_region)
+    {
         for (sched, region_num, units, _) in &mut targets {
             if *sched == scheduler && *region_num == number {
                 *units = (*units).min(mapped_slots);

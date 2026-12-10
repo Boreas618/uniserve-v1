@@ -20,8 +20,8 @@ pub(crate) use self::load::{
 pub(crate) use self::media::Placement;
 pub(crate) use self::memory::fewest_units;
 pub(crate) use self::model::{
-    ModelRunner, beside, drafter_identity, graph_buckets, host_threads, members, read_checkpoint,
-    standby,
+    ModelRunner, beside, drafter_identity, graph_buckets, host_threads, member_order, members,
+    read_checkpoint, standby,
 };
 pub(crate) use self::open::{
     Place, Placing, bind, capacities, open_ranks_with, served, spawn_with,

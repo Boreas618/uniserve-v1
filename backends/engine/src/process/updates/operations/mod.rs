@@ -624,11 +624,11 @@ fn operate(
                 };
                 hosts.attach_host_with_limit(peer_attach)?;
             }
-            binding.attach_temporary_host_parts_here(&attachments, &entries)?;
-            OperatedReply::Unit
+            let places = binding.attach_temporary_host_parts_here(&attachments, &entries)?;
+            OperatedReply::Places(places)
         }
         Operation::DetachHost { names } => {
-            binding.detach_temporary_host_parts_here();
+            binding.detach_temporary_host_parts_here(&names);
             for name in names {
                 let _ = hosts.detach_host(name);
             }

@@ -798,3 +798,66 @@ fn release_free_slabs_on_runtime_reclaims_parked_slabs_and_preserves_live_leases
     assert_eq!(segments::release_free_slabs_on_runtime(&rt, &[dev0], 0), 0);
     assert_eq!(pool.stats(dev0).free_bytes, slab_u64);
 }
+
+/// Multi-host regression for P0-1 (`WeightBinding::mapped_step_slots`):
+/// 1. Across multi-host TP peers holding the same group (`GroupId(0)`), returns the minimum
+///    mapped step-slot ceiling (`8`, not `128` or `u32::MAX`) so a quota-constrained peer never
+///    receives a batch slot past its pre-mapped chunks.
+/// 2. For a multi-host DP group whose ranks reside solely on a remote peer (`GroupId(1)`, zero
+///    local ranks on head), queries ONLY that peer and returns `0` after `release_step_pages()`
+///    (never `u32::MAX`), while returning `u32::MAX` only when every peer has no chunked step
+///    pages.
+#[test]
+fn mapped_step_slots_fans_out_to_relevant_peers_and_takes_global_minimum() {
+    let reply_for = |slots: u32| {
+        move |operation: &DataOperation| {
+            assert!(matches!(operation, DataOperation::MappedStepSlots { .. }));
+            OperatedReply::Count(slots)
+        }
+    };
+
+    // Case 1: multi-host TP (`GroupId(0)` across peer 1 = 128 slots, peer 2 = 8 slots) plus
+    // remote-only DP (`GroupId(1)` solely on peer 3 = 0 slots after release).
+    let mut tp_min = None;
+    let mut remote_dp = None;
+    let operated = over(
+        vec![
+            peer(1, vec![GroupId(0)], reply_for(128)),
+            peer(4, vec![GroupId(0)], reply_for(8)),
+            peer(8, vec![GroupId(1)], reply_for(0)),
+        ],
+        |binding| {
+            tp_min = Some(binding.mapped_step_slots(&[GroupId(0)]).unwrap());
+            remote_dp = Some(binding.mapped_step_slots(&[GroupId(1)]).unwrap());
+        },
+    );
+    assert_eq!(tp_min, Some(8));
+    assert_eq!(remote_dp, Some(0));
+    assert_eq!(
+        operated,
+        [
+            vec![DataOperation::MappedStepSlots {
+                groups: vec![GroupId(0)],
+            }],
+            vec![DataOperation::MappedStepSlots {
+                groups: vec![GroupId(0)],
+            }],
+            vec![DataOperation::MappedStepSlots {
+                groups: vec![GroupId(1)],
+            }],
+        ]
+    );
+
+    // Case 2: unchunked deployment (every peer reports `u32::MAX`) stays unbounded (`u32::MAX`).
+    let mut unchunked = None;
+    let _ = over(
+        vec![
+            peer(1, vec![GroupId(0)], reply_for(u32::MAX)),
+            peer(2, vec![GroupId(0)], reply_for(u32::MAX)),
+        ],
+        |binding| {
+            unchunked = Some(binding.mapped_step_slots(&[GroupId(0)]).unwrap());
+        },
+    );
+    assert_eq!(unchunked, Some(u32::MAX));
+}
