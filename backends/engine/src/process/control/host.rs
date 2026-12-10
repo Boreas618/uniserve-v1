@@ -277,18 +277,6 @@ thread_local! {
     static CURRENT_CONTEXT: RefCell<EpochContext> = RefCell::new(EpochContext::default());
 }
 
-/// Worker-coordination scope of an epoch hosted inside [`Process`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EpochWorkerScope {
-    pub(crate) engine: u64,
-    /// Whether every collective worker group of this epoch resides strictly within this OS
-    /// process (`launch.world` has zero cross-host peers).
-    pub(crate) all_local_groups: bool,
-    /// Whether this epoch's worker groups participate in a shared Expert Union (`EP4`, `TEP8`,
-    /// etc.) whose groups synchronize on lockstep union rounds.
-    pub(crate) expert_union: bool,
-}
-
 /// Cloneable thread-local execution context propagated from an epoch's control thread into every
 /// worker, loader, scheduler, and job-pool thread belonging to that epoch.
 #[derive(Clone, Default)]
@@ -299,11 +287,6 @@ pub(crate) struct EpochContext {
     pub(crate) active_epochs: Option<Arc<ActiveEpochs>>,
     pub(crate) turnstiles: Option<Arc<TurnstileHub>>,
     pub(crate) epoch_key: Option<EpochKey>,
-    /// Whether every collective worker group of this epoch resides strictly within this OS
-    /// process (`launch.world` has zero cross-host peers).
-    pub(crate) all_local_groups: bool,
-    /// Whether this epoch's worker groups participate in a shared Expert Union.
-    pub(crate) expert_union: bool,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
     /// Epoch-scoped strong references to opened [`weights::Checkpoint`] handles so sequential
     /// loads inside one epoch share mmaps/FDs via the weak checkpoint table and drop them
@@ -427,20 +410,6 @@ pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
 /// [`EpochContext`], if any.
 pub(crate) fn current_turnstile_hub() -> Option<Arc<TurnstileHub>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().turnstiles.clone())
-}
-
-/// Returns the worker-coordination scope of the calling thread's active epoch, if any.
-pub(crate) fn current_epoch_worker_scope() -> Option<EpochWorkerScope> {
-    CURRENT_CONTEXT.with(|cell| {
-        let ctx = cell.borrow();
-        ctx.epoch_key
-            .as_ref()
-            .map(|(_, _, engine)| EpochWorkerScope {
-                engine: *engine,
-                all_local_groups: ctx.all_local_groups,
-                expert_union: ctx.expert_union,
-            })
-    })
 }
 
 /// Returns the active [`CancelSignal`] bound to the calling thread's [`EpochContext`], if any.
@@ -1091,7 +1060,6 @@ impl Process {
                     let key: EpochKey = (done.deployment, done.epoch, done.engine);
                     let removed = epochs.remove(&key);
                     active_epochs.remove(&key);
-                    turnstiles.remove_epoch_groups(done.engine);
 
                     let health = runtime.health();
                     let is_sticky = done.sticky_fault || !health.is_healthy();
@@ -1301,8 +1269,6 @@ impl Process {
                 ctx.source_scope = Some(source_scope);
                 ctx.runtime = Some(runtime);
                 ctx.epoch_key = Some((launch.deployment.clone(), launch.epoch, engine));
-                ctx.all_local_groups = launch.world.is_none();
-                ctx.expert_union = launch.engine_config.expert_union();
                 ctx.cancel = Some(Arc::clone(&epoch_cancel));
                 let thread = std::thread::Builder::new()
                     .name(format!("epoch-{engine}"))
@@ -2382,7 +2348,6 @@ mod tests {
                     ctx.source_scope = Some(source_scope);
                     ctx.runtime = Some(runtime);
                     ctx.epoch_key = Some((deployment.clone(), epoch, engine));
-                    ctx.all_local_groups = launch.world.is_none();
                     ctx.cancel = Some(Arc::clone(&cancel));
                     let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
                     let observed_bg = Arc::clone(&observed_bg);

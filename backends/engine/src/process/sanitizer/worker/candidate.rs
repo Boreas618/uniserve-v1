@@ -742,25 +742,32 @@ fn compare_rank_offline(
             .iter()
             .map(|r| (r.offset, r.bytes))
             .collect();
-        service::lock(&rank.cache).poison_arena(&rank.stream, POISON_WORD, &active_runs)?;
-        reset_region(&rank.region, &rank.stream)?;
-        rank.runner
-            .start_probe_slots(&plan.steps[0].columns, slots)?;
+        let mut init_diag = || -> Result<()> {
+            service::lock(&rank.cache).poison_arena(&rank.stream, POISON_WORD, &active_runs)?;
+            reset_region(&rank.region, &rank.stream)?;
+            rank.runner
+                .start_probe_slots(&plan.steps[0].columns, slots)?;
+            Ok(())
+        };
+        match gang {
+            Some(gang) => gang.run_step(rank_index, init_diag)?,
+            None => init_diag()?,
+        }
         for (index, earlier) in plan.steps[..step].iter().enumerate() {
-            if !earlier.force_before.is_empty() {
-                let updates: Vec<(u32, &[u32])> = earlier
-                    .force_before
-                    .iter()
-                    .map(|(slot, futures)| (*slot, futures.as_slice()))
-                    .collect();
-                rank.runner.set_probe_futures_batch(&updates)?;
-            }
             rank.watch.step(format!(
                 "diagnostic prefix step {index} ({})",
                 earlier.label
             ));
             let bucket = &plan.buckets[earlier.bucket];
             let mut run_prefix = || -> Result<()> {
+                if !earlier.force_before.is_empty() {
+                    let updates: Vec<(u32, &[u32])> = earlier
+                        .force_before
+                        .iter()
+                        .map(|(slot, futures)| (*slot, futures.as_slice()))
+                        .collect();
+                    rank.runner.set_probe_futures_batch(&updates)?;
+                }
                 rank.runner.prepare_shadow_exchange(bucket)?;
                 let graphs = Forward::graphs(&rank.runner);
                 graphs.run_shadow_eager(
@@ -783,14 +790,21 @@ fn compare_rank_offline(
 
         let target = &plan.steps[step];
         let bucket = &plan.buckets[target.bucket];
+        // Complete pure-CPU preparation (`model.replaces`, `watch.step`) outside the idle-GPU step
+        // while keeping all GPU operations (`reset_region`, `set_probe_futures_batch`, forward,
+        // diagnostic comparison) strictly gated behind `RankGang::run_step` / `wait_idle`.
+        if let Some((model, _, _, _)) = candidate.replacement.as_mut() {
+            model.replaces(&rank.model);
+        }
+        rank.watch
+            .step(format!("diagnostic step {step} ({})", target.label));
         let mut run_diag = || -> Result<ops::Compared> {
             rank.runner.prepare_shadow_exchange(bucket)?;
             let runner = match candidate.replacement.as_mut() {
-                Some((model, runner, region, _)) => {
+                Some((_, runner, region, _)) => {
                     if let Some((region, _)) = region {
                         reset_region(region, &rank.stream)?;
                     }
-                    model.replaces(&rank.model);
                     runner
                 }
                 None => &mut rank.runner,
@@ -803,8 +817,6 @@ fn compare_rank_offline(
                     .collect();
                 runner.set_probe_futures_batch(&updates)?;
             }
-            rank.watch
-                .step(format!("diagnostic step {step} ({})", target.label));
             let graphs = Forward::graphs(runner);
             Ok(graphs.run_shadow_diagnostic(
                 runner,
