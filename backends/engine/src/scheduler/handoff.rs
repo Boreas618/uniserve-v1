@@ -174,31 +174,155 @@ impl BlockRanges {
     }
 }
 
-/// Wire payload, arena byte needs, and latency timestamps of an active handoff import whose
-/// lifecycle state (`pending`, `submitted`, shortage-wait, priority order) is owned by
-/// [`hlse_core::serving::Serving`].
-pub(super) struct PendingImport {
-    pub(super) token: hlse_core::serving::Import,
+/// Shared room-gated `Request::Import` transfer state for cross-replica handoffs and intra-engine
+/// group migrations, keeping both on one arena-room accounting, dual-arena expansion,
+/// `Completion::Shortage` parking/retry, and lease-timeout state machine.
+pub(in crate::scheduler) struct ImportTransfer {
     pub(super) request: runtime::Request,
     pub(super) began: Instant,
     pub(super) submitted_at: Option<Instant>,
+    pub(super) shortage_wait: bool,
     /// Exact byte needs per target arena (`group.regions(class)[0]`, never `joint_usage`).
     pub(super) needs: HashMap<u32, u64>,
 }
 
-/// A request's move to another group (`Migrate`) under way: the pool lends its old owner, the
-/// new owner imports every position it holds, and commits the shared blocks the new group did not
-/// know under their keys.
-pub(super) struct Moving {
-    pub(super) migrate: hlse_core::serving::Migrate,
-    /// The old owner, lent for the import.
-    pub(super) from: OwnerId,
-    /// What the new owner imports: `(class, first block, blocks)`.
-    pub(super) tables: Vec<(u8, u32, u32)>,
-    /// The copied shared blocks to commit once imported, `(class, position, key)`, in the order
-    /// of `Migrate::copied`, each with the identity its commit gave (`Some(None)`: not
-    /// published; `None`: not answered yet).
-    pub(super) commits: Vec<(u8, u32, Key, Option<Option<usize>>)>,
+/// Lifecycle stage of an intra-engine group migration (`Migrate`).
+pub(in crate::scheduler) enum MoveStage {
+    /// Waiting for `Request::Lend` of the old owner on the source group to take effect. The
+    /// request keeps its old owner, home group, and live strays until the lend succeeds.
+    Lending,
+    /// The old owner is lent and held in `exec.detaching` until the import reaches a final
+    /// outcome; the new owner is attached on the target group and its `Request::Import` runs
+    /// through the shared [`ImportTransfer`] room/shortage/retry machine.
+    Importing(ImportTransfer),
+    /// The import landed and the old owner's source-group slot has been released; copied shared
+    /// blocks are committing on the target group (`blocks.publishes` tracks their keys only here).
+    Committing,
+}
+
+/// Lifecycle stage of a cross-layout prefix-seeding helper owner on the target scheduler.
+pub(in crate::scheduler) enum SeedStage {
+    Importing,
+    /// `Request::Import` landed; waiting for all sibling seed owners to finish importing before
+    /// submitting `Request::Commit` so `BufferPool::has_inflight_import_reuse` is guaranteed false.
+    Imported,
+    Committing {
+        remaining: usize,
+    },
+    Done,
+}
+
+/// Role-specific lifecycle phase of a [`PendingImport`] entry in `HandoffState::imports`.
+pub(in crate::scheduler) enum ImportPhase {
+    /// Pre-copy holder owner copying or zero-copy pinning a predecessor running owner's committed
+    /// blocks until a continuation adopts it at the epoch switch.
+    Precopy {
+        /// Runs of the in-flight `Request::Import`, `(class, at, count)`; empty when none is.
+        importing: Vec<(u8, u32, u32)>,
+        /// Number of in-flight zero-copy `Request::Pin` chunks for seeded prefix blocks.
+        pinning_pending: usize,
+    },
+    /// Cross-layout prefix-seeding helper owner importing and committing one shared prefix.
+    Seed {
+        prefix: prefix_seed::PinnedSharedPrefix,
+        stage: SeedStage,
+        imported_blocks: u64,
+        committed_blocks: u64,
+    },
+    /// Continuation taking committed blocks in place (`Request::Take`) before its `Request::Import`.
+    Adopting {
+        token: hlse_core::serving::Import,
+        takes: usize,
+        named: u64,
+    },
+    /// Cross-replica / P/D / epoch-switch continuation import (`Output::Import`).
+    Handoff {
+        token: hlse_core::serving::Import,
+        transfer: ImportTransfer,
+    },
+    /// Intra-engine group migration (`Output::Migrate`) moving a request from `from_home` to
+    /// `home`.
+    Moving {
+        migrate: hlse_core::serving::Migrate,
+        from_home: usize,
+        /// Positions the new owner imports: `(class, first block, blocks)`.
+        tables: Vec<(u8, u32, u32)>,
+        /// Copied shared blocks to commit once imported, `(class, position, key, identity)`, in
+        /// the order of `Migrate::copied`. Registered in `blocks.publishes` only once
+        /// `Request::Commit` is actually submitted.
+        commits: Vec<(u8, u32, Key, Option<Option<usize>>)>,
+        stage: MoveStage,
+    },
+}
+
+/// One active import record in the scheduler's single `OwnerId`-keyed import table, covering
+/// pre-copy holders, cross-layout prefix seeding, in-place adoption, cross-replica handoffs, and
+/// intra-engine group migrations.
+pub(in crate::scheduler) struct PendingImport {
+    /// The importing (holder, seed helper, continuation borrower, or target-group) owner.
+    pub(in crate::scheduler) owner: OwnerId,
+    /// Target worker-group index on this scheduler.
+    pub(in crate::scheduler) home: usize,
+    /// Source `(session, owner)` read by this import, when applicable.
+    pub(in crate::scheduler) lender: Option<(u32, OwnerId)>,
+    /// Block positions already held by `owner` (from pre-copy, in-place `Take`, or import).
+    pub(in crate::scheduler) held: BlockRanges,
+    /// Workflow-specific lifecycle phase.
+    pub(in crate::scheduler) phase: ImportPhase,
+}
+
+impl PendingImport {
+    pub(super) fn is_precopy(&self) -> bool {
+        matches!(self.phase, ImportPhase::Precopy { .. })
+    }
+
+    pub(super) fn is_precopy_busy(&self) -> bool {
+        matches!(
+            &self.phase,
+            ImportPhase::Precopy {
+                importing,
+                pinning_pending,
+            } if !importing.is_empty() || *pinning_pending > 0
+        )
+    }
+
+    pub(super) fn is_adopting(&self) -> bool {
+        matches!(self.phase, ImportPhase::Adopting { takes, .. } if takes > 0)
+    }
+
+    pub(super) fn transfer(&self) -> Option<&ImportTransfer> {
+        match &self.phase {
+            ImportPhase::Handoff { transfer, .. }
+            | ImportPhase::Moving {
+                stage: MoveStage::Importing(transfer),
+                ..
+            } => Some(transfer),
+            _ => None,
+        }
+    }
+
+    pub(super) fn transfer_mut(&mut self) -> Option<&mut ImportTransfer> {
+        match &mut self.phase {
+            ImportPhase::Handoff { transfer, .. }
+            | ImportPhase::Moving {
+                stage: MoveStage::Importing(transfer),
+                ..
+            } => Some(transfer),
+            _ => None,
+        }
+    }
+
+    pub(super) fn transfer_request_id(&self) -> Option<u64> {
+        match &self.phase {
+            ImportPhase::Handoff { token, .. } => Some(token.request()),
+            ImportPhase::Moving {
+                migrate,
+                stage: MoveStage::Importing(_),
+                ..
+            } => Some(migrate.request()),
+            _ => None,
+        }
+    }
 }
 
 /// Tracks shared blocks held in-place by migrated continuations (`Request::Take` -> duplicate
@@ -368,14 +492,12 @@ pub(super) struct HandoffState {
     pub(super) migrations: HashMap<RequestId, (OwnerId, Event)>,
     /// The machine's `Lend` of each owner whose lend the pool has not answered.
     pub(super) lending: HashMap<OwnerId, hlse_core::serving::Lend>,
-    /// Active handoff imports by borrower owner.
-    pub(super) importing: HashMap<OwnerId, PendingImport>,
-    /// Pre-copy holder owners keyed by predecessor `(session, owner)`.
-    pub(super) holders: serving::Holders,
+    /// Single `OwnerId`-keyed table tracking every active import workflow: pre-copy holders,
+    /// cross-layout prefix seeding, in-place adoption, cross-replica handoffs, and intra-engine
+    /// group moves.
+    pub(super) imports: HashMap<OwnerId, PendingImport>,
     /// Deadline after `Resume` to release unconsumed pre-copy holders.
     pub(super) holders_until: Option<Instant>,
-    /// In-place adoptions of lent requests' committed blocks whose pool answers are outstanding.
-    pub(super) adoptions: serving::Adoptions,
     /// Positions already held by a continuation's owner before `Import` (pre-copy + in-place).
     pub(super) adopted: HashMap<OwnerId, BlockRanges>,
     /// Continuation owners whose in-place `Request::Take` adoption pass has already completed.
@@ -390,8 +512,6 @@ pub(super) struct HandoffState {
     pub(super) prefix_pin: Option<prefix_seed::PrefixPin>,
     /// Active target-side cross-layout shared-prefix seeding (`Message::SeedSharedPrefixes`).
     pub(super) prefix_seed: Option<prefix_seed::PrefixSeed>,
-    /// Moves between worker groups under way, by the new owner (`Migrate`).
-    pub(super) moving: HashMap<OwnerId, Moving>,
     /// Transports the session's Storage Server uses to cross hosts during handoffs.
     pub(super) transports: Vec<runtime::TransportCode>,
     /// Scheduler's session identifier with the buffer pool.
@@ -403,10 +523,8 @@ impl HandoffState {
         Self {
             migrations: HashMap::new(),
             lending: HashMap::new(),
-            importing: HashMap::new(),
-            holders: HashMap::new(),
+            imports: HashMap::new(),
             holders_until: None,
-            adoptions: HashMap::new(),
             adopted: HashMap::new(),
             adoptions_done: HashSet::new(),
             in_place: HashMap::new(),
@@ -414,10 +532,56 @@ impl HandoffState {
             precopy: None,
             prefix_pin: None,
             prefix_seed: None,
-            moving: HashMap::new(),
             transports,
             session,
         }
+    }
+
+    /// Whether any pre-copy holder currently lives in `imports`.
+    pub(super) fn has_holders(&self) -> bool {
+        self.imports.values().any(PendingImport::is_precopy)
+    }
+
+    /// Finds the pre-copy holder owner currently copying predecessor `(session, lent)`.
+    pub(super) fn holder_owner_for(&self, session: u32, lent: u64) -> Option<OwnerId> {
+        let target = Some((session, OwnerId(lent)));
+        self.imports
+            .values()
+            .find_map(|entry| (entry.is_precopy() && entry.lender == target).then_some(entry.owner))
+    }
+
+    /// Whether any room-gated `Handoff` or `Moving(Importing)` transfer is active in `imports`.
+    pub(super) fn has_pending_transfers(&self) -> bool {
+        self.imports
+            .values()
+            .any(|entry| entry.transfer().is_some())
+    }
+
+    /// Finds the target-group owner of an active intra-engine move matching either its new owner
+    /// or its source lender `owner`.
+    pub(super) fn move_owner_matching(&self, owner: OwnerId) -> Option<OwnerId> {
+        if self
+            .imports
+            .get(&owner)
+            .is_some_and(|entry| matches!(entry.phase, ImportPhase::Moving { .. }))
+        {
+            return Some(owner);
+        }
+        let source = Some((self.session, owner));
+        self.imports.values().find_map(|entry| {
+            (matches!(entry.phase, ImportPhase::Moving { .. }) && entry.lender == source)
+                .then_some(entry.owner)
+        })
+    }
+
+    /// Finds the target-group owner of an active intra-engine move for `request`.
+    pub(super) fn move_owner_for_request(&self, request: u64) -> Option<OwnerId> {
+        self.imports.values().find_map(|entry| match &entry.phase {
+            ImportPhase::Moving { migrate, .. } if migrate.request() == request => {
+                Some(entry.owner)
+            }
+            _ => None,
+        })
     }
 }
 

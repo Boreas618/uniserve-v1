@@ -9,10 +9,11 @@ use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::{
-    PinnedSharedPrefix, PrefixSeed, PrefixSeedState, SeedCommitPlan, SeedOwnerPhase, SeedSummary,
-    SeededOwners, SeedingOwner, TargetCommits, decls_keying_compatible, hash_prefix_trie,
+    PinnedSharedPrefix, PrefixSeed, PrefixSeedState, SeedCommitPlan, SeedSummary, SeededOwners,
+    TargetCommits, decls_keying_compatible, hash_prefix_trie,
 };
 use crate::scheduler::Scheduler;
+use crate::scheduler::handoff::{BlockRanges, ImportPhase, PendingImport, SeedStage};
 
 /// One queued target seed owner's `(owner, salt, prompt_prefix, blocks, tables)` input to the
 /// background trie commit planner.
@@ -131,7 +132,7 @@ impl Scheduler {
         };
 
         let target_decls = self.serving.contexts().decls().to_vec();
-        let mut owners: HashMap<OwnerId, SeedingOwner> = HashMap::new();
+        let mut seeded_owners_list: Vec<(OwnerId, usize, PinnedSharedPrefix)> = Vec::new();
 
         for prefix in prefixes {
             let numerics_ok = prefix.pred_numerics == self.policy.numerics;
@@ -200,21 +201,26 @@ impl Scheduler {
                     trace: 0,
                 });
 
-                owners.insert(
+                self.handoff.imports.insert(
                     owner,
-                    SeedingOwner {
+                    PendingImport {
                         owner,
                         home,
-                        prefix: prefix.clone(),
-                        phase: SeedOwnerPhase::Importing,
-                        imported_blocks: 0,
-                        committed_blocks: 0,
+                        lender: Some((prefix.pred_session, prefix.pred_owner)),
+                        held: BlockRanges::default(),
+                        phase: ImportPhase::Seed {
+                            prefix: prefix.clone(),
+                            stage: SeedStage::Importing,
+                            imported_blocks: 0,
+                            committed_blocks: 0,
+                        },
                     },
                 );
+                seeded_owners_list.push((owner, home, prefix.clone()));
             }
         }
 
-        if owners.is_empty() {
+        if seeded_owners_list.is_empty() {
             let elapsed_ms = self
                 .clock
                 .now()
@@ -240,21 +246,21 @@ impl Scheduler {
         let contexts = self.arenas.contexts.clone();
         let overwritten = self.arenas.overwritten.clone();
         let first_appended = self.first_appended();
-        let specs: Vec<SeedSpec> = owners
-            .values()
-            .map(|state| {
-                let root = self.key_root(state.home);
+        let specs: Vec<SeedSpec> = seeded_owners_list
+            .into_iter()
+            .map(|(owner, home, prefix)| {
+                let root = self.key_root(home);
                 let salt = crate::scheduler::serving::isolation_salt(
                     &root,
-                    state.prefix.isolation_key,
-                    state.prefix.adapter,
+                    prefix.isolation_key,
+                    prefix.adapter,
                 );
                 (
-                    state.owner,
+                    owner,
                     salt,
-                    state.prefix.prompt_prefix.clone(),
-                    state.prefix.blocks,
-                    state.prefix.tables.clone(),
+                    prefix.prompt_prefix,
+                    prefix.blocks,
+                    prefix.tables,
                 )
             })
             .collect();
@@ -285,7 +291,6 @@ impl Scheduler {
             state: PrefixSeedState::Active {
                 reply,
                 began,
-                owners,
                 commit_plan,
                 seeded_prefixes: 0,
                 imported_blocks: 0,
@@ -474,40 +479,54 @@ impl Scheduler {
         request: Option<&runtime::Request>,
         completion: &Completion,
     ) -> bool {
-        let Some(PrefixSeed {
-            state: PrefixSeedState::Active { owners, .. },
-        }) = self.handoff.prefix_seed.as_mut()
-        else {
+        if !matches!(
+            self.handoff.prefix_seed.as_ref().map(|s| &s.state),
+            Some(PrefixSeedState::Active { .. })
+        ) {
             return false;
-        };
+        }
         let Some(req) = request else {
             return false;
         };
 
         let mut detach_owner: Option<(OwnerId, usize)> = None;
+        let mut clear_evict_key: Option<Key> = None;
         let handled = match (req, completion) {
-            (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. })
-                if owners.contains_key(owner) =>
-            {
-                if let Some(state) = owners.get_mut(owner) {
+            (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
+                if let Some(entry) = self.handoff.imports.get_mut(owner)
+                    && let ImportPhase::Seed {
+                        stage,
+                        imported_blocks,
+                        ..
+                    } = &mut entry.phase
+                {
+                    for &(class, at, count) in tables {
+                        entry.held.insert_range(class, at, count);
+                    }
                     let count: u64 = tables.iter().map(|(_, _, c)| u64::from(*c)).sum();
-                    state.imported_blocks = count;
-                    state.phase = SeedOwnerPhase::Imported;
+                    *imported_blocks = count;
+                    *stage = SeedStage::Imported;
+                    true
+                } else {
+                    false
                 }
-                true
             }
-            (runtime::Request::Import { owner, .. }, other) if owners.contains_key(owner) => {
-                tracing::info!(
-                    scheduler = self.policy.index,
-                    owner = owner.0,
-                    ?other,
-                    "cross-layout prefix seed import did not land; skipping prefix"
-                );
-                if let Some(state) = owners.get_mut(owner) {
-                    state.phase = SeedOwnerPhase::Done;
-                    detach_owner = Some((state.owner, state.home));
+            (runtime::Request::Import { owner, .. }, other) => {
+                if let Some(entry) = self.handoff.imports.get_mut(owner)
+                    && let ImportPhase::Seed { stage, .. } = &mut entry.phase
+                {
+                    tracing::info!(
+                        scheduler = self.policy.index,
+                        owner = owner.0,
+                        ?other,
+                        "cross-layout prefix seed import did not land; skipping prefix"
+                    );
+                    *stage = SeedStage::Done;
+                    detach_owner = Some((entry.owner, entry.home));
+                    true
+                } else {
+                    false
                 }
-                true
             }
             (
                 runtime::Request::Commit {
@@ -518,11 +537,19 @@ impl Scheduler {
                     ..
                 },
                 completion,
-            ) if owners.contains_key(owner) => {
-                let committed = matches!(completion, Completion::Committed | Completion::Duplicate);
-                if let Some(state) = owners.get_mut(owner) {
+            ) => {
+                if let Some(entry) = self.handoff.imports.get_mut(owner)
+                    && let ImportPhase::Seed {
+                        stage,
+                        committed_blocks,
+                        ..
+                    } = &mut entry.phase
+                {
+                    let committed =
+                        matches!(completion, Completion::Committed | Completion::Duplicate);
                     if committed {
-                        state.committed_blocks += 1;
+                        *committed_blocks += 1;
+                        clear_evict_key = Some(*key);
                     } else {
                         tracing::info!(
                             scheduler = self.policy.index,
@@ -533,24 +560,26 @@ impl Scheduler {
                             "cross-layout prefix seed commit did not commit block"
                         );
                     }
-                    if let SeedOwnerPhase::Committing { remaining } = &mut state.phase {
+                    if let SeedStage::Committing { remaining } = stage {
                         *remaining = remaining.saturating_sub(1);
                         if *remaining == 0 {
-                            state.phase = SeedOwnerPhase::Done;
-                            detach_owner = Some((state.owner, state.home));
+                            *stage = SeedStage::Done;
+                            detach_owner = Some((entry.owner, entry.home));
                         }
                     }
+                    true
+                } else {
+                    false
                 }
-                if committed {
-                    self.clear_evict_retry_key(key);
-                }
-                true
             }
             _ => false,
         };
 
         if !handled {
             return false;
+        }
+        if let Some(key) = clear_evict_key {
+            self.clear_evict_retry_key(&key);
         }
 
         if let Some((owner, home)) = detach_owner {
@@ -575,33 +604,43 @@ impl Scheduler {
     /// overlapping multi-group shared prefixes while deduplicating identical `(home, class, key)`
     /// commits across owners.
     fn advance_prefix_seed_phase2(&mut self) {
-        let ready_to_commit = match self.handoff.prefix_seed.as_ref().map(|s| &s.state) {
+        let ready_plan = matches!(
+            self.handoff.prefix_seed.as_ref().map(|s| &s.state),
             Some(PrefixSeedState::Active {
                 commit_plan: SeedCommitPlan::Ready { .. },
-                owners,
                 ..
-            }) => {
-                owners
-                    .values()
-                    .all(|o| !matches!(o.phase, SeedOwnerPhase::Importing))
-                    && owners
-                        .values()
-                        .any(|o| matches!(o.phase, SeedOwnerPhase::Imported))
-            }
-            _ => false,
-        };
-        if !ready_to_commit {
+            })
+        );
+        if !ready_plan {
             return;
         }
-        let mut imported_owners: Vec<(OwnerId, usize, PinnedSharedPrefix)> =
-            match self.handoff.prefix_seed.as_ref().map(|s| &s.state) {
-                Some(PrefixSeedState::Active { owners, .. }) => owners
-                    .values()
-                    .filter(|o| matches!(o.phase, SeedOwnerPhase::Imported))
-                    .map(|o| (o.owner, o.home, o.prefix.clone()))
-                    .collect(),
-                _ => Vec::new(),
-            };
+        let mut any_importing = false;
+        let mut any_imported = false;
+        for entry in self.handoff.imports.values() {
+            if let ImportPhase::Seed { stage, .. } = &entry.phase {
+                match stage {
+                    SeedStage::Importing => any_importing = true,
+                    SeedStage::Imported => any_imported = true,
+                    _ => {}
+                }
+            }
+        }
+        if any_importing || !any_imported {
+            return;
+        }
+        let mut imported_owners: Vec<(OwnerId, usize, PinnedSharedPrefix)> = self
+            .handoff
+            .imports
+            .values()
+            .filter_map(|entry| match &entry.phase {
+                ImportPhase::Seed {
+                    prefix,
+                    stage: SeedStage::Imported,
+                    ..
+                } => Some((entry.owner, entry.home, prefix.clone())),
+                _ => None,
+            })
+            .collect();
         // Commit deeper leaf suffixes BEFORE shallower shared trunks so leaf blocks sit at the
         // oldest LRU end (evicted first under pressure) and shared trunk roots stay at the newest
         // LRU end (matching descending-position commit order).
@@ -689,12 +728,10 @@ impl Scheduler {
                 self.blocks.catalogue.anchor_snapshot(snap_key, app_key);
             }
             if commits.is_empty() {
-                if let Some(PrefixSeed {
-                    state: PrefixSeedState::Active { owners, .. },
-                }) = self.handoff.prefix_seed.as_mut()
-                    && let Some(state) = owners.get_mut(&owner)
+                if let Some(entry) = self.handoff.imports.get_mut(&owner)
+                    && let ImportPhase::Seed { stage, .. } = &mut entry.phase
                 {
-                    state.phase = SeedOwnerPhase::Done;
+                    *stage = SeedStage::Done;
                 }
                 self.exec.detaching.insert(owner, home);
                 self.pair.submit(runtime::Request::Detach {
@@ -713,12 +750,10 @@ impl Scheduler {
                         after: Vec::new(),
                     });
                 }
-                if let Some(PrefixSeed {
-                    state: PrefixSeedState::Active { owners, .. },
-                }) = self.handoff.prefix_seed.as_mut()
-                    && let Some(state) = owners.get_mut(&owner)
+                if let Some(entry) = self.handoff.imports.get_mut(&owner)
+                    && let ImportPhase::Seed { stage, .. } = &mut entry.phase
                 {
-                    state.phase = SeedOwnerPhase::Committing { remaining: count };
+                    *stage = SeedStage::Committing { remaining: count };
                 }
             }
         }
@@ -727,76 +762,89 @@ impl Scheduler {
     /// Transitions a `PrefixSeed` whose owners are all `Done` into its final catalogue `List`
     /// refresh (or completes immediately if zero blocks committed).
     fn finish_prefix_seed_if_done(&mut self) {
-        let all_owners_done = match self.handoff.prefix_seed.as_ref().map(|s| &s.state) {
-            Some(PrefixSeedState::Active {
-                awaiting_lists,
-                owners,
-                ..
-            }) => {
-                awaiting_lists.is_none()
-                    && owners
-                        .values()
-                        .all(|o| matches!(o.phase, SeedOwnerPhase::Done))
-            }
-            _ => false,
+        let waiting_lists = match self.handoff.prefix_seed.as_ref().map(|s| &s.state) {
+            Some(PrefixSeedState::Active { awaiting_lists, .. }) => awaiting_lists.is_some(),
+            _ => return,
         };
-        if all_owners_done {
-            let (seeded_prefixes, imported_blocks, committed_blocks) =
-                match self.handoff.prefix_seed.as_ref().map(|s| &s.state) {
-                    Some(PrefixSeedState::Active { owners, .. }) => {
-                        let prefixes = owners.values().filter(|o| o.committed_blocks > 0).count();
-                        let imported: u64 = owners.values().map(|o| o.imported_blocks).sum();
-                        let committed: u64 = owners.values().map(|o| o.committed_blocks).sum();
-                        (prefixes, imported, committed)
-                    }
-                    _ => (0, 0, 0),
-                };
-
-            if committed_blocks > 0 {
-                // Ask the buffer pool for its updated catalogue so every target group learns the
-                // newly committed appended blocks and `KeyForm::Snapshot` checkpoints BEFORE
-                // `ready_promotion` returns and promotion opens. Track only this seed's own
-                // `List` completion so unrelated in-flight `List` replies cannot complete early.
-                self.list_catalogue_for_seed();
-                if let Some(PrefixSeed {
-                    state:
-                        PrefixSeedState::Active {
-                            seeded_prefixes: dst_prefixes,
-                            imported_blocks: dst_imported,
-                            committed_blocks: dst_committed,
-                            awaiting_lists,
-                            ..
-                        },
-                }) = self.handoff.prefix_seed.as_mut()
-                {
-                    *dst_prefixes = seeded_prefixes;
-                    *dst_imported = imported_blocks;
-                    *dst_committed = committed_blocks;
-                    *awaiting_lists = Some(1);
-                }
-            } else if let Some(PrefixSeed {
-                state: PrefixSeedState::Active { reply, began, .. },
-            }) = self.handoff.prefix_seed.take()
+        if waiting_lists {
+            return;
+        }
+        let mut all_owners_done = true;
+        let mut seeded_prefixes = 0usize;
+        let mut imported_blocks = 0u64;
+        let mut committed_blocks = 0u64;
+        let mut seed_owners = Vec::new();
+        for entry in self.handoff.imports.values() {
+            if let ImportPhase::Seed {
+                stage,
+                imported_blocks: imp,
+                committed_blocks: com,
+                ..
+            } = &entry.phase
             {
-                let elapsed_ms = self
-                    .clock
-                    .now()
-                    .saturating_duration_since(began)
-                    .as_millis() as u64;
-                tracing::info!(
-                    scheduler = self.policy.index,
-                    imported_blocks,
-                    committed_blocks = 0,
-                    elapsed_ms,
-                    "cross-layout shared prefix seeding finished with zero committed blocks"
-                );
-                let _ = reply.send(SeedSummary {
-                    prefixes: 0,
-                    imported_blocks,
-                    committed_blocks: 0,
-                    elapsed_ms,
-                });
+                if !matches!(stage, SeedStage::Done) {
+                    all_owners_done = false;
+                    break;
+                }
+                seed_owners.push(entry.owner);
+                if *com > 0 {
+                    seeded_prefixes += 1;
+                }
+                imported_blocks += *imp;
+                committed_blocks += *com;
             }
+        }
+        if !all_owners_done {
+            return;
+        }
+        for owner in seed_owners {
+            self.handoff.imports.remove(&owner);
+        }
+
+        if committed_blocks > 0 {
+            // Ask the buffer pool for its updated catalogue so every target group learns the
+            // newly committed appended blocks and `KeyForm::Snapshot` checkpoints BEFORE
+            // `ready_promotion` returns and promotion opens. Track only this seed's own
+            // `List` completion so unrelated in-flight `List` replies cannot complete early.
+            self.list_catalogue_for_seed();
+            if let Some(PrefixSeed {
+                state:
+                    PrefixSeedState::Active {
+                        seeded_prefixes: dst_prefixes,
+                        imported_blocks: dst_imported,
+                        committed_blocks: dst_committed,
+                        awaiting_lists,
+                        ..
+                    },
+            }) = self.handoff.prefix_seed.as_mut()
+            {
+                *dst_prefixes = seeded_prefixes;
+                *dst_imported = imported_blocks;
+                *dst_committed = committed_blocks;
+                *awaiting_lists = Some(1);
+            }
+        } else if let Some(PrefixSeed {
+            state: PrefixSeedState::Active { reply, began, .. },
+        }) = self.handoff.prefix_seed.take()
+        {
+            let elapsed_ms = self
+                .clock
+                .now()
+                .saturating_duration_since(began)
+                .as_millis() as u64;
+            tracing::info!(
+                scheduler = self.policy.index,
+                imported_blocks,
+                committed_blocks = 0,
+                elapsed_ms,
+                "cross-layout shared prefix seeding finished with zero committed blocks"
+            );
+            let _ = reply.send(SeedSummary {
+                prefixes: 0,
+                imported_blocks,
+                committed_blocks: 0,
+                elapsed_ms,
+            });
         }
     }
 
@@ -804,7 +852,6 @@ impl Scheduler {
         let PrefixSeedState::Active {
             reply,
             began,
-            owners,
             seeded_prefixes,
             imported_blocks,
             committed_blocks,
@@ -813,11 +860,21 @@ impl Scheduler {
         else {
             return;
         };
-        for (_, state) in owners {
-            if !matches!(state.phase, SeedOwnerPhase::Done) {
-                self.exec.detaching.insert(state.owner, state.home);
+        let seed_owners: Vec<OwnerId> = self
+            .handoff
+            .imports
+            .values()
+            .filter(|entry| matches!(entry.phase, ImportPhase::Seed { .. }))
+            .map(|entry| entry.owner)
+            .collect();
+        for owner in seed_owners {
+            if let Some(entry) = self.handoff.imports.remove(&owner)
+                && let ImportPhase::Seed { stage, .. } = entry.phase
+                && !matches!(stage, SeedStage::Done)
+            {
+                self.exec.detaching.insert(entry.owner, entry.home);
                 self.pair.submit(runtime::Request::Detach {
-                    owner: state.owner,
+                    owner: entry.owner,
                     after: Vec::new(),
                 });
             }

@@ -31,30 +31,7 @@ use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
 use super::super::Scheduler;
-use super::super::handoff::BlockRanges;
-
-/// A holder owner: the target's owner into which one of the predecessor's running owners'
-/// committed blocks are copied (or zero-copy pinned from seeded shared prefixes), until the
-/// request's continuation takes it at the switch.
-#[derive(Debug)]
-pub(in crate::scheduler) struct Holder {
-    /// The holder's owner in this scheduler's session.
-    pub(in crate::scheduler) owner: OwnerId,
-    /// The index of the group the holder is attached to: the continuation's home.
-    pub(in crate::scheduler) home: usize,
-    /// The positions of each class the holder's blocks hold.
-    pub(in crate::scheduler) held: BlockRanges,
-    /// The runs of the import under way, `(class, at, count)`; empty when none is.
-    importing: Vec<(u8, u32, u32)>,
-    /// Number of in-flight zero-copy `Request::Pin` chunks for seeded prefix blocks.
-    pinning_pending: usize,
-}
-
-impl Holder {
-    fn is_busy(&self) -> bool {
-        !self.importing.is_empty() || self.pinning_pending > 0
-    }
-}
+use super::super::handoff::{BlockRanges, ImportPhase, PendingImport};
 
 /// What one round of a pre-copy listed and copied, for the update's stage table.
 #[derive(Clone, Copy, Debug, Default)]
@@ -144,15 +121,15 @@ impl Scheduler {
     /// Detaches any pre-copy holder whose round pin or import is still in flight so an aborted
     /// pre-copy leaks neither temporary owners nor `groups[home].held` slots.
     fn release_importing_holders(&mut self) {
-        let in_flight: Vec<(u32, u64)> = self
+        let in_flight: Vec<OwnerId> = self
             .handoff
-            .holders
-            .iter()
-            .filter(|(_, holder)| holder.is_busy())
-            .map(|(&lender, _)| lender)
+            .imports
+            .values()
+            .filter(|entry| entry.is_precopy_busy())
+            .map(|entry| entry.owner)
             .collect();
-        for lender in in_flight {
-            self.release_holder(lender);
+        for owner in in_flight {
+            self.release_holder(owner);
         }
     }
 
@@ -180,15 +157,20 @@ impl Scheduler {
             .iter()
             .map(|(session, owner, ..)| (*session, owner.0))
             .collect();
-        let gone: Vec<(u32, u64)> = self
+        let gone: Vec<OwnerId> = self
             .handoff
-            .holders
-            .keys()
-            .filter(|lender| !listed.contains(lender))
-            .copied()
+            .imports
+            .values()
+            .filter(|entry| {
+                entry.is_precopy()
+                    && entry
+                        .lender
+                        .is_none_or(|(session, owner)| !listed.contains(&(session, owner.0)))
+            })
+            .map(|entry| entry.owner)
             .collect();
-        for lender in gone {
-            self.release_holder(lender);
+        for owner in gone {
+            self.release_holder(owner);
         }
 
         let mut missing: Missing = BTreeMap::new();
@@ -201,9 +183,9 @@ impl Scheduler {
             }
             let held = self
                 .handoff
-                .holders
-                .get(&(session, owner.0))
-                .map(|holder| &holder.held);
+                .holder_owner_for(session, owner.0)
+                .and_then(|holder_owner| self.handoff.imports.get(&holder_owner))
+                .map(|entry| &entry.held);
             missing
                 .entry((session, owner.0))
                 .or_default()
@@ -280,7 +262,7 @@ impl Scheduler {
         // holder when multiple predecessor owners are listed so the pool populates session-scoped
         // `imported_sources` before Round 1 submits the remaining holders.
         let seed_only =
-            self.handoff.holders.is_empty() && missing.len() > 1 && !self.has_seeded_owners();
+            !self.handoff.has_holders() && missing.len() > 1 && !self.has_seeded_owners();
         let mut ordered: Vec<MissingOwner> = missing.into_iter().collect();
         if ordered.len() > 1 {
             // Partition starting offsets across sibling multi-DP schedulers sharing `Owners` using
@@ -291,8 +273,9 @@ impl Scheduler {
         }
         let mut used_seed_only = false;
         for ((session, lent), runs) in ordered {
-            let home = match self.handoff.holders.get(&(session, lent)) {
-                Some(holder) => holder.home,
+            let existing = self.handoff.holder_owner_for(session, lent);
+            let home = match existing.and_then(|owner| self.handoff.imports.get(&owner)) {
+                Some(entry) => entry.home,
                 None => match self.holder_home() {
                     Some(home) => home,
                     None => continue,
@@ -332,24 +315,28 @@ impl Scheduler {
             if pin_runs.is_empty() && import_runs.is_empty() {
                 continue;
             }
-            if !self.handoff.holders.contains_key(&(session, lent)) {
-                let owner = self.alloc_owner();
-                let group = self.groups[home].id();
-                self.groups[home].held += 1;
-                self.pair.submit(runtime::Request::Attach { owner, group });
-                self.handoff.holders.insert(
-                    (session, lent),
-                    Holder {
+            let owner = match existing {
+                Some(owner) => owner,
+                None => {
+                    let owner = self.alloc_owner();
+                    let group = self.groups[home].id();
+                    self.groups[home].held += 1;
+                    self.pair.submit(runtime::Request::Attach { owner, group });
+                    self.handoff.imports.insert(
                         owner,
-                        home,
-                        held: BlockRanges::default(),
-                        importing: Vec::new(),
-                        pinning_pending: 0,
-                    },
-                );
-            }
-            let Some(owner) = self.handoff.holders.get(&(session, lent)).map(|h| h.owner) else {
-                continue;
+                        PendingImport {
+                            owner,
+                            home,
+                            lender: Some((session, OwnerId(lent))),
+                            held: BlockRanges::default(),
+                            phase: ImportPhase::Precopy {
+                                importing: Vec::new(),
+                                pinning_pending: 0,
+                            },
+                        },
+                    );
+                    owner
+                }
             };
             let mut pin_chunks = 0usize;
             for (class, at, keys) in pin_runs {
@@ -365,10 +352,15 @@ impl Scheduler {
                     pin_chunks += 1;
                 }
             }
-            if let Some(holder) = self.handoff.holders.get_mut(&(session, lent)) {
-                holder.pinning_pending += pin_chunks;
+            if let Some(entry) = self.handoff.imports.get_mut(&owner)
+                && let ImportPhase::Precopy {
+                    importing,
+                    pinning_pending,
+                } = &mut entry.phase
+            {
+                *pinning_pending += pin_chunks;
                 if !import_runs.is_empty() {
-                    holder.importing.clone_from(&import_runs);
+                    importing.clone_from(&import_runs);
                 }
             }
             if !import_runs.is_empty() {
@@ -396,9 +388,10 @@ impl Scheduler {
     /// The bytes every holder holds, in this session's representation.
     fn held_bytes(&self) -> u64 {
         self.handoff
-            .holders
+            .imports
             .values()
-            .flat_map(|holder| holder.held.class_counts())
+            .filter(|entry| entry.is_precopy())
+            .flat_map(|entry| entry.held.class_counts())
             .map(|(class, count)| count.saturating_mul(self.class_block_bytes(class)))
             .sum()
     }
@@ -410,13 +403,13 @@ impl Scheduler {
             .max_by_key(|&index| self.slots(index) - self.groups[index].held)
     }
 
-    /// Detaches the holder of the lent `(session, owner)`: its group takes another owner once the
-    /// pool answered the detach.
-    fn release_holder(&mut self, lender: (u32, u64)) {
-        if let Some(holder) = self.handoff.holders.remove(&lender) {
-            self.exec.detaching.insert(holder.owner, holder.home);
+    /// Detaches the pre-copy holder `owner`: its group takes another owner once the pool answers
+    /// the detach.
+    fn release_holder(&mut self, owner: OwnerId) {
+        if let Some(entry) = self.handoff.imports.remove(&owner) {
+            self.exec.detaching.insert(entry.owner, entry.home);
             self.pair.submit(runtime::Request::Detach {
-                owner: holder.owner,
+                owner: entry.owner,
                 after: Vec::new(),
             });
         }
@@ -434,15 +427,21 @@ impl Scheduler {
             return;
         }
         self.handoff.holders_until = None;
-        let lenders: Vec<(u32, u64)> = self.handoff.holders.keys().copied().collect();
-        if !lenders.is_empty() {
+        let holders: Vec<OwnerId> = self
+            .handoff
+            .imports
+            .values()
+            .filter(|entry| entry.is_precopy())
+            .map(|entry| entry.owner)
+            .collect();
+        if !holders.is_empty() {
             tracing::info!(
-                holders = lenders.len(),
+                holders = holders.len(),
                 "the pre-copy's holders no continuation took are given back"
             );
         }
-        for lender in lenders {
-            self.release_holder(lender);
+        for owner in holders {
+            self.release_holder(owner);
         }
     }
 
@@ -552,9 +551,9 @@ impl Scheduler {
         precopy.seeded_round_zero = self.import_missing(missing);
         if self
             .handoff
-            .holders
+            .imports
             .values()
-            .all(|holder| !holder.is_busy())
+            .all(|entry| !entry.is_precopy_busy())
         {
             self.clear_seeded_owners();
             tracing::info!(
@@ -572,14 +571,6 @@ impl Scheduler {
         }
         precopy.phase = Phase::Importing { stated, before };
         self.handoff.precopy = Some(precopy);
-    }
-
-    /// Whether `owner` is a holder whose import or zero-copy pin is under way.
-    pub(super) fn holder_importing(&self, owner: OwnerId) -> bool {
-        self.handoff
-            .holders
-            .values()
-            .any(|holder| holder.owner == owner && holder.is_busy())
     }
 
     /// Intercepts `Completion::Pinned` (or refusal) for a pre-copy holder's zero-copy seeded
@@ -601,20 +592,25 @@ impl Scheduler {
             return false;
         };
         let requested = u32::try_from(keys.len()).unwrap_or(0);
-        let matched = self
-            .handoff
-            .holders
-            .iter_mut()
-            .find(|(_, holder)| holder.owner == *owner && holder.pinning_pending > 0);
-        let Some((&lender, holder)) = matched else {
+        let Some(entry) = self.handoff.imports.get_mut(owner) else {
             return false;
         };
-        holder.pinning_pending -= 1;
-        let home = holder.home;
+        let ImportPhase::Precopy {
+            pinning_pending, ..
+        } = &mut entry.phase
+        else {
+            return false;
+        };
+        if *pinning_pending == 0 {
+            return false;
+        }
+        *pinning_pending -= 1;
+        let home = entry.home;
+        let lender = entry.lender.map(|(session, lent)| (session, lent.0));
         let pinned = if let Completion::Pinned { blocks, .. } = completion {
             let count = u32::try_from(blocks.len()).unwrap_or(0).min(requested);
             if count > 0 {
-                holder.held.insert_range(*class, *at, count);
+                entry.held.insert_range(*class, *at, count);
             }
             count
         } else {
@@ -627,7 +623,9 @@ impl Scheduler {
             );
             0
         };
-        if pinned < requested {
+        if pinned < requested
+            && let Some(lender) = lender
+        {
             let missing_start = at.saturating_add(pinned);
             let missing_count = requested - pinned;
             if self.evict_seeded_positions(home, lender, *class, missing_start, missing_count)
@@ -644,18 +642,16 @@ impl Scheduler {
     /// holder holds; any other answer leaves them to the switch. Once every pin and import of the
     /// active pre-copy round is answered, starts the next listing round to check convergence.
     pub(super) fn holder_imported(&mut self, owner: OwnerId, completion: &Completion) {
-        let Some(holder) = self
-            .handoff
-            .holders
-            .values_mut()
-            .find(|holder| holder.owner == owner)
-        else {
+        let Some(entry) = self.handoff.imports.get_mut(&owner) else {
             return;
         };
-        let runs = std::mem::take(&mut holder.importing);
+        let ImportPhase::Precopy { importing, .. } = &mut entry.phase else {
+            return;
+        };
+        let runs = std::mem::take(importing);
         if matches!(completion, Completion::Imported { .. }) {
             for (class, at, count) in runs {
-                holder.held.insert_range(class, at, count);
+                entry.held.insert_range(class, at, count);
             }
         } else {
             tracing::warn!(
@@ -675,9 +671,9 @@ impl Scheduler {
             Some(Phase::Importing { .. })
         ) && self
             .handoff
-            .holders
+            .imports
             .values()
-            .all(|holder| !holder.is_busy());
+            .all(|entry| !entry.is_precopy_busy());
         if !round_done {
             return;
         }
@@ -709,11 +705,12 @@ impl Scheduler {
     /// lend: its owner becomes the request's, attached to its group, and the positions it holds
     /// are kept aside for the request's import ([`Scheduler::import`]), which names only the
     /// others. `None` when no holder holds that owner's blocks.
-    pub(super) fn adopt(&mut self, lend: &proto::request::Lend) -> Option<Holder> {
+    pub(super) fn adopt(&mut self, lend: &proto::request::Lend) -> Option<PendingImport> {
         if !self.lent_here(lend) {
             return None;
         }
-        self.handoff.holders.remove(&(lend.session, lend.owner))
+        let owner = self.handoff.holder_owner_for(lend.session, lend.owner)?;
+        self.handoff.imports.remove(&owner)
     }
 
     /// Releases the positions the continuation's owner `owner` holds from the holder it took,
@@ -781,9 +778,6 @@ type MissingOwner = ((u32, u64), Vec<ImportRun>);
 /// The runs `(class, at, count)` each running owner's holder lacks, by the owner's
 /// `(session, owner)`.
 type Missing = BTreeMap<(u32, u64), Vec<ImportRun>>;
-
-/// The holders of a scheduler, by the `(session, owner)` of the predecessor's owner each copies.
-pub(in crate::scheduler) type Holders = HashMap<(u32, u64), Holder>;
 
 #[cfg(test)]
 mod tests {

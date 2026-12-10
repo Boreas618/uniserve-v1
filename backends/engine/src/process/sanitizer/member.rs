@@ -9,19 +9,17 @@
 //! leader gone, killed, failed) and then removes the files it stated, so an end waits for that
 //! thread.
 
-use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use proto::config::EngineArgs;
 use service::shm::ChildSection;
 
 use crate::storage::client::StorageLaunch;
 
-use super::{MemberStart, Role, SanitizerSpec, kill_group, spawn_process};
+use super::{ChildRegistration, ChildState, MemberStart, Role, SanitizerSpec, spawn_child};
 
 /// A peer engine's member of its scheduler node's sandbox (module documentation).
 pub(crate) struct SanitizerMember {
@@ -38,23 +36,7 @@ pub(crate) struct SanitizerMember {
     /// Process-owned GPU gang-window turnstile hub captured at construction so peer member spawns
     /// always register against this host's turnstile regardless of which RPC thread invokes `start`.
     turnstiles: Option<Arc<super::turnstile::TurnstileHub>>,
-    running: Mutex<Option<Running>>,
-}
-
-/// The member the peer holds.
-struct Running {
-    instance: u64,
-    pid: i32,
-    /// The write end of the member's lifeline: the member ends once the peer does.
-    _lifeline: OwnedFd,
-    /// Whether the member was reaped, held while the reaper reaps it: a kill of its process
-    /// group under the lock never reaches a group whose number another process took since.
-    reaped: Arc<(Mutex<bool>, Condvar)>,
-    /// The thread that reaps the member and removes its NCCL files.
-    reaper: JoinHandle<()>,
-    /// Host GPU turnstile registration for this sanitizer member (revoked and unregistered on
-    /// teardown/drop).
-    turnstile: Option<super::turnstile::RegisteredSession>,
+    running: Mutex<Option<ChildState>>,
 }
 
 impl SanitizerMember {
@@ -135,154 +117,54 @@ impl SanitizerMember {
     /// A member that does not spawn, or whose reaper does not start (the member is then killed).
     pub(crate) fn start(&self, start: &MemberStart) -> Result<()> {
         let mut running = service::lock(&self.running);
-        if let Some(earlier) = running.take() {
-            Self::end_running(earlier, self.section.as_deref(), self.shutdown_timeout());
+        if let Some(mut earlier) = running.take() {
+            earlier.orderly_shutdown(self.shutdown_timeout());
         }
 
-        let mut spec = self.build_spec(start);
-        let mut inherited = Vec::new();
-        let device_uuids = super::turnstile::resolve_device_uuids(&spec.launch.devices);
+        let spec = self.build_spec(start);
         let turnstiles = self
             .turnstiles
             .clone()
             .or_else(crate::process::control::host::current_turnstile_hub);
-        let registered_turnstile = if !device_uuids.is_empty()
-            && let Some(hub) = turnstiles
-        {
-            let registered = hub.register_session(device_uuids)?;
-            let fd = registered.raw_fd();
-            spec.turnstile_fd = Some(fd);
-            inherited.push(fd);
-            Some(registered)
-        } else {
-            None
-        };
-        let spawned = spawn_process(
+        let child = spawn_child(
             &spec,
             &self.program,
             self.section.as_ref(),
-            None,
-            &inherited,
+            turnstiles.as_ref(),
+            ChildRegistration::Member {
+                instance: start.instance,
+                leader_link: &start.link,
+            },
         )?;
-        let (mut child, pid) = (spawned.child, spawned.pid);
-        let section = self.section.clone();
-        let instance = start.instance;
-        let reaped = Arc::new((Mutex::new(false), Condvar::new()));
-        let reaping = Arc::clone(&reaped);
-        let reaper = std::thread::Builder::new()
-            .name("sanitizer-member-reaper".to_owned())
-            .spawn(move || {
-                // The member is waited for without being reaped, then reaped under the lock: its
-                // process stays a zombie, holding its number, until a kill can no longer race.
-                loop {
-                    // SAFETY: `waitid` writes only the `siginfo_t` it is given.
-                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-                    // SAFETY: as above; `pid` is this process's child, not reaped yet.
-                    let rc = unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            pid as libc::id_t,
-                            &mut info,
-                            libc::WEXITED | libc::WNOWAIT,
-                        )
-                    };
-                    if rc == 0
-                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
-                    {
-                        break;
-                    }
-                }
-                let status = {
-                    let (lock, cv) = &*reaping;
-                    let mut reaped = service::lock(lock);
-                    let status = child.wait();
-                    *reaped = true;
-                    cv.notify_all();
-                    status
-                };
-                if let Some(section) = &section {
-                    section.release();
-                }
-                tracing::info!(
-                    instance,
-                    pid,
-                    status = ?status.map(|status| status.to_string()),
-                    "the sanitizer member on this host ended"
-                );
-            });
-        let reaper = match reaper {
-            Ok(reaper) => reaper,
-            Err(error) => {
-                // No thread reaped it: its number is still its own.
-                kill_group(pid, self.section.as_deref());
-                // SAFETY: `pid` is this process's unreaped child; wait synchronously to avoid
-                // leaving a zombie when the reaper thread could not be spawned.
-                while unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } < 0
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
-                {
-                }
-                return Err(error).context("starting the sanitizer member's reaper");
-            }
-        };
-        tracing::info!(
-            instance,
-            pid,
-            leader = start.link,
-            "started the sanitizer member on this host"
-        );
-        *running = Some(Running {
-            instance,
-            pid,
-            _lifeline: spawned.lifeline,
-            reaped,
-            reaper,
-            turnstile: registered_turnstile,
-        });
+        *running = Some(child);
         Ok(())
     }
 
     /// Ends the member of sandbox `instance` when the peer holds it: its leader ended.
     ///
-    /// Keeps `self.running` held across `end_running` so a concurrent `start` cannot spawn a
-    /// second member on the same GPUs or share `ChildSection` before the old member is fully
-    /// reaped and its NCCL files are cleaned up, and a concurrent `close` waits for completion.
+    /// Keeps `self.running` held across teardown so a concurrent `start` cannot spawn a second
+    /// member on the same GPUs or share `ChildSection` before the old member is fully reaped and
+    /// its NCCL files are cleaned up, and a concurrent `close` waits for completion.
     pub(crate) fn end(&self, instance: u64) {
         let mut running = service::lock(&self.running);
         if running
             .as_ref()
-            .is_some_and(|active| active.instance == instance)
-            && let Some(active) = running.take()
+            .is_some_and(|active| active.member_instance() == Some(instance))
+            && let Some(mut active) = running.take()
         {
-            Self::end_running(active, self.section.as_deref(), self.shutdown_timeout());
+            active.orderly_shutdown(self.shutdown_timeout());
         }
     }
 
     /// Ends whatever member the peer holds: the peer engine ends.
     ///
-    /// Holds `self.running` across `end_running` so callers (including `Drop`) never return while
-    /// an earlier `end` or `start` still tears down a live child.
+    /// Holds `self.running` across teardown so callers (including `Drop`) never return while an
+    /// earlier `end` or `start` still tears down a live child.
     pub(crate) fn close(&self) {
         let mut running = service::lock(&self.running);
-        if let Some(active) = running.take() {
-            Self::end_running(active, self.section.as_deref(), self.shutdown_timeout());
+        if let Some(mut active) = running.take() {
+            active.orderly_shutdown(self.shutdown_timeout());
         }
-    }
-
-    /// Waits for the member to finish orderly userspace teardown via condvar notification from its
-    /// reaper thread, falling back to killing its process group only if `timeout` expires first.
-    fn end_running(running: Running, section: Option<&ChildSection>, timeout: Duration) {
-        if let Some(turnstile) = &running.turnstile {
-            turnstile.revoke();
-        }
-        let (lock, cv) = &*running.reaped;
-        let (reaped, _) = cv
-            .wait_timeout_while(service::lock(lock), timeout, |done| !*done)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*reaped {
-            kill_group(running.pid, section);
-        }
-        drop(reaped);
-        let _ = running.reaper.join();
     }
 }
 
