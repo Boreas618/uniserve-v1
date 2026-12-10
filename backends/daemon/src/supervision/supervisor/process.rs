@@ -102,6 +102,9 @@ pub(super) enum EpochState {
         report: Asker,
         reason: Option<String>,
         reported_exit: Option<(i32, String)>,
+        /// When this hosted epoch entered `Stopping`: used to quarantine and escalate a shared
+        /// host process if a stopped epoch does not finish within `TERMINATE_GRACE`.
+        started: Instant,
     },
 }
 

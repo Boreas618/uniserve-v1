@@ -39,6 +39,21 @@ pub(crate) struct Recorder {
     target_id: u64,
     /// Conformance event deduplication state for engine targets (`None` for root).
     cold: Option<Arc<Mutex<TargetCold>>>,
+    /// RAII retirement guard shared across clones of an engine target (`None` for root) so a
+    /// target dropped without emitting `Stats::Ended` (e.g. failed startup or `replica.engine == 0`
+    /// switchover) can never leak an empty live partition or pin `retired_counters` on shutdown.
+    _target_guard: Option<Arc<TargetGuard>>,
+}
+
+struct TargetGuard {
+    store: Store,
+    target_id: u64,
+}
+
+impl Drop for TargetGuard {
+    fn drop(&mut self) {
+        self.store.retire_target(self.target_id);
+    }
 }
 
 struct Shared {
@@ -218,6 +233,7 @@ impl Recorder {
             }),
             target_id: ROOT_TARGET,
             cold: None,
+            _target_guard: None,
         }
     }
 
@@ -231,10 +247,16 @@ impl Recorder {
     /// store: [`Self::retire`] atomically drops its live series and `AtomicPage`s in O(1) once the
     /// engine ends while keeping all historical buckets intact.
     pub(crate) fn target(&self) -> Self {
+        let target_id = self.inner.next_target.fetch_add(1, Ordering::Relaxed);
+        self.inner.store.register_target(target_id);
         Self {
             inner: Arc::clone(&self.inner),
-            target_id: self.inner.next_target.fetch_add(1, Ordering::Relaxed),
+            target_id,
             cold: Some(Arc::default()),
+            _target_guard: Some(Arc::new(TargetGuard {
+                store: self.inner.store.clone(),
+                target_id,
+            })),
         }
     }
 

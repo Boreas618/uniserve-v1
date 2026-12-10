@@ -794,7 +794,15 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
             }
             load
         },
-        kv_cache: config.engine.kv_cache.clone(),
+        kv_cache: {
+            let mut kv_cache = config.engine.kv_cache.clone();
+            // Bound handoff lends, draining fallbacks, import waits, and pre-copy holders by
+            // `kv_cache_config.lease` when stated, or by `admin_config.node_lease` otherwise
+            // (matching `updates::observe::span`), so an unset KV lease never turns into an
+            // unbounded (`u64::MAX`) circular memory deadlock during epoch drain.
+            kv_cache.lease = kv_cache.lease.or(Some(config.service.admin.node_lease));
+            kv_cache
+        },
         moe: config.engine.moe.clone(),
         cuda_graph: config.engine.cuda_graph.clone(),
         builder: config.engine.builder.clone(),
@@ -1451,5 +1459,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("media_config.connect_timeout"), "{err}");
+    }
+
+    #[test]
+    fn engine_config_bounds_unset_kv_cache_lease_by_node_lease() {
+        let mut config = valid_config();
+        config.service.admin.node_lease = Duration::from_secs(42);
+        config.engine.kv_cache.lease = None;
+        let engine = engine_config(&config).expect("default engine config");
+        assert_eq!(engine.kv_cache.lease, Some(Duration::from_secs(42)));
+        assert_eq!(
+            proto::config::Tuning::of(&engine, 1).lease,
+            Some(Duration::from_secs(42))
+        );
+
+        // An explicit `kv_cache_config.lease` is preserved over `admin_config.node_lease`.
+        config.engine.kv_cache.lease = Some(Duration::from_secs(75));
+        let explicit = engine_config(&config).expect("explicit lease engine config");
+        assert_eq!(explicit.kv_cache.lease, Some(Duration::from_secs(75)));
+        assert_eq!(
+            proto::config::Tuning::of(&explicit, 2).lease,
+            Some(Duration::from_secs(75))
+        );
     }
 }
