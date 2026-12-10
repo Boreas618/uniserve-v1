@@ -145,7 +145,7 @@ pub(crate) struct Target {
     /// `draft_sample_method` and `synthetic_acceptance_length`): the model reads them when it
     /// opens, so a rule of its own is another load.
     pub rejection_sampling: (
-        proto::config::RejectionSampleMethod,
+        hlse::progress::Rule,
         proto::config::DraftSampleMethod,
         Option<f32>,
     ),

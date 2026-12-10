@@ -45,12 +45,14 @@ use std::cmp::Reverse;
 use std::num::NonZeroU32;
 use std::ops::Range;
 
-use hlse::decision::{Candidates, Pick};
+use hlse::decision::Candidates;
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use hlse::stats::stats;
 use hlse::time::{Duration, Instant};
+
+use crate::class::Running;
 
 /// The series of each request's time to first token, in seconds.
 pub const TTFT: &str = "time_to_first_token_seconds";
@@ -325,18 +327,6 @@ impl hlse::Checkpointable for LatencySplit {
     }
 }
 
-/// A runnable running request snapshot cached once per step to avoid repeated host crossings.
-struct Running<'s> {
-    pick: Pick<'s, Request>,
-    request: Request,
-    held: usize,
-    pending: u32,
-    decodes: bool,
-    emitted_at: Instant,
-    arrived_at: Instant,
-    id: u64,
-}
-
 impl Schedule for LatencySplit {
     fn pick<'s>(
         &mut self,
@@ -367,27 +357,7 @@ impl Schedule for LatencySplit {
         // starving running decodes across consecutive chunks, and avoids splitting prompt chunks
         // across partial post-decode remainders that trigger cold prefill bucket captures.
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let running: Vec<Running<'s>> = running
-            .split()
-            .into_iter()
-            .filter_map(|(pick, request)| {
-                let held = step.holding(&request)?;
-                let pending = request.pending();
-                if pending == 0 {
-                    return None;
-                }
-                Some(Running {
-                    pick,
-                    held,
-                    pending,
-                    decodes: request.generated() > 0,
-                    emitted_at: request.emitted_at(),
-                    arrived_at: request.arrived_at(),
-                    id: request.id().0,
-                    request,
-                })
-            })
-            .collect();
+        let running = Running::collect(running, &step);
 
         let mut group_has_prompts = vec![false; count];
         let mut group_has_decodes = vec![false; count];
@@ -417,7 +387,7 @@ impl Schedule for LatencySplit {
         // Decodes first, ordered by longest wait since last emitted token so that no running
         // decode starves when concurrency exceeds the step budget. A decode stays on its decode
         // group or transfers from a prefill group to the least-loaded decode group.
-        decodes.sort_by_key(|item| (item.emitted_at, item.arrived_at, item.id));
+        decodes.sort_by_key(Running::decode_order);
         let mut placed_decode = vec![false; count];
         for item in decodes {
             let available = item.pending.min(chunk.get()).min(step.tokens());

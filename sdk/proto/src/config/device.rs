@@ -7,10 +7,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
+use hlse::progress::Rule;
 use serde::{Deserialize, Serialize};
 
+use super::DraftSampleMethod;
 use super::values::{self, nonzero, positive};
-use super::{DraftSampleMethod, RejectionSampleMethod};
 use crate::request::StandbyStorage;
 
 /// The kind of device the command line's shorthand places every rank on (`device_config.device`).
@@ -397,7 +398,7 @@ pub struct GraphOptions {
     /// How a verification accepts its drafts (`speculative_config.rejection_sample_method`),
     /// which the model reads when it opens.
     #[serde(default)]
-    pub rejection_sample_method: RejectionSampleMethod,
+    pub rejection_sample_method: Rule,
     /// How the drafter chooses its drafts (`speculative_config.draft_sample_method`), which the
     /// model reads when it opens.
     #[serde(default, skip_serializing_if = "DraftSampleMethod::is_default")]
@@ -480,11 +481,7 @@ impl From<&GraphOptions> for crate::common::GraphOptions {
             prefill_stated,
             max_logprobs: options.max_logprobs,
             num_draft_tokens: options.num_draft_tokens,
-            rejection_sample_method: match options.rejection_sample_method {
-                RejectionSampleMethod::Standard => 0,
-                RejectionSampleMethod::Synthetic => 1,
-                RejectionSampleMethod::Block => 2,
-            },
+            rejection_sample_method: options.rejection_sample_method.code() as u32,
             draft_sample_method: match options.draft_sample_method {
                 DraftSampleMethod::Greedy => 0,
                 DraftSampleMethod::Probabilistic => 1,
@@ -533,12 +530,8 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
             },
             max_logprobs: wire.max_logprobs,
             num_draft_tokens: wire.num_draft_tokens,
-            rejection_sample_method: match wire.rejection_sample_method {
-                0 => RejectionSampleMethod::Standard,
-                1 => RejectionSampleMethod::Synthetic,
-                2 => RejectionSampleMethod::Block,
-                other => return Err(format!("a rejection sample method numbered {other}")),
-            },
+            rejection_sample_method: Rule::of(wire.rejection_sample_method as usize)
+                .map_err(|error| error.to_string())?,
             draft_sample_method: match wire.draft_sample_method {
                 0 => DraftSampleMethod::Greedy,
                 1 => DraftSampleMethod::Probabilistic,

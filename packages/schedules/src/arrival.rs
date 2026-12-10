@@ -34,12 +34,13 @@
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
 
-use hlse::decision::{Candidates, Pick};
+use hlse::decision::Candidates;
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
-use hlse::time::Instant;
 use serde::{Deserialize, Serialize};
+
+use crate::class::Running;
 
 /// First come first served.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -48,19 +49,6 @@ pub struct Arrival {
     prompts_first: bool,
     /// The group the next tie among equally loaded groups starts from.
     turn: usize,
-}
-
-/// A running request with tokens pending, as a step reads it: its pick, the position of the group
-/// that holds it among the step's groups, its pending tokens, whether it decodes (it has
-/// generated a token) rather than computes its prompt, and its fairness ordering key.
-struct Running<'s> {
-    pick: Pick<'s, Request>,
-    index: usize,
-    pending: u32,
-    decodes: bool,
-    emitted_at: Instant,
-    arrived_at: Instant,
-    id: u64,
 }
 
 impl Schedule for Arrival {
@@ -76,28 +64,7 @@ impl Schedule for Arrival {
         // Decodes first, then the prompts already under way; a running request computes on the
         // batch of the group that holds it. Each request's fields are read from the base once.
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let mut running: Vec<Running<'s>> = running
-            .split()
-            .into_iter()
-            .filter_map(|(pick, request)| {
-                let held = request.group()?;
-                let pending = request.pending();
-                if pending == 0 {
-                    return None;
-                }
-                let index = step.groups().iter().position(|group| group.id() == held)?;
-                let decodes = request.generated() > 0;
-                Some(Running {
-                    pick,
-                    index,
-                    pending,
-                    decodes,
-                    emitted_at: request.emitted_at(),
-                    arrived_at: request.arrived_at(),
-                    id: request.id().0,
-                })
-            })
-            .collect();
+        let mut running = Running::collect(running, &step);
         let decodes_waiting = running.iter().any(|running| running.decodes);
         let prompts_waiting = running.iter().any(|running| !running.decodes);
         // A step that has both computes one of them, the two in turn. When active decodes are
@@ -123,14 +90,14 @@ impl Schedule for Arrival {
             // Serve the decode that has waited longest since its last token first so that when
             // running concurrency exceeds a step's batch budget (`running > max_batch`), newly
             // prefilled requests rotate fairly instead of starving behind earlier arrivals.
-            running.sort_by_key(|running| (running.emitted_at, running.arrived_at, running.id));
+            running.sort_by_key(Running::decode_order);
         }
         for running in running {
             if step_cap == 0 {
                 break;
             }
             let wanted = running.pending.min(most).min(step_cap);
-            if let Some(placed) = step.place(running.index, running.pick, wanted) {
+            if let Some(placed) = step.place(running.held, running.pick, wanted) {
                 step_cap = step_cap.saturating_sub(placed.get());
             }
         }

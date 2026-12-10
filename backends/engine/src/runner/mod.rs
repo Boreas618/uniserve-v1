@@ -140,7 +140,7 @@ pub struct GraphOptions {
     /// `synthetic_acceptance_length`), which
     /// the model reads when the process opens it; the runner reads none of it.
     pub rejection_sampling: (
-        proto::config::RejectionSampleMethod,
+        hlse::progress::Rule,
         proto::config::DraftSampleMethod,
         Option<f32>,
     ),

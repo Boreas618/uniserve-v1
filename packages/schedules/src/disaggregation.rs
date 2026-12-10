@@ -24,11 +24,13 @@
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
 
-use hlse::decision::{Candidates, Pick};
+use hlse::decision::Candidates;
 use hlse::register;
 use hlse::request::Request;
 use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use hlse::time::Instant;
+
+use crate::class::Running;
 
 /// Prompts on the first groups, decodes on the others, split in proportion to queued token demand.
 pub struct DemandSplit {
@@ -180,17 +182,6 @@ impl hlse::Checkpointable for DemandSplit {
     }
 }
 
-/// A runnable running request snapshot cached once per step.
-struct Running<'s> {
-    pick: Pick<'s, Request>,
-    held: usize,
-    pending: u32,
-    decodes: bool,
-    emitted_at: Instant,
-    arrived_at: Instant,
-    id: u64,
-}
-
 impl Schedule for DemandSplit {
     fn pick<'s>(
         &mut self,
@@ -213,26 +204,7 @@ impl Schedule for DemandSplit {
         };
 
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let running: Vec<Running<'s>> = running
-            .split()
-            .into_iter()
-            .filter_map(|(pick, request)| {
-                let held = step.holding(&request)?;
-                let pending = request.pending();
-                if pending == 0 {
-                    return None;
-                }
-                Some(Running {
-                    pick,
-                    held,
-                    pending,
-                    decodes: request.generated() > 0,
-                    emitted_at: request.emitted_at(),
-                    arrived_at: request.arrived_at(),
-                    id: request.id().0,
-                })
-            })
-            .collect();
+        let running = Running::collect(running, &step);
 
         let mut group_has_prompts = vec![false; count];
         let mut group_has_decodes = vec![false; count];
@@ -262,7 +234,7 @@ impl Schedule for DemandSplit {
         // Decodes first: on a decode group they stay; on a prefill group they migrate to the
         // decode group computing the fewest requests. Groups holding both running decodes and
         // running prompts alternate homogeneous decode and single-chunk prompt turns.
-        decodes.sort_by_key(|item| (item.emitted_at, item.arrived_at, item.id));
+        decodes.sort_by_key(Running::decode_order);
         let mut placed_decode = vec![false; count];
         for item in decodes {
             if step.room().is_none() {

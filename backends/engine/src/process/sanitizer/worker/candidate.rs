@@ -877,8 +877,8 @@ pub(super) fn changed_paths(golden: &Keys, candidate: &Keys) -> Vec<String> {
 
 pub(super) fn judged(options: &GraphOptions) -> GraphOptions {
     let mut judged = options.clone();
-    if judged.rejection_sample_method == proto::config::RejectionSampleMethod::Synthetic {
-        judged.rejection_sample_method = proto::config::RejectionSampleMethod::Standard;
+    if judged.rejection_sample_method == hlse::progress::Rule::Synthetic {
+        judged.rejection_sample_method = hlse::progress::Rule::Standard;
         judged.synthetic_acceptance_length = None;
     }
     judged
