@@ -322,6 +322,31 @@ impl Connections {
         self.events.push((client, event, attachments));
     }
 
+    /// Queues an outbound [`Event::Reclaim`] for `(client, gpu)`, coalescing in place with any
+    /// already-queued unsent [`Event::Reclaim`] for the same `(client, gpu)` in the current turn
+    /// (stopping at any intervening [`Event::LiftReclaim`] for that GPU) so at most one reclaim
+    /// notification is emitted per `(client, gpu)` per turn.
+    pub(super) fn push_reclaim_event(&mut self, client: ClientId, gpu: [u8; 16], bytes: u64) {
+        for (queued_client, event, _) in self.events.iter_mut().rev() {
+            if *queued_client != client {
+                continue;
+            }
+            match event {
+                Event::Reclaim {
+                    gpu: queued_gpu,
+                    bytes: queued_bytes,
+                } if *queued_gpu == gpu => {
+                    *queued_bytes = (*queued_bytes).max(bytes);
+                    return;
+                }
+                Event::LiftReclaim { gpu: queued_gpu } if *queued_gpu == gpu => break,
+                _ => {}
+            }
+        }
+        self.events
+            .push((client, Event::Reclaim { gpu, bytes }, Vec::new()));
+    }
+
     /// Clears `client.held` if `client` is still connected.
     pub(super) fn clear_held(&mut self, id: ClientId) {
         if let Some(client) = self.clients.get_mut(&id) {

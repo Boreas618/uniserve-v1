@@ -601,11 +601,26 @@ impl Client {
         location: Location,
         sizes: Vec<u64>,
     ) -> Result<Vec<(u64, StorageRecord, OwnedFd)>> {
+        self.allocate_batch_segments(location, sizes, Vec::new())
+    }
+
+    /// See [`Request::AllocateBatch`]: create a batch of storages at `location` atomically with
+    /// optional per-storage KV [`Segment`] tags (`segments` empty or matching `sizes.len()`).
+    pub fn allocate_batch_segments(
+        &mut self,
+        location: Location,
+        sizes: Vec<u64>,
+        segments: Vec<Option<Segment>>,
+    ) -> Result<Vec<(u64, StorageRecord, OwnedFd)>> {
         if sizes.is_empty() {
             return Ok(Vec::new());
         }
         let expected = sizes.len();
-        let request = Request::AllocateBatch { location, sizes };
+        let request = Request::AllocateBatch {
+            location,
+            sizes,
+            segments,
+        };
         match self.request(&request, &[])? {
             (Response::AllocatedBatch { storages }, descriptors) => {
                 if storages.len() != expected || descriptors.len() != expected {

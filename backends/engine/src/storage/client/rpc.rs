@@ -107,7 +107,21 @@ impl StorageClient {
         location: Location,
         sizes: Vec<u64>,
     ) -> Result<Vec<(u64, StorageRecord, OwnedFd)>> {
-        self.allocate_batch_raw(location, sizes)
+        self.allocate_batch_raw(location, sizes, Vec::new())
+            .map_err(|error| storage_error(what, error))
+    }
+
+    /// Allocates a batch of storages atomically at `location`, tagging each storage with its
+    /// corresponding cache `Segment` so Storage Server indexes and accounts for every batched
+    /// segment identically to single-storage [`Self::allocate`].
+    pub(crate) fn allocate_batch_segments(
+        &self,
+        what: &str,
+        location: Location,
+        sizes: Vec<u64>,
+        segments: Vec<Option<Segment>>,
+    ) -> Result<Vec<(u64, StorageRecord, OwnedFd)>> {
+        self.allocate_batch_raw(location, sizes, segments)
             .map_err(|error| storage_error(what, error))
     }
 
@@ -118,7 +132,7 @@ impl StorageClient {
         location: Location,
         sizes: Vec<u64>,
     ) -> Result<std::result::Result<AllocatedBatch, String>> {
-        match self.allocate_batch_raw(location, sizes) {
+        match self.allocate_batch_raw(location, sizes, Vec::new()) {
             Ok(granted) => Ok(Ok(granted)),
             Err(storage::Error::Server {
                 kind: ErrorKind::Quota,
@@ -132,16 +146,17 @@ impl StorageClient {
         &self,
         location: Location,
         sizes: Vec<u64>,
+        segments: Vec<Option<Segment>>,
     ) -> storage::Result<Vec<(u64, StorageRecord, OwnedFd)>> {
         if sizes.is_empty() {
             return Ok(Vec::new());
         }
         let expected = sizes.len();
-        match self
-            .inner
-            .transport
-            .request(&Request::AllocateBatch { location, sizes })?
-        {
+        match self.inner.transport.request(&Request::AllocateBatch {
+            location,
+            sizes,
+            segments,
+        })? {
             (Response::AllocatedBatch { storages }, descriptors) => {
                 if storages.len() != expected || descriptors.len() != expected {
                     return Err(storage::Error::Protocol(format!(
@@ -727,10 +742,7 @@ impl StorageClient {
             let mut granted_by_plane: Vec<Vec<(usize, OwnedFd)>> =
                 (0..planes.len()).map(|_| Vec::new()).collect();
 
-            let batch_gpu = if requests.len() > 1
-                && requests.iter().all(|&(plane_idx, part_idx, _)| {
-                    planes[plane_idx].0.parts[part_idx].column == 3
-                }) {
+            let batch_gpu = if requests.len() > 1 {
                 let first_gpu = self.gpu(planes[requests[0].0].0.device)?;
                 let mut same_gpu = true;
                 for &(plane_idx, _, _) in &requests[1..] {
@@ -747,6 +759,8 @@ impl StorageClient {
             if let Some(gpu) = batch_gpu {
                 // Bound each `AllocateBatch` RPC strictly by Linux `SCM_MAX_FD`
                 // (`service::frame::MAX_DESCRIPTORS`) because each storage returns one FD.
+                // Tag every batched storage with its cache `Segment` so `StorageServer` records
+                // `StorageTag::CacheSegment` and `SegmentIndex` identically to single `Allocate`.
                 for chunk in requests.chunks(service::frame::MAX_DESCRIPTORS) {
                     let sizes: Vec<u64> = chunk
                         .iter()
@@ -754,10 +768,21 @@ impl StorageClient {
                             planes[plane_idx].0.parts[part_idx].length as u64
                         })
                         .collect();
-                    let allocated = self.allocate_batch(
+                    let segments: Vec<Option<Segment>> = chunk
+                        .iter()
+                        .map(|&(plane_idx, part_idx, _)| {
+                            let part = &planes[plane_idx].0.parts[part_idx];
+                            Some(Segment {
+                                epoch: part.segment.epoch,
+                                ordinal: part.segment.ordinal,
+                            })
+                        })
+                        .collect();
+                    let allocated = self.allocate_batch_segments(
                         "creating a cache plane's segment batch",
                         Location::Device { gpu },
                         sizes,
+                        segments,
                     )?;
                     for (&(plane_idx, part_idx, key), (storage_id, _, descriptor)) in
                         chunk.iter().zip(allocated)

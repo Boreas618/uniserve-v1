@@ -296,7 +296,7 @@ impl Server {
     /// too.
     pub(super) fn release_host_parts(&mut self, parts: Vec<(StorageId, u64)>) {
         for (storage, pool) in parts {
-            if let Some(backing) = self.store.storages.remove(&storage) {
+            if let Some(backing) = self.store.remove_backing(&storage) {
                 self.store.note_change();
                 self.close_host_fd_async(backing.descriptor);
             }
@@ -331,17 +331,25 @@ impl Server {
     /// so the request that freed it is responded when its memory has left the GPU.
     pub(super) fn release_storages(&mut self, storages: &[StorageId]) {
         for storage in storages {
-            if let Some(backing) = self.store.storages.remove(storage) {
-                if let Location::Device { gpu } = backing.record.location
-                    && let Some(loc) = self.store.names.find_gpu(&gpu)
-                {
-                    self.reclaim.note_freed_gpu(loc);
-                }
+            if let Some(backing) = self.store.remove_backing(storage) {
+                let device_release = match backing.record.location {
+                    Location::Device { gpu } => self
+                        .store
+                        .names
+                        .find_gpu(&gpu)
+                        .map(|loc| (loc, backing.record.bytes)),
+                    Location::Host { .. } => None,
+                };
                 self.store.note_change();
                 self.allocation_released(Allocation::Storage { storage: *storage });
                 let mapped = self.mapped_freed(*storage);
-                if mapped || backing.record.fabric.is_some() {
-                    self.storage_released(*storage);
+                let deferred_to_transfer =
+                    self.transfers.client.is_some() && (mapped || backing.record.fabric.is_some());
+                if deferred_to_transfer {
+                    self.storage_released(*storage, device_release);
+                }
+                if let Some((loc, _)) = device_release {
+                    self.reclaim.note_freed_gpu(loc);
                 }
             }
         }
@@ -739,7 +747,7 @@ impl Server {
             self.derive_allocated(storage, allocated, failure, descriptor);
         } else if allocated.1.is_some() {
             // No allocation waits for it any more: the storage is not the server's.
-            self.storage_released(storage);
+            self.storage_released(storage, None);
         }
     }
 
