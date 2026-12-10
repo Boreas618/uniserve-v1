@@ -5,7 +5,9 @@
 //! request that produced its first token on a prefill group appears in the batch of the decode
 //! group computing the fewest requests, and the base migrates its contexts there. A prompt
 //! continues on the group it began on, so a change of the ratio moves no prompt half computed.
-//! With one group, that group computes both phases. Running requests are served in the order they
+//! With one group, that group computes both phases, alternating homogeneous decode and
+//! single-chunk prompt turns whenever both are running so chunked prefills never starve decodes
+//! or split prompt chunks across partial remainders. Running decodes are served in the order they
 //! were last served, the one that waited longest for a token first, so that a group holding more
 //! requests than one step computes serves them in turn.
 //!
@@ -95,6 +97,10 @@ pub struct LatencySplit {
     prefill: Option<usize>,
     /// When the latencies were last read.
     tuned: Option<Instant>,
+    /// Alternation bit for groups that hold both running decodes and running prompts (such as a
+    /// single-group DP replica draining decodes after `Unified -> 2P2D` or a split flip): `false`
+    /// serves decodes first, `true` serves one `chunk`-bounded prompt turn next.
+    prompts_next: bool,
 }
 
 impl LatencySplit {
@@ -127,6 +133,7 @@ impl LatencySplit {
             pinned,
             prefill: None,
             tuned: None,
+            prompts_next: false,
         }
     }
 
@@ -231,7 +238,7 @@ const CHECKPOINT_VERSION: u8 = 1;
 
 impl hlse::Checkpointable for LatencySplit {
     fn save(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 1 + 8 + 1 + 8);
+        let mut out = Vec::with_capacity(4 + 1 + 1 + 8 + 1 + 8 + 1);
         out.extend_from_slice(&CHECKPOINT_MAGIC);
         out.push(CHECKPOINT_VERSION);
         match self.prefill {
@@ -248,11 +255,12 @@ impl hlse::Checkpointable for LatencySplit {
             }
             None => out.push(0),
         }
+        out.push(u8::from(self.prompts_next));
         out
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() < 7 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
+        if state.len() < 8 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
             return;
         }
         fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
@@ -264,33 +272,42 @@ impl hlse::Checkpointable for LatencySplit {
         let Some(&[has_prefill]) = take(&mut cursor, 1) else {
             return;
         };
-        let prefill = if has_prefill == 1 {
-            let Some(bytes) = take(&mut cursor, 8) else {
-                return;
-            };
-            let Ok(raw) = bytes.try_into().map(u64::from_le_bytes) else {
-                return;
-            };
-            let Ok(count) = usize::try_from(raw) else {
-                return;
-            };
-            Some(count)
-        } else {
-            None
+        let prefill = match has_prefill {
+            1 => {
+                let Some(bytes) = take(&mut cursor, 8) else {
+                    return;
+                };
+                let Ok(raw) = bytes.try_into().map(u64::from_le_bytes) else {
+                    return;
+                };
+                let Ok(count) = usize::try_from(raw) else {
+                    return;
+                };
+                Some(count)
+            }
+            0 => None,
+            _ => return,
         };
         let Some(&[has_tuned]) = take(&mut cursor, 1) else {
             return;
         };
-        let tuned = if has_tuned == 1 {
-            let Some(bytes) = take(&mut cursor, 8) else {
-                return;
-            };
-            let Ok(nanos) = bytes.try_into().map(u64::from_le_bytes) else {
-                return;
-            };
-            Some(Instant::from_nanos(nanos))
-        } else {
-            None
+        let tuned = match has_tuned {
+            1 => {
+                let Some(bytes) = take(&mut cursor, 8) else {
+                    return;
+                };
+                let Ok(nanos) = bytes.try_into().map(u64::from_le_bytes) else {
+                    return;
+                };
+                Some(Instant::from_nanos(nanos))
+            }
+            0 => None,
+            _ => return,
+        };
+        let prompts_next = match take(&mut cursor, 1) {
+            Some(&[0]) => false,
+            Some(&[1]) => true,
+            _ => return,
         };
         if !cursor.is_empty() {
             return;
@@ -304,7 +321,20 @@ impl hlse::Checkpointable for LatencySplit {
         } else {
             tuned
         };
+        self.prompts_next = prompts_next;
     }
+}
+
+/// A runnable running request snapshot cached once per step to avoid repeated host crossings.
+struct Running<'s> {
+    pick: Pick<'s, Request>,
+    request: Request,
+    held: usize,
+    pending: u32,
+    decodes: bool,
+    emitted_at: Instant,
+    arrived_at: Instant,
+    id: u64,
 }
 
 impl Schedule for LatencySplit {
@@ -329,44 +359,135 @@ impl Schedule for LatencySplit {
             split..count
         };
 
-        // Running requests in the order they were last served, the one that waited longest for
-        // its last token (or, still in its prompt, since it arrived) first, so that no running
-        // request waits beyond the steps the budget makes others take. A decode stays on a
-        // decode group and moves from a prefill group to the decode group computing the fewest
-        // requests; a prompt in progress continues where it began, a chunk a step.
+        // Separate running decodes from running prompts. Pure decode groups run decodes every
+        // step and pure prefill groups run prompts every step; any group holding both phases
+        // (such as a single-group DP replica draining decodes after `Unified -> 2P2D` or a ratio
+        // flip) alternates homogeneous decode and single-chunk prompt turns. This prevents
+        // prompts—whose `emitted_at` stays frozen at `arrived_at` throughout chunked prefill—from
+        // starving running decodes across consecutive chunks, and avoids splitting prompt chunks
+        // across partial post-decode remainders that trigger cold prefill bucket captures.
         let (running, waiting) = requests.partition(|request| request.group().is_some());
-        let mut running: Vec<(Pick<'s, Request>, Request)> = running.split();
-        running.sort_by_key(|(_, request)| {
-            (request.emitted_at(), request.arrived_at(), request.id().0)
-        });
-        for (pick, request) in running {
-            let Some(held) = step.holding(&request) else {
-                continue;
-            };
-            let available = request.pending().min(chunk.get()).min(step.tokens());
+        let running: Vec<Running<'s>> = running
+            .split()
+            .into_iter()
+            .filter_map(|(pick, request)| {
+                let held = step.holding(&request)?;
+                let pending = request.pending();
+                if pending == 0 {
+                    return None;
+                }
+                Some(Running {
+                    pick,
+                    held,
+                    pending,
+                    decodes: request.generated() > 0,
+                    emitted_at: request.emitted_at(),
+                    arrived_at: request.arrived_at(),
+                    id: request.id().0,
+                    request,
+                })
+            })
+            .collect();
+
+        let mut group_has_prompts = vec![false; count];
+        let mut group_has_decodes = vec![false; count];
+        let mut decodes: Vec<Running<'s>> = Vec::new();
+        let mut prompts: Vec<Running<'s>> = Vec::new();
+        for item in running {
+            if item.decodes {
+                if decoders.contains(&item.held) {
+                    group_has_decodes[item.held] = true;
+                }
+                decodes.push(item);
+            } else {
+                group_has_prompts[item.held] = true;
+                prompts.push(item);
+            }
+        }
+
+        let any_mixed = (0..count).any(|g| group_has_prompts[g] && group_has_decodes[g]);
+        let run_prompts_on_mixed = if any_mixed && step.room().is_some() {
+            let take_prompts = self.prompts_next;
+            self.prompts_next = !self.prompts_next;
+            take_prompts
+        } else {
+            false
+        };
+
+        // Decodes first, ordered by longest wait since last emitted token so that no running
+        // decode starves when concurrency exceeds the step budget. A decode stays on its decode
+        // group or transfers from a prefill group to the least-loaded decode group.
+        decodes.sort_by_key(|item| (item.emitted_at, item.arrived_at, item.id));
+        let mut placed_decode = vec![false; count];
+        for item in decodes {
+            let available = item.pending.min(chunk.get()).min(step.tokens());
             let Some(available) = NonZeroU32::new(available).filter(|_| step.requests() > 0) else {
                 continue;
             };
 
-            if request.generated() == 0 {
-                step.place(held, pick, available.get());
-                continue;
-            }
-
-            let index = if decoders.contains(&held) {
-                held
+            let index = if decoders.contains(&item.held) {
+                if group_has_prompts[item.held] && run_prompts_on_mixed {
+                    continue;
+                }
+                item.held
             } else {
                 let Some(index) = decoders
                     .clone()
-                    .min_by_key(|&index| (step.load(index), index))
+                    .filter(|&g| !(group_has_prompts[g] && run_prompts_on_mixed))
+                    .min_by_key(|&g| (step.load(g), g))
                 else {
                     continue;
                 };
-                step.transfer(held, index);
+                step.transfer(item.held, index);
                 index
             };
 
-            step.place(index, pick, self.verified(&request, available).get());
+            if step
+                .place(
+                    index,
+                    item.pick,
+                    self.verified(&item.request, available).get(),
+                )
+                .is_some()
+                && item.held == index
+            {
+                placed_decode[index] = true;
+            }
+        }
+
+        // Running prompts continue where they began, in arrival order: pure prefill groups pack up
+        // to the step budget, while mixed groups on their prompt turn bound total prefill tokens
+        // to one configured `chunk` so active decodes experience bounded ITL.
+        prompts.sort_by_key(|item| (item.arrived_at, item.id));
+        let mut mixed_prompt_cap = vec![chunk.get(); count];
+        for item in prompts {
+            if placed_decode[item.held] {
+                continue;
+            }
+            let is_mixed = group_has_decodes[item.held];
+            if is_mixed && !run_prompts_on_mixed {
+                continue;
+            }
+            let group_limit = if is_mixed {
+                mixed_prompt_cap[item.held]
+            } else {
+                u32::MAX
+            };
+            let available = item
+                .pending
+                .min(chunk.get())
+                .min(group_limit)
+                .min(step.tokens());
+            let Some(available) = NonZeroU32::new(available).filter(|_| step.requests() > 0) else {
+                continue;
+            };
+
+            if let Some(placed) = step.place(item.held, item.pick, available.get())
+                && is_mixed
+            {
+                mixed_prompt_cap[item.held] =
+                    mixed_prompt_cap[item.held].saturating_sub(placed.get());
+            }
         }
 
         // New prompts go to a prefill group and waiting continuations (already-generated
@@ -649,8 +770,8 @@ mod tests {
     #[test]
     fn running_requests_are_served_in_turn_the_longest_waiting_first() {
         let mut base = Base::default();
-        // Request 1 emitted its last token at 30, request 2 at 10, request 3 arrived at 20 and
-        // is still in its prompt.
+        // Three running decodes emitted their last tokens at 30, 10, and 20; request 4 is still
+        // computing its prompt on the same group.
         base.record(
             1,
             Record {
@@ -668,7 +789,14 @@ mod tests {
         base.record(
             3,
             Record {
-                arrived_at: 20,
+                emitted_at: 20,
+                ..decoding(3, 0)
+            },
+        );
+        base.record(
+            4,
+            Record {
+                arrived_at: 5,
                 pending: 64,
                 group: Some(0),
                 ..Record::default()
@@ -676,10 +804,244 @@ mod tests {
         );
         let mut schedule = LatencySplit::new(TARGETS, None);
 
-        let work = base.pick(&mut schedule, &[4096], budget(8192, 2));
+        // Step 1 (decode turn, two requests a step): longest-waiting decodes 2 and 3 run first
+        // while decode 1 waits, without mixing prompt 4 into the decode batch.
+        let first = base.pick(&mut schedule, &[4096], budget(8192, 2));
+        assert_eq!(first, [(0, 2, 1), (0, 3, 1)]);
 
-        // Two requests a step: request 2, then request 3; request 1 waits for the next step.
-        assert_eq!(work, [(0, 2, 1), (0, 3, 64)]);
+        // Step 2 (prompt turn): prompt 4 runs in a homogeneous prefill batch.
+        let second = base.pick(&mut schedule, &[4096], budget(8192, 2));
+        assert_eq!(second, [(0, 4, 64)]);
+    }
+
+    /// Reproduces `S6 (Unified DP4 -> 2P2D)` on a single-group DP replica still holding leftover
+    /// decodes while receiving new `chunk=512` prefills under a `budget.tokens == 512` ceiling:
+    /// prompts (whose `emitted_at` stays frozen at `arrived_at`) must never starve running decodes
+    /// across consecutive chunks, and each turn stays homogeneous (all decodes on decode turns,
+    /// one exact `chunk`-sized prefill batch on prompt turns with zero remainder fragmentation).
+    #[test]
+    fn unified_to_2p2d_mixed_replica_alternates_homogeneous_decode_and_chunk_prefill_turns() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+
+        // 15 leftover decodes from Unified DP4 that emitted recently at t=1000 (4 pending tokens
+        // each under speculative verification: 60 tokens total).
+        for id in 1..=15 {
+            base.record(
+                id,
+                Record {
+                    arrived_at: id,
+                    emitted_at: 1000,
+                    pending: 4,
+                    generated: 50,
+                    group: Some(0),
+                    ..Record::default()
+                },
+            );
+        }
+        // Two incoming 4096-token prompts whose `emitted_at` stays frozen at `arrived_at` (900,
+        // 950 < 1000) throughout chunked prefill.
+        for (id, arrived_at) in [(100, 900), (101, 950)] {
+            base.record(
+                id,
+                Record {
+                    arrived_at,
+                    emitted_at: arrived_at,
+                    pending: 4096,
+                    generated: 0,
+                    group: Some(0),
+                    ..Record::default()
+                },
+            );
+        }
+
+        let mut schedule = LatencySplit::new(TARGETS, Some(2));
+        let step_budget = budget(512, 128);
+
+        // Step 1 (decode turn): all 15 decodes run together (60 tokens); zero prompts mixed in.
+        let step1 = base.pick(&mut schedule, &[1 << 20], step_budget.clone());
+        let expected_decodes: Vec<(usize, u64, u32)> = (1..=15).map(|id| (0, id, 4)).collect();
+        assert_eq!(step1, expected_decodes);
+
+        // Step 2 (prompt turn): prompt 100 takes one exact 512-token chunk; zero decodes mixed in
+        // and prompt 101 waits behind the single-chunk mixed cap.
+        let step2 = base.pick(&mut schedule, &[1 << 20], step_budget.clone());
+        assert_eq!(step2, [(0, 100, 512)]);
+
+        // Advance decodes' `emitted_at` past the prompts' frozen `emitted_at` (simulating live
+        // execution) and reduce prompt 100's pending tokens by 512.
+        for id in 1..=15 {
+            base.record_mut(id).emitted_at = 1030;
+        }
+        base.record_mut(100).pending = 3584;
+
+        // Step 3 (decode turn): even though prompt 100's `emitted_at` (900) is strictly less than
+        // every decode's `emitted_at` (1030), all 15 decodes run immediately without starvation.
+        let step3 = base.pick(&mut schedule, &[1 << 20], step_budget.clone());
+        assert_eq!(step3, expected_decodes);
+
+        // Step 4 (prompt turn): prompt 100 takes its next exact 512-token chunk (never 452).
+        let step4 = base.pick(&mut schedule, &[1 << 20], step_budget);
+        assert_eq!(step4, [(0, 100, 512)]);
+    }
+
+    /// Under a multi-group `2P2D` schedule where prefill groups hold only prompts and decode
+    /// groups hold only decodes, both phases execute concurrently in the same step and decodes
+    /// are never starved by prefills even when `budget.tokens == chunk` and `prefill.emitted_at <
+    /// decode.emitted_at`.
+    #[test]
+    fn disjoint_2p2d_groups_execute_decodes_and_prefills_in_parallel_without_decode_starvation() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+
+        // Prefill group 0 holds an older prompt (`emitted_at = 100`); decode groups 2 and 3 hold
+        // recently-emitted decodes (`emitted_at = 500`).
+        base.record(
+            1,
+            Record {
+                arrived_at: 100,
+                emitted_at: 100,
+                pending: 4096,
+                generated: 0,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        base.record(
+            2,
+            Record {
+                arrived_at: 10,
+                emitted_at: 500,
+                pending: 4,
+                generated: 20,
+                group: Some(2),
+                ..Record::default()
+            },
+        );
+        base.record(
+            3,
+            Record {
+                arrived_at: 11,
+                emitted_at: 500,
+                pending: 4,
+                generated: 20,
+                group: Some(3),
+                ..Record::default()
+            },
+        );
+
+        let mut schedule = LatencySplit::new(TARGETS, Some(2));
+        let work = base.pick(&mut schedule, &[1 << 20; 4], budget(512, 128));
+
+        // Decodes on groups 2 and 3 run first (4 tokens each), and prefill group 0 uses the
+        // remaining 504 tokens in the same step.
+        assert_eq!(work, [(0, 1, 504), (2, 2, 4), (3, 3, 4)]);
+    }
+
+    /// When a multi-group `2P2D` step has one mixed decode group (e.g. group 2 still finishing a
+    /// leftover prompt after a ratio flip alongside its running decode), pure prefill group 0 and
+    /// pure decode group 3 run every step while mixed group 2 alternates homogeneous decode and
+    /// prompt turns without mixing both phases in group 2's batch.
+    #[test]
+    fn mixed_group_alternates_independently_while_pure_groups_run_every_step() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+
+        // Pure prefill group 0: running prompt 1.
+        base.record(
+            1,
+            Record {
+                arrived_at: 10,
+                emitted_at: 10,
+                pending: 2048,
+                generated: 0,
+                group: Some(0),
+                ..Record::default()
+            },
+        );
+        // Mixed decode group 2: running decode 2 + leftover running prompt 3.
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                emitted_at: 500,
+                pending: 4,
+                generated: 10,
+                group: Some(2),
+                ..Record::default()
+            },
+        );
+        base.record(
+            3,
+            Record {
+                arrived_at: 5,
+                emitted_at: 5,
+                pending: 2048,
+                generated: 0,
+                group: Some(2),
+                ..Record::default()
+            },
+        );
+        // Pure decode group 3: running decode 4.
+        base.record(
+            4,
+            Record {
+                arrived_at: 3,
+                emitted_at: 500,
+                pending: 4,
+                generated: 10,
+                group: Some(3),
+                ..Record::default()
+            },
+        );
+
+        let mut schedule = LatencySplit::new(TARGETS, Some(2));
+
+        // Step 1 (decode turn on mixed group 2): group 0 runs prompt 1, group 2 runs only decode
+        // 2, group 3 runs decode 4.
+        let step1 = base.pick(&mut schedule, &[1 << 20; 4], budget(8192, 128));
+        assert_eq!(step1, [(0, 1, 512), (2, 2, 4), (3, 4, 4)]);
+
+        // Step 2 (prompt turn on mixed group 2): group 0 still runs prompt 1, group 2 runs only
+        // leftover prompt 3 (512 tokens), group 3 still runs decode 4.
+        let step2 = base.pick(&mut schedule, &[1 << 20; 4], budget(8192, 128));
+        assert_eq!(step2, [(0, 1, 512), (2, 3, 512), (3, 4, 4)]);
+    }
+
+    /// Under a multi-group ratio flip (e.g. `3P1D -> 2P2D` where decode group 2 still holds a
+    /// leftover running prompt and no local decode yet), transferring a decode from prefill group
+    /// 0 onto group 2 emits a group move rather than executing a decode step on group 2, so it
+    /// must not create a bubble on group 2's running prompt in that step.
+    #[test]
+    fn cross_group_decode_transfer_does_not_block_target_groups_running_prompt() {
+        let mut base = Base::default();
+        base.options_mut().chunked_prefill_size = 512;
+
+        // Decode 1 finished its prompt on prefill group 0 and transfers to decode group 2 (which
+        // is less loaded than group 3).
+        base.record(1, decoding(1, 0));
+        // Decode group 2 still holds leftover running prompt 2 (no local decode yet).
+        base.record(
+            2,
+            Record {
+                arrived_at: 2,
+                emitted_at: 2,
+                pending: 2048,
+                generated: 0,
+                group: Some(2),
+                ..Record::default()
+            },
+        );
+        // Decode group 3 already holds 2 decodes so decode 1 selects group 2 as least-loaded.
+        base.record(3, decoding(3, 3));
+        base.record(4, decoding(4, 3));
+
+        let mut schedule = LatencySplit::new(TARGETS, Some(2));
+        let work = base.pick(&mut schedule, &[1 << 20; 4], budget(8192, 128));
+
+        // Decode 1 transfers to group 2 (stripped to `MoveGroup` by the engine), while group 2's
+        // leftover prompt 2 still advances its 512-token chunk in the same step without bubbling.
+        assert_eq!(work, [(2, 1, 1), (2, 2, 512), (3, 3, 1), (3, 4, 1)]);
     }
 
     #[test]
@@ -736,18 +1098,21 @@ mod tests {
         let mut sched = LatencySplit::new(TARGETS, None);
         sched.prefill = Some(3);
         sched.tuned = Some(Instant::from_nanos(9_876_543));
+        sched.prompts_next = true;
         let snap = sched.save();
 
         let mut restored = LatencySplit::new(TARGETS, None);
         restored.restore(snap);
         assert_eq!(restored.prefill, Some(3));
         assert_eq!(restored.tuned, Some(Instant::from_nanos(9_876_543)));
+        assert!(restored.prompts_next);
 
         // Switching to a different pinned split resets `tuned` so the new `PREFILL_GROUPS` value
         // is published on the very first step rather than waiting up to `PERIOD`.
         let mut repinned = LatencySplit::new(TARGETS, Some(2));
         repinned.restore(restored.save());
         assert_eq!(repinned.tuned, None);
+        assert!(repinned.prompts_next);
     }
 
     #[test]
