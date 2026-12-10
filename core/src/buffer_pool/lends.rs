@@ -3622,13 +3622,17 @@ impl BufferPool {
             assert(self.store.cache.vals_spec() =~= pre_cache_vals.update(cidx as int, new_entry));
             assert(new_entry.device@ =~= pre_entry.device@.push((block, maker)));
             assert(new_entry.host == pre_entry.host);
-            super::lemma_extents_unheld_sound_cache_update(
+            assert(self.handoffs.imported_by_block.map_view() =~= pre_imp_rev.remove(block));
+            super::lemma_extents_unheld_sound_promote_imported(
                 self.paging.ledgers.map_view(),
                 self.paging.places.map_view(),
                 self.store.blocks@,
                 pre_cache_vals,
                 self.store.cache.vals_spec(),
+                pre_imp_rev.dom(),
+                self.handoffs.imported_by_block.dom_spec(),
                 cidx as int,
+                block,
             );
             assert(self.store.cache.map_view() =~= pre_cache_map.insert(cache_key, new_entry));
 
@@ -3855,6 +3859,7 @@ impl BufferPool {
                 assert(self.handoffs.imported_sources.vals_spec()[i] == pre_imp_vals[src]);
             };
         }
+        self.mark_block_unheld(block);
     }
 
     /// Synchronous commit path for a cross-representation imported block mounted as

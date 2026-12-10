@@ -219,7 +219,7 @@ mod tests {
                 owner: OwnerId(2),
                 tables: vec![(0, 0, 3), (1, 2, 1)],
                 lender: Lender {
-                    endpoint: Some("gb200-b:29800".into()),
+                    endpoint: Some("host-b:29800".into()),
                     session: 4,
                     owner: OwnerId(7),
                 },

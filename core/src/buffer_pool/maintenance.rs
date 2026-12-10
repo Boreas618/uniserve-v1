@@ -459,7 +459,7 @@ impl BufferPool {
             }
             if let Some(ext) = self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
                 let (b, more, cursor) =
-                    ext.tail_past_bounded(target_bytes, upper_cursor, budget, false);
+                    ext.tail_past_bounded(target_bytes, upper_cursor, budget, true);
                 batch = b;
                 has_more = more;
                 next_upper = cursor;
@@ -551,7 +551,7 @@ impl BufferPool {
         }
         if any_evicted {
             let saved = self.take_unpublished();
-            self.return_due();
+            let _ = self.flush_dirty_ledgers(true);
             self.restore_unpublished(saved);
         }
         (!has_more, next_upper, batch.len())
@@ -577,6 +577,7 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).workload.now == old(self).workload.now,
             final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
             regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
     {
         if (region as usize) >= self.topology.regions.len() {
@@ -584,7 +585,7 @@ impl BufferPool {
         }
         let (done, next_upper, _) =
             self.converge_target_slice(region, target_bytes, None, budget);
-        if !done {
+        if !done && !self.has_pending_converge_for(region) {
             proof {
                 reveal(super::pending_maintenance_wf);
             }
@@ -598,6 +599,34 @@ impl BufferPool {
                 upper_cursor: next_upper,
             });
         }
+    }
+
+    /// Whether `self.workload.pending_maintenance` already queues a `ConvergeTarget` continuation
+    /// for `region`.
+    fn has_pending_converge_for(&self, region: u8) -> bool
+        requires
+            self.inv(),
+    {
+        proof {
+            reveal(super::pending_maintenance_wf);
+        }
+        let mut i: usize = 0;
+        while i < self.workload.pending_maintenance.len()
+            invariant
+                self.workload.pending_maintenance.wf(),
+                0 <= i <= self.workload.pending_maintenance.view().len(),
+            decreases self.workload.pending_maintenance.view().len() - i,
+        {
+            if let Some(Maintenance::ConvergeTarget { region: r, .. }) =
+                self.workload.pending_maintenance.get(i)
+            {
+                if *r == region {
+                    return true;
+                }
+            }
+            i = i + 1;
+        }
+        false
     }
 
     /// Cursor-based bounded eviction slice for a closed region: scans at most `budget` entries

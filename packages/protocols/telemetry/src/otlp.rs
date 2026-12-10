@@ -30,8 +30,9 @@ impl OtlpConfig {
     pub const DEFAULT_PORT: u16 = 4318;
 
     /// The configuration of a collector at `endpoint` (`http://host[:port][/...]` or
-    /// `host[:port]`, the port 4318 where it states none), pushing every `period_ns` with an
-    /// explicit per-push `timeout`.
+    /// `host[:port]`, the port 4318 where it states none), pushing every `period_ns` with explicit
+    /// per-push `timeout`, exponential backoff shift cap `max_backoff_shift`, and per-tick
+    /// `event_batch_limit`.
     ///
     /// # Errors
     ///
@@ -42,6 +43,8 @@ impl OtlpConfig {
         deployment: impl Into<String>,
         period_ns: u64,
         timeout: Duration,
+        max_backoff_shift: u32,
+        event_batch_limit: u32,
     ) -> Result<Self> {
         let trimmed = endpoint.trim();
         if trimmed.starts_with("https://") {
@@ -70,8 +73,8 @@ impl OtlpConfig {
             deployment: deployment.into(),
             period_ns: period_ns.max(1),
             timeout,
-            max_backoff_shift: 4,
-            event_batch_limit: 65_536,
+            max_backoff_shift,
+            event_batch_limit: event_batch_limit.max(1),
         })
     }
 }

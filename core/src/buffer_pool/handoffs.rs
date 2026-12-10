@@ -113,6 +113,7 @@ impl Handoffs {
         ensures
             match res {
                 Some(k) => {
+                    &&& self.imported_by_block.dom_spec().contains(bid)
                     &&& self.imported_sources.dom_spec().contains(k)
                     &&& self.imported_sources.map_view()[k] == bid
                     &&& exists|i: int|
@@ -120,9 +121,12 @@ impl Handoffs {
                             && self.imported_sources.keys_spec()[i] == k
                             && self.imported_sources.vals_spec()[i] == bid
                 }
-                None => forall|i: int|
-                    0 <= i < self.imported_sources.keys_spec().len()
-                        ==> self.imported_sources.vals_spec()[i] != bid,
+                None => {
+                    &&& !self.imported_by_block.dom_spec().contains(bid)
+                    &&& forall|i: int|
+                        0 <= i < self.imported_sources.keys_spec().len()
+                            ==> self.imported_sources.vals_spec()[i] != bid
+                }
             },
     {
         proof {
@@ -499,7 +503,17 @@ impl BufferPool {
                     assert(self.handoffs.imported_sources.vals_spec()[i] == bid);
                 }
             };
+            super::lemma_extents_unheld_sound_imported_insert(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+                pre_rev.dom(),
+                self.handoffs.imported_by_block.dom_spec(),
+                bid,
+            );
         }
+        self.mark_block_unheld(bid);
     }
 
     /// Removes `key` from `self.handoffs.imported_sources`, transferring its reference into `ghost_held`.
@@ -547,6 +561,8 @@ impl BufferPool {
             Some(i) => i,
             None => return None,
         };
+        let target_bid = *self.handoffs.imported_sources.val_at(_idx);
+        self.clear_block_unheld(target_bid);
         let ghost pre_keys = self.handoffs.imported_sources.keys_spec();
         let ghost pre_vals = self.handoffs.imported_sources.vals_spec();
         let ghost pre_fwd = self.handoffs.imported_sources.map_view();
@@ -589,6 +605,16 @@ impl BufferPool {
             reveal(crate::collections::dense_remove_vals_spec);
             assert(self.handoffs.imported_sources.map_view() =~= pre_fwd.remove(*key));
             assert(self.handoffs.imported_by_block.map_view() =~= pre_rev.remove(bid));
+            assert(bid == target_bid);
+            super::lemma_extents_unheld_sound_imported_remove(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+                pre_rev.dom(),
+                self.handoffs.imported_by_block.dom_spec(),
+                bid,
+            );
             assert(imported_by_block_wf(
                 self.handoffs.imported_sources.map_view(),
                 self.handoffs.imported_by_block,

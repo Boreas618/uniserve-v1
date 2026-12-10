@@ -83,6 +83,7 @@ impl BufferPool {
                     self.store.blocks@,
                     pre_cache,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
@@ -248,6 +249,7 @@ impl BufferPool {
                 self.store.blocks@,
                 pre_cache,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
                 eidx as int,
             );
             lemma_cache_drop_visible(
@@ -461,6 +463,7 @@ impl BufferPool {
                 self.store.blocks@,
                 pre_cache,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
                 cidx as int,
             );
             self._ghost_held = Ghost(held_dec(pre_gh, bid, 1));
@@ -718,6 +721,7 @@ impl BufferPool {
                 lemma_device_copy_unique(self.store.cache.vals_spec(), bid, cidx as int, last, c2, d);
             };
         }
+        self.mark_block_unheld(bid);
     }
 
     /// Sets the host copy of `self.store.cache` at `cidx` (previously `None`), transferring 1 reference
@@ -826,6 +830,7 @@ impl BufferPool {
                 self.store.blocks@,
                 pre_cache,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
                 cidx as int,
             );
             lemma_cache_drop_visible(
@@ -1164,6 +1169,7 @@ impl BufferPool {
                 pre_cache,
                 mid_cache,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
                 cidx as int,
                 dev_at,
                 left,

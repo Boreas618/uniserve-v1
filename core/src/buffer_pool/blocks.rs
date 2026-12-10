@@ -839,6 +839,9 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imported_by_block == old(self).handoffs.imported_by_block,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self).paging.places == old(self).paging.places,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
                 &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
@@ -865,6 +868,7 @@ impl BufferPool {
                     pre_blocks,
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
@@ -937,6 +941,9 @@ impl BufferPool {
             final(self).topology.sessions == old(self).topology.sessions,
             final(self).handoffs.imports == old(self).handoffs.imports,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imported_by_block == old(self).handoffs.imported_by_block,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self).paging.places == old(self).paging.places,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
                 &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
@@ -966,6 +973,7 @@ impl BufferPool {
                     pre_blocks,
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
@@ -1044,6 +1052,9 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imported_by_block == old(self).handoffs.imported_by_block,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self).paging.places == old(self).paging.places,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() && b != id as int ==>
                 final(self).store.blocks@[b] == old(self).store.blocks@[b],
@@ -1073,6 +1084,7 @@ impl BufferPool {
                     pre_blocks,
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
@@ -1331,11 +1343,13 @@ impl BufferPool {
                 old(self).paging.places.map_view(),
                 old(self).store.blocks@,
                 old(self).store.cache.vals_spec(),
+                old(self).handoffs.imported_by_block.dom_spec(),
             ) ==> extents_unheld_sound(
                 final(self).paging.ledgers.map_view(),
                 final(self).paging.places.map_view(),
                 final(self).store.blocks@,
                 final(self).store.cache.vals_spec(),
+                final(self).handoffs.imported_by_block.dom_spec(),
             ),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -1352,6 +1366,9 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imported_by_block == old(self).handoffs.imported_by_block,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self).paging.places == old(self).paging.places,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
                 &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
@@ -1429,6 +1446,7 @@ impl BufferPool {
                     self.paging.places.map_view(),
                     pre_blocks,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 ) {
                     lemma_extents_unheld_sound_blocks_monotone(
                         self.paging.ledgers.map_view(),
@@ -1436,6 +1454,7 @@ impl BufferPool {
                         pre_blocks,
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
+                        self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
             }
@@ -1459,11 +1478,13 @@ impl BufferPool {
                 old(self).paging.places.map_view(),
                 old(self).store.blocks@,
                 old(self).store.cache.vals_spec(),
+                old(self).handoffs.imported_by_block.dom_spec(),
             ) ==> extents_unheld_sound(
                 final(self).paging.ledgers.map_view(),
                 final(self).paging.places.map_view(),
                 final(self).store.blocks@,
                 final(self).store.cache.vals_spec(),
+                final(self).handoffs.imported_by_block.dom_spec(),
             ),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -1480,6 +1501,9 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imported_by_block == old(self).handoffs.imported_by_block,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self).paging.places == old(self).paging.places,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             (id as int) < final(self).store.blocks@.len() && final(self).store.blocks@[id as int].is_some()
                 ==> final(self).store.blocks@[id as int].unwrap().committed,
@@ -1562,6 +1586,7 @@ impl BufferPool {
                     self.paging.places.map_view(),
                     pre_blocks,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 ) {
                     lemma_extents_unheld_sound_blocks_monotone(
                         self.paging.ledgers.map_view(),
@@ -1569,6 +1594,7 @@ impl BufferPool {
                         pre_blocks,
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
+                        self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
             }
@@ -1590,11 +1616,13 @@ impl BufferPool {
                 old(self).paging.places.map_view(),
                 old(self).store.blocks@,
                 old(self).store.cache.vals_spec(),
+                old(self).handoffs.imported_by_block.dom_spec(),
             ) ==> extents_unheld_sound(
                 final(self).paging.ledgers.map_view(),
                 final(self).paging.places.map_view(),
                 final(self).store.blocks@,
                 final(self).store.cache.vals_spec(),
+                final(self).handoffs.imported_by_block.dom_spec(),
             ),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
@@ -1611,6 +1639,9 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imported_by_block == old(self).handoffs.imported_by_block,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self).paging.places == old(self).paging.places,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() ==> {
                 &&& final(self).store.blocks@[b].is_some() == old(self).store.blocks@[b].is_some()
@@ -1688,6 +1719,7 @@ impl BufferPool {
                     self.paging.places.map_view(),
                     pre_blocks,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 ) {
                     lemma_extents_unheld_sound_blocks_monotone(
                         self.paging.ledgers.map_view(),
@@ -1695,6 +1727,7 @@ impl BufferPool {
                         pre_blocks,
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
+                        self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
             }
@@ -1728,6 +1761,9 @@ impl BufferPool {
             final(self).paging.placing == old(self).paging.placing,
             final(self).workload.copies == old(self).workload.copies,
             final(self).handoffs.imported_sources == old(self).handoffs.imported_sources,
+            final(self).handoffs.imported_by_block == old(self).handoffs.imported_by_block,
+            final(self).paging.ledgers == old(self).paging.ledgers,
+            final(self).paging.places == old(self).paging.places,
             final(self).store.blocks@.len() == old(self).store.blocks@.len(),
             forall|b: int| 0 <= b < final(self).store.blocks@.len() && b != id as int ==>
                 final(self).store.blocks@[b] == old(self).store.blocks@[b],
@@ -1790,6 +1826,7 @@ impl BufferPool {
                 old(self).paging.places.map_view(),
                 old(self).store.blocks@,
                 old(self).store.cache.vals_spec(),
+                old(self).handoffs.imported_by_block.dom_spec(),
             ),
             block.wf(old(self).topology.regions@),
             forall|b2: int, k1: int, k2: int|
@@ -1839,6 +1876,7 @@ impl BufferPool {
                     self.paging.places.map_view(),
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 ),
                 self._ghost_held@ == old(self)._ghost_held@,
                 self._ghost_priv@ == old(self)._ghost_priv@,
@@ -1893,6 +1931,7 @@ impl BufferPool {
                 old_blocks,
                 self.store.blocks@,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
             );
             assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
                 assert forall|r: int, u: int|
@@ -2371,6 +2410,7 @@ impl BufferPool {
                 old(self).store.blocks@,
                 self.store.blocks@,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
             );
             assert(run.unit_set().subset_of(old_regions[r_idx as int].free_set()));
             assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
@@ -2666,6 +2706,7 @@ impl BufferPool {
                     pre_blocks,
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,

@@ -543,8 +543,8 @@ message Tune {
   bool host_tier = 9;
   // Bytes the copies started with one batch move together over a group's ranks.
   uint64 copy_budget = 10;
-  uint64 report_period_ms = 11;
-  uint64 watchdog_timeout_ms = 12;
+  optional uint64 report_period_ms = 11;
+  optional uint64 watchdog_timeout_ms = 12;
   // Retired; replaced by `sanitizer.timeout_ms`.
   reserved 13;
   reserved "compare_timeout_ms";

@@ -116,7 +116,7 @@ impl Layout {
 
 /// Magic header and version tag for [`Layout`] checkpoint snapshots.
 const CHECKPOINT_MAGIC: [u8; 4] = *b"LAYT";
-const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_VERSION: u8 = 2;
 
 /// Wire payload stored by [`Layout`] through [`hlse::encode_checkpoint`].
 type LayoutCheckpoint = (u64, Option<(u64, u64)>, Vec<(u64, u64, u64, u64)>);
@@ -323,5 +323,26 @@ mod tests {
                 samples: 4,
             })
         );
+    }
+
+    #[test]
+    fn layout_checkpoint_rejects_legacy_v1_payload() {
+        use hlse::Checkpointable;
+
+        let mut layout = Layout::new(bounds());
+        layout.calls = 7;
+        layout.serving = Some((0, 3));
+
+        // Legacy v1 hand-rolled payload (version byte == 1) must be ignored cleanly on restore.
+        let mut legacy_v1 = Vec::new();
+        legacy_v1.extend_from_slice(&CHECKPOINT_MAGIC);
+        legacy_v1.push(1);
+        legacy_v1.extend_from_slice(&99_u64.to_le_bytes());
+        legacy_v1.push(0);
+        legacy_v1.extend_from_slice(&0_u32.to_le_bytes());
+
+        layout.restore(legacy_v1);
+        assert_eq!(layout.calls, 7);
+        assert_eq!(layout.serving, Some((0, 3)));
     }
 }
