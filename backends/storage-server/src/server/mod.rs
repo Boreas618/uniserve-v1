@@ -545,6 +545,7 @@ impl Server {
                     .values()
                     .any(|client| !client.held && !client.low.is_empty());
             }
+            self.release_idle_transfer_contexts();
             self.send_events();
             self.flush_and_reap();
             if self.reclaim.has_freed_gpus()
