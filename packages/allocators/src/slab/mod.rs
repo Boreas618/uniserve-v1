@@ -25,7 +25,7 @@
 //! once the cells it can empty are empty (a compaction): one-cell runs of other sizes whose live
 //! pages all find vacant slots of their size in other runs, the runs of the fewest live pages
 //! first. The sizes whose room now falls short of that are recorded, and the next `migrate` with
-//! nothing unplaced empties cells for them, at most [`COMPACTION_CELLS`] a call. A run being
+//! nothing unplaced empties cells for them within the caller's copy budget. A run being
 //! emptied is closed: no page takes its vacant slots, and its cell counts as room of every
 //! one-cell size until its last page left, when the cell is free; a move the base did not carry
 //! out (its destination returned while its source stays) opens the run again once no other move
@@ -90,10 +90,11 @@
 //! takes about 7.1 million instructions, some 430 a cell, far within a granule's share of a
 //! call's fuel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use hlse::allocator::{self, Allocator, Demand, Fit, Move, Page, Room, Vacancy};
+use hlse::allocator::{self, Allocator, Arena, Demand, Fit, Move, Page, Room, Vacancy};
+use hlse::request::RequestId;
 
 mod index;
 mod migrate;
@@ -102,33 +103,15 @@ use index::{
     Cell, Change, Class, Open, Promised, Run, Trial, Windows, bits_in, cell_of, span_of, starts_of,
 };
 
-use crate::arena::{ArenaState, ArenaTable, ArenaView, aligned_size};
+use crate::arena::{ArenaState, ArenaTable, aligned_size};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes, and the
 /// granule a call is given fuel for the arena's indexes by. A cell is a whole number of slabs.
 pub const SLAB: u64 = allocator::GRANULARITY;
 
-/// The most cells one `migrate` with nothing unplaced starts emptying for the sizes whose room
-/// fell short ([`Slabs::short`]): the copies of two cells of a Qwen3.6 TP4 arena (62 MiB each)
-/// take some 40 µs of a GB200's HBM bandwidth beside a step, and a cell emptied a step outpaces
-/// the room one step's admissions take of a size.
-pub const COMPACTION_CELLS: usize = 2;
-
-/// Maximum bytes of live pages evacuated past a lowered arena bound in a single periodic
-/// `migrate(&[])` call: large enough to drain multi-gigabyte switch-reclaim tails in well under a
-/// second at HBM bandwidth while bounding per-step copy work (~64 µs on 8 TB/s HBM3e).
-pub const TAIL_EVACUATION_BYTES: u64 = 512 << 20;
-
-/// Maximum individual pages moved (evacuated from tail or compacted below a lowered bound) in a
-/// single periodic `migrate(&[])` call, keeping `BufferPool::migrated` and WASM fuel bounded.
-pub const TAIL_EVACUATION_PAGES: usize = 2048;
-
-/// Maximum one-cell runs below a lowered bound compacted in one `migrate(&[])` call to create
-/// free whole cells for tail pages whose own class has no vacant slots below `end`.
-pub const TAIL_COMPACTION_CELLS: usize = 8;
-
-/// Default recurrent-state checkpoint interval (in sequence positions) used by built-in packages.
+/// Recurrent-state checkpoint interval used by the `builtins` WASM package entry point until
+/// `packages/builtins` adopts explicit configuration.
 pub const DEFAULT_CHECKPOINT_INTERVAL: u32 = 256;
 
 /// One arena as the allocator records it.
@@ -160,6 +143,10 @@ struct Mirror {
     /// The pages the base held when the allocator named the arena that no run holds, by their
     /// first byte, with their bytes.
     pinned: BTreeMap<u64, u64>,
+    /// Offsets of `pinned` pages explicitly marked fixed via `fix()`.
+    fixed_pinned: BTreeSet<u64>,
+    /// Total live page bytes currently held in this arena (runs + `pinned`), maintained in O(1).
+    held_bytes: u64,
     /// The bytes of a cell ([`cell_of`]), fixed when the arena is first named.
     unit: u64,
     /// The cells of the closed runs ([`Run::closing`]), free once their moves ended.
@@ -195,6 +182,8 @@ impl Mirror {
             short: usize::MAX,
             classes: Vec::new(),
             pinned: BTreeMap::new(),
+            fixed_pinned: BTreeSet::new(),
+            held_bytes: 0,
             unit,
             closing: 0,
         };
@@ -497,6 +486,7 @@ impl Mirror {
                     open: Open::new(self.cells.len()),
                     vacant: 0,
                     movable: 0,
+                    live_pages: 0,
                 });
                 self.classes.len() - 1
             }
@@ -521,8 +511,22 @@ impl Mirror {
             run.closing, 0,
             "a closed run holds the sources of its moves"
         );
-        let (span, class, vacant, movable) =
-            (run.span, run.class, run.slots - run.live, run.fixed == 0);
+        let (span, class, live, bytes, vacant, movable) = (
+            run.span,
+            run.class,
+            run.live,
+            run.bytes,
+            run.slots - run.live,
+            run.fixed == 0,
+        );
+        if live > 0 {
+            self.held_bytes = self
+                .held_bytes
+                .saturating_sub(u64::from(live).saturating_mul(bytes));
+            self.classes[class].live_pages = self.classes[class]
+                .live_pages
+                .saturating_sub(u64::from(live));
+        }
         if self.counted(head) {
             self.classes[class].vacant -= u64::from(vacant);
             if movable {
@@ -543,13 +547,26 @@ impl Mirror {
         let Cell::Head(run) = &mut self.cells[head] else {
             unreachable!("a run starts at its head");
         };
+        let bytes = run.bytes;
+        let class_idx = run.class;
         run.set(slot, taken);
+        let live = run.live;
+        let slots = run.slots;
+        if taken {
+            self.held_bytes = self.held_bytes.saturating_add(bytes);
+            self.classes[class_idx].live_pages =
+                self.classes[class_idx].live_pages.saturating_add(1);
+        } else {
+            self.held_bytes = self.held_bytes.saturating_sub(bytes);
+            self.classes[class_idx].live_pages =
+                self.classes[class_idx].live_pages.saturating_sub(1);
+        }
         if !counted {
             return;
         }
 
-        let class = &mut self.classes[run.class];
-        class.open.set(head, run.live, run.slots);
+        let class = &mut self.classes[class_idx];
+        class.open.set(head, live, slots);
         if taken {
             class.vacant -= 1;
         } else {
@@ -658,6 +675,9 @@ impl Mirror {
         if page.bytes == 0 {
             return;
         }
+        if self.pinned.get(&page.offset) == Some(&page.bytes) {
+            return;
+        }
         // A page past the arena's end (a bound the base waits to shrink to) is recorded in cells
         // past it, so that the cells it keeps stay out of use when the arena grows back.
         let last = page.end().div_ceil(self.unit) as usize;
@@ -676,10 +696,10 @@ impl Mirror {
             Some(run) => {
                 let held = self.run_at(run.start);
                 let fits = held.bytes == page.bytes;
-                if let Some(slot) = grid(run.start, held.size, held.slots).filter(|_| fits)
-                    && !held.taken(slot)
-                {
-                    self.mark(run.start, slot, true);
+                if let Some(slot) = grid(run.start, held.size, held.slots).filter(|_| fits) {
+                    if !held.taken(slot) {
+                        self.mark(run.start, slot, true);
+                    }
                     return;
                 }
                 if fits && self.rehome(run, page, pages) {
@@ -860,7 +880,11 @@ impl Mirror {
                 }
             }
         }
-        self.pinned.insert(page.offset, page.bytes);
+        let prev = self.pinned.insert(page.offset, page.bytes);
+        self.held_bytes = self
+            .held_bytes
+            .saturating_sub(prev.unwrap_or(0))
+            .saturating_add(page.bytes);
     }
 
     /// The bytes of a held page left: the cells it alone kept are free again.
@@ -884,6 +908,14 @@ impl Mirror {
     /// (one held over cells no run takes, or one the instance never learned) is none a
     /// migration moves, and changes nothing.
     fn fix(&mut self, page: &Page, fixed: bool) {
+        if self.pinned.contains_key(&page.offset) {
+            if fixed {
+                self.fixed_pinned.insert(page.offset);
+            } else {
+                self.fixed_pinned.remove(&page.offset);
+            }
+            return;
+        }
         let Some((head, slot)) = self.slot_at(page.offset) else {
             return;
         };
@@ -923,6 +955,8 @@ impl Mirror {
     /// its destination when it did not.
     fn release(&mut self, page: &Page) {
         if let Some(bytes) = self.pinned.remove(&page.offset) {
+            self.fixed_pinned.remove(&page.offset);
+            self.held_bytes = self.held_bytes.saturating_sub(bytes);
             self.unpin(page.offset, bytes);
             self.trim();
             return;
@@ -949,17 +983,195 @@ impl Mirror {
         // A run past the end that emptied leaves the cells.
         self.trim();
     }
+
+    /// Returns `(highest_end, largest_live_page_bytes)` across every live page held in this arena
+    /// in O(trailing-empty-cells + |classes|), replacing redundant host `ends` / `page_sizes` trees.
+    fn reach(&self) -> (u64, u64) {
+        let mut max_end = self
+            .pinned
+            .iter()
+            .map(|(&offset, &bytes)| offset.saturating_add(bytes))
+            .max()
+            .unwrap_or(0);
+        for index in (0..self.cells.len()).rev() {
+            if let Some(run_range) = self.run(index) {
+                let run = self.run_at(run_range.start);
+                if let Some(slot) = run.last_slot() {
+                    let end = (run_range.start as u64 * self.unit)
+                        .saturating_add(u64::from(slot).saturating_mul(run.size))
+                        .saturating_add(run.bytes);
+                    max_end = max_end.max(end);
+                    break;
+                }
+            }
+        }
+        let mut max_size = self
+            .classes
+            .iter()
+            .filter(|class| class.live_pages > 0)
+            .map(|class| class.bytes)
+            .max()
+            .unwrap_or(0);
+        if let Some(pinned_max) = self.pinned.values().copied().max() {
+            max_size = max_size.max(pinned_max);
+        }
+        (max_end, max_size)
+    }
+
+    /// Visits held pages in this arena whose end lies strictly past `bound`, inspecting only cells
+    /// from `bound / unit` upwards plus `pinned`, and short-circuiting as soon as `visit` returns
+    /// `true`.
+    fn any_page_past(&self, bound: u64, mut visit: impl FnMut(Page, bool) -> bool) -> bool {
+        if bound == u64::MAX {
+            return false;
+        }
+        let start_cell = (bound / self.unit) as usize;
+        let mut seen_head: Option<usize> = None;
+        if start_cell < self.cells.len()
+            && let Cell::Tail { head } = self.cells[start_cell]
+        {
+            seen_head = Some(head);
+            let run = self.run_at(head);
+            for slot in run.pages() {
+                let offset = (head as u64 * self.unit)
+                    .saturating_add(u64::from(slot).saturating_mul(run.size));
+                let page = Page {
+                    arena: self.arena,
+                    offset,
+                    bytes: run.bytes,
+                };
+                if page.end() > bound && visit(page, run.is_fixed(slot)) {
+                    return true;
+                }
+            }
+        }
+        for index in start_cell..self.cells.len() {
+            if let Cell::Head(run) = &self.cells[index] {
+                if seen_head == Some(index) {
+                    continue;
+                }
+                for slot in run.pages() {
+                    let offset = (index as u64 * self.unit)
+                        .saturating_add(u64::from(slot).saturating_mul(run.size));
+                    let page = Page {
+                        arena: self.arena,
+                        offset,
+                        bytes: run.bytes,
+                    };
+                    if page.end() > bound && visit(page, run.is_fixed(slot)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for (&offset, &bytes) in &self.pinned {
+            let page = Page {
+                arena: self.arena,
+                offset,
+                bytes,
+            };
+            if page.end() > bound && visit(page, self.fixed_pinned.contains(&offset)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Counts unfixed pages in `(bound, mapped]` grouped by page byte size, stopping each size
+    /// once its cap in `caps` (when provided) is reached.
+    fn tail_pages_past(
+        &self,
+        bound: u64,
+        mapped: u64,
+        caps: Option<&BTreeMap<u64, u64>>,
+    ) -> BTreeMap<u64, u64> {
+        let mut counts: BTreeMap<u64, u64> = BTreeMap::new();
+        if bound >= mapped {
+            return counts;
+        }
+        let target_capped: usize = match caps {
+            Some(caps) => {
+                let active = caps.values().filter(|&&cap| cap > 0).count();
+                if active == 0 {
+                    return counts;
+                }
+                active
+            }
+            None => 0,
+        };
+        let mut satisfied = 0usize;
+        self.any_page_past(bound, |page, fixed| {
+            if fixed || page.end() > mapped {
+                return false;
+            }
+            if let Some(caps) = caps {
+                let Some(&cap) = caps.get(&page.bytes) else {
+                    return false;
+                };
+                if cap == 0 {
+                    return false;
+                }
+                let entry = counts.entry(page.bytes).or_default();
+                if *entry < cap {
+                    *entry += 1;
+                    if *entry == cap {
+                        satisfied += 1;
+                        if satisfied == target_capped {
+                            return true;
+                        }
+                    }
+                }
+            } else {
+                *counts.entry(page.bytes).or_default() += 1;
+            }
+            false
+        });
+        counts
+    }
+
+    /// Whether at least one unfixed page lies in `(bound, mapped]`.
+    fn has_unfixed_tail(&self, bound: u64, mapped: u64) -> bool {
+        if bound >= mapped {
+            return false;
+        }
+        self.any_page_past(bound, |page, fixed| !fixed && page.end() <= mapped)
+    }
+
+    /// Counts all held pages with `page.end() > bound`.
+    fn count_pages_past(&self, bound: u64) -> usize {
+        let mut count = 0usize;
+        self.any_page_past(bound, |_, _| {
+            count += 1;
+            false
+        });
+        count
+    }
+
+    /// Collects all held pages with `page.end() > bound`.
+    fn pages_past(&self, bound: u64) -> Vec<Page> {
+        let mut out = Vec::new();
+        self.any_page_past(bound, |page, _| {
+            out.push(page);
+            false
+        });
+        out
+    }
 }
 
 impl ArenaState for Mirror {
-    fn init(view: ArenaView<'_>, held: impl IntoIterator<Item = Page>) -> Self {
-        let unit = cell_of(view.pages);
-        Self::new(view.index, view.bytes, unit, view.pages, held)
+    fn init(
+        arena: u32,
+        bytes: u64,
+        pages: &[(u64, u64)],
+        held: impl IntoIterator<Item = Page>,
+    ) -> Self {
+        let unit = cell_of(pages);
+        Self::new(arena, bytes, unit, pages, held)
     }
 
-    fn sync(&mut self, view: ArenaView<'_>) {
-        if self.limit_bytes != view.bytes || self.end != (view.bytes / self.unit) as usize {
-            self.resize(view.bytes);
+    fn sync(&mut self, bytes: u64) {
+        if self.limit_bytes != bytes || self.end != (bytes / self.unit) as usize {
+            self.resize(bytes);
         }
     }
 }
@@ -968,36 +1180,238 @@ impl ArenaState for Mirror {
 #[derive(Debug)]
 pub struct Slabs {
     interval: u32,
-    /// Shared per-arena state table with lazy `held` adoption and capacity sync.
+    /// Per-step copy budget in bytes for background compaction and tail evacuation (`u64::MAX`
+    /// when unbounded).
+    copy_budget: u64,
+    /// Shared per-arena state table with lazy `held` adoption (WASM) or direct arena management
+    /// (native Rust).
     arenas: ArenaTable<Mirror>,
+    /// Per-arena mapped physical ceiling in bytes (native mode, defaults to `u64::MAX` when
+    /// unset): tail evacuation strictly targets `(limit_bytes, mapped]` and never touches pages
+    /// above `mapped`.
+    mapped: BTreeMap<u32, u64>,
     /// The sizes whose room at the last `room` fell short of what a compaction makes, by arena,
     /// slot size and page bytes, with the cells to empty for each beyond those emptying: the
-    /// next `migrate` with nothing unplaced empties them ([`Mirror::compact`]).
+    /// next `migrate` with nothing unplaced empties them ([`Mirror::compact_bounded`]).
     short: Vec<(u32, u64, u64, usize)>,
 }
 
 impl Slabs {
-    /// An allocator keeping a recurrent state's copy every `interval` positions.
+    /// An allocator keeping a recurrent state's copy every `interval` positions, with unbounded
+    /// per-step compaction/evacuation until [`Self::set_copy_budget`] is set.
     pub fn new(interval: u32) -> Self {
+        Self::with_copy_budget(interval, u64::MAX)
+    }
+
+    /// An allocator keeping a recurrent state's copy every `interval` positions and bounding
+    /// background compaction/tail evacuation to `copy_budget` bytes per call (`0` = unbounded).
+    pub fn with_copy_budget(interval: u32, copy_budget: u64) -> Self {
         Self {
             interval: interval.max(1),
+            copy_budget: if copy_budget == 0 {
+                u64::MAX
+            } else {
+                copy_budget
+            },
             arenas: ArenaTable::new(),
+            mapped: BTreeMap::new(),
             short: Vec::new(),
         }
+    }
+
+    /// Native in-process constructor seeded directly with the host's arena descriptors (zero
+    /// WebAssembly host-import calls).
+    pub fn new_native(interval: u32, copy_budget: u64, arenas: Vec<Arena>) -> Self {
+        let mut slabs = Self::with_copy_budget(interval, copy_budget);
+        slabs.arenas.set_arenas(arenas);
+        slabs
+    }
+
+    /// Updates the recurrent-state checkpoint interval (`>= 1`).
+    pub fn set_checkpoint_interval(&mut self, interval: u32) {
+        self.interval = interval.max(1);
+    }
+
+    /// Updates the per-step background compaction/evacuation copy budget in bytes (`0` = unbounded).
+    pub fn set_copy_budget(&mut self, copy_budget: u64) {
+        self.copy_budget = if copy_budget == 0 {
+            u64::MAX
+        } else {
+            copy_budget
+        };
+    }
+
+    /// Updates `arena`'s effective placement byte ceiling directly (native mode).
+    pub fn set_arena_quota(&mut self, arena: u32, bytes: u64) {
+        self.arenas.update_arena_bytes(arena, bytes);
+    }
+
+    /// Updates `arena`'s physically mapped ceiling in bytes (native mode) so tail evacuation only
+    /// moves pages in `(limit_bytes, mapped]` and never touches unmapped tail pages above
+    /// `mapped`.
+    pub fn set_arena_mapped(&mut self, arena: u32, mapped: u64) {
+        self.mapped.insert(arena, mapped);
+    }
+
+    /// Replaces `arena`'s authoritative mirror from a pool `held` snapshot directly (native mode).
+    pub fn adopt_held(&mut self, arena: u32, held: impl IntoIterator<Item = Page>) {
+        self.short.retain(|(a, ..)| *a != arena);
+        self.arenas.replace_held(arena, held);
+    }
+
+    /// Adopts a single moved destination page into `page.arena`'s mirror (native mode, e.g.
+    /// cross-ledger `kv_rw -> kv_ro` publish moves).
+    pub fn adopt_page(&mut self, page: Page) {
+        let declared: Vec<(u64, u64)> = self.arenas.pages_of(page.arena).to_vec();
+        self.arenas
+            .get_native_mut(page.arena)
+            .adopt(page, &declared);
+    }
+
+    /// Total live page bytes currently held in `arena` (O(1) authoritative readout).
+    pub fn held_bytes(&self, arena: u32) -> u64 {
+        self.arenas.get(arena).map_or(0, |mirror| mirror.held_bytes)
+    }
+
+    /// Whether any arena in this allocator currently holds at least one live page.
+    pub fn has_any_held(&self) -> bool {
+        self.arenas
+            .arenas()
+            .iter()
+            .any(|arena| self.held_bytes(arena.index) > 0)
+    }
+
+    /// Authoritative `(highest_end, largest_live_page_bytes)` of `arena`.
+    pub fn reach(&self, arena: u32) -> (u64, u64) {
+        self.arenas.get(arena).map_or((0, 0), Mirror::reach)
+    }
+
+    /// Counts unfixed pages in `arena` with `bound < page.end() <= mapped`, grouped by page size.
+    pub fn tail_pages_past(
+        &self,
+        arena: u32,
+        bound: u64,
+        mapped: u64,
+        caps: Option<&BTreeMap<u64, u64>>,
+    ) -> BTreeMap<u64, u64> {
+        self.arenas.get(arena).map_or_else(BTreeMap::new, |mirror| {
+            mirror.tail_pages_past(bound, mapped, caps)
+        })
+    }
+
+    /// Whether `arena` holds at least one unfixed page in `(bound, mapped]`.
+    pub fn has_unfixed_tail(&self, arena: u32, bound: u64, mapped: u64) -> bool {
+        self.arenas
+            .get(arena)
+            .is_some_and(|mirror| mirror.has_unfixed_tail(bound, mapped))
+    }
+
+    /// Whether at least one held page in `arena` extending strictly past `bound` satisfies `pred`.
+    pub fn any_page_past(
+        &self,
+        arena: u32,
+        bound: u64,
+        mut pred: impl FnMut(Page) -> bool,
+    ) -> bool {
+        self.arenas
+            .get(arena)
+            .is_some_and(|mirror| mirror.any_page_past(bound, |page, _| pred(page)))
+    }
+
+    /// Counts all held pages in `arena` extending strictly past `bound`.
+    pub fn count_pages_past(&self, arena: u32, bound: u64) -> usize {
+        self.arenas
+            .get(arena)
+            .map_or(0, |mirror| mirror.count_pages_past(bound))
+    }
+
+    /// Collects all held pages in `arena` extending strictly past `bound`.
+    pub fn pages_past(&self, arena: u32, bound: u64) -> Vec<Page> {
+        self.arenas
+            .get(arena)
+            .map_or_else(Vec::new, |mirror| mirror.pages_past(bound))
+    }
+
+    /// Native in-process `allocate` without WebAssembly host-object crossings.
+    pub fn allocate_native(
+        &mut self,
+        demands: &[Demand],
+        pending: impl Fn(RequestId) -> u32,
+    ) -> Vec<Option<u64>> {
+        demands
+            .iter()
+            .map(|demand| {
+                if demand.optional && !self.keeps_with(demand, &pending) {
+                    return None;
+                }
+                let size = aligned_size(demand.bytes, demand.align);
+                if size == 0 {
+                    return None;
+                }
+                let mirror = self.arenas.get_native_mut(demand.arena);
+                if !mirror.unit.is_multiple_of(demand.align.max(1)) {
+                    return None;
+                }
+                mirror.slot(size, demand.bytes, &(0..0), None)
+            })
+            .collect()
+    }
+
+    /// Native in-process `deallocate` directly into cell/run bitsets (O(1) per page).
+    pub fn deallocate_native(&mut self, pages: &[Page]) {
+        for page in pages {
+            if self.arenas.get(page.arena).is_some() {
+                self.arenas.get_native_mut(page.arena).release(page);
+            }
+        }
+    }
+
+    /// Native in-process `migrate` driven by `copy_budget` (`0` = unbounded).
+    pub fn migrate_native(&mut self, unplaced: &[Demand], copy_budget: u64) -> Vec<Move> {
+        let budget = if copy_budget == 0 {
+            u64::MAX
+        } else {
+            copy_budget
+        };
+        if unplaced.iter().all(|demand| demand.optional) {
+            return self.compact_with_budget(budget, false);
+        }
+        self.migrate_unplaced(unplaced, true)
+    }
+
+    /// Native in-process `room` without WebAssembly host-object crossings.
+    pub fn room_native(&mut self, sizes: &[Room]) -> Vec<Fit> {
+        self.room_impl(sizes, true)
+    }
+
+    /// Native in-process `fix` without WebAssembly host-object crossings.
+    pub fn fix_native(&mut self, pages: &[Page], fixed: bool) {
+        for page in pages {
+            if self.arenas.get(page.arena).is_some() {
+                self.arenas.get_native_mut(page.arena).fix(page, fixed);
+            }
+        }
+    }
+
+    /// Native in-process `vacancy` readout.
+    pub fn vacancy_native(&self, sizes: &[(u32, u64, u64)]) -> Vec<Vacancy> {
+        self.vacancy(sizes)
     }
 
     /// Whether every slot of a page at alignment `align` in `arena` starts at a multiple of it:
     /// a run starts at a cell, so the alignment must divide the cell's bytes. A page of any other
     /// alignment takes no slot.
-    fn aligned(&mut self, arena: u32, align: u64) -> bool {
-        self.mirror(arena).unit.is_multiple_of(align.max(1))
+    fn aligned(&mut self, arena: u32, align: u64, native: bool) -> bool {
+        let mirror = if native {
+            self.arenas.get_native_mut(arena)
+        } else {
+            self.arenas.get_mut(arena)
+        };
+        mirror.unit.is_multiple_of(align.max(1))
     }
 
     /// Starts a call that names the arenas `named` (by its demands or pages): reads the arenas'
-    /// bytes now, and brings the mirror of each arena named up to them. The base gives the call
-    /// that first names an arena at its bytes fuel for that arena's index, and no later call, so
-    /// the index is made or resized here even when the call then places nothing there (an
-    /// optional page not kept, a migration that ends before it reaches the arena).
+    /// bytes now, and brings the mirror of each arena named up to them.
     fn begin(&mut self, named: impl IntoIterator<Item = u32>) {
         self.arenas.begin(named);
     }
@@ -1007,74 +1421,42 @@ impl Slabs {
         self.arenas.get_mut(arena)
     }
 
+    fn mirror_mode(&mut self, arena: u32, native: bool) -> &mut Mirror {
+        if native {
+            self.arenas.get_native_mut(arena)
+        } else {
+            self.arenas.get_mut(arena)
+        }
+    }
+
     /// Whether an optional page is kept: a copy of bytes held elsewhere always, a recurrent
     /// state's copy at a multiple of the interval and at the request's last position.
+    fn keeps_with(&self, demand: &Demand, pending: &impl Fn(RequestId) -> u32) -> bool {
+        demand.copy_of.is_some()
+            || demand.position.is_multiple_of(self.interval)
+            || pending(demand.request.id()) == 0
+    }
+
     fn keeps(&self, demand: &Demand) -> bool {
         demand.copy_of.is_some()
             || demand.position.is_multiple_of(self.interval)
             || demand.request.pending() == 0
     }
-}
 
-// Reload reconstruction invariant: `Slabs` holds no durable state beyond what the host
-// `BufferPool` already records. After a module reload or switchover, `ArenaTable<Mirror>` lazily
-// adopts every held page via `allocator::held` on first arena reference, `fix()` restores pinned
-// pages before migration, and `short` is recomputed on the next `room()` call.
-impl hlse::Checkpointable for Slabs {}
-
-impl Allocator for Slabs {
-    fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
-        self.begin(demands.iter().map(|demand| demand.arena));
-        demands
-            .iter()
-            .map(|demand| {
-                if demand.optional && !self.keeps(demand) {
-                    return None;
-                }
-
-                // A page of no bytes is no page, and a page whose alignment does not divide the
-                // arena's cells has no slot that starts aligned: neither takes a slot of any run.
-                let size = aligned_size(demand.bytes, demand.align);
-                if size == 0 || !self.aligned(demand.arena, demand.align) {
-                    return None;
-                }
-                self.mirror(demand.arena)
-                    .slot(size, demand.bytes, &(0..0), None)
-            })
-            .collect()
-    }
-
-    fn deallocate(&mut self, pages: &[Page]) {
-        self.begin(pages.iter().map(|page| page.arena));
-        for page in pages {
-            self.mirror(page.arena).release(page);
-        }
-    }
-
-    fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move> {
-        self.begin(unplaced.iter().map(|demand| demand.arena));
-        if unplaced.iter().all(|demand| demand.optional) {
-            return self.compact();
-        }
-
-        // One new run for every `slots` pages of a size that found none, in each arena; a page
-        // that takes no slot at its alignment is given no cells.
+    fn migrate_unplaced(&mut self, unplaced: &[Demand], native: bool) -> Vec<Move> {
         let mut sizes: BTreeMap<(u32, u64), u64> = BTreeMap::new();
         for demand in unplaced.iter().filter(|demand| !demand.optional) {
             let size = aligned_size(demand.bytes, demand.align);
-            if size > 0 && self.aligned(demand.arena, demand.align) {
+            if size > 0 && self.aligned(demand.arena, demand.align, native) {
                 *sizes.entry((demand.arena, size)).or_default() += 1;
             }
         }
 
-        // The windows emptied in each arena, which no later size of the same arena empties again;
-        // and the ranking of the last size's windows, kept current, which is the ranking of the
-        // next size of the same arena whose runs span as many cells.
         let mut moves = Vec::new();
         let mut emptied: BTreeMap<u32, Vec<Range<usize>>> = BTreeMap::new();
         let mut ranking: Option<(u32, Windows)> = None;
         for ((arena, size), pages) in sizes {
-            let mirror = self.mirror(arena);
+            let mirror = self.mirror_mode(arena, native);
             let span = span_of(size, mirror.unit);
             let runs = pages.div_ceil(span as u64 * mirror.unit / size);
             let taken = emptied.entry(arena).or_default();
@@ -1102,12 +1484,9 @@ impl Allocator for Slabs {
         moves
     }
 
-    fn room(&mut self, sizes: &[Room]) -> Vec<Fit> {
-        self.begin(sizes.iter().map(|size| size.arena));
+    fn room_impl(&mut self, sizes: &[Room], native: bool) -> Vec<Fit> {
         self.short.clear();
 
-        // The answers hold together: each size is counted beside the places the sizes asked
-        // before it in the same arena counted, so the base may take every answer at once.
         let mut promised: Vec<(u32, Promised)> = Vec::new();
         let mut fits = Vec::with_capacity(sizes.len());
         for asked in sizes {
@@ -1119,8 +1498,7 @@ impl Allocator for Slabs {
                 });
                 continue;
             }
-            // A size whose alignment does not divide the arena's cells takes no slot.
-            if !self.aligned(asked.arena, asked.align) {
+            if !self.aligned(asked.arena, asked.align, native) {
                 fits.push(Fit {
                     now: 0,
                     after_moves: 0,
@@ -1134,11 +1512,10 @@ impl Allocator for Slabs {
                     promised.len() - 1
                 }
             };
-            let mirror = self.mirror(asked.arena);
+            let mirror = self.mirror_mode(asked.arena, native);
             let (fit, cells) =
                 mirror.room_beside(size, asked.bytes, asked.enough, &mut promised[at].1);
 
-            // The cells a compaction empties for the size, beyond the closed runs it counted.
             if fit.now < asked.enough && cells > 0 {
                 let cells = usize::try_from(cells).unwrap_or(usize::MAX);
                 self.short.push((asked.arena, size, asked.bytes, cells));
@@ -1147,6 +1524,56 @@ impl Allocator for Slabs {
         }
 
         fits
+    }
+}
+
+// Reload reconstruction invariant: `Slabs` holds no durable state beyond what the host
+// `BufferPool` already records. After a module reload or switchover, `ArenaTable<Mirror>` lazily
+// adopts every held page via `allocator::held` on first arena reference, `fix()` restores pinned
+// pages before migration, and `short` is recomputed on the next `room()` call.
+impl hlse::Checkpointable for Slabs {}
+
+impl Allocator for Slabs {
+    fn allocate(&mut self, demands: &[Demand]) -> Vec<Option<u64>> {
+        self.begin(demands.iter().map(|demand| demand.arena));
+        demands
+            .iter()
+            .map(|demand| {
+                if demand.optional && !self.keeps(demand) {
+                    return None;
+                }
+
+                // A page of no bytes is no page, and a page whose alignment does not divide the
+                // arena's cells has no slot that starts aligned: neither takes a slot of any run.
+                let size = aligned_size(demand.bytes, demand.align);
+                if size == 0 || !self.aligned(demand.arena, demand.align, false) {
+                    return None;
+                }
+                self.mirror(demand.arena)
+                    .slot(size, demand.bytes, &(0..0), None)
+            })
+            .collect()
+    }
+
+    fn deallocate(&mut self, pages: &[Page]) {
+        self.begin(pages.iter().map(|page| page.arena));
+        for page in pages {
+            self.mirror(page.arena).release(page);
+        }
+    }
+
+    fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move> {
+        self.begin(unplaced.iter().map(|demand| demand.arena));
+        if unplaced.iter().all(|demand| demand.optional) {
+            let budget = self.copy_budget;
+            return self.compact_with_budget(budget, true);
+        }
+        self.migrate_unplaced(unplaced, false)
+    }
+
+    fn room(&mut self, sizes: &[Room]) -> Vec<Fit> {
+        self.begin(sizes.iter().map(|size| size.arena));
+        self.room_impl(sizes, false)
     }
 
     fn fix(&mut self, pages: &[Page], fixed: bool) {
@@ -1184,38 +1611,32 @@ impl Allocator for Slabs {
 }
 
 impl Slabs {
-    /// The moves of a `migrate` with nothing unplaced: the cells the sizes short at the last
-    /// `room` lack ([`Self::short`]), at most [`COMPACTION_CELLS`] of them, emptied in the order
-    /// the sizes were asked. Each size is short once: the next `room` states what still lacks.
-    fn compact(&mut self) -> Vec<Move> {
-        // Sync every host-stated arena so a lowered bound (`Message::Bound`) updates
-        // `mirror.end` and `mirror.limit_bytes` even on an empty periodic `migrate(&[])`.
-        self.arenas.sync_all();
+    /// Background compaction and tail evacuation driven strictly by `copy_budget` bytes (`u64::MAX`
+    /// for unbounded) with zero hardcoded cell or page caps.
+    fn compact_with_budget(&mut self, copy_budget: u64, sync_wasm: bool) -> Vec<Move> {
+        if sync_wasm {
+            self.arenas.sync_all();
+        }
 
         let mut moves = Vec::new();
-        let mut budget = COMPACTION_CELLS;
+        let mut rem_bytes = copy_budget;
         for (arena, size, bytes, cells) in std::mem::take(&mut self.short) {
-            if budget == 0 {
+            if rem_bytes == 0 {
                 break;
             }
-            let (moved, closed) = self.mirror(arena).compact(size, bytes, cells.min(budget));
-            budget = budget.saturating_sub(closed);
+            let mirror = self.mirror_mode(arena, !sync_wasm);
+            let (moved, bytes_used, _) = mirror.compact_bounded(size, bytes, cells, rem_bytes);
+            rem_bytes = rem_bytes.saturating_sub(bytes_used);
             moves.extend(moved);
         }
 
-        // Evacuate live movable pages past any lowered arena bound (`limit_bytes`) into free or
-        // open slots strictly below `end`, and compact partially-vacant runs of other classes
-        // below `end` whenever a tail class has no room below `end` so cross-class fragmentation
-        // cannot deadlock tail shrinking.
-        let mut rem_bytes = TAIL_EVACUATION_BYTES;
-        let mut rem_pages = TAIL_EVACUATION_PAGES;
         for mirror in self.arenas.iter_mut() {
-            if rem_bytes == 0 || rem_pages == 0 {
+            if rem_bytes == 0 {
                 break;
             }
-            let (moved, bytes_used, pages_used) = mirror.evacuate_tail(rem_bytes, rem_pages);
+            let mapped = self.mapped.get(&mirror.arena).copied().unwrap_or(u64::MAX);
+            let (moved, bytes_used) = mirror.evacuate_tail(rem_bytes, mapped);
             rem_bytes = rem_bytes.saturating_sub(bytes_used);
-            rem_pages = rem_pages.saturating_sub(pages_used);
             moves.extend(moved);
         }
 

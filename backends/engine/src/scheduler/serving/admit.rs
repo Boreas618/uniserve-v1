@@ -557,9 +557,6 @@ impl Scheduler {
         {
             return;
         }
-        // Finish any wave-streamed unlisted-block forgets before a waiting arrival reads the
-        // prefix cache so new admissions never map a vanished block.
-        self.flush_pending_forgets_all();
         // The catalogue asked at the scheduler's construction is not answered yet: a request
         // admitted now would compute what the pool holds cached ([`Scheduler::new`]).
         if !self.tier.catalogue_known {
@@ -978,18 +975,17 @@ impl Scheduler {
 /// The step's decision.
 impl Scheduler {
     /// How long a row of the open answer may wait for the pool's placement before it is set
-    /// aside: one measured step (the longest the served shapes measured), at least a
-    /// millisecond.
+    /// aside: one measured step (the longest the served shapes measured), or `Duration::ZERO` on
+    /// cold start before any step has been measured so already-placed rows launch immediately
+    /// instead of deadlocking waiting for the first step measurement.
     fn withheld_bound(&self) -> Duration {
-        let micros = self
-            .exec
+        self.exec
             .step_times
             .values()
             .copied()
             .max()
-            .unwrap_or(0)
-            .max(1_000);
-        Duration::from_micros(micros)
+            .filter(|&micros| micros > 0)
+            .map_or(Duration::ZERO, Duration::from_micros)
     }
 
     /// When the open answer's withheld rows are due to be set aside, on the wall clock the loop
@@ -1014,11 +1010,12 @@ impl Scheduler {
         self.obs.published = self.clock.now();
     }
 
-    /// Sets aside each row of the open answer the pool has not placed one step after the
-    /// answer's reservations were asked, while another row of it is placed (`Input::Defer`): the
-    /// placed rows launch without waiting for a placement the pool withholds, and a row set aside
-    /// launches once placed, at a later decision. An answer none of whose rows is placed, such as
-    /// an answer of one row, waits for the pool. The machine sets each row aside once.
+    /// Sets aside each row of the open answer the pool has not placed once `withheld_bound` has
+    /// elapsed since the answer's reservations were asked, while another row of it is placed
+    /// (`Input::Defer`): the placed rows launch without waiting for a placement the pool
+    /// withholds, and a row set aside launches once placed, at a later decision. An answer none
+    /// of whose rows is placed, such as an answer of one row, waits for the pool. The machine
+    /// sets each row aside once.
     pub(in crate::scheduler) fn defer_withheld(&mut self) {
         if !self.serving.deciding() {
             self.exec.answer_asked = None;
@@ -1029,7 +1026,8 @@ impl Scheduler {
             self.exec.answer_asked = Some(now);
             return;
         };
-        if self.lifecycle.paused || now.duration_since(asked) < self.withheld_bound() {
+        let bound = self.withheld_bound();
+        if self.lifecycle.paused || now.duration_since(asked) < bound {
             return;
         }
         if !self.serving.has_deferrable_withheld() {

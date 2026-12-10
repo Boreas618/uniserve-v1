@@ -19,6 +19,8 @@ autotests = false
 # through `backends/registry`.
 
 [dependencies]
+# Native built-in slab allocator mounted directly in the scheduler without WebAssembly overhead.
+allocators.workspace = true
 anyhow.workspace = true
 # The step values every scheduler reads from its next step on, one snapshot the control thread
 # replaces (`proto::config::Tuning`).
