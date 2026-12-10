@@ -46,8 +46,8 @@
 //! **Spans.** At a step's end, its stamps are sorted by time and each instance's entry is paired
 //! with its next exit: one span of the instance's function, its times converted from
 //! `%globaltimer` to the host's clock through the device's latest calibration (a clock kernel's
-//! read against the host's clock around it, taken again every [`CALIBRATION`]), its step the
-//! batch's id. The spans go to the process's probe runtime (`crate::probes::close`).
+//! read against the host's clock around it, refreshed at the configured calibration interval), its
+//! step the batch's id. The spans go to the process's probe runtime (`crate::probes::close`).
 //!
 //! **One process, many ranks.** The markers are the process's: every rank of a block registers
 //! the same instances, and a rank of another block adds its own. Everything a device writes or a
@@ -87,16 +87,11 @@ const STEP_END: u32 = 0xf_ffff;
 /// every other is taken.
 const CELLS: usize = 64;
 
-/// How often a device's reader calibrates its clock against the host's for the spans it hands
-/// on.
-const CALIBRATION: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Maximum in-flight steps tracked per device before the oldest unclosed entries are evicted
-/// (guards against unbounded growth when end stamps are repeatedly lost).
-const MAX_LAUNCHED: usize = 4096;
-
-/// Bounded capacity of the background clock-recalibration request queue.
-const CALIBRATION_QUEUE: usize = 16;
+/// Maximum in-flight steps tracked per device before the oldest unclosed entries are evicted:
+/// derived directly from the double-buffer capacity (`2 * HALF` stamps across two halves, with
+/// each step consuming at least `STEP_BEGIN` + `STEP_END` = 2 stamps, so at most `HALF` distinct
+/// steps can ever fit simultaneously in the device ring).
+const MAX_LAUNCHED: usize = HALF as usize;
 
 /// What one stamp wrote, as a reader takes it from a device's buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,8 +270,10 @@ pub(crate) struct Markers {
     /// Whether some generation places points: only then does a step carry its step markers.
     recording: AtomicBool,
     sink: RwLock<DynSink>,
-    /// Lazy background recalibration worker; worker threads submit non-blocking `try_send`
-    /// requests here when a device's clock sample reaches [`CALIBRATION`] age.
+    /// Interval after which a device's host/GPU clock calibration is refreshed asynchronously.
+    calibration_interval: std::time::Duration,
+    /// Lazy background recalibration worker; per-device `calibrating` flags strictly bound the
+    /// channel to at most one queued request per installed device without an arbitrary fixed cap.
     calibrator: Mutex<Option<CalibratorWorker>>,
 }
 
@@ -380,7 +377,8 @@ fn install_missing<I, T>(
 
 impl Markers {
     /// Creates an isolated [`Markers`] instance owning per-device buffers for `kernels` and
-    /// delivering completed spans to `sink`.
+    /// delivering completed spans to `sink`, refreshing device clock calibrations on the engine's
+    /// default telemetry report cadence ([`proto::config::DEFAULT_REPORT_PERIOD`]).
     ///
     /// # Errors
     ///
@@ -389,6 +387,19 @@ impl Markers {
         kernels: Vec<(DeviceId, Kernels)>,
         sink: Arc<dyn Fn(Closed) + Send + Sync>,
     ) -> Result<Arc<Self>> {
+        Self::with_calibration_interval(kernels, sink, proto::config::DEFAULT_REPORT_PERIOD)
+    }
+
+    /// Creates an isolated [`Markers`] instance with an explicit `calibration_interval`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a device cannot allocate its marker buffers.
+    pub(crate) fn with_calibration_interval(
+        kernels: Vec<(DeviceId, Kernels)>,
+        sink: Arc<dyn Fn(Closed) + Send + Sync>,
+        calibration_interval: std::time::Duration,
+    ) -> Result<Arc<Self>> {
         let markers = Arc::new(Self {
             devices: RwLock::new(BTreeMap::new()),
             install_gate: Mutex::new(()),
@@ -396,6 +407,7 @@ impl Markers {
             instances: Mutex::default(),
             recording: AtomicBool::new(false),
             sink: RwLock::new(sink),
+            calibration_interval,
             calibrator: Mutex::new(None),
         });
         install_missing(
@@ -562,12 +574,12 @@ impl Markers {
     }
 
     /// Returns `device`'s latest calibration without blocking the caller; if the calibration is
-    /// absent or at least [`CALIBRATION`] old, schedules an asynchronous recalibration on the
-    /// background `marker-clock` thread.
+    /// absent or at least `self.calibration_interval` old, schedules an asynchronous recalibration
+    /// on the background `marker-clock` thread.
     fn clock_for(&self, device: &Arc<DeviceMarkers>) -> Option<Clock> {
         let held = *lock(&device.clock);
         let stale = match held {
-            Some((_, taken)) => taken.elapsed() >= CALIBRATION,
+            Some((_, taken)) => taken.elapsed() >= self.calibration_interval,
             None => true,
         };
         if stale
@@ -582,12 +594,13 @@ impl Markers {
     }
 
     /// Queues `device` for non-blocking background clock recalibration, clearing `calibrating`
-    /// immediately if the background queue is full or the thread could not be spawned.
+    /// immediately if the thread could not be spawned or disconnected. Per-device `calibrating`
+    /// deduplication strictly bounds the channel to at most one entry per installed GPU.
     fn schedule_calibration(&self, device: Arc<DeviceMarkers>) {
         let sender = {
             let mut slot = lock(&self.calibrator);
             if slot.is_none() {
-                let (tx, rx) = crossbeam_channel::bounded::<Arc<DeviceMarkers>>(CALIBRATION_QUEUE);
+                let (tx, rx) = crossbeam_channel::unbounded::<Arc<DeviceMarkers>>();
                 match std::thread::Builder::new()
                     .name("marker-clock".to_owned())
                     .spawn(move || {
@@ -606,7 +619,7 @@ impl Markers {
             slot.as_ref().map(|(tx, _)| tx.clone())
         };
         if let Some(sender) = sender {
-            if sender.try_send(Arc::clone(&device)).is_err() {
+            if sender.send(Arc::clone(&device)).is_err() {
                 device.calibrating.store(false, Ordering::Release);
             }
         } else {

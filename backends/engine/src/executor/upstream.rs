@@ -1072,9 +1072,6 @@ mod tests {
         assert_eq!(watermark.completed(), 0);
     }
 
-    /// How long the peers of the closing tests take over their close.
-    const CLOSING: Duration = Duration::from_millis(300);
-
     /// The scheduler node's orderly end returns only once the peer closed its connection: the
     /// scheduler node's exit, which ends the epoch's processes on every host, comes after every
     /// peer's close.
@@ -1082,20 +1079,41 @@ mod tests {
     fn the_scheduler_node_ends_after_the_peer_closed_its_connection() {
         let (liveness, _called) = liveness();
         let closed = Arc::new(AtomicBool::new(false));
+        let (got_close_tx, got_close_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_peer_tx, release_peer_rx) = crossbeam_channel::bounded::<()>(1);
 
         let peer_closed = Arc::clone(&closed);
         let (remote, peer) = linked(1, 3, liveness, move |mut channel| {
             let (_, request) = next_request(&mut channel);
             assert!(matches!(request, MainProcessRequest::Close));
 
-            // The peer's own close, then its connection's.
-            std::thread::sleep(CLOSING);
+            // Signal that `Close` arrived and wait for the test harness to verify `end_epoch`
+            // blocks until this peer shuts down its connection.
+            let _ = got_close_tx.send(());
+            let _ = release_peer_rx.recv_timeout(LONG);
             peer_closed.store(true, Ordering::Release);
             channel.shutdown();
         });
 
-        remote.end_epoch(LONG);
-        remote.close();
+        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+        let closing = std::thread::spawn(move || {
+            remote.end_epoch(LONG);
+            remote.close();
+            let _ = done_tx.send(());
+        });
+
+        got_close_rx
+            .recv_timeout(LONG)
+            .expect("peer received Close");
+        assert!(
+            done_rx.try_recv().is_err(),
+            "end_epoch must not return before the peer closes its connection"
+        );
+        let _ = release_peer_tx.send(());
+        done_rx
+            .recv_timeout(LONG)
+            .expect("end_epoch returns once peer closes");
+        closing.join().expect("closing thread");
         assert!(
             closed.load(Ordering::Acquire),
             "the scheduler node's close returned before the peer closed its connection"
@@ -1109,6 +1127,7 @@ mod tests {
     fn the_scheduler_node_waits_for_a_peer_that_does_not_close_within_its_bound() {
         let (liveness, _called) = liveness();
         let (release, released) = crossbeam_channel::bounded::<()>(1);
+        let bound = Duration::from_millis(50);
 
         let (remote, peer) = linked(1, 3, Arc::clone(&liveness), move |mut channel| {
             let (_, request) = next_request(&mut channel);
@@ -1117,10 +1136,10 @@ mod tests {
         });
 
         let started = Instant::now();
-        remote.end_epoch(CLOSING);
+        remote.end_epoch(bound);
         remote.close();
         let waited = started.elapsed();
-        assert!(waited >= CLOSING, "the close waited {waited:?}");
+        assert!(waited >= bound, "the close waited {waited:?}");
         assert!(waited < LONG, "the close waited {waited:?}");
         // The bound passing is the scheduler node's own end, no loss of the peer.
         assert_eq!(liveness.lost(), None);
@@ -1157,8 +1176,8 @@ mod tests {
         peer_called.recv_timeout(LONG).expect("the close is told");
         upstream.close();
 
-        // The link's threads ended, and the connection stays.
-        let read = channel.recv::<FromPeer>(CLOSING);
+        // The link's threads ended, and the connection stays open until `upstream` drops.
+        let read = channel.recv::<FromPeer>(Duration::from_millis(50));
         assert!(
             matches!(read, Ok(None)),
             "the peer closed its connection before its close ended: {:?}",

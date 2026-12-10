@@ -21,14 +21,31 @@ use registry::{Objects, Sample};
 /// reads the buckets of its last `RETENTION`.
 pub(crate) const RETENTION: Duration = Duration::from_secs(15 * 60);
 
-/// The most step-loop metric values a store holds for the daemon between two reports: a value
-/// written beyond it is dropped and counted in the log, so a slot whose schedulers report nothing
-/// holds bounded memory.
+/// The most metric values each bounded sample queue (step-loop or request-lane) holds for the
+/// daemon between two reports: values written beyond it are dropped and counted in the log, so a
+/// slot whose schedulers report nothing holds bounded memory.
 const WRITTEN: usize = 1 << 16;
 
-/// Bounded capacity for request-lane probe samples so request observations are never starved by
-/// step-loop traffic while still preventing unbounded memory growth if reporting stalls.
-const REQUEST_WRITTEN: usize = WRITTEN;
+/// Explicit thresholds controlling GPU step slow-stage warnings and non-progress idle-gap
+/// classification in [`Store::record_gpu_step`].
+///
+/// Every field is opt-in (`Option<Duration>`): [`Default`] disables ad-hoc slow-stage warnings
+/// and records inter-step GPU gaps strictly on progress (decode/verify) steps without inventing a
+/// heuristic idle cutoff for non-progress arrivals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuStepThresholds {
+    /// Emit a rate-limited stall warning when host-to-GPU queue delay meets or exceeds this bound.
+    pub(crate) gpu_queue_warn: Option<Duration>,
+    /// Emit a rate-limited stall warning when GPU execution time meets or exceeds this bound.
+    pub(crate) gpu_exec_warn: Option<Duration>,
+    /// Emit a rate-limited stall warning when an active inter-step GPU gap meets or exceeds this
+    /// bound.
+    pub(crate) gpu_gap_warn: Option<Duration>,
+    /// Optional upper bound below which a non-progress (prefill) inter-step gap is classified as
+    /// an active GPU bubble rather than idle time between arrivals. When `None`, only progress
+    /// steps emit inter-step gap observations.
+    pub(crate) idle_inter_step_gap: Option<Duration>,
+}
 
 /// One metric's buckets, by start (nanoseconds since the UNIX epoch).
 #[derive(Clone)]
@@ -85,6 +102,7 @@ pub(crate) struct Store {
     request_written: SampleQueue,
     spans_dropped: Arc<Dropped>,
     values_dropped: Dropped,
+    thresholds: GpuStepThresholds,
     last_gpu_warn_ns: AtomicU64,
     suppressed_gpu_warns: AtomicU64,
 }
@@ -96,13 +114,18 @@ impl Default for Store {
 }
 
 impl Store {
-    /// Creates an isolated stats store with empty series, bounded sample queues, and zeroed drop
-    /// counters.
+    /// Creates an isolated stats store with empty series, bounded sample queues, zeroed drop
+    /// counters, and default [`GpuStepThresholds`] (no undocumented stall-warning thresholds).
     pub(crate) fn new() -> Self {
+        Self::with_thresholds(GpuStepThresholds::default())
+    }
+
+    /// Creates an isolated stats store configured with explicit [`GpuStepThresholds`].
+    pub(crate) fn with_thresholds(thresholds: GpuStepThresholds) -> Self {
         Self {
             metrics: ArcSwap::from_pointee(HashMap::new()),
             written: SampleQueue::new(WRITTEN),
-            request_written: SampleQueue::new(REQUEST_WRITTEN),
+            request_written: SampleQueue::new(WRITTEN),
             spans_dropped: Arc::new(Dropped::new(
                 "hlse_probe_spans_dropped_total",
                 "the probe thread is behind: probe spans were dropped",
@@ -111,6 +134,7 @@ impl Store {
                 "hlse_metric_values_dropped_total",
                 "no report took the packages' metrics: metric values were dropped",
             ),
+            thresholds,
             last_gpu_warn_ns: AtomicU64::new(0),
             suppressed_gpu_warns: AtomicU64::new(0),
         }
@@ -162,8 +186,8 @@ impl Store {
         self.push_bounded(&self.written, samples);
     }
 
-    /// Buffers request-lane probe `samples` in a dedicated queue bounded by [`REQUEST_WRITTEN`]
-    /// so step-loop traffic cannot starve request observations while reporting stalls still stay
+    /// Buffers request-lane probe `samples` in a dedicated queue bounded by [`WRITTEN`] so
+    /// step-loop traffic cannot starve request observations while reporting stalls still stay
     /// memory-bounded.
     pub(crate) fn write_requests(&self, samples: impl IntoIterator<Item = Sample>) {
         self.push_bounded(&self.request_written, samples);
@@ -189,7 +213,7 @@ impl Store {
 
     /// Records one landed batch's per-step GPU 3-stage timings (`queue_delay`, `gpu_exec`,
     /// `inter_step_gap`) into this store as Prometheus histograms and emits a rate-limited
-    /// warning if any stage breaches its stall threshold.
+    /// warning if any stage breaches an explicitly configured [`GpuStepThresholds`] bound.
     pub(crate) fn record_gpu_step(
         &self,
         queue_delay_s: f64,
@@ -198,45 +222,40 @@ impl Store {
         is_progress: bool,
         batch_id: u64,
     ) {
-        static QUEUE_THRESH: OnceLock<u64> = OnceLock::new();
-        static EXEC_THRESH: OnceLock<u64> = OnceLock::new();
-        static GAP_THRESH: OnceLock<u64> = OnceLock::new();
-
-        let samples = gpu_step_samples(queue_delay_s, gpu_exec_s, inter_step_gap_s, is_progress);
+        let samples = gpu_step_samples(
+            queue_delay_s,
+            gpu_exec_s,
+            inter_step_gap_s,
+            is_progress,
+            self.thresholds.idle_inter_step_gap,
+        );
         if !samples.is_empty() {
             self.write(samples);
         }
 
-        let to_us = |secs: f64| -> u64 {
-            if !secs.is_finite() || secs <= 0.0 {
-                0
-            } else {
-                (secs * 1e6).round() as u64
-            }
+        let to_us = |secs: f64| -> Option<u64> {
+            (secs.is_finite() && secs >= 0.0).then(|| (secs * 1e6).round() as u64)
         };
         let queue_us = to_us(queue_delay_s);
         let exec_us = to_us(gpu_exec_s);
-        let gap_us = inter_step_gap_s
-            .filter(|&gap| is_active_inter_step_gap(gap, is_progress))
-            .map(to_us)
-            .unwrap_or(0);
+        let active_gap_us = inter_step_gap_s
+            .filter(|&gap| {
+                is_active_inter_step_gap(gap, is_progress, self.thresholds.idle_inter_step_gap)
+            })
+            .and_then(to_us);
 
-        let q_thresh = *QUEUE_THRESH
-            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_QUEUE_US", DEFAULT_GPU_QUEUE_WARN_US));
-        let e_thresh = *EXEC_THRESH
-            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_EXEC_US", DEFAULT_GPU_EXEC_WARN_US));
-        let g_thresh = *GAP_THRESH
-            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_GAP_US", DEFAULT_GPU_GAP_WARN_US));
-
-        let worst = if gap_us >= g_thresh {
-            Some(("gpu_inter_step_gap", gap_us))
-        } else if queue_us >= q_thresh {
-            Some(("gpu_queue_delay", queue_us))
-        } else if exec_us >= e_thresh {
-            Some(("gpu_exec", exec_us))
-        } else {
-            None
+        let exceeds = |observed: Option<u64>, limit: Option<Duration>| -> Option<u64> {
+            let observed = observed?;
+            let limit_us = u64::try_from(limit?.as_micros()).unwrap_or(u64::MAX);
+            (observed >= limit_us).then_some(observed)
         };
+
+        let worst = exceeds(active_gap_us, self.thresholds.gpu_gap_warn)
+            .map(|us| ("gpu_inter_step_gap", us))
+            .or_else(|| {
+                exceeds(queue_us, self.thresholds.gpu_queue_warn).map(|us| ("gpu_queue_delay", us))
+            })
+            .or_else(|| exceeds(exec_us, self.thresholds.gpu_exec_warn).map(|us| ("gpu_exec", us)));
         if let Some((stage, wall_us)) = worst
             && let Some(suppressed) = service::allow_slow_warn(
                 &self.last_gpu_warn_ns,
@@ -250,9 +269,9 @@ impl Store {
                 op = stage,
                 batch = batch_id,
                 progress = is_progress,
-                queue_delay_us = queue_us,
-                gpu_exec_us = exec_us,
-                inter_step_gap_us = gap_us,
+                queue_delay_us = queue_us.unwrap_or(0),
+                gpu_exec_us = exec_us.unwrap_or(0),
+                inter_step_gap_us = active_gap_us.unwrap_or(0),
                 suppressed,
                 "slow GPU step stage"
             );
@@ -348,26 +367,16 @@ fn monotonic_now_ns() -> u64 {
     elapsed.saturating_add(1)
 }
 
-/// Default thresholds (`us`) for GPU 3-stage slow-step warnings (`HLSE_STALL_GPU_*_US`).
-const DEFAULT_GPU_QUEUE_WARN_US: u64 = 50_000;
-const DEFAULT_GPU_EXEC_WARN_US: u64 = 500_000;
-const DEFAULT_GPU_GAP_WARN_US: u64 = 20_000;
-
-/// Non-progress (prefill) inter-step gaps at or above `5 s` reflect idle time between arrivals
-/// rather than an active GPU bubble.
-const IDLE_INTER_STEP_GAP_S: f64 = 5.0;
-
-fn gpu_threshold_us(var: &str, default: u64) -> u64 {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
 /// Returns whether `gap_s` represents an active serving inter-step GPU gap rather than server idle.
 #[inline]
-fn is_active_inter_step_gap(gap_s: f64, is_progress: bool) -> bool {
-    gap_s.is_finite() && gap_s >= 0.0 && (is_progress || gap_s < IDLE_INTER_STEP_GAP_S)
+fn is_active_inter_step_gap(gap_s: f64, is_progress: bool, idle_cutoff: Option<Duration>) -> bool {
+    if !gap_s.is_finite() || gap_s < 0.0 {
+        return false;
+    }
+    if is_progress {
+        return true;
+    }
+    idle_cutoff.is_some_and(|limit| gap_s < limit.as_secs_f64())
 }
 
 fn gpu_step_samples(
@@ -375,6 +384,7 @@ fn gpu_step_samples(
     gpu_exec_s: f64,
     inter_step_gap_s: Option<f64>,
     is_progress: bool,
+    idle_cutoff: Option<Duration>,
 ) -> Vec<Sample> {
     let mut samples = Vec::with_capacity(3);
     if queue_delay_s.is_finite() && queue_delay_s >= 0.0 {
@@ -393,7 +403,8 @@ fn gpu_step_samples(
             value: gpu_exec_s,
         });
     }
-    if let Some(gap_s) = inter_step_gap_s.filter(|&gap| is_active_inter_step_gap(gap, is_progress))
+    if let Some(gap_s) =
+        inter_step_gap_s.filter(|&gap| is_active_inter_step_gap(gap, is_progress, idle_cutoff))
     {
         samples.push(Sample {
             kind: registry::Kind::Histogram,
@@ -588,16 +599,24 @@ mod tests {
     }
 
     #[test]
-    fn gpu_step_samples_filter_idle_prefill_gaps_and_keep_decode_bubbles() {
-        let prefill = gpu_step_samples(0.001, 0.008, Some(12.0), false);
-        assert_eq!(prefill.len(), 2);
+    fn gpu_step_samples_respect_explicit_profiling_config_and_keep_decode_bubbles() {
+        // Without an explicit idle-gap cutoff, non-progress steps do not guess idle vs bubble,
+        // while progress steps always record their inter-step gap.
+        let prefill_default = gpu_step_samples(0.001, 0.008, Some(0.02), false, None);
+        assert_eq!(prefill_default.len(), 2);
         assert!(
-            !prefill
+            !prefill_default
                 .iter()
                 .any(|s| s.name == "hlse_step_gpu_inter_step_gap_seconds")
         );
 
-        let decode = gpu_step_samples(0.002, 0.010, Some(0.035), true);
+        let cutoff = Some(Duration::from_secs(2));
+        let prefill_idle = gpu_step_samples(0.001, 0.008, Some(3.0), false, cutoff);
+        assert_eq!(prefill_idle.len(), 2);
+        let prefill_active = gpu_step_samples(0.001, 0.008, Some(0.5), false, cutoff);
+        assert_eq!(prefill_active.len(), 3);
+
+        let decode = gpu_step_samples(0.002, 0.010, Some(0.035), true, None);
         assert_eq!(decode.len(), 3);
         let names: Vec<&str> = decode.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
@@ -608,6 +627,20 @@ mod tests {
                 "hlse_step_gpu_inter_step_gap_seconds",
             ]
         );
+
+        // Explicit thresholds in `GpuStepThresholds` drive slow-step warning tracking without env vars.
+        let silent = Store::new();
+        silent.record_gpu_step(1.0, 2.0, Some(0.5), true, 1);
+        assert_eq!(silent.last_gpu_warn_ns.load(Ordering::Acquire), 0);
+
+        let alerting = Store::with_thresholds(GpuStepThresholds {
+            gpu_queue_warn: Some(Duration::from_millis(10)),
+            gpu_exec_warn: Some(Duration::from_millis(50)),
+            gpu_gap_warn: Some(Duration::from_millis(5)),
+            idle_inter_step_gap: Some(Duration::from_secs(1)),
+        });
+        alerting.record_gpu_step(0.020, 0.001, None, true, 2);
+        assert!(alerting.last_gpu_warn_ns.load(Ordering::Acquire) > 0);
     }
 
     #[test]
@@ -634,14 +667,14 @@ mod tests {
         assert_eq!(taken_b[0].name, "req_metric");
 
         // Request-lane queue is bounded rather than growing unboundedly if reporting stalls.
-        store_a.write_requests((0..REQUEST_WRITTEN + 5).map(|i| sample("req_overflow", i as f64)));
+        store_a.write_requests((0..WRITTEN + 5).map(|i| sample("req_overflow", i as f64)));
         let drained = store_a.take();
         let req_count = drained.iter().filter(|s| s.name == "req_overflow").count();
         let drop_sample = drained
             .iter()
             .find(|s| s.name == "hlse_metric_values_dropped_total")
             .expect("request overflow must be counted in values_dropped");
-        assert_eq!(req_count, REQUEST_WRITTEN);
+        assert_eq!(req_count, WRITTEN);
         assert_eq!(drop_sample.value, 5.0);
     }
 

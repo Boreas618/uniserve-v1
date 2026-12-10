@@ -44,16 +44,10 @@ use service::{lock, wait};
 
 use crate::stats::{Dropped, Store};
 
-/// The most step spans waiting for the probe thread: a probe slower than the calls it observes
-/// drops the step spans beyond, counted in the owning [`Store`], and never slows the loop.
+/// Default bounded capacity of each probe span lane (step and request lanes): a probe slower than
+/// the calls it observes drops spans beyond capacity, counted in the owning [`Store`], and never
+/// slows the loop or grows memory unboundedly.
 const QUEUE: usize = 1 << 16;
-
-/// Bounded capacity of the request lane so a stalled probe thread cannot grow memory unboundedly.
-const REQUEST_QUEUE: usize = 1 << 16;
-
-/// Maximum time an HTTP response waits for `close_sync` before returning empty samples rather
-/// than hanging the request indefinitely.
-const CLOSE_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Maximum cached `(builtins, package) -> device probe points` entries.
 const MAX_DEVICE_CACHE: usize = 64;
@@ -118,6 +112,7 @@ pub(crate) struct Probing {
     device_cache: Mutex<DevicePointsCache>,
     store: Arc<Store>,
     egress: Arc<dyn registry::Egress>,
+    close_sync_timeout: Duration,
     loader_thread: Option<JoinHandle<()>>,
     probes_thread: Option<JoinHandle<()>>,
 }
@@ -189,6 +184,9 @@ impl Probing {
             device_cache: Mutex::new(DevicePointsCache::default()),
             store,
             egress,
+            // Derive the default synchronous probe wait directly from the registry's schedule
+            // call deadline rather than an unrelated local magic duration.
+            close_sync_timeout: Duration::from_millis(Budget::SCHEDULE.deadline_ms),
             loader_thread,
             probes_thread,
         };
@@ -223,11 +221,18 @@ impl Probing {
         }
     }
 
-    /// Closes `closed` (a request span) on this runtime's probe thread and waits for its samples.
+    /// Closes `closed` (a request span) on this runtime's probe thread and waits up to the
+    /// runtime's configured sync timeout for its samples.
     pub(crate) fn close_sync(&self, closed: Closed) -> Vec<Sample> {
+        self.close_sync_within(closed, self.close_sync_timeout)
+    }
+
+    /// Closes `closed` (a request span) on this runtime's probe thread and waits at most `timeout`
+    /// for its samples.
+    pub(crate) fn close_sync_within(&self, closed: Closed, timeout: Duration) -> Vec<Sample> {
         self.lanes
             .as_ref()
-            .map_or_else(Vec::new, |lanes| lanes.close_sync(closed))
+            .map_or_else(Vec::new, |lanes| lanes.close_sync(closed, timeout))
     }
 
     /// Returns the device functions that `builtins` and `package` attach probes to, caching results
@@ -327,7 +332,7 @@ impl Lanes {
     /// The lanes, a step lane of `capacity` spans, and the receiving sides the probe thread
     /// reads ([`run`]); the spans dropped are counted in `dropped`.
     fn new(capacity: usize, dropped: Arc<Dropped>) -> (Self, Received) {
-        let (requests, requests_received) = crossbeam_channel::bounded(REQUEST_QUEUE);
+        let (requests, requests_received) = crossbeam_channel::bounded(QUEUE);
         let (steps, steps_received) = crossbeam_channel::bounded(capacity);
         let lanes = Self {
             requests,
@@ -363,9 +368,9 @@ impl Lanes {
         }
     }
 
-    /// Closes a request's span on the thread and waits up to [`CLOSE_SYNC_TIMEOUT`] for the
-    /// samples it produced.
-    fn close_sync(&self, closed: Closed) -> Vec<Sample> {
+    /// Closes a request's span on the thread and waits up to `timeout` for the samples it
+    /// produced.
+    fn close_sync(&self, closed: Closed, timeout: Duration) -> Vec<Sample> {
         let (reply, replied) = std::sync::mpsc::sync_channel(1);
         if self
             .requests
@@ -375,11 +380,11 @@ impl Lanes {
             self.dropped.add(1);
             return Vec::new();
         }
-        match replied.recv_timeout(CLOSE_SYNC_TIMEOUT) {
+        match replied.recv_timeout(timeout) {
             Ok(samples) => samples,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 tracing::warn!(
-                    timeout_ms = CLOSE_SYNC_TIMEOUT.as_millis() as u64,
+                    timeout_ms = timeout.as_millis() as u64,
                     "timed out waiting for probe close_sync"
                 );
                 Vec::new()
@@ -813,5 +818,22 @@ mod tests {
             "{samples_a:?}"
         );
         assert!(store_b.take().is_empty());
+    }
+
+    #[test]
+    fn close_sync_honors_caller_timeout() {
+        let dropped = Arc::new(Dropped::new("dropped_total", "spans were dropped"));
+        let (lanes, _received) = Lanes::new(2, dropped);
+        let timeout = Duration::from_millis(20);
+        let started = std::time::Instant::now();
+        let samples = lanes.close_sync(respond(10_000_000, Vec::new(), 1, 0), timeout);
+        let elapsed = started.elapsed();
+
+        assert!(samples.is_empty());
+        assert!(elapsed >= timeout, "returned too early: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(Budget::SCHEDULE.deadline_ms),
+            "exceeded caller timeout toward default budget: {elapsed:?}"
+        );
     }
 }
