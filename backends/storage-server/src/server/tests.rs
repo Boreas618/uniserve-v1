@@ -663,16 +663,17 @@ fn retained_weights_cache_serves_repeated_queries_and_invalidates_on_ledger_muta
 }
 
 #[test]
-fn bounded_notice_draining_caps_heavy_plans_per_turn_while_draining_lightweight_immediately() {
+fn bounded_notice_draining_dispatches_one_heavy_plan_per_turn_while_draining_lightweight_immediately()
+ {
     use super::sessions::Pending;
 
     let dir = tempfile::tempdir().unwrap();
     let (listener, _lock) = bound(&dir.path().join("storage.sock"));
     let mut server = server_on(listener);
 
-    // Enqueue 10 heavy copy-plan notices in `pending_plan_notices`; each `take_notices()` turn
-    // must process at most 4 heavy notices and leave the rest queued without dropping any.
-    for i in 0..10u64 {
+    // Enqueue 3 heavy copy-plan notices in `pending_plan_notices`; each `take_notices()` turn
+    // must dispatch exactly 1 heavy notice and leave the rest queued without dropping any.
+    for i in 0..3u64 {
         let notice = Pending::test_heavy_plan(i);
         assert!(notice.is_heavy_plan());
         server.pending_plan_notices.push_back(notice);
@@ -681,9 +682,95 @@ fn bounded_notice_draining_caps_heavy_plans_per_turn_while_draining_lightweight_
     assert!(!cancel.is_heavy_plan());
 
     server.take_notices();
-    assert_eq!(server.pending_plan_notices.len(), 6);
-    server.take_notices();
     assert_eq!(server.pending_plan_notices.len(), 2);
     server.take_notices();
+    assert_eq!(server.pending_plan_notices.len(), 1);
+    server.take_notices();
     assert_eq!(server.pending_plan_notices.len(), 0);
+}
+
+#[test]
+fn control_wait_transfer_ready_wakes_on_measured_and_on_stop_without_polling() {
+    use ::storage::protocol::{ContextBytes, Request};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("storage.sock");
+    let (listener, lock) = bound(&socket);
+    let mut server = server_on(listener);
+    let transfer_stream = transfer_server(&mut server);
+    let control = Arc::new(Control::new().unwrap());
+    let handle = running(server, Arc::clone(&control), lock);
+
+    // Before any Transfer Server reports, `wait_transfer_ready` respects its timeout and returns
+    // `false`.
+    assert!(!control.is_transfer_ready());
+    assert!(!control.wait_transfer_ready(Duration::from_millis(20)));
+
+    // Waiter blocks on `Control::wait_transfer_ready`; a Transfer Server reporting non-empty
+    // `contexts` via `Request::Measured` wakes it immediately without polling.
+    let waiter_control = Arc::clone(&control);
+    let waiter = std::thread::spawn(move || {
+        let started = Instant::now();
+        let ready = waiter_control.wait_transfer_ready(Duration::from_secs(5));
+        (ready, started.elapsed())
+    });
+
+    let mut transfer = hello(transfer_stream);
+    let (resp, _) = transfer
+        .call(
+            &Request::Measured {
+                links: Vec::new(),
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: vec![ContextBytes {
+                    gpu: [0x5A; 16],
+                    bytes: 512 << 20,
+                }],
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(resp, ::storage::protocol::Response::Noted));
+
+    let (ready, elapsed) = waiter.join().unwrap();
+    assert!(ready, "wait_transfer_ready must wake once Measured lands");
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "event-driven wake took unexpectedly long: {elapsed:?}"
+    );
+    assert!(control.is_transfer_ready());
+
+    drop(transfer);
+    control.stop();
+    let _ = handle.join().unwrap();
+
+    // A stopped server wakes `wait_transfer_ready` immediately with `false` on a fresh server.
+    let dir2 = tempfile::tempdir().unwrap();
+    let socket2 = dir2.path().join("storage2.sock");
+    let (listener2, lock2) = bound(&socket2);
+    let server2 = server_on(listener2);
+    let control2 = Arc::new(Control::new().unwrap());
+    let handle2 = running(server2, Arc::clone(&control2), lock2);
+
+    let waiter_control2 = Arc::clone(&control2);
+    let waiter2 = std::thread::spawn(move || {
+        let started = Instant::now();
+        let ready = waiter_control2.wait_transfer_ready(Duration::from_secs(5));
+        (ready, started.elapsed())
+    });
+    control2.stop();
+    let (ready2, elapsed2) = waiter2.join().unwrap();
+    assert!(
+        !ready2,
+        "stopped server without Transfer Server must return false"
+    );
+    assert!(
+        elapsed2 < Duration::from_secs(1),
+        "stop wake took unexpectedly long: {elapsed2:?}"
+    );
+    let _ = handle2.join().unwrap();
 }

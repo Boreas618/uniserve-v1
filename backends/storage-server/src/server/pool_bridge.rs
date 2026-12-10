@@ -288,22 +288,17 @@ impl Server {
         self.release_host_parts(released);
     }
 
-    /// Releases the parts of a retired host region, each `(storage, pool)`: the server closes its
-    /// storage, the Transfer Server unmaps it once no task copies it, and the connector unmaps its
-    /// pool of pages once it runs no task on it. The memory returns to the host once the
-    /// engines that mapped a part have let go of it too.
+    /// Releases the parts of a retired host region, each `(storage, pool)`: the server hands
+    /// every retired host `memfd` descriptor to the background closer thread so kernel
+    /// `shmem_evict_inode` reclamation never stalls `Server::turn`, the Transfer Server unmaps it
+    /// once no task copies it, and the connector unmaps its pool of pages once it runs no task on
+    /// it. The memory returns to the host once the engines that mapped a part have let go of it
+    /// too.
     pub(super) fn release_host_parts(&mut self, parts: Vec<(StorageId, u64)>) {
-        // Closing the final fd of a multi-gigabyte `memfd` runs kernel `shmem_evict_inode` page
-        // reclamation synchronously (~100+ ms for 4x5 GiB parts). Hand large host descriptors to a
-        // dedicated closer thread off `Server::turn` while keeping small descriptors synchronous.
-        const ASYNC_CLOSE_MIN_BYTES: u64 = 64 << 20;
-
         for (storage, pool) in parts {
             if let Some(backing) = self.store.storages.remove(&storage) {
                 self.store.note_change();
-                if backing.record.bytes >= ASYNC_CLOSE_MIN_BYTES {
-                    self.close_host_fd_async(backing.descriptor);
-                }
+                self.close_host_fd_async(backing.descriptor);
             }
             self.allocation_released(Allocation::Storage { storage });
             // Host memory: nothing waits for the Transfer Server's unmap of it.
@@ -314,28 +309,18 @@ impl Server {
         }
     }
 
-    /// Sends a large retired host `memfd` descriptor to the server's background closer thread,
-    /// falling back to synchronous drop if the thread cannot be spawned.
+    /// Sends a retired host `memfd` descriptor to the server's background closer thread, falling
+    /// back to synchronous drop if the thread cannot be spawned.
     fn close_host_fd_async(&mut self, descriptor: std::os::fd::OwnedFd) {
-        let descriptor = match &self.host_fd_closer {
-            Some(tx) => match tx.send(descriptor) {
+        let descriptor = match &mut self.host_fd_closer {
+            Some(closer) => match closer.send(descriptor) {
                 Ok(()) => return,
-                Err(error) => error.0,
+                Err(descriptor) => descriptor,
             },
             None => descriptor,
         };
-        let (tx, rx) = std::sync::mpsc::channel::<std::os::fd::OwnedFd>();
-        if std::thread::Builder::new()
-            .name("hlse-host-fd-close".into())
-            .spawn(move || {
-                while let Ok(fd) = rx.recv() {
-                    drop(fd);
-                }
-            })
-            .is_ok()
-        {
-            let _ = tx.send(descriptor);
-            self.host_fd_closer = Some(tx);
+        if let Some(closer) = super::HostFdCloser::spawn(descriptor) {
+            self.host_fd_closer = Some(closer);
         }
     }
 
@@ -436,12 +421,10 @@ impl Server {
     ///
     /// Lightweight notices (`StopTask`, `TaskEnded`, `PartsLost`, `PagesMoved`, `Returned`,
     /// `PeerWeights`, `RegionCapLifted`, `Release`, etc.) drain immediately in full, whereas heavy
-    /// copy-manifest planning notices (`StartImport`, `StartTask`, `Borrowed`) are bounded to
-    /// [`MAX_PLAN_NOTICES_PER_TURN`] per turn and continued on the next zero-wait poll so a
-    /// 64-request switchover burst never monopolizes `Server::turn`.
+    /// copy-manifest planning notices (`StartImport`, `StartTask`, `Borrowed`) dispatch one per
+    /// `Server::turn` (matching low-priority request fairness) and continue on the next zero-wait
+    /// poll so switchover bursts never monopolize the event loop.
     pub(super) fn take_notices(&mut self) {
-        const MAX_PLAN_NOTICES_PER_TURN: usize = 4;
-
         let incoming = self.sessions.take_notices();
         let mut immediate = Vec::new();
         for notice in incoming {
@@ -454,10 +437,7 @@ impl Server {
         for notice in immediate {
             self.dispatch_notice(notice);
         }
-        for _ in 0..MAX_PLAN_NOTICES_PER_TURN {
-            let Some(notice) = self.pending_plan_notices.pop_front() else {
-                break;
-            };
+        if let Some(notice) = self.pending_plan_notices.pop_front() {
             self.dispatch_notice(notice);
         }
     }

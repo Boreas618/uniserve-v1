@@ -27,7 +27,7 @@ use ::storage::runtime::{
 };
 use ::storage::{
     Claim, Claimant, Client, Interest, Key, Location, Mode, QueueDescriptors, QueuePair, Role,
-    Segment, Sharing,
+    Segment, Sharing, queue::Lane,
 };
 
 use crate::server::PutWhole as _;
@@ -234,15 +234,20 @@ impl Scheduler {
         self.contexts = classes;
     }
 
-    /// Submits `request` under the next number.
+    /// Submits `request` under the next number on its priority lane (`Lane::Cold` for
+    /// maintenance requests, `Lane::Hot` for online requests).
     pub(crate) fn submit(&mut self, request: Request) -> RequestId {
+        let lane = match request {
+            Request::List | Request::Evict { .. } | Request::SetTarget { .. } => Lane::Cold,
+            _ => Lane::Hot,
+        };
         self.number += 1;
         let id = RequestId(self.number);
         let mut record = Vec::new();
         request.encode(id, &mut record);
         assert!(
-            self.pair.submit(&record).unwrap(),
-            "the submission queue is full"
+            self.pair.submit_on(lane, &record).unwrap(),
+            "the {lane:?} submission queue is full"
         );
         id
     }
@@ -1160,7 +1165,8 @@ fn an_expired_lend_gives_its_slot_row_again_without_further_requests() {
     assert_eq!(
         prefill.ask(attach(3)),
         Completion::Shortage {
-            owner: Some(OwnerId(3))
+            owner: Some(OwnerId(3)),
+            rollback_pages: Vec::new(),
         }
     );
 
@@ -1365,7 +1371,7 @@ fn an_epoch_that_states_a_held_host_region_at_another_size_resizes_it() {
 
     let mut schedulers = Scheduler::all(&opened, descriptors);
     // The host region's units, of 16 bytes a part.
-    let resize = |units: u64| Request::Resize {
+    let resize = |units: u64| Request::SetTarget {
         arena: u32::from(host),
         bytes: units * 16,
     };
@@ -1534,7 +1540,7 @@ pub(crate) fn grow_into_segments(server: &Running) {
     let units = arena("prefill", 0);
     let mut schedulers = Scheduler::all(&opened, descriptors);
     let prefill = &mut schedulers[0];
-    let resize = |units: u64| Request::Resize {
+    let resize = |units: u64| Request::SetTarget {
         arena: number,
         bytes: units * PART,
     };

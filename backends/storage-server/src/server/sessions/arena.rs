@@ -509,11 +509,11 @@ fn hash_calibration(digest: &mut Digest, calibration: Calibration<'_>) {
     digest.number(calibration.pools.len() as u64);
     for pool in calibration.pools {
         match &pool.pool.kind {
-            PoolKind::Grace { numa_node } => {
+            PoolKind::HostNode { numa_node } => {
                 digest.number(0);
                 digest.number(u64::from(*numa_node));
             }
-            PoolKind::C2c { gpu } => {
+            PoolKind::HostPort { gpu } => {
                 digest.number(1);
                 digest.bytes(gpu);
             }

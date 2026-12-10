@@ -615,16 +615,6 @@ impl Server {
                 }
                 self.sessions.segments(id, (deployment, epoch), region)
             }
-            Request::Tail {
-                region,
-                bound_bytes,
-            } => {
-                if !local {
-                    return Err(invalid("a session's memory is stated on its host"));
-                }
-                self.sessions
-                    .tail(id, (deployment, epoch), region, *bound_bytes)
-            }
             Request::AttachHost(attach) => {
                 if !local {
                     return Err(invalid("a session's host region is attached on its host"));

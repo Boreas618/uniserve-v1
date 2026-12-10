@@ -12,8 +12,8 @@ use platform::{DeviceAttribute, DeviceId, HostRegistration};
 pub(super) struct Gpu {
     pub(super) device: DeviceId,
     pub(super) uuid: [u8; 16],
-    /// Its model as the driver names it, by which a hardware plugin
-    /// recognizes its platform (`storage::hardware::plugin`).
+    /// Its model as the driver names it, used to derive the host platform descriptor
+    /// (`storage::hardware::platform`).
     pub(super) product: String,
     /// The host NUMA node closest to it.
     pub(super) numa_node: Option<u32>,
@@ -100,7 +100,7 @@ impl Gpus {
         self.gpus.iter().find(|gpu| gpu.device == device)
     }
 
-    /// The GPUs as a hardware plugin describes a host by them.
+    /// The visible GPU inventory passed to `storage::hardware`.
     pub(super) fn inventory(&self) -> Vec<::storage::hardware::Gpu> {
         self.gpus
             .iter()
