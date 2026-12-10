@@ -109,6 +109,8 @@ mod ops;
 mod procs;
 mod queries;
 mod reclaim;
+#[cfg(verus_keep_ghost)]
+pub mod refinement;
 mod retention;
 mod sessions;
 #[cfg(verus_keep_ghost)]
