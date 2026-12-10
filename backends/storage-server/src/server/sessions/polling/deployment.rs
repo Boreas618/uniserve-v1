@@ -172,9 +172,10 @@ pub(super) struct Deployment {
     /// Exact block token count declared by each open session's `Open::classes`
     /// (`Context::Appended { positions }`), keyed by `(session, class)`.
     session_class_tokens: BTreeMap<(ClientId, u8), u16>,
-    /// Exact block token count for each host region name, derived from the attaching class's
-    /// `Context::Appended { positions }` and passed to [`BufferPool::done`] on remote prefetch.
-    host_region_tokens: BTreeMap<String, u16>,
+    /// Exact per-task block token count captured when `Request::Prefetch { class, .. }` enters the
+    /// pool, consumed when [`Self::start`] emits `Notice::StartTask` and cleaned on early
+    /// completion, task end/loss, or session close.
+    task_tokens: BTreeMap<(QueueId, RequestId), u16>,
 }
 
 /// The granter of each entry of a pool's tables, by the region it was granted through and the
@@ -286,6 +287,32 @@ impl Ledger {
     }
 }
 
+/// Live per-request wire translation entry for one request admitted into [`BufferPool`].
+#[derive(Clone, Copy, Debug)]
+struct InFlight {
+    /// Lane on which the engine submitted this request; every completion for this request returns
+    /// on the same lane so single-lane and dual-lane callers observe symmetric lane routing.
+    lane: Lane,
+    /// Original wire `RequestId` submitted by the engine.
+    engine_id: RequestId,
+    /// Remaining completions expected for this `pool_id` (`items.len()` for non-empty
+    /// `Request::Grow`, `1` for every other request).
+    remaining: usize,
+    /// Wire copy `RequestId` being finalized by `Request::Finish`; removed from
+    /// [`Queue::active_copies`] only once the finish completes without refusal.
+    finish_copy: Option<u64>,
+}
+
+/// Serialized [`InFlight`] record persisted in [`QueueState`] across two-process handovers.
+#[derive(Serialize, Deserialize)]
+struct InFlightState {
+    pool_id: u64,
+    lane: u8,
+    engine_id: u64,
+    remaining: u32,
+    finish_copy: Option<u64>,
+}
+
 /// The buffer pool's end of one scheduler's v4 dual-lane queue pair.
 struct Queue {
     pair: QueuePair,
@@ -311,11 +338,13 @@ struct Queue {
     /// Next strictly monotonic internal `RequestId` fed into [`BufferPool`] for this queue pair so
     /// hot-over-cold reordering never triggers false R1 refusals inside `BufferPool::numbered`.
     next_pool_id: u64,
-    /// Active requests translated from wire `(lane, engine_id)` to internal `pool_id`, removed
-    /// once their completion leaves [`Carry::carry`].
-    in_flight: BTreeMap<u64, (Lane, RequestId)>,
+    /// Active requests translated from wire `(lane, engine_id)` to internal `pool_id`, decremented
+    /// per completion and removed once all expected completions (or a refusal) leave
+    /// [`Carry::carry`].
+    in_flight: BTreeMap<u64, InFlight>,
     /// Live `Completion::Copy` wire-id -> pool-id mapping so a subsequent `Request::Finish { copy }`
-    /// translates back to the internal `pool_id` that [`BufferPool`] tracks.
+    /// translates back to the internal `pool_id` that [`BufferPool`] tracks. Retained across
+    /// refused `Finish` attempts so retries succeed, and removed once `Finish` settles.
     active_copies: BTreeMap<u64, u64>,
 }
 
@@ -388,7 +417,7 @@ pub(super) struct QueueState {
     #[serde(default = "default_next_pool_id")]
     next_pool_id: u64,
     #[serde(default)]
-    in_flight: Vec<(u64, u8, u64)>,
+    in_flight: Vec<InFlightState>,
     #[serde(default)]
     active_copies: Vec<(u64, u64)>,
 }
@@ -416,7 +445,7 @@ pub(in crate::server) struct Boundary {
     #[serde(default)]
     session_class_tokens: Vec<((ClientId, u8), u16)>,
     #[serde(default)]
-    host_region_tokens: Vec<(String, u16)>,
+    task_tokens: Vec<((QueueId, RequestId), u16)>,
 }
 
 /// What sees one pool's inputs at the thread's entry into the pool: the pool's log while an exec
@@ -557,7 +586,7 @@ impl Deployment {
             maintenance_slice,
             cold_cursor: 0,
             session_class_tokens: BTreeMap::new(),
-            host_region_tokens: BTreeMap::new(),
+            task_tokens: BTreeMap::new(),
         }
     }
 
@@ -578,6 +607,7 @@ impl Deployment {
                 queues: &mut self.queues,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
+                task_tokens: &mut self.task_tokens,
                 produced: &mut produced,
             };
             let _ = to.carry(output);
@@ -588,6 +618,7 @@ impl Deployment {
                 queues: &mut self.queues,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
+                task_tokens: &mut self.task_tokens,
                 produced: &mut produced,
             };
             match to.carry(output) {
@@ -631,8 +662,7 @@ impl Deployment {
         let order: Vec<QueueId> = self.queues.keys().copied().collect();
         let maint_seen: Vec<Signals> = order.iter().map(|id| self.queues[id].seen).collect();
         let maintenance_slice = self.maintenance_slice;
-        let hot_deadline =
-            (!maintenance_slice.is_zero()).then(|| Instant::now() + maintenance_slice);
+        let hot_deadline = Instant::now() + maintenance_slice;
         let cold_cursor = if order.is_empty() {
             0
         } else {
@@ -645,8 +675,10 @@ impl Deployment {
                 queues: &mut self.queues,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
+                task_tokens: &mut self.task_tokens,
                 produced: &mut produced,
             },
+            session_class_tokens: &self.session_class_tokens,
             watch: &mut self.watch,
             now,
             phase: Phase::Registers { queue: 0, group: 0 },
@@ -674,6 +706,17 @@ impl Deployment {
         // When `watch` is active, run synchronously so recorded completions match `log::replay` /
         // `replay::replay` order exactly.
         while let Some(input) = turn.wait() {
+            // An empty `Request::Grow` either refuses synchronously (`Cause::Group`/`Cause::Class`)
+            // or succeeds synchronously with zero completions; remove any remaining `in_flight`
+            // entry right after this step drains so it never leaks.
+            let empty_grow = match &input {
+                PoolInput::Request {
+                    queue,
+                    id,
+                    request: Request::Grow { items, .. },
+                } if items.is_empty() => Some((*queue, *id)),
+                _ => None,
+            };
             match input {
                 PoolInput::Request { queue, id, request } if !turn.watch.watching() => {
                     self.pool.take_budgeted(queue, id, request, 0);
@@ -682,6 +725,11 @@ impl Deployment {
             }
             while let Some(output) = self.pool.next() {
                 turn.perform(output);
+            }
+            if let Some((queue, id)) = empty_grow
+                && let Some(served) = turn.to.queues.get_mut(&queue)
+            {
+                served.in_flight.remove(&id.0);
             }
         }
         turn.account();
@@ -759,6 +807,7 @@ impl Deployment {
     /// copies, by the names of regions and memories. None for a task whose session closed before
     /// it started, which ended with it.
     fn start(&mut self, deployment: &str, task: (QueueId, RequestId)) -> Option<Notice> {
+        let tokens = self.task_tokens.remove(&task).unwrap_or(0);
         let pool = &self.pool;
         let epoch = pool.epoch(task.0.0)?;
         if let Some(work) = pool.import_work(task) {
@@ -794,22 +843,13 @@ impl Deployment {
         let copies: Vec<Copy> = pool
             .work(task)
             .into_iter()
-            .map(|(key, reads, writes, from, to)| {
-                let reads = named(reads);
-                let writes = named(writes);
-                let tokens = writes
-                    .first()
-                    .or_else(|| reads.first())
-                    .and_then(|(region, _, _)| self.host_region_tokens.get(region).copied())
-                    .unwrap_or(0);
-                Copy {
-                    key,
-                    tokens,
-                    reads,
-                    writes,
-                    from: memories(from),
-                    to: memories(Validity::In(to)),
-                }
+            .map(|(key, reads, writes, from, to)| Copy {
+                key,
+                tokens,
+                reads: named(reads),
+                writes: named(writes),
+                from: memories(from),
+                to: memories(Validity::In(to)),
             })
             .collect();
         Some(Notice::StartTask {
@@ -828,6 +868,7 @@ struct Carry<'a> {
     queues: &'a mut BTreeMap<QueueId, Queue>,
     outstanding: &'a mut Outstanding,
     refused: &'a mut u64,
+    task_tokens: &'a mut BTreeMap<(QueueId, RequestId), u16>,
     produced: &'a mut Vec<(QueueId, RequestId, Completion)>,
 }
 
@@ -873,34 +914,35 @@ impl Carry<'_> {
                 Err(output) => return Some(*output),
             },
         };
-        // A request's completion ends its stay in the pool; number 0 responds to no request.
-        if id.0 != 0 {
-            service::span::end(
-                service::span::Stage::Held,
-                service::span::pool_id(queue.0, id.0),
-            );
-        }
+        let mut request_finished = id.0 != 0;
         if let Some(served) = self.queues.get_mut(&queue) {
             let (out_lane, wire_id) = if id.0 == 0 {
                 (Lane::Hot, id)
-            } else if matches!(completion, Completion::Copy { .. }) {
-                // `Completion::Copy` is an intermediate completion; keep `in_flight[id]` until the
-                // terminal `Loaded` / `Stored` / `Failed` completion arrives after `Request::Finish`.
-                if let Some(&(orig_lane, engine_id)) = served.in_flight.get(&id.0) {
-                    served.active_copies.insert(engine_id.0, id.0);
-                    let _ = orig_lane;
-                    (Lane::Hot, engine_id)
+            } else if let Some(entry) = served.in_flight.get_mut(&id.0) {
+                let out_lane = entry.lane;
+                let wire_id = entry.engine_id;
+                let terminal =
+                    matches!(completion, Completion::Refused { .. }) || entry.remaining <= 1;
+                if terminal {
+                    if let Some(done) = served.in_flight.remove(&id.0) {
+                        if matches!(completion, Completion::Copy { .. }) {
+                            // `Completion::Copy` is the sole completion emitted for the copy
+                            // request's `pool_id`; remember `engine_copy_id -> pool_copy_id` so
+                            // `Request::Finish` translates it back cleanly.
+                            served.active_copies.insert(done.engine_id.0, id.0);
+                        } else if let Some(engine_copy_id) = done.finish_copy
+                            && !matches!(completion, Completion::Refused { .. })
+                        {
+                            // `Request::Finish` settled without refusal: retire the active copy
+                            // mapping now that `BufferPool::finished` consumed the copy.
+                            served.active_copies.remove(&engine_copy_id);
+                        }
+                    }
                 } else {
-                    (Lane::Hot, id)
+                    entry.remaining -= 1;
+                    request_finished = false;
                 }
-            } else if let Some((orig_lane, engine_id)) = served.in_flight.remove(&id.0) {
-                served.active_copies.remove(&engine_id.0);
-                let lane = if matches!(completion, Completion::Refused { .. }) {
-                    orig_lane
-                } else {
-                    completion_lane(&completion)
-                };
-                (lane, engine_id)
+                (out_lane, wire_id)
             } else {
                 (completion_lane(&completion), id)
             };
@@ -938,6 +980,15 @@ impl Carry<'_> {
                 served.push_pending(out_lane, record);
             }
         }
+        // A request's terminal completion ends its stay in the pool; number 0 responds to no
+        // request, and multi-item `Request::Grow` keeps its span open until its last item settles.
+        if request_finished {
+            self.task_tokens.remove(&(queue, id));
+            service::span::end(
+                service::span::Stage::Held,
+                service::span::pool_id(queue.0, id.0),
+            );
+        }
         self.produced.push((queue, id, completion));
         None
     }
@@ -964,6 +1015,7 @@ enum Phase {
 /// gives after each.
 struct Turn<'a> {
     to: Carry<'a>,
+    session_class_tokens: &'a BTreeMap<(ClientId, u8), u16>,
     watch: &'a mut Watch,
     now: u64,
     phase: Phase,
@@ -973,9 +1025,9 @@ struct Turn<'a> {
     /// allowing `any_hot_signal()` to preempt maintenance immediately on any new hot/register
     /// publication without altering `Queue::seen` used for sleep arming.
     maint_seen: Vec<Signals>,
-    /// Optional time ceiling for draining `Lane::Hot` sweeps before yielding to flush notices and
-    /// jobs (`None` when `maintenance_slice` is zero).
-    hot_deadline: Option<Instant>,
+    /// Time ceiling for draining `Lane::Hot` sweeps before yielding to flush notices and jobs; a
+    /// zero `maintenance_slice` bounds hot draining to a single round-robin sweep per turn.
+    hot_deadline: Instant,
     /// Starting round-robin queue index for `Lane::Cold` in this turn.
     cold_cursor: usize,
     /// Next round-robin cursor persisted back to [`Deployment::cold_cursor`] after this turn.
@@ -1221,12 +1273,34 @@ impl Turn<'_> {
                     served.last_engine_id[li] = number.0;
                     let pool_id = RequestId(number.0.max(served.next_pool_id));
                     served.next_pool_id = pool_id.0.saturating_add(1);
-                    served.in_flight.insert(pool_id.0, (lane, number));
+                    let remaining = match &request {
+                        Request::Grow { items, .. } => items.len().max(1),
+                        _ => 1,
+                    };
+                    let mut finish_copy = None;
                     if let Request::Finish { copy, .. } = &mut request
-                        && let Some(pool_copy) = served.active_copies.remove(&copy.0)
+                        && let Some(&pool_copy) = served.active_copies.get(&copy.0)
                     {
+                        finish_copy = Some(copy.0);
                         *copy = RequestId(pool_copy);
                     }
+                    if let Request::Prefetch { class, .. } = &request {
+                        let tokens = self
+                            .session_class_tokens
+                            .get(&(id.0, *class))
+                            .copied()
+                            .unwrap_or(0);
+                        self.to.task_tokens.insert((id, pool_id), tokens);
+                    }
+                    served.in_flight.insert(
+                        pool_id.0,
+                        InFlight {
+                            lane,
+                            engine_id: number,
+                            remaining,
+                            finish_copy,
+                        },
+                    );
                     let mut logged = Vec::new();
                     request.encode(pool_id, &mut logged);
                     let held = service::span::pool_id(id.0, pool_id.0);
@@ -1345,7 +1419,7 @@ impl Turn<'_> {
                 }
                 Phase::HotRequests { queue, any_in_pass } => {
                     let hot_deadline = self.hot_deadline;
-                    let hot_budget_ok = || hot_deadline.is_none_or(|d| Instant::now() < d);
+                    let hot_budget_ok = || Instant::now() < hot_deadline;
                     if let Some(input) = self.request_on(queue, Lane::Hot) {
                         let next = queue + 1;
                         self.phase = if next < self.order.len() {
@@ -1880,11 +1954,6 @@ impl Deployment {
             if let Ok(class_id) = u8::try_from(idx) {
                 self.session_class_tokens.insert((client, class_id), tokens);
             }
-            if let Some((host_idx, _)) = class.host
-                && let Some(region) = open.regions.get(usize::from(host_idx))
-            {
-                self.host_region_tokens.insert(region.name.clone(), tokens);
-            }
         }
         // A region the session names is no longer retiring: the pool reopened it.
         for (region, &(_, units)) in open.regions.iter().zip(&regions) {
@@ -1943,6 +2012,7 @@ impl Deployment {
         self.queues.retain(|queue, _| queue.0 != client);
         self.session_class_tokens
             .retain(|&(session, _), _| session != client);
+        self.task_tokens.retain(|&(queue, _), _| queue.0 != client);
         // The questions the pool asked the session's allocators as it closed are held with the
         // others; the session's then go unanswered and its moves end unfinished, which the
         // trace's close states. Flush any completions produced while settling those unanswered
@@ -1981,6 +2051,7 @@ impl Deployment {
         self.deliver(deployment);
         if retired {
             self.retiring.remove(region);
+            self.host_units.remove(region);
         } else {
             self.retiring.insert(region.to_owned());
         }
@@ -2008,12 +2079,6 @@ impl Deployment {
         self.retiring.remove(&attach.region.name);
         self.host_units
             .insert(attach.region.name.clone(), attached.1);
-        for &(class_id, _) in &attach.bindings {
-            if let Some(&tokens) = self.session_class_tokens.get(&(client, class_id)) {
-                self.host_region_tokens
-                    .insert(attach.region.name.clone(), tokens);
-            }
-        }
         self.deliver(deployment);
         tracing::info!(
             deployment,
@@ -2050,7 +2115,6 @@ impl Deployment {
             if retired {
                 self.retiring.remove(region);
                 self.host_units.remove(region);
-                self.host_region_tokens.remove(region);
             } else {
                 self.retiring.insert(region.to_owned());
             }
@@ -2083,7 +2147,6 @@ impl Deployment {
             .map(|region| {
                 self.retiring.remove(&region);
                 self.host_units.remove(&region);
-                self.host_region_tokens.remove(&region);
                 Notice::HostRegionRetired {
                     deployment: deployment.to_owned(),
                     region,
@@ -2127,12 +2190,14 @@ impl Deployment {
 
     /// Marks a task ended ([`BufferPool::ended`]).
     pub(super) fn ended(&mut self, deployment: &str, task: (QueueId, RequestId), ok: bool) {
+        self.task_tokens.remove(&task);
         self.pool.ended(task, ok);
         self.watch.acted(deployment, || Input::Ended(task, ok));
     }
 
     /// Marks a task's executor lost ([`BufferPool::lost`]).
     pub(super) fn lost(&mut self, deployment: &str, task: (QueueId, RequestId)) {
+        self.task_tokens.remove(&task);
         self.pool.lost(task);
         self.watch.acted(deployment, || Input::Lost(task));
     }
@@ -2263,7 +2328,13 @@ impl Deployment {
                 in_flight: served
                     .in_flight
                     .iter()
-                    .map(|(&pool_id, &(lane, engine_id))| (pool_id, lane_code(lane), engine_id.0))
+                    .map(|(&pool_id, entry)| InFlightState {
+                        pool_id,
+                        lane: lane_code(entry.lane),
+                        engine_id: entry.engine_id.0,
+                        remaining: u32::try_from(entry.remaining).unwrap_or(u32::MAX),
+                        finish_copy: entry.finish_copy,
+                    })
                     .collect(),
                 active_copies: served
                     .active_copies
@@ -2288,10 +2359,10 @@ impl Deployment {
                 .iter()
                 .map(|(&key, &tokens)| (key, tokens))
                 .collect(),
-            host_region_tokens: self
-                .host_region_tokens
+            task_tokens: self
+                .task_tokens
                 .iter()
-                .map(|(region, &tokens)| (region.clone(), tokens))
+                .map(|(&key, &tokens)| (key, tokens))
                 .collect(),
         })
     }
@@ -2339,7 +2410,7 @@ impl Deployment {
         hosted.granted = boundary.granted.into_iter().collect();
         hosted.seen = boundary.seen.into_iter().collect();
         hosted.session_class_tokens = boundary.session_class_tokens.into_iter().collect();
-        hosted.host_region_tokens = boundary.host_region_tokens.into_iter().collect();
+        hosted.task_tokens = boundary.task_tokens.into_iter().collect();
         for queue in boundary.queues {
             let descriptors_of_queue = QueueDescriptors::take(descriptors)
                 .ok_or_else(|| failed("a queue pair's descriptors are missing".to_owned()))?;
@@ -2363,8 +2434,18 @@ impl Deployment {
                     in_flight: queue
                         .in_flight
                         .into_iter()
-                        .map(|(pool_id, lane, engine_id)| {
-                            (pool_id, (lane_from_code(lane), RequestId(engine_id)))
+                        .map(|entry| {
+                            (
+                                entry.pool_id,
+                                InFlight {
+                                    lane: lane_from_code(entry.lane),
+                                    engine_id: RequestId(entry.engine_id),
+                                    remaining: usize::try_from(entry.remaining)
+                                        .unwrap_or(usize::MAX)
+                                        .max(1),
+                                    finish_copy: entry.finish_copy,
+                                },
+                            )
                         })
                         .collect(),
                     active_copies: queue.active_copies.into_iter().collect(),

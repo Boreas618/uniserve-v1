@@ -103,6 +103,7 @@ fn carry(hosted: &mut Deployment, output: Output) {
         queues: &mut hosted.queues,
         outstanding: &mut hosted.outstanding,
         refused: &mut hosted.refused,
+        task_tokens: &mut hosted.task_tokens,
         produced: &mut produced,
     };
     assert!(to.carry(output).is_none());
@@ -454,16 +455,21 @@ fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
         },
     );
 
-    // Turn 1: hot Attach completes immediately on `Lane::Hot`; cold Evict advances 1 key & yields.
+    // Turn 1: under `Duration::ZERO`, hot Attach drains immediately on `Lane::Hot` and yields
+    // before admitting cold Evict.
     let (busy, _) = hosted.turn(DEPLOYMENT, 10);
-    assert!(busy, "pending maintenance must keep polling thread awake");
-    assert!(hosted.pool.has_pending_maintenance());
-    assert!(!hosted.arm_queues());
-    assert!(!hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
+    assert!(busy);
     assert_eq!(
         engine.completion_with_lane(),
         (Lane::Hot, (RequestId(2), Completion::Attached { slot: 1 }))
     );
+
+    // Turn 2: hot lane is empty so cold Evict is admitted, advances 1 key, and yields.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 15);
+    assert!(busy, "pending maintenance must keep polling thread awake");
+    assert!(hosted.pool.has_pending_maintenance());
+    assert!(!hosted.arm_queues());
+    assert!(!hosted.is_quiet(DEPLOYMENT, &BTreeSet::new()));
     let mut probe = Vec::new();
     assert!(
         engine
@@ -474,7 +480,7 @@ fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
         "Evict must not finish in a single bounded slice"
     );
 
-    // Turn 2: a newly arriving hot Detach still interleaves ahead of Evict's final slice.
+    // Turn 3: a newly arriving hot Detach still interleaves ahead of Evict's next slice.
     engine.submit(
         3,
         Request::Detach {
@@ -490,7 +496,7 @@ fn bounded_maintenance_yields_between_turns_and_interleaves_online_requests() {
         (Lane::Hot, (RequestId(3), Completion::Done))
     );
 
-    // Turn 3: final key completes Evict, quiesces maintenance, and emits Evicted on `Lane::Cold`.
+    // Turn 4: final key completes Evict, quiesces maintenance, and emits Evicted on `Lane::Cold`.
     let (busy, _) = hosted.turn(DEPLOYMENT, 30);
     assert!(!busy);
     assert!(!hosted.pool.has_pending_maintenance());
@@ -662,7 +668,7 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
             while engine.pair.next_completion(&mut record).unwrap() {}
         };
 
-    let block_count = 3u32;
+    let block_count = 4u32;
     let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
     let (client1, mut engine1) = open_with(
         &mut hosted,
@@ -706,7 +712,8 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
         },
     );
 
-    // Turn 1 serves all 3 hot online sibling requests immediately and advances 1 block of close.
+    // With `maintenance_slice == Duration::ZERO`, each turn serves one hot round-robin sweep and
+    // advances one maintenance block without stalling or looping infinitely.
     let (busy, _) = hosted.turn(DEPLOYMENT, 60);
     assert!(busy);
     assert!(hosted.pool.has_pending_maintenance());
@@ -714,6 +721,10 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
         engine2.completion(),
         (RequestId(1), Completion::Attached { slot: 1 })
     );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 61);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
     match engine2.completion() {
         (RequestId(2), Completion::Pinned { blocks, .. }) => {
             assert!(
@@ -723,6 +734,10 @@ fn bounded_close_drains_across_turns_interleaves_online_requests_and_keeps_repla
         }
         other => panic!("expected empty Pinned completion, got {other:?}"),
     }
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 62);
+    assert!(busy);
+    assert!(hosted.pool.has_pending_maintenance());
     assert_eq!(engine2.completion(), (RequestId(3), Completion::Done));
 
     // Subsequent turns finish draining the remaining blocks cleanly.
@@ -846,30 +861,732 @@ fn dual_lane_isolates_cold_maintenance_from_hot_requests_and_completions() {
     );
 }
 
-/// Host region block token counts are derived from each class's `Context::Appended { positions }`
-/// (never hardcoded to 64) and survive a handover `Boundary` / `take_over`.
+/// Multi-class layouts sharing one host region pass each class's exact `Context::Appended`
+/// block token count into `Notice::StartTask` (even across handover `Boundary`/`take_over`),
+/// leave `task_tokens` clean after start or refusal, and clean `host_units` on synchronous
+/// `retire_region`.
 #[test]
-fn host_region_tokens_derive_from_class_context_and_survive_boundary() {
-    let mut open_spec = layout(VERSIONS.newest());
-    open_spec.classes[0].context = Some(Context::Appended { positions: 16 });
-    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(1), None);
-    let (_, _, _) = hosted.open(DEPLOYMENT, &open_spec).unwrap();
-    assert_eq!(hosted.host_region_tokens.get("host"), Some(&16));
-    assert_eq!(hosted.host_region_tokens.get("latents"), Some(&0));
+fn shared_host_region_prefetch_uses_exact_class_tokens_and_retire_clears_host_units() {
+    let region = |name: &str, tier, reserved, units| Region {
+        name: name.to_owned(),
+        tier,
+        space: name.to_owned(),
+        unit_bytes: 64,
+        part_bytes: 64,
+        reserved,
+        units,
+        limit: reserved + units,
+        segments: Vec::new(),
+        memory: String::new(),
+    };
+    let open_spec = Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            region("units", Medium::Device, 0, 4),
+            region("slots", Medium::Device, 1, 2),
+            region("shared-host", Medium::Host, 0, 8),
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: Some((2, 1)),
+                tensors: [1; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(64, 64)],
+            },
+            Class {
+                units: 1,
+                host: Some((2, 1)),
+                tensors: [2; 32],
+                encoding: [0; 32],
+                context: Some(Context::Overwritten),
+                pages: vec![(64, 64)],
+            },
+            Class {
+                units: 1,
+                host: Some((2, 1)),
+                tensors: [3; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 128 }),
+                pages: vec![(64, 64)],
+            },
+        ],
+        trajectory: 1,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: "gpu0".into(),
+            slots: 1,
+            regions: vec![vec![0], vec![0], vec![0]],
+            receives: Vec::new(),
+            parts: vec![
+                vec![("shared-host".into(), 0)],
+                vec![("shared-host".into(), 0)],
+                vec![("shared-host".into(), 0)],
+            ],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
 
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(10), None);
+    let (client, opened, descriptors) = hosted.open(DEPLOYMENT, &open_spec).unwrap();
+    let mut descriptors = descriptors.into_iter();
+    let pair = QueuePair::open(QueueDescriptors::take(&mut descriptors).unwrap(), true).unwrap();
+    let mut engine = Engine {
+        pair,
+        completed: opened.registers[0].completed[0] as usize,
+    };
+    assert_eq!(hosted.host_units.get("shared-host"), Some(&8));
+
+    let k = keys(5, 0x51);
+    let run_prefetch =
+        |dep: &mut Deployment, eng: &mut Engine, id: u64, class: u8, key: Key| -> u16 {
+            eng.submit(
+                id,
+                Request::Prefetch {
+                    group: GroupId(0),
+                    class,
+                    units: 0,
+                    keys: vec![key],
+                    deadline: 1_000_000,
+                },
+            );
+            let (_, notices) = dep.turn(DEPLOYMENT, 10);
+            let (task, tokens) = notices
+                .into_iter()
+                .find_map(|notice| match notice {
+                    Notice::StartTask { task, copies, .. } => {
+                        assert_eq!(copies.len(), 1);
+                        Some((task, copies[0].tokens))
+                    }
+                    _ => None,
+                })
+                .expect("expected StartTask notice for Prefetch");
+            assert!(
+                dep.task_tokens.is_empty(),
+                "task_tokens must be consumed once StartTask is emitted"
+            );
+            dep.ended(DEPLOYMENT, task, false);
+            settle(dep, 20);
+            assert_eq!(
+                eng.completion(),
+                (RequestId(id), Completion::Prefetched { found: 0 })
+            );
+            tokens
+        };
+
+    // Class 0 (16), Class 1 (Overwritten -> 0), and Class 2 (128) all share "shared-host" without
+    // clobbering one another's token count.
+    assert_eq!(run_prefetch(&mut hosted, &mut engine, 1, 0, k[0]), 16);
+    assert_eq!(run_prefetch(&mut hosted, &mut engine, 2, 1, k[1]), 0);
+    assert_eq!(run_prefetch(&mut hosted, &mut engine, 3, 2, k[2]), 128);
+
+    // Refused Prefetch must not leak `task_tokens`.
+    engine.submit(
+        4,
+        Request::Prefetch {
+            group: GroupId(1),
+            class: 0,
+            units: 0,
+            keys: vec![k[3]],
+            deadline: 1_000_000,
+        },
+    );
+    settle(&mut hosted, 30);
+    assert_eq!(
+        engine.completion(),
+        (
+            RequestId(4),
+            Completion::Refused {
+                cause: Cause::Group,
+            }
+        )
+    );
+    assert!(hosted.task_tokens.is_empty());
+
+    // Handover preserves `session_class_tokens` so successor prefetches keep exact tokens.
     let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
-    let mut descriptors = Vec::new();
-    let boundary = hosted.boundary(DEPLOYMENT, &mut descriptors).unwrap();
+    let mut handed_fds = Vec::new();
+    let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
     let restored = log::restore(&snapshot, LIMITS).unwrap();
-    let successor = Deployment::take_over(
+    let mut successor = Deployment::take_over(
         DEPLOYMENT,
         restored,
         boundary,
-        &mut descriptors.into_iter(),
+        &mut handed_fds.into_iter(),
         LIMITS,
-        Duration::from_millis(1),
+        Duration::from_millis(10),
     )
     .unwrap();
-    assert_eq!(successor.host_region_tokens.get("host"), Some(&16));
-    assert_eq!(successor.host_region_tokens.get("latents"), Some(&0));
+    assert_eq!(run_prefetch(&mut successor, &mut engine, 5, 0, k[3]), 16);
+    assert_eq!(run_prefetch(&mut successor, &mut engine, 6, 2, k[4]), 128);
+
+    // Closing the session and retiring the host region synchronously removes `host_units`.
+    let (closed, _) = successor.close(DEPLOYMENT, client);
+    assert!(closed);
+    settle(&mut successor, 40);
+    assert!(successor.retire_region(DEPLOYMENT, "shared-host"));
+    assert!(
+        !successor.host_units.contains_key("shared-host"),
+        "synchronous retire_region must remove retired host region from host_units"
+    );
+}
+
+/// After a hot-over-cold reorder forces `pool_id > engine_id`, multi-item `Request::Grow` keeps
+/// its `in_flight` mapping across every `Place`/`Shortage` completion (including across a
+/// handover `Boundary`/`take_over`), refused `Grow` clears immediately, and empty `Grow` never
+/// leaks `in_flight` whether admitted or refused.
+#[test]
+fn multi_item_grow_and_empty_grow_after_hot_over_cold_reorder_preserve_wire_ids_across_boundary() {
+    let mut spec = log_layout();
+    // 3 slot units in region 1 ("rows") so 3 owners can attach concurrently in Group 0.
+    spec.regions[1].units = 3;
+    spec.regions[1].limit = 4;
+
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(10), None);
+    let (client, opened, descriptors) = hosted.open(DEPLOYMENT, &spec).unwrap();
+    let queue = (client, 0);
+    let mut descriptors = descriptors.into_iter();
+    let pair = QueuePair::open(QueueDescriptors::take(&mut descriptors).unwrap(), true).unwrap();
+    let mut engine = Engine {
+        pair,
+        completed: opened.registers[0].completed[0] as usize,
+    };
+
+    // Force `pool_id > engine_id` by submitting Cold #1 before Hot #2..#4.
+    engine.submit(1, Request::List);
+    for owner in 1..=3u64 {
+        engine.submit(
+            owner + 1,
+            Request::Attach {
+                owner: OwnerId(owner),
+                group: GroupId(0),
+            },
+        );
+    }
+    settle(&mut hosted, 10);
+    for owner in 1..=3u64 {
+        assert_eq!(
+            engine.completion_with_lane(),
+            (
+                Lane::Hot,
+                (
+                    RequestId(owner + 1),
+                    Completion::Attached { slot: owner as u32 }
+                )
+            )
+        );
+    }
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(1), Completion::Listing { keys: Vec::new() })
+        )
+    );
+    // `pool_id` for Cold #1 was 5, so `next_pool_id == 6 > last_engine_id[Hot] == 4`.
+    assert!(hosted.queues[&queue].next_pool_id > 5);
+    assert!(hosted.queues[&queue].in_flight.is_empty());
+
+    // 1) Empty `Grow` with valid group emits 0 completions and must not leak `in_flight`.
+    engine.submit(
+        5,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 20);
+    let mut probe = Vec::new();
+    assert!(
+        engine
+            .pair
+            .next_completion_prioritized(&mut probe)
+            .unwrap()
+            .is_none()
+    );
+    assert!(hosted.queues[&queue].in_flight.is_empty());
+
+    // 2) Empty `Grow` with invalid group returns `Refused` with exact wire `RequestId(6)` and
+    // leaves `in_flight` empty.
+    engine.submit(
+        6,
+        Request::Grow {
+            group: GroupId(1),
+            stamp: 1,
+            items: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 30);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (
+                RequestId(6),
+                Completion::Refused {
+                    cause: Cause::Group,
+                }
+            )
+        )
+    );
+    assert!(hosted.queues[&queue].in_flight.is_empty());
+
+    // 3) Refused multi-item `Grow` returns one `Refused` with exact wire `RequestId(7)` and
+    // removes `in_flight` immediately.
+    engine.submit(
+        7,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 64)]), (OwnerId(999), vec![(0, 64)])],
+        },
+    );
+    settle(&mut hosted, 40);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (
+                RequestId(7),
+                Completion::Refused {
+                    cause: Cause::Owner,
+                }
+            )
+        )
+    );
+    assert!(hosted.queues[&queue].in_flight.is_empty());
+
+    // 4) Admitted 3-item `Grow` (`RequestId(8)` -> `pool_id > 8`):
+    //    - Owner 1 asks for 0 positions -> immediate `Place` (decrements remaining 3 -> 2).
+    //    - Owners 2 and 3 wait on allocator upcall across a handover `Boundary`/`take_over`.
+    //    - On successor, answering `[None, Some(0)]` emits `Shortage` for Owner 2 and `Place` for
+    //      Owner 3, ALL carrying wire `RequestId(8)` (never internal `pool_id`).
+    engine.submit(
+        8,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![
+                (OwnerId(1), Vec::new()),
+                (OwnerId(2), vec![(0, 64)]),
+                (OwnerId(3), vec![(0, 64)]),
+            ],
+        },
+    );
+    settle(&mut hosted, 50);
+    let mut immediate_place = false;
+    let mut question = None;
+    for _ in 0..2 {
+        match engine.completion_with_lane() {
+            (
+                Lane::Hot,
+                (
+                    RequestId(8),
+                    Completion::Place {
+                        owner: OwnerId(1),
+                        blocks,
+                        ..
+                    },
+                ),
+            ) => {
+                assert!(blocks.is_empty());
+                immediate_place = true;
+            }
+            (Lane::Hot, (RequestId(0), Completion::Upcall { question: q, .. })) => {
+                question = Some(q);
+            }
+            other => panic!("unexpected completion before handover: {other:?}"),
+        }
+    }
+    assert!(immediate_place);
+    let question = question.expect("expected allocator upcall for Owners 2 and 3");
+    assert_eq!(hosted.queues[&queue].in_flight.len(), 1);
+    assert_eq!(
+        hosted.queues[&queue]
+            .in_flight
+            .values()
+            .next()
+            .unwrap()
+            .remaining,
+        2
+    );
+
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let mut handed_fds = Vec::new();
+    let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
+    let restored = log::restore(&snapshot, LIMITS).unwrap();
+    let mut successor = Deployment::take_over(
+        DEPLOYMENT,
+        restored,
+        boundary,
+        &mut handed_fds.into_iter(),
+        LIMITS,
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    assert_eq!(successor.queues[&queue].in_flight.len(), 1);
+    assert_eq!(
+        successor.queues[&queue]
+            .in_flight
+            .values()
+            .next()
+            .unwrap()
+            .remaining,
+        2
+    );
+
+    // Answer on successor: Owner 2 gets `None`, Owner 3 gets `Some(0)`. Because Owner 3 holds a
+    // movable page, the arena ledger emits `Place` for Owner 3 (`remaining`: 2 -> 1) and follows
+    // up with migration/re-allocation upcalls for Owner 2 before emitting `Shortage`.
+    engine.submit(
+        9,
+        Request::Reply {
+            question,
+            offsets: vec![None, Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut successor, 60);
+
+    let mut saw_place = false;
+    let mut saw_shortage = false;
+    let mut now = 65u64;
+    for next_reply_id in 10u64..18 {
+        let mut follow_up = None;
+        let mut probe = Vec::new();
+        while let Some(lane) = engine.pair.next_completion_prioritized(&mut probe).unwrap() {
+            match (lane, Completion::decode(&probe).unwrap()) {
+                (
+                    Lane::Hot,
+                    (
+                        RequestId(8),
+                        Completion::Place {
+                            owner: OwnerId(3),
+                            blocks,
+                            ..
+                        },
+                    ),
+                ) => {
+                    assert_eq!(blocks.len(), 1);
+                    saw_place = true;
+                }
+                (
+                    Lane::Hot,
+                    (
+                        RequestId(8),
+                        Completion::Shortage {
+                            owner: Some(OwnerId(2)),
+                            ..
+                        },
+                    ),
+                ) => saw_shortage = true,
+                (
+                    Lane::Hot,
+                    (
+                        RequestId(0),
+                        Completion::Upcall {
+                            question: q,
+                            demands,
+                            ..
+                        },
+                    ),
+                ) => follow_up = Some((q, demands.len())),
+                other => panic!("unexpected completion after handover: {other:?}"),
+            }
+        }
+        if saw_place && saw_shortage {
+            break;
+        }
+        let (q, count) =
+            follow_up.expect("expected follow-up upcall before Owner 2 settles with Shortage");
+        assert_eq!(
+            successor.queues[&queue]
+                .in_flight
+                .values()
+                .next()
+                .unwrap()
+                .remaining,
+            1
+        );
+        engine.submit(
+            next_reply_id,
+            Request::Reply {
+                question: q,
+                offsets: vec![None; count],
+                moves: Vec::new(),
+            },
+        );
+        settle(&mut successor, now);
+        now += 5;
+    }
+    assert!(saw_place && saw_shortage);
+    assert!(
+        successor.queues[&queue].in_flight.is_empty(),
+        "in_flight must be empty once all Grow items complete"
+    );
+}
+
+/// Worker copies (`Store` -> `Completion::Copy` -> `Request::Finish`) remove `in_flight` as soon
+/// as `Completion::Copy` is emitted, retain `active_copies` across refused `Request::Finish`
+/// attempts (and handover `Boundary`/`take_over`) so retries succeed with translated `pool_copy`,
+/// and leave both `in_flight` and `active_copies` empty once `Finish` settles.
+#[test]
+fn worker_copy_and_finish_cleanup_and_refusal_retry_after_reorder() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_millis(10), None);
+    let (client, opened, descriptors) =
+        hosted.open(DEPLOYMENT, &layout(VERSIONS.newest())).unwrap();
+    let queue = (client, 0);
+    let mut descriptors = descriptors.into_iter();
+    let pair = QueuePair::open(QueueDescriptors::take(&mut descriptors).unwrap(), true).unwrap();
+    let mut engine = Engine {
+        pair,
+        completed: opened.registers[0].completed[0] as usize,
+    };
+
+    // Force `pool_id > engine_id` by 2 so even after an unnumbered `Request::Reply`, `Store`'s
+    // internal `pool_id` strictly exceeds its wire `engine_id`: Cold #1 & #2 before Hot #3.
+    engine.submit(1, Request::List);
+    engine.submit(2, Request::List);
+    engine.submit(
+        3,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    settle(&mut hosted, 10);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Attached { slot: 1 }))
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(1), Completion::Listing { keys: Vec::new() })
+        )
+    );
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(2), Completion::Listing { keys: Vec::new() })
+        )
+    );
+    assert!(hosted.queues[&queue].next_pool_id >= 6);
+
+    // Grow and commit one device block so we can submit a Host worker copy (`Store`).
+    engine.submit(
+        4,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    settle(&mut hosted, 20);
+    let q = engine.question();
+    engine.submit(
+        5,
+        Request::Reply {
+            question: q,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 30);
+    assert!(matches!(
+        engine.completion(),
+        (RequestId(4), Completion::Place { .. })
+    ));
+
+    let key = Key([0x42; 32]);
+    engine.submit(
+        6,
+        Request::Commit {
+            owner: OwnerId(1),
+            class: 0,
+            at: 0,
+            key,
+            tokens: 1,
+            after: Vec::new(),
+        },
+    );
+    settle(&mut hosted, 40);
+    assert_eq!(engine.completion(), (RequestId(6), Completion::Committed));
+
+    // Submit worker copy (`Store` to Host) at wire `RequestId(7)` (internal `pool_id == 8 > 7`).
+    engine.submit(
+        7,
+        Request::Store {
+            group: GroupId(0),
+            keys: vec![key],
+            tier: Medium::Host,
+        },
+    );
+    settle(&mut hosted, 50);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(7), Completion::Copy { .. }))
+    ));
+    // `in_flight` must already be empty (no leak!), while `active_copies` maps `7 -> pool_copy`.
+    assert!(
+        hosted.queues[&queue].in_flight.is_empty(),
+        "Completion::Copy must immediately remove its entry from in_flight"
+    );
+    let pool_copy = *hosted.queues[&queue]
+        .active_copies
+        .get(&7)
+        .expect("active_copies must record wire copy id -> pool copy id");
+    assert!(pool_copy > 7);
+
+    // Refused `Request::Finish` (unknown group in `after`) must keep `active_copies[7]` intact.
+    engine.submit(
+        8,
+        Request::Finish {
+            copy: RequestId(7),
+            ok: true,
+            after: vec![(GroupId(2), 1)],
+        },
+    );
+    settle(&mut hosted, 60);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (
+                RequestId(8),
+                Completion::Refused {
+                    cause: Cause::Group,
+                }
+            )
+        )
+    );
+    assert!(hosted.queues[&queue].in_flight.is_empty());
+    assert_eq!(
+        hosted.queues[&queue].active_copies.get(&7),
+        Some(&pool_copy)
+    );
+
+    // Hand over while the copy is still active, then retry `Request::Finish` on the successor.
+    let snapshot = hosted.snapshot(DEPLOYMENT).unwrap();
+    let mut handed_fds = Vec::new();
+    let boundary = hosted.boundary(DEPLOYMENT, &mut handed_fds).unwrap();
+    let restored = log::restore(&snapshot, LIMITS).unwrap();
+    let mut successor = Deployment::take_over(
+        DEPLOYMENT,
+        restored,
+        boundary,
+        &mut handed_fds.into_iter(),
+        LIMITS,
+        Duration::from_millis(10),
+    )
+    .unwrap();
+    assert_eq!(
+        successor.queues[&queue].active_copies.get(&7),
+        Some(&pool_copy)
+    );
+
+    engine.submit(
+        9,
+        Request::Finish {
+            copy: RequestId(7),
+            ok: true,
+            after: Vec::new(),
+        },
+    );
+    settle(&mut successor, 70);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(9), Completion::Stored { keys: Vec::new() })
+        )
+    );
+    assert!(successor.queues[&queue].in_flight.is_empty());
+    assert!(
+        successor.queues[&queue].active_copies.is_empty(),
+        "successful Finish must remove active_copies entry"
+    );
+}
+
+/// A zero `maintenance_slice` bounds `Phase::HotRequests` to one round-robin sweep per turn (never
+/// spinning indefinitely), and completions always return on the lane on which their request was
+/// submitted (`orig_lane` symmetry for both single-lane and dual-lane callers).
+#[test]
+fn zero_maintenance_slice_bounds_hot_drain_and_preserves_orig_lane_symmetry() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::ZERO, None);
+    let mut engine = open(&mut hosted);
+
+    // Submit 3 requests on `Lane::Hot` (including a legacy `Request::List` on `Lane::Hot`) and
+    // 1 `Request::List` on `Lane::Cold`.
+    engine.submit_on(Lane::Hot, 1, Request::List);
+    engine.submit_on(
+        Lane::Hot,
+        2,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    engine.submit_on(
+        Lane::Hot,
+        3,
+        Request::Detach {
+            owner: OwnerId(1),
+            after: Vec::new(),
+        },
+    );
+    engine.submit_on(Lane::Cold, 1, Request::List);
+
+    // Turn 1: takes ONLY 1 hot request (`List` #1), yields before taking #2/#3 or Cold #1, and
+    // returns `Completion::Listing` on `Lane::Hot` (matching submission lane!).
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(1), Completion::Listing { keys: Vec::new() })
+        )
+    );
+    let mut probe = Vec::new();
+    assert!(
+        engine
+            .pair
+            .next_completion_prioritized(&mut probe)
+            .unwrap()
+            .is_none(),
+        "zero maintenance_slice must yield after one hot round-robin sweep"
+    );
+
+    // Turns 2 & 3 drain Hot #2 and Hot #3 one per turn; Turn 4 drains Cold #1 on `Lane::Cold`.
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Attached { slot: 1 }))
+    );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Done))
+    );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 40);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Cold,
+            (RequestId(1), Completion::Listing { keys: Vec::new() })
+        )
+    );
 }
