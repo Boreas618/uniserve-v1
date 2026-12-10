@@ -1431,4 +1431,82 @@ mod tests {
         assert_eq!(reserved_bytes(dev), 0);
         assert_eq!(backend.server_bytes(), 0);
     }
+
+    #[test]
+    fn multi_round_quota_refusal_rolls_back_and_preserves_typed_quota_error() {
+        struct SecondRoundQuotaBackend {
+            charges: Mutex<Vec<u64>>,
+            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            unblock: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl StorageAccounting for SecondRoundQuotaBackend {
+            fn charge(&self, _device: DeviceId, total_bytes: u64) -> Result<()> {
+                self.charges.lock().unwrap().push(total_bytes);
+                if total_bytes == 6144 {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.unblock.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                    return Ok(());
+                }
+                if total_bytes == 5120 {
+                    return Err(Error::Quota("device budget full".to_owned()));
+                }
+                Ok(())
+            }
+
+            fn begin_window(&self, _device: DeviceId) -> Result<()> {
+                Ok(())
+            }
+
+            fn end_window(&self, _device: DeviceId, _tag: StorageTag, _bytes: u64) -> Result<()> {
+                Ok(())
+            }
+
+            fn reclaim(&self, _device: DeviceId, _bytes: u64) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        let dev = DeviceId(9_007);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(SecondRoundQuotaBackend {
+            charges: Mutex::new(Vec::new()),
+            entered: Mutex::new(Some(entered_tx)),
+            unblock: Mutex::new(Some(unblock_rx)),
+        });
+        let _reg = register(dev, Arc::clone(&backend) as Arc<dyn StorageAccounting>).unwrap();
+
+        let r1 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+        let r2 = reserve(dev, 1024, NvmlPresence::Counted).unwrap();
+
+        // Round 1 charges `6144` and succeeds while `drop(r1)` advances `drop_epoch`; Round 2
+        // reconciles to `5120`, hits `Error::Quota`, rolls back to `1024`, and must surface the
+        // exact typed `Error::Quota` after rollback completes.
+        let reserver = std::thread::spawn(move || reserve(dev, 4096, NvmlPresence::Counted));
+        entered_rx.recv().unwrap();
+
+        drop(r1);
+        assert_eq!(reserved_bytes(dev), 1024);
+
+        unblock_tx.send(()).unwrap();
+        let Err(err) = reserver.join().unwrap() else {
+            panic!("expected typed Error::Quota from second-round refusal");
+        };
+        assert!(err.is_quota());
+        assert!(!err.is_out_of_memory());
+        assert!(
+            matches!(err, Error::Quota(ref detail) if detail == "device budget full"),
+            "expected typed Error::Quota, got {err:?}"
+        );
+        assert_eq!(reserved_bytes(dev), 1024);
+        assert_eq!(*backend.charges.lock().unwrap().last().unwrap(), 1024);
+
+        drop(r2);
+        assert_eq!(reserved_bytes(dev), 0);
+    }
 }

@@ -325,7 +325,7 @@ fn a_compile_jobs_memory_bound_holds_for_every_process_it_starts() {
     let tree = tree(root.path());
     let config = BuilderConfig {
         peak_memory: PeakMemory {
-            cuda: 64 << 20,
+            cuda: Some(64 << 20),
             ..PeakMemory::default()
         },
         ..unreserved()
@@ -363,7 +363,7 @@ fn a_compile_jobs_memory_bound_counts_its_own_processes_not_the_process_that_sta
     let tree = tree(root.path());
     let config = BuilderConfig {
         peak_memory: PeakMemory {
-            cuda: 256 << 20,
+            cuda: Some(256 << 20),
             ..PeakMemory::default()
         },
         ..unreserved()
