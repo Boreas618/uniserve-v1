@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use proto::config::{EngineArgs, EngineConfig, KvCacheConfig, WorkerGroupConfig};
-use storage::runtime::{Class, Group, GroupId, HostAttachment, Medium, Open, Region, VERSIONS};
+use proto::config::{EngineArgs, KvCacheConfig, WorkerGroupConfig};
+use storage::runtime::{Class, Group, GroupId, Medium, Open, Region, VERSIONS};
 
 use super::load::{Loaded, LoadedRank};
 use super::model::member_order;
@@ -149,9 +149,7 @@ pub(crate) fn layout(launch: &EngineArgs, ranks: &[LoadedRank]) -> Result<Open> 
 }
 
 /// The host memory one captured graph holds at the most: the driver's template and executable of
-/// each of its segments and the base's launch table. Measured on GB200 over a start of
-/// Qwen3.6-35B-A3B: 1.6 MB a draft step, 12 MB a prefill, 14 to 21 MB a verification and 18 MB a
-/// prefill that scores its prompt.
+/// each of its segments and the base's launch table.
 const GRAPH_HOST_BYTES: u64 = 24 << 20;
 
 /// The share of the host memory available beside the graphs that a host tier sized by
@@ -528,169 +526,6 @@ pub(super) fn host_kv(
         segments: Vec::new(),
         memory: String::new(),
     })
-}
-
-/// One temporary switch-time host region plan returned by [`switch_host_attachments`].
-pub(crate) struct SwitchHostAttachment {
-    /// Context class bound to this temporary host region.
-    pub(crate) class: u8,
-    /// Interface v19 attachment descriptor: `region.limit` is the sparse virtual capacity and
-    /// `region.units` is the exact page-aligned active prefix to register now.
-    pub(crate) attachment: HostAttachment,
-    /// Total sparse `limit` byte footprint across all group ranks (`0` when growing an already
-    /// attached region whose `limit` is unchanged).
-    pub(crate) limit_bytes: u64,
-    /// `true` when growing an already-attached temporary region's active prefix in place; `false`
-    /// on first attachment.
-    pub(crate) is_growth: bool,
-}
-
-/// Builds Interface v19 [`SwitchHostAttachment`] plans for temporary switch-time host offload on
-/// host-copiable context classes that currently lack a steady-state (`host_tier = false`) host
-/// region, reusing the exact canonical [`host_kv`] naming and group-part layout of
-/// [`text_layout`].
-///
-/// Newly attached classes set their sparse `limit` from observed `resident_by_class` (clamped
-/// proportionally within `host_budget`) while setting active `units` strictly from
-/// `needed_by_class` aligned via [`crate::storage::pool::host_pages::page_aligned_units`], so
-/// `cuMemHostRegister_v2` pins only the exact reclaim tail rather than the entire arena. Already
-/// attached classes (`attached_units`: `class -> (current_active, limit_units)`) emit an in-place
-/// growth plan only when `needed_by_class` exceeds `current_active`. Zero estimation formulas or
-/// headroom multipliers are used.
-#[expect(clippy::too_many_arguments)]
-pub(crate) fn switch_host_attachments(
-    config: &EngineConfig,
-    cache: &CacheLayout,
-    open: &Open,
-    needed_by_class: &[u32],
-    resident_by_class: &[u32],
-    attached_units: &std::collections::BTreeMap<u8, (u32, u32)>,
-    host_budget: u64,
-    page_size: u64,
-) -> Result<Vec<SwitchHostAttachment>> {
-    let groups = &config.parallel.worker_groups;
-    let (numbers, _) = group_numbers(groups, config.parallel.data_parallel_size.get())?;
-    let tensor = groups
-        .iter()
-        .find(|group| group.role.serves_requests())
-        .map_or(1u64, |group| (group.ranks.len() as u64).max(1));
-
-    let build_parts = |class_u8: u8| {
-        let mut parts = Vec::with_capacity(open.groups.len());
-        for stated_group in &open.groups {
-            let Some(position) = numbers.iter().position(|id| *id == stated_group.id) else {
-                continue;
-            };
-            let group = &groups[position];
-            let ranks: Vec<(String, u32)> = (0..)
-                .zip(member_order(group))
-                .map(|(part, member)| (group.ranks[member].host.clone(), part))
-                .collect();
-            parts.push((stated_group.id, vec![(class_u8, ranks)]));
-        }
-        parts
-    };
-
-    let mut plans = Vec::new();
-    let mut new_wanted: Vec<(usize, u32, u64, u64)> = Vec::new();
-    for (class, arena_class) in cache.classes.iter().enumerate() {
-        let Ok(class_u8) = u8::try_from(class) else {
-            continue;
-        };
-        let steady_hosted = open
-            .classes
-            .get(class)
-            .is_some_and(|stated| stated.host.is_some());
-        if steady_hosted || !host_copied(arena_class) {
-            continue;
-        }
-        let needed = needed_by_class.get(class).copied().unwrap_or(0);
-        if needed == 0 {
-            continue;
-        }
-        let part_bytes = block_bytes(arena_class).max(1);
-        if let Some(&(cur_active, limit_cap)) = attached_units.get(&class_u8) {
-            let target = crate::storage::pool::host_pages::page_aligned_units(
-                needed, limit_cap, part_bytes, page_size,
-            );
-            if target <= cur_active {
-                continue;
-            }
-            let mut region = host_kv(cache, class, tensor, limit_cap)?;
-            region.units = target;
-            plans.push(SwitchHostAttachment {
-                class: class_u8,
-                attachment: HostAttachment {
-                    region,
-                    bindings: vec![(class_u8, 1)],
-                    parts: build_parts(class_u8),
-                },
-                limit_bytes: 0,
-                is_growth: true,
-            });
-            continue;
-        }
-        let limit_cap = u64::from(
-            resident_by_class
-                .get(class)
-                .copied()
-                .unwrap_or(0)
-                .max(needed),
-        );
-        new_wanted.push((class, needed, limit_cap, part_bytes));
-    }
-
-    if new_wanted.is_empty() || host_budget == 0 {
-        return Ok(plans);
-    }
-
-    let total_limit_bytes: u128 = new_wanted
-        .iter()
-        .map(|&(_, _, limit_cap, bytes)| {
-            u128::from(limit_cap) * u128::from(bytes) * u128::from(tensor)
-        })
-        .sum();
-    let bounded = total_limit_bytes > u128::from(host_budget);
-
-    let mut remaining_budget = host_budget;
-    for (class, needed, limit_cap, part_bytes) in new_wanted {
-        let class_u8 = u8::try_from(class).context("more classes than a session numbers")?;
-        let unit_bytes = part_bytes.saturating_mul(tensor).max(1);
-        let max_by_budget = remaining_budget / unit_bytes;
-        if max_by_budget == 0 {
-            continue;
-        }
-        let sized = if bounded {
-            ((u128::from(limit_cap) * u128::from(host_budget) / total_limit_bytes) as u64)
-                .max(1)
-                .min(max_by_budget)
-        } else {
-            limit_cap.min(max_by_budget)
-        };
-        let limit_units = u32::try_from(sized.max(1)).unwrap_or(u32::MAX);
-        let active_units = crate::storage::pool::host_pages::page_aligned_units(
-            needed,
-            limit_units,
-            part_bytes,
-            page_size,
-        );
-        let limit_bytes = u64::from(limit_units).saturating_mul(unit_bytes);
-        remaining_budget = remaining_budget.saturating_sub(limit_bytes);
-        let mut region = host_kv(cache, class, tensor, limit_units)?;
-        region.units = active_units;
-
-        plans.push(SwitchHostAttachment {
-            class: class_u8,
-            attachment: HostAttachment {
-                region,
-                bindings: vec![(class_u8, 1)],
-                parts: build_parts(class_u8),
-            },
-            limit_bytes,
-            is_growth: false,
-        });
-    }
-    Ok(plans)
 }
 
 /// The launch generation of the engine whose session the ranks of `launch` serve in, which names

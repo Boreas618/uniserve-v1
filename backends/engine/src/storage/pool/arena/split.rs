@@ -101,100 +101,6 @@ pub(crate) struct SplitRelease {
 /// refused rather than unmap memory it may still write.
 const RETURN_BOUND: Duration = Duration::from_secs(60);
 
-/// Maximum segments released, parked, or unretained per chunk inside [`SplitRelease::run`] so
-/// concurrent serving steps and `LocalCopy` transfers interleave cleanly through `driver_gate`
-/// and Storage Server `unretain` bursts stay bounded (matching `GROW_CHUNK_SEGMENTS = 8` and
-/// `IMPORT_SLICE_SEGMENTS = 8`).
-///
-/// No process-wide mutex wraps chunk execution: leaf CUDA VMM ops already serialize at
-/// fine-grained slice boundaries through `platform::driver_gate` with foreground serving priority,
-/// and independent ranks/epochs must overlap their Storage Server `unretain` RPCs without forming
-/// a cross-rank mutex convoy.
-pub(super) const RELEASE_CHUNK_SEGMENTS: usize = 8;
-
-/// Partitions a contiguous `park_tail` range `[start, start + count)` into high-to-low chunks of
-/// at most `max_segments` segments.
-///
-/// Calling `park_range(chunk_start, chunk_len, park_front, true)` in this high-to-low order
-/// produces the exact same `DualMapping::parked` deque order (for both `park_front = true` and
-/// `park_front = false`) as one monolithic `park_range(start, count, park_front, true)` while
-/// keeping the surviving mapped prefix contiguous and bounding each VMM unmap burst.
-pub(super) fn partition_park_tail_chunks(
-    start: usize,
-    count: usize,
-    max_segments: usize,
-) -> Vec<(usize, usize)> {
-    let chunk_size = max_segments.max(1);
-    if count == 0 {
-        return Vec::new();
-    }
-    let mut chunks = Vec::with_capacity(count.div_ceil(chunk_size));
-    let mut end = start.saturating_add(count);
-    while end > start {
-        let len = (end - start).min(chunk_size);
-        let chunk_start = end - len;
-        chunks.push((chunk_start, len));
-        end = chunk_start;
-    }
-    chunks
-}
-
-/// Partitions parked-only Storage Server key drops and 1-to-1 `(va_slot, key_part)` mapped
-/// segment releases into bounded chunks of at most `max_segments` segments and at most
-/// `max_segments` Storage Server keys per chunk.
-///
-/// Parked-only keys (whose local handles were already unmapped and dropped in Step 1) are emitted
-/// first as key-only chunks `(Vec::new(), key_chunk)` of at most `max_segments` keys, followed by
-/// mapped chunks `(seg_chunk, key_chunk)` where every key in `key_chunk` belongs strictly to a
-/// VA slot unmapped in that same chunk.
-pub(super) fn partition_release_chunks(
-    mapped_segments: &[(usize, Option<usize>)],
-    parked_key_parts: &[usize],
-    max_segments: usize,
-) -> Vec<(Vec<usize>, Vec<usize>)> {
-    let chunk_size = max_segments.max(1);
-    let mut chunks = Vec::with_capacity(
-        parked_key_parts.len().div_ceil(chunk_size) + mapped_segments.len().div_ceil(chunk_size),
-    );
-    for key_chunk in parked_key_parts.chunks(chunk_size) {
-        chunks.push((Vec::new(), key_chunk.to_vec()));
-    }
-    for seg_chunk in mapped_segments.chunks(chunk_size) {
-        let mut segs = Vec::with_capacity(seg_chunk.len());
-        let mut keys = Vec::with_capacity(seg_chunk.len());
-        for &(seg_idx, key_part) in seg_chunk {
-            segs.push(seg_idx);
-            if let Some(key_idx) = key_part {
-                keys.push(key_idx);
-            }
-        }
-        chunks.push((segs, keys));
-    }
-    chunks
-}
-
-/// Executes parked-only key drops and 1-to-1 `(va_slot, key_part)` mapped releases in bounded
-/// [`RELEASE_CHUNK_SEGMENTS`] chunks, draining in-process `LocalCopy` leases before each mapped
-/// chunk and yielding between chunks without any process-wide mutex.
-pub(super) fn execute_release_chunks(
-    mapped_segments: &[(usize, Option<usize>)],
-    parked_key_parts: &[usize],
-    mut prepare_unmap: impl FnMut(&[usize]) -> Result<()>,
-    mut release_chunk: impl FnMut(&[usize], &[usize]) -> Result<()>,
-) -> Result<()> {
-    let chunks =
-        partition_release_chunks(mapped_segments, parked_key_parts, RELEASE_CHUNK_SEGMENTS);
-    let total_chunks = chunks.len();
-    for (chunk_idx, (seg_chunk, key_chunk)) in chunks.into_iter().enumerate() {
-        prepare_unmap(&seg_chunk)?;
-        release_chunk(&seg_chunk, &key_chunk)?;
-        if chunk_idx + 1 < total_chunks {
-            std::thread::yield_now();
-        }
-    }
-    Ok(())
-}
-
 impl SplitRelease {
     /// Attaches in-flight GPU work whose `Extent` and storage leases must be awaited and dropped
     /// before [`Self::run`] waits for `Extent` lease drainage.
@@ -207,7 +113,7 @@ impl SplitRelease {
 
     /// Waits for every launch that still leases the units given back, then executes the ordered
     /// `DualPool::detach` physical teardown (parked free handles -> borrowed peer tail park ->
-    /// owned mapped segments unmap & key drop) in bounded chunks.
+    /// owned mapped segments unmap & key drop).
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage) -> Result<()> {
         let began = std::time::Instant::now();
         // Wait and drop detached in-flight GPU fills/copies outside `KvStorage`'s mutex so their
@@ -242,51 +148,39 @@ impl SplitRelease {
                         .storage
                         .release_parked_indices(release_parked_indices)?;
                 }
-                // Step 2: park borrowed peer tail handles back into `DualMapping::parked` in
-                // bounded high-to-low chunks so each VMM unmap burst stays small and exact
-                // `DualMapping::parked` deque ordering is preserved.
+                // Step 2: drain active `LocalCopy` leases and park borrowed peer tail handles back
+                // into `DualMapping::parked` in one batched VMM call.
                 let mut parked_back = 0usize;
                 if let Some((start, count, park_front)) = *park_tail {
-                    let park_chunks =
-                        partition_park_tail_chunks(start, count, RELEASE_CHUNK_SEGMENTS);
-                    let park_chunk_count = park_chunks.len();
-                    for (idx, (chunk_start, chunk_len)) in park_chunks.into_iter().enumerate() {
-                        let range_indices: Vec<usize> =
-                            (chunk_start..chunk_start + chunk_len).collect();
-                        // Drain active `LocalCopy` leases before unmapping this chunk.
-                        self.target
-                            .storage
-                            .prepare_unmap_segments(&range_indices, false)?;
-                        self.target
-                            .storage
-                            .park_range(chunk_start, chunk_len, park_front, true)?;
-                        parked_back += chunk_len;
-                        if idx + 1 < park_chunk_count {
-                            std::thread::yield_now();
-                        }
-                    }
+                    let range_indices: Vec<usize> = (start..start + count).collect();
+                    self.target
+                        .storage
+                        .prepare_unmap_segments(&range_indices, false)?;
+                    self.target
+                        .storage
+                        .park_range(start, count, park_front, true)?;
+                    parked_back = count;
                 }
                 (release_parked_indices.len(), parked_back)
             }
         };
-        // Step 3: drop parked-only keys and unmap subregion-owned mapped tail segments paired
-        // 1-to-1 with their Storage Server keys in bounded chunks (`RELEASE_CHUNK_SEGMENTS`),
-        // without any process-wide mutex across VMM unmaps or blocking Storage Server IPCs.
+        // Step 3: unmap subregion-owned mapped tail segments and drop all corresponding Storage
+        // Server keys (both parked-only and mapped) in one coalesced VMM + retention update.
         if !self.mapped_segments.is_empty() || !self.parked_key_parts.is_empty() {
             let config = self.target.segmented_config();
-            execute_release_chunks(
-                &self.mapped_segments,
-                &self.parked_key_parts,
-                |seg_chunk| self.target.storage.prepare_unmap_segments(seg_chunk, true),
-                |seg_chunk, key_chunk| {
-                    owner.release_segments_with_keys(
-                        &config,
-                        &self.target.storage,
-                        seg_chunk,
-                        key_chunk,
-                    )
-                },
-            )?;
+            let segs: Vec<usize> = self.mapped_segments.iter().map(|&(idx, _)| idx).collect();
+            let mut keys: Vec<usize> =
+                Vec::with_capacity(self.parked_key_parts.len() + self.mapped_segments.len());
+            keys.extend_from_slice(&self.parked_key_parts);
+            for &(_, key_part) in &self.mapped_segments {
+                if let Some(key_idx) = key_part {
+                    keys.push(key_idx);
+                }
+            }
+            if !segs.is_empty() {
+                self.target.storage.prepare_unmap_segments(&segs, true)?;
+            }
+            owner.release_segments_with_keys(&config, &self.target.storage, &segs, &keys)?;
         }
 
         tracing::info!(
@@ -328,10 +222,6 @@ pub(crate) struct SplitRestore {
     pub(super) range: (u64, u64),
 }
 
-/// Maximum segments processed per chunk inside [`SplitRestore::run`] so concurrent serving steps
-/// interleave cleanly through the single in-process `driver_gate`.
-const GROW_CHUNK_SEGMENTS: usize = 8;
-
 impl SplitRestore {
     /// The held-segment count to commit once [`Self::run`] succeeds.
     pub(crate) fn count(&self) -> u32 {
@@ -352,91 +242,68 @@ impl SplitRestore {
         &self.indices
     }
 
-    /// Creates the segments again at their addresses in small [`GROW_CHUNK_SEGMENTS`]-segment
-    /// slices (yielding between slices so concurrent live decode never stalls behind a large VMM
-    /// batch), then either parks them into the free pool (`park_into_free.is_some()`) or zeroes
-    /// them on `stream` and synchronizes it (via `Lease<ReadWrite>` for hardware-RO `DualReadOnly`
-    /// segments). Any mid-batch failure atomically rolls back every slice created so far.
+    /// Creates the segments again at their addresses in one atomic Storage Server + VMM batch,
+    /// then either parks them into the free pool (`park_into_free.is_some()`) or zeroes them on
+    /// `stream` and synchronizes it (via `Lease<ReadWrite>` for hardware-RO `DualReadOnly`
+    /// segments). Any failure rolls back every restored/parked segment atomically.
     pub(crate) fn run(&self, owner: &dyn ExclusiveStorage, stream: &Stream) -> Result<()> {
         let began = std::time::Instant::now();
         let config = self.target.segmented_config();
 
-        // Unsegmented dual `kv_rw` restores (`column = 3`, dual mutable) pass the full batch to
-        // `owner.restore_segments` in ONE call so `StorageClient` acquires slabs / submits one
-        // `AllocateBatch` in a single round-trip.
-        let (dual_ro, park_into_free, batch_allocate_whole) = match self.mode {
-            RestoreMode::Single => (false, None, false),
+        let (dual_ro, park_into_free) = match self.mode {
+            RestoreMode::Single => (false, None),
             RestoreMode::Dual {
                 immutable,
                 park_into_free,
-            } => (immutable, park_into_free, !immutable),
+            } => (immutable, park_into_free),
         };
 
+        owner.restore_segments(&config, &self.target.storage, &self.indices)?;
+
         if let Some(park_front) = park_into_free {
-            let mut created: Vec<usize> = Vec::with_capacity(self.indices.len());
-            let mut parked = 0usize;
-            if batch_allocate_whole {
-                owner.restore_segments(&config, &self.target.storage, &self.indices)?;
-                created.extend_from_slice(&self.indices);
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            for &index in &self.indices {
+                match runs.last_mut() {
+                    Some((start, len)) if *start + *len == index => *len += 1,
+                    _ => runs.push((index, 1)),
+                }
             }
-            // When parking at the front (`Immutable`), process chunks in reverse and pass
-            // `reverse = true` to `park_range` so `DualMapping::parked` preserves exact ascending
-            // `handle_id` order matching `DualPool::free_slots`.
-            let chunks: Vec<&[usize]> = if park_front {
-                self.indices.chunks(GROW_CHUNK_SEGMENTS).rev().collect()
-            } else {
-                self.indices.chunks(GROW_CHUNK_SEGMENTS).collect()
-            };
-            let chunk_count = chunks.len();
-            for (ci, chunk) in chunks.into_iter().enumerate() {
-                let mut runs: Vec<(usize, usize)> = Vec::new();
-                for &index in chunk {
-                    match runs.last_mut() {
-                        Some((start, len)) if *start + *len == index => *len += 1,
-                        _ => runs.push((index, 1)),
-                    }
+            // When parking at the front (`Immutable`), process runs in reverse with
+            // `reverse = true` so `DualMapping::parked` preserves ascending `handle_id` order
+            // matching `DualPool::free_slots`.
+            if park_front {
+                runs.reverse();
+            }
+            let mut parked = 0usize;
+            let park_res: Result<()> = (|| {
+                for &(start, len) in &runs {
+                    self.target
+                        .storage
+                        .park_range(start, len, park_front, park_front)?;
+                    parked += len;
                 }
-                if park_front {
-                    runs.reverse();
+                Ok(())
+            })();
+            if let Err(error) = park_res {
+                let mut undo_errors = Vec::new();
+                if parked > 0
+                    && let Err(undo) = self.target.storage.release_parked(parked, park_front)
+                {
+                    undo_errors.push(format!("release_parked({parked}): {undo}"));
                 }
-                let slice_res: Result<()> = (|| {
-                    if !batch_allocate_whole {
-                        owner.restore_segments(&config, &self.target.storage, chunk)?;
-                        created.extend_from_slice(chunk);
-                    }
-                    for &(start, len) in &runs {
-                        self.target
-                            .storage
-                            .park_range(start, len, park_front, park_front)?;
-                        parked += len;
-                    }
-                    Ok(())
-                })();
-                if let Err(error) = slice_res {
-                    let mut undo_errors = Vec::new();
-                    if parked > 0
-                        && let Err(undo) = self.target.storage.release_parked(parked, park_front)
-                    {
-                        undo_errors.push(format!("release_parked({parked}): {undo}"));
-                    }
-                    if !created.is_empty()
-                        && let Err(undo) =
-                            owner.release_segments(&config, &self.target.storage, &created)
-                    {
-                        undo_errors.push(format!("release_segments: {undo}"));
-                    }
-                    if !undo_errors.is_empty() {
-                        return Err(Error::Invariant(format!(
-                            "a parked wake failed ({error}), and rolling back restored segments \
-                             failed too ({})",
-                            undo_errors.join("; ")
-                        )));
-                    }
-                    return Err(error);
+                if let Err(undo) =
+                    owner.release_segments(&config, &self.target.storage, &self.indices)
+                {
+                    undo_errors.push(format!("release_segments: {undo}"));
                 }
-                if ci + 1 < chunk_count {
-                    std::thread::yield_now();
+                if !undo_errors.is_empty() {
+                    return Err(Error::Invariant(format!(
+                        "a parked wake failed ({error}), and rolling back restored segments \
+                         failed too ({})",
+                        undo_errors.join("; ")
+                    )));
                 }
+                return Err(error);
             }
             tracing::info!(
                 first = self.from,
@@ -448,56 +315,33 @@ impl SplitRestore {
         }
 
         let (first, _bytes) = self.range;
-        let mut created: Vec<usize> = Vec::with_capacity(self.indices.len());
-        if batch_allocate_whole {
-            owner.restore_segments(&config, &self.target.storage, &self.indices)?;
-            created.extend_from_slice(&self.indices);
-        }
-        let mut offset = first;
-        let chunk_count = self.indices.len().div_ceil(GROW_CHUNK_SEGMENTS);
-        for (ci, chunk) in self.indices.chunks(GROW_CHUNK_SEGMENTS).enumerate() {
-            let chunk_start = offset;
-            let slice_res: Result<u64> = (|| {
-                if !batch_allocate_whole {
-                    owner.restore_segments(&config, &self.target.storage, chunk)?;
-                    created.extend_from_slice(chunk);
+        let zero_res: Result<()> = (|| {
+            let mut filled = platform::Event::recording(stream);
+            let mut pos = first;
+            for &index in &self.indices {
+                let length = self.target.parts[index].length as u64;
+                if dual_ro {
+                    let write = self.target.storage.write_lease_at(pos, length)?;
+                    filled.join(platform::fill_u8(&write, 0, stream)?)?;
+                } else {
+                    let range = self.target.storage.lease().slice(pos, length)?;
+                    filled.join(platform::fill_u8(&range, 0, stream)?)?;
                 }
-                // Zero each restored segment in this slice at its mapped base address before yielding.
-                let mut filled = platform::Event::recording(stream);
-                let mut pos = chunk_start;
-                for &index in chunk {
-                    let length = self.target.parts[index].length as u64;
-                    if dual_ro {
-                        let write = self.target.storage.write_lease_at(pos, length)?;
-                        filled.join(platform::fill_u8(&write, 0, stream)?)?;
-                    } else {
-                        let range = self.target.storage.lease().slice(pos, length)?;
-                        filled.join(platform::fill_u8(&range, 0, stream)?)?;
-                    }
-                    pos += length;
-                }
-                filled.wait()?;
-                Ok(pos)
-            })();
-            match slice_res {
-                Ok(next_offset) => offset = next_offset,
-                Err(error) => {
-                    if !created.is_empty() {
-                        owner
-                            .release_segments(&config, &self.target.storage, &created)
-                            .map_err(|undo| {
-                                Error::Invariant(format!(
-                                    "a wake failed ({error}), and giving the segments it restored \
-                                     back failed too ({undo})"
-                                ))
-                            })?;
-                    }
-                    return Err(error);
-                }
+                pos += length;
             }
-            if ci + 1 < chunk_count {
-                std::thread::yield_now();
-            }
+            filled.wait()?;
+            Ok(())
+        })();
+        if let Err(error) = zero_res {
+            owner
+                .release_segments(&config, &self.target.storage, &self.indices)
+                .map_err(|undo| {
+                    Error::Invariant(format!(
+                        "a wake failed ({error}), and giving the segments it restored back \
+                         failed too ({undo})"
+                    ))
+                })?;
+            return Err(error);
         }
 
         tracing::info!(
@@ -754,20 +598,24 @@ pub(super) type Split = (
     (usize, usize),
 );
 
-/// Warm initial `MutableArena` seed budget for a dual-arena pool of `total` physical segments.
+/// Upper bound on initial `MutableArena` seed count for a dual-arena pool of `total` physical
+/// segments.
+///
+/// Returns `total` directly (no fixed fraction or cap) so forbidden `ranks/open.rs` bounds initial
+/// writable seeding purely by the model's declared initial working-set demand and actual arena
+/// room.
 pub(crate) fn warm_rw_segments(total: u32) -> u32 {
-    if total == 0 {
-        return 0;
-    }
-    if total == 1 {
-        return 1;
-    }
-    (total / 4).clamp(1, 1024).min(total - 1)
+    total
 }
 
 /// Computes initial `(target_ro, target_rw)` segment counts summing to `target_total` for a
 /// dual-arena (`"always"`) rank whose full region spans `units` segments and currently holds
 /// `existing = (existing_ro, existing_rw)` segments in the buffer pool's segment tables.
+///
+/// Fresh arenas (`existing == (0, 0)`) have no cached prefixes yet, so they keep at most one
+/// `ImmutableArena` segment for initial prefix publishing (when `target_total >= 2`) and fund
+/// `MutableArena` with the remainder. Existing arenas preserve their shared `ImmutableArena` and
+/// `MutableArena` counts.
 pub(crate) fn initial_dual_seed(
     units: u32,
     (existing_ro, existing_rw): (u32, u32),
@@ -777,20 +625,15 @@ pub(crate) fn initial_dual_seed(
         return (0, 0);
     }
     if existing_ro == 0 && existing_rw == 0 {
-        let warm_rw = warm_rw_segments(units);
-        let rw = if target_total >= 2 {
-            (target_total - 1).min(warm_rw)
-        } else {
-            target_total
-        };
-        (target_total.saturating_sub(rw), rw)
-    } else {
-        let warm_rw = warm_rw_segments(target_total);
-        let ideal_ro = target_total.saturating_sub(warm_rw);
-        let ro = ideal_ro
-            .max(existing_ro)
-            .min(target_total.saturating_sub(existing_rw));
+        let ro = u32::from(target_total >= 2);
         (ro, target_total.saturating_sub(ro))
+    } else {
+        let rw_floor = existing_rw.max(u32::from(units > 0));
+        let ro = existing_ro.min(target_total.saturating_sub(existing_rw));
+        let extra = target_total.saturating_sub(ro.saturating_add(existing_rw));
+        let rw_extra = rw_floor.saturating_sub(existing_rw).min(extra);
+        let rw = existing_rw.saturating_add(rw_extra);
+        (target_total.saturating_sub(rw), rw)
     }
 }
 

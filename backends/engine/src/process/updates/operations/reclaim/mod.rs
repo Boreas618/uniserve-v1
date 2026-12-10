@@ -1,34 +1,29 @@
-//! Storage Server GPU-reclaim watcher (`Event::Reclaim` / `Event::LiftReclaim`) and switch-time
-//! host-offload handler.
+//! Storage Server GPU-reclaim watcher (`Event::Reclaim` / `Event::LiftReclaim`) and non-preempting
+//! KV tail reclamation.
 //!
 //! When a peer process or incoming epoch hits a whole-GPU or deployment-quota limit, the Storage
 //! Server emits `Event::Reclaim { gpu, bytes }` on the serving head's connection without blocking
-//! the server's main loop. [`ReclaimWatch`] polls the head socket asynchronously and delivers each
-//! event to `MainProcess`, which runs [`reclaim_gpu`] on the serial operations thread:
+//! the server's main loop. [`ReclaimWatch`] delivers each event to `MainProcess`, which dispatches
+//! [`reclaim_queued_gpu`]:
 //!
-//! 1. **Empty tail fast path**: inspects whether any page reaches past the target unit bound
-//!    (`Message::InspectTail`); if the tail is already free, skips host attachment and copies.
-//! 2. **Lazy temporary host offload**: when unheld cached blocks lie past the bound and the
-//!    deployment runs with `host_tier = false`, attaches a temporary canonical host region via
-//!    Interface v19 (`AttachHost`, reusing `layout::host_kv` so same-layout successors share it),
-//!    maps rank `HostPart`s, and offloads **only** unheld cached blocks (`Message::DemoteUnheld`),
-//!    leaving the deployment's `host_tier = false` steady-state configuration unchanged.
-//! 3. **Non-preempting wait**: waits for running requests holding pages past the bound via
-//!    `Message::Bound(..., yields = false)` without ever preempting running requests.
-//! 4. **Tail withdrawal & release**: withdraws and releases all free tail segments (including any
-//!    partial tail strictly above `reach` when a wait expires) and replies `Reclaimed { gpu,
-//!    exhausted }`.
-//! 5. **Lift & detach**: on `Event::LiftReclaim { gpu }`, the control thread immediately cancels
-//!    any active bound (`Message::LiftBound`), and the serial operations thread regrows the KV
-//!    cache (`epoch::grow`) and detaches temporary switch host regions (`DetachHost`) once no
-//!    reclaim remains active.
+//! 1. **Immediate unpinned harvest**: returns peer-borrowed dual-arena handles, releases already
+//!    parked tail handles, harvests empty tails above `reach` and unpinned cached tails above
+//!    `running_reach`, and immediately shrinks unpinned regions (`past_running == 0`). Unheld
+//!    cached tail blocks are demoted only into a pre-registered permanent host tier when
+//!    `host_tier = true` (never dynamically creating temporary host regions).
+//! 2. **Concurrent non-preempting wait**: if pinned regions (`past_running > 0`) remain and
+//!    released bytes are still below `bytes`, submits `Message::Bound(..., yields = false)` across
+//!    all eligible pinned candidates concurrently and awaits their replies alongside an
+//!    event-driven cancellation channel (`crossbeam_channel::Select`), releasing whichever region
+//!    clears first and cancelling the rest once `bytes` is met or `Event::LiftReclaim` arrives.
+//! 3. **Lift**: on `Event::LiftReclaim { gpu }`, cancels active bounds immediately via
+//!    `Message::LiftBound`, awaits unwinding reclaim workers on their condvar, and regrows KV
+//!    regions once no other epoch shares `gpu`.
 
-mod host;
 mod peer_return;
 mod state;
 mod watch;
 
-pub(crate) use host::{adopt_existing_switch_host, detach_switch_host, lift_reclaim};
 pub(crate) use state::SwitchHostState;
 pub(crate) use watch::{ReclaimSignal, ReclaimWatch};
 
@@ -37,7 +32,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Select, Sender};
 use proto::config::EngineConfig;
 use service::lock;
 
@@ -45,15 +40,15 @@ use self::peer_return::{
     PeerReturn, offload_tail_unheld, partial_release_from, release_parked_owned_tail,
     release_region_tail, return_peer_borrowed_segments,
 };
-use self::state::GroupClaim;
+use self::state::{GroupClaim, wait_workers_idle};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
 use crate::scheduler::{Bounded, Message};
 use crate::storage::client::{ReclaimGpuInfo, StorageClient};
 
 /// Runs a coalesced `Event::Reclaim` job dispatched for `gpu` on a detached reclaim worker,
-/// coalescing sibling GPUs that share the same TP/TEP KV region(s) into one unified Pass 1 /
-/// Pass 2 pass while allowing disjoint GPU/region groups to reclaim in parallel.
+/// coalescing sibling GPUs that share the same TP/TEP KV region(s) into one unified reclaim pass
+/// while allowing disjoint GPU/region groups to reclaim in parallel.
 pub(crate) fn reclaim_queued_gpu(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
@@ -66,95 +61,105 @@ pub(crate) fn reclaim_queued_gpu(
     let Some((bytes, start_lift_epoch)) = lock(switch_host).take_queued(gpu) else {
         return Ok(());
     };
-    reclaim_gpu_with_budgets_at(
+    reclaim_gpu_inner(
         schedulers,
         head,
         binding,
         switch_host,
-        config,
         (gpu, bytes, start_lift_epoch),
-        (FAST_RECLAIM_WAIT, RECLAIM_WAIT_BUDGET, true),
+        (config.worker.watchdog_timeout, true),
     )
 }
 
-/// Short settle timeout for empty-tail and unpinned (`past_running == 0`) fast-harvest bounds in
-/// Pass 1: normally finishes in one batch + `Resize` round-trip (~5-20 ms) and never blocks
-/// sibling regions behind a long running-request wait.
-const FAST_RECLAIM_WAIT: Duration = Duration::from_secs(2);
-
-/// Total non-preempting wait budget shared across ALL pinned (`past_running > 0`) candidate
-/// regions of a single `Event::Reclaim` in Pass 2 (`yields = false`). Strictly below one-third of
-/// the Storage Server's 30 s `DEFAULT_PENDING_DEADLINE` so Pass 2 exits `Message::Bound` in waves,
-/// runs `partial_release_from` on newly drained tail pages, and reports `Reclaimed(exhausted =
-/// false)` well before the Storage Server expires the pending admission.
-const RECLAIM_WAIT_BUDGET: Duration = Duration::from_secs(8);
-
-/// Incremental Pass 2 checkpoint slice within [`RECLAIM_WAIT_BUDGET`]: after each wave slice
-/// returns `Bounded::Held`, any newly drained tail segments in `[reach..units)` are immediately
-/// withdrawn and released to the Storage Server and newly unheld blocks are offloaded before the
-/// next slice resumes, instead of holding partial progress back until the full 8 s budget expires.
-const PASS2_WAVE_SLICE: Duration = Duration::from_secs(2);
-
-/// Splits the remaining shared Pass 2 wait budget (`budget_end`) evenly across
-/// `remaining_candidates`, returning `None` once the shared budget is exhausted.
-fn wait_slice(now: Instant, budget_end: Instant, remaining_candidates: usize) -> Option<Instant> {
-    let remaining = budget_end.checked_duration_since(now)?;
-    if remaining.is_zero() {
-        return None;
-    }
-    let divisor = u32::try_from(remaining_candidates.max(1)).unwrap_or(u32::MAX);
-    Some(now + remaining / divisor)
-}
-
-/// Poll cadence while awaiting a scheduler `Message::Bound` reply so a concurrent
-/// `Event::LiftReclaim` or `Command::Grow` that raced ahead of `Message::Bound` immediately
-/// re-issues `Message::LiftBound` and aborts without waiting for the multi-second Pass 2 deadline.
-const BOUND_CANCEL_POLL: Duration = Duration::from_millis(25);
-
-/// RAII guard ensuring an active reclaim group's region claims are always released from
-/// [`SwitchHostState`] on early return or error.
-struct ActiveGroupGuard<'a> {
-    switch_host: &'a Mutex<SwitchHostState>,
-    gid: Option<u64>,
-}
-
-impl<'a> ActiveGroupGuard<'a> {
-    fn new(switch_host: &'a Mutex<SwitchHostState>, gid: Option<u64>) -> Self {
-        Self { switch_host, gid }
+/// Responds to `Event::LiftReclaim { gpu }` on the serial operations thread: awaits any unwinding
+/// cancelled reclaim workers, re-issues region resizes, and regrows KV cache segments once no
+/// other epoch shares `gpu`.
+pub(crate) fn lift_reclaim(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    switch_host: &Mutex<SwitchHostState>,
+    gpu: [u8; 16],
+    lift_gen: u64,
+) -> Result<()> {
+    let (should_grow, workers) = {
+        let mut state = lock(switch_host);
+        if !state.is_current_lift(gpu, lift_gen) {
+            return Ok(());
+        }
+        state.active_gpus.remove(&gpu);
+        (
+            state.active_gpus.is_empty() && state.pending_reclaim.is_empty(),
+            state.worker_tracker(),
+        )
+    };
+    if !should_grow {
+        return Ok(());
     }
 
-    fn gid(&self) -> Option<u64> {
-        self.gid
-    }
-
-    /// Releases the active group and returns all non-cancelled coalesced GPUs (or `[fallback_gpu]`
-    /// for direct ungrouped test invocations).
-    fn finish(&mut self, fallback_gpu: [u8; 16], fallback_lift_epoch: u64) -> Vec<[u8; 16]> {
-        if let Some(gid) = self.gid.take() {
-            lock(self.switch_host).finish_group(gid)
-        } else if lock(self.switch_host).is_reclaim_cancelled(fallback_gpu, fallback_lift_epoch) {
-            Vec::new()
-        } else {
-            vec![fallback_gpu]
+    wait_workers_idle(&workers);
+    {
+        let state = lock(switch_host);
+        if !state.is_current_lift(gpu, lift_gen)
+            || !state.active_gpus.is_empty()
+            || !state.pending_reclaim.is_empty()
+        {
+            return Ok(());
         }
     }
-}
 
-impl Drop for ActiveGroupGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(gid) = self.gid.take() {
-            let _ = lock(self.switch_host).finish_group(gid);
-        }
+    if let Err(error) = epoch::grow_regions(schedulers, head, binding) {
+        tracing::warn!(
+            gpu = %platform::DeviceUuid(gpu),
+            %error,
+            "re-issuing region resizes after Event::LiftReclaim failed"
+        );
     }
+
+    if gpu_reclaim_info(head, binding, gpu).is_ok_and(|info| info.has_other_epoch) {
+        return Ok(());
+    }
+
+    if let Err(error) = epoch::grow(schedulers, head, binding) {
+        tracing::warn!(
+            gpu = %platform::DeviceUuid(gpu),
+            %error,
+            "regrowing KV cache after Event::LiftReclaim encountered an error"
+        );
+    }
+    Ok(())
 }
 
-/// Parameters shared by every region-tail withdrawal/release inside one [`reclaim_gpu`] run.
+/// Retired dynamic temporary switch-host adoption (no-op stub retained across Wave 1 for
+/// sibling-owned control/job modules; removed once Wave 1 merges).
+pub(crate) fn adopt_existing_switch_host(
+    _schedulers: &[Sender<Message>],
+    _head: &StorageClient,
+    _binding: &WeightBinding,
+    _switch_host: &Mutex<SwitchHostState>,
+    _config: &EngineConfig,
+) -> Result<u32> {
+    Ok(0)
+}
+
+/// Retired dynamic temporary switch-host detachment (no-op stub retained across Wave 1 for
+/// sibling-owned control/job modules; removed once Wave 1 merges).
+pub(crate) fn detach_switch_host(
+    _schedulers: &[Sender<Message>],
+    _head: &StorageClient,
+    _binding: &WeightBinding,
+    _switch_host: &Mutex<SwitchHostState>,
+    _force: bool,
+) -> Result<()> {
+    Ok(())
+}
+
+/// Parameters shared by every region-tail withdrawal/release inside one reclaim run.
 pub(super) struct ReleaseContext<'a> {
     pub(super) schedulers: &'a [Sender<Message>],
     pub(super) head: &'a StorageClient,
     pub(super) binding: &'a WeightBinding,
     pub(super) switch_host: &'a Mutex<SwitchHostState>,
-    pub(super) config: &'a EngineConfig,
     pub(super) gpu: [u8; 16],
     pub(super) start_lift_epoch: u64,
     pub(super) active_group: Option<u64>,
@@ -174,10 +179,10 @@ impl ReleaseContext<'_> {
         }
     }
 
-    /// Sends a non-preempting `Message::Bound` to `inbox` and awaits its outcome while polling
-    /// [`Self::is_cancelled`] every [`BOUND_CANCEL_POLL`]. If a concurrent `LiftReclaim` or
-    /// `Command::Grow` raced ahead of sending `Message::Bound`, sends `Message::LiftBound` and
-    /// returns `Ok(Some(Bounded::Ended(0)))` immediately instead of waiting for `deadline`.
+    /// Sends a non-preempting `Message::Bound` to `inbox` and blocks via
+    /// `crossbeam_channel::select!` on both the scheduler reply and the event-driven cancellation
+    /// channel registered in [`SwitchHostState`], sending `Message::LiftBound` immediately if
+    /// cancelled.
     pub(super) fn ask_bound(
         &self,
         inbox: &Sender<Message>,
@@ -186,14 +191,17 @@ impl ReleaseContext<'_> {
         kept: u32,
         deadline: Instant,
     ) -> Result<Option<Bounded>> {
-        ask_bound_until_cancelled(inbox, (scheduler, region, kept, deadline), || {
-            self.is_cancelled()
-        })
+        ask_bound_event_driven(
+            inbox,
+            (scheduler, region, kept, deadline),
+            self.switch_host,
+            (self.gpu, self.start_lift_epoch, self.active_group),
+        )
     }
 }
 
 /// Sends a non-preempting `Message::Bound` and aborts immediately via `Message::LiftBound` if
-/// `switch_host` records cancellation for `(gpu, start_lift_epoch)` while waiting.
+/// `switch_host` cancels `(gpu, start_lift_epoch)` while waiting.
 #[cfg(test)]
 pub(super) fn ask_bound_with_state(
     inbox: &Sender<Message>,
@@ -201,42 +209,49 @@ pub(super) fn ask_bound_with_state(
     switch_host: &Mutex<SwitchHostState>,
     (gpu, start_lift_epoch): ([u8; 16], u64),
 ) -> Result<Option<Bounded>> {
-    ask_bound_until_cancelled(inbox, (scheduler, region, kept, deadline), || {
-        lock(switch_host).is_reclaim_cancelled(gpu, start_lift_epoch)
-    })
+    ask_bound_event_driven(
+        inbox,
+        (scheduler, region, kept, deadline),
+        switch_host,
+        (gpu, start_lift_epoch, None),
+    )
 }
 
-fn ask_bound_until_cancelled(
+fn ask_bound_event_driven(
     inbox: &Sender<Message>,
     (scheduler, region, kept, deadline): (usize, u8, u32, Instant),
-    is_cancelled: impl Fn() -> bool,
+    switch_host: &Mutex<SwitchHostState>,
+    (gpu, start_lift_epoch, active_group): ([u8; 16], u64, Option<u64>),
 ) -> Result<Option<Bounded>> {
-    if is_cancelled() {
+    let Some((waiter_id, cancel_rx)) =
+        lock(switch_host).register_cancel_waiter(gpu, start_lift_epoch, active_group)
+    else {
         return Ok(Some(Bounded::Ended(0)));
-    }
+    };
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-    inbox
+    if inbox
         .send(Message::Bound(region, kept, deadline, false, reply_tx))
-        .map_err(|_| stopped(scheduler))?;
-    loop {
-        match reply_rx.recv_timeout(BOUND_CANCEL_POLL) {
-            Ok(outcome) => return Ok(Some(outcome)),
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                return Err(stopped(scheduler));
-            }
-            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                if is_cancelled() {
-                    let _ = inbox.send(Message::LiftBound(Some(region)));
-                    return Ok(Some(Bounded::Ended(0)));
-                }
-            }
-        }
+        .is_err()
+    {
+        lock(switch_host).unregister_cancel_waiter(waiter_id);
+        return Err(stopped(scheduler));
     }
+    let result = crossbeam_channel::select! {
+        recv(reply_rx) -> outcome => match outcome {
+            Ok(bounded) => Ok(Some(bounded)),
+            Err(_) => Err(stopped(scheduler)),
+        },
+        recv(cancel_rx) -> _ => {
+            let _ = inbox.send(Message::LiftBound(Some(region)));
+            Ok(Some(Bounded::Ended(0)))
+        }
+    };
+    lock(switch_host).unregister_cancel_waiter(waiter_id);
+    result
 }
 
 /// Queries `gpu`'s Storage Server reclaim context (`host_link_bytes_per_second`,
-/// `shared_cache_segments`, `has_other_epoch`) from the host that owns `gpu` (local `head` on
-/// this host, or the peer's local `hosts` connection over the peer link).
+/// `shared_cache_segments`, `has_other_epoch`) from the host that owns `gpu`.
 pub(crate) fn gpu_reclaim_info(
     head: &StorageClient,
     binding: &WeightBinding,
@@ -249,7 +264,7 @@ pub(crate) fn gpu_reclaim_info(
 }
 
 /// Reports switch reclaim outcome (`Request::Reclaimed`) for `gpu` to the host Storage Server that
-/// owns `gpu` (the peer's local `hosts` connection for a peer GPU, or local `head` otherwise).
+/// owns `gpu`.
 pub(crate) fn report_reclaimed(
     head: &StorageClient,
     binding: &WeightBinding,
@@ -295,9 +310,8 @@ pub(super) fn inspect_candidate_tail(
     Ok(Some((tail, unheld_keys)))
 }
 
-/// Candidate KV region on `gpu` inspected before reclaiming so regions with an empty tail or
-/// zero running requests past the target bound are always reclaimed before regions pinned by live
-/// requests (e.g., dual-arena read-only prefix cache `kv_ro` ahead of active read-write `kv_rw`).
+/// Candidate KV region on `gpu` inspected before reclaiming so empty and unpinned tails are
+/// harvested ahead of regions pinned by live requests.
 pub(super) struct ReclaimCandidate {
     pub(super) index: usize,
     pub(super) name: String,
@@ -321,18 +335,6 @@ pub(super) struct ReclaimCandidate {
 
 /// Whether a candidate blocked by running requests or `NoStarveWriteArena` should keep
 /// `exhausted = false` because non-starving progress remains possible on this GPU.
-///
-/// Returns `true` when either:
-/// - `allows_bound` is `true` (a non-preempting Pass 2 `Message::Bound` is permitted, such as on
-///   retained `kv_ro` or single-arena KV), or
-/// - `has_retained_releasable` is `true` (another retained `kv_ro` region still holds unshared
-///   releasable segments on this GPU).
-///
-/// Returns `false` once every retained `kv_ro` region has reached its minimum floor (`from = 1`)
-/// and `NoStarveWriteArena` forbids bounding the remaining writable `kv_rw` below `running_reach`:
-/// after `Step 1a` (`empty_tail`) harvests any free tail above `running_reach`, no further
-/// non-starving reclaim is possible, so reporting `exhausted = true` prevents tight
-/// `Event::Reclaim` spin loops.
 pub(super) const fn running_block_keeps_non_exhausted(
     allows_bound: bool,
     has_retained_releasable: bool,
@@ -341,12 +343,10 @@ pub(super) const fn running_block_keeps_non_exhausted(
 }
 
 /// Computes the fewest tail segments (from segment 1 upward) of `table` needed to free at least
-/// `needed_bytes` of unshared physical GPU memory (segments in `shared_segments` are held by
-/// another epoch too and free 0 physical bytes when released), returning `(first_segment,
-/// kept_units)`.
+/// `needed_bytes` of unshared physical GPU memory, returning `(first_segment, kept_units)`.
 pub(super) fn tail_plan(
     table: &[(storage::Segment, u32, u32)],
-    shared_segments: &std::collections::BTreeSet<storage::Segment>,
+    shared_segments: &BTreeSet<storage::Segment>,
     reserved: u32,
     unit_bytes: u64,
     needed_bytes: u64,
@@ -377,48 +377,6 @@ pub(super) fn tail_plan(
     Some((first, start.saturating_sub(reserved)))
 }
 
-/// Unpinned-tail headroom target for retained `kv_ro` arenas during Pass 1 switch reclaim.
-///
-/// Successor startup allocates weights, workspaces, and CUDA graph pools in dozens of small
-/// increments (a few MiB to tens of MiB). Freeing only exact `bytes` leaves near-zero headroom
-/// and triggers a rapid storm of 1–5 segment reclaim cycles, each paying full `InspectTail` +
-/// `Bound` + 4-rank `retain` overhead. When a retained `kv_ro` arena holds abundant unpinned tail
-/// strictly above `running_reach`, harvesting up to one 2 GiB quantum in a single Pass 1 shrink
-/// amortizes synchronization overhead across subsequent startup allocations without touching
-/// pinned running requests or Pass 2 waits.
-const SWITCH_RECLAIM_PASS1_HEADROOM: u64 = 2 << 30;
-
-/// Computes the Pass 1 harvest byte target for one candidate region.
-///
-/// Expands small demands up to `quantum` strictly on retained `kv_ro` arenas with large releasable
-/// capacity (`>= 4 * quantum`), capped by both `unpinned_tail_bytes` (never encroaching on
-/// `running_reach`) and `releasable_bytes / 4`. Non-retained arenas (`kv_rw`), Pass 2 waits, and
-/// small pools always receive exact `required`.
-pub(super) fn switch_reclaim_pass1_target(
-    required: u64,
-    retained: bool,
-    unpinned_tail_bytes: u64,
-    releasable_bytes: u64,
-    quantum: u64,
-) -> u64 {
-    if !retained || quantum == 0 || releasable_bytes < quantum.saturating_mul(4) {
-        return required;
-    }
-    let headroom = quantum.min(unpinned_tail_bytes).min(releasable_bytes / 4);
-    required.max(headroom)
-}
-
-/// Responds to `Event::Reclaim { gpu, bytes }` on the serial operations thread without preempting
-/// any running request (`yields = false`).
-///
-/// Executes in two passes so a pinned region (`past_running > 0`) never stalls harvesting free
-/// space from sibling regions:
-/// 1. **Pass 1 (fast harvest across all candidate regions)**: harvests empty tail segments above
-///    `reach`, offloads unheld cached tail blocks, and immediately shrinks every unpinned region
-///    (`past_running == 0`) under [`FAST_RECLAIM_WAIT`], deferring pinned regions without waiting.
-/// 2. **Pass 2 (shared bounded wait)**: only when Pass 1 freed less than `bytes`, waits across
-///    deferred pinned regions under one shared [`RECLAIM_WAIT_BUDGET`] strictly below the Storage
-///    Server's 30 s pending reclaim deadline so partial tail releases land in progressive waves.
 #[cfg(test)]
 pub(crate) fn reclaim_gpu(
     schedulers: &[Sender<Message>],
@@ -429,62 +387,49 @@ pub(crate) fn reclaim_gpu(
     gpu: [u8; 16],
     bytes: u64,
 ) -> Result<()> {
-    reclaim_gpu_with_budgets(
+    reclaim_gpu_with_deadline(
         schedulers,
         head,
         binding,
         switch_host,
-        config,
         gpu,
         bytes,
-        FAST_RECLAIM_WAIT,
-        RECLAIM_WAIT_BUDGET,
+        config.worker.watchdog_timeout,
     )
 }
 
 #[cfg(test)]
-#[expect(clippy::too_many_arguments)]
-pub(super) fn reclaim_gpu_with_budgets(
+pub(super) fn reclaim_gpu_with_deadline(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
-    config: &EngineConfig,
     gpu: [u8; 16],
     bytes: u64,
-    fast_wait: Duration,
-    wait_budget: Duration,
+    wait: Duration,
 ) -> Result<()> {
     let start_lift_epoch = lock(switch_host).enter_direct_reclaim(gpu);
-    reclaim_gpu_with_budgets_at(
+    reclaim_gpu_inner(
         schedulers,
         head,
         binding,
         switch_host,
-        config,
         (gpu, bytes, start_lift_epoch),
-        (fast_wait, wait_budget, false),
+        (wait, false),
     )
 }
 
-fn reclaim_gpu_with_budgets_at(
+fn reclaim_gpu_inner(
     schedulers: &[Sender<Message>],
     head: &StorageClient,
     binding: &WeightBinding,
     switch_host: &Mutex<SwitchHostState>,
-    config: &EngineConfig,
     (gpu, mut bytes, start_lift_epoch): ([u8; 16], u64, u64),
-    (fast_wait, wait_budget, coalesce_shared_regions): (Duration, Duration, bool),
+    (wait, coalesce_shared_regions): (Duration, bool),
 ) -> Result<()> {
-    let reclaim_started = Instant::now();
     if lock(switch_host).is_reclaim_cancelled(gpu, start_lift_epoch) {
         return Ok(());
     }
-    // First determine whether this engine actually touches `gpu` (via its KV regions' rank rooms
-    // across local and peer ranks, falling back to `serves_gpu_or_rankless` if the session has no
-    // KV regions). A sibling replica of the same `(deployment, epoch)` placed exclusively on other
-    // GPUs must ignore foreign `Event::Reclaim` signals rather than polluting `active_gpus` or
-    // reporting `exhausted = true` on behalf of the entire epoch.
     let mut touches_gpu = false;
     let mut saw_kv_region = false;
     let mut matching_regions = Vec::new();
@@ -499,8 +444,6 @@ fn reclaim_gpu_with_budgets_at(
             saw_kv_region = true;
             let groups = epoch::groups_of(&open, index);
             let rooms = binding.device_rooms(&groups, number)?;
-            // If the binding has ranks (real serving), only touch regions that include `gpu`;
-            // in rankless CPU tests (`rooms.is_empty()`), use `stated.part_bytes`.
             let unit_bytes = if rooms.is_empty() {
                 touches_gpu = true;
                 stated.part_bytes
@@ -520,19 +463,10 @@ fn reclaim_gpu_with_budgets_at(
     }
     if !touches_gpu {
         lock(switch_host).clear_foreign_gpu(gpu, start_lift_epoch);
-        tracing::debug!(
-            gpu = %platform::DeviceUuid(gpu),
-            requested_bytes = bytes,
-            "ignoring Event::Reclaim for GPU not served by this engine"
-        );
         return Ok(());
     }
 
-    // Claim all matching KV regions as a single coalesced group so concurrent `Event::Reclaim`s on
-    // sibling GPUs sharing the same TP/TEP KV region execute ONE unified Pass 1 / Pass 2 pass and
-    // report progress for all coalesced GPUs together, while disjoint GPU/region groups proceed in
-    // true parallel.
-    let mut group_guard = if coalesce_shared_regions && !matching_regions.is_empty() {
+    let active_group = if coalesce_shared_regions && !matching_regions.is_empty() {
         let region_numbers: Vec<u8> = matching_regions
             .iter()
             .map(|&(_, number, _, _, _)| number)
@@ -554,14 +488,97 @@ fn reclaim_gpu_with_budgets_at(
         ) {
             GroupClaim::Owner { gid, demand_bytes } => {
                 bytes = demand_bytes;
-                ActiveGroupGuard::new(switch_host, Some(gid))
+                Some(gid)
             }
             GroupClaim::Coalesced | GroupClaim::Cancelled => return Ok(()),
         }
     } else {
-        ActiveGroupGuard::new(switch_host, None)
+        None
     };
-    let active_group = group_guard.gid();
+
+    let outcome = reclaim_claimed_regions(
+        schedulers,
+        head,
+        binding,
+        switch_host,
+        (gpu, bytes, start_lift_epoch, active_group),
+        wait,
+        matching_regions,
+    );
+    let reported_peers = if let Some(gid) = active_group {
+        lock(switch_host).finish_group(gid)
+    } else if lock(switch_host).is_reclaim_cancelled(gpu, start_lift_epoch) {
+        Vec::new()
+    } else {
+        vec![gpu]
+    };
+
+    let Some((freed_bytes, exhausted, credited_peers)) = outcome? else {
+        return Ok(());
+    };
+    if reported_peers.is_empty() {
+        return Ok(());
+    }
+    let mut already_reported: BTreeSet<[u8; 16]> = BTreeSet::new();
+    for peer_gpu in reported_peers {
+        if let Err(error) = report_reclaimed(head, binding, peer_gpu, exhausted) {
+            if peer_gpu == gpu {
+                return Err(error);
+            }
+            tracing::warn!(
+                gpu = %platform::DeviceUuid(peer_gpu),
+                %error,
+                "reporting coalesced reclaim outcome for sibling GPU failed"
+            );
+        }
+        already_reported.insert(peer_gpu);
+    }
+    for peer_gpu in credited_peers {
+        if already_reported.contains(&peer_gpu) {
+            continue;
+        }
+        if let Err(error) = report_reclaimed(head, binding, peer_gpu, false) {
+            tracing::warn!(
+                gpu = %platform::DeviceUuid(peer_gpu),
+                %error,
+                "reporting shared-release reclaim progress for peer GPU failed"
+            );
+        }
+    }
+    tracing::info!(
+        gpu = %platform::DeviceUuid(gpu),
+        reported_gpus = already_reported.len(),
+        requested_bytes = bytes,
+        freed_bytes,
+        exhausted,
+        "reported switch reclaim outcome to the Storage Server"
+    );
+    Ok(())
+}
+
+type MatchingRegion = (
+    usize,
+    u8,
+    Vec<storage::runtime::GroupId>,
+    u64,
+    Vec<[u8; 16]>,
+);
+
+/// Reclaim pass outcome: `(freed_bytes, exhausted, credited_peers)`.
+type ReclaimOutcome = (u64, bool, BTreeSet<[u8; 16]>);
+
+/// Executes immediate unpinned tail harvest and concurrent non-preempting wait across pinned
+/// candidates for an already-claimed region group, returning `Some((freed_bytes, exhausted,
+/// credited_peers))` to report or `None` when cancelled.
+fn reclaim_claimed_regions(
+    schedulers: &[Sender<Message>],
+    head: &StorageClient,
+    binding: &WeightBinding,
+    switch_host: &Mutex<SwitchHostState>,
+    (gpu, bytes, start_lift_epoch, active_group): ([u8; 16], u64, u64, Option<u64>),
+    wait: Duration,
+    matching_regions: Vec<MatchingRegion>,
+) -> Result<Option<ReclaimOutcome>> {
     let is_cancelled = || {
         let state = lock(switch_host);
         match active_group {
@@ -570,7 +587,7 @@ fn reclaim_gpu_with_budgets_at(
         }
     };
     if is_cancelled() {
-        return Ok(());
+        return Ok(None);
     }
 
     let info = gpu_reclaim_info(head, binding, gpu)?;
@@ -578,15 +595,6 @@ fn reclaim_gpu_with_budgets_at(
     let shared_segments = info.shared_cache_segments;
     let empty_shared = BTreeSet::new();
 
-    // Collect EVERY KV region touching `gpu` that has unshared releasable segments past segment 0
-    // so a region pinned by running requests (such as `kv_rw`) never shadows another region with
-    // unpinned or empty tail segments (such as `kv_ro`), and already-shared segments (`epochs.len()
-    // > 1`) on retained regions are skipped instead of stripped fruitlessly.
-    //
-    // In dual-arena `"always"` mode (`[kv_rw, kv_ro]`), ONLY `kv_ro` (`device_regs[1]`) shares
-    // its StorageServer segments across epochs; `kv_rw` (`device_regs[0]`, `MutableArena`) is
-    // keyed per-epoch (`column = 3`, own `epoch`), so its storages are never shared with another
-    // epoch even when `kv_ro` shares `(epoch, ordinal)` indices in `SegmentIndex`.
     let mut candidates = Vec::new();
     {
         let (open, opened) = epoch::session(head)?;
@@ -659,26 +667,12 @@ fn reclaim_gpu_with_budgets_at(
     }
 
     if candidates.is_empty() {
-        if is_cancelled() {
-            return Ok(());
-        }
-        let reported_peers = group_guard.finish(gpu, start_lift_epoch);
-        for peer_gpu in reported_peers {
-            tracing::info!(
-                gpu = %platform::DeviceUuid(peer_gpu),
-                requested_bytes = bytes,
-                "no releasable KV segments past segment 0 remain on GPU; reporting reclaim exhausted"
-            );
-            report_reclaimed(head, binding, peer_gpu, true)?;
-        }
-        return Ok(());
+        return Ok((!is_cancelled()).then_some((0, true, BTreeSet::new())));
     }
 
-    // Inspect every candidate's tail occupancy up front so we reclaim empty or unpinned tails
-    // first before ever waiting on a region with running requests past the bound.
     for candidate in &mut candidates {
         if is_cancelled() {
-            return Ok(());
+            return Ok(None);
         }
         let region_shared = if candidate.retained {
             &shared_segments
@@ -727,6 +721,7 @@ fn reclaim_gpu_with_budgets_at(
             candidate.unpinned_tail_bytes = unpinned_units.saturating_mul(candidate.unit_bytes);
         }
     }
+
     let entries: Vec<hlse_core::buffer_pool::TailReclaimEntry> = candidates
         .iter()
         .map(|c| hlse_core::buffer_pool::TailReclaimEntry {
@@ -747,14 +742,12 @@ fn reclaim_gpu_with_budgets_at(
             sorted_candidates.push(candidates.swap_remove(pos));
         }
     }
-    let candidates = sorted_candidates;
 
     let release_ctx = ReleaseContext {
         schedulers,
         head,
         binding,
         switch_host,
-        config,
         gpu,
         start_lift_epoch,
         active_group,
@@ -763,12 +756,12 @@ fn reclaim_gpu_with_budgets_at(
         empty_shared: &empty_shared,
     };
 
+    let deadline = Instant::now() + wait;
     let mut freed_bytes: u64 = 0;
-    let mut cancelled = false;
     let mut held_by_running = false;
     let mut any_unshared = false;
     let mut credited_peers: BTreeSet<[u8; 16]> = BTreeSet::new();
-    let mut deferred: Vec<ReclaimCandidate> = Vec::new();
+    let mut pinned: Vec<ReclaimCandidate> = Vec::new();
     let has_unshared_tail = |table: &[(storage::Segment, u32, u32)], retained: bool| -> bool {
         let shared = if retained {
             &shared_segments
@@ -780,23 +773,16 @@ fn reclaim_gpu_with_budgets_at(
             .skip(1)
             .any(|(seg, _, _)| !shared.contains(seg))
     };
-    // Track how many retained read-only cache candidates (`kv_ro`) still hold unshared releasable
-    // segments on this GPU so `allows_switch_reclaim_bound` enforces `NoReclaimRwBeforeRoReleasable`
-    // across both Pass 1 and Pass 2 without touching writable `kv_rw`.
-    let mut retained_releasable = candidates
+    let mut retained_releasable = sorted_candidates
         .iter()
         .filter(|c| c.retained && has_unshared_tail(&c.table, c.retained))
         .count();
 
-    // Pass 1: Fast harvest across EVERY candidate region before waiting on ANY pinned region.
-    // Harvests already-empty tails above `reach` (even on pinned regions), offloads unheld cached
-    // tail blocks, and immediately shrinks unpinned regions (`past_running == 0`) with
-    // `fast_wait`. Regions with running requests past `kept` are deferred to Pass 2 without
-    // blocking sibling regions.
-    for mut candidate in candidates {
+    // Stage 1: harvest every unpinned / empty tail across all candidates before waiting on any
+    // pinned region.
+    for mut candidate in sorted_candidates {
         if is_cancelled() {
-            cancelled = true;
-            break;
+            return Ok(None);
         }
         let remaining = bytes.saturating_sub(freed_bytes);
         if remaining == 0 {
@@ -808,21 +794,21 @@ fn reclaim_gpu_with_budgets_at(
         } else {
             &empty_shared
         };
-        let Some((_, _kept)) = tail_plan(
+        if tail_plan(
             &candidate.table,
             region_shared,
             candidate.reserved,
             candidate.unit_bytes,
             remaining,
-        ) else {
+        )
+        .is_none()
+        {
             if had_retained {
                 retained_releasable = retained_releasable.saturating_sub(1);
             }
             continue;
-        };
+        }
         any_unshared = true;
-        // Enforce `NoReclaimRwBeforeRoReleasable`: never touch writable `kv_rw` while any retained
-        // read-only cache (`kv_ro`) still has releasable segments on this GPU.
         if !candidate.retained && retained_releasable > 0 {
             held_by_running = true;
             continue;
@@ -831,40 +817,20 @@ fn reclaim_gpu_with_budgets_at(
             .get(candidate.scheduler)
             .ok_or_else(|| stopped(candidate.scheduler))?;
 
-        // Step 0a/0b (dual-arena `NoBorrowedPeerDetach` + parked-handle fast path): return any
-        // handles owned by `candidate` that are currently borrowed by its peer subregion into
-        // `DualPool::free_slots`, then immediately release parked owned tail handles without
-        // evicting or unmapping any live mapped slot.
-        let dual_info = match return_peer_borrowed_segments(
-            &release_ctx,
-            &mut candidate,
-            Instant::now() + fast_wait,
-            fast_wait,
-        )? {
+        let dual_info = match return_peer_borrowed_segments(&release_ctx, &mut candidate, deadline)?
+        {
             PeerReturn::Ready(info) => info,
             PeerReturn::Held => {
-                // Defer to Pass 2 so the retained peer can park borrowed handles under the shared
-                // wait budget; Pass 2 itself sets `held_by_running` if the peer remains held.
-                deferred.push(candidate);
+                pinned.push(candidate);
                 continue;
             }
             PeerReturn::HeldWritable => {
                 held_by_running = true;
                 continue;
             }
-            PeerReturn::Cancelled => {
-                cancelled = true;
-                break;
-            }
+            PeerReturn::Cancelled => return Ok(None),
         };
         let dual_peer = dual_info.map(|info| info.peer_region);
-        let pass1_target = switch_reclaim_pass1_target(
-            remaining,
-            candidate.retained,
-            candidate.unpinned_tail_bytes,
-            candidate.releasable_bytes,
-            SWITCH_RECLAIM_PASS1_HEADROOM,
-        );
         if let Some(info) = dual_info {
             let parked_released = release_parked_owned_tail(
                 &release_ctx,
@@ -872,7 +838,7 @@ fn reclaim_gpu_with_budgets_at(
                 &mut candidate,
                 info,
                 region_shared,
-                pass1_target,
+                remaining,
                 &mut credited_peers,
             )?;
             freed_bytes = freed_bytes.saturating_add(parked_released);
@@ -880,24 +846,14 @@ fn reclaim_gpu_with_budgets_at(
         }
         let remaining = bytes.saturating_sub(freed_bytes);
         if remaining == 0 {
-            if had_retained && !has_unshared_tail(&candidate.table, true) {
-                retained_releasable = retained_releasable.saturating_sub(1);
-            }
             break;
         }
-        let pass1_target = switch_reclaim_pass1_target(
-            remaining,
-            candidate.retained,
-            candidate.unpinned_tail_bytes,
-            candidate.releasable_bytes,
-            SWITCH_RECLAIM_PASS1_HEADROOM,
-        );
-        let Some((_, kept)) = tail_plan(
+        let Some((first, kept)) = tail_plan(
             &candidate.table,
             region_shared,
             candidate.reserved,
             candidate.unit_bytes,
-            pass1_target,
+            remaining,
         ) else {
             if had_retained && !has_unshared_tail(&candidate.table, true) {
                 retained_releasable = retained_releasable.saturating_sub(1);
@@ -907,13 +863,7 @@ fn reclaim_gpu_with_budgets_at(
 
         let mut tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
 
-        // Step 1a: Immediately release any already-empty tail segments strictly above the
-        // authoritative `safe_reclaim_bound` using `fast_wait` so a pinned region's empty tail is
-        // harvested without a long wait. For writable `kv_rw`, `NoStarveWriteArena` requires
-        // `partial_kept > running_reach` strictly when `running_reach > 0`, so run Step 1a even
-        // when `state.reach == kept == state.running_reach` and round `partial_end` strictly past
-        // `running_reach` so empty segments above a boundary-aligned `running_reach` are never
-        // skipped.
+        // Harvest any already-empty tail strictly above `safe_reclaim_bound`.
         let mut released_empty_tail = false;
         if let Some((ref state, _)) = tail
             && (state.reach > kept
@@ -944,15 +894,14 @@ fn reclaim_gpu_with_budgets_at(
                     running_reach_bytes,
                     partial_kept_bytes,
                 ) {
-                    let deadline = Instant::now() + fast_wait;
-                    let empty_outcome = release_ctx.ask_bound(
+                    let outcome = release_ctx.ask_bound(
                         inbox,
                         candidate.scheduler,
                         candidate.number,
                         partial_kept,
                         deadline,
                     )?;
-                    match empty_outcome {
+                    match outcome {
                         Some(Bounded::Reached(reached_units)) => {
                             let bounded = epoch::bounded_mapped_segments(
                                 &candidate.table,
@@ -971,10 +920,6 @@ fn reclaim_gpu_with_budgets_at(
                                     &mut credited_peers,
                                 )?;
                                 freed_bytes = freed_bytes.saturating_add(released);
-                                candidate.unpinned_tail_bytes =
-                                    candidate.unpinned_tail_bytes.saturating_sub(released);
-                                candidate.releasable_bytes =
-                                    candidate.releasable_bytes.saturating_sub(released);
                                 released_empty_tail = released > 0;
                             }
                         }
@@ -990,16 +935,9 @@ fn reclaim_gpu_with_budgets_at(
                                 &mut credited_peers,
                             )?;
                             freed_bytes = freed_bytes.saturating_add(released);
-                            candidate.unpinned_tail_bytes =
-                                candidate.unpinned_tail_bytes.saturating_sub(released);
-                            candidate.releasable_bytes =
-                                candidate.releasable_bytes.saturating_sub(released);
                             released_empty_tail = released > 0;
                         }
-                        Some(Bounded::Ended(_)) => {
-                            cancelled = true;
-                            break;
-                        }
+                        Some(Bounded::Ended(_)) => return Ok(None),
                         Some(Bounded::Held { .. } | Bounded::Unkept { .. }) => {}
                     }
                 }
@@ -1008,25 +946,19 @@ fn reclaim_gpu_with_budgets_at(
 
         let remaining = bytes.saturating_sub(freed_bytes);
         if remaining == 0 {
-            if had_retained && !has_unshared_tail(&candidate.table, true) {
-                retained_releasable = retained_releasable.saturating_sub(1);
-            }
             break;
         }
-        let pass1_target = switch_reclaim_pass1_target(
-            remaining,
-            candidate.retained,
-            candidate.unpinned_tail_bytes,
-            candidate.releasable_bytes,
-            SWITCH_RECLAIM_PASS1_HEADROOM,
-        );
-        let Some((first, kept)) = tail_plan(
-            &candidate.table,
-            region_shared,
-            candidate.reserved,
-            candidate.unit_bytes,
-            pass1_target,
-        ) else {
+        let Some((first, kept)) = (if released_empty_tail {
+            tail_plan(
+                &candidate.table,
+                region_shared,
+                candidate.reserved,
+                candidate.unit_bytes,
+                remaining,
+            )
+        } else {
+            Some((first, kept))
+        }) else {
             if had_retained && !has_unshared_tail(&candidate.table, true) {
                 retained_releasable = retained_releasable.saturating_sub(1);
             }
@@ -1036,15 +968,15 @@ fn reclaim_gpu_with_budgets_at(
             tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
         }
 
-        // Step 1b: If running requests pin pages past `kept`, first harvest any completely
-        // unpinned cached tail strictly past `running_reach` on retained shared cache regions
-        // (`kv_ro`) in Pass 1 BEFORE touching writable workspace (`kv_rw`), then defer any
-        // remaining pinned shortfall to Pass 2.
         let past_running = tail.as_ref().map_or(0, |(state, _)| state.past_running);
         let running_reach_bytes = tail.as_ref().map_or(0, |(state, _)| {
             u64::from(state.running_reach).saturating_mul(candidate.part_bytes.max(1))
         });
         let kept_bytes = u64::from(kept).saturating_mul(candidate.part_bytes.max(1));
+
+        // If running requests pin pages past `kept`, harvest any unpinned cached tail strictly
+        // above `running_reach` on retained regions first, then defer the pinned remainder to
+        // concurrent Stage 2 waiting.
         if past_running > 0 {
             if candidate.retained
                 && let Some((ref state, _)) = tail
@@ -1081,11 +1013,8 @@ fn reclaim_gpu_with_budgets_at(
                             &unheld_keys,
                         )?
                     {
-                        cancelled = true;
-                        break;
+                        return Ok(None);
                     }
-                    let wait_started = Instant::now();
-                    let deadline = wait_started + fast_wait;
                     let outcome = release_ctx.ask_bound(
                         inbox,
                         candidate.scheduler,
@@ -1093,17 +1022,6 @@ fn reclaim_gpu_with_budgets_at(
                         unpinned_kept,
                         deadline,
                     )?;
-                    let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
-                    tracing::info!(
-                        phase = "unpinned_tail",
-                        gpu = %platform::DeviceUuid(gpu),
-                        region = candidate.number,
-                        kept = unpinned_kept,
-                        running_reach = state.running_reach,
-                        wait_ms,
-                        ?outcome,
-                        "completed Pass 1 unpinned-tail harvest above running_reach"
-                    );
                     match outcome {
                         Some(Bounded::Reached(reached_units)) => {
                             let bounded = epoch::bounded_mapped_segments(
@@ -1158,16 +1076,10 @@ fn reclaim_gpu_with_budgets_at(
                                 freed_bytes = freed_bytes.saturating_add(released);
                             }
                         }
-                        Some(Bounded::Ended(_)) => {
-                            cancelled = true;
-                            break;
-                        }
+                        Some(Bounded::Ended(_)) => return Ok(None),
                         Some(Bounded::Unkept { .. }) => {}
                     }
                     if freed_bytes >= bytes {
-                        if had_retained && !has_unshared_tail(&candidate.table, true) {
-                            retained_releasable = retained_releasable.saturating_sub(1);
-                        }
                         break;
                     }
                 }
@@ -1175,12 +1087,7 @@ fn reclaim_gpu_with_budgets_at(
             if had_retained && !has_unshared_tail(&candidate.table, true) {
                 retained_releasable = retained_releasable.saturating_sub(1);
             }
-            // Enforce `NoStarveWriteArena`: only defer into Pass 2 (and mark `held_by_running`)
-            // when `allows_switch_reclaim_bound` permits a non-preempting bound for the exact
-            // residual demand (retained `kv_ro` compacts via `evacuate_tail`; writable `kv_rw`
-            // must never be blocked below `running_reach` while requests run) or another retained
-            // `kv_ro` still holds releasable segments.
-            let mut allows_pass2 = false;
+            let mut allows_wait = false;
             if let Some((_, exact_kept)) = tail_plan(
                 &candidate.table,
                 region_shared,
@@ -1196,11 +1103,11 @@ fn reclaim_gpu_with_budgets_at(
                     running_reach_bytes,
                     exact_kept_bytes,
                 ) {
-                    allows_pass2 = true;
-                    deferred.push(candidate);
+                    allows_wait = true;
+                    pinned.push(candidate);
                 }
             }
-            if running_block_keeps_non_exhausted(allows_pass2, retained_releasable > 0) {
+            if running_block_keeps_non_exhausted(allows_wait, retained_releasable > 0) {
                 held_by_running = true;
             }
             continue;
@@ -1218,8 +1125,6 @@ fn reclaim_gpu_with_budgets_at(
             continue;
         }
 
-        // Step 1c: Lazily attach/grow switch host tier and offload unheld cached tail blocks for
-        // this unpinned region before issuing its short Pass 1 bound.
         if let Some((ref state, ref unheld_keys)) = tail
             && !offload_tail_unheld(
                 &release_ctx,
@@ -1230,27 +1135,11 @@ fn reclaim_gpu_with_budgets_at(
                 unheld_keys,
             )?
         {
-            cancelled = true;
-            break;
+            return Ok(None);
         }
 
-        let empty_tail = tail.as_ref().is_some_and(|(state, _)| state.reach <= kept);
-        let wait_started = Instant::now();
-        let deadline = wait_started + fast_wait;
         let outcome =
             release_ctx.ask_bound(inbox, candidate.scheduler, candidate.number, kept, deadline)?;
-        let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
-        tracing::info!(
-            phase = "fast_harvest",
-            gpu = %platform::DeviceUuid(gpu),
-            region = candidate.number,
-            kept,
-            empty_tail,
-            wait_ms,
-            ?outcome,
-            "completed Pass 1 fast-harvest phase for switch reclaim"
-        );
-
         let release_plan = match outcome {
             Some(Bounded::Reached(reached_units)) => {
                 let bounded = epoch::bounded_mapped_segments(
@@ -1267,15 +1156,16 @@ fn reclaim_gpu_with_budgets_at(
                 reach,
                 requests,
             }) => {
-                let partial = partial_release_from(inbox, &candidate, kept, units, reach)?;
-                if let Some((pos, bounded)) = partial {
+                if let Some((pos, bounded)) =
+                    partial_release_from(inbox, &candidate, kept, units, reach)?
+                {
                     let released = release_region_tail(
                         &release_ctx,
                         inbox,
                         &mut candidate,
                         (pos, bounded),
                         dual_peer,
-                        "fast_harvest_partial",
+                        "harvest_partial",
                         &mut credited_peers,
                     )?;
                     freed_bytes = freed_bytes.saturating_add(released);
@@ -1283,7 +1173,7 @@ fn reclaim_gpu_with_budgets_at(
                 if had_retained && !has_unshared_tail(&candidate.table, true) {
                     retained_releasable = retained_releasable.saturating_sub(1);
                 }
-                let allows_pass2 = requests > 0
+                let allows_wait = requests > 0
                     && bytes > freed_bytes
                     && hlse_core::buffer_pool::allows_switch_reclaim_bound(
                         candidate.retained,
@@ -1291,20 +1181,17 @@ fn reclaim_gpu_with_budgets_at(
                         u64::from(reach).saturating_mul(candidate.part_bytes.max(1)),
                         kept_bytes,
                     );
-                if allows_pass2 {
-                    deferred.push(candidate);
+                if allows_wait {
+                    pinned.push(candidate);
                 }
                 if requests > 0
-                    && running_block_keeps_non_exhausted(allows_pass2, retained_releasable > 0)
+                    && running_block_keeps_non_exhausted(allows_wait, retained_releasable > 0)
                 {
                     held_by_running = true;
                 }
                 continue;
             }
-            Some(Bounded::Ended(_)) => {
-                cancelled = true;
-                break;
-            }
+            Some(Bounded::Ended(_)) => return Ok(None),
             Some(Bounded::Unkept { .. }) => None,
         };
         if let Some((pos, bounded)) = release_plan {
@@ -1314,7 +1201,7 @@ fn reclaim_gpu_with_budgets_at(
                 &mut candidate,
                 (pos, bounded),
                 dual_peer,
-                "fast_harvest",
+                "harvest",
                 &mut credited_peers,
             )?;
             freed_bytes = freed_bytes.saturating_add(released);
@@ -1324,25 +1211,60 @@ fn reclaim_gpu_with_budgets_at(
         }
     }
 
-    // Pass 2: Only if Pass 1 fell short of `bytes`, wait across deferred pinned candidate regions
-    // under ONE shared bounded wait budget (`wait_budget`, strictly below Storage Server's 120 s
-    // deadline), splitting the remaining budget across remaining deferred candidates.
-    if !cancelled && !is_cancelled() && freed_bytes < bytes && !deferred.is_empty() {
-        let budget_end = Instant::now() + wait_budget;
-        let deferred_len = deferred.len();
-        for (idx, mut candidate) in deferred.into_iter().enumerate() {
+    // Stage 2: submit non-preempting `Message::Bound` concurrently across all remaining pinned
+    // candidates and `select!` across their replies and event-driven cancellation, releasing
+    // whichever region drains first without serial per-region slicing.
+    if !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
+        type BoundEntry = (
+            ReclaimCandidate,
+            usize,
+            u32,
+            Option<u8>,
+            crossbeam_channel::Receiver<Bounded>,
+        );
+
+        /// RAII guard lifting `Message::Bound` for every still-waiting candidate on any exit path
+        /// (cancellation, error `?`, disconnected reply, or normal exit).
+        struct BoundWaiters<'a> {
+            schedulers: &'a [Sender<Message>],
+            entries: Vec<BoundEntry>,
+        }
+
+        impl Drop for BoundWaiters<'_> {
+            fn drop(&mut self) {
+                for (c, ..) in &self.entries {
+                    if let Some(inbox) = self.schedulers.get(c.scheduler) {
+                        let _ = inbox.send(Message::LiftBound(Some(c.number)));
+                    }
+                }
+            }
+        }
+
+        /// RAII guard unregistering a Stage-2 `SwitchHostState::cancel_waiters` entry on every
+        /// exit path, including `?` errors and disconnected scheduler channels.
+        struct CancelRegistration<'a> {
+            switch_host: &'a Mutex<SwitchHostState>,
+            waiter_id: u64,
+        }
+
+        impl Drop for CancelRegistration<'_> {
+            fn drop(&mut self) {
+                lock(self.switch_host).unregister_cancel_waiter(self.waiter_id);
+            }
+        }
+
+        let mut waiting = BoundWaiters {
+            schedulers,
+            entries: Vec::with_capacity(pinned.len()),
+        };
+        for mut candidate in pinned {
             if is_cancelled() {
-                cancelled = true;
-                break;
+                return Ok(None);
             }
             let remaining = bytes.saturating_sub(freed_bytes);
             if remaining == 0 {
                 break;
             }
-            let Some(deadline) = wait_slice(Instant::now(), budget_end, deferred_len - idx) else {
-                held_by_running = true;
-                break;
-            };
             let region_shared = if candidate.retained {
                 &shared_segments
             } else {
@@ -1351,23 +1273,15 @@ fn reclaim_gpu_with_budgets_at(
             let inbox = schedulers
                 .get(candidate.scheduler)
                 .ok_or_else(|| stopped(candidate.scheduler))?;
-
-            let dual_info = match return_peer_borrowed_segments(
-                &release_ctx,
-                &mut candidate,
-                deadline,
-                fast_wait,
-            )? {
-                PeerReturn::Ready(info) => info,
-                PeerReturn::Held | PeerReturn::HeldWritable => {
-                    held_by_running = true;
-                    continue;
-                }
-                PeerReturn::Cancelled => {
-                    cancelled = true;
-                    break;
-                }
-            };
+            let dual_info =
+                match return_peer_borrowed_segments(&release_ctx, &mut candidate, deadline)? {
+                    PeerReturn::Ready(info) => info,
+                    PeerReturn::Held | PeerReturn::HeldWritable => {
+                        held_by_running = true;
+                        continue;
+                    }
+                    PeerReturn::Cancelled => return Ok(None),
+                };
             let dual_peer = dual_info.map(|info| info.peer_region);
             if let Some(info) = dual_info {
                 let parked_released = release_parked_owned_tail(
@@ -1385,7 +1299,7 @@ fn reclaim_gpu_with_budgets_at(
             if remaining == 0 {
                 break;
             }
-            let Some((_, kept)) = tail_plan(
+            let Some((first, kept)) = tail_plan(
                 &candidate.table,
                 region_shared,
                 candidate.reserved,
@@ -1394,7 +1308,6 @@ fn reclaim_gpu_with_budgets_at(
             ) else {
                 continue;
             };
-
             let tail = inspect_candidate_tail(head, inbox, &candidate, kept)?;
             let running_reach_bytes = tail.as_ref().map_or(0, |(state, _)| {
                 u64::from(state.running_reach).saturating_mul(candidate.part_bytes.max(1))
@@ -1421,67 +1334,60 @@ fn reclaim_gpu_with_budgets_at(
                     unheld_keys,
                 )?
             {
-                cancelled = true;
-                break;
+                return Ok(None);
             }
+            let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+            inbox
+                .send(Message::Bound(
+                    candidate.number,
+                    kept,
+                    deadline,
+                    false,
+                    reply_tx,
+                ))
+                .map_err(|_| stopped(candidate.scheduler))?;
+            waiting
+                .entries
+                .push((candidate, first, kept, dual_peer, reply_rx));
+        }
 
-            let mut empty_tail = tail.as_ref().is_some_and(|(state, _)| state.reach <= kept);
-            // Release newly drained tail segments in progressive `PASS2_WAVE_SLICE` waves within
-            // `deadline` rather than holding partial compaction progress until the full Pass 2
-            // budget expires, offloading newly unheld blocks between slices.
-            loop {
-                if is_cancelled() {
+        if !waiting.entries.is_empty() && freed_bytes < bytes {
+            let Some((waiter_id, cancel_rx)) =
+                lock(switch_host).register_cancel_waiter(gpu, start_lift_epoch, active_group)
+            else {
+                return Ok(None);
+            };
+            let _cancel_guard = CancelRegistration {
+                switch_host,
+                waiter_id,
+            };
+            let mut cancelled = false;
+            while !waiting.entries.is_empty() && freed_bytes < bytes {
+                let chosen = {
+                    let mut select = Select::new();
+                    let cancel_idx = select.recv(&cancel_rx);
+                    for (_, _, _, _, rx) in &waiting.entries {
+                        select.recv(rx);
+                    }
+                    let oper = select.select();
+                    let idx = oper.index();
+                    if idx == cancel_idx {
+                        let _ = oper.recv(&cancel_rx);
+                        None
+                    } else {
+                        let pos = idx - 1;
+                        let outcome = oper.recv(&waiting.entries[pos].4).ok();
+                        Some((pos, outcome))
+                    }
+                };
+                let Some((pos, outcome)) = chosen else {
                     cancelled = true;
                     break;
-                }
-                if let Some(gid) = active_group {
-                    bytes = bytes.max(lock(switch_host).group_demand_bytes(gid));
-                }
-                let remaining = bytes.saturating_sub(freed_bytes);
-                if remaining == 0 {
-                    break;
-                }
-                let now = Instant::now();
-                let Some(remaining_time) = deadline.checked_duration_since(now) else {
-                    held_by_running = true;
-                    break;
                 };
-                if remaining_time.is_zero() {
-                    held_by_running = true;
-                    break;
-                }
-                let Some((wave_first, wave_kept)) = tail_plan(
-                    &candidate.table,
-                    region_shared,
-                    candidate.reserved,
-                    candidate.unit_bytes,
-                    remaining,
-                ) else {
-                    break;
-                };
-                let slice_deadline = deadline.min(now + PASS2_WAVE_SLICE);
-                let wait_started = Instant::now();
-                let outcome = release_ctx.ask_bound(
-                    inbox,
-                    candidate.scheduler,
-                    candidate.number,
-                    wave_kept,
-                    slice_deadline,
-                )?;
-                let wait_ms = wait_started.elapsed().as_secs_f64() * 1e3;
-                tracing::info!(
-                    phase = "wait",
-                    gpu = %platform::DeviceUuid(gpu),
-                    region = candidate.number,
-                    kept = wave_kept,
-                    empty_tail,
-                    wait_ms,
-                    ?outcome,
-                    "completed Pass 2 bounded non-preempting wait phase for switch reclaim"
-                );
-
-                let mut wave_released = 0u64;
-                let mut stop_candidate = false;
+                let (mut candidate, first, kept, dual_peer, _) = waiting.entries.remove(pos);
+                let inbox = schedulers
+                    .get(candidate.scheduler)
+                    .ok_or_else(|| stopped(candidate.scheduler))?;
                 match outcome {
                     Some(Bounded::Reached(reached_units)) => {
                         let bounded = epoch::bounded_mapped_segments(
@@ -1489,9 +1395,9 @@ fn reclaim_gpu_with_budgets_at(
                             candidate.reserved,
                             reached_units,
                         );
-                        let release_from = wave_first.max(bounded as usize);
+                        let release_from = first.max(bounded as usize);
                         if release_from < candidate.table.len() {
-                            wave_released = release_region_tail(
+                            let released = release_region_tail(
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
@@ -1500,22 +1406,10 @@ fn reclaim_gpu_with_budgets_at(
                                 "wait",
                                 &mut credited_peers,
                             )?;
+                            freed_bytes = freed_bytes.saturating_add(released);
                         }
-                        stop_candidate = true;
                     }
-                    None => {
-                        let bounded = u32::try_from(wave_first).unwrap_or(u32::MAX);
-                        wave_released = release_region_tail(
-                            &release_ctx,
-                            inbox,
-                            &mut candidate,
-                            (wave_first, bounded),
-                            dual_peer,
-                            "wait",
-                            &mut credited_peers,
-                        )?;
-                        stop_candidate = true;
-                    }
+                    None => return Err(stopped(candidate.scheduler)),
                     Some(Bounded::Held {
                         units,
                         reach,
@@ -1525,118 +1419,40 @@ fn reclaim_gpu_with_budgets_at(
                             held_by_running = true;
                         }
                         if let Some((pos, bounded)) =
-                            partial_release_from(inbox, &candidate, wave_kept, units, reach)?
+                            partial_release_from(inbox, &candidate, kept, units, reach)?
                         {
-                            wave_released = release_region_tail(
+                            let released = release_region_tail(
                                 &release_ctx,
                                 inbox,
                                 &mut candidate,
                                 (pos, bounded),
                                 dual_peer,
-                                "wait_wave",
+                                "wait_partial",
                                 &mut credited_peers,
                             )?;
-                        }
-                        if slice_deadline >= deadline {
-                            stop_candidate = true;
-                        } else if let Some((ref state, ref unheld_keys)) =
-                            inspect_candidate_tail(head, inbox, &candidate, wave_kept)?
-                        {
-                            empty_tail = state.reach <= wave_kept;
-                            if !offload_tail_unheld(
-                                &release_ctx,
-                                inbox,
-                                candidate.number,
-                                wave_kept,
-                                state,
-                                unheld_keys,
-                            )? {
-                                cancelled = true;
-                                break;
-                            }
+                            freed_bytes = freed_bytes.saturating_add(released);
                         }
                     }
                     Some(Bounded::Ended(_)) => {
                         cancelled = true;
                         break;
                     }
-                    Some(Bounded::Unkept { .. }) => {
-                        stop_candidate = true;
-                    }
+                    Some(Bounded::Unkept { .. }) => {}
                 }
-                freed_bytes = freed_bytes.saturating_add(wave_released);
-                if stop_candidate || freed_bytes >= bytes {
-                    break;
-                }
+            }
+            drop(_cancel_guard);
+            drop(waiting);
+            if cancelled || is_cancelled() {
+                return Ok(None);
             }
         }
     }
 
-    if !cancelled && !is_cancelled() {
-        // Release the active region group BEFORE pacing or reporting so any immediate residual
-        // `Event::Reclaim` triggered by our `Reclaimed` report starts cleanly without colliding
-        // with our retiring group claim.
-        let reported_peers = group_guard.finish(gpu, start_lift_epoch);
-        if reported_peers.is_empty() {
-            return Ok(());
-        }
-        // Never report permanently exhausted while running requests still hold unshared pages
-        // past the non-preempting bound (`yields = false`): those pages free naturally once the
-        // requests finish, whereas explicit update cancellation ends the pending admission via
-        // `ExpirePending`. When no unshared segments exist on any candidate at all, report
-        // `exhausted = true` immediately so the Storage Server does not loop indefinitely.
-        let exhausted = freed_bytes == 0 && (!held_by_running || !any_unshared);
-        // When every unshared candidate was deferred without waiting (for instance, writable
-        // `kv_rw` holding borrowed handles inside `running_reach` under `NoStarveWriteArena`),
-        // pace the non-exhausted report briefly so the Storage Server's `renotify_remaining_shortfall`
-        // does not spin `Event::Reclaim` in a tight IPC loop while active decode completes.
-        if freed_bytes == 0 && !exhausted {
-            let pace = fast_wait.min(Duration::from_millis(50));
-            if let Some(remaining_pace) = pace.checked_sub(reclaim_started.elapsed())
-                && !remaining_pace.is_zero()
-            {
-                std::thread::sleep(remaining_pace);
-            }
-        }
-        let mut already_reported: BTreeSet<[u8; 16]> = BTreeSet::new();
-        for peer_gpu in reported_peers {
-            if let Err(error) = report_reclaimed(head, binding, peer_gpu, exhausted) {
-                if peer_gpu == gpu {
-                    return Err(error);
-                }
-                tracing::warn!(
-                    gpu = %platform::DeviceUuid(peer_gpu),
-                    %error,
-                    "reporting coalesced reclaim outcome for sibling GPU failed"
-                );
-            }
-            already_reported.insert(peer_gpu);
-        }
-        // Also report `Reclaimed(peer_gpu, false)` for any remaining peer GPU whose pre-release
-        // queued demand was cleared by our shared TP segment release so the Storage Server
-        // immediately re-emits any residual shortfall instead of waiting for the pending deadline.
-        for peer_gpu in credited_peers {
-            if already_reported.contains(&peer_gpu) {
-                continue;
-            }
-            if let Err(error) = report_reclaimed(head, binding, peer_gpu, false) {
-                tracing::warn!(
-                    gpu = %platform::DeviceUuid(peer_gpu),
-                    %error,
-                    "reporting shared-release reclaim progress for peer GPU failed"
-                );
-            }
-        }
-        tracing::info!(
-            gpu = %platform::DeviceUuid(gpu),
-            reported_gpus = already_reported.len(),
-            requested_bytes = bytes,
-            freed_bytes,
-            exhausted,
-            "reported switch reclaim outcome to the Storage Server"
-        );
+    if is_cancelled() {
+        return Ok(None);
     }
-    Ok(())
+    let exhausted = freed_bytes == 0 && (!held_by_running || !any_unshared);
+    Ok(Some((freed_bytes, exhausted, credited_peers)))
 }
 
 #[cfg(test)]

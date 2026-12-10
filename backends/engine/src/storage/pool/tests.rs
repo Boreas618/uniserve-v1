@@ -826,7 +826,7 @@ fn write_arena_bytes(
         .unwrap();
 }
 
-/// End-to-end GB200 GPU test of `write_protection = "always"`:
+/// End-to-end GPU test of `write_protection = "always"`:
 /// - Contiguous `[ImmutableArena | GuardPage | MutableArena]` conserving exact physical HBM;
 /// - `Publisher` locked to `SmCopier` (pdl=false, `E_ready`/`E_published`, WAW overlap drain,
 ///   uncommitted-trial publish barrier, `PerPage` metadata move);
@@ -995,9 +995,9 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
     cache
         .begin_migrate_segments(super::MigrationDirection::RoToRw, 1)
         .unwrap();
-    while !cache.poll_dual_retire_drained().unwrap() {
-        std::thread::yield_now();
-    }
+    cache
+        .wait_dual_retire_drained(std::time::Duration::from_secs(60))
+        .unwrap();
     let (ro, rw) = cache.complete_dual_retire().unwrap();
     assert_eq!((ro, rw), (5, 3));
     let mig_rw_off = mut_base + 2 * granularity;
@@ -1008,9 +1008,9 @@ fn dual_arena_always_mode_publishes_via_sm_copier_and_migrates_2mib_on_gpu() {
     cache
         .begin_migrate_segments(super::MigrationDirection::RwToRo, 1)
         .unwrap();
-    while !cache.poll_dual_retire_drained().unwrap() {
-        std::thread::yield_now();
-    }
+    cache
+        .wait_dual_retire_drained(std::time::Duration::from_secs(60))
+        .unwrap();
     let (ro, rw) = cache.complete_dual_retire().unwrap();
     assert_eq!((ro, rw), (6, 2));
     let mig_ro_dst = Page {

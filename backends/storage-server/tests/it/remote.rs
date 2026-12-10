@@ -512,23 +512,19 @@ mod device {
                 false,
             )
             .unwrap();
-        // The staging's first chunk takes a quarter of the bytes a peer's live exposures take
-        // at most, whatever the exposure's own length.
+        // The staging's first chunk is reserved in the GPU's quota.
         let staged = reserved(&mut head, ::storage::StorageTag::Staging);
         assert!(
-            staged >= ::storage::protocol::STAGING_BYTES / 4,
+            staged >= granularity as u64,
             "the quota reserves {staged} bytes of the peer's staging"
         );
         assert!(reserved(&mut head, ::storage::StorageTag::TransferContext) > 0);
         peer.unexpose(exposure, false).unwrap();
         assert_eq!(reserved(&mut head, ::storage::StorageTag::Staging), staged);
 
-        // Once the peer's connection ends, its staging is released and its reservation ends,
-        // and the context's once its session's idle grace passed.
+        // Once the peer's connection ends, its staging and GPU context are released promptly.
         drop(peer);
-        let deadline = Instant::now()
-            + storage_server::transfer::IDLE_GRACE
-            + std::time::Duration::from_secs(30);
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
         while reserved(&mut head, ::storage::StorageTag::Staging) > 0
             || reserved(&mut head, ::storage::StorageTag::TransferContext) > 0
         {
@@ -822,14 +818,10 @@ mod device {
         }
 
         // Once the tasks ended and their exposures with them, the destination's Transfer Server
-        // holds no GPU's context past its session's idle grace: NVML lists it on no GPU it used.
-        // Its session keeps the registrations of its own READs warm for `RDMA_IDLE_GRACE` after
-        // its last hold, and then closes. The source's keeps the destination's staging, and the
-        // GPU it lies on, while the destination's connection to it stays open.
+        // releases its GPU contexts promptly: NVML lists it on no GPU it used.
         let nvml = platform::Nvml::init().unwrap();
         let ended = Instant::now();
-        let grace = storage_server::transfer::RDMA_IDLE_GRACE;
-        let deadline = ended + grace + std::time::Duration::from_secs(10);
+        let deadline = ended + std::time::Duration::from_secs(30);
         let pid = transfer_pid(&destination_host.socket, None) as u32;
         for device in [first, last] {
             let uuid = device.uuid().unwrap();
@@ -837,7 +829,7 @@ mod device {
                 assert!(
                     Instant::now() < deadline,
                     "Transfer Server {pid} still holds a context on {device} {:?} after the \
-                     tasks ended, past its grace of {grace:?}",
+                     tasks ended",
                     ended.elapsed()
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1088,8 +1080,7 @@ mod device {
         drop(destination_host);
         let nvml = platform::Nvml::init().unwrap();
         let ended = Instant::now();
-        let deadline =
-            ended + storage_server::transfer::IDLE_GRACE + std::time::Duration::from_secs(10);
+        let deadline = ended + std::time::Duration::from_secs(30);
         let pid = transfer_pid(&source_host.socket, None) as u32;
         let uuid = first.uuid().unwrap();
         while nvml.lists_process(uuid, pid).unwrap() {

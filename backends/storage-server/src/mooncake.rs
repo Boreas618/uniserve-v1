@@ -13,7 +13,7 @@
 //! - [`Event::Download`]: pages from Mooncake into their slots
 //!   (`batch_get_into`).
 //!
-//! Each task runs in calls of at most [`BATCH_PAGES`] pages, and a page
+//! Each task runs in a single Mooncake batch call per pool, and a page
 //! counts only when its call succeeded. The connector never removes
 //! objects: Mooncake's master evicts them.
 //!
@@ -38,15 +38,7 @@ use ::storage::client::Client;
 use ::storage::connector::Settings;
 use ::storage::protocol::{Event, Key, PageShape, Request, Response, Role};
 
-/// The most pages one Mooncake call carries.
-pub const BATCH_PAGES: usize = 128;
-
 use crate::Error;
-
-/// The bytes Mooncake's client keeps for transfers that do not come from a
-/// registered buffer. Every page moves between a registered pool and
-/// Mooncake, so this only needs to exist.
-const LOCAL_BUFFER_BYTES: u64 = 16 << 20;
 
 /// One pool of pages, mapped into the connector and registered with Mooncake.
 #[derive(Clone, Copy)]
@@ -154,11 +146,13 @@ pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Res
         ))
     })?;
     let store = MooncakeStore::new()?;
+    // Every page moves directly between a registered host pool and Mooncake, so no
+    // unregistered local bounce buffer is needed (`local_buffer_size = 0`).
     store.setup(
         node,
         &settings.metadata.to_string(),
         settings.segment_bytes(),
-        LOCAL_BUFFER_BYTES,
+        0,
         settings.transport.name(),
         &settings.device,
         &settings.master.to_string(),
@@ -356,59 +350,57 @@ impl Shared {
             return vec![false; pages.len()];
         };
         let page_bytes = mapped.shape.page_bytes as usize;
-        let mut moved = Vec::with_capacity(pages.len());
-        for chunk in pages.chunks(BATCH_PAGES) {
-            let mut objects = Vec::with_capacity(chunk.len());
-            let mut buffers = Vec::with_capacity(chunk.len());
-            let mut valid = Vec::with_capacity(chunk.len());
-            for (key, slot) in chunk {
-                match mapped.slot(*slot) {
-                    Some(buffer) => {
-                        objects.push(mapped.object(key));
-                        buffers.push(buffer);
-                        valid.push(true);
-                    }
-                    None => valid.push(false),
+        let mut objects = Vec::with_capacity(pages.len());
+        let mut buffers = Vec::with_capacity(pages.len());
+        let mut valid = Vec::with_capacity(pages.len());
+        for (key, slot) in pages {
+            match mapped.slot(*slot) {
+                Some(buffer) => {
+                    objects.push(mapped.object(key));
+                    buffers.push(buffer);
+                    valid.push(true);
+                }
+                None => valid.push(false),
+            }
+        }
+        if objects.is_empty() {
+            return vec![false; pages.len()];
+        }
+        let names: Vec<&str> = objects.iter().map(String::as_str).collect();
+        let sizes = vec![page_bytes; names.len()];
+        // Every buffer is a whole slot of a registered pool mapping,
+        // which the server releases only once the connector has no task
+        // on it (`Event::PoolReleased`), and the buffer pool's task that
+        // names a slot holds its block until the connector reports the
+        // task.
+        let results: Vec<bool> = if upload {
+            // SAFETY: see above; Mooncake only reads the slots.
+            match unsafe { self.store.batch_put_from(&names, &buffers, &sizes, None) } {
+                Ok(codes) => codes.into_iter().map(|code| code == 0).collect(),
+                Err(error) => {
+                    tracing::warn!(%error, "a Mooncake upload failed");
+                    vec![false; names.len()]
                 }
             }
-            let names: Vec<&str> = objects.iter().map(String::as_str).collect();
-            let sizes = vec![page_bytes; names.len()];
-            // Every buffer is a whole slot of a registered pool mapping,
-            // which the server releases only once the connector has no task
-            // on it (`Event::PoolReleased`), and the buffer pool's task that
-            // names a slot holds its block until the connector reports the
-            // task.
-            let results: Vec<bool> = if upload {
-                // SAFETY: see above; Mooncake only reads the slots.
-                match unsafe { self.store.batch_put_from(&names, &buffers, &sizes, None) } {
-                    Ok(codes) => codes.into_iter().map(|code| code == 0).collect(),
-                    Err(error) => {
-                        tracing::warn!(%error, "a Mooncake upload failed");
-                        vec![false; names.len()]
-                    }
-                }
-            } else {
-                // SAFETY: see above; Mooncake writes at most `page_bytes`
-                // into each slot.
-                match unsafe { self.store.batch_get_into(&names, &buffers, &sizes) } {
-                    Ok(read) => read
-                        .into_iter()
-                        .map(|bytes| bytes == page_bytes as i64)
-                        .collect(),
-                    Err(error) => {
-                        tracing::warn!(%error, "a Mooncake download failed");
-                        vec![false; names.len()]
-                    }
-                }
-            };
-            let mut results = results.into_iter();
-            moved.extend(
-                valid
+        } else {
+            // SAFETY: see above; Mooncake writes at most `page_bytes`
+            // into each slot.
+            match unsafe { self.store.batch_get_into(&names, &buffers, &sizes) } {
+                Ok(read) => read
                     .into_iter()
-                    .map(|valid| valid && results.next().unwrap_or(false)),
-            );
-        }
-        moved
+                    .map(|bytes| bytes == page_bytes as i64)
+                    .collect(),
+                Err(error) => {
+                    tracing::warn!(%error, "a Mooncake download failed");
+                    vec![false; names.len()]
+                }
+            }
+        };
+        let mut results = results.into_iter();
+        valid
+            .into_iter()
+            .map(|valid| valid && results.next().unwrap_or(false))
+            .collect()
     }
 }
 

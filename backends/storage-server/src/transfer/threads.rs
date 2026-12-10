@@ -1426,69 +1426,21 @@ fn device_thread(
     run(shared, thread, &mut copier, cost, born);
 }
 
-/// Tracks byte ranges already staged in an unordered GPU copy batch (`CopyBatch` / `PitchedBatch`)
-/// so overlapping destinations or read/write hazards flush in strict stream order before adding
-/// the conflicting copy.
-///
-/// Uses bounding-box fast paths so disjoint monotonic KV/weight spans check in O(1) while
-/// arbitrary overlapping `Request::Submit` spans remain 100% stream-ordered.
-#[derive(Default)]
-struct BatchOverlapTracker {
-    dsts: Vec<(u64, u64)>,
-    srcs: Vec<(u64, u64)>,
-    dst_min: u64,
-    dst_max: u64,
-    src_min: u64,
-    src_max: u64,
+fn intervals_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 < b.1 && b.0 < a.1
 }
 
-impl BatchOverlapTracker {
-    fn clear(&mut self) {
-        self.dsts.clear();
-        self.srcs.clear();
-    }
-
-    fn intervals_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
-        a.0 < b.1 && b.0 < a.1
-    }
-
-    fn conflicts(&self, dst: (u64, u64), src: (u64, u64)) -> bool {
-        if self.dsts.is_empty() {
-            return false;
-        }
-        // O(1) fast path when the new ranges lie completely outside the existing bounding boxes.
-        let dst_hits_dst = Self::intervals_overlap(dst, (self.dst_min, self.dst_max));
-        let src_hits_dst = Self::intervals_overlap(src, (self.dst_min, self.dst_max));
-        let dst_hits_src = Self::intervals_overlap(dst, (self.src_min, self.src_max));
-        if !dst_hits_dst && !src_hits_dst && !dst_hits_src {
-            return false;
-        }
-        if (dst_hits_dst || src_hits_dst)
-            && self
-                .dsts
-                .iter()
-                .any(|&d| Self::intervals_overlap(dst, d) || Self::intervals_overlap(src, d))
-        {
-            return true;
-        }
-        dst_hits_src && self.srcs.iter().any(|&s| Self::intervals_overlap(dst, s))
-    }
-
-    fn record(&mut self, dst: (u64, u64), src: (u64, u64)) {
-        if self.dsts.is_empty() {
-            self.dst_min = dst.0;
-            self.dst_max = dst.1;
-            self.src_min = src.0;
-            self.src_max = src.1;
-        } else {
-            self.dst_min = self.dst_min.min(dst.0);
-            self.dst_max = self.dst_max.max(dst.1);
-            self.src_min = self.src_min.min(src.0);
-            self.src_max = self.src_max.max(src.1);
-        }
-        self.dsts.push(dst);
-        self.srcs.push(src);
-    }
+/// Whether `(dst, src)` conflicts with any earlier `(dst, src)` pair in the current batch
+/// (WAW, RAW, or WAR hazard).
+fn batch_conflicts(
+    dsts: &[(u64, u64)],
+    srcs: &[(u64, u64)],
+    dst: (u64, u64),
+    src: (u64, u64),
+) -> bool {
+    dsts.iter()
+        .any(|&d| intervals_overlap(dst, d) || intervals_overlap(src, d))
+        || srcs.iter().any(|&s| intervals_overlap(dst, s))
 }
 
 /// Copies on one GPU, on a stream of the copy thread's: batches contiguous (`rows == 1`) and
@@ -1544,13 +1496,15 @@ impl Copier for DeviceCopier {
         let mut recording = Event::recording(&self.stream);
         let mut copy_batch = CopyBatch::new();
         let mut pitched_batch = PitchedBatch::new();
-        let mut overlap = BatchOverlapTracker::default();
+        let mut dsts: Vec<(u64, u64)> = Vec::new();
+        let mut srcs: Vec<(u64, u64)> = Vec::new();
 
         let flush = |stream: &Stream,
                      recording: &mut Event<platform::Recording>,
                      copy_batch: &mut CopyBatch,
                      pitched_batch: &mut PitchedBatch,
-                     overlap: &mut BatchOverlapTracker|
+                     dsts: &mut Vec<(u64, u64)>,
+                     srcs: &mut Vec<(u64, u64)>|
          -> platform::Result<()> {
             if !copy_batch.is_empty() {
                 recording.join(copy_batch.submit(stream)?)?;
@@ -1560,7 +1514,8 @@ impl Copier for DeviceCopier {
                 recording.join(pitched_batch.submit(stream)?)?;
                 *pitched_batch = PitchedBatch::new();
             }
-            overlap.clear();
+            dsts.clear();
+            srcs.clear();
             Ok(())
         };
 
@@ -1574,7 +1529,7 @@ impl Copier for DeviceCopier {
                     source.address(),
                     source.address().saturating_add(source.bytes()),
                 );
-                if BatchOverlapTracker::intervals_overlap(dst_interval, src_interval) {
+                if intervals_overlap(dst_interval, src_interval) {
                     // Self-overlapping copy must run in strict stream order outside unordered
                     // batches.
                     flush(
@@ -1582,7 +1537,8 @@ impl Copier for DeviceCopier {
                         &mut recording,
                         &mut copy_batch,
                         &mut pitched_batch,
-                        &mut overlap,
+                        &mut dsts,
+                        &mut srcs,
                     )?;
                     if piece.rows == 1 {
                         recording.join(platform::copy(&destination, &source, &self.stream)?)?;
@@ -1604,13 +1560,14 @@ impl Copier for DeviceCopier {
                     continue;
                 }
 
-                if overlap.conflicts(dst_interval, src_interval) {
+                if batch_conflicts(&dsts, &srcs, dst_interval, src_interval) {
                     flush(
                         &self.stream,
                         &mut recording,
                         &mut copy_batch,
                         &mut pitched_batch,
-                        &mut overlap,
+                        &mut dsts,
+                        &mut srcs,
                     )?;
                 }
                 if piece.rows == 1 {
@@ -1628,14 +1585,16 @@ impl Copier for DeviceCopier {
                         depth: 1,
                     })?;
                 }
-                overlap.record(dst_interval, src_interval);
+                dsts.push(dst_interval);
+                srcs.push(src_interval);
             }
             flush(
                 &self.stream,
                 &mut recording,
                 &mut copy_batch,
                 &mut pitched_batch,
-                &mut overlap,
+                &mut dsts,
+                &mut srcs,
             )
         })();
 
@@ -1694,12 +1653,11 @@ impl Copier for HostCopier {
     }
 }
 
-/// One sub-batch of resolved pieces ready to post as a single batched RDMA request.
-struct PreparedSubBatch {
-    endpoint: String,
-    direction: Direction,
-    items: Vec<(RegionHandle, Arc<Source>, RowTransfer)>,
-}
+type NetworkSubBatch = (
+    String,
+    Direction,
+    Vec<(RegionHandle, Arc<Source>, RowTransfer)>,
+);
 
 /// In-flight RDMA transfer(s) submitted for one [`NetworkCopier`] batch.
 struct NetworkFlight {
@@ -1708,7 +1666,7 @@ struct NetworkFlight {
     active: Vec<ActiveTransfer>,
     /// Deferred sub-batches that overlap an earlier destination range in the same batch and must
     /// post sequentially only after `active` completes.
-    serialized: VecDeque<PreparedSubBatch>,
+    serialized: VecDeque<NetworkSubBatch>,
     /// Failure from posting a later sub-batch after an earlier one was already posted:
     /// `complete_batch` waits/settles all `active` transfers before surfacing this error.
     post_error: Option<String>,
@@ -1851,13 +1809,13 @@ impl Copier for NetworkCopier<'_> {
     }
 }
 
-fn post_sub_batch(network: &Network, sub: &PreparedSubBatch) -> Result<ActiveTransfer, String> {
-    let refs: Vec<(&RegionHandle, &super::transport::RemoteTarget, RowTransfer)> = sub
-        .items
+fn post_sub_batch(network: &Network, sub: &NetworkSubBatch) -> Result<ActiveTransfer, String> {
+    let refs: Vec<(RegionHandle, &super::transport::RemoteTarget, RowTransfer)> = sub
+        .2
         .iter()
-        .map(|(local, remote, transfer)| (local, &remote.reach, *transfer))
+        .map(|(local, remote, transfer)| (*local, &remote.reach, *transfer))
         .collect();
-    network.post_batch(&sub.endpoint, sub.direction, &refs)
+    network.post_batch(&sub.0, sub.1, &refs)
 }
 
 /// Resolves local registrations (cached per `(transport, mapping_id)` across the batch) and
@@ -1866,7 +1824,7 @@ fn post_sub_batch(network: &Network, sub: &PreparedSubBatch) -> Result<ActiveTra
 fn prepare_network_sub_batches(
     network: &Network,
     pieces: &[Piece],
-) -> Result<(Vec<PreparedSubBatch>, VecDeque<PreparedSubBatch>), String> {
+) -> Result<(Vec<NetworkSubBatch>, VecDeque<NetworkSubBatch>), String> {
     let mut reg_cache: HashMap<(Transport, u64), RegionHandle> = HashMap::new();
     let mut resolved = Vec::with_capacity(pieces.len());
     for piece in pieces {
@@ -1931,10 +1889,10 @@ fn prepare_network_sub_batches(
         let transport = remote.reach.transport();
         let cache_key = (transport, mapped.id());
         let local = match reg_cache.get(&cache_key) {
-            Some(cached) => cached.clone(),
+            Some(&cached) => cached,
             None => {
                 let handle = network.register_local(transport, mapped, hold.as_ref())?;
-                reg_cache.insert(cache_key, handle.clone());
+                reg_cache.insert(cache_key, handle);
                 handle
             }
         };
@@ -1951,60 +1909,57 @@ type ResolvedNetworkItem = (RegionHandle, Arc<Source>, RowTransfer, u64, (u64, u
 /// sub-batches whenever a WAW destination overlap hazard is present.
 fn partition_network_sub_batches(
     resolved: Vec<ResolvedNetworkItem>,
-) -> (Vec<PreparedSubBatch>, VecDeque<PreparedSubBatch>) {
-    let mut disjoint: Vec<PreparedSubBatch> = Vec::new();
-    let mut serialized: VecDeque<PreparedSubBatch> = VecDeque::new();
-    let mut dst_trackers: HashMap<u64, BatchOverlapTracker> = HashMap::new();
+) -> (Vec<NetworkSubBatch>, VecDeque<NetworkSubBatch>) {
+    let mut disjoint: Vec<NetworkSubBatch> = Vec::new();
+    let mut serialized: VecDeque<NetworkSubBatch> = VecDeque::new();
+    let mut dst_ranges: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
     let mut current_descs: usize = 0;
     let mut in_serialized = false;
 
     for (local, remote, transfer, dst_key, dst_interval) in resolved {
         let item_descs = transfer.descriptor_count();
-        let overlaps_prior = dst_trackers
+        let overlaps_prior = dst_ranges
             .get(&dst_key)
-            .is_some_and(|tracker| tracker.conflicts(dst_interval, (0, 0)));
+            .is_some_and(|ranges| ranges.iter().any(|&d| intervals_overlap(dst_interval, d)));
 
         if overlaps_prior {
             // A destination-overlap (WAW) hazard requires earlier writes to complete before this
             // piece is posted; move into sequential `serialized` sub-batches and reset trackers.
             in_serialized = true;
-            dst_trackers.clear();
-            serialized.push_back(PreparedSubBatch {
-                endpoint: remote.endpoint.clone(),
-                direction: transfer.direction,
-                items: vec![(local, remote, transfer)],
-            });
-            dst_trackers
-                .entry(dst_key)
-                .or_default()
-                .record(dst_interval, (0, 0));
+            dst_ranges.clear();
+            serialized.push_back((
+                remote.endpoint.clone(),
+                transfer.direction,
+                vec![(local, remote, transfer)],
+            ));
+            dst_ranges.entry(dst_key).or_default().push(dst_interval);
             current_descs = item_descs;
             continue;
         }
 
-        let target_list: Option<&mut PreparedSubBatch> = if in_serialized {
+        let target_list: Option<&mut NetworkSubBatch> = if in_serialized {
             serialized.back_mut()
         } else {
             disjoint.last_mut()
         };
         let can_append = target_list.as_ref().is_some_and(|batch| {
-            batch.endpoint == remote.endpoint
-                && batch.direction == transfer.direction
-                && batch.items.first().is_some_and(|(_, first_remote, _)| {
+            batch.0 == remote.endpoint
+                && batch.1 == transfer.direction
+                && batch.2.first().is_some_and(|(_, first_remote, _)| {
                     first_remote.reach.same_target(&remote.reach)
                 })
                 && current_descs.saturating_add(item_descs) <= MAX_NETWORK_BATCH_DESCRIPTORS
         });
 
         if can_append && let Some(batch) = target_list {
-            batch.items.push((local, remote, transfer));
+            batch.2.push((local, remote, transfer));
             current_descs = current_descs.saturating_add(item_descs);
         } else {
-            let new_batch = PreparedSubBatch {
-                endpoint: remote.endpoint.clone(),
-                direction: transfer.direction,
-                items: vec![(local, remote, transfer)],
-            };
+            let new_batch = (
+                remote.endpoint.clone(),
+                transfer.direction,
+                vec![(local, remote, transfer)],
+            );
             if in_serialized {
                 serialized.push_back(new_batch);
             } else {
@@ -2012,10 +1967,7 @@ fn partition_network_sub_batches(
             }
             current_descs = item_descs;
         }
-        dst_trackers
-            .entry(dst_key)
-            .or_default()
-            .record(dst_interval, (0, 0));
+        dst_ranges.entry(dst_key).or_default().push(dst_interval);
     }
 
     (disjoint, serialized)
@@ -2677,33 +2629,22 @@ mod tests {
     }
 
     #[test]
-    fn batch_overlap_tracker_accepts_disjoint_and_detects_destination_or_raw_hazards() {
-        let mut tracker = BatchOverlapTracker::default();
-        assert!(!tracker.conflicts((1000, 1200), (5000, 5200)));
-        tracker.record((1000, 1200), (5000, 5200));
+    fn batch_conflicts_accepts_disjoint_and_detects_destination_or_raw_hazards() {
+        let mut dsts = Vec::new();
+        let mut srcs = Vec::new();
+        assert!(!batch_conflicts(&dsts, &srcs, (1000, 1200), (5000, 5200)));
+        dsts.push((1000, 1200));
+        srcs.push((5000, 5200));
 
-        // Adjacent disjoint monotonic destination and disjoint source: no conflict.
-        assert!(!tracker.conflicts((1200, 1400), (5200, 5400)));
-        tracker.record((1200, 1400), (5200, 5400));
+        assert!(!batch_conflicts(&dsts, &srcs, (1200, 1400), (5200, 5400)));
+        dsts.push((1200, 1400));
+        srcs.push((5200, 5400));
 
-        // Overlapping destination (WAW): conflict.
-        assert!(tracker.conflicts((1150, 1250), (6000, 6100)));
-        // Reading an earlier destination (RAW): conflict.
-        assert!(tracker.conflicts((7000, 7200), (1100, 1300)));
-        // Writing an earlier source (WAR): conflict.
-        assert!(tracker.conflicts((5100, 5300), (8000, 8200)));
-        // Self-overlap helper catches overlapping source and destination.
-        assert!(BatchOverlapTracker::intervals_overlap(
-            (2000, 2500),
-            (2400, 2900)
-        ));
-        assert!(!BatchOverlapTracker::intervals_overlap(
-            (2000, 2500),
-            (2500, 3000)
-        ));
-
-        tracker.clear();
-        assert!(!tracker.conflicts((1150, 1250), (6000, 6100)));
+        assert!(batch_conflicts(&dsts, &srcs, (1150, 1250), (6000, 6100)));
+        assert!(batch_conflicts(&dsts, &srcs, (7000, 7200), (1100, 1300)));
+        assert!(batch_conflicts(&dsts, &srcs, (5100, 5300), (8000, 8200)));
+        assert!(intervals_overlap((2000, 2500), (2400, 2900)));
+        assert!(!intervals_overlap((2000, 2500), (2500, 3000)));
     }
 
     #[test]
@@ -2742,7 +2683,7 @@ mod tests {
                 .collect(),
         );
 
-        // GB200-like intra-GPU link (~3 TB/s, 10 us overhead -> chunk ~3 GB, depth = 2).
+        // High-bandwidth intra-GPU link (~3 TB/s, 10 us overhead -> chunk ~3 GB, depth = 2).
         let cost = Cost {
             bytes_per_second: 3_000_000_000_000,
             overhead_ns: 10_000,
@@ -2953,20 +2894,19 @@ mod tests {
         // (b) a 2D piece pushing descriptor count over MAX_NETWORK_BATCH_DESCRIPTORS splits;
         // (c) a WAW destination overlap moves into `serialized` so it posts only after prior
         //     writes complete.
-        let local_handle =
-            RegionHandle::new::<super::super::nixl::Agent>(super::super::nixl::Region {
-                segment: super::super::nixl::Segment::Device,
-                address: 0x1000_0000,
-                len: 64 << 20,
-                key: 1,
-            });
+        let local_handle = RegionHandle::Nixl(super::super::nixl::Region {
+            segment: super::super::nixl::Segment::Device,
+            address: 0x1000_0000,
+            len: 64 << 20,
+            key: 1,
+        });
         let source = Arc::new(Source {
             endpoint: "peer-0:41007".to_owned(),
             end: LinkEnd::Remote {
                 endpoint: "peer-0:41007".to_owned(),
                 gpu: Some([1; 16]),
             },
-            reach: super::super::transport::RemoteTarget::new::<super::super::nixl::Agent>(
+            reach: super::super::transport::RemoteTarget::Nixl(
                 super::super::transport::NixlEndpoint {
                     peer: "nixl-peer-0".to_owned(),
                     region: super::super::nixl::Region {
@@ -2986,7 +2926,7 @@ mod tests {
             .map(|i| {
                 let off = i * 8192;
                 (
-                    local_handle.clone(),
+                    local_handle,
                     Arc::clone(&source),
                     RowTransfer {
                         direction: Direction::Read,
@@ -3005,13 +2945,13 @@ mod tests {
 
         let (disjoint_only, serialized_empty) = partition_network_sub_batches(items.clone());
         assert_eq!(disjoint_only.len(), 1);
-        assert_eq!(disjoint_only[0].items.len(), 200);
+        assert_eq!(disjoint_only[0].2.len(), 200);
         assert!(serialized_empty.is_empty());
 
         // Add a non-contiguous 2D piece with 400 rows (200 + 400 = 600 > 512) -> splits disjoint.
         let wide_off = 200 * 8192;
         items.push((
-            local_handle.clone(),
+            local_handle,
             Arc::clone(&source),
             RowTransfer {
                 direction: Direction::Read,
@@ -3043,9 +2983,9 @@ mod tests {
         ));
         let (disjoint, serialized) = partition_network_sub_batches(items);
         assert_eq!(disjoint.len(), 2);
-        assert_eq!(disjoint[0].items.len(), 200);
-        assert_eq!(disjoint[1].items.len(), 1);
+        assert_eq!(disjoint[0].2.len(), 200);
+        assert_eq!(disjoint[1].2.len(), 1);
         assert_eq!(serialized.len(), 1);
-        assert_eq!(serialized[0].items.len(), 1);
+        assert_eq!(serialized[0].2.len(), 1);
     }
 }

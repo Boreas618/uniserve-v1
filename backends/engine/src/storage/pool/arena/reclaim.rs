@@ -127,7 +127,7 @@ impl Arena {
                         if let Some(&id) = pre_free_ids.get(fi)
                             && let Some(meta) = dual.meta.get(&id)
                         {
-                            parked_key_parts.push(meta.part_index);
+                            parked_key_parts.push(meta.1);
                         }
                     }
                     let mut mapped_segments: Vec<(usize, Option<usize>)> =
@@ -136,7 +136,7 @@ impl Arena {
                         let part_index = pre_mapped_ids
                             .get(mapped_after + offset)
                             .and_then(|id| dual.meta.get(id))
-                            .map(|meta| meta.part_index);
+                            .map(|meta| meta.1);
                         mapped_segments.push((release_mapped_start + offset, part_index));
                     }
                     for id in prev_ids {

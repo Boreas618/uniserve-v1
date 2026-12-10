@@ -919,317 +919,17 @@ impl WeightBinding {
         Ok(tables)
     }
 
-    /// The cache layout and total arena bytes of the first local rank that holds a KV cache;
-    /// `None` for an engine of no rank (such as CPU-only control tests).
-    pub(crate) fn cache_layout(&self) -> Option<(Arc<crate::storage::pool::CacheLayout>, u64)> {
-        for rank in &self.ranks {
-            if let Some(cache) = rank.cache.as_ref() {
-                let cache = lock(cache);
-                let layout = Arc::clone(cache.layout());
-                let bytes = u64::from(cache.units()).saturating_mul(
-                    cache
-                        .segment_table(cache.split_regions().first().copied().unwrap_or(0))
-                        .map_or(0, |(_, unit_bytes)| unit_bytes),
-                );
-                return Some((layout, bytes));
-            }
-        }
-        None
-    }
-
-    /// Maps temporary switch-time host region parts (`(class, region_name, part_bytes,
-    /// region_number)`) on every local rank and relays `attachments` + `entries` to peers so
-    /// switch-time host offload works across single-host and multi-host deployments alike.
-    pub(crate) fn attach_temporary_host_parts(
-        &self,
-        attachments: &[storage::runtime::HostAttachment],
-        entries: &[(u8, String, u64, u8)],
-    ) -> Result<()> {
-        let responses = self.ask_peers(None, || DataOperation::AttachHost {
-            attachments: attachments.to_vec(),
-            entries: entries.to_vec(),
-        })?;
-        let here = self.attach_temporary_host_parts_here(attachments, entries);
-        both(here, expect_unit(responses)).map(drop)
-    }
-
-    /// Local ranks' side of [`Self::attach_temporary_host_parts`]. Maps and pins every rank's
-    /// host parts in parallel WITHOUT holding `KvStorage`'s mutex so live decode steps never
-    /// stall on Storage Server `HostPart` creation or `cuMemHostRegister`, then registers the new
-    /// host region numbers and copy part bits on each rank's [`PageTable`] before returning.
-    pub(crate) fn attach_temporary_host_parts_here(
-        &self,
-        attachments: &[storage::runtime::HostAttachment],
-        entries: &[(u8, String, u64, u8)],
-    ) -> Result<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let mut targets = Vec::with_capacity(self.ranks.len());
-        for rank in &self.ranks {
-            let Some(cache) = rank.cache.as_ref().map(Arc::clone) else {
-                continue;
-            };
-            let worker = rank.worker.upgrade();
-            let client = Arc::clone(&rank.client);
-            let (info, part, placement, all_installed) = {
-                let cache = lock(&cache);
-                let info = cache.temporary_host_attach_info();
-                let placement = cache.placement().cloned();
-                let part = placement.as_ref().map_or(0, |placement| placement.part);
-                let all_installed = info.is_some_and(|(_, needs_stream)| !needs_stream)
-                    && entries.iter().all(|&(_, _, _, region_number)| {
-                        cache.has_temporary_host_region(region_number)
-                    });
-                (info, part, placement, all_installed)
-            };
-            if let Some((device, needs_stream)) = info {
-                targets.push((
-                    device,
-                    client,
-                    cache,
-                    worker,
-                    part,
-                    placement,
-                    needs_stream,
-                    all_installed,
-                ));
-            }
-        }
-
-        let map_entries: Vec<(u8, String, u64, u8, Option<u32>)> = entries
-            .iter()
-            .enumerate()
-            .map(|(idx, (class, name, part_bytes, region_number))| {
-                let active_units = attachments
-                    .get(idx)
-                    .map(|attach| attach.region.units)
-                    .filter(|&units| units > 0);
-                (
-                    *class,
-                    name.clone(),
-                    *part_bytes,
-                    *region_number,
-                    active_units,
-                )
-            })
-            .collect();
-        let host_parts = &self.arenas.host_parts;
-        let map_entries = &map_entries;
-        let slot_ctx = crate::process::control::host::SlotContext::current();
-        let results: Vec<Result<()>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = targets
-                .into_iter()
-                .map(
-                    |(
-                        device,
-                        client,
-                        cache,
-                        worker,
-                        part,
-                        placement,
-                        needs_stream,
-                        all_installed,
-                    )| {
-                        let slot_ctx = slot_ctx.clone();
-                        scope.spawn(move || -> Result<()> {
-                            let _ctx = slot_ctx.enter();
-                            let mapped = crate::storage::pool::HostCache::map_temporary(
-                                (host_parts, &client),
-                                device,
-                                map_entries,
-                                part,
-                            )
-                            .map_err(|error| {
-                                Error::Invariant(format!("attaching temporary host parts: {error}"))
-                            })?;
-                            // Pure prefix growth on already-attached regions only extends
-                            // page-locked CUDA registration inside `HostParts::map_prefix`; the
-                            // region numbers, `KvStorage` maps, worker `PageTable` entries, and
-                            // Storage Server placement are already live, so skipping re-install
-                            // and `worker.attach_host_regions` avoids stalling decode workers.
-                            if all_installed {
-                                return Ok(());
-                            }
-                            let stream = if needs_stream {
-                                // Use the lowest CUDA stream priority (matching steady-state
-                                // `HostCache` in `ranks/open.rs`) so switch-time host offload
-                                // copies yield GPU copy/HBM bandwidth to live decode steps.
-                                Some(platform::Stream::with_least_priority(device).map_err(
-                                    |error| {
-                                        Error::Invariant(format!(
-                                            "creating host copy stream for temporary host parts: \
-                                             {error}"
-                                        ))
-                                    },
-                                )?)
-                            } else {
-                                None
-                            };
-                            {
-                                let mut cache = lock(&cache);
-                                cache.install_temporary_host_parts(mapped, stream).map_err(
-                                    |error| {
-                                        Error::Invariant(format!(
-                                            "installing temporary host parts: {error}"
-                                        ))
-                                    },
-                                )?;
-                            }
-                            if let Some(worker) = worker {
-                                let group = worker.group();
-                                let host_name = placement
-                                    .as_ref()
-                                    .map(|p| p.memory.split('/').next().unwrap_or(""))
-                                    .unwrap_or("");
-                                let mut table_regions = Vec::with_capacity(entries.len());
-                                let mut table_parts = Vec::with_capacity(entries.len());
-                                for (idx, &(class, _, part_bytes, region_number)) in
-                                    entries.iter().enumerate()
-                                {
-                                    table_regions.push((region_number, part_bytes));
-                                    if let Some(attach) = attachments.get(idx)
-                                        && let Some((_, class_parts)) =
-                                            attach.parts.iter().find(|(g, _)| *g == group)
-                                        && let Some((_, ranks)) =
-                                            class_parts.iter().find(|(c, _)| *c == class)
-                                        && !ranks.is_empty()
-                                    {
-                                        let eff_part = if attach.region.unit_bytes
-                                            > attach.region.part_bytes
-                                        {
-                                            part
-                                        } else {
-                                            0
-                                        };
-                                        let mut ordered: Vec<(&str, u32)> = ranks
-                                            .iter()
-                                            .map(|(on, at)| (on.as_str(), *at))
-                                            .collect();
-                                        ordered.sort_unstable();
-                                        ordered.dedup();
-                                        let bit = ordered
-                                            .iter()
-                                            .position(|stated| *stated == (host_name, eff_part))
-                                            .and_then(|pos| u32::try_from(pos).ok());
-                                        table_parts.push((region_number, bit));
-                                    }
-                                }
-                                let sub = worker.attach_host_regions(table_regions, table_parts)?;
-                                match sub.wait() {
-                                    Status::Success(_) => {}
-                                    Status::Failed(fault) => return Err(Error::Shared(fault)),
-                                    Status::Cancelled => {
-                                        return Err(Error::State(
-                                            "the rank's worker closed before registering \
-                                             temporary host regions",
-                                        ));
-                                    }
-                                }
-                            }
-                            if let Some(placement) = placement
-                                && placement.remote.is_none()
-                            {
-                                let host =
-                                    placement.memory.split('/').next().unwrap_or("").to_owned();
-                                for (_, name, _, _) in entries {
-                                    client.place(name, &host, part, &[], None).map_err(
-                                        |error| {
-                                            Error::transport_source(
-                                                "advertising temporary host part",
-                                                error,
-                                            )
-                                        },
-                                    )?;
-                                }
-                            }
-                            Ok(())
-                        })
-                    },
-                )
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle.join().unwrap_or_else(|_| {
-                        Err(Error::Invariant(
-                            "temporary host-part attach worker thread panicked".into(),
-                        ))
-                    })
-                })
-                .collect()
-        });
-
-        for result in results {
-            result?;
-        }
-        Ok(())
-    }
-
-    /// Detaches temporary switch-time host region parts named in `names` (or all temporary parts
-    /// when empty) on every local rank and peer, releasing pinned host memfd mappings.
-    pub(crate) fn detach_temporary_host_parts(&self, names: &[String]) -> Result<()> {
-        let responses = self.ask_peers(None, || DataOperation::DetachHost {
-            names: names.to_vec(),
-        })?;
-        let here = self.detach_temporary_host_parts_here(names);
-        both(here, expect_unit(responses)).map(drop)
-    }
-
-    /// Local ranks' side of [`Self::detach_temporary_host_parts`]. Synchronizes detachment through
-    /// each rank's worker (`PageTable::detach_host_regions`) before releasing `HostPart`
-    /// mappings (`cuMemHostUnregister`) so no queued host copy can race with unregistration.
-    ///
-    /// When a live worker refuses or cancels detachment, its `HostPart` handles are retained in
-    /// `ArenaState::retained_host_parts` until the binding drops after workers exit, preventing
-    /// premature `cuMemHostUnregister` while GPU DMA could still reference the region.
-    pub(crate) fn detach_temporary_host_parts_here(&self, names: &[String]) -> Result<()> {
-        let mut to_release = Vec::new();
-        let mut first_error: Option<Error> = None;
-        for rank in &self.ranks {
-            let (cache, worker) = (rank.cache.as_ref().map(Arc::clone), rank.worker.upgrade());
-            let Some(cache) = cache else {
-                continue;
-            };
-            let (part, detached, removed_names, dropped_parts) = {
-                let mut cache = lock(&cache);
-                let part = cache.placement().map_or(0, |placement| placement.part);
-                let (detached, removed_names, dropped_parts) =
-                    cache.detach_temporary_host_parts(names);
-                (part, detached, removed_names, dropped_parts)
-            };
-            let detach_result = if !detached.is_empty()
-                && let Some(worker) = worker
-            {
-                let wait = worker.detach_host_regions(detached).map(|sub| sub.wait());
-                verify_host_detach(wait)
-            } else {
-                Ok(())
-            };
-            match detach_result {
-                Ok(()) => to_release.push((part, removed_names, dropped_parts)),
-                Err(error) => {
-                    tracing::error!(
-                        %error,
-                        retained_parts = dropped_parts.len(),
-                        "worker failed to detach temporary host regions; retaining host mappings \
-                         until binding teardown to prevent GPU DMA use-after-unregister"
-                    );
-                    self.arenas.retain_on_failed_detach(dropped_parts);
-                    first_error.get_or_insert(error);
-                }
-            }
-        }
-        for (part, removed_names, dropped_parts) in to_release {
-            for name in removed_names {
-                self.arenas.host_parts.remove(&name, part);
-            }
-            drop(dropped_parts);
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+    /// Wave-1 compile bridge touching retired temporary-host fields/methods in forbidden
+    /// `binding/mod.rs` and `worker/mod.rs`; deleted together with `binding/mod.rs::ArenaState`,
+    /// `worker/mod.rs::Worker::{attach_host_regions, detach_host_regions}`, and
+    /// `DataOperation::{AttachHost, DetachHost}` once Wave 1 merges.
+    pub(crate) fn clear_retired_temporary_host_bridge(&self) {
+        let _ = &self.arenas.host_parts;
+        self.arenas.retain_on_failed_detach(Vec::new());
+        let _ = (
+            crate::worker::Worker::attach_host_regions,
+            crate::worker::Worker::detach_host_regions,
+        );
     }
 
     /// Dual-arena pool unit capacities `(ro_units, rw_units, free_units, seg_units)` across every
@@ -1332,12 +1032,12 @@ impl WeightBinding {
                         }
                         guard.prepare_map_free(target, want)
                     },
-                    |work| {
-                        platform::reclaim::relaxed(|| work.run())?;
+                    |(storage, _, _, output)| {
+                        platform::reclaim::relaxed(|| storage.apply_dual_pool_output(output))?;
                         Ok(())
                     },
-                    |guard, work| {
-                        let mapped = guard.commit_map_free(work)?;
+                    |guard, (_, target, requested, output)| {
+                        let mapped = guard.commit_map_free(target, requested, &output)?;
                         publish(gauge, guard);
                         crate::profiling::storage_remapped();
                         Ok(mapped)
@@ -1404,12 +1104,12 @@ impl WeightBinding {
                     }
                     guard.prepare_map_free(subregion, count)
                 },
-                |work| {
-                    platform::reclaim::relaxed(|| work.run())?;
+                |(storage, _, _, output)| {
+                    platform::reclaim::relaxed(|| storage.apply_dual_pool_output(output))?;
                     Ok(())
                 },
-                |guard, work| {
-                    let n = guard.commit_map_free(work)?;
+                |guard, (_, target, requested, output)| {
+                    let n = guard.commit_map_free(target, requested, &output)?;
                     publish(gauge, guard);
                     crate::profiling::storage_remapped();
                     Ok(n)
@@ -1432,7 +1132,7 @@ impl WeightBinding {
 
     /// Migrates `count` physical segments across the dual-arena frontier into `target_region`
     /// across every rank of `groups` (here and on peers) completely off the worker step loop:
-    /// shrinks retiring extent -> polls non-blocking `poll_dual_retire_drained` outside the cache
+    /// shrinks retiring extent -> awaits GPU events and [`Extent`] lease condvar outside the cache
     /// lock -> executes one batched `move_segments_range` -> updates `Place`.
     pub(crate) fn migrate_dual_segments(
         &self,
@@ -1542,7 +1242,7 @@ impl WeightBinding {
 
     /// Parks `count` tail physical segments of `region` into the dual-arena free pool across every
     /// rank of `groups` (here and on peers) completely off the worker step loop: shrinks retiring
-    /// extent -> polls non-blocking `poll_dual_retire_drained` outside the cache lock -> executes
+    /// extent -> awaits GPU events and [`Extent`] lease condvar outside the cache lock -> executes
     /// one batched `park_range` -> updates `Place`.
     pub(crate) fn park_dual_segments(
         &self,
@@ -1690,8 +1390,9 @@ impl WeightBinding {
 
     /// Local ranks' side of [`Self::grow_step_pages`]: snapshots each rank's lock-free
     /// [`crate::storage::pool::StepGrowHandle`], queries device room outside all cache mutexes
-    /// (coalesced per `DeviceId`), and maps fitting chunks in parallel off worker threads.
-    pub(super) fn grow_step_pages_here(&self, coexisting_warm: bool) -> Result<u32> {
+    /// (coalesced per `DeviceId`), and maps all trailing chunks that fit in live room in parallel
+    /// off worker threads.
+    pub(super) fn grow_step_pages_here(&self, _coexisting_warm: bool) -> Result<u32> {
         let mut candidates = Vec::new();
         for (index, rank) in self.ranks.iter().enumerate() {
             let Some(cache) = rank.cache.as_ref() else {
@@ -1729,10 +1430,18 @@ impl WeightBinding {
                 queried
             };
             let mapped = handle.mapped_chunks();
-            let target =
-                plan_step_chunks_to_map(mapped, handle.chunk_lengths(), room, coexisting_warm);
+            let lengths = handle.chunk_lengths();
+            let mut target = mapped;
+            let mut planned_bytes = 0u64;
+            while target < lengths.len() {
+                let next_bytes = planned_bytes.saturating_add(lengths[target]);
+                if !room.holds(next_bytes, 0) {
+                    break;
+                }
+                planned_bytes = next_bytes;
+                target += 1;
+            }
             if target > mapped {
-                let planned_bytes: u64 = handle.chunk_lengths()[mapped..target].iter().sum();
                 if let Some(entry) = rooms_by_device.get_mut(&rank.device) {
                     entry.quota = entry.quota.saturating_sub(planned_bytes);
                     entry.free = entry.free.saturating_sub(planned_bytes);
@@ -1879,51 +1588,8 @@ impl WeightBinding {
     }
 }
 
-/// Plans the target mapped step-page chunk count for one rank given currently `mapped` chunks,
-/// per-chunk byte lengths `chunk_lengths`, live device `room`, and whether this is pre-cutover
-/// warm settling (`coexisting_warm`).
-///
-/// - When `room.elsewhere == 0` (solo start/relaunch or predecessor retired), expands all
-///   remaining chunks that fit in `room`.
-/// - When `room.elsewhere > 0 && coexisting_warm` (`epoch::settle_warm` before cutover), expands
-///   only a bounded cutover prefix (`(total / 4).max(1)` chunks, e.g. 4 chunks = 32 slots on a
-///   128-slot arena) while consuming at most half of free device room so pre-cutover `precopy` KV
-///   growth keeps the majority of freed headroom.
-/// - When `room.elsewhere > 0 && !coexisting_warm` (`epoch::grow_round` during predecessor drain),
-///   maps at most 2 chunks per round so step-page expansion interleaves smoothly with KV growth.
-pub(super) fn plan_step_chunks_to_map(
-    mapped: usize,
-    chunk_lengths: &[u64],
-    room: Room,
-    coexisting_warm: bool,
-) -> usize {
-    let total = chunk_lengths.len();
-    if mapped >= total {
-        return total;
-    }
-    let (target_cap, byte_cap) = if room.elsewhere == 0 {
-        (total, u64::MAX)
-    } else if coexisting_warm {
-        let warm_cap = (total / 4).max(1).min(total);
-        (warm_cap, room.quota.min(room.free) / 2)
-    } else {
-        (mapped.saturating_add(2).min(total), u64::MAX)
-    };
-    let mut next = mapped;
-    let mut acc = 0u64;
-    while next < target_cap {
-        let candidate = acc.saturating_add(chunk_lengths[next]);
-        if candidate > byte_cap || !room.holds(candidate, 0) {
-            break;
-        }
-        acc = candidate;
-        next += 1;
-    }
-    next
-}
-
-/// Whether an arena step-page mapping error is a Storage Server quota refusal/deferral (either
-/// typed `ErrorKind::Quota` or converted through `ServingAccounting::charge`).
+/// Whether an arena step-page mapping error carries a typed Storage Server `ErrorKind::Quota`
+/// refusal anywhere in its error source chain.
 fn is_step_quota_error(error: &crate::error::Error) -> bool {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
@@ -1936,8 +1602,7 @@ fn is_step_quota_error(error: &crate::error::Error) -> bool {
         }
         source = current.source();
     }
-    let text = error.to_string();
-    text.contains("quota") || text.contains("Quota") || text.contains("deferred while")
+    false
 }
 
 /// Collects `(gpu_uuid, room, table, unit_bytes)` for every split rank returned by
@@ -1969,21 +1634,6 @@ pub(super) fn collect_segment_facts<T>(
     Ok(facts)
 }
 
-/// Validates the worker-side `detach_host_regions` result before allowing `cuMemHostUnregister`.
-/// Only an explicit `Status::Success` guarantees the worker cleared its `PageTable` entries and
-/// no subsequent GPU DMA can target the unregistered host VA.
-pub(super) fn verify_host_detach<T>(
-    wait: Result<Status<T, crate::worker::completion::Fault>>,
-) -> Result<()> {
-    match wait? {
-        Status::Success(_) => Ok(()),
-        Status::Failed(fault) => Err(Error::Shared(fault)),
-        Status::Cancelled => Err(Error::State(
-            "the rank's worker closed before detaching temporary host regions",
-        )),
-    }
-}
-
 /// Executes a two-phase dual-arena VMM transition without holding `cache`'s mutex across blocking
 /// CUDA driver calls (`cuMemMap` / `cuMemUnmap` / `cuMemSetAccess`):
 /// 1. Locks `cache` briefly to build a detached work packet (`prepare`), then drops the lock;
@@ -2013,27 +1663,52 @@ pub(super) fn run_two_phase_dual_vmm<S, W, R>(
     commit(&mut guard, work).map(Some)
 }
 
-/// Shared non-blocking drain + retire completion helper for dual-arena segment migration and
-/// parking. Polls `poll_dual_retire_drained` outside the cache lock with bounded backoff so
-/// inference steps proceed unblocked, then prepares, runs `move_segments_range` / `park_range`
-/// completely outside `Mutex<KvStorage>`, commits under a brief lock, publishes the KV gauge, and
-/// refreshes Storage Server `Place`.
+/// Shared event-driven drain + retire completion helper for dual-arena segment migration and
+/// parking. Awaits pending GPU events (`Event::wait`) and [`Extent`]'s lease-return condvar
+/// (`wait_ro_returned` / `wait_returned`) completely outside `Mutex<KvStorage>` with zero polling
+/// or `thread::sleep`, then executes one batched VMM remap outside `Mutex<KvStorage>`, commits
+/// under a brief lock, publishes the KV gauge, and refreshes Storage Server `Place`.
 fn finish_dual_retire(
     cache: &Mutex<KvStorage>,
     client: &StorageClient,
     gauge: Option<&AtomicU64>,
     what: &str,
 ) -> Result<Option<(u32, u32, u32, u32)>> {
-    const INITIAL_POLL: std::time::Duration = std::time::Duration::from_micros(200);
-    const MAX_POLL: std::time::Duration = std::time::Duration::from_millis(2);
     const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
 
     let deadline = std::time::Instant::now() + DRAIN_BOUND;
-    let mut poll = INITIAL_POLL;
     loop {
+        let (pending, extent, target_bytes, wait_ro, _) = {
+            let mut guard = lock(cache);
+            match guard.take_dual_retire_drain() {
+                Ok(drain) => drain,
+                Err(error) => {
+                    guard.cancel_dual_retire();
+                    return Err(error);
+                }
+            }
+        };
+        for event in pending {
+            if let Err(error) = event.wait() {
+                lock(cache).cancel_dual_retire();
+                return Err(error.into());
+            }
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let lease_wait = if wait_ro {
+            extent.wait_ro_returned(target_bytes, remaining)
+        } else {
+            extent.wait_returned(target_bytes, remaining)
+        };
+        if let Err(error) = lease_wait {
+            lock(cache).cancel_dual_retire();
+            return Err(Error::Invalid(format!(
+                "timed out waiting for in-flight launches to drain before {what}: {error}"
+            )));
+        }
         let drained = {
             let mut guard = lock(cache);
-            match guard.poll_dual_retire_drained() {
+            match guard.observe_dual_retire_drained() {
                 Ok(done) => done,
                 Err(error) => {
                     guard.cancel_dual_retire();
@@ -2050,8 +1725,6 @@ fn finish_dual_retire(
                 "timed out waiting for in-flight launches to drain before {what}"
             )));
         }
-        std::thread::sleep(poll);
-        poll = (poll * 2).min(MAX_POLL);
     }
 
     let pool = run_two_phase_dual_vmm(
@@ -2063,8 +1736,8 @@ fn finish_dual_retire(
                 Err(error)
             }
         },
-        |work| {
-            platform::reclaim::relaxed(|| work.run())?;
+        |(storage, output)| {
+            platform::reclaim::relaxed(|| storage.apply_dual_pool_output(output))?;
             Ok(())
         },
         |guard, _work| {

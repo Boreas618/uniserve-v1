@@ -80,7 +80,7 @@ struct Exposure {
 /// An exposure registered and not ended: its reader, its deployment, the bytes of its ranges,
 /// whether it handed a fabric handle out, which its reader copies over the NVLink fabric with
 /// its own copy engines, and whether its peer writes its places.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct Live {
     peer: ClientId,
     deployment: String,
@@ -154,32 +154,31 @@ pub(super) enum UnexposeOutcome {
 }
 
 /// All RDMA exposure registrations, landings, peer staging, and borrow revocations.
+///
+/// Only quiescent fields (`next_registration`, `live`, `staged`) serialize across a switchover
+/// boundary; in-flight maps are guaranteed empty by [`Exposures::quiescent`].
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Exposures {
     /// Peers' exposures waiting for the Transfer Server's registrations, by
     /// the number of their `Event::Register`.
+    #[serde(skip)]
     pending: BTreeMap<u64, Exposure>,
     next_registration: u64,
     /// Exposures registered and not ended, by that number.
     live: BTreeMap<u64, Live>,
     /// Written exposures whose places the Transfer Server copies into their ranges, by number.
+    #[serde(skip)]
     landing: BTreeMap<u64, Landing>,
     /// The peer connections whose exposures the Transfer Server placed in their staging since it
     /// connected: each one's staging is released when its connection closes.
     staged: BTreeSet<ClientId>,
     /// The exposures of a Transfer Server that lost its connection, with its process, which
     /// may hold their registrations until it exits.
+    #[serde(skip)]
     dying: BTreeMap<u64, (Live, u32)>,
     /// The revocations of borrows whose connections closed, until nothing reads their blocks.
+    #[serde(skip)]
     revocations: Vec<Revocation>,
-}
-
-/// Serializable snapshot of live RDMA exposures crossing a server checkpoint/restore boundary
-/// once quiescent ([`Exposures::quiescent`]).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct ExposuresSnapshot {
-    next_registration: u64,
-    live: Vec<(u64, Live)>,
-    staged: Vec<ClientId>,
 }
 
 impl Exposures {
@@ -192,49 +191,15 @@ impl Exposures {
             && self.revocations.is_empty()
     }
 
-    /// Captures a non-destructive [`ExposuresSnapshot`] for a switchover boundary.
-    pub(super) fn checkpoint_ref(&self) -> ExposuresSnapshot {
-        ExposuresSnapshot {
+    /// Clones the quiescent state (`next_registration`, `live`, `staged`) for a switchover
+    /// boundary without altering this instance.
+    pub(super) fn clone_quiescent(&self) -> Self {
+        Self {
             next_registration: self.next_registration,
-            live: self
-                .live
-                .iter()
-                .map(|(number, live)| {
-                    let copy = Live {
-                        peer: live.peer,
-                        deployment: live.deployment.clone(),
-                        ranges: live.ranges.clone(),
-                        fabric: live.fabric,
-                        write: live.write,
-                    };
-                    (*number, copy)
-                })
-                .collect(),
-            staged: self.staged.iter().copied().collect(),
-        }
-    }
-}
-
-impl service::Checkpointable for Exposures {
-    type Snapshot = ExposuresSnapshot;
-    type Context = ();
-    type Error = std::convert::Infallible;
-
-    fn checkpoint(self, _fds: &mut service::FdTable) -> Result<ExposuresSnapshot, Self::Error> {
-        Ok(self.checkpoint_ref())
-    }
-
-    fn restore(
-        snap: ExposuresSnapshot,
-        _fds: &mut service::FdTable,
-        _ctx: &(),
-    ) -> Result<Self, Self::Error> {
-        Ok(Self {
-            next_registration: snap.next_registration,
-            live: snap.live.into_iter().collect(),
-            staged: snap.staged.into_iter().collect(),
+            live: self.live.clone(),
+            staged: self.staged.clone(),
             ..Self::new()
-        })
+        }
     }
 }
 

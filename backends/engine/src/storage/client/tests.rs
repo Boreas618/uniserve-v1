@@ -2,7 +2,7 @@ use service::Connection;
 use storage::Segment;
 use storage::protocol::TensorListing;
 
-use super::accounting::{DeviceAccountingHub, ServingAccounting};
+use super::accounting::{DeviceAccounting, ServingAccounting};
 use super::exclusive::untaken_device_bytes;
 use super::transport::FullDuplex;
 use super::*;
@@ -305,74 +305,150 @@ fn untaken_device_bytes_does_not_overcount_packed_shared_storage() {
     assert_eq!(one_taken, 3 * 4096);
 }
 
-/// `DeviceAccountingHub` must route `end_window` to the exact slot backend that called
-/// `begin_window`, even when a newer co-resident epoch slot registers while the window is
-/// still open; otherwise the Storage Server leaks the prior owner's exclusive device window.
+/// `DeviceAccounting` must route `end_window` to the exact `ServingAccounting` slot that called
+/// `begin_window`, even when a newer co-resident epoch slot registers while the window is still
+/// open; otherwise the Storage Server rejects `WindowEnd` or leaks the prior owner's exclusive
+/// device window, blocking subsequent windows.
 #[test]
-fn device_accounting_hub_pairs_window_owner_across_slot_registration() {
-    struct RecordingSlot {
-        id: u64,
-        events: Arc<Mutex<Vec<(u64, &'static str)>>>,
-    }
+fn device_accounting_pairs_window_owner_across_slot_registration() {
+    use storage::Claimant;
+    use testkit::serving::{DEPLOYMENT, StorageServer};
 
-    impl StorageAccounting for RecordingSlot {
-        fn charge(&self, _device: DeviceId, _total_bytes: u64) -> platform::Result<()> {
-            self.events.lock().unwrap().push((self.id, "charge"));
-            Ok(())
-        }
+    let server = StorageServer::start();
+    let gpu = [0x98_u8; 16];
+    let total = 32_u64 << 30;
+    let limit = 24_u64 << 30;
+    let scope = Scope {
+        deployment: DEPLOYMENT.into(),
+        group: "model".into(),
+        rank: 0,
+    };
+    let device = DeviceId(916);
 
-        fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
-            self.events.lock().unwrap().push((self.id, "begin"));
-            Ok(())
-        }
+    let mut head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: DEPLOYMENT.into(),
+            epoch: 1,
+            generation: 1,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim1 = head
+        .claim(Claimant::Head, 1, vec![scope.clone()], Vec::new())
+        .unwrap();
+    let claim2 = head
+        .claim(Claimant::Head, 2, vec![scope.clone()], Vec::new())
+        .unwrap();
 
-        fn end_window(
-            &self,
-            _device: DeviceId,
-            _tag: StorageTag,
-            _bytes: u64,
-        ) -> platform::Result<()> {
-            self.events.lock().unwrap().push((self.id, "end"));
-            Ok(())
-        }
+    let connect_slot = |epoch: u64, claim: Claim, active: bool| -> Arc<ServingAccounting> {
+        let role = Role::Worker {
+            scope: scope.clone(),
+            generation: epoch,
+            claim,
+            epoch,
+        };
+        let mut main = Client::connect(&server.socket, role.clone()).unwrap();
+        main.reserve(gpu, total, Some(limit), Vec::new()).unwrap();
+        let dedicated =
+            FullDuplex::from_client(Client::connect(&server.socket, role).unwrap(), false).unwrap();
+        let storage_client = Arc::new(
+            StorageClient::over(
+                main,
+                DEPLOYMENT.into(),
+                Some(scope.clone()),
+                epoch,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        lock(&storage_client.inner.local).gpus.insert(device.0, gpu);
+        Arc::new(ServingAccounting {
+            this: storage_client,
+            tag: StorageTag::Private,
+            gpu,
+            total,
+            client: dedicated,
+            active: AtomicBool::new(active),
+        })
+    };
 
-        fn reclaim(&self, _device: DeviceId, _bytes: u64) -> platform::Result<bool> {
-            Ok(false)
-        }
-    }
-
-    impl super::accounting::AccountingSlot for RecordingSlot {}
-
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let slot1 = Arc::new(RecordingSlot {
-        id: 1,
-        events: Arc::clone(&events),
-    });
-    let slot2 = Arc::new(RecordingSlot {
-        id: 2,
-        events: Arc::clone(&events),
-    });
-    let hub = DeviceAccountingHub {
-        device: DeviceId(0),
+    let slot1 = connect_slot(1, claim1, true);
+    let slot2 = connect_slot(2, claim2, false);
+    let hub = DeviceAccounting {
+        device,
         slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1))]),
         window_holder: Mutex::new(None),
         platform_guard: Mutex::new(None),
     };
 
-    hub.begin_window(DeviceId(0)).unwrap();
-    // A newer co-resident slot registers before `end_window` runs.
+    // Epoch 1 opens the exclusive GPU window on the real Storage Server.
+    hub.begin_window(device).unwrap();
+    // A newer co-resident slot registers and supersedes epoch 1 before `end_window` runs.
+    slot1
+        .active
+        .store(false, std::sync::atomic::Ordering::Release);
+    slot2
+        .active
+        .store(true, std::sync::atomic::Ordering::Release);
     hub.slots.lock().unwrap().push((2, 2, Arc::clone(&slot2)));
-    hub.end_window(DeviceId(0), StorageTag::Process, 1024)
+    // `end_window` must close epoch 1's window (not epoch 2's) and zero superseded epoch 1.
+    hub.end_window(device, StorageTag::Process, 4 << 30)
         .unwrap();
 
-    // Subsequent windows use the newer active slot end-to-end.
-    hub.begin_window(DeviceId(0)).unwrap();
-    hub.end_window(DeviceId(0), StorageTag::Process, 2048)
+    // Subsequent window must acquire cleanly on epoch 2 (proving epoch 1's window closed).
+    hub.begin_window(device).unwrap();
+    hub.end_window(device, StorageTag::Process, 2 << 30)
         .unwrap();
 
+    let quota = slot2
+        .this
+        .usage_raw(vec![gpu])
+        .unwrap()
+        .quotas
+        .into_iter()
+        .next()
+        .unwrap();
+    let ep1_bytes: u64 = quota
+        .reservations
+        .iter()
+        .filter(|item| item.epochs.contains(&1))
+        .map(|item| item.bytes)
+        .sum();
+    let ep2_process: u64 = quota
+        .reservations
+        .iter()
+        .filter(|item| item.epochs.contains(&2) && item.tag == StorageTag::Process)
+        .map(|item| item.bytes)
+        .sum();
     assert_eq!(
-        *events.lock().unwrap(),
-        vec![(1, "begin"), (1, "end"), (2, "begin"), (2, "end")]
+        ep1_bytes, 0,
+        "superseded slot 1 must be cleared on end_window"
+    );
+    assert_eq!(
+        ep2_process,
+        2 << 30,
+        "epoch 2 must hold the settled window bytes"
+    );
+
+    // Verify `ServingAccounting::charge` captures typed quota refusals in `take_last_quota_refusal`
+    // and preserves them across a rollback lowering `charge(committed)` (matching
+    // `platform::private::reserve`'s multi-round rollback path).
+    let _ = take_last_quota_refusal();
+    slot2.charge(device, 1 << 30).unwrap();
+    assert!(slot2.charge(device, limit + (1 << 30)).is_err());
+    // Simulate `private::reserve` rolling back to `committed = 1 << 30` on the same thread:
+    // this succeeding lowering charge MUST NOT wipe the just-recorded `ErrorKind::Quota`.
+    slot2.charge(device, 1 << 30).unwrap();
+    assert!(
+        take_last_quota_refusal().is_some(),
+        "quota refusal must survive same-thread rollback lowering charge"
+    );
+    assert!(
+        take_last_quota_refusal().is_none(),
+        "consuming the refusal leaves the thread-local slot empty"
     );
 }
 
@@ -451,9 +527,9 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
     let slot1 = connect_slot(1, claim1);
     let slot2 = connect_slot(2, claim2);
 
-    // Register a DeviceAccountingHub with both co-resident slots (epoch 1 retiring, epoch 2
+    // Register a DeviceAccounting with both co-resident slots (epoch 1 retiring, epoch 2
     // surviving) on `device`.
-    let hub = Arc::new(DeviceAccountingHub {
+    let hub = Arc::new(DeviceAccounting {
         device,
         slots: Mutex::new(vec![(1, 1, Arc::clone(&slot1)), (2, 2, Arc::clone(&slot2))]),
         window_holder: Mutex::new(None),
@@ -477,10 +553,7 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
     w.settle_total(6 << 30).unwrap();
 
     // Drop epoch 1's SlotAccountingGuard while epoch 2 survives.
-    drop(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
-        hub: Arc::clone(&hub),
-        token: 1,
-    }));
+    drop(SlotAccountingGuard::serving(Arc::clone(&hub), 1));
     drop(slot1);
 
     // Verify epoch 1 left ZERO bytes (no leaked Process/Private in `lost`), even before
@@ -529,10 +602,7 @@ fn slot_retirement_clears_window_connection_and_keeps_process_off_survivor_main(
     );
 
     // Clean up the final slot on `device`.
-    drop(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
-        hub,
-        token: 2,
-    }));
+    drop(SlotAccountingGuard::serving(hub, 2));
     drop(slot2);
 }
 
@@ -632,7 +702,7 @@ fn coresident_slot_handoff_never_double_or_triple_counts_process_or_private() {
         (process, private)
     };
 
-    let hub = Arc::new(DeviceAccountingHub {
+    let hub = Arc::new(DeviceAccounting {
         device,
         slots: Mutex::new(Vec::new()),
         window_holder: Mutex::new(None),

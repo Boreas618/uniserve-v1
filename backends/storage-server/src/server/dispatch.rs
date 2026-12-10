@@ -11,7 +11,7 @@ use ::storage::protocol::{
 use hlse_core::device_storage::ProcIdentity;
 use service::Connection;
 
-use super::connections::{Attachment, Client, LOW_PRIORITY_SLICE, StepQueue};
+use super::connections::{Attachment, Client, StepQueue};
 use super::ledger::{self, Answer, Input, refused};
 use super::{Handling, Server, peers, reclaim, tensors};
 use crate::ClientId;
@@ -243,33 +243,30 @@ impl Server {
     }
 
     /// Respond to waiting requests with strict two-lane priority: drain every ready high-priority
-    /// request across all clients first, then serve at most [`LOW_PRIORITY_SLICE`] ready
-    /// low-priority request in round-robin order before returning to `poll(2)`.
-    pub(super) fn serve_queues(&mut self) {
+    /// request across all clients first, then advance one ready low-priority request in
+    /// round-robin order so newly arriving high-priority frames and pool notices preempt remaining
+    /// low-priority traffic on the next `poll(2)`. Returns `true` when unblocked low-priority work
+    /// remains queued.
+    pub(super) fn serve_queues(&mut self) -> bool {
         self.serve_high_queues();
 
         let ids: Vec<ClientId> = self.connections.clients.keys().copied().collect();
         if ids.is_empty() {
-            self.connections.pending_low_slice = false;
-            return;
+            return false;
         }
         let start = ids
             .iter()
             .position(|&id| id > self.connections.low_cursor)
             .unwrap_or(0);
-        let mut low_served = 0_usize;
         let mut waited_clients = Vec::new();
         for offset in 0..ids.len() {
-            if low_served >= LOW_PRIORITY_SLICE {
-                break;
-            }
             let id = ids[(start + offset) % ids.len()];
             match self.serve_one(id, false) {
                 StepQueue::Continued => {
                     self.connections.low_cursor = id;
-                    low_served += 1;
-                    // Re-drain any high-priority work unblocked while handling this low slice.
+                    // Re-drain any high-priority work unblocked while handling this request.
                     self.serve_high_queues();
+                    break;
                 }
                 StepQueue::Stopped => {
                     if self
@@ -283,10 +280,9 @@ impl Server {
                 }
             }
         }
-        self.connections.pending_low_slice =
-            self.connections.clients.iter().any(|(&id, client)| {
-                !client.held && !client.low.is_empty() && !waited_clients.contains(&id)
-            });
+        self.connections.clients.iter().any(|(&id, client)| {
+            !client.held && !client.low.is_empty() && !waited_clients.contains(&id)
+        })
     }
 
     /// Drain every ready high-priority request across all clients.
@@ -297,18 +293,9 @@ impl Server {
         }
     }
 
-    /// Drain every ready high-priority request of client `id`, and schedule a zero-wait follow-up
-    /// turn if unblocked low-priority work remains queued on `id`.
+    /// Drain every ready high-priority request of client `id`.
     pub(super) fn serve_queue(&mut self, id: ClientId) {
         while self.serve_one(id, true) == StepQueue::Continued {}
-        if self
-            .connections
-            .clients
-            .get(&id)
-            .is_some_and(|client| !client.held && !client.low.is_empty())
-        {
-            self.connections.pending_low_slice = true;
-        }
     }
 
     /// Drain all remaining high- and low-priority requests of a closing client before disconnect.

@@ -51,7 +51,7 @@
 //! still quiet after its last, and writes its verdict for the server ([`quiet`]). Its copies then
 //! last at most twice the serial wire time of its chunk timings ([`quiet::bound`]), about 1.6 s on
 //! four GPUs and 6 s on eight at the default method (8 timed copies of 1 ms chunks), plus about
-//! 0.8 s for the pools and pitched copies of a GB200 host of four GPUs: a serving
+//! 0.8 s for the pools and pitched copies of a four-GPU host: a serving
 //! deployment's steps are disturbed for at most that long, and the step stops copies that run
 //! past it. Preparing the copies (creating and registering their storage, exporting and
 //! importing it, a transport's agents, registrations and connection, and the READ that sets the

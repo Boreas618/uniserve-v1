@@ -609,29 +609,11 @@ fn operate(
             }
             OperatedReply::Rank(RankReports::None)
         }
-        Operation::AttachHost {
-            attachments,
-            entries,
-        } => {
-            for attach in &attachments {
-                // Peer Storage Server holds a host-only session (`open_hosts`) that preserves
-                // the deployment's class table without scheduler groups, so forward class
-                // bindings and omit group parts.
-                let peer_attach = storage::runtime::HostAttachment {
-                    region: attach.region.clone(),
-                    bindings: attach.bindings.clone(),
-                    parts: Vec::new(),
-                };
-                hosts.attach_host(peer_attach)?;
-            }
-            binding.attach_temporary_host_parts_here(&attachments, &entries)?;
-            OperatedReply::Unit
-        }
-        Operation::DetachHost { names } => {
-            binding.detach_temporary_host_parts_here(&names)?;
-            for name in names {
-                let _ = hosts.detach_host(name);
-            }
+        // Dynamic temporary switch-time host attachment/detachment has been retired; variants
+        // remain in `executor/messages.rs` until Wave 1 merges.
+        Operation::AttachHost { .. } => OperatedReply::Unit,
+        Operation::DetachHost { .. } => {
+            binding.clear_retired_temporary_host_bridge();
             OperatedReply::Unit
         }
         Operation::ReclaimGpuInfo { gpu } => {

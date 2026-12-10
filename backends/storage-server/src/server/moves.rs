@@ -145,53 +145,28 @@ impl Server {
             // (which may belong to an older epoch being woken or rolled back to), not an engine
             // epoch fighting a starting successor (`epoch: None` in `ReclaimQueue`).
             let caller = super::reclaim::Caller::Deployment(dep_id);
-            if per_gpu_bytes.len() > 1 {
-                let needs_admission = per_gpu_bytes.iter().any(|(&loc, &needed_bytes)| {
-                    let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
-                    if already_dequeued {
-                        return false;
-                    }
-                    self.compute_shortfall(caller, loc, needed_bytes, true, None) > 0
-                        || self.must_queue_on(loc, owner)
-                });
-                if needs_admission
-                    && let Some(held) = self.try_enqueue_multi_gpu_admission(
-                        (id, request),
-                        owner,
-                        caller,
-                        per_gpu_bytes,
-                        super::reclaim::MultiGpuOp::Restore {
-                            deployment: deployment.to_owned(),
-                            epoch,
-                        },
-                    )
-                {
-                    return Ok(held);
+            let needs_admission = per_gpu_bytes.iter().any(|(&loc, &needed_bytes)| {
+                let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
+                if already_dequeued {
+                    return false;
                 }
-            } else {
-                for (&loc, &needed_bytes) in &per_gpu_bytes {
-                    let already_dequeued = dequeued_from.is_some_and(|set| set.contains(&loc));
-                    let shortfall = self.compute_shortfall(caller, loc, needed_bytes, true, None);
-                    let must_queue = !already_dequeued && self.must_queue_on(loc, owner);
-                    if (shortfall > 0 || must_queue)
-                        && !already_dequeued
-                        && let Some(held) = self.try_enqueue_admission(
-                            (id, request),
-                            owner,
-                            caller,
-                            loc,
-                            (needed_bytes, true),
-                            super::reclaim::Waiter::Restore {
-                                location: loc,
-                                deployment: deployment.to_owned(),
-                                epoch,
-                                needed_bytes,
-                            },
-                        )
-                    {
-                        return Ok(held);
-                    }
-                }
+                self.compute_shortfall(caller, loc, needed_bytes, true, None) > 0
+                    || self.must_queue_on(loc, owner)
+            });
+            if needs_admission
+                && let Some(held) = self.try_enqueue_operation(
+                    (id, request),
+                    owner,
+                    caller,
+                    &per_gpu_bytes,
+                    |members| super::reclaim::Waiter::Restore {
+                        deployment: deployment.to_owned(),
+                        epoch,
+                        members,
+                    },
+                )
+            {
+                return Ok(held);
             }
         }
         let tag = self.moves.next;

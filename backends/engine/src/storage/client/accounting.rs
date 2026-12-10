@@ -1,9 +1,10 @@
 //! Per-GPU private-storage accounting bridge between `platform::private` and Storage Server.
 //!
-//! Provides the serving-rank accounting hub ([`DeviceAccountingHub`]), dedicated measurement-window
-//! connection ([`ServingAccounting`]), sanitizer shadow accounting ([`ShadowAccounting`]), and
-//! per-slot RAII unregister guard ([`SlotAccountingGuard`]).
+//! Provides the serving-rank accounting multiplexer ([`DeviceAccounting`]), dedicated
+//! measurement-window connection ([`ServingAccounting`]), sanitizer shadow accounting
+//! ([`ShadowAccounting`]), and per-slot RAII unregister guard ([`SlotAccountingGuard`]).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,6 +18,23 @@ use storage::{Segment, StorageTag};
 
 use super::StorageClient;
 use super::transport::FullDuplex;
+
+thread_local! {
+    /// Storage Server `ErrorKind::Quota` refusal detail recorded by the most recent
+    /// `StorageAccounting::charge` on this thread so callers across the closed `platform::Error`
+    /// boundary can re-surface typed `ErrorKind::Quota` without message substring matching.
+    static LAST_QUOTA_REFUSAL: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Consumes any `ErrorKind::Quota` refusal detail captured by the most recent
+/// [`StorageAccounting::charge`] on this thread.
+pub(crate) fn take_last_quota_refusal() -> Option<String> {
+    LAST_QUOTA_REFUSAL.with(|slot| slot.borrow_mut().take())
+}
+
+fn record_quota_refusal(detail: String) {
+    LAST_QUOTA_REFUSAL.with(|slot| *slot.borrow_mut() = Some(detail));
+}
 
 /// Per-GPU Storage Server reclaim context read in one `usage(vec![gpu])` round-trip.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,22 +59,15 @@ pub(super) struct ServingAccounting {
     pub(super) total: u64,
     pub(super) client: FullDuplex,
     /// Whether this slot currently owns the shared OS process's `StorageTag::Private` and
-    /// `StorageTag::Process` reservations on `gpu` inside [`DeviceAccountingHub`].
+    /// `StorageTag::Process` reservations on `gpu` inside [`DeviceAccounting`].
     pub(super) active: AtomicBool,
 }
 
-/// Internal slot-ownership hook used by [`DeviceAccountingHub`] to prevent superseded co-resident
-/// epoch slots in the same OS PID from double-counting `StorageTag::Private` or
-/// `StorageTag::Process`.
-pub(super) trait AccountingSlot: StorageAccounting {
-    fn is_active(&self) -> bool {
-        true
+impl ServingAccounting {
+    pub(super) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
-    fn clear_if_inactive(&self) {}
-}
-
-impl ServingAccounting {
     /// Zeroes this slot's process-owned reservations on BOTH its main rank connection (`this`:
     /// `StorageTag::Private` / any fallback `Process`) and its dedicated measurement-window
     /// connection (`client`: `StorageTag::Process`) before either socket closes, so
@@ -116,23 +127,38 @@ impl ServingAccounting {
     }
 }
 
-impl AccountingSlot for ServingAccounting {
-    fn is_active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-
-    fn clear_if_inactive(&self) {
-        if !self.active.load(Ordering::Acquire) {
-            self.clear_reservations();
-        }
-    }
-}
-
 impl StorageAccounting for ServingAccounting {
     fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
-        self.this
-            .reserve_tag(device, self.total, self.tag, bytes)
-            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+        // Do NOT clear `LAST_QUOTA_REFUSAL` on `Ok(_)`: `platform::private::reserve` calls
+        // `prev_backend.charge(device, committed)` to roll back a multi-round reserve AFTER a
+        // later round's `ErrorKind::Quota` failure on this same thread. Clearing upfront is done
+        // at each outer `allocation.rs` reserve entry and on non-quota `Err` below.
+        // Wave-2 note: once `backends/platform` unlocks, replace this TLS bridge with typed
+        // `platform::Error::Quota`.
+        match self.this.inner.transport.reserve(
+            self.gpu,
+            self.total,
+            None,
+            None,
+            vec![(self.tag, bytes)],
+        ) {
+            Ok(_) => Ok(()),
+            Err(storage::Error::Server {
+                kind: ErrorKind::Quota,
+                message,
+            }) => {
+                let detail = format!(
+                    "the {} storage on {device} does not fit its quota: {message}",
+                    self.tag.name()
+                );
+                record_quota_refusal(detail.clone());
+                Err(platform::Error::InvalidArgument(detail))
+            }
+            Err(error) => {
+                let _ = take_last_quota_refusal();
+                Err(platform::Error::InvalidArgument(error.to_string()))
+            }
+        }
     }
 
     fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
@@ -181,16 +207,16 @@ impl StorageAccounting for ServingAccounting {
 /// `window_holder` pins the exact slot backend that called [`StorageAccounting::begin_window`] so
 /// the paired [`StorageAccounting::end_window`] always routes to the same Storage Server
 /// `WindowOwner` even if a sibling slot registers or exits while the window is open.
-pub(super) struct DeviceAccountingHub<B: AccountingSlot = ServingAccounting> {
+pub(super) struct DeviceAccounting {
     pub(super) device: DeviceId,
-    pub(super) slots: Mutex<Vec<(u64, u64, Arc<B>)>>,
-    pub(super) window_holder: Mutex<Option<Arc<B>>>,
+    pub(super) slots: Mutex<Vec<(u64, u64, Arc<ServingAccounting>)>>,
+    pub(super) window_holder: Mutex<Option<Arc<ServingAccounting>>>,
     pub(super) platform_guard: Mutex<Option<AccountingGuard>>,
 }
 
-impl DeviceAccountingHub<ServingAccounting> {
+impl DeviceAccounting {
     pub(super) fn for_device(device: DeviceId) -> Arc<Self> {
-        static HUBS: OnceLock<Mutex<BTreeMap<i32, Arc<DeviceAccountingHub>>>> = OnceLock::new();
+        static HUBS: OnceLock<Mutex<BTreeMap<i32, Arc<DeviceAccounting>>>> = OnceLock::new();
         let map = HUBS.get_or_init(|| Mutex::new(BTreeMap::new()));
         let mut guard = lock(map);
         Arc::clone(guard.entry(device.0).or_insert_with(|| {
@@ -256,15 +282,10 @@ impl DeviceAccountingHub<ServingAccounting> {
             }
             backend.sync_owner(self.device);
         }
-        Ok(Some(SlotAccountingGuard(SlotAccountingKind::Multiplexed {
-            hub: Arc::clone(self),
-            token,
-        })))
+        Ok(Some(SlotAccountingGuard::serving(Arc::clone(self), token)))
     }
-}
 
-impl<B: AccountingSlot> DeviceAccountingHub<B> {
-    pub(super) fn active(&self) -> platform::Result<Arc<B>> {
+    pub(super) fn active(&self) -> platform::Result<Arc<ServingAccounting>> {
         lock(&self.slots)
             .last()
             .map(|(_, _, backend)| Arc::clone(backend))
@@ -277,7 +298,7 @@ impl<B: AccountingSlot> DeviceAccountingHub<B> {
     }
 }
 
-impl<B: AccountingSlot> StorageAccounting for DeviceAccountingHub<B> {
+impl StorageAccounting for DeviceAccounting {
     fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
         loop {
             let slot = self.active()?;
@@ -288,7 +309,7 @@ impl<B: AccountingSlot> StorageAccounting for DeviceAccountingHub<B> {
             if !slot.is_active() {
                 // Ownership moved while this RPC was in flight: zero the superseded slot so it
                 // never double-counts, and replay a succeeded reservation onto the current owner.
-                slot.clear_if_inactive();
+                slot.clear_reservations();
                 if result.is_ok() {
                     continue;
                 }
@@ -311,7 +332,7 @@ impl<B: AccountingSlot> StorageAccounting for DeviceAccountingHub<B> {
         };
         let result = slot.end_window(device, tag, bytes);
         if !slot.is_active() {
-            slot.clear_if_inactive();
+            slot.clear_reservations();
         }
         result
     }
@@ -324,21 +345,30 @@ impl<B: AccountingSlot> StorageAccounting for DeviceAccountingHub<B> {
 pub(super) static NEXT_ACCOUNTING_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// RAII accounting registration for one rank of one `EpochSlot` (or a standalone sanitizer child).
-pub(crate) struct SlotAccountingGuard(pub(super) SlotAccountingKind);
+pub(crate) struct SlotAccountingGuard {
+    _standalone: Option<AccountingGuard>,
+    slot: Option<(Arc<DeviceAccounting>, u64)>,
+}
 
-pub(super) enum SlotAccountingKind {
-    /// Standalone non-MPS sanitizer process directly owning `platform::private::AccountingGuard`.
-    Standalone { _guard: AccountingGuard },
-    /// Co-resident serving `EpochSlot` registered in [`DeviceAccountingHub`].
-    Multiplexed {
-        hub: Arc<DeviceAccountingHub>,
-        token: u64,
-    },
+impl SlotAccountingGuard {
+    pub(super) fn standalone(guard: AccountingGuard) -> Self {
+        Self {
+            _standalone: Some(guard),
+            slot: None,
+        }
+    }
+
+    pub(super) fn serving(hub: Arc<DeviceAccounting>, token: u64) -> Self {
+        Self {
+            _standalone: None,
+            slot: Some((hub, token)),
+        }
+    }
 }
 
 impl Drop for SlotAccountingGuard {
     fn drop(&mut self) {
-        let SlotAccountingKind::Multiplexed { hub, token } = &self.0 else {
+        let Some((hub, token)) = self.slot.take() else {
             return;
         };
         // Flush deferred CUDA unmaps (`GraphPool`, `VirtualRange`, `PhysicalAllocation`) before
@@ -352,7 +382,7 @@ impl Drop for SlotAccountingGuard {
             let mut slots = lock(&hub.slots);
             let removed = slots
                 .iter()
-                .position(|(t, _, _)| *t == *token)
+                .position(|(t, _, _)| *t == token)
                 .map(|idx| slots.remove(idx).2);
             if let Some(ref retiring) = removed {
                 retiring.active.store(false, Ordering::Release);
@@ -395,19 +425,33 @@ pub(super) struct ShadowAccounting {
 }
 
 impl StorageAccounting for ShadowAccounting {
-    fn charge(&self, _device: DeviceId, bytes: u64) -> platform::Result<()> {
+    fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
         self.private_bytes.store(bytes, Ordering::Release);
         let total_shadow = bytes.saturating_add(self.driver_bytes.load(Ordering::Acquire));
-        self.client
-            .reserve(
-                self.gpu,
-                self.total,
-                None,
-                None,
-                vec![(StorageTag::Sanitizer, total_shadow)],
-            )
-            .map(|_| ())
-            .map_err(|error| platform::Error::InvalidArgument(error.to_string()))
+        match self.client.reserve(
+            self.gpu,
+            self.total,
+            None,
+            None,
+            vec![(StorageTag::Sanitizer, total_shadow)],
+        ) {
+            Ok(_) => Ok(()),
+            Err(storage::Error::Server {
+                kind: ErrorKind::Quota,
+                message,
+            }) => {
+                let detail = format!(
+                    "the {} storage on {device} does not fit its quota: {message}",
+                    StorageTag::Sanitizer.name()
+                );
+                record_quota_refusal(detail.clone());
+                Err(platform::Error::InvalidArgument(detail))
+            }
+            Err(error) => {
+                let _ = take_last_quota_refusal();
+                Err(platform::Error::InvalidArgument(error.to_string()))
+            }
+        }
     }
 
     fn begin_window(&self, _device: DeviceId) -> platform::Result<()> {
