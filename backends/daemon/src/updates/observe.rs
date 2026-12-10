@@ -192,14 +192,19 @@ fn nanoseconds(span: Duration) -> u64 {
     u64::try_from(span.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// The span an observer keeps for a deployment whose updates `options` configure: the longest a
-/// reader reads back from a report's arrival. A trial's baseline is the `baseline` before the
-/// switch began, read once the switch's drain ended: the drain stops at the previous epoch's next
-/// step boundary and ends once the lends it made ended, at most the lend's lease later
-/// (`kv_cache_config.lease`, [`proto::config::DEFAULT_LEASE`] unless stated). The transfers'
+/// The span an observer keeps for a deployment configured by `config`: the longest a reader reads
+/// back from a report's arrival. A trial's baseline is the `baseline` before the switch began,
+/// read once the switch's drain ended: the drain stops at the previous epoch's next step boundary
+/// and ends once the lends it made ended — bounded by `kv_cache_config.lease` when stated, or by
+/// `admin_config.node_lease` when no explicit KV handoff lease is configured. The transfers'
 /// control reads its `baseline` before the preparation began.
-pub(crate) fn span(options: &crate::config::UpdateConfig) -> Duration {
-    options.baseline + proto::config::DEFAULT_LEASE
+pub(crate) fn span(config: &crate::config::Config) -> Duration {
+    let drain_bound = config
+        .engine
+        .kv_cache
+        .lease
+        .unwrap_or(config.service.admin.node_lease);
+    config.service.update.baseline.saturating_add(drain_bound)
 }
 
 /// Waits for the next record of any of `records`; never when there is none to wait on, or once
@@ -768,5 +773,17 @@ mod tests {
             .insert("trial.side".to_owned(), "kept".to_owned());
         let refusal = tuned_config(&config, &read, &side).unwrap_err();
         assert!(refusal.contains("trial.side"), "{refusal}");
+    }
+
+    #[test]
+    fn observer_span_uses_configured_kv_lease_or_admin_node_lease() {
+        let mut config = crate::config::Config::default();
+        config.service.update.baseline = Duration::from_secs(20);
+        config.service.admin.node_lease = Duration::from_secs(12);
+        config.engine.kv_cache.lease = None;
+        assert_eq!(span(&config), Duration::from_secs(32));
+
+        config.engine.kv_cache.lease = Some(Duration::from_secs(45));
+        assert_eq!(span(&config), Duration::from_secs(65));
     }
 }

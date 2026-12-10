@@ -204,12 +204,12 @@ fn the_daemons_own_step_options_send_no_step_values() {
     for engine_step in [
         changed(&|target| target.engine.max_num_batched_tokens = std::num::NonZeroUsize::new(4096)),
         changed(&|target| {
-            target.engine.scheduler.starvation_timeout = Duration::from_secs(45);
+            target.engine.scheduler.starvation_timeout = Some(Duration::from_secs(45));
         }),
         changed(&|target| {
             target.engine.scheduler.schedule_fuel = std::num::NonZeroU64::new(25_000_000).unwrap();
         }),
-        changed(&|target| target.engine.kv_cache.lease = Duration::from_secs(90)),
+        changed(&|target| target.engine.kv_cache.lease = Some(Duration::from_secs(90))),
     ] {
         assert_eq!(
             Effects::of(&engine_step).heaviest(),
@@ -1120,7 +1120,7 @@ async fn a_committed_updates_predecessor_answers_its_requests_whose_ends_arrive_
         vec![Some(Arc::new(predecessor))],
         &options,
         crate::config::ModelKind::Chat,
-        Arc::new(Observer::new(observe_span(&options.service.update))),
+        Arc::new(Observer::new(observe_span(&options))),
         crate::test_support::recorder(),
         Arc::clone(&updater),
         Arc::clone(&epochs),
@@ -1482,7 +1482,7 @@ async fn run_generation_trial_rollback_scenario(
         vec![Some(Arc::new(client))],
         &options,
         crate::config::ModelKind::Chat,
-        Arc::new(Observer::new(observe_span(&options.service.update))),
+        Arc::new(Observer::new(observe_span(&options))),
         crate::test_support::recorder(),
         Arc::clone(&updater),
         Arc::clone(&epochs),
@@ -1775,7 +1775,7 @@ async fn snapshot_replay_batches_accepts_real_traffic_when_max_model_len_is_unse
         vec![None],
         &options,
         crate::config::ModelKind::Chat,
-        Arc::new(Observer::new(observe_span(&options.service.update))),
+        Arc::new(Observer::new(observe_span(&options))),
         crate::test_support::recorder(),
         updater,
         epochs,

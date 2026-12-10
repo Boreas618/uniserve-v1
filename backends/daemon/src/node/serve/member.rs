@@ -825,14 +825,14 @@ pub(super) async fn recover_switching(
             }
         });
 
-    // Derive query timeout and retry bounds directly from the deployment's lease and report
-    // cadence (`node_lease / 10` = heartbeat interval, `node_lease / 3` = member lease window).
+    // Derive query timeout and retry bounds directly from the deployment's lease and optional
+    // report cadence (`node_lease / 10` = heartbeat interval, `node_lease / 3` = member lease window).
     let query_timeout = (config.service.admin.node_lease / 10).max(Duration::from_millis(1));
     let backoff_initial = config
         .engine
         .worker
         .report_period
-        .min(query_timeout)
+        .map_or(query_timeout, |period| period.min(query_timeout))
         .max(Duration::from_millis(1));
     let backoff_max = (config.service.admin.node_lease / 3).max(backoff_initial);
     let mut query_backoff = backoff_initial;

@@ -923,7 +923,7 @@ pub(crate) fn leader_serving(
         ..LoggingConfig::default()
     };
     let observer = std::sync::Arc::new(crate::updates::observe::Observer::new(
-        crate::updates::observe::span(&options.service.update),
+        crate::updates::observe::span(&options),
     ));
     let (updater, epochs) = test_updater_with_epochs();
     Leader::new_optional(

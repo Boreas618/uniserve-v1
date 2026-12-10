@@ -23,11 +23,10 @@
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use builder::child::{Outcome, Sink};
+use builder::child::{Cancel, Cancellation, Outcome, Sink};
 
 use crate::instance::Module;
 use crate::{Error, Result};
@@ -247,9 +246,10 @@ impl Module {
         // packages (such as `hlse-builtins`) pay no sequential latency penalty, while cancelling
         // the slice build immediately if `build_module` finishes first and proves the module is
         // host-only (or fails to compile).
-        let cancel = Arc::new(AtomicBool::new(false));
+        let (cancel, slice_cancel) = Cancel::new().map_err(|error| {
+            Error::Load(format!("creating build cancellation channel: {error}"))
+        })?;
         let (built, host_only, slice) = std::thread::scope(|scope| {
-            let slice_cancel = Arc::clone(&cancel);
             let slice = scope.spawn(move || {
                 Self::build_slice_cancellable(directory, target, cache, Some(slice_cancel))
             });
@@ -257,12 +257,12 @@ impl Module {
             let host_only = match &built {
                 Ok(module) => is_host_only_module(module),
                 Err(_) => {
-                    cancel.store(true, Ordering::Release);
+                    cancel.cancel();
                     Ok(false)
                 }
             };
             if matches!(host_only, Ok(true)) || host_only.is_err() {
-                cancel.store(true, Ordering::Release);
+                cancel.cancel();
             }
             let slice = slice
                 .join()
@@ -314,7 +314,7 @@ impl Module {
         directory: &Path,
         target: &Path,
         cache: &Path,
-        cancel: Option<Arc<AtomicBool>>,
+        cancel: Option<Cancellation>,
     ) -> Result<String> {
         outside(cache, target)?;
         let (file, _) = binary(
@@ -567,7 +567,7 @@ fn binary(
     target: &Path,
     wrapper_dir: &Path,
     image: Image,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<Cancellation>,
 ) -> Result<(PathBuf, Vec<(String, PathBuf)>)> {
     let manifest = directory.join("Cargo.toml");
     let lockfile = lockfile(directory)?;
@@ -589,7 +589,7 @@ fn binary(
         .args(["--config", "profile.release.lto=\"thin\""])
         .args(["--config", "profile.release.panic=\"abort\""]);
     if let Some(cancel) = cancel {
-        child = child.cancel_on(cancel);
+        child = child.cancel_with(cancel);
     }
     // Build the device slice in a single codegen unit so ThinLTO partitioning does not shift
     // device code across CGUs when a host-only module in the same model crate is edited.

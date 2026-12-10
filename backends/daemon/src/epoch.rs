@@ -600,12 +600,13 @@ mod tests {
             (
                 "scheduler_config.starvation_timeout",
                 |config: &mut Config| {
-                    config.engine.scheduler.starvation_timeout = std::time::Duration::from_secs(15)
+                    config.engine.scheduler.starvation_timeout =
+                        Some(std::time::Duration::from_secs(15))
                 },
             ),
             (
                 "scheduler_config.prefetch_min_tokens",
-                |config: &mut Config| config.engine.scheduler.prefetch_min_tokens = 512,
+                |config: &mut Config| config.engine.scheduler.prefetch_min_tokens = Some(512),
             ),
             ("max_num_batched_tokens", |config: &mut Config| {
                 config.engine.max_num_batched_tokens = NonZeroUsize::new(4096)
@@ -613,7 +614,7 @@ mod tests {
             // What every main process reads beside its batches, and what the next start of a
             // process reads: no option of these sizes a storage or shapes a graph.
             ("worker_config.watchdog_timeout", |config: &mut Config| {
-                config.engine.worker.watchdog_timeout = std::time::Duration::from_secs(60)
+                config.engine.worker.watchdog_timeout = Some(std::time::Duration::from_secs(60))
             }),
             ("worker_config.join_timeout", |config: &mut Config| {
                 config.engine.worker.join_timeout = std::time::Duration::from_secs(60)
@@ -634,10 +635,10 @@ mod tests {
                 config.diagnostics.sanitizer.tolerance = 3.0
             }),
             ("worker_config.report_period", |config: &mut Config| {
-                config.engine.worker.report_period = std::time::Duration::from_millis(250)
+                config.engine.worker.report_period = Some(std::time::Duration::from_millis(250))
             }),
             ("worker_config.copy_budget", |config: &mut Config| {
-                config.engine.worker.copy_budget = 64 << 20
+                config.engine.worker.copy_budget = Some(64 << 20)
             }),
             ("device_config.queue_depth", |config: &mut Config| {
                 config.placement.device.queue_depth = NonZeroUsize::new(4).unwrap()
@@ -666,18 +667,18 @@ mod tests {
                 "kv_cache_config.prefetch_timeout_base",
                 |config: &mut Config| {
                     config.engine.kv_cache.prefetch_timeout_base =
-                        std::time::Duration::from_millis(500)
+                        Some(std::time::Duration::from_millis(500))
                 },
             ),
             (
                 "kv_cache_config.prefetch_timeout_per_ki_token",
                 |config: &mut Config| {
                     config.engine.kv_cache.prefetch_timeout_per_ki_token =
-                        std::time::Duration::from_millis(100)
+                        Some(std::time::Duration::from_millis(100))
                 },
             ),
             ("kv_cache_config.lease", |config: &mut Config| {
-                config.engine.kv_cache.lease = std::time::Duration::from_secs(10)
+                config.engine.kv_cache.lease = Some(std::time::Duration::from_secs(10))
             }),
             // Switched off, a capability the epoch laid out storage for goes unused.
             ("kv_cache_config.prefix_caching", |config: &mut Config| {

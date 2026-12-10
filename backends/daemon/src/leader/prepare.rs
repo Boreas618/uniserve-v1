@@ -715,7 +715,7 @@ mod tests {
         .unwrap();
         let recorder = Recorder::new(store, 1);
         let observer = Arc::new(Observer::new(crate::updates::observe::span(
-            &Config::default().service.update,
+            &Config::default(),
         )));
         let report = |epoch: u64, running: u64, kv_pages: u64| Stats::Scheduler {
             epoch,

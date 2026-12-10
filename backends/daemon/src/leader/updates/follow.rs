@@ -466,12 +466,7 @@ struct EpochFollow {
 }
 
 impl EpochFollow {
-    fn new(
-        replicas: Arc<Replicas>,
-        first: &Arc<Replica>,
-        options: &crate::config::UpdateConfig,
-        target: EpochTarget,
-    ) -> Self {
+    fn new(replicas: Arc<Replicas>, first: &Arc<Replica>, target: EpochTarget) -> Self {
         let EpochTarget {
             control,
             targets,
@@ -490,7 +485,7 @@ impl EpochFollow {
         let observers: Vec<Arc<Observer>> = (0..targets.len())
             .map(|index| match previous.get(index) {
                 Some(replica) => replica.observer(),
-                None => Arc::new(Observer::new(observe_span(options))),
+                None => Arc::new(Observer::new(observe_span(&config))),
             })
             .collect();
         let previous_len = previous.len();
@@ -1167,7 +1162,7 @@ impl Replicas {
         options: &crate::config::UpdateConfig,
         target: EpochTarget,
     ) {
-        let mut follow = EpochFollow::new(Arc::clone(self), first, options, target);
+        let mut follow = EpochFollow::new(Arc::clone(self), first, target);
         let mut phases = updater.watch();
         let preparation = follow.spawn_throttle(options, updater);
 

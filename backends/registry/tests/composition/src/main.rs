@@ -51,7 +51,7 @@ impl Schedule for Trapping {
 }
 
 fn main() {
-    hierarchical::register(Division::role());
+    hierarchical::register(Division::role(0.5));
     hierarchical::register_child(PREFILL, Arrival::default());
     hierarchical::register_child(DECODE, Trapping::default());
 
