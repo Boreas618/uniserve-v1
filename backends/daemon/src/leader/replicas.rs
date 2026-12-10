@@ -121,9 +121,6 @@ struct Candidate {
     slot: Slot,
 }
 
-/// How long a request the deployment's schedule placed nowhere waits before it is routed again.
-const ROUTED_AGAIN: Duration = Duration::from_millis(10);
-
 /// Where the route `(prefill, decode)`, indices into `candidates`, sends a request: the replica
 /// that computes it first and its target, which names a decode replica when that is another one.
 fn target(candidates: &[Candidate], (prefill, decode): (usize, usize)) -> (Arc<Replica>, Target) {
@@ -464,6 +461,35 @@ impl Replicas {
             })
     }
 
+    /// Waits event-driven for a serving `EngineClient` distinct from `excluded`, waking as soon as
+    /// a replacement engine starts serving or failing immediately if no replica serves anymore.
+    pub(super) async fn wait_client_other_than(
+        &self,
+        excluded: &Arc<EngineClient>,
+    ) -> Result<Arc<EngineClient>, SubmitError> {
+        let mut changes = self.status_changes();
+        loop {
+            let serving = self.serving_now();
+            if let Some(client) = serving
+                .iter()
+                .filter_map(|replica| replica.client())
+                .find(|client| client.is_serving() && !Arc::ptr_eq(client, excluded))
+            {
+                return Ok(client);
+            }
+            if !serving.iter().any(|replica| replica.is_serving()) {
+                let replica = self.wait_ready().await?;
+                if let Some(client) = replica
+                    .client()
+                    .filter(|client| client.is_serving() && !Arc::ptr_eq(client, excluded))
+                {
+                    return Ok(client);
+                }
+            }
+            changes.changed().await;
+        }
+    }
+
     /// Routes a request to the `(prefill, decode)` schedulers its route names, the
     /// `(replica, scheduler)` coordinates the deployment's `Schedule::pick` chose for it, and
     /// returns the replica that computes it first with where it goes. A new request and the
@@ -510,6 +536,16 @@ impl Replicas {
             if serving.iter().any(&on_side) {
                 serving.retain(&on_side);
             }
+            let mut status = self.status_changes();
+            let mut records: Vec<watch::Receiver<u64>> = serving
+                .iter()
+                .map(|replica| replica.observer().records())
+                .collect();
+            let mut completions: Vec<watch::Receiver<u64>> = serving
+                .iter()
+                .filter_map(|replica| replica.client())
+                .map(|client| client.completions())
+                .collect();
             let candidates = candidates_of(serving);
             let find = |pair: (u32, u32)| {
                 candidates
@@ -525,7 +561,13 @@ impl Replicas {
                 *waiter.get_or_insert_with(|| self.waiters.fetch_add(1, Ordering::Relaxed));
             (prefill_slot, decode_slot) = self.routed(request, &candidates, waiter).await?;
             if prefill_slot.is_none() {
-                tokio::time::sleep(ROUTED_AGAIN).await;
+                // Wait event-driven for any scheduler stats report (free KV positions), request
+                // completion, or replica/engine status change before re-routing.
+                tokio::select! {
+                    () = crate::updates::observe::next_record(&mut records) => {}
+                    () = crate::updates::observe::next_record(&mut completions) => {}
+                    () = status.changed() => {}
+                }
             }
         }
     }

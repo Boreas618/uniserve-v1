@@ -11,9 +11,9 @@
 //! its description fails, so no description outlives the leader's wait for it, which is longer.
 
 use std::io::{Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, RawFd};
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -139,6 +139,9 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
     let mut child = command
         .spawn()
         .map_err(|error| format!("starting the description: {error}"))?;
+    // Open the child's kernel `pidfd` immediately while unreaped so post-stdout exit waiting
+    // blocks in `poll(2)` with zero polling timers.
+    let pidfd = service::pidfd_open(child.id()).ok();
     // The output is read beside the input's write, so a description larger than the pipe's
     // buffer does not block its process before it ends.
     let (output_ended, output_end) = std::sync::mpsc::channel();
@@ -164,37 +167,10 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
     };
     let waited = output_end.recv_timeout(deadline.saturating_duration_since(Instant::now()));
     let status = match waited {
-        // The output ended, or no output was taken: wait for process exit via pidfd until
-        // `deadline` rather than polling with `thread::sleep`.
+        // The output ended, or no output was taken: wait for process exit bounded strictly by
+        // `deadline` via `pidfd` (or `waitid(WNOWAIT)` if `pidfd_open` failed).
         Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            let pidfd = service::pidfd_open(child.id()).ok();
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            // Killing a process that ended meanwhile fails harmlessly; the wait reaps it.
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break Err(overran());
-                        }
-                        if let Some(fd) = pidfd.as_ref() {
-                            let timeout = rustix::time::Timespec {
-                                tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
-                                tv_nsec: i64::from(remaining.subsec_nanos()),
-                            };
-                            let mut fds =
-                                [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
-                            let _ = rustix::event::poll(&mut fds, Some(&timeout));
-                        } else {
-                            // Fallback only if `pidfd_open` failed (e.g. process already racing exit).
-                            std::thread::yield_now();
-                        }
-                    }
-                    Err(error) => break Err(format!("awaiting the description: {error}")),
-                }
-            }
+            wait_child_until(&mut child, pidfd.as_ref(), deadline, bound)
         }
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             let _ = child.kill();
@@ -212,6 +188,111 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
         Some(Ok(Ok(written))) => Ok(written),
         Some(Ok(Err(error))) => Err(format!("reading the description: {error}")),
         Some(Err(_)) | None => Err("reading the description: no output".to_owned()),
+    }
+}
+
+/// Waits for `child` to exit strictly within `deadline` without timer polling: blocks on `pidfd`
+/// via `poll(2)` when available, or on a `waitid(P_PID, ..., WEXITED | WNOWAIT)` waiter thread
+/// (leaving `child` unreaped until the caller reaps or kills it so PID reuse cannot race
+/// `child.kill()`).
+fn wait_child_until(
+    child: &mut Child,
+    pidfd: Option<&OwnedFd>,
+    deadline: Instant,
+    bound: Duration,
+) -> Result<ExitStatus, String> {
+    let overran = || {
+        format!(
+            "the description did not end within {} s and was killed",
+            bound.as_secs()
+        )
+    };
+    if let Some(fd) = pidfd {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(overran());
+                    }
+                    let timeout = rustix::time::Timespec {
+                        tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+                        tv_nsec: i64::from(remaining.subsec_nanos()),
+                    };
+                    let mut fds = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+                    let _ = rustix::event::poll(&mut fds, Some(&timeout));
+                }
+                Err(error) => return Err(format!("awaiting the description: {error}")),
+            }
+        }
+    }
+
+    if let Some(status) = child
+        .try_wait()
+        .map_err(|error| format!("awaiting the description: {error}"))?
+    {
+        return Ok(status);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(overran());
+    }
+
+    let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("awaiting the description: invalid child pid".to_owned());
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
+    let waiter = std::thread::spawn(move || {
+        let res = loop {
+            match rustix::process::waitid(
+                rustix::process::WaitId::Pid(pid),
+                rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+            ) {
+                Ok(_) => break Ok(()),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(errno) => break Err(std::io::Error::from(errno)),
+            }
+        };
+        let _ = done_tx.send(res);
+    });
+
+    match done_rx.recv_timeout(remaining) {
+        Ok(Ok(())) => {
+            let _ = waiter.join();
+            child
+                .wait()
+                .map_err(|error| format!("awaiting the description: {error}"))
+        }
+        Ok(Err(error)) => {
+            let _ = child.kill();
+            let _ = waiter.join();
+            let _ = child.wait();
+            Err(format!("awaiting the description: {error}"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // `child` is still unreaped (`WNOWAIT`), so `child.kill()` cannot race PID reuse and
+            // immediately unblocks `waiter`.
+            let _ = child.kill();
+            let _ = waiter.join();
+            let _ = child.wait();
+            Err(overran())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = child.kill();
+            let _ = waiter.join();
+            let _ = child.wait();
+            Err("awaiting the description: exit waiter stopped unexpectedly".to_owned())
+        }
     }
 }
 
@@ -261,6 +342,35 @@ mod tests {
             !std::path::Path::new(&format!("/proc/{}", pid.trim())).exists(),
             "the killed description's process {} was reaped",
             pid.trim()
+        );
+    }
+
+    /// Even when `pidfd_open` is unavailable (`pidfd == None`), `wait_child_until` must enforce
+    /// `deadline`, kill the hung child, and reap it without blocking unboundedly or polling.
+    #[test]
+    fn wait_child_without_pidfd_enforces_deadline_and_reaps() {
+        let mut stuck = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = stuck.id();
+        let bound = Duration::from_millis(80);
+        let started = Instant::now();
+        let err = wait_child_until(&mut stuck, None, started + bound, bound).unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(err.contains("did not end within"), "{err}");
+        assert!(elapsed >= bound, "returned early: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "fallback waiter ignored deadline: {elapsed:?}"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "hung child {pid} must be killed and reaped"
         );
     }
 }

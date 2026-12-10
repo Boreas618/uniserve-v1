@@ -577,20 +577,27 @@ impl EpochFollow {
                 let slowdown = options.transfer_slowdown?;
                 let serving = replica.client()?;
                 let observer = replica.observer();
-                let limiter = StepRateLimiter::new(
+                let baseline = InterferenceBaseline::new(
                     &observer,
                     serving.epoch(),
                     slowdown,
                     options,
                     Instant::now(),
                 );
-                Some((observer, limiter))
+                Some((observer, baseline))
             })
             .collect();
         let steps = Arc::new(std::sync::Mutex::new(proto::admin::StepTime::default()));
         updater.watch_transfers(Arc::clone(&steps));
+        let control = Arc::clone(&self.control);
         tokio::spawn(throttle_control(
-            Arc::new(ControlThrottle(Arc::clone(&self.control))) as Arc<dyn Throttle>,
+            move |halve| match control
+                .node_op(NodeOp::ThrottleTransfers { halve })
+                .map_err(|error| format!("{error:#}"))?
+            {
+                NodeReply::ThrottledHosts(hosts) => Ok(hosts),
+                _ => Err("unexpected reply throttling transfers".to_owned()),
+            },
             throttled,
             preparing,
             steps,

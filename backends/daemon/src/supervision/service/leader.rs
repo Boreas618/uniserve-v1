@@ -553,22 +553,19 @@ impl LeaderService {
         {
             *finished = true;
         }
-        if let Some(active) = &mut self.member_exec {
+        if let Some(round) = &mut self.member_exec {
             for host in &lost_hosts {
-                if active.pending.remove(host) {
-                    active.errors.push((
+                if round.pending.remove(host) {
+                    round.errors.push((
                         host.clone(),
                         format!("member node {host} disconnected before replying to daemon exec"),
                     ));
                 }
             }
-            if active.pending.is_empty()
-                && let Some(done) = self.member_exec.take()
+            if round.pending.is_empty()
+                && let Some(round) = self.member_exec.take()
             {
-                let _ = done.reply.send(MemberExecOutcome {
-                    succeeded: done.succeeded,
-                    errors: done.errors,
-                });
+                let _ = round.reply.send((round.succeeded, round.errors));
             }
         }
         self.members
@@ -774,7 +771,7 @@ impl LeaderService {
                         }
                     }
                     let target_connected = self.members.iter().any(|m| m.host == target);
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let deadline = std::time::Instant::now() + SWITCHOVER_FINISH_BOUND;
                     match &mut self.switchover {
                         Some(ActiveSwitchover::Taken {
                             revision: rev,
@@ -817,7 +814,7 @@ impl LeaderService {
                     reply,
                 } => {
                     if self.members.is_empty() {
-                        let _ = reply.send(MemberExecOutcome::default());
+                        let _ = reply.send((Vec::new(), Vec::new()));
                         continue;
                     }
                     let unsupported: Vec<(String, String)> = self
@@ -836,10 +833,7 @@ impl LeaderService {
                         })
                         .collect();
                     if !unsupported.is_empty() {
-                        let _ = reply.send(MemberExecOutcome {
-                            succeeded: Vec::new(),
-                            errors: unsupported,
-                        });
+                        let _ = reply.send((Vec::new(), unsupported));
                         continue;
                     }
                     let id = self.next_member_exec;
@@ -869,12 +863,9 @@ impl LeaderService {
                         }
                     }
                     if pending.is_empty() {
-                        let _ = reply.send(MemberExecOutcome {
-                            succeeded: Vec::new(),
-                            errors,
-                        });
+                        let _ = reply.send((Vec::new(), errors));
                     } else {
-                        self.member_exec = Some(ActiveMemberExec {
+                        self.member_exec = Some(MemberExecRound {
                             id,
                             pending,
                             succeeded: Vec::new(),
@@ -918,12 +909,9 @@ impl LeaderService {
                         }
                     }
                     if pending.is_empty() {
-                        let _ = reply.send(MemberExecOutcome {
-                            succeeded: Vec::new(),
-                            errors,
-                        });
+                        let _ = reply.send((Vec::new(), errors));
                     } else {
-                        self.member_exec = Some(ActiveMemberExec {
+                        self.member_exec = Some(MemberExecRound {
                             id,
                             pending,
                             succeeded: Vec::new(),
@@ -956,32 +944,29 @@ impl LeaderService {
         let matches = self
             .member_exec
             .as_ref()
-            .is_some_and(|active| active.id == reply.id);
+            .is_some_and(|round| round.id == reply.id);
         if !matches {
             return;
         }
-        let finished = if let Some(active) = &mut self.member_exec {
-            if active.pending.remove(host) {
+        let finished = if let Some(round) = &mut self.member_exec {
+            if round.pending.remove(host) {
                 if reply.ok {
-                    active.succeeded.push(host.to_owned());
+                    round.succeeded.push(host.to_owned());
                 } else {
                     let message = if reply.error.is_empty() {
                         format!("member node {host} refused daemon exec")
                     } else {
                         reply.error
                     };
-                    active.errors.push((host.to_owned(), message));
+                    round.errors.push((host.to_owned(), message));
                 }
             }
-            active.pending.is_empty()
+            round.pending.is_empty()
         } else {
             false
         };
-        if finished && let Some(done) = self.member_exec.take() {
-            let _ = done.reply.send(MemberExecOutcome {
-                succeeded: done.succeeded,
-                errors: done.errors,
-            });
+        if finished && let Some(round) = self.member_exec.take() {
+            let _ = round.reply.send((round.succeeded, round.errors));
         }
     }
 

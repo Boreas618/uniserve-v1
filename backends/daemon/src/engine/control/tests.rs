@@ -415,7 +415,7 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
         1,
         cold_ready,
         Box::new(move |report| {
-            if let Stats::LivePages(pages) = report {
+            if let Stats::LivePages { pages, .. } = report {
                 let _ = service::lock(&pages_tx).send(pages);
             }
         }),
@@ -508,7 +508,7 @@ fn cold_start_update_start_and_adopt_preserve_initial_live_atomic_pages() {
             1,
             None,
             Box::new(move |report| {
-                if let Stats::LivePages(pages) = report {
+                if let Stats::LivePages { pages, .. } = report {
                     let _ = service::lock(&adopt_tx).send(pages);
                 }
             }),

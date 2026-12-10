@@ -1,15 +1,16 @@
-//! Member daemon loop, leader-handover preparation, promotion, and recovery.
+//! Member daemon loop, leader-switchover preparation, promotion, and recovery.
 
 use super::*;
 
 /// Runs a member node whose daemon joins the leader's and supervises this node's processes.
-/// When the leader hands leadership to this node (`MemberEnded::Handover`), promotes cleanly
+/// When the leader switches leadership to this node (`MemberEnded::Switchover`), promotes cleanly
 /// in-process without restarting the Storage Server or engines, then serves as the leader.
 pub(super) async fn member(
     config: Config,
     deployment: String,
     identity: crate::config::Identity,
     ready: Option<service::ReadyFd>,
+    start_lock: Option<command::StartLock>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     let instance = create_instance()?;
@@ -25,6 +26,7 @@ pub(super) async fn member(
         &deployment,
     );
     let command = command::Listener::bind(&deployment)?;
+    drop(start_lock);
     let member_command_stop = CancellationToken::new();
     let command_task = command::serve_member(
         command,
@@ -186,9 +188,11 @@ async fn member_loop(
                     }
                 }
             }
-            MemberEnded::Exec(incoming) => {
-                let req = incoming.request;
-                let mut state = incoming.state;
+            MemberEnded::Exec {
+                request: req,
+                state,
+            } => {
+                let mut state = *state;
                 let target_sysroot = req.has_sysroot.then(|| {
                     if req.sysroot.is_empty() {
                         builder::sysroot::Named::Unset
@@ -566,20 +570,20 @@ async fn commit_and_promote(
     let process_endpoint = process_listener.endpoint().to_string();
 
     // Single decisive write (`Leadership.tla::Take`): atomically marks `rev` converged, records
-    // `handover.toml` as `Taken`, and renames `current -> rev`.
+    // `switchover.toml` as `Taken`, and renames `current -> rev`.
     {
         let revs = Arc::clone(&revisions);
         let rev = payload.revision;
         let elapsed = payload.elapsed_s;
         tokio::task::spawn_blocking(move || revs.take_converged(rev, elapsed))
             .await
-            .context("committing taken handover revision did not complete")??;
+            .context("committing taken switchover revision did not complete")??;
     }
     info!(
         deployment,
         revision = payload.revision,
         host = %identity.host,
-        "committed planned leader handover as the new leader of record"
+        "committed planned leader switchover as the new leader of record"
     );
 
     let adopted_pids: std::collections::BTreeMap<u64, u32> = payload
@@ -715,98 +719,196 @@ async fn commit_and_promote(
     })
 }
 
-pub(super) enum HandingRecovery {
+pub(super) enum SwitchingRecovery {
     Taken,
     Resume,
     Stopped,
 }
 
-/// Recovers a leader that restarted with a durable `handing.toml` (`Leadership.tla::RestartNode`):
-/// queries the target's join listener (if multi-node) and listens for the target rejoining as a
-/// member; never resumes on silence (`ResumeUnasked` forbidden).
-pub(super) async fn recover_handing(
-    handing: Handing,
+/// Blocks inside kernel `poll(2)` on `[cancel, listener, connecting...]` until `target_host`
+/// rejoins with a decisive `Hello` or `cancel` fires. Zero polling and zero `unsafe`.
+fn wait_join_rejoin(
+    listener: service::Listener,
+    cancel: &service::Cancellation,
+    target_host: &str,
+    revision: u64,
+) -> Option<SwitchingRecovery> {
+    use rustix::event::{PollFd, PollFlags, poll};
+
+    let mut connecting: Vec<service::Connection> = Vec::new();
+    loop {
+        while let Ok(Some(conn)) = listener.try_accept() {
+            connecting.push(conn);
+        }
+        let mut i = 0;
+        while i < connecting.len() {
+            match connecting[i].try_recv::<proto::process::Hello>() {
+                Ok(Some(hello)) => {
+                    let _conn = connecting.swap_remove(i);
+                    if let Some(proto::process::hello::Peer::Join(join)) = hello.peer
+                        && join.host == target_host
+                    {
+                        return Some(
+                            if join.handover_revision == revision && join.handover_taken {
+                                SwitchingRecovery::Taken
+                            } else {
+                                // Target is running again as a member without taking `revision`.
+                                SwitchingRecovery::Resume
+                            },
+                        );
+                    }
+                }
+                Ok(None) => i += 1,
+                Err(_) => {
+                    connecting.swap_remove(i);
+                }
+            }
+        }
+        let mut fds = Vec::with_capacity(2 + connecting.len());
+        fds.push(PollFd::new(cancel, PollFlags::IN));
+        fds.push(PollFd::new(&listener, PollFlags::IN));
+        for conn in &connecting {
+            fds.push(PollFd::new(conn, PollFlags::IN));
+        }
+        match poll(&mut fds, None) {
+            Ok(_) => {
+                if !fds[0].revents().is_empty() {
+                    return None;
+                }
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Recovers a leader that restarted with a durable `switching.toml` (`Leadership.tla::RestartNode`):
+/// waits in kernel `poll(2)` for the target rejoining as a member and queries the target's join
+/// listener with exponential backoff; never resumes on silence (`ResumeUnasked` forbidden).
+pub(super) async fn recover_switching(
+    switching: Switching,
     deployment: &str,
     config: &Config,
     shutdown: CancellationToken,
-) -> Result<HandingRecovery> {
+) -> Result<SwitchingRecovery> {
     info!(
         deployment,
-        target = %handing.target,
-        revision = handing.revision,
-        "node restarted while handing leadership; awaiting target confirmation"
+        target = %switching.target,
+        revision = switching.revision,
+        "node restarted during planned leader switchover; awaiting target confirmation"
     );
-    // Also listen on our own join port if configured so a target that crashed before `Take` and
-    // restarted as a member can connect and report it did not take `handing.revision`.
+    // Listen on our own join port if configured so a target that crashed before `Take` and
+    // restarted as a member can connect immediately and report it did not take `switching.revision`.
     let join_listener = crate::config::leader_identity(config)
         .ok()
         .and_then(|id| id.join)
         .and_then(|ep| Daemon::bind_join(&ep).ok())
         .map(|(listener, _)| listener);
+    let (cancel_join, mut join_task) = match join_listener {
+        Some(listener) => {
+            let (cancel, cancellation) = service::Cancel::new()
+                .context("creating cancellation for switchover recovery listener")?;
+            let target_host = switching.target.clone();
+            let revision = switching.revision;
+            let task = tokio::task::spawn_blocking(move || {
+                wait_join_rejoin(listener, &cancellation, &target_host, revision)
+            });
+            (Some(cancel), Some(task))
+        }
+        None => (None, None),
+    };
     let target_query_ep =
-        (handing.join_port > 0 && !handing.target_address.is_empty()).then(|| {
+        (switching.join_port > 0 && !switching.target_address.is_empty()).then(|| {
             service::Endpoint::Tcp {
-                host: handing.target_address.clone(),
-                port: handing.join_port,
+                host: switching.target_address.clone(),
+                port: switching.join_port,
             }
         });
-    let deployment_owned = deployment.to_owned();
-    let target_host = handing.target.clone();
-    let revision = handing.revision;
-    let stop = shutdown.clone();
-    tokio::task::spawn_blocking(move || -> Result<HandingRecovery> {
-        let mut join_listener = join_listener;
-        let mut connecting: Vec<service::Connection> = Vec::new();
-        loop {
-            if stop.is_cancelled() {
-                return Ok(HandingRecovery::Stopped);
+
+    // Derive query timeout and retry bounds directly from the deployment's lease and report
+    // cadence (`node_lease / 10` = heartbeat interval, `node_lease / 3` = member lease window).
+    let query_timeout = (config.service.admin.node_lease / 10).max(Duration::from_millis(1));
+    let backoff_initial = config
+        .engine
+        .worker
+        .report_period
+        .min(query_timeout)
+        .max(Duration::from_millis(1));
+    let backoff_max = (config.service.admin.node_lease / 3).max(backoff_initial);
+    let mut query_backoff = backoff_initial;
+    let mut next_query = tokio::time::Instant::now();
+    let mut in_flight_query: Option<
+        tokio::task::JoinHandle<anyhow::Result<proto::process::HandoverStatus>>,
+    > = None;
+
+    let decision = loop {
+        let join_ready = async {
+            match join_task.as_mut() {
+                Some(task) => task.await.ok().flatten(),
+                None => std::future::pending().await,
             }
-            if let Some(ep) = &target_query_ep
-                && let Ok(status) = crate::supervision::query_switchover(
-                    ep,
-                    &deployment_owned,
-                    revision,
-                    Duration::from_secs(2),
-                    proto::ENGINE_INTERFACE,
-                )
-                && status.revision == revision
-                && status.known
-            {
-                return Ok(if status.taken {
-                    HandingRecovery::Taken
-                } else {
-                    HandingRecovery::Resume
-                });
+        };
+        let should_schedule_query = in_flight_query.is_none() && target_query_ep.is_some();
+        let query_done = async {
+            match in_flight_query.as_mut() {
+                Some(task) => task.await,
+                None => std::future::pending().await,
             }
-            if let Some(listener) = &mut join_listener {
-                while let Ok(Some(conn)) = listener.try_accept() {
-                    connecting.push(conn);
-                }
-                let mut i = 0;
-                while i < connecting.len() {
-                    match connecting[i].try_recv::<proto::process::Hello>() {
-                        Ok(Some(hello)) => {
-                            let _conn = connecting.swap_remove(i);
-                            if let Some(proto::process::hello::Peer::Join(join)) = hello.peer
-                                && join.host == target_host
-                            {
-                                if join.handover_revision == revision && join.handover_taken {
-                                    return Ok(HandingRecovery::Taken);
-                                }
-                                // Target is running again as a member without taking `revision`.
-                                return Ok(HandingRecovery::Resume);
-                            }
-                        }
-                        Ok(None) => i += 1,
-                        Err(_) => {
-                            connecting.swap_remove(i);
-                        }
-                    }
+        };
+        let query_due = async {
+            if should_schedule_query {
+                tokio::time::sleep_until(next_query).await;
+            } else {
+                std::future::pending().await
+            }
+        };
+
+        tokio::select! {
+            () = shutdown.cancelled() => break SwitchingRecovery::Stopped,
+            rejoined = join_ready => {
+                join_task = None;
+                if let Some(decision) = rejoined {
+                    break decision;
                 }
             }
-            std::thread::sleep(Duration::from_millis(200));
+            () = query_due => {
+                if let Some(ep) = target_query_ep.clone() {
+                    let dep = deployment.to_owned();
+                    let rev = switching.revision;
+                    in_flight_query = Some(tokio::task::spawn_blocking(move || {
+                        crate::supervision::query_switchover(
+                            &ep,
+                            &dep,
+                            rev,
+                            query_timeout,
+                            proto::ENGINE_INTERFACE,
+                        )
+                    }));
+                }
+            }
+            result = query_done => {
+                in_flight_query = None;
+                if let Ok(Ok(status)) = result
+                    && status.revision == switching.revision
+                    && status.known
+                {
+                    break if status.taken {
+                        SwitchingRecovery::Taken
+                    } else {
+                        SwitchingRecovery::Resume
+                    };
+                }
+                next_query = tokio::time::Instant::now() + query_backoff;
+                query_backoff = query_backoff.saturating_mul(2).min(backoff_max);
+            }
         }
-    })
-    .await
-    .context("recovering handing state did not complete")?
+    };
+
+    // Cancel and await the blocking join listener task before returning so `join_listener` is
+    // deterministically closed before the caller binds the join port again (avoiding EADDRINUSE).
+    drop(cancel_join);
+    if let Some(task) = join_task {
+        let _ = task.await;
+    }
+    Ok(decision)
 }

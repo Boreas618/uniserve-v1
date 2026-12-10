@@ -1000,14 +1000,15 @@ pub(crate) enum SwitchoverOutcome {
     Refused(String),
 }
 
-/// Outcome of a coordinated member-daemon `exec` or rollback round across connected members.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct MemberExecOutcome {
-    /// Hosts whose member daemon replied `ok = true`.
-    pub(crate) succeeded: Vec<String>,
-    /// `(host, reason)` for every member that refused, failed, or disconnected.
-    pub(crate) errors: Vec<(String, String)>,
-}
+/// Upper bound on planned leader switchover payload reassembly before allocation (`HandoverPart`).
+const MAX_SWITCHOVER_PAYLOAD_BYTES: usize = 64 << 20;
+
+/// How long an old leader waits for the switchover target to finish adopting engines and send
+/// `HandoverDone`, derived from [`crate::supervision::supervisor::STOP_BOUND`].
+const SWITCHOVER_FINISH_BOUND: std::time::Duration = crate::supervision::supervisor::STOP_BOUND;
+
+/// Outcome of a coordinated member-daemon `exec` or rollback round: `(succeeded_hosts, host_errors)`.
+pub(crate) type MemberExecReport = (Vec<String>, Vec<(String, String)>);
 
 /// Commands sent from the leader node into `LeaderService` for planned leader switchover and
 /// multi-node member-daemon exec coordination.
@@ -1035,11 +1036,11 @@ pub(crate) enum SwitchoverOp {
         digest: String,
         has_sysroot: bool,
         sysroot: String,
-        reply: Sender<MemberExecOutcome>,
+        reply: Sender<MemberExecReport>,
     },
     MemberExecRollback {
         hosts: Option<Vec<String>>,
-        reply: Sender<MemberExecOutcome>,
+        reply: Sender<MemberExecReport>,
     },
     MemberExecCommit,
     MemberExecCancel,
@@ -1058,15 +1059,6 @@ pub(crate) enum SwitchoverOp {
 
 /// Where a storage server switchover reports its outcome once begun, or `None` when no server serves.
 pub(super) type StorageSwitchover = anyhow::Result<Option<Receiver<Result<(), String>>>>;
-
-/// In-flight member-daemon exec or rollback round tracked inside `LeaderService`.
-struct ActiveMemberExec {
-    id: u64,
-    pending: std::collections::BTreeSet<String>,
-    succeeded: Vec<String>,
-    errors: Vec<(String, String)>,
-    reply: Sender<MemberExecOutcome>,
-}
 
 /// Live runtime state of a member daemon service, passed between `serve_member`, `serve.rs`,
 /// and `MemberCheckpoint` without disturbing supervised processes, Storage Server, or the leader link.
@@ -1191,12 +1183,6 @@ impl MemberState {
     }
 }
 
-/// An incoming `MemberExec` request delivered to a member daemon without stopping its processes.
-pub(crate) struct IncomingMemberExec {
-    pub(crate) request: MemberExec,
-    pub(crate) state: MemberState,
-}
-
 /// In-flight planned leader switchover state tracked inside `LeaderService`.
 enum ActiveSwitchover {
     AwaitingReply {
@@ -1280,8 +1266,17 @@ pub(crate) struct LeaderService {
     switchover: Option<ActiveSwitchover>,
     /// Monotonic identifier for `ToMember::MemberExec` and `MemberExecRollback` rounds.
     next_member_exec: u64,
-    /// Coordinated member-daemon exec or rollback awaiting member replies, if in progress.
-    member_exec: Option<ActiveMemberExec>,
+    /// Coordinated member-daemon exec or rollback awaiting member replies.
+    member_exec: Option<MemberExecRound>,
+}
+
+/// In-flight coordinated member-daemon exec or rollback round awaiting member replies.
+struct MemberExecRound {
+    id: u64,
+    pending: std::collections::BTreeSet<String>,
+    succeeded: Vec<String>,
+    errors: Vec<(String, String)>,
+    reply: Sender<MemberExecReport>,
 }
 
 /// Runs the leader's service from `service` until `stop`.
@@ -1350,30 +1345,25 @@ pub(crate) fn serve_member(
 ) -> anyhow::Result<Ended> {
     // Reassembled planned leader switchover payload: `(revision, total_bytes, buffer)`.
     let mut incoming_switchover: Option<(u64, usize, Vec<u8>)> = None;
-    enum PendingMemberExec {
-        Exec(MemberExec),
-        Rollback(u64),
-    }
-    let mut pending_exec: Option<PendingMemberExec> = None;
+    let mut pending_exec: Option<to_member::Kind> = None;
     loop {
         if leader.can_checkpoint()
             && local.supervisor.can_checkpoint()
             && let Some(pending) = pending_exec.take()
         {
-            let state = MemberState {
+            let state = Box::new(MemberState {
                 local,
                 leader,
                 version,
                 lease,
-            };
+            });
             return Ok(match pending {
-                PendingMemberExec::Exec(request) => {
-                    Ended::MemberExec(Box::new(IncomingMemberExec { request, state }))
-                }
-                PendingMemberExec::Rollback(id) => Ended::MemberExecRollback {
-                    id,
-                    state: Box::new(state),
+                to_member::Kind::MemberExec(request) => Ended::MemberExec { request, state },
+                to_member::Kind::MemberExecRollback(rollback) => Ended::MemberExecRollback {
+                    id: rollback.id,
+                    state,
                 },
+                _ => unreachable!("only MemberExec and MemberExecRollback are queued"),
             });
         }
         // The service checkpoints between two rounds at which the leader's connection can
@@ -1468,16 +1458,54 @@ pub(crate) fn serve_member(
                     kind: Some(to_member::Kind::HandoverPart(part)),
                 })) => {
                     let total = usize::try_from(part.total).unwrap_or(usize::MAX);
+                    if total > MAX_SWITCHOVER_PAYLOAD_BYTES
+                        || part.data.len() > MAX_SWITCHOVER_PAYLOAD_BYTES
+                    {
+                        incoming_switchover = None;
+                        let error = format!(
+                            "switchover payload size {} exceeds bound of {} bytes",
+                            part.total, MAX_SWITCHOVER_PAYLOAD_BYTES
+                        );
+                        tracing::warn!(revision = part.revision, %error, "refusing oversized switchover payload");
+                        let _ = leader.deliver(&FromMember {
+                            kind: Some(from_member::Kind::HandoverReply(HandoverReply {
+                                revision: part.revision,
+                                taken: false,
+                                error,
+                                requests: String::new(),
+                                process: String::new(),
+                                join: String::new(),
+                            })),
+                        });
+                        continue;
+                    }
                     let entry = match &mut incoming_switchover {
                         Some(entry) if entry.0 == part.revision && entry.1 == total => entry,
                         _ => incoming_switchover.insert((
                             part.revision,
                             total,
-                            Vec::with_capacity(total.min(16 << 20)),
+                            Vec::with_capacity(total),
                         )),
                     };
+                    if entry.2.len().saturating_add(part.data.len()) > total {
+                        incoming_switchover = None;
+                        let error =
+                            format!("switchover payload overflowed declared size of {total} bytes");
+                        tracing::warn!(revision = part.revision, %error, "refusing malformed switchover payload");
+                        let _ = leader.deliver(&FromMember {
+                            kind: Some(from_member::Kind::HandoverReply(HandoverReply {
+                                revision: part.revision,
+                                taken: false,
+                                error,
+                                requests: String::new(),
+                                process: String::new(),
+                                join: String::new(),
+                            })),
+                        });
+                        continue;
+                    }
                     entry.2.extend_from_slice(&part.data);
-                    if entry.2.len() >= total {
+                    if entry.2.len() == total {
                         let Some((revision, _, state)) = incoming_switchover.take() else {
                             unreachable!("incoming_switchover was just populated");
                         };
@@ -1551,17 +1579,17 @@ pub(crate) fn serve_member(
                     kind: Some(to_member::Kind::MemberExec(request)),
                 })) => {
                     if leader.can_checkpoint() && local.supervisor.can_checkpoint() {
-                        return Ok(Ended::MemberExec(Box::new(IncomingMemberExec {
+                        return Ok(Ended::MemberExec {
                             request,
-                            state: MemberState {
+                            state: Box::new(MemberState {
                                 local,
                                 leader,
                                 version,
                                 lease,
-                            },
-                        })));
+                            }),
+                        });
                     }
-                    pending_exec = Some(PendingMemberExec::Exec(request));
+                    pending_exec = Some(to_member::Kind::MemberExec(request));
                     break;
                 }
                 Ok(Some(ToMember {
@@ -1588,7 +1616,7 @@ pub(crate) fn serve_member(
                             }),
                         });
                     }
-                    pending_exec = Some(PendingMemberExec::Rollback(rollback.id));
+                    pending_exec = Some(to_member::Kind::MemberExecRollback(rollback));
                     break;
                 }
                 Ok(Some(_)) => {}

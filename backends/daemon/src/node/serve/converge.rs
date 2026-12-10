@@ -36,13 +36,13 @@ impl Node {
         let mut exec_task = tokio::task::spawn_blocking(move || {
             let daemon = service::lock(&daemon_arc);
             let Some(daemon) = daemon.as_ref() else {
-                return Ok(crate::supervision::MemberExecOutcome::default());
+                return Ok((Vec::new(), Vec::new()));
             };
             daemon.member_exec(image, digest, sysroot)
         });
-        let outcome = tokio::select! {
+        let (succeeded, errors) = tokio::select! {
             result = &mut exec_task => match result {
-                Ok(Ok(outcome)) => outcome,
+                Ok(Ok(report)) => report,
                 Ok(Err(error)) => return Err(format!("upgrading member daemons failed: {error:#}")),
                 Err(error) => return Err(format!("member daemon upgrade task failed: {error}")),
             },
@@ -62,25 +62,24 @@ impl Node {
                 return Err("the leader stopped while upgrading member daemons".to_owned());
             }
         };
-        if outcome.errors.is_empty() {
-            if !outcome.succeeded.is_empty() {
+        if errors.is_empty() {
+            if !succeeded.is_empty() {
                 info!(
-                    members = ?outcome.succeeded,
+                    members = ?succeeded,
                     "all connected member daemons upgraded in place"
                 );
             }
             return Ok(());
         }
-        if !outcome.succeeded.is_empty() {
+        if !succeeded.is_empty() {
             warn!(
-                succeeded = ?outcome.succeeded,
-                errors = ?outcome.errors,
+                succeeded = ?succeeded,
+                errors = ?errors,
                 "rolling back already-upgraded member daemons after partial member exec failure"
             );
-            roll_back_members(&live.daemon, Some(outcome.succeeded), &self.shutdown).await;
+            roll_back_members(&live.daemon, Some(succeeded), &self.shutdown).await;
         }
-        let summary = outcome
-            .errors
+        let summary = errors
             .into_iter()
             .map(|(host, reason)| format!("{host}: {reason}"))
             .collect::<Vec<_>>()
@@ -111,21 +110,25 @@ impl Node {
             return "the deployment does not serve: no change applies until it does".to_owned();
         };
         // Both images an exec may run, the submitted one and this one again, are made resident
-        // before the deployment stops for the exec ([`service::image::resident`]). The submitted
-        // one is read from the file system on the blocking pool, however long its servers take,
-        // while the deployment serves and its leases are renewed on the service's own thread.
+        // before the deployment stops for the exec ([`service::image::resident`]). Both are read
+        // from the file system on the blocking pool, however long its servers take, while the
+        // deployment serves and its leases are renewed on the service's own thread.
         let copied = {
             let image = image.clone();
-            tokio::task::spawn_blocking(move || service::image::resident(&image)).await
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(OwnedFd, OwnedFd)> {
+                let submitted = service::image::resident(&image).with_context(|| {
+                    format!("copying the image {} into memory", image.display())
+                })?;
+                let own = service::image::resident_running()
+                    .context("copying this daemon's own image into memory")?;
+                Ok((submitted, own))
+            })
+            .await
         };
         let prepared = copied
             .map_err(anyhow::Error::from)
-            .and_then(|copied| {
-                copied.with_context(|| format!("copying the image {} into memory", image.display()))
-            })
-            .and_then(|image| {
-                let own = service::image::resident_running()
-                    .context("copying this daemon's own image into memory")?;
+            .and_then(|copied| copied)
+            .and_then(|(image, own)| {
                 let ctx = self.exec_context(&live)?;
                 Ok((ctx, image, own))
             });
@@ -161,8 +164,8 @@ impl Node {
     /// Executes a planned leader switchover from this leader to joined member `target`
     /// (`Leadership.tla`, `Handover.tla`): applies any non-switchover changes first (e.g., moving
     /// engines off this host in the same package), verifies `Quiescent` and `Moved`, persists
-    /// `handing.toml` and freezes acting, sends the switchover payload, and either finishes
-    /// (`Attach` -> `OldStop` -> `OldEnd` -> remove state dir) on `Taken`, or clears `handing.toml`
+    /// `switching.toml` and freezes acting, sends the switchover payload, and either finishes
+    /// (`Attach` -> `OldStop` -> `OldEnd` -> remove state dir) on `Taken`, or clears `switching.toml`
     /// and rolls back on `Refused`.
     pub(super) async fn switchover_leadership(
         &self,
@@ -244,15 +247,20 @@ impl Node {
         // 3. Verify target member is currently joined (all admitted members and engines speak
         //    `ENGINE_INTERFACE` >= `LEADER_EXEC` > `HANDOVER`).
         let target_info = {
-            let checked = {
-                let daemon = service::lock(&live.daemon);
+            let daemon_arc = Arc::clone(&live.daemon);
+            let target_owned = target.to_owned();
+            let checked = tokio::task::spawn_blocking(move || {
+                let daemon = service::lock(&daemon_arc);
                 match daemon.as_ref() {
-                    Some(daemon) => daemon.switchover_check(target),
+                    Some(daemon) => daemon.switchover_check(&target_owned),
                     None => Err(anyhow::anyhow!(
                         "this leader's daemon service is not running"
                     )),
                 }
-            };
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("switchover target check did not complete: {error}"))
+            .and_then(|checked| checked);
             match checked {
                 Ok(info) => info,
                 Err(error) => return rollback(format!("{error:#}")).await,
@@ -260,7 +268,7 @@ impl Node {
         };
 
         // 4. Freeze (`Leadership.tla::Freeze`, `Handover.tla::Freeze`): stop acting, pause
-        //    streams/jobs/admissions, snapshot state, and write `handing.toml` synced BEFORE
+        //    streams/jobs/admissions, snapshot state, and write `switching.toml` synced BEFORE
         //    sending anything over the wire.
         let _quiesce = leader.quiesce().await;
         leader.end_standbys().await;
@@ -270,11 +278,15 @@ impl Node {
             restore_live: Option<Arc<LiveDeployment>>,
             leader: Arc<Leader>,
             resume_admissions: bool,
-            _streams_paused: Option<crate::node::responses::ActiveStreamsPauseGuard>,
-            _jobs_paused: Option<checkpoint::JobsPaused>,
+            paused_streams: Option<Vec<StreamSnapshot>>,
+            jobs_paused: Option<checkpoint::JobsPaused>,
         }
         impl Drop for FreezeGuards<'_> {
             fn drop(&mut self) {
+                drop(self.jobs_paused.take());
+                if let Some(streams) = self.paused_streams.take() {
+                    self.node.active_streams.resume_paused(streams);
+                }
                 if let Some(live) = self.restore_live.take() {
                     self.node.set(Serving::Deployment(live));
                     if self.resume_admissions {
@@ -290,11 +302,11 @@ impl Node {
             .map(|replica| replica.is_paused())
             .collect();
         let was_paused = !pre_freeze_paused.is_empty() && pre_freeze_paused.iter().all(|&p| p);
-        self.set(Serving::Handing);
+        self.set(Serving::Switching);
         if !was_paused {
             leader.pause_all();
         }
-        let (_streams, streams_paused) = self.active_streams.pause_all(&self.connections).await;
+        let paused_streams = self.active_streams.pause_all(&self.connections).await;
         self.connections.flush_outbound().await;
         let kept_jobs = leader.jobs().save().await;
         let mut guards = FreezeGuards {
@@ -302,8 +314,8 @@ impl Node {
             restore_live,
             leader: Arc::clone(leader),
             resume_admissions: !was_paused,
-            _streams_paused: Some(streams_paused),
-            _jobs_paused: Some(checkpoint::JobsPaused::new(Arc::clone(leader))),
+            paused_streams: Some(paused_streams),
+            jobs_paused: Some(checkpoint::JobsPaused::new(Arc::clone(leader))),
         };
 
         let engines = match leader.engine_snapshot() {
@@ -366,8 +378,8 @@ impl Node {
             Err(error) => return rollback(format!("{error:#}")).await,
         };
 
-        // Persist `handing.toml` synced BEFORE sending state (`Leadership.tla::Freeze`).
-        let handing = Handing {
+        // Persist `switching.toml` synced BEFORE sending state (`Leadership.tla::Freeze`).
+        let switching = Switching {
             target: target.to_owned(),
             target_address: target_info.address.clone(),
             revision: number,
@@ -379,12 +391,12 @@ impl Node {
         };
         {
             let revisions = Arc::clone(&self.revisions);
-            if let Err(error) = revised(move || revisions.write_handing(&handing)).await {
+            if let Err(error) = revised(move || revisions.write_switching(&switching)).await {
                 return rollback(error.message).await;
             }
         }
 
-        // 5. Send handover payload and await decisive answer (`Taken` or `Refused` / target rejoin).
+        // 5. Send switchover payload and await decisive answer (`Taken` or `Refused` / target rejoin).
         let daemon_arc = Arc::clone(&live.daemon);
         let target_owned = target.to_owned();
         let mut send_task = tokio::task::spawn_blocking(move || {
@@ -398,7 +410,7 @@ impl Node {
             result = &mut send_task => match result {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(error)) => {
-                    // Never clear `handing.toml` on an ambiguous service failure (`ResumeUnasked`).
+                    // Never clear `switching.toml` on an ambiguous service failure (`ResumeUnasked`).
                     return Err(ChangeError::new(format!("{error:#}")));
                 }
                 Err(error) => {
@@ -412,7 +424,7 @@ impl Node {
                     daemon.switchover_cancel();
                 }
                 return Err(ChangeError::new(
-                    "the leader stopped while switching leadership over; handing state kept on disk",
+                    "the leader stopped while switching leadership over; switching state kept on disk",
                 ));
             }
         };
@@ -421,7 +433,7 @@ impl Node {
             crate::supervision::SwitchoverOutcome::Refused(reason) => {
                 // `Leadership.tla::Resume`: target confirmed it did not take `number`.
                 let revisions = Arc::clone(&self.revisions);
-                let _ = revised(move || revisions.clear_handing()).await;
+                let _ = revised(move || revisions.clear_switching()).await;
                 drop(guards);
                 rollback(reason).await
             }
@@ -433,8 +445,8 @@ impl Node {
                 // `Leadership.tla::Handed`, `Handover.tla::OldStop` -> `OldEnd`.
                 // Disarm freeze restoration guards so this node never resumes leading.
                 guards.restore_live = None;
-                let _ = guards._streams_paused.take();
-                if let Some(mut jobs_paused) = guards._jobs_paused.take() {
+                guards.paused_streams = None;
+                if let Some(mut jobs_paused) = guards.jobs_paused.take() {
                     jobs_paused.disarm();
                 }
                 self.set(Serving::Stopping);
@@ -489,9 +501,9 @@ impl Node {
 
                 info!(
                     revision = number,
-                    target, "planned leader handover completed; exiting old leader cleanly"
+                    target, "planned leader switchover completed; exiting old leader cleanly"
                 );
-                self.handed.store(true, Ordering::Release);
+                self.switched.store(true, Ordering::Release);
                 Ok(record)
             }
         }
@@ -582,27 +594,37 @@ impl Node {
             .and_then(|submission| submission.connection.as_ref())
             .map(OwnedFd::try_clone)
             .transpose();
-        let prepared_previous = match submission.and_then(|s| s.previous.as_ref()) {
-            Some(prev) => prev
-                .try_clone()
-                .map_err(anyhow::Error::from)
-                .context("duplicating the previous image descriptor"),
-            None => service::image::resident_running()
-                .context("copying this daemon's own image into memory")
-                .map(crate::supervision::PreviousImage::current),
-        };
-        let executed = match (connection, prepared_previous) {
-            (Ok(connection), Ok(prev)) => {
-                // This daemon's own image, resident before the deployment stops for the exec
-                // ([`service::image::resident`]).
-                let prepared = service::image::resident_running()
-                    .context("copying this daemon's own image into memory")
-                    .and_then(|image| {
-                        let ctx = self.exec_context(live)?;
-                        Ok((ctx, image))
-                    });
-                match prepared {
-                    Ok((ctx, image)) => {
+        let existing_prev = submission
+            .and_then(|s| s.previous.as_ref())
+            .map(|prev| {
+                prev.try_clone()
+                    .map_err(anyhow::Error::from)
+                    .context("duplicating the previous image descriptor")
+            })
+            .transpose();
+        let need_own_prev = submission.and_then(|s| s.previous.as_ref()).is_none();
+        let resident_images = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<(OwnedFd, Option<crate::supervision::PreviousImage>)> {
+                let image = service::image::resident_running()
+                    .context("copying this daemon's own image into memory")?;
+                let own_prev = if need_own_prev {
+                    let prev = service::image::resident_running()
+                        .context("copying this daemon's own image into memory")?;
+                    Some(crate::supervision::PreviousImage::current(prev))
+                } else {
+                    None
+                };
+                Ok((image, own_prev))
+            },
+        )
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|res| res);
+        let executed = match (connection, existing_prev, resident_images) {
+            (Ok(connection), Ok(existing_prev), Ok((image, own_prev))) => {
+                let prev = existing_prev.or(own_prev);
+                match (self.exec_context(live), prev) {
+                    (Ok(ctx), Some(prev)) => {
                         let target = checkpoint::Target {
                             image,
                             sysroot: None,
@@ -618,13 +640,14 @@ impl Node {
                         ))
                         .await
                     }
-                    Err(error) => Err(error),
+                    (Err(error), _) => Err(error),
+                    (_, None) => Err(anyhow::anyhow!("missing previous image descriptor")),
                 }
             }
-            (Err(error), _) => {
+            (Err(error), _, _) => {
                 Err(anyhow::Error::new(error).context("duplicating the command's connection"))
             }
-            (_, Err(error)) => Err(error),
+            (_, Err(error), _) | (_, _, Err(error)) => Err(error),
         };
         match executed {
             Ok(never) => match never {},
@@ -804,9 +827,14 @@ impl Node {
             revision = record.revision,
             "the change rolled back: the daemon executes its previous image again"
         );
-        let prepared = service::image::resident_running()
-            .context("copying this daemon's own image into memory")
-            .and_then(|own| Ok((self.exec_context(&live)?, own)));
+        let own = tokio::task::spawn_blocking(|| {
+            service::image::resident_running()
+                .context("copying this daemon's own image into memory")
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|res| res);
+        let prepared = own.and_then(|own| Ok((self.exec_context(&live)?, own)));
         let executed = match prepared {
             Ok((ctx, own)) => {
                 let target = checkpoint::Target {
@@ -848,13 +876,10 @@ impl Node {
             .revisions
             .load_for_image(number)
             .map_err(ChangeError::state)?;
-        let checkpoints = crate::leader::prepare::resolve_checkpoints(
-            &stored.config,
-            &record.checkpoints,
-            crate::leader::prepare::FETCH_DEADLINE,
-        )
-        .await
-        .map_err(ChangeError::state)?;
+        let checkpoints =
+            crate::leader::prepare::resolve_checkpoints(&stored.config, &record.checkpoints)
+                .await
+                .map_err(ChangeError::state)?;
         let held = command.map_or_else(CancellationToken::new, command::Connection::held);
         let submission = Submission {
             held,
@@ -885,7 +910,7 @@ pub(crate) async fn roll_back_members(
     let mut rollback_task = tokio::task::spawn_blocking(move || {
         let daemon = service::lock(&daemon_arc);
         let Some(daemon) = daemon.as_ref() else {
-            return Ok(crate::supervision::MemberExecOutcome::default());
+            return Ok((Vec::new(), Vec::new()));
         };
         daemon.member_exec_rollback(hosts)
     });
@@ -909,16 +934,16 @@ pub(crate) async fn roll_back_members(
         }
     };
     match result {
-        Ok(Ok(outcome)) => {
-            if !outcome.succeeded.is_empty() {
+        Ok(Ok((succeeded, errors))) => {
+            if !succeeded.is_empty() {
                 info!(
-                    members = ?outcome.succeeded,
+                    members = ?succeeded,
                     "rolled back member daemons to their previous images"
                 );
             }
-            if !outcome.errors.is_empty() {
+            if !errors.is_empty() {
                 warn!(
-                    errors = ?outcome.errors,
+                    errors = ?errors,
                     "some member daemons reported errors during rollback"
                 );
             }

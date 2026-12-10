@@ -27,24 +27,17 @@ fn answering(body: &'static str) -> ByteConsumer {
 /// settled, every reader and writer stopped.
 async fn checkpoint_manager(
     manager: &Arc<ConnectionManager>,
-) -> (
-    ConnectionsSnapshot,
-    service::FdTable,
-    Held,
-    AcceptDriveStop,
-    AcceptStop,
-) {
+) -> (ConnectionsSnapshot, service::FdTable, Held, AcceptStop) {
     let accepting = manager.stop_accepting().await;
-    let driving = manager.stop_driving_accepts().await;
     let mut fds = service::FdTable::new();
     let (snap, held) = manager.checkpoint(&mut fds).await.unwrap();
-    (snap, fds, held, driving, accepting)
+    (snap, fds, held, accepting)
 }
 
 /// The previous process as succession leaves it: ended without running a destructor, so the
 /// held connections are never given back to it.
-fn replaced(held: Held, driving: AcceptDriveStop, accepting: AcceptStop) {
-    let _replaced = std::mem::ManuallyDrop::new((held, driving, accepting));
+fn replaced(held: Held, accepting: AcceptStop) {
+    let _replaced = std::mem::ManuallyDrop::new((held, accepting));
 }
 
 /// A socket pair whose kernel buffers hold far less than a large response, so its writer
@@ -129,12 +122,12 @@ async fn bytes_arriving_during_a_handover_are_delivered_once_after_resume() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    let (snap, mut fds, held, driving, accepting) = checkpoint_manager(&manager).await;
+    let (snap, mut fds, held, accepting) = checkpoint_manager(&manager).await;
     // The checkpoint holds the connection: these bytes wait in the socket.
     client.write_all(b"host: x\r\n\r\n").await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     shutdown.cancel();
-    replaced(held, driving, accepting);
+    replaced(held, accepting);
 
     let committed = Arc::new(Mutex::new(Vec::new()));
     let seen = Arc::clone(&committed);
@@ -195,14 +188,14 @@ async fn a_response_written_across_a_handover_reaches_the_client_once() {
     // The writer fills the socket's buffer and waits for the client, which does not read.
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let (snap, mut fds, held, driving, accepting) = checkpoint_manager(&manager).await;
+    let (snap, mut fds, held, accepting) = checkpoint_manager(&manager).await;
     let carried = snap.connections[0].tx_write_pos;
     assert!(
         carried > 0 && carried < body.len(),
         "carried {carried} bytes"
     );
     shutdown.cancel();
-    replaced(held, driving, accepting);
+    replaced(held, accepting);
 
     let next = CancellationToken::new();
     let resumed = ConnectionManager::restore(snap, &mut fds, next.clone()).unwrap();
@@ -237,11 +230,10 @@ async fn a_failed_handover_resumes_serving() {
     client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    let (_snap, _fds, held, driving, accepting) = checkpoint_manager(&manager).await;
+    let (_snap, _fds, held, accepting) = checkpoint_manager(&manager).await;
     client.write_all(b"\r\n").await.unwrap();
     // The exec did not happen: what it held is given back, in the order it was taken.
     drop(held);
-    drop(driving);
     drop(accepting);
 
     let response = read_all(&mut client).await;
@@ -291,9 +283,8 @@ async fn a_failed_handover_finishes_a_response_from_where_it_stopped() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    let (_snap, _fds, held, driving, accepting) = checkpoint_manager(&manager).await;
+    let (_snap, _fds, held, accepting) = checkpoint_manager(&manager).await;
     drop(held);
-    drop(driving);
     drop(accepting);
 
     let received = read_all(&mut client).await;
@@ -713,9 +704,9 @@ async fn exec_handoff_with_only_closed_connections_does_not_reuse_closed_conn_id
     }
     assert_eq!(manager.open_count(), 0);
 
-    let (snap, mut fds, held, driving, accepting) = checkpoint_manager(&manager).await;
+    let (snap, mut fds, held, accepting) = checkpoint_manager(&manager).await;
     shutdown.cancel();
-    replaced(held, driving, accepting);
+    replaced(held, accepting);
     assert!(snap.connections.is_empty());
     assert!(snap.next_id > 1);
 
@@ -756,9 +747,9 @@ async fn handoff_omits_duplicate_rx_tx_bytes() {
     client_sock.write_all(payload).await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
 
-    let (snap, mut fds, held, driving, accepting) = checkpoint_manager(&manager).await;
+    let (snap, mut fds, held, accepting) = checkpoint_manager(&manager).await;
     shutdown.cancel();
-    replaced(held, driving, accepting);
+    replaced(held, accepting);
     let rec = snap.machine.connections.get(&conn_id).unwrap();
     assert!(
         rec.rx_buf.is_empty(),

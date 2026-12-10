@@ -20,48 +20,39 @@
 //! A refusal names the URL's own terms (its scheme, a status, a limit) and never a redirect's
 //! target or an address, which may belong to a network the client cannot otherwise observe.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
 
 use reqwest::header::{ACCEPT, LOCATION};
 use reqwest::{StatusCode, Url};
 use service::download::MediaFetch;
 
-/// Upper bound on distinct `(allow_private, connect_timeout)` clients kept cached so arbitrary
-/// per-request timeouts cannot grow the cache without bound.
-const MAX_CACHED_CLIENTS: usize = 16;
+use crate::Progress;
 
-static MEDIA_CLIENTS: LazyLock<Mutex<HashMap<(bool, Duration), reqwest::Client>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PUBLIC_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+static PRIVATE_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
-fn media_client(allow_private: bool, connect_timeout: Duration) -> Result<reqwest::Client, String> {
-    let key = (allow_private, connect_timeout);
-    if let Ok(guard) = MEDIA_CLIENTS.lock()
-        && let Some(client) = guard.get(&key)
-    {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
+fn build_client(allow_private: bool) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
         // Redirects are followed here, so that each hop is checked before it is requested.
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .dns_resolver(Arc::new(Resolver { allow_private }))
-        .connect_timeout(connect_timeout)
         .user_agent(concat!("hlse-download/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|error| format!("the HTTP client could not start: {error}"))?;
-    if let Ok(mut guard) = MEDIA_CLIENTS.lock() {
-        if guard.len() >= MAX_CACHED_CLIENTS {
-            guard.clear();
-        }
-        guard.insert(key, client.clone());
-    }
-    Ok(client)
+        .map_err(|error| format!("the HTTP client could not start: {error}"))
+}
+
+fn media_client(allow_private: bool) -> Result<reqwest::Client, String> {
+    let slot = if allow_private {
+        &PRIVATE_CLIENT
+    } else {
+        &PUBLIC_CLIENT
+    };
+    slot.get_or_init(|| build_client(allow_private)).clone()
 }
 
 /// A fetched medium: the sealed memory file that holds it and its length.
@@ -77,12 +68,21 @@ pub struct Fetched {
 ///
 /// The refusal of the URL, as the module states the rules: a message for the client.
 pub async fn fetch(fetch: &MediaFetch) -> Result<Fetched, String> {
+    let progress = Progress::new();
+    fetch_with_progress(fetch, &progress).await
+}
+
+/// Like [`fetch`], advancing `progress` as redirects and body chunks arrive.
+pub(crate) async fn fetch_with_progress(
+    fetch: &MediaFetch,
+    progress: &Progress,
+) -> Result<Fetched, String> {
     let url = Url::parse(&fetch.url).map_err(|error| format!("the URL does not parse: {error}"))?;
     check_destination(&url, fetch.allow_private, false)?;
 
-    let client = media_client(fetch.allow_private, fetch.connect_timeout)?;
+    let client = media_client(fetch.allow_private)?;
 
-    tokio::time::timeout(fetch.timeout, download(&client, url, fetch))
+    tokio::time::timeout(fetch.timeout, download(&client, url, fetch, progress))
         .await
         .map_err(|_| {
             format!(
@@ -98,16 +98,24 @@ async fn download(
     client: &reqwest::Client,
     mut url: Url,
     fetch: &MediaFetch,
+    progress: &Progress,
 ) -> Result<Fetched, String> {
     let mut redirects = 0;
     loop {
         let redirected = redirects > 0;
-        let mut response = client
-            .get(url.clone())
-            .header(ACCEPT, "*/*")
-            .send()
-            .await
-            .map_err(|error| transport_error(&error, redirected))?;
+        let mut response = tokio::time::timeout(
+            fetch.connect_timeout,
+            client.get(url.clone()).header(ACCEPT, "*/*").send(),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "the URL's fetch did not complete within {} ms",
+                fetch.connect_timeout.as_millis()
+            )
+        })?
+        .map_err(|error| transport_error(&error, redirected))?;
+        progress.advance(1);
 
         let status = response.status();
         if is_redirect(status) {
@@ -158,6 +166,7 @@ async fn download(
             }
             file.write_all(&chunk)
                 .map_err(|error| format!("writing the medium: {error}"))?;
+            progress.advance(chunk.len() as u64);
         }
         if bytes == 0 {
             return Err("the medium is empty".to_owned());

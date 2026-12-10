@@ -18,6 +18,7 @@ use service::Connection;
 use service::download::{Checkpoint, HEARTBEAT, Lookup, Request, Response};
 use tokio::net::unix::pipe::Receiver as PipeReceiver;
 
+use crate::Progress;
 use crate::error::{Error, Result};
 use crate::hub::{Hub, HubAsset, HubSettings};
 
@@ -62,7 +63,12 @@ impl Service {
 
     /// Dispatches one typed request.
     pub async fn dispatch(&self, request: Request) -> Response {
-        match self.dispatch_inner(request).await {
+        let progress = Progress::new();
+        self.dispatch_with_progress(request, &progress).await
+    }
+
+    async fn dispatch_with_progress(&self, request: Request, progress: &Progress) -> Response {
+        match self.dispatch_inner(request, progress).await {
             Ok(response) => response,
             Err(error) => Response::Error {
                 message: error.to_string(),
@@ -70,7 +76,7 @@ impl Service {
         }
     }
 
-    async fn dispatch_inner(&self, request: Request) -> Result<Response> {
+    async fn dispatch_inner(&self, request: Request, progress: &Progress) -> Result<Response> {
         let (locator, files, lookup) = match request {
             Request::Ping => return Ok(Response::Pong),
             // A medium answers with its memory file beside the frame, which `serve` sends.
@@ -88,12 +94,17 @@ impl Service {
 
         let resolved = match lookup {
             Lookup::Cached => self.resolve_cached(&locator)?,
-            Lookup::Fetched => Some(self.resolve_fetched(&locator, files.as_deref()).await?),
+            Lookup::Fetched => Some(
+                self.resolve_fetched(&locator, files.as_deref(), progress)
+                    .await?,
+            ),
             // A pinned release is resolved through the Hub alone, never as a local path.
             Lookup::Pinned => {
                 let asset = HubAsset::parse_pin(&locator)?;
                 let hub = self.hub()?;
-                let snapshot = hub.snapshot(&asset, files.as_deref()).await?;
+                let snapshot = hub
+                    .snapshot_with_progress(&asset, files.as_deref(), progress)
+                    .await?;
                 Some(Checkpoint {
                     directory: snapshot.directory().to_path_buf(),
                     files: snapshot.files().to_vec(),
@@ -134,7 +145,12 @@ impl Service {
         Ok(None)
     }
 
-    async fn resolve_fetched(&self, locator: &str, files: Option<&[String]>) -> Result<Checkpoint> {
+    async fn resolve_fetched(
+        &self,
+        locator: &str,
+        files: Option<&[String]>,
+        progress: &Progress,
+    ) -> Result<Checkpoint> {
         if let Some(path) = local_path(locator) {
             if !path.is_dir() {
                 return Err(Error::invalid(format!(
@@ -151,7 +167,7 @@ impl Service {
         if is_hub_locator(locator) {
             let asset = HubAsset::parse_locator(locator)?;
             let hub = self.hub()?;
-            let snapshot = hub.snapshot(&asset, files).await?;
+            let snapshot = hub.snapshot_with_progress(&asset, files, progress).await?;
             return Ok(Checkpoint {
                 directory: snapshot.directory().to_path_buf(),
                 files: snapshot.files().to_vec(),
@@ -189,8 +205,10 @@ impl Service {
             };
             match request {
                 Request::FetchMedia(fetch) => {
+                    let progress = Progress::new();
                     let Some(fetched) = runtime.block_on(heartbeating(
-                        crate::media::fetch(&fetch),
+                        crate::media::fetch_with_progress(&fetch, &progress),
+                        &progress,
                         &mut connection,
                         stop,
                     ))?
@@ -209,8 +227,10 @@ impl Service {
                     }
                 }
                 request => {
+                    let progress = Progress::new();
                     let Some(response) = runtime.block_on(heartbeating(
-                        self.dispatch(request),
+                        self.dispatch_with_progress(request, &progress),
+                        &progress,
                         &mut connection,
                         stop,
                     ))?
@@ -264,10 +284,13 @@ fn uri_scheme(locator: &str) -> Option<&str> {
     valid.then_some(scheme)
 }
 
-/// Runs `work`, reporting [`Response::Resolving`] on `connection` every [`HEARTBEAT`] until its
-/// answer is ready, or returning `Ok(None)` immediately when `stop` becomes readable.
+/// Runs `work`, reporting [`Response::Resolving`] on `connection` on each [`HEARTBEAT`] tick
+/// where `progress` advanced (so stalled transfers remain silent and trigger the client's silence
+/// detector while active transfers stay alive indefinitely), or returning `Ok(None)` immediately
+/// when `stop` becomes readable.
 async fn heartbeating<T>(
     work: impl Future<Output = T>,
+    progress: &Progress,
     connection: &mut Connection,
     stop: Option<BorrowedFd<'_>>,
 ) -> io::Result<Option<T>> {
@@ -276,12 +299,19 @@ async fn heartbeating<T>(
         Some(fd) => Some(PipeReceiver::from_owned_fd(fd.try_clone_to_owned()?)?),
         None => None,
     };
+    let mut last_progress = progress.load();
     let start = tokio::time::Instant::now() + HEARTBEAT;
     let mut heartbeat = tokio::time::interval_at(start, HEARTBEAT);
     loop {
         tokio::select! {
             answer = &mut work => return Ok(Some(answer)),
-            _ = heartbeat.tick() => connection.deliver(&Response::Resolving)?,
+            _ = heartbeat.tick() => {
+                let current = progress.load();
+                if current != last_progress {
+                    last_progress = current;
+                    connection.deliver(&Response::Resolving)?;
+                }
+            }
             ready = async {
                 match &stop_pipe {
                     Some(pipe) => pipe.readable().await,
@@ -464,8 +494,9 @@ mod tests {
         );
     }
 
-    /// While a resolution runs, `heartbeating` reports `Response::Resolving` every heartbeat and
-    /// then delivers the answer; when `stop` fires mid-operation, it cancels promptly.
+    /// While a resolution advances `progress`, `heartbeating` reports `Response::Resolving` on
+    /// each heartbeat and then delivers the answer; a stalled resolution with zero progress emits
+    /// no fake heartbeats; when `stop` fires mid-operation, it cancels promptly.
     #[test]
     fn heartbeating_reports_progress_and_cancels_on_stop_fd() {
         let (client_sock, server_sock) = UnixStream::pair().unwrap();
@@ -477,12 +508,18 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
+            let progress = Progress::new();
+            let worker_progress = progress.clone();
             let answer = runtime
                 .block_on(heartbeating(
-                    async {
-                        tokio::time::sleep(HEARTBEAT * 5 / 2).await;
+                    async move {
+                        worker_progress.advance(1024);
+                        tokio::time::sleep(HEARTBEAT * 5 / 4).await;
+                        worker_progress.advance(1024);
+                        tokio::time::sleep(HEARTBEAT * 5 / 4).await;
                         Response::Pong
                     },
+                    &progress,
                     &mut server_conn,
                     None,
                 ))
@@ -499,8 +536,39 @@ mod tests {
             }
         };
         assert_eq!(answer, Response::Pong);
-        assert_eq!(reports, 2, "one report per heartbeat while it resolved");
+        assert_eq!(reports, 2, "one report per heartbeat with byte progress");
         server_thread.join().unwrap();
+
+        // Zero progress emits zero Resolving frames so a stalled download triggers client silence.
+        let (stalled_client, stalled_server) = UnixStream::pair().unwrap();
+        let mut stalled_server_conn = Connection::new(stalled_server).unwrap();
+        let mut stalled_client_conn = Connection::new(stalled_client).unwrap();
+        let stalled_thread = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let progress = Progress::new();
+            let answer = runtime
+                .block_on(heartbeating(
+                    async {
+                        tokio::time::sleep(HEARTBEAT * 3 / 2).await;
+                        Response::Pong
+                    },
+                    &progress,
+                    &mut stalled_server_conn,
+                    None,
+                ))
+                .unwrap()
+                .unwrap();
+            stalled_server_conn.deliver(&answer).unwrap();
+        });
+        assert_eq!(
+            stalled_client_conn.recv_next::<Response>().unwrap(),
+            Response::Pong,
+            "stalled zero-progress work must not emit fake Resolving heartbeats"
+        );
+        stalled_thread.join().unwrap();
 
         // Stop descriptor immediately cancels an in-flight future.
         let (stop_read, mut stop_write) = std::io::pipe().unwrap();
@@ -515,9 +583,11 @@ mod tests {
             .build()
             .unwrap();
         let started = std::time::Instant::now();
+        let progress = Progress::new();
         let stopped = runtime
             .block_on(heartbeating(
                 std::future::pending::<()>(),
+                &progress,
                 &mut s2_conn,
                 Some(stop_read.as_fd()),
             ))

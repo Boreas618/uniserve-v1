@@ -25,12 +25,12 @@ pub(crate) mod processes;
 mod service;
 
 mod supervisor;
-pub(crate) use supervisor::PreviousImage;
-pub use supervisor::Reaped;
+pub use supervisor::{ExitKind, Reaped};
+pub(crate) use supervisor::{PreviousImage, STOP_BOUND};
 
 pub(crate) use service::{
-    IncomingMemberExec, IncomingSwitchover, MemberExecOutcome, MemberState, ServiceSnapshot,
-    Spoken, SwitchoverOutcome, SwitchoverTarget,
+    IncomingSwitchover, MemberExecReport, MemberState, ServiceSnapshot, Spoken, SwitchoverOutcome,
+    SwitchoverTarget,
 };
 
 /// How a member daemon's service ended: stopped cleanly, received a planned leader switchover,
@@ -38,9 +38,15 @@ pub(crate) use service::{
 pub(crate) enum MemberEnded {
     Stopped,
     Switchover(Box<IncomingSwitchover>),
-    Exec(Box<IncomingMemberExec>),
+    Exec {
+        request: proto::process::MemberExec,
+        state: Box<MemberState>,
+    },
     ExecCommit(Box<MemberState>),
-    ExecRollback { id: u64, state: Box<MemberState> },
+    ExecRollback {
+        id: u64,
+        state: Box<MemberState>,
+    },
 }
 
 /// The process link of an engine that greeted the leader: its engine number, the build its hello
@@ -746,7 +752,7 @@ impl Daemon {
             }
             service::Ended::Stopped
             | service::Ended::Switchover(_)
-            | service::Ended::MemberExec(_)
+            | service::Ended::MemberExec { .. }
             | service::Ended::MemberExecCommit(_)
             | service::Ended::MemberExecRollback { .. } => {
                 anyhow::bail!("the daemon's service stopped before it checkpointed")
@@ -951,7 +957,7 @@ impl Daemon {
         image: String,
         digest: String,
         sysroot: Option<Option<String>>,
-    ) -> anyhow::Result<MemberExecOutcome> {
+    ) -> anyhow::Result<MemberExecReport> {
         let switchover = self
             .switchover
             .as_ref()
@@ -981,7 +987,7 @@ impl Daemon {
     pub(crate) fn member_exec_rollback(
         &self,
         hosts: Option<Vec<String>>,
-    ) -> anyhow::Result<MemberExecOutcome> {
+    ) -> anyhow::Result<MemberExecReport> {
         let switchover = self
             .switchover
             .as_ref()
@@ -1076,7 +1082,9 @@ impl Daemon {
             .map_err(|_| anyhow::anyhow!("the daemon's service panicked"))?;
         match served? {
             service::Ended::Switchover(incoming) => Ok(MemberEnded::Switchover(incoming)),
-            service::Ended::MemberExec(incoming) => Ok(MemberEnded::Exec(incoming)),
+            service::Ended::MemberExec { request, state } => {
+                Ok(MemberEnded::Exec { request, state })
+            }
             service::Ended::MemberExecCommit(state) => Ok(MemberEnded::ExecCommit(state)),
             service::Ended::MemberExecRollback { id, state } => {
                 Ok(MemberEnded::ExecRollback { id, state })
@@ -1451,7 +1459,7 @@ fn join_leader(
 }
 
 /// Connects to a leader's join endpoint, sending this member's `Join` hello (carrying any durable
-/// `handover.toml` outcome for `peer.deployment`) and awaiting its `Welcome`.
+/// `switchover.toml` outcome for `peer.deployment`) and awaiting its `Welcome`.
 pub(super) fn join_endpoint(
     address: &::service::Endpoint,
     peer: JoinPeer<'_>,

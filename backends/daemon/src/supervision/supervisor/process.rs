@@ -1,0 +1,339 @@
+//! Supervised OS engine processes ([`Process`]) and the logical epochs ([`Epoch`]) running
+//! inside them.
+
+use std::collections::BTreeSet;
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::time::Instant;
+
+use ::service::{Checkpointable as _, Connection, ConnectionSnapshot, FdTable};
+use proto::process::{self, Spawn, to_host};
+
+use super::{Asker, Child, Key, LiveProcess, Reservation};
+
+/// Immediate outcome of [`super::Supervisor::spawn_or_defer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpawnOutcome {
+    /// A new OS process started immediately with this PID.
+    Spawned(u32),
+    /// Waiting for an in-flight `HostHello` or `EpochSpawned` over `--host-control`; the final
+    /// `Reply` will be delivered via [`super::Supervisor::spawned`].
+    Pending,
+}
+
+/// Draining state of a supervised OS [`Process`] moving toward OS exit and shell reap.
+#[derive(Debug)]
+pub(super) struct Draining {
+    /// When `SIGTERM` / final `StopEpoch` grace began (`None` if `SIGKILL` was already sent).
+    pub(super) terminated: Option<Instant>,
+    /// Whether `SIGKILL` has been sent to this process's session.
+    pub(super) killed: bool,
+    /// Whether the OS process itself has exited (`pidfd` readable) and is waiting only for any
+    /// remaining session members to clear before reaping.
+    pub(super) exited: bool,
+    /// Whether a hosted epoch reported a sticky GPU fault requiring full OS exit + reap before
+    /// settling any epoch on this process.
+    pub(super) sticky_fault: bool,
+    /// Kernel `pidfd`s for lingering session members watched via `poll(2)` after the leader OS
+    /// process itself exited, eliminating `/proc` timer polling before `reap`.
+    pub(super) session_wait: Vec<OwnedFd>,
+    /// Earliest time to re-scan `/proc` if a previous reap or `pidfd_open` failed or left
+    /// unwatched session members (never `Duration::ZERO`, preventing tight-loop `/proc` spins).
+    pub(super) session_retry_at: Option<Instant>,
+}
+
+impl Draining {
+    pub(super) fn terminating(now: Instant, sticky_fault: bool) -> Self {
+        Self {
+            terminated: Some(now),
+            killed: false,
+            exited: false,
+            sticky_fault,
+            session_wait: Vec::new(),
+            session_retry_at: None,
+        }
+    }
+
+    pub(super) fn killed(exited: bool, sticky_fault: bool) -> Self {
+        Self {
+            terminated: None,
+            killed: true,
+            exited,
+            sticky_fault,
+            session_wait: Vec::new(),
+            session_retry_at: None,
+        }
+    }
+
+    /// Non-blocking check whether any watched session-member `pidfd` has become readable (meaning
+    /// that lingering member exited), avoiding `/proc` scans and `pidfd` churn on unrelated
+    /// supervisor loop wakeups.
+    pub(super) fn session_wait_ready(&self) -> bool {
+        if self.session_wait.is_empty() {
+            return false;
+        }
+        let mut fds: Vec<libc::pollfd> = self
+            .session_wait
+            .iter()
+            .map(|fd| ::service::readable_fd(fd.as_raw_fd()))
+            .collect();
+        ::service::wait_ready(&mut fds, Some(std::time::Duration::ZERO)).is_ok()
+            && fds.iter().any(|pfd| {
+                (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+            })
+    }
+}
+
+/// Lifecycle state of one logical [`Epoch`] inside a supervised [`Process`].
+pub(super) enum EpochState {
+    /// Waiting to start inside this process: either queued until `FromHost::Hello` arrives
+    /// (`host_request == None`) or awaiting `FromHost::EpochSpawned` (`host_request == Some(id)`).
+    Spawning {
+        request_id: u64,
+        host_request: Option<u64>,
+        spawn: Spawn,
+        reserved: Vec<(u64, Reservation)>,
+        cancelled: bool,
+        cancel_stop: Option<Asker>,
+    },
+    /// Actively serving inside this process.
+    Running,
+    /// Asked to stop or reported `FromHost::EpochExited` while the process drains to OS reap.
+    Stopping {
+        report: Asker,
+        reason: Option<String>,
+        reported_exit: Option<(i32, String)>,
+    },
+}
+
+/// One logical epoch hosted by a supervised [`Process`].
+pub(super) struct Epoch {
+    pub(super) key: Key,
+    pub(super) gpus: BTreeSet<u32>,
+    pub(super) state: EpochState,
+}
+
+impl Epoch {
+    pub(super) fn is_live(&self) -> bool {
+        matches!(
+            self.state,
+            EpochState::Spawning { .. } | EpochState::Running
+        )
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        matches!(self.state, EpochState::Running)
+    }
+
+    pub(super) fn is_stopping(&self) -> bool {
+        matches!(self.state, EpochState::Stopping { .. })
+    }
+}
+
+/// One OS `hlse engine` process supervised by [`super::Supervisor`].
+pub(super) struct Process {
+    pub(super) id: u64,
+    /// Engine build identity this OS process runs (`self.build` or retained previous build).
+    pub(super) build: String,
+    /// Whether additional same-build epochs may be multiplexed into this OS process over
+    /// `control`. `false` for standby failover replicas and retained previous-build processes,
+    /// keeping them isolated in dedicated OS processes.
+    pub(super) shared: bool,
+    pub(super) child: Child,
+    /// Daemon end of the local `--host-control` Unix socketpair; `None` when `!shared` or closed.
+    pub(super) control: Option<Connection>,
+    /// Whether `FromHost::Hello` has confirmed `EPOCH_SLOTS` support on `control`.
+    pub(super) ready: bool,
+    /// Present once this OS process is draining toward OS exit and shell reap.
+    pub(super) draining: Option<Draining>,
+    /// Logical epochs owned by this OS process.
+    pub(super) epochs: Vec<Epoch>,
+}
+
+impl Process {
+    /// Whether any running or spawning epoch still keeps this OS process alive.
+    pub(super) fn has_live_work(&self) -> bool {
+        self.epochs.iter().any(Epoch::is_live)
+    }
+
+    /// Whether any epoch in this process is waiting to spawn (`HostHello` or `EpochSpawned`).
+    pub(super) fn has_spawning(&self) -> bool {
+        self.epochs
+            .iter()
+            .any(|epoch| matches!(epoch.state, EpochState::Spawning { .. }))
+    }
+
+    /// Whether this process can checkpoint cleanly across a daemon `exec` right now.
+    pub(super) fn can_checkpoint(&self) -> bool {
+        !self.has_spawning() && self.control.as_ref().is_none_or(Connection::can_checkpoint)
+    }
+
+    /// Whether this process accepts new `ToHost::SpawnEpoch` multiplexing right now.
+    pub(super) fn accepts_shared(&self, build: &str) -> bool {
+        self.shared
+            && self.build == build
+            && self.ready
+            && self.draining.is_none()
+            && self.control.is_some()
+    }
+
+    /// Whether this process is a newly spawned shared process awaiting `FromHost::Hello`.
+    pub(super) fn awaiting_hello(&self, build: &str) -> bool {
+        self.shared
+            && self.build == build
+            && !self.ready
+            && self.draining.is_none()
+            && self.control.is_some()
+    }
+
+    /// Sends `ToHost::StopEpoch` for logical epoch `engine` over `--host-control`. Returns `true`
+    /// if queued/sent cleanly, `false` if no usable control channel exists (clearing `control`).
+    pub(super) fn send_stop_epoch(&mut self, engine: u64, reason: &str) -> bool {
+        let Some(control) = self.control.as_mut() else {
+            return false;
+        };
+        let frame = process::ToHost {
+            kind: Some(to_host::Kind::StopEpoch(process::StopEpoch {
+                engine,
+                reason: reason.to_owned(),
+            })),
+        };
+        if control.send(&frame).is_ok() {
+            true
+        } else {
+            self.control = None;
+            self.shared = false;
+            false
+        }
+    }
+
+    /// All GPU ordinals currently held by epochs in this process.
+    pub(super) fn gpus(&self) -> impl Iterator<Item = u32> + '_ {
+        self.epochs
+            .iter()
+            .flat_map(|epoch| epoch.gpus.iter().copied())
+    }
+
+    /// Poll descriptors that wake the service loop for this process: its `pidfd` (until exited),
+    /// any lingering session member `pidfd`s (after exit), and its `--host-control` socketpair.
+    pub(super) fn poll_fds(&self) -> Vec<libc::pollfd> {
+        let mut fds = Vec::with_capacity(3);
+        let exited = self.draining.as_ref().is_some_and(|d| d.exited);
+        if !exited {
+            fds.push(::service::readable_fd(self.child.exit_descriptor()));
+        } else if let Some(draining) = &self.draining {
+            for fd in &draining.session_wait {
+                fds.push(::service::readable_fd(fd.as_raw_fd()));
+            }
+        }
+        if let Some(control) = &self.control {
+            fds.extend_from_slice(&control.poll_fds());
+        }
+        fds
+    }
+
+    /// Live process table entries for every running and stopping logical epoch in this process.
+    pub(super) fn live_entries(&self) -> Vec<LiveProcess> {
+        let pid = self.child.id();
+        self.epochs
+            .iter()
+            .filter(|epoch| !matches!(epoch.state, EpochState::Spawning { .. }))
+            .map(|epoch| LiveProcess {
+                group: epoch.key.group.clone(),
+                rank: epoch.key.rank,
+                generation: epoch.key.generation,
+                pid,
+            })
+            .collect()
+    }
+
+    /// Non-destructively prepares the child's descriptors for checkpointing.
+    pub(super) fn checkpoint_child_fds(
+        &self,
+    ) -> std::io::Result<(OwnedFd, Option<OwnedFd>, Option<OwnedFd>)> {
+        self.child.checkpoint_descriptors()
+    }
+
+    /// Consumes this process into a [`ProcessSnapshot`] once all descriptors have been prepared.
+    pub(super) fn into_snapshot(
+        self,
+        fds: &mut FdTable,
+        pidfd: OwnedFd,
+        reason: Option<OwnedFd>,
+        shared_mem: Option<OwnedFd>,
+    ) -> std::io::Result<ProcessSnapshot> {
+        let control = self.control.map(|conn| conn.checkpoint(fds)).transpose()?;
+        let draining = self.draining.map(|d| (d.killed, d.sticky_fault));
+        let epochs = self
+            .epochs
+            .into_iter()
+            .filter_map(|epoch| match epoch.state {
+                EpochState::Running => Some(EpochSnapshot {
+                    key: epoch.key,
+                    gpus: epoch.gpus,
+                    stopping: None,
+                }),
+                EpochState::Stopping { report, reason, .. } => Some(EpochSnapshot {
+                    key: epoch.key,
+                    gpus: epoch.gpus,
+                    stopping: Some((report, reason)),
+                }),
+                EpochState::Spawning { .. } => None,
+            })
+            .collect();
+        Ok(ProcessSnapshot {
+            build: self.build,
+            shared: self.shared,
+            pid: self.child.id(),
+            pidfd: fds.push(pidfd),
+            reason_fd: reason.map(|fd| fds.push(fd)),
+            shared_fd: shared_mem.map(|fd| fds.push(fd)),
+            control,
+            ready: self.ready,
+            draining,
+            epochs,
+        })
+    }
+}
+
+/// Serializable snapshot of a [`Process`] crossing a daemon checkpoint/restore boundary.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ProcessSnapshot {
+    pub(crate) build: String,
+    #[serde(default)]
+    pub(crate) shared: bool,
+    pub(crate) pid: u32,
+    pub(crate) pidfd: usize,
+    #[serde(default)]
+    pub(crate) reason_fd: Option<usize>,
+    #[serde(default)]
+    pub(crate) shared_fd: Option<usize>,
+    #[serde(default)]
+    pub(crate) control: Option<ConnectionSnapshot>,
+    #[serde(default)]
+    pub(crate) ready: bool,
+    /// Present when draining: `(killed, sticky_fault)`.
+    #[serde(default)]
+    pub(crate) draining: Option<(bool, bool)>,
+    #[serde(default)]
+    pub(crate) epochs: Vec<EpochSnapshot>,
+}
+
+/// Serializable logical [`Epoch`] inside a checkpointed [`Process`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EpochSnapshot {
+    pub(super) key: Key,
+    pub(crate) gpus: BTreeSet<u32>,
+    /// Present when stopping: `(report_asker, optional_daemon_reason)`.
+    #[serde(default)]
+    pub(super) stopping: Option<(Asker, Option<String>)>,
+}
+
+/// Attaches the `--host-control` descriptor to `command` so the spawned shared `hlse engine`
+/// process inherits it without close-on-exec.
+pub(super) fn inherit_host_control(command: &mut ::service::shell::Command, fd: OwnedFd) {
+    let raw = fd.as_raw_fd().to_string();
+    command
+        .arg(proto::HOST_CONTROL_OPTION)
+        .arg(raw)
+        .inherit_owned(fd);
+}

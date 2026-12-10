@@ -11,7 +11,6 @@ use proto::media::ArtifactMedia as _;
 use serde::{Deserialize, Serialize};
 use service::Message;
 
-use crate::limits::CALL_DEADLINE;
 use crate::types::{ContainerFormat, DecodedTrack};
 use crate::{Error, Result};
 
@@ -20,6 +19,19 @@ pub const CHANNEL_OPTION: &str = "--channel";
 
 /// Command-line option naming the inherited lifeline pipe read-end descriptor.
 pub const LIFELINE_OPTION: &str = proto::LIFELINE_OPTION;
+
+/// Command-line option forwarding the per-call CPU limit in seconds (`ChildLimits::cpu_limit`).
+pub(super) const CPU_LIMIT_OPTION: &str = "--cpu-limit-secs";
+
+/// Command-line option forwarding the per-call wall-clock deadline in milliseconds
+/// (`ChildLimits::call_deadline`).
+pub(super) const CALL_DEADLINE_OPTION: &str = "--call-deadline-ms";
+
+/// Command-line option forwarding the maximum output buffer size in bytes (`ChildLimits::output_bytes`).
+pub(super) const OUTPUT_BYTES_OPTION: &str = "--output-bytes";
+
+/// Command-line option forwarding FFmpeg thread concurrency (`ChildLimits::decoder_threads`).
+pub(super) const DECODER_THREADS_OPTION: &str = "--decoder-threads";
 
 /// Upper bound on one media control frame (metadata only; bulk bytes travel in `memfd`s).
 const MAX_MESSAGE_BYTES: usize = 16 << 20;
@@ -111,13 +123,13 @@ pub enum Response {
 
 impl Request {
     /// The longest the child works on this request: its own timeout for a container probe, at
-    /// most [`CALL_DEADLINE`].
-    pub(super) fn deadline(&self) -> Duration {
+    /// most `max_deadline`.
+    pub(super) fn deadline(&self, max_deadline: Duration) -> Duration {
         match self {
             Self::ProbeContainer { timeout_ms, .. } => {
-                Duration::from_millis(*timeout_ms).min(CALL_DEADLINE)
+                Duration::from_millis(*timeout_ms).min(max_deadline)
             }
-            _ => CALL_DEADLINE,
+            _ => max_deadline,
         }
     }
 }

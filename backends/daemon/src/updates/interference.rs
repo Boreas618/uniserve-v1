@@ -28,7 +28,7 @@
 //!   leader restores them, which the Transfer Servers do gradually, and it
 //!   restores them when the preparation ends.
 //!
-//! The control acts through the deployment's daemons ([`Throttle`]), which
+//! The control acts through the deployment's daemons (`throttle` callback), which
 //! throttle every node as the leader knows it at each decision: the copies of
 //! an epoch switch run on the Transfer Servers of the target's nodes, and a
 //! node that holds no claim of the deployment has none to throttle.
@@ -62,50 +62,25 @@ fn step(sample: &Sample) -> Option<(f64, u32)> {
     })
 }
 
-/// Each scheduler's step time before a change, per batch-size range.
+/// Each scheduler's pre-change step-time baseline per batch-size range, paired with the live
+/// comparison cursor used during an epoch update's preparation to throttle background transfers.
 #[derive(Debug)]
 pub(crate) struct InterferenceBaseline {
+    epoch: u64,
+    /// The slowdown tolerated: a step may take `1 + slowdown` times its baseline.
+    slowdown: f64,
     /// Batch microseconds and batches, by scheduler and range.
     steps: BTreeMap<(u32, u32), (u64, u64)>,
     /// The fewest batches of a range that make its baseline.
     batches: NonZeroU32,
+    /// Where the previous decision stopped reading.
+    read: Instant,
+    halved: bool,
+    /// Largest step-to-baseline ratio of the latest decision whose reports had a baseline.
+    ratio: Option<f64>,
 }
 
-impl InterferenceBaseline {
-    /// `epoch`'s baseline from its reports in `[from, until)`, of the ranges whose reports hold
-    /// `batches` batches.
-    pub(crate) fn of(
-        observer: &Observer,
-        epoch: u64,
-        from: Instant,
-        until: Instant,
-        batches: NonZeroU32,
-    ) -> Self {
-        let mut baseline = Self {
-            steps: BTreeMap::new(),
-            batches,
-        };
-        observer.samples(epoch, from, until, |sample| {
-            if let Some((_, range)) = step(sample) {
-                let entry = baseline.steps.entry((sample.scheduler, range)).or_default();
-                entry.0 += sample.batch_us;
-                entry.1 += sample.batches;
-            }
-        });
-        baseline
-    }
-
-    /// Scheduler `scheduler`'s baseline step time in `range`, once its
-    /// batches there make one.
-    fn step_us(&self, scheduler: u32, range: u32) -> Option<f64> {
-        let &(batch_us, batches) = self.steps.get(&(scheduler, range))?;
-        (batches >= u64::from(self.batches.get())).then(|| batch_us as f64 / batches as f64)
-    }
-}
-
-/// Backoff action produced by a [`RateLimiter`] when protecting live serving latency from
-/// background work (epoch transfer traffic in the daemon, aligned with `SanitizerPacer` backoff in
-/// the engine).
+/// Backoff action produced when protecting live serving latency from background transfer traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backoff {
     /// Yield background budget (halve transfer link budgets) while live serving is slowed.
@@ -114,50 +89,9 @@ pub(crate) enum Backoff {
     Restore,
 }
 
-/// Rate-limiting policy deciding when background work must back off for live serving based on
-/// observed step latency against a steady-state baseline.
-///
-/// Shares the same latency-backoff contract (`evaluate`, `is_throttled`, `latest_ratio`,
-/// `tolerance`) as the engine's `SanitizerPacer` so daemon transfer throttling and engine
-/// sanitizer pacing follow one uniform interface.
-pub(crate) trait RateLimiter: Send {
-    type Source: ?Sized;
-    type Action;
-
-    /// Evaluates newly arrived observations from `source`, returning a backoff transition when
-    /// background pacing must change.
-    fn evaluate(&mut self, source: &Self::Source) -> Option<Self::Action>;
-
-    /// Whether background work currently stands throttled / backed off.
-    fn is_throttled(&self) -> bool;
-
-    /// Largest step-to-baseline ratio from the latest evaluation that had a baseline.
-    fn latest_ratio(&self) -> Option<f64>;
-
-    /// Configured slowdown tolerance fraction above baseline (`1.0 + tolerance`).
-    fn tolerance(&self) -> f64;
-}
-
-/// Step-time rate limiter for one epoch change's preparation: compares live step durations against
-/// the serving epoch's [`InterferenceBaseline`] per batch-size range.
-pub(crate) struct StepRateLimiter {
-    epoch: u64,
-    /// The slowdown tolerated: a step may take `1 + slowdown` times its
-    /// baseline.
-    slowdown: f64,
-    baseline: InterferenceBaseline,
-    /// Where the previous decision stopped reading.
-    read: Instant,
-    halved: bool,
-    /// The largest step-to-baseline ratio of the latest decision whose
-    /// reports had a baseline.
-    ratio: Option<f64>,
-}
-
-impl StepRateLimiter {
-    /// Creates a rate limiter for serving `epoch`, whose target began preparing at `preparing`,
-    /// tolerating steps up to `1 + slowdown` times their baseline over the span and batch floor in
-    /// `options` (`update_config`).
+impl InterferenceBaseline {
+    /// Captures `epoch`'s baseline over `[preparing - options.baseline, preparing)` and starts
+    /// tracking live step slowdowns above `1 + slowdown` from `preparing`.
     pub(crate) fn new(
         observer: &Observer,
         epoch: u64,
@@ -166,39 +100,43 @@ impl StepRateLimiter {
         preparing: Instant,
     ) -> Self {
         let from = preparing.checked_sub(options.baseline).unwrap_or(preparing);
+        let mut steps: BTreeMap<(u32, u32), (u64, u64)> = BTreeMap::new();
+        observer.samples(epoch, from, preparing, |sample| {
+            if let Some((_, range)) = step(sample) {
+                let entry = steps.entry((sample.scheduler, range)).or_default();
+                entry.0 += sample.batch_us;
+                entry.1 += sample.batches;
+            }
+        });
         Self {
             epoch,
             slowdown,
-            baseline: InterferenceBaseline::of(
-                observer,
-                epoch,
-                from,
-                preparing,
-                options.baseline_batches,
-            ),
+            steps,
+            batches: options.baseline_batches,
             read: preparing,
             halved: false,
             ratio: None,
         }
     }
-}
 
-impl RateLimiter for StepRateLimiter {
-    type Source = Observer;
-    type Action = (Backoff, f64);
+    /// Scheduler `scheduler`'s baseline step time in `range`, once its batches there make one.
+    fn step_us(&self, scheduler: u32, range: u32) -> Option<f64> {
+        let &(batch_us, batches) = self.steps.get(&(scheduler, range))?;
+        (batches >= u64::from(self.batches.get())).then(|| batch_us as f64 / batches as f64)
+    }
 
-    /// Evaluates the reports that arrived since the previous check, returning the largest
+    /// Evaluates reports that arrived since the previous check, returning the largest
     /// step-to-baseline ratio with [`Backoff::Yield`] while any scheduler exceeds tolerance,
     /// [`Backoff::Restore`] once all recover after a yield, and `None` otherwise or without a
     /// baseline.
-    fn evaluate(&mut self, observer: &Observer) -> Option<(Backoff, f64)> {
+    pub(crate) fn evaluate(&mut self, observer: &Observer) -> Option<(Backoff, f64)> {
         let now = Instant::now();
         let mut slowest: Option<f64> = None;
         observer.samples(self.epoch, self.read, now, |sample| {
             let Some((step_us, range)) = step(sample) else {
                 return;
             };
-            let Some(baseline) = self.baseline.step_us(sample.scheduler, range) else {
+            let Some(baseline) = self.step_us(sample.scheduler, range) else {
                 return;
             };
             if baseline > 0.0 {
@@ -220,58 +158,39 @@ impl RateLimiter for StepRateLimiter {
         }
     }
 
-    fn is_throttled(&self) -> bool {
+    pub(crate) fn is_throttled(&self) -> bool {
         self.halved
     }
-
-    fn latest_ratio(&self) -> Option<f64> {
-        self.ratio
-    }
-
-    fn tolerance(&self) -> f64 {
-        self.slowdown
-    }
 }
 
-/// Who passes a decision on to the nodes' Transfer Servers.
-pub(crate) trait Throttle: Send + Sync + 'static {
-    /// Halves, or restores when not `halve`, the byte budgets of the links the
-    /// deployment's transfers use on every node, and returns the hosts that
-    /// took it. Blocks until every node's daemon replied.
-    ///
-    /// # Errors
-    ///
-    /// The reason a node's daemon did not take it.
-    fn throttle(&self, halve: bool) -> Result<Vec<String>, String>;
-}
-
-/// Passes a decision on off the runtime's threads.
-async fn pass_on(throttle: &Arc<dyn Throttle>, halve: bool) -> Result<Vec<String>, String> {
+/// Passes a transfer-budget decision on off the runtime's threads.
+async fn pass_on<F>(throttle: &Arc<F>, halve: bool) -> Result<Vec<String>, String>
+where
+    F: Fn(bool) -> Result<Vec<String>, String> + Send + Sync + 'static,
+{
     let throttle = Arc::clone(throttle);
-    tokio::task::spawn_blocking(move || throttle.throttle(halve))
+    tokio::task::spawn_blocking(move || throttle(halve))
         .await
         .map_err(|error| error.to_string())?
 }
 
-/// Runs each observer's [`RateLimiter`] as reports arrive until `done`, forwarding backoff
-/// transitions through `throttle`, and restores the budgets on exit when they stand throttled;
-/// returns the throttles that were passed on. A throttle that cannot be passed on is logged: the
-/// preparation goes on at the budgets the Transfer Servers keep, and the change's report counts
-/// only the throttles that were taken. After each decision `steps` holds the serving epoch's steps
-/// against their baseline as read.
-pub(crate) async fn control<L>(
-    throttle: Arc<dyn Throttle>,
-    mut observed: Vec<(Arc<Observer>, L)>,
+/// Runs each observer's [`InterferenceBaseline`] as reports arrive until `done`, forwarding
+/// backoff transitions through `throttle`, and restores the budgets on exit when they stand
+/// throttled; returns the throttles that were passed on.
+pub(crate) async fn control<F>(
+    throttle: F,
+    mut observed: Vec<(Arc<Observer>, InterferenceBaseline)>,
     done: CancellationToken,
     steps: Arc<std::sync::Mutex<StepTime>>,
 ) -> Throttles
 where
-    L: RateLimiter<Source = Observer, Action = (Backoff, f64)>,
+    F: Fn(bool) -> Result<Vec<String>, String> + Send + Sync + 'static,
 {
+    let throttle = Arc::new(throttle);
     let mut throttled = Throttles::default();
     service::lock(&steps).slowdown = observed
         .iter()
-        .map(|(_, limiter)| limiter.tolerance())
+        .map(|(_, baseline)| baseline.slowdown)
         .fold(0.0, f64::max);
     let mut records: Vec<_> = observed
         .iter()
@@ -289,14 +208,16 @@ where
         }
         let actions: Vec<_> = observed
             .iter_mut()
-            .filter_map(|(observer, limiter)| limiter.evaluate(observer))
+            .filter_map(|(observer, baseline)| baseline.evaluate(observer))
             .collect();
         let action = if actions.iter().any(|(action, _)| *action == Backoff::Yield) {
             Some(Backoff::Yield)
         } else if actions
             .iter()
             .any(|(action, _)| *action == Backoff::Restore)
-            && observed.iter().all(|(_, limiter)| !limiter.is_throttled())
+            && observed
+                .iter()
+                .all(|(_, baseline)| !baseline.is_throttled())
         {
             Some(Backoff::Restore)
         } else {
@@ -326,15 +247,15 @@ where
         let mut read = service::lock(&steps);
         if let Some(ratio) = observed
             .iter()
-            .filter_map(|(_, limiter)| limiter.latest_ratio())
+            .filter_map(|(_, baseline)| baseline.ratio)
             .reduce(f64::max)
         {
             read.ratio = Some(ratio);
         }
-        read.halved = observed.iter().any(|(_, limiter)| limiter.is_throttled());
+        read.halved = observed.iter().any(|(_, baseline)| baseline.is_throttled());
         read.throttled = throttled;
     }
-    if observed.iter().any(|(_, limiter)| limiter.is_throttled()) {
+    if observed.iter().any(|(_, baseline)| baseline.is_throttled()) {
         match pass_on(&throttle, false).await {
             Ok(_) => throttled.restorations += 1,
             Err(error) => {
@@ -382,7 +303,7 @@ mod tests {
             observer.record(1, 0, &report(10_000, 10, 32));
             observer.record(1, 0, &report(30_000, 10, 256));
         }
-        let mut limiter = StepRateLimiter::new(
+        let mut baseline = InterferenceBaseline::new(
             &observer,
             1,
             SLOWDOWN,
@@ -391,33 +312,23 @@ mod tests {
         );
 
         observer.record(1, 0, &report(30_000, 10, 250));
-        assert_eq!(limiter.evaluate(&observer), None);
+        assert_eq!(baseline.evaluate(&observer), None);
         observer.record(1, 0, &report(90_000, 10, 2048));
-        assert_eq!(limiter.evaluate(&observer), None);
+        assert_eq!(baseline.evaluate(&observer), None);
         observer.record(1, 0, &report(13_000, 10, 30));
         assert_eq!(
-            limiter.evaluate(&observer).map(|(action, _)| action),
+            baseline.evaluate(&observer).map(|(action, _)| action),
             Some(Backoff::Yield)
         );
-        assert!(limiter.is_throttled());
+        assert!(baseline.is_throttled());
         // Another scheduler's baseline is its own.
         observer.record(1, 1, &report(13_000, 10, 30));
         observer.record(1, 0, &report(10_500, 10, 30));
         assert_eq!(
-            limiter.evaluate(&observer).map(|(action, _)| action),
+            baseline.evaluate(&observer).map(|(action, _)| action),
             Some(Backoff::Restore)
         );
-        assert!(!limiter.is_throttled());
-    }
-
-    /// A throttle that sends what it was told.
-    struct Recorded(mpsc::UnboundedSender<bool>);
-
-    impl Throttle for Recorded {
-        fn throttle(&self, halve: bool) -> Result<Vec<String>, String> {
-            self.0.send(halve).map_err(|error| error.to_string())?;
-            Ok(vec!["host-0".to_owned()])
-        }
+        assert!(!baseline.is_throttled());
     }
 
     /// The serving epoch's slowed scheduler makes the leader halve the budgets of the
@@ -433,7 +344,7 @@ mod tests {
         for _ in 0..60 {
             observer.record(1, 0, &report(10_000, 25, 32));
         }
-        let limiter = StepRateLimiter::new(
+        let baseline = InterferenceBaseline::new(
             &observer,
             1,
             SLOWDOWN,
@@ -443,8 +354,11 @@ mod tests {
         let done = CancellationToken::new();
         let steps = Arc::new(std::sync::Mutex::new(StepTime::default()));
         let control = tokio::spawn(control(
-            Arc::new(Recorded(told)),
-            vec![(Arc::clone(&observer), limiter)],
+            move |halve| {
+                told.send(halve).map_err(|error| error.to_string())?;
+                Ok(vec!["host-0".to_owned()])
+            },
+            vec![(Arc::clone(&observer), baseline)],
             done.clone(),
             Arc::clone(&steps),
         ));

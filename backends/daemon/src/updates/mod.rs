@@ -171,6 +171,7 @@ pub(crate) struct Updater {
     origin: Instant,
     state: Mutex<State>,
     phase: tokio::sync::watch::Sender<Option<(u64, Phase)>>,
+    quiescent: tokio::sync::watch::Sender<bool>,
     transitions: tokio::sync::mpsc::UnboundedSender<Transition>,
     entered: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<Transition>>>,
     /// Woken whenever the machine asks the leader to start an engine of the previous epoch
@@ -206,9 +207,6 @@ struct State {
     unavailable: BTreeMap<String, Unavailable>,
     /// The effects whose requests are at the nodes, awaiting their replies.
     awaiting: Vec<effects::Awaiting>,
-    /// The engine configuration of every epoch the machine records, which the epoch table is
-    /// written with as the machine's records change.
-    configs: BTreeMap<u64, proto::config::EngineConfig>,
     /// The engines of the previous epoch the machine asked to start again, which the leader
     /// starts and reports.
     relaunches: Vec<core::Relaunch>,
@@ -232,71 +230,9 @@ struct State {
     /// opened a model to prepare it, summed over their `Prepared` reports
     /// ([`UpdateReport::opens`]).
     opens: (u64, u64),
-    /// The engines a committed generation update's `Commit` reached and that have not reported
-    /// `Committed` yet ([`Commits`]).
-    commits: Commits,
-}
-
-/// The engines still releasing what a committed generation update kept.
-///
-/// A generation update ends in the machine once it sent its `Commit`, but each engine releases
-/// the generation its trial kept (its model, graphs and regions on every worker) on a job of its
-/// own, behind the trial's last bucket switches, and reports `Committed` once that ended. Until
-/// then the update stays in flight in its committed phase ([`Updater::in_flight`]): a change
-/// converges, and a change that follows begins, once every engine its commit reached reported
-/// `Committed` or exited.
-#[derive(Default)]
-struct Commits {
-    /// The update whose commit the engines release.
-    update: u64,
-    /// Each engine by node and launch generation.
-    engines: std::collections::BTreeSet<(String, u64)>,
-}
-
-impl Commits {
-    /// The `Commit` of update `update` reached the engine of launch `launch` on `host`.
-    fn sent(&mut self, update: u64, host: &str, launch: u64) {
-        if self.update != update {
-            *self = Self {
-                update,
-                engines: std::collections::BTreeSet::new(),
-            };
-        }
-        self.engines.insert((host.to_owned(), launch));
-    }
-
-    /// Takes the engines' `Committed` reports and exits among `events`: an engine that ended its
-    /// commit, or that exited (it releases nothing more), is awaited no more. A report naming no
-    /// update (an engine of an earlier interface, `proto::UPDATE_TAGS`) ends the commit in
-    /// flight.
-    fn take(&mut self, events: &[Event]) {
-        for event in events {
-            match event {
-                Event::Report {
-                    host,
-                    generation,
-                    report,
-                } => {
-                    let Some(report::Kind::Committed(committed)) = &report.kind else {
-                        continue;
-                    };
-                    if committed.update == self.update || committed.update == 0 {
-                        self.engines.remove(&(host.clone(), *generation));
-                    }
-                }
-                Event::Exit(reaped) => {
-                    let exit = reaped.exit();
-                    self.engines.remove(&(exit.host.clone(), exit.generation));
-                }
-                Event::Hello { .. } => {}
-            }
-        }
-    }
-
-    /// The update whose commit an engine still releases.
-    fn releasing(&self) -> Option<u64> {
-        (!self.engines.is_empty()).then_some(self.update)
-    }
+    /// Engines that received a committed generation update's `Commit` and have not yet reported
+    /// `Committed` or exited: `(update_number, {(host, launch)})`.
+    releasing_commit: Option<(u64, std::collections::BTreeSet<(String, u64)>)>,
 }
 
 /// Notifications accumulated while the machine takes inputs.
@@ -348,11 +284,22 @@ impl State {
     }
 
     /// The update in flight while no update is active in the machine: a committed generation
-    /// update whose engines still release what it kept ([`Commits`]).
+    /// update whose engines still release what it kept.
     fn releasing(&self) -> Option<(u64, Phase)> {
-        self.commits
-            .releasing()
-            .map(|update| (update, Phase::Committed))
+        self.releasing_commit
+            .as_ref()
+            .filter(|(_, engines)| !engines.is_empty())
+            .map(|(update, _)| (*update, Phase::Committed))
+    }
+
+    /// Whether no update, effect, retention, continuation, or post-commit release is in flight.
+    fn is_quiescent(&self) -> bool {
+        self.core.in_flight().is_none()
+            && self.core.asked().is_empty()
+            && self.core.retention_model().is_none()
+            && self.core.continuation_model().is_none()
+            && self.awaiting.is_empty()
+            && self.releasing().is_none()
     }
 
     fn build_fallback(&self) -> Option<String> {
@@ -389,7 +336,6 @@ impl Updater {
                 ended_failures: BTreeMap::new(),
                 unavailable: BTreeMap::new(),
                 awaiting: Vec::new(),
-                configs: BTreeMap::new(),
                 relaunches: Vec::new(),
                 programs: Vec::new(),
                 restarts: Vec::new(),
@@ -398,9 +344,10 @@ impl Updater {
                 interfaces: BTreeMap::new(),
                 retained: None,
                 opens: (0, 0),
-                commits: Commits::default(),
+                releasing_commit: None,
             }),
             phase: tokio::sync::watch::Sender::new(None),
+            quiescent: tokio::sync::watch::Sender::new(true),
             transitions,
             entered: Mutex::new(Some(entered)),
             relaunch: tokio::sync::Notify::new(),
@@ -444,12 +391,11 @@ impl Updater {
         };
         let store = recorder.store();
         let stats = store.stats();
-        let before = store.now() + Duration::from_nanos(1);
         for name in recorder.probed() {
             if stats.series(&name).window(Duration::ZERO).instrument()
                 == Some(crate::observation::Instrument::Gauge)
             {
-                store.mark_stale(&name, before, |_| true);
+                store.expire(&name, |_| true);
             }
         }
     }
@@ -524,10 +470,10 @@ impl Updater {
                 // An engine a recovery started serves its epoch: its row states the epoch, the
                 // build its configuration runs and the interface its links agreed on.
                 let serving = epoch.map(|epoch| {
-                    let build = state
-                        .configs
-                        .get(&epoch)
-                        .map(|config| config.executable.clone())
+                    let build = self
+                        .epochs
+                        .get(epoch)
+                        .map(|record| record.config.executable)
                         .unwrap_or_default();
                     (epoch, build, state.interfaces.remove(&launch).flatten())
                 });
@@ -579,12 +525,23 @@ impl Updater {
                 let kind = command_from_core(command.command().clone(), target, replay_batches);
                 return match state.processes.command(&command, kind) {
                     Ok(()) => {
-                        // An engine a generation update's commit reached releases what the update
-                        // kept until it reports `Committed`.
+                        // Track engines releasing what a committed generation update kept until
+                        // they report `Committed` or exit.
                         if let core::EngineCommand::Commit { update } = command.command() {
-                            state
-                                .commits
-                                .sent(*update, command.host(), command.launch());
+                            match &mut state.releasing_commit {
+                                Some((active, engines)) if *active == *update => {
+                                    engines.insert((command.host().to_owned(), command.launch()));
+                                }
+                                slot => {
+                                    *slot = Some((
+                                        *update,
+                                        std::collections::BTreeSet::from([(
+                                            command.host().to_owned(),
+                                            command.launch(),
+                                        )]),
+                                    ));
+                                }
+                            }
                         }
                         None
                     }
@@ -795,19 +752,13 @@ impl Updater {
                 record.clone()
             }
             None => {
-                let Some(config) = state.configs.get(&epoch).cloned() else {
+                let Some(mut record) = self.epochs.get(epoch) else {
                     tracing::warn!(
                         epoch,
                         "the machine recorded an epoch of no known configuration"
                     );
                     return;
                 };
-                let mut record = self.epochs.get(epoch).unwrap_or(crate::epoch::EpochRecord {
-                    config,
-                    previous: None,
-                    status: epoch_status_to_state(status),
-                    generation,
-                });
                 record.status = epoch_status_to_state(status);
                 if generation.is_some() {
                     record.generation = generation;
@@ -818,7 +769,6 @@ impl Updater {
                 record
             }
         };
-        state.configs.insert(epoch, record.config.clone());
         self.epochs.record(epoch, record);
     }
 
@@ -892,6 +842,12 @@ impl Updater {
         if driven.expire_probed_gauges {
             self.expire_probed_gauges();
         }
+        let is_quiescent = state.is_quiescent();
+        self.quiescent.send_if_modified(|current| {
+            let changed = *current != is_quiescent;
+            *current = is_quiescent;
+            changed
+        });
         if let Some((number, report)) = driven.ended {
             for (_, phase) in driven.entered {
                 let _ = self.transitions.send(Transition {
@@ -1255,12 +1211,7 @@ impl Updater {
     /// reply is awaited, no closed-epoch weight retention is running, and no continuation awaits
     /// synchronous RPCs.
     pub(crate) fn is_quiescent(&self) -> bool {
-        let state = self.lock();
-        state.core.in_flight().is_none()
-            && state.core.asked().is_empty()
-            && state.core.retention_model().is_none()
-            && state.core.continuation_model().is_none()
-            && state.awaiting.is_empty()
+        self.lock().is_quiescent()
     }
 
     /// Waits until any update in a terminal phase (`Committed`, `RolledBack`, or `Abandoned`)
@@ -1298,18 +1249,16 @@ impl Updater {
                 ),
             }
         }
-        loop {
-            if self.is_quiescent() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!(
-                    "the updater did not become quiescent within {:?}: an update effect or \
-                     retention is still in flight",
-                    timeout
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut quiescent = self.quiescent.subscribe();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, quiescent.wait_for(|ready| *ready)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) if self.is_quiescent() => Ok(()),
+            Ok(Err(_)) | Err(_) => anyhow::bail!(
+                "the updater did not become quiescent within {:?}: an update effect or \
+                 retention is still in flight",
+                timeout
+            ),
         }
     }
 
@@ -1405,9 +1354,6 @@ impl Updater {
         state.transfers = None;
         let now_ns = self.now_ns();
         let (spec, payload, input_json) = update.into_core(state.core.retiring());
-        if let (Some(epoch), Some(record)) = (payload.target_epoch, &payload.epoch_record) {
-            state.configs.insert(epoch, record.config.clone());
-        }
         state.payload = Some(payload);
         let driven = self.drive(&mut state, core::Input::Apply { spec, now_ns }, input_json);
         if driven.refused_in_progress {
@@ -1441,7 +1387,31 @@ impl Updater {
         self.settle(&mut state, &mut driven);
         let events = state.processes.events();
         state.count_opens(&events);
-        state.commits.take(&events);
+        if let Some((update, engines)) = &mut state.releasing_commit {
+            for event in &events {
+                match event {
+                    Event::Report {
+                        host,
+                        generation,
+                        report,
+                    } => {
+                        if let Some(report::Kind::Committed(committed)) = &report.kind
+                            && (committed.update == *update || committed.update == 0)
+                        {
+                            engines.remove(&(host.clone(), *generation));
+                        }
+                    }
+                    Event::Exit(reaped) => {
+                        let exit = reaped.exit();
+                        engines.remove(&(exit.host.clone(), exit.generation));
+                    }
+                    Event::Hello { .. } => {}
+                }
+            }
+            if engines.is_empty() {
+                state.releasing_commit = None;
+            }
+        }
         let input_json = (!events.is_empty()).then(|| {
             json!({
                 "k": "advance",
@@ -1688,7 +1658,7 @@ impl Updater {
                     generation: record.generation,
                 },
             ));
-            state.configs.insert(epoch, record.config);
+            self.epochs.record(epoch, record);
         }
         let mut core_marks = Vec::with_capacity(marks.len());
         for mark in marks {

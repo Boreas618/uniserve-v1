@@ -440,7 +440,6 @@ mod tests {
         }
 
         let accepting = manager.stop_accepting().await;
-        let driving = manager.stop_driving_accepts().await;
         let mut fds = service::FdTable::new();
         let (snap, held) = manager.checkpoint(&mut fds).await.unwrap();
         assert_eq!(
@@ -449,7 +448,7 @@ mod tests {
         );
         socket.write_all(b" after").await.unwrap();
         shutdown.cancel();
-        let _replaced = std::mem::ManuallyDrop::new((held, driving, accepting));
+        let _replaced = std::mem::ManuallyDrop::new((held, accepting));
 
         let next = CancellationToken::new();
         let resumed = ConnectionManager::restore(snap, &mut fds, next.clone()).unwrap();

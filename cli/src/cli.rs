@@ -69,6 +69,9 @@ pub(crate) enum Command {
     /// each interval of `--every` seconds, oldest first; every metric the deployment's probes
     /// wrote when no NAME is given.
     Stats(Box<StatsArgs>),
+    /// Gate a serving deployment on the device-interface checkers (`permission_map`,
+    /// `device_model`) reported through the leader daemon's `/admin/query` socket.
+    LiveGate(Box<LiveGateArgs>),
     /// A node's main process for one epoch, which the node's daemon starts from its own image
     /// with the launch and the lifeline it passes (`proto::ENGINE_COMMAND`).
     #[command(hide = true)]
@@ -120,6 +123,10 @@ pub(crate) struct ServeArgs {
         conflicts_with_all = ["succeed", "node", "address"]
     )]
     pub shell: Option<i32>,
+    /// Inherited `start.lock` file descriptor handed from the outer `hlse serve` command to its
+    /// serving child so the exclusive startup `flock` stays held until `daemon.sock` is bound.
+    #[arg(long, hide = true, value_name = "FD")]
+    pub start_lock_fd: Option<i32>,
 }
 
 /// `hlse stats`' arguments.
@@ -138,6 +145,24 @@ pub(crate) struct StatsArgs {
     /// The length of each interval printed, in seconds.
     #[arg(long, value_name = "SECONDS", default_value_t = 10.0)]
     pub every: f64,
+}
+
+/// `hlse live-gate`'s arguments.
+#[derive(Debug, Args)]
+pub(crate) struct LiveGateArgs {
+    /// The leader daemon's `admin.sock` path.
+    #[arg(long, value_name = "PATH")]
+    pub admin: std::path::PathBuf,
+    /// Require every serving replica to serve this revision or a later one.
+    #[arg(long, value_name = "REV")]
+    pub revision: Option<u64>,
+    /// A checker every serving replica must report, repeatable (default: `device_model` and
+    /// `permission_map`).
+    #[arg(long, value_name = "NAME")]
+    pub checker: Vec<String>,
+    /// Seconds to retry while the daemon answers HTTP `503`.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60.0)]
+    pub wait: f64,
 }
 
 #[cfg(test)]
@@ -196,11 +221,16 @@ mod tests {
                 "storage-server",
             ),
             (vec!["hlse", "stats", "qwen3", "--last", "300"], "stats"),
+            (
+                vec!["hlse", "live-gate", "--admin", "/tmp/admin.sock"],
+                "live-gate",
+            ),
         ] {
             let cli = Cli::try_parse_from(args).expect("parses");
             let name = match cli.command {
                 Command::Serve(_) => "serve",
                 Command::Stats(_) => "stats",
+                Command::LiveGate(_) => "live-gate",
                 Command::Engine(_) => "engine",
                 Command::StorageServer(_) => "storage-server",
                 Command::Sysroot => "sysroot",

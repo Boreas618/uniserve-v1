@@ -11,8 +11,8 @@ use serde::de::DeserializeOwned;
 use wasmtime::Store;
 
 use crate::instance::{
-    Budget, Entry, KERNEL, Module, Origin, Span, StoreState, arm_budget, classify_trap,
-    exchange_respond, new_store, observe, shared_linker,
+    Budget, Entry, Host, KERNEL, Module, Origin, Span, arm_budget, classify_trap, exchange_respond,
+    new_store, observe, shared_linker,
 };
 use crate::mount_table::MountTable;
 use crate::objects::Objects;
@@ -37,7 +37,7 @@ use crate::{Error, Result};
 ///   every registration it covered stays beneath it and every registration taken down stays
 ///   down.
 pub struct Registry {
-    store: Store<StoreState>,
+    store: Store<Host>,
     builtins_module: Option<Module>,
     deployment_module: Option<Module>,
     budget: Budget,

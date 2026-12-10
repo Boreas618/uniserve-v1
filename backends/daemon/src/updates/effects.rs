@@ -33,9 +33,9 @@ const PUBLISH_BOUND: Duration = Duration::from_secs(60);
 /// How long a node has to reply to a retention of weights, which may move them to host storage.
 const KEEP_BOUND: Duration = Duration::from_secs(600);
 
-/// How long the nodes have to reply to a stop: each replies once it reaped what it ended, within
-/// its own bound (`supervisor::STOP_BOUND`), and a member's reply crosses the network.
-const STOP_BOUND: Duration = Duration::from_secs(60);
+/// How long the nodes have to reply to a stop: derived from `supervisor::STOP_BOUND` (`2x`) so a
+/// member daemon's reply has full headroom across the network after reaping.
+const STOP_BOUND: Duration = Duration::from_secs(crate::supervision::STOP_BOUND.as_secs() * 2);
 
 /// An effect whose request was sent to a node, awaiting the reply.
 pub(super) struct Awaiting {

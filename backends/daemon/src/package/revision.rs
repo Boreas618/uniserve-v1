@@ -64,20 +64,20 @@ const CURRENT: &str = "current";
 /// The directory of the revisions.
 const REVISIONS: &str = "revisions";
 
-/// Durable role marker written by a leader before sending handover state to its target
+/// Durable role marker written by a leader before sending switchover state to its target
 /// (`Leadership.tla`: `roles[Old] = "handing"`).
-const HANDING: &str = "handing.toml";
+const SWITCHING: &str = "switching.toml";
 
-/// Durable handover outcome written by a target node when taking or refusing a handover
+/// Durable switchover outcome written by a target node when taking or refusing a switchover
 /// (`Leadership.tla`: `answer`).
-const HANDOVER: &str = "handover.toml";
+const SWITCHOVER: &str = "switchover.toml";
 
-/// Durable record of an in-progress planned leader handover written synced before sending state.
+/// Durable record of an in-progress planned leader switchover written synced before sending state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Handing {
-    /// Target host identity (`hosts[0]` of the handing revision).
+pub struct Switching {
+    /// Target host identity (`hosts[0]` of the switching revision).
     pub target: String,
-    /// Target IP address so a restarted handing node can query the target.
+    /// Target IP address so a restarted switching node can query the target.
     pub target_address: String,
     /// Converging revision number handed to the target.
     pub revision: u64,
@@ -94,7 +94,7 @@ pub enum SwitchoverOutcome {
     Refused { reason: String },
 }
 
-/// Durable answer recorded in `handover.toml` on the switchover target node.
+/// Durable answer recorded in `switchover.toml` on the switchover target node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchoverAnswer {
     pub revision: u64,
@@ -102,7 +102,7 @@ pub struct SwitchoverAnswer {
     pub outcome: SwitchoverOutcome,
 }
 
-/// One stored revision serialized for cross-host leader handover.
+/// One stored revision serialized for cross-host leader switchover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedRevision {
     pub number: u64,
@@ -112,7 +112,7 @@ pub struct ExportedRevision {
     pub source: BTreeMap<PathBuf, Vec<u8>>,
 }
 
-/// Snapshot of a leader's persistent revisions directory for cross-host leader handover.
+/// Snapshot of a leader's persistent revisions directory for cross-host leader switchover.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedRevisions {
     pub current: Option<u64>,
@@ -730,9 +730,9 @@ impl Revisions {
         write_synced(&self.path(record.revision).join(RECORD), text.as_bytes())
     }
 
-    /// Reads the durable `handing` marker if this node froze to hand leadership to another host.
-    pub fn handing(&self) -> anyhow::Result<Option<Handing>> {
-        let path = self.root.join(HANDING);
+    /// Reads the durable `switching` marker if this node froze to switch leadership to another host.
+    pub fn switching(&self) -> anyhow::Result<Option<Switching>> {
+        let path = self.root.join(SWITCHING);
         match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text)
                 .map(Some)
@@ -742,15 +742,15 @@ impl Revisions {
         }
     }
 
-    /// Persists the `handing` marker synced before sending handover state (`Leadership.tla::Freeze`).
-    pub fn write_handing(&self, handing: &Handing) -> anyhow::Result<()> {
-        let text = toml::to_string_pretty(handing).context("printing the handing record")?;
-        write_synced(&self.root.join(HANDING), text.as_bytes())
+    /// Persists the `switching` marker synced before sending switchover state (`Leadership.tla::Freeze`).
+    pub fn write_switching(&self, switching: &Switching) -> anyhow::Result<()> {
+        let text = toml::to_string_pretty(switching).context("printing the switching record")?;
+        write_synced(&self.root.join(SWITCHING), text.as_bytes())
     }
 
-    /// Removes the `handing` marker synced once the target refused or restarted without taking.
-    pub fn clear_handing(&self) -> anyhow::Result<()> {
-        let path = self.root.join(HANDING);
+    /// Removes the `switching` marker synced once the target refused or restarted without taking.
+    pub fn clear_switching(&self) -> anyhow::Result<()> {
+        let path = self.root.join(SWITCHING);
         match std::fs::remove_file(&path) {
             Ok(()) => sync_directory(&self.root),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -760,7 +760,7 @@ impl Revisions {
 
     /// Reads this node's last recorded switchover answer, if any (`Leadership.tla::answer`).
     pub fn switchover_answer(&self) -> anyhow::Result<Option<SwitchoverAnswer>> {
-        let path = self.root.join(HANDOVER);
+        let path = self.root.join(SWITCHOVER);
         match std::fs::read_to_string(&path) {
             Ok(text) => toml::from_str(&text)
                 .map(Some)
@@ -773,7 +773,7 @@ impl Revisions {
     /// Persists this node's switchover answer synced (`Take` or `Refuse`).
     pub fn write_switchover_answer(&self, answer: &SwitchoverAnswer) -> anyhow::Result<()> {
         let text = toml::to_string_pretty(answer).context("printing the switchover answer")?;
-        write_synced(&self.root.join(HANDOVER), text.as_bytes())
+        write_synced(&self.root.join(SWITCHOVER), text.as_bytes())
     }
 
     /// Exports every stored revision and the current revision number for transfer to a new leader.
@@ -828,8 +828,8 @@ impl Revisions {
         sync_directory(&revisions_dir)
     }
 
-    /// Single decisive commit of a planned leader handover on the target node (`Leadership.tla::Take`):
-    /// marks `number` converged, records `handover.toml` as `Taken`, and atomically swaps `current`
+    /// Single decisive commit of a planned leader switchover on the target node (`Leadership.tla::Take`):
+    /// marks `number` converged, records `switchover.toml` as `Taken`, and atomically swaps `current`
     /// to point at `revisions/<number>`.
     pub fn take_converged(&self, number: u64, seconds: f64) -> anyhow::Result<Record> {
         let record = self.record_converged(number, seconds, false)?;
@@ -1405,10 +1405,10 @@ mod tests {
         assert_eq!(revisions.current().unwrap(), Some(6));
     }
 
-    /// Handing/answer persistence, export + stage_import + decisive take_converged, and remove_all
+    /// Switching/answer persistence, export + stage_import + decisive take_converged, and remove_all
     /// satisfy the Leadership.tla state transitions on disk.
     #[test]
-    fn handover_export_take_and_cleanup_round_trip() {
+    fn switchover_export_take_and_cleanup_round_trip() {
         let old_dir = tempfile::tempdir().unwrap();
         let new_dir = tempfile::tempdir().unwrap();
         let old = Revisions::open(old_dir.path().join("dep")).unwrap();
@@ -1440,14 +1440,14 @@ mod tests {
             )
             .unwrap();
 
-        let handing = Handing {
+        let switching = Switching {
             target: "b".to_owned(),
             target_address: "10.0.0.2".to_owned(),
             revision: r2,
             join_port: 29500,
         };
-        old.write_handing(&handing).unwrap();
-        assert_eq!(old.handing().unwrap().as_ref(), Some(&handing));
+        old.write_switching(&switching).unwrap();
+        assert_eq!(old.switching().unwrap().as_ref(), Some(&switching));
 
         let exported = old.export().unwrap();
         assert_eq!(exported.current, Some(r1));

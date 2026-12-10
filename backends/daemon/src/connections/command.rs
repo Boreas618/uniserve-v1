@@ -14,19 +14,19 @@
 //! its environment names of the sysroot from the process the socket's peer credentials name
 //! ([`stated_sysroot`]), which every command states whatever its version.
 
-use std::os::fd::{AsFd as _, OwnedFd};
-use std::path::PathBuf;
+use std::os::fd::{AsFd as _, IntoRawFd as _, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::node::serve::Node;
 use crate::package::revision::Record;
 
 /// The service name of the socket in the deployment's runtime directory: `daemon.sock`.
@@ -74,36 +74,6 @@ pub enum Report {
     },
 }
 
-/// What the command listener asks of the node serving the deployment.
-pub(crate) trait CommandService: Send + Sync + 'static {
-    /// Submits the package at `address` from executable `image`, whose command's environment
-    /// states `sysroot` (`None` when it could not be read), held on trial until `held` is
-    /// cancelled, carrying `connection` across an exec if one occurs.
-    fn submit(
-        &self,
-        address: String,
-        image: PathBuf,
-        sysroot: Option<builder::sysroot::Named>,
-        held: CancellationToken,
-        connection: Option<OwnedFd>,
-    ) -> BoxFuture<'_, Result<Record, String>>;
-
-    /// Watches update phase transitions while the deployment serves.
-    fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, proto::admin::Phase)>>>;
-
-    /// Formats one summary line of probe metrics over the last `span` of completed buckets.
-    fn probe_line(&self, span: Duration) -> Option<String>;
-
-    /// Formats before/after probe metric comparisons around `switched` (UNIX ns) over `span`.
-    fn probe_comparison(&self, switched: i64, span: Duration) -> Vec<String>;
-
-    /// Formats time-series lines for `names` over `last` sampled every `every`.
-    fn series(&self, names: &[String], last: Duration, every: Duration) -> Vec<String>;
-
-    /// Called once a command's final `Report::Ended` has been written and flushed to its socket.
-    fn on_ended(&self) {}
-}
-
 /// The socket of the daemon that serves `deployment` on this node.
 ///
 /// # Errors
@@ -116,6 +86,360 @@ pub fn socket(deployment: &str) -> anyhow::Result<PathBuf> {
         .deployment(deployment)
         .with_context(|| format!("the runtime directory of {deployment}"))?;
     Ok(directory.socket(SERVICE))
+}
+
+/// Exclusive `flock(2)` guard on `<runtime>/<deployment>/start.lock` serializing concurrent
+/// `hlse serve` startup and connect-or-start probes for one deployment.
+///
+/// Dropping the guard releases the lock; if the holding process exits before binding
+/// `daemon.sock`, the kernel releases it automatically.
+#[derive(Debug)]
+pub struct StartLock(std::fs::File);
+
+impl StartLock {
+    /// Acquires the exclusive startup lock for `deployment`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the deployment runtime directory cannot be created or the lock file cannot be
+    /// opened or locked.
+    pub fn acquire(deployment: &str) -> anyhow::Result<Self> {
+        let socket_path = socket(deployment)?;
+        let dir = socket_path.parent().with_context(|| {
+            format!(
+                "command socket {} has no parent directory",
+                socket_path.display()
+            )
+        })?;
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("creating deployment runtime directory {}", dir.display()))?;
+        let lock_path = dir.join("start.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("opening startup lock {}", lock_path.display()))?;
+        file.lock()
+            .with_context(|| format!("locking {}", lock_path.display()))?;
+        Ok(Self(file))
+    }
+
+    /// Consumes the lock and returns its raw descriptor for handoff to a child process via
+    /// `service::shell::run`.
+    pub fn into_raw_fd(self) -> RawFd {
+        self.0.into_raw_fd()
+    }
+
+    /// Adopts an inherited startup lock descriptor received from the parent shell.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `fd` is not a valid open descriptor.
+    pub fn inherit(fd: RawFd) -> anyhow::Result<Self> {
+        let owned =
+            service::take_inherited_fd(fd).context("taking the daemon startup lock descriptor")?;
+        Ok(Self(std::fs::File::from(owned)))
+    }
+}
+
+/// Upper bound on a single `/admin/query` JSON response body (64 MiB).
+const MAX_ADMIN_QUERY_BYTES: usize = 64 << 20;
+
+/// Issues a read-only SQL statement against `/admin/query` on the leader's Unix `admin.sock`,
+/// bounding every I/O operation (using [`crate::config::AdminConfig`]'s `node_lease` per attempt,
+/// capped by any remaining `wait` budget) and retrying HTTP `503` responses according to the
+/// server's RFC 9110 `Retry-After` header until `wait` elapses.
+///
+/// When `wait` is zero, performs a single bounded request without retrying HTTP `503`.
+///
+/// # Errors
+///
+/// Returns a human-readable message if connecting, reading, decoding JSON, or waiting past
+/// `wait` fails, or if an HTTP `503` response omits a valid `Retry-After` delay.
+pub fn query_admin(
+    admin: &Path,
+    statement: &str,
+    wait: Duration,
+) -> Result<Vec<serde_json::Value>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("starting admin query runtime: {error}"))?;
+    let cancel = CancellationToken::new();
+    runtime.block_on(query_admin_async(admin, statement, wait, &cancel))
+}
+
+/// Async cancellable variant of [`query_admin`]: uses native async Unix-socket I/O and
+/// `tokio::time::sleep` selected against `cancel` for RFC 9110 `Retry-After` waits.
+///
+/// # Errors
+///
+/// As [`query_admin`], plus early cancellation if `cancel` is triggered.
+pub async fn query_admin_async(
+    admin: &Path,
+    statement: &str,
+    wait: Duration,
+    cancel: &CancellationToken,
+) -> Result<Vec<serde_json::Value>, String> {
+    query_admin_with_attempt_timeout(
+        admin,
+        statement,
+        wait,
+        crate::config::AdminConfig::default().node_lease,
+        cancel,
+    )
+    .await
+}
+
+async fn query_admin_with_attempt_timeout(
+    admin: &Path,
+    statement: &str,
+    wait: Duration,
+    attempt_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Vec<serde_json::Value>, String> {
+    let deadline = (!wait.is_zero()).then(|| Instant::now() + wait);
+    let target = format!("/admin/query?q={}", percent_encode(statement));
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err("/admin/query cancelled".to_owned());
+        }
+        let io_timeout = match deadline {
+            Some(limit) => {
+                let remaining = limit.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(format!(
+                        "/admin/query timed out after {:.3} s",
+                        wait.as_secs_f64()
+                    ));
+                }
+                remaining.min(attempt_timeout)
+            }
+            // `--wait 0` disables retries (single attempt), never socket I/O timeouts.
+            None => attempt_timeout,
+        };
+        let response = unix_http_get_async(admin, &target, io_timeout, cancel).await?;
+        if response.status == 200 {
+            let value: serde_json::Value = serde_json::from_slice(&response.body)
+                .map_err(|error| format!("decoding /admin/query JSON: {error}"))?;
+            return value
+                .as_array()
+                .cloned()
+                .ok_or_else(|| "expected JSON array from /admin/query".to_owned());
+        }
+
+        if response.status == 503
+            && let Some(limit) = deadline
+            && let Some(retry_secs) = response
+                .retry_after
+                .as_deref()
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .filter(|secs| secs.is_finite() && *secs >= 0.0)
+        {
+            let remaining = limit.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "/admin/query timed out after {:.3} s",
+                    wait.as_secs_f64()
+                ));
+            }
+            let delay = Duration::from_secs_f64(retry_secs).min(remaining);
+            if !delay.is_zero() {
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        return Err("/admin/query cancelled".to_owned());
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+            if Instant::now() < limit {
+                continue;
+            }
+        }
+
+        let text = String::from_utf8_lossy(&response.body);
+        return Err(format!("/admin/query answered {}: {text}", response.status));
+    }
+}
+
+struct AdminHttpResponse {
+    status: u16,
+    retry_after: Option<String>,
+    body: Vec<u8>,
+}
+
+async fn unix_http_get_async(
+    admin: &Path,
+    target: &str,
+    io_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<AdminHttpResponse, String> {
+    let io_future = async {
+        let mut stream = UnixStream::connect(admin)
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+
+        let request = format!("GET {target} HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| format!("malformed HTTP status line: {:?}", status_line.trim()))?;
+
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        let mut retry_after = None;
+        loop {
+            let mut header = String::new();
+            let read = reader
+                .read_line(&mut header)
+                .await
+                .map_err(|error| format!("{}: {error}", admin.display()))?;
+            if read == 0 {
+                break;
+            }
+            let trimmed = header.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse::<usize>().ok();
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                } else if name.eq_ignore_ascii_case("retry-after") {
+                    retry_after = Some(value.to_owned());
+                }
+            }
+        }
+
+        let body = if chunked {
+            read_chunked_body_async(&mut reader, admin).await?
+        } else if let Some(len) = content_length {
+            if len > MAX_ADMIN_QUERY_BYTES {
+                return Err(format!(
+                    "/admin/query response of {len} bytes exceeds {MAX_ADMIN_QUERY_BYTES}-byte limit"
+                ));
+            }
+            let mut body = vec![0_u8; len];
+            reader
+                .read_exact(&mut body)
+                .await
+                .map_err(|error| format!("{}: {error}", admin.display()))?;
+            body
+        } else {
+            let mut body = Vec::new();
+            reader
+                .take((MAX_ADMIN_QUERY_BYTES + 1) as u64)
+                .read_to_end(&mut body)
+                .await
+                .map_err(|error| format!("{}: {error}", admin.display()))?;
+            if body.len() > MAX_ADMIN_QUERY_BYTES {
+                return Err(format!(
+                    "/admin/query response exceeds {MAX_ADMIN_QUERY_BYTES}-byte limit"
+                ));
+            }
+            body
+        };
+
+        Ok(AdminHttpResponse {
+            status,
+            retry_after,
+            body,
+        })
+    };
+
+    tokio::select! {
+        () = cancel.cancelled() => Err("/admin/query cancelled".to_owned()),
+        outcome = tokio::time::timeout(io_timeout, io_future) => {
+            outcome.map_err(|_| {
+                format!(
+                    "{}: /admin/query I/O timed out after {:.3} s",
+                    admin.display(),
+                    io_timeout.as_secs_f64()
+                )
+            })?
+        }
+    }
+}
+
+async fn read_chunked_body_async(
+    reader: &mut BufReader<UnixStream>,
+    admin: &Path,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let read = reader
+            .read_line(&mut size_line)
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+        if read == 0 {
+            return Err("unexpected EOF while reading chunked HTTP body".to_owned());
+        }
+        let size_hex = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|error| format!("invalid chunk size '{size_hex}': {error}"))?;
+        if chunk_len == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_len) > MAX_ADMIN_QUERY_BYTES {
+            return Err(format!(
+                "/admin/query chunked response exceeds {MAX_ADMIN_QUERY_BYTES}-byte limit"
+            ));
+        }
+        let start = out.len();
+        out.resize(start + chunk_len, 0);
+        reader
+            .read_exact(&mut out[start..])
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+        let mut crlf = [0_u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+    }
+    Ok(out)
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 /// The bound socket, served by [`serve`] or [`serve_member`].
@@ -168,13 +492,9 @@ impl Listener {
     }
 }
 
-/// Serves the leader's socket until `shutdown`: each connection submits a package to `service` or
+/// Serves the leader's socket until `shutdown`: each connection submits a package to `node` or
 /// reads time series.
-pub(crate) fn serve(
-    listener: Listener,
-    service: Arc<dyn CommandService>,
-    shutdown: &CancellationToken,
-) {
+pub(crate) fn serve(listener: Listener, node: Arc<Node>, shutdown: &CancellationToken) {
     info!(socket = %listener.path.display(), "accepting the deployment's next packages");
     let stopped = shutdown.clone();
     tokio::spawn(async move {
@@ -185,7 +505,7 @@ pub(crate) fn serve(
             };
             match stream {
                 Ok(stream) => {
-                    tokio::spawn(respond(stream, Arc::clone(&service)));
+                    tokio::spawn(respond(stream, Arc::clone(&node)));
                 }
                 Err(error) => {
                     warn!(%error, "accepting on the command's socket failed");
@@ -276,7 +596,7 @@ pub(crate) fn peer_sysroot(descriptor: &OwnedFd) -> Option<builder::sysroot::Nam
         .ok()
 }
 
-async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
+async fn respond(stream: UnixStream, node: Arc<Node>) {
     // What the command's environment names of the sysroot, read while the command waits on the
     // connection for its reports. A command whose process cannot be read is applied in this
     // daemon's sysroot.
@@ -318,7 +638,7 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
             };
             match (seconds(last_s), seconds(every_s)) {
                 (Some(last), Some(every)) => Report::Series {
-                    lines: service.series(&names, last, every),
+                    lines: node.series(&names, last, every),
                 },
                 _ => Report::Ended {
                     record: None,
@@ -337,9 +657,9 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
                 let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest).await;
                 watched.cancel();
             });
-            let submitted = service.submit(address, image, sysroot, held.clone(), connection);
+            let submitted = node.submit_package(address, image, sysroot, held.clone(), connection);
             tokio::pin!(submitted);
-            let mut phases = service.phases();
+            let mut phases = node.phases();
             let mut last = None;
             let mut switched: Option<(std::time::Instant, i64)> = None;
             let mut second = tokio::time::interval(Duration::from_secs(1));
@@ -354,7 +674,7 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
                     ended = &mut submitted => break ended,
                     _ = second.tick() => {
                         if switched.is_some()
-                            && let Some(line) = service.probe_line(Duration::from_secs(1))
+                            && let Some(line) = node.probe_line_completed(Duration::from_secs(1))
                         {
                             let _ = write(&mut writer, &Report::Metrics { line }).await;
                         }
@@ -383,7 +703,7 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
             };
             watcher.abort();
             if let Some((at, nanos)) = switched {
-                let lines = service.probe_comparison(nanos, at.elapsed() * 2);
+                let lines = node.probe_comparison(nanos, at.elapsed() * 2);
                 if !lines.is_empty() {
                     let _ = write(&mut writer, &Report::Comparison { lines }).await;
                 }
@@ -401,7 +721,7 @@ async fn respond(stream: UnixStream, service: Arc<dyn CommandService>) {
         }
     };
     let _ = write(&mut writer, &ended).await;
-    service.on_ended();
+    node.on_ended();
 }
 
 fn phase_name(phase: proto::admin::Phase) -> String {
@@ -529,5 +849,161 @@ mod tests {
         );
         assert_eq!(stated(None), builder::sysroot::Named::Unset);
         assert_eq!(stated(Some("")), builder::sysroot::Named::Unset);
+    }
+
+    #[test]
+    fn query_admin_retries_503_and_decodes_chunked_json_over_unix_socket() {
+        use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let server_calls = Arc::clone(&calls);
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(3) {
+                let mut reader = StdBufReader::new(stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0
+                        || header == "\r\n"
+                        || header == "\n"
+                    {
+                        break;
+                    }
+                }
+                let idx = server_calls.fetch_add(1, Ordering::Relaxed);
+                let mut stream = reader.into_inner();
+                let response = if idx == 0 {
+                    // RFC 9110 `Retry-After: 0` is valid and must retry immediately.
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_owned()
+                } else if idx == 1 {
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0.01\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_owned()
+                } else {
+                    let body = r#"[{"replica":"0","value":3}]"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:X}\r\n{body}\r\n0\r\n\r\n",
+                        body.len()
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let rows = query_admin(&sock, "SELECT 1", Duration::from_secs(5)).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["replica"], "0");
+        assert_eq!(rows[0]["value"], 3);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn query_admin_bounds_io_timeout_by_wait_and_rejects_503_without_retry_after() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        // 1. Server sends 503 without Retry-After: caller fails immediately without inventing a
+        //    hardcoded retry delay.
+        // 2. Server stalls on second connection: bounded by `wait`.
+        // 3. Server stalls on third connection with `wait == Duration::ZERO`: still bounded by
+        //    per-attempt timeout (never infinite).
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let server = std::thread::spawn(move || {
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 256];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+            );
+            let _ = s1.flush();
+
+            let (_s2, _) = listener.accept().unwrap();
+            let (_s3, _) = listener.accept().unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let err = query_admin(&sock, "SELECT 1", Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("503"), "{err}");
+
+        let started = Instant::now();
+        let err = query_admin(&sock, "SELECT 1", Duration::from_millis(80)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "socket read must be bounded by `wait`, elapsed {elapsed:?}, err={err}"
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let err = runtime
+            .block_on(query_admin_with_attempt_timeout(
+                &sock,
+                "SELECT 1",
+                Duration::ZERO,
+                Duration::from_millis(80),
+                &cancel,
+            ))
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2) && err.contains("timed out"),
+            "wait == 0 must keep finite per-attempt I/O timeout, err={err}"
+        );
+        let _ = done_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_admin_async_cancels_during_retry_after_wait() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (replied_tx, replied_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 256];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                )
+                .await;
+            let _ = stream.flush().await;
+            let _ = replied_tx.send(());
+        });
+
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            let _ = replied_rx.await;
+            cancel_bg.cancel();
+        });
+
+        let started = Instant::now();
+        let err = query_admin_async(&sock, "SELECT 1", Duration::from_secs(60), &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel must abort Retry-After immediately, elapsed {:?}",
+            started.elapsed()
+        );
+        server.await.unwrap();
     }
 }

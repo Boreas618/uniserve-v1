@@ -334,7 +334,10 @@ pub(crate) enum Ended {
     /// A member daemon received a planned leader switchover payload without stopping its processes.
     Switchover(Box<IncomingSwitchover>),
     /// A member daemon received an in-place exec request from the leader.
-    MemberExec(Box<IncomingMemberExec>),
+    MemberExec {
+        request: MemberExec,
+        state: Box<MemberState>,
+    },
     /// A member daemon received notice that its previous exec committed and may drop its backup.
     MemberExecCommit(Box<MemberState>),
     /// A member daemon received a rollback request from the leader to return to its previous image.

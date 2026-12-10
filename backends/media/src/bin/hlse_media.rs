@@ -9,9 +9,10 @@
 use std::os::fd::{AsFd as _, RawFd};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser as _;
-use media::limits::CALL_CPU;
+use media::limits::ChildLimits;
 use media::service::Service;
 use service::{Connection, exit_reason, follow_lifeline, logging, take_inherited_fd};
 use tracing::level_filters::LevelFilter;
@@ -28,6 +29,18 @@ struct Args {
     /// Log level forwarded by the supervisor (`--log-level`).
     #[arg(long, value_name = "LEVEL")]
     log_level: Option<LevelFilter>,
+    /// Per-call CPU time limit in seconds forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "SECONDS")]
+    cpu_limit_secs: Option<u64>,
+    /// Per-call wall-clock deadline in milliseconds forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "MILLISECONDS")]
+    call_deadline_ms: Option<u64>,
+    /// Maximum single output buffer size in bytes forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "BYTES")]
+    output_bytes: Option<usize>,
+    /// FFmpeg encoder/decoder thread concurrency forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "THREADS")]
+    decoder_threads: Option<usize>,
 }
 
 fn main() -> ExitCode {
@@ -76,9 +89,24 @@ fn run() -> Result<(), String> {
     let connection = Connection::new(UnixStream::from(channel))
         .map_err(|error| format!("initializing media socket connection: {error}"))?;
 
-    // This process is the service's: each request runs within its own CPU-time limit.
+    // Apply supervisor-forwarded resource bounds (falling back to host-derived defaults).
+    let mut limits = ChildLimits::for_host();
+    if let Some(output_bytes) = args.output_bytes {
+        limits.output_bytes = output_bytes;
+    }
+    if let Some(call_deadline_ms) = args.call_deadline_ms {
+        limits.call_deadline = Duration::from_millis(call_deadline_ms);
+    }
+    if let Some(decoder_threads) = args.decoder_threads {
+        limits.decoder_threads = decoder_threads;
+    }
+    let cpu_limit = args
+        .cpu_limit_secs
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| limits.cpu_limit());
     Service::new()
-        .cpu_per_call(CALL_CPU)
+        .with_limits(limits)
+        .cpu_per_call(cpu_limit)
         .serve(connection, Some(stop_fd.as_fd()))
         .map_err(|error| format!("serving media requests: {error}"))
 }

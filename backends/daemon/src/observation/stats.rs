@@ -138,6 +138,8 @@ impl Limits {
 pub(crate) struct Bucket {
     pub(crate) start: i64,
     pub(crate) value: Value,
+    /// Monotonic table write generation when this bucket was last written or folded.
+    pub(crate) generation: u64,
 }
 
 /// The buckets of one series.
@@ -146,32 +148,38 @@ struct Data {
     fine: VecDeque<Bucket>,
     coarse: VecDeque<Bucket>,
 
-    /// The fold of every coarse bucket past its retention, starting at the
-    /// first of them.
-    retired: Option<Bucket>,
+    /// The fold of every coarse bucket past its retention: `(bucket, end_ns)`, starting at the
+    /// first retired bucket's start and ending at the latest retired bucket's end.
+    retired: Option<(Bucket, i64)>,
 
     /// Running fold of every write still held by this series (counters summed,
     /// gauges holding their latest reading, histograms merged), kept in O(1)
-    /// so `/metrics` scrapes never scan historical fine buckets. `None` once the
-    /// series was marked stale ([`Table::mark_stale`]) until its next write, which
-    /// starts the fold again: a stale series has no current value, and its buckets
-    /// keep its history.
+    /// so `forget(revision)` can reconcile live projections without rescanning fine buckets.
     total: Option<Bucket>,
 }
 
 impl Data {
-    fn record(&mut self, now: i64, value: &Value, instrument: Instrument, limits: &Limits) {
+    fn record(
+        &mut self,
+        now: i64,
+        value: &Value,
+        instrument: Instrument,
+        limits: &Limits,
+        generation: u64,
+    ) {
         insert(
             &mut self.fine,
             floor(now, limits.fine_width),
             value,
             instrument,
+            generation,
         );
         insert(
             &mut self.coarse,
             floor(now, limits.coarse_width),
             value,
             instrument,
+            generation,
         );
         match &mut self.total {
             Some(total) => {
@@ -179,16 +187,19 @@ impl Data {
                     if now >= total.start {
                         total.start = now;
                         total.value = value.clone();
+                        total.generation = generation;
                     }
                 } else {
                     total.start = total.start.max(now);
                     total.value.fold(value, instrument);
+                    total.generation = generation;
                 }
             }
             None => {
                 self.total = Some(Bucket {
                     start: now,
                     value: value.clone(),
+                    generation,
                 });
             }
         }
@@ -206,9 +217,14 @@ impl Data {
 
         let cutoff = now.saturating_sub(limits.coarse_keep);
         while let Some(bucket) = self.coarse.pop_front_if(|bucket| bucket.start < cutoff) {
+            let bucket_end = bucket.start.saturating_add(limits.coarse_width);
             match &mut self.retired {
-                Some(retired) => retired.value.fold(&bucket.value, instrument),
-                None => self.retired = Some(bucket),
+                Some((retired, end_ns)) => {
+                    retired.value.fold(&bucket.value, instrument);
+                    retired.generation = retired.generation.max(bucket.generation);
+                    *end_ns = (*end_ns).max(bucket_end);
+                }
+                None => self.retired = Some((bucket, bucket_end)),
             }
         }
     }
@@ -272,21 +288,26 @@ impl Data {
         }
     }
 
-    /// The series' rows in time order, without overlap.
-    fn rows(&self, now: i64, limits: &Limits) -> impl Iterator<Item = &Bucket> {
+    /// The series' rows in time order, without overlap, paired with each bucket's exact `end_ns`.
+    fn rows(&self, now: i64, limits: &Limits) -> impl Iterator<Item = (&Bucket, i64)> {
         let boundary = limits.boundary(now);
+        let coarse_width = limits.coarse_width;
+        let fine_width = limits.fine_width;
 
         self.retired
             .iter()
+            .map(|(bucket, end_ns)| (bucket, *end_ns))
             .chain(
                 self.coarse
                     .iter()
-                    .take_while(move |bucket| bucket.start < boundary),
+                    .take_while(move |bucket| bucket.start < boundary)
+                    .map(move |bucket| (bucket, bucket.start.saturating_add(coarse_width))),
             )
             .chain(
                 self.fine
                     .iter()
-                    .skip_while(move |bucket| bucket.start < boundary),
+                    .skip_while(move |bucket| bucket.start < boundary)
+                    .map(move |bucket| (bucket, bucket.start.saturating_add(fine_width))),
             )
     }
 }
@@ -294,20 +315,31 @@ impl Data {
 /// Folds `value` into the bucket starting at `start`, kept in time order. A
 /// write normally lands in the newest bucket; an earlier time (the wall
 /// clock stepped back) finds its bucket by search.
-fn insert(buckets: &mut VecDeque<Bucket>, start: i64, value: &Value, instrument: Instrument) {
+fn insert(
+    buckets: &mut VecDeque<Bucket>,
+    start: i64,
+    value: &Value,
+    instrument: Instrument,
+    generation: u64,
+) {
     if let Some(last) = buckets.back_mut() {
         if last.start == start {
             last.value.fold(value, instrument);
+            last.generation = generation;
             return;
         }
         if last.start > start {
             match buckets.binary_search_by_key(&start, |bucket| bucket.start) {
-                Ok(at) => buckets[at].value.fold(value, instrument),
+                Ok(at) => {
+                    buckets[at].value.fold(value, instrument);
+                    buckets[at].generation = generation;
+                }
                 Err(at) => buckets.insert(
                     at,
                     Bucket {
                         start,
                         value: value.clone(),
+                        generation,
                     },
                 ),
             }
@@ -318,6 +350,7 @@ fn insert(buckets: &mut VecDeque<Bucket>, start: i64, value: &Value, instrument:
     buckets.push_back(Bucket {
         start,
         value: value.clone(),
+        generation,
     });
 }
 
@@ -365,6 +398,8 @@ pub(crate) struct Table {
     /// Highest revision currently present in `metrics`, maintained in O(1) on write so
     /// Prometheus scrapes never scan high-cardinality series just to find it.
     latest_revision: u64,
+    /// Monotonic write counter stamped onto modified fine buckets for incremental series pushes.
+    generation: u64,
 }
 
 impl Table {
@@ -373,7 +408,13 @@ impl Table {
             limits,
             metrics: HashMap::new(),
             latest_revision: 0,
+            generation: 0,
         }
+    }
+
+    /// Current monotonic write generation of this table.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Folds `value` into the series' buckets of time `now`.
@@ -404,12 +445,14 @@ impl Table {
             });
         }
 
+        self.generation = self.generation.saturating_add(1);
+        let generation = self.generation;
         let revisions = match metric.series.get_mut(labels) {
             Some(revisions) => revisions,
             None => metric.series.entry(labels.clone()).or_default(),
         };
         let data = revisions.entry(revision).or_default();
-        data.record(now, value, instrument, &self.limits);
+        data.record(now, value, instrument, &self.limits, generation);
         data.prune(now, instrument, &self.limits);
         if revision > self.latest_revision {
             self.latest_revision = revision;
@@ -448,6 +491,22 @@ impl Table {
                         data.prune(now, instrument, limits);
                     }
                 }
+            }
+        }
+    }
+
+    /// Clears the current live value of every series of `name` whose labels satisfy `matches`
+    /// while preserving historical buckets; the next write immediately sets a fresh current value.
+    pub(crate) fn expire(&mut self, name: &str, matches: impl Fn(&Labels) -> bool) {
+        let Some(metric) = self.metrics.get_mut(name) else {
+            return;
+        };
+        for (labels, revisions) in &mut metric.series {
+            if !matches(labels) {
+                continue;
+            }
+            for data in revisions.values_mut() {
+                data.total = None;
             }
         }
     }
@@ -563,12 +622,13 @@ impl Table {
     }
 
     /// Ages the series of `name`, `labels` and `revision` to time `now` and visits its rows in
-    /// time order, each with the metric's instrument; visits nothing once the series is gone.
+    /// time order, each with the metric's instrument and exact bucket `end_ns`; visits nothing
+    /// once the series is gone.
     pub(crate) fn read_series(
         &mut self,
         (name, labels, revision): (&str, &Labels, u64),
         now: i64,
-        mut visit: impl FnMut(Instrument, &Bucket),
+        mut visit: impl FnMut(Instrument, &Bucket, i64),
     ) {
         let limits = &self.limits;
         let Some(metric) = self.metrics.get_mut(name) else {
@@ -583,9 +643,110 @@ impl Table {
             return;
         };
         data.prune(now, instrument, limits);
-        for bucket in data.rows(now, limits) {
-            visit(instrument, bucket);
+        for (bucket, end_ns) in data.rows(now, limits) {
+            visit(instrument, bucket, end_ns);
         }
+    }
+
+    /// Collects aggregated fine buckets modified strictly after `since_generation` within
+    /// `[now - span_ns, now]` for incremental engine series hand-over, combining all label sets
+    /// and revisions per bucket start identically to [`super::view::Series::window`].
+    pub(crate) fn dirty_recent(
+        &mut self,
+        now: i64,
+        span_ns: i64,
+        since_generation: u64,
+    ) -> Vec<proto::request::wire::SeriesMetric> {
+        use proto::request::wire;
+        use std::collections::BTreeSet;
+
+        let start = now.saturating_sub(span_ns);
+        let mut names: Vec<String> = self.metrics.keys().cloned().collect();
+        names.sort_unstable();
+
+        let mut out = Vec::new();
+        for name in names {
+            let Some(metric) = self.metrics.get_mut(&name) else {
+                continue;
+            };
+            let instrument = metric.instrument;
+            let mut dirty_starts: BTreeSet<i64> = BTreeSet::new();
+            for revisions in metric.series.values_mut() {
+                for data in revisions.values_mut() {
+                    data.prune(now, instrument, &self.limits);
+                    for bucket in &data.fine {
+                        if bucket.start >= start && bucket.generation > since_generation {
+                            dirty_starts.insert(bucket.start);
+                        }
+                    }
+                }
+            }
+            if dirty_starts.is_empty() {
+                continue;
+            }
+
+            let mut combined: BTreeMap<i64, Value> = BTreeMap::new();
+            for revisions in metric.series.values() {
+                if instrument == Instrument::Gauge {
+                    // Collapse revisions per label set by latest revision at each dirty start,
+                    // then add across distinct label sets.
+                    let mut per_label: BTreeMap<i64, (u64, f64)> = BTreeMap::new();
+                    for (&revision, data) in revisions {
+                        for bucket in &data.fine {
+                            if !dirty_starts.contains(&bucket.start) {
+                                continue;
+                            }
+                            let val = bucket.value.number();
+                            per_label
+                                .entry(bucket.start)
+                                .and_modify(|(best_rev, best_val)| {
+                                    if revision >= *best_rev {
+                                        *best_rev = revision;
+                                        *best_val = val;
+                                    }
+                                })
+                                .or_insert((revision, val));
+                        }
+                    }
+                    for (bucket_start, (_, val)) in per_label {
+                        combined
+                            .entry(bucket_start)
+                            .and_modify(|acc| {
+                                *acc = Value::Number(acc.number() + val);
+                            })
+                            .or_insert(Value::Number(val));
+                    }
+                } else {
+                    for data in revisions.values() {
+                        for bucket in &data.fine {
+                            if !dirty_starts.contains(&bucket.start) {
+                                continue;
+                            }
+                            combined
+                                .entry(bucket.start)
+                                .and_modify(|acc| acc.fold(&bucket.value, instrument))
+                                .or_insert_with(|| bucket.value.clone());
+                        }
+                    }
+                }
+            }
+
+            let buckets: Vec<wire::SeriesBucket> = combined
+                .into_iter()
+                .map(|(start_ns, value)| wire::SeriesBucket {
+                    start_ns,
+                    value: Some((&value).into()),
+                })
+                .collect();
+            if !buckets.is_empty() {
+                out.push(wire::SeriesMetric {
+                    name,
+                    instrument: wire::Instrument::from(instrument).into(),
+                    buckets,
+                });
+            }
+        }
+        out
     }
 
     /// The highest revision currently present in the table (`0` when empty).
@@ -629,7 +790,7 @@ impl Table {
         let mut each = |metric: &'a Metric| {
             for (labels, revisions) in &metric.series {
                 for (&revision, data) in revisions {
-                    for bucket in data.rows(now, limits) {
+                    for (bucket, _) in data.rows(now, limits) {
                         visit(Row {
                             labels,
                             revision,

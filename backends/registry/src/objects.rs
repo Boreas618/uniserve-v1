@@ -417,7 +417,7 @@ pub fn module_extra_borrows(
 }
 
 /// Stack capacity for the common case of operator calls with at most 16 tensor handles.
-const INLINE_BORROWS: usize = 16;
+pub(crate) const INLINE_BORROWS: usize = 16;
 
 /// Fast interface-name equality that short-circuits on identical `&'static str` constants before
 /// falling back to byte comparison.
@@ -499,23 +499,6 @@ enum Service {
     Backend,
 }
 
-/// One handle-backed backend slot: the built-in [`MetricsBackend`] (kept unboxed so `set_clock`,
-/// `set_spans`, and `set_observation` update it directly without locking) or any custom
-/// [`HostObject`].
-enum BackendSlot {
-    Metrics(crate::stats::MetricsBackend),
-    Custom(Box<dyn HostObject>),
-}
-
-impl BackendSlot {
-    fn as_host_object_mut(&mut self) -> &mut dyn HostObject {
-        match self {
-            Self::Metrics(metrics) => metrics,
-            Self::Custom(backend) => &mut **backend,
-        }
-    }
-}
-
 /// One module instance's handle table, and the handles of the services the base lent it when it
 /// started.
 #[derive(Default)]
@@ -543,10 +526,12 @@ pub struct Objects {
     /// The services, each with the access every instance is lent it with, stored inline in a
     /// compact slice because an instance typically registers only 1–6.
     services: Vec<(&'static str, Access, Service)>,
-    /// Handle-backed host objects, stored in a compact slice so `dispatch_object` can
-    /// split-borrow `&mut self.backends` and the current table without removing and
-    /// reinserting.
-    backends: Vec<(&'static str, BackendSlot)>,
+    /// Built-in [`MetricsBackend`], kept directly on [`Objects`] for zero-indirection clock,
+    /// span, observation, and per-instance handle cache updates.
+    metrics: Option<crate::stats::MetricsBackend>,
+    /// Custom handle-backed host objects, stored in a compact slice so `dispatch_object` can
+    /// split-borrow `&mut self.backends` and the current table without removing and reinserting.
+    backends: Vec<(&'static str, Box<dyn HostObject>)>,
     tracer: Option<Box<dyn Tracer>>,
     sanitizer_compare: Option<Box<dyn sanitizer::CompareHook>>,
     probe: Option<Box<dyn FnMut(u32, bool) + Send>>,
@@ -561,7 +546,7 @@ impl Objects {
     pub(crate) fn with_metrics(metrics: crate::stats::MetricsBackend) -> Self {
         let mut objects = Self::empty();
         let interface = <dyn Metrics as Interface>::NAME;
-        objects.set_backend_slot(interface, BackendSlot::Metrics(metrics));
+        objects.metrics = Some(metrics);
         objects.set_service(interface, Access::Write, Service::Backend);
         objects
     }
@@ -574,6 +559,7 @@ impl Objects {
             free_instances: Vec::new(),
             current: 0,
             services: Vec::new(),
+            metrics: None,
             backends: Vec::new(),
             tracer: None,
             sanitizer_compare: None,
@@ -617,6 +603,9 @@ impl Objects {
             && let Some(table) = self.tables.get_mut(instance)
         {
             *table = CSpace::default();
+            if let Some(metrics) = &mut self.metrics {
+                metrics.clear_instance(instance);
+            }
             if !self.free_instances.contains(&instance) {
                 self.free_instances.push(instance);
             }
@@ -656,6 +645,9 @@ impl Objects {
     /// builds on ([`Self::new`]) with its own.
     fn set_service(&mut self, interface: &'static str, access: Access, service: Service) {
         if !matches!(service, Service::Backend) {
+            if interface_eq(<dyn Metrics as Interface>::NAME, interface) {
+                self.metrics = None;
+            }
             self.backends
                 .retain(|(name, _)| !interface_eq(name, interface));
         }
@@ -671,38 +663,33 @@ impl Objects {
         }
     }
 
-    /// Inserts or replaces the backend slot for `interface`.
-    fn set_backend_slot(&mut self, interface: &'static str, slot: BackendSlot) {
+    /// Inserts or replaces a custom backend for `interface`.
+    fn set_backend(&mut self, interface: &'static str, backend: Box<dyn HostObject>) {
+        if interface_eq(<dyn Metrics as Interface>::NAME, interface) {
+            self.metrics = None;
+        }
         if let Some((_, existing)) = self
             .backends
             .iter_mut()
             .find(|(name, _)| interface_eq(name, interface))
         {
-            *existing = slot;
+            *existing = backend;
         } else {
-            self.backends.push((interface, slot));
+            self.backends.push((interface, backend));
         }
-    }
-
-    /// Mutable access to the built-in [`MetricsBackend`], if present.
-    fn metrics_backend_mut(&mut self) -> Option<&mut crate::stats::MetricsBackend> {
-        self.backends.iter_mut().find_map(|(_, slot)| match slot {
-            BackendSlot::Metrics(metrics) => Some(metrics),
-            BackendSlot::Custom(_) => None,
-        })
     }
 
     /// Overrides the clock source on the built-in `Metrics` service (for example a scheduler step's
     /// frozen instant) while keeping series, sink, log, spans, and observations intact.
     pub fn set_clock(&mut self, clock: impl Fn() -> u64 + Send + 'static) {
-        if let Some(metrics) = self.metrics_backend_mut() {
+        if let Some(metrics) = &mut self.metrics {
             metrics.set_clock(Box::new(clock));
         }
     }
 
     /// Attaches a closing-span reader (`Metrics::span_field`) to the built-in `Metrics` service.
     pub(crate) fn set_spans(&mut self, spans: Box<dyn Metrics>) {
-        if let Some(metrics) = self.metrics_backend_mut() {
+        if let Some(metrics) = &mut self.metrics {
             metrics.set_spans(spans);
         }
     }
@@ -710,7 +697,7 @@ impl Objects {
     /// Attaches daemon observation tables (`stats_snapshot`, `fetch_stats`, `fetch_events`,
     /// `events_snapshot`) to the built-in `Metrics` service.
     pub fn set_observation(&mut self, observation: Box<dyn Metrics>) {
-        if let Some(metrics) = self.metrics_backend_mut() {
+        if let Some(metrics) = &mut self.metrics {
             metrics.set_observation(observation);
         }
     }
@@ -746,14 +733,14 @@ impl Objects {
     /// Registers a handle-backed [`HostObject`] for `backend.interface()`.
     pub fn register_backend<B: HostObject>(&mut self, backend: B) {
         let interface = backend.interface();
-        self.set_backend_slot(interface, BackendSlot::Custom(Box::new(backend)));
+        self.set_backend(interface, Box::new(backend));
     }
 
     /// Registers `backend` and its object as the service of its interface, which every module
     /// instance of the store opened from now on is lent with `access` until it ends.
     pub fn register_backend_service<B: HostObject>(&mut self, backend: B, access: Access) {
         let interface = backend.interface();
-        self.set_backend_slot(interface, BackendSlot::Custom(Box::new(backend)));
+        self.set_backend(interface, Box::new(backend));
         self.set_service(interface, access, Service::Backend);
     }
 
@@ -984,17 +971,35 @@ impl Objects {
             });
         }
 
-        // Handle-backed host-object path: `found_interface` is `'static`, so `self.backends`
+        // Built-in `Metrics` backend path (zero indirection for per-instance handle cache).
+        let current = self.current;
+        if interface_eq(<dyn Metrics as Interface>::NAME, found_interface)
+            && let Some(metrics) = &mut self.metrics
+        {
+            let required = metrics.access(method);
+            let charged = metrics.charged();
+            handles.check(resolved, found_interface, required)?;
+            if charged {
+                let entered = crate::current_epoch_acquire();
+                let reply =
+                    Ok(metrics.call_for_instance(current, handles, resolved, method, input));
+                self.charged += crate::current_epoch_acquire().saturating_sub(entered);
+                return reply;
+            }
+            return Ok(metrics.call_for_instance(current, handles, resolved, method, input));
+        }
+
+        // Custom handle-backed host-object path: `found_interface` is `'static`, so `self.backends`
         // and `self.handles` split-borrow disjointly with zero remove/reinsert churn.
-        if let Some((_, slot)) = self
+        if let Some((_, backend)) = self
             .backends
             .iter_mut()
             .find(|(name, _)| interface_eq(name, found_interface))
         {
-            let backend = slot.as_host_object_mut();
             let required = backend.access(method);
+            let charged = backend.charged();
             handles.check(resolved, found_interface, required)?;
-            if backend.charged() {
+            if charged {
                 let entered = crate::current_epoch_acquire();
                 let reply = backend.dispatch(handles, resolved, method, input);
                 self.charged += crate::current_epoch_acquire().saturating_sub(entered);
