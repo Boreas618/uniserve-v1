@@ -56,13 +56,17 @@ use storage::{Interest, QueuePair, Signals};
 
 /// Priority lane on which `request` travels in the v4 dual-lane [`QueuePair`].
 ///
-/// Maintenance requests (`List`, `Evict`, `SetTarget`) travel on [`Lane::Cold`] so bulk queues
-/// never head-of-line block latency-critical online step requests on [`Lane::Hot`].
+/// Bulk maintenance requests (`List`, `Evict`) travel on [`Lane::Cold`] so megabyte-scale cache
+/// listings and bulk evictions never head-of-line block latency-critical online step requests on
+/// [`Lane::Hot`].
+///
+/// `Request::SetTarget` stays on [`Lane::Hot`] in strict FIFO order with `Request::Lease`,
+/// `Request::Reply`, and `Completion::Upcall` so shrink/grow `Completion::Resized` updates never
+/// reorder behind hot-lane upcalls (preserving `BufferPool`'s `ResizeBeforeUpcall` invariant and
+/// preventing stale-capacity `Output::Refused` storms).
 const fn lane_of(request: &runtime::Request) -> Lane {
     match request {
-        runtime::Request::List
-        | runtime::Request::Evict { .. }
-        | runtime::Request::SetTarget { .. } => Lane::Cold,
+        runtime::Request::List | runtime::Request::Evict { .. } => Lane::Cold,
         _ => Lane::Hot,
     }
 }
@@ -1078,8 +1082,8 @@ impl Pair {
 
         // Always flush `Lane::Hot` before `Lane::Cold` so a saturated cold maintenance ring never
         // head-of-line blocks latency-critical online step traffic. When `Lane::Hot` hits ring or
-        // completion-budget backpressure, `Lane::Cold` holds `SetTarget`/`Evict` behind `held[Hot]`
-        // so maintenance operations never overtake unposted hot causal predecessors.
+        // completion-budget backpressure, `Lane::Cold` holds `Evict` behind `held[Hot]` so
+        // maintenance operations never overtake unposted hot causal predecessors.
         let hot_backpressured = self.post_lane(Lane::Hot, false)?;
         self.post_lane(Lane::Cold, hot_backpressured)?;
         Ok(())
@@ -1142,11 +1146,11 @@ impl Pair {
         // one.
         //
         // When `Lane::Hot` hit ring or completion-budget backpressure (`hot_backpressured`),
-        // `SetTarget` and `Evict` on `Lane::Cold` wait behind `held[Hot]` so maintenance
-        // operations never overtake unposted causal hot-lane predecessors (`Lease`, stamped
-        // `Release`/`Detach`). Conversely, a hot `Load`/`Pin`/`Clone` targeting a key in an
-        // already-posted unanswered `Cold` `Evict` waits per-owner without setting
-        // `backpressured`, keeping the cross-lane ordering graph strictly acyclic.
+        // `Evict` on `Lane::Cold` waits behind `held[Hot]` so maintenance operations never
+        // overtake unposted causal hot-lane predecessors (`Lease`, stamped `Release`/`Detach`).
+        // Conversely, a hot `Load`/`Pin`/`Clone` targeting a key in an already-posted unanswered
+        // `Cold` `Evict` waits per-owner without setting `backpressured`, keeping the cross-lane
+        // ordering graph strictly acyclic.
         let mut waiting = false;
         let mut backpressured = false;
         let mut evict_blocked_owners: Vec<OwnerId> = Vec::new();
@@ -1171,10 +1175,7 @@ impl Pair {
             let bytes = self.response_bytes(&request);
             let blocked_by_hot = hot_backpressured
                 && lane == Lane::Cold
-                && matches!(
-                    request,
-                    runtime::Request::Evict { .. } | runtime::Request::SetTarget { .. }
-                );
+                && matches!(request, runtime::Request::Evict { .. });
             if blocked_by_hot || (!reply && (waiting || owed.saturating_add(bytes) > ring)) {
                 self.held[li].push(request);
                 waiting = true;
@@ -2250,8 +2251,8 @@ mod tests {
         assert_eq!(lengths, vec![cap, cap, 5]);
     }
 
-    /// Dual-lane v4 isolation: saturating the cold lane with background `List`/`Evict`/`SetTarget`
-    /// requests never blocks hot-lane `Attach`/`Grow` traffic, and hot-lane completions always
+    /// Dual-lane v4 isolation: saturating the cold lane with background `List`/`Evict` requests
+    /// never blocks hot-lane `Attach`/`Grow`/`SetTarget` traffic, and hot-lane completions always
     /// drain strictly ahead of cold-lane completions.
     #[test]
     fn dual_lane_isolates_hot_from_cold_and_prioritizes_hot_completions() {
@@ -2603,7 +2604,7 @@ mod tests {
     }
 
     #[test]
-    fn cold_set_target_and_evict_wait_behind_held_hot_requests_under_backpressure() {
+    fn hot_set_target_and_cold_evict_wait_behind_held_hot_requests_under_backpressure() {
         // Use a small ring (128 bytes) so hot submissions saturate `HotSub` while leaving `ColdSub`
         // completely empty, testing cross-lane causal ordering under hot backpressure.
         let mut pool = QueuePair::create(128, 1).unwrap();
@@ -2632,8 +2633,8 @@ mod tests {
             "HotSub backpressure must leave Lease held on Lane::Hot"
         );
 
-        // Submit `SetTarget` and `Evict` onto `Lane::Cold`: neither may enter `ColdSub` while
-        // `held[Hot]` still contains unposted causal predecessors.
+        // Submit `SetTarget` (now on `Lane::Hot` in strict FIFO behind `Lease`) and `Evict` (on
+        // `Lane::Cold`): neither may overtake unposted `held[Hot]` causal predecessors.
         pair.submit(runtime::Request::SetTarget {
             arena: 0,
             bytes: 4096,
@@ -2646,7 +2647,7 @@ mod tests {
         let mut cold_rec = Vec::new();
         assert!(
             !pool.next_request_on(Lane::Cold, &mut cold_rec).unwrap(),
-            "Cold SetTarget/Evict must not overtake unposted held[Hot] predecessors"
+            "Cold Evict must not overtake unposted held[Hot] predecessors"
         );
         assert!(pair.holds_on(Lane::Cold));
 
@@ -2666,7 +2667,7 @@ mod tests {
         }
 
         // Drain `HotSub` and complete the outstanding hot requests so `held[Hot]` flushes `Lease`
-        // first, then `SetTarget` and `Evict` are released onto `ColdSub`.
+        // then `SetTarget` in FIFO order on `HotSub`, and `Evict` releases onto `ColdSub`.
         let mut hot_seen = Vec::new();
         let mut cold_seen = Vec::new();
         let executor = NoopExecutor;
@@ -2701,18 +2702,21 @@ mod tests {
             !pair.holds_on(Lane::Hot) && !pair.holds_on(Lane::Cold),
             "both hot and cold lanes must drain once hot backpressure clears"
         );
+        let lease_pos = hot_seen
+            .iter()
+            .position(|req| matches!(req, runtime::Request::Lease { arena: 0 }));
+        let target_pos = hot_seen
+            .iter()
+            .position(|req| matches!(req, runtime::Request::SetTarget { .. }));
         assert!(
-            hot_seen
-                .iter()
-                .any(|req| matches!(req, runtime::Request::Lease { arena: 0 })),
-            "Lease must flush on Lane::Hot: {hot_seen:?}"
+            matches!((lease_pos, target_pos), (Some(l), Some(t)) if l < t),
+            "Lease must strictly precede SetTarget on Lane::Hot: {hot_seen:?}"
         );
         assert_eq!(
             cold_seen.len(),
-            2,
-            "cold requests must flush after hot drains"
+            1,
+            "cold Evict must flush after hot drains: {cold_seen:?}"
         );
-        assert!(matches!(cold_seen[0], runtime::Request::SetTarget { .. }));
-        assert!(matches!(cold_seen[1], runtime::Request::Evict { .. }));
+        assert!(matches!(cold_seen[0], runtime::Request::Evict { .. }));
     }
 }

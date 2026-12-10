@@ -3491,3 +3491,161 @@ async fn program_swap_migrate_reevaluation_preserves_recv_cancel_safety() {
     assert_eq!(leader.wal().active_count(), 0);
     leader.shutdown().await.unwrap();
 }
+
+/// Regression test for PD same-layout post-swap ITL spikes (`S1`/`S2`/`S6`/`S8`):
+/// When multiple active `gen > 0` decode requests sit on a replica that flips to Prefill,
+/// `reevaluate_transfers` pipelines their `SetTransfer(handoff)` strictly 1-in-flight per
+/// `(source_replica, dest_replica)` link — advancing to the next active decode ONLY once the
+/// in-flight handoff continuation emits its first token on the destination replica (or ends), and
+/// cancelling remaining waves immediately if a newer committed program swap supersedes the epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn program_swap_pipelines_live_decode_handoffs_one_per_link_and_cancels_on_newer_swap() {
+    let policy = Arc::new(std::sync::Mutex::new(SwapRoutePolicy::Unified));
+    let next_policy = Arc::new(std::sync::Mutex::new(Some(SwapRoutePolicy::PdSplit {
+        prefills: 1,
+    })));
+    let launches = [91, 92];
+    let replicas = [
+        spawn_swap_replica(
+            launches[0],
+            11_000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+        ),
+        spawn_swap_replica(
+            launches[1],
+            12_000,
+            Arc::clone(&policy),
+            Arc::clone(&next_policy),
+            true,
+        ),
+    ];
+    let clients: Vec<Arc<EngineClient>> = replicas.iter().map(|r| Arc::clone(&r.client)).collect();
+    let leader =
+        crate::test_support::leader_over(crate::test_support::SERVED_MODEL.to_owned(), clients);
+
+    // Submit 3 active `gen > 0` decode requests on Replica 0 under Unified.
+    let mut streams = Vec::new();
+    let mut locals = Vec::new();
+    for _ in 0..3 {
+        let (mut stream, coords) = leader
+            .submit_routed(generating(), Some((0, 0)), None)
+            .await
+            .expect("submit active decode on replica 0");
+        assert_eq!(coords.0, 0);
+        let (local, transfer) = replicas[0]
+            .submitted_tx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(!transfer);
+        replicas[0]
+            .emit
+            .send((local, vec![scheduled(), tokens(0, 1).pop().unwrap()]))
+            .unwrap();
+        let _ = stream.recv().await;
+        let _ = stream.recv().await;
+        streams.push(stream);
+        locals.push(local);
+    }
+
+    // Swap #1: Unified -> 1P1D (Replica 0 -> P, Replica 1 -> D).
+    // Wave 0 must dispatch ONLY the first active decode (`11_000`) on link `(0 -> 1)`, leaving
+    // `11_001` and `11_002` decoding normally on Replica 0 without freezing together.
+    assert_eq!(
+        run_program_swap(&leader, 2, "paced-1p1d", &launches).await,
+        Phase::Committed
+    );
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Wave 0 dispatches first active decode handoff"),
+        (vec![11_000], Vec::new()),
+    );
+    // Request #2 (`11_001`) must NOT receive `SetTransfer(handoff)` while request #1 (`11_000`)
+    // is still on Replica 0 or importing on Replica 1.
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "Wave 1 must wait until Wave 0's handoff continuation generates on destination"
+    );
+
+    // Emit `Migratable(Handoff)` for request #1 (`11_000`) on Replica 0; `migrate()` submits its
+    // continuation to Replica 1, but until Replica 1 emits its first token (import done), Wave 1
+    // must STILL wait.
+    replicas[0]
+        .emit
+        .send((
+            locals[0],
+            vec![proto::request::Event::Migratable {
+                cause: proto::request::MigrationCause::Handoff,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: None,
+            }],
+        ))
+        .unwrap();
+    let mut s0 = streams.remove(0);
+    let s0_task = tokio::spawn(async move { s0.recv().await });
+    let (r1_local0, r1_transfer0) = replicas[1]
+        .submitted_tx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("continuation of request #1 submitted to Replica 1");
+    assert!(!r1_transfer0);
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "Wave 1 must wait until Replica 1 emits the first token after import"
+    );
+
+    // Now Replica 1 emits the first token for request #1 -> Wave 1 immediately dispatches
+    // `SetTransfer(handoff: [11_001])` while `11_002` stays resident!
+    replicas[1]
+        .emit
+        .send((r1_local0, vec![tokens(10, 1).pop().unwrap()]))
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), s0_task)
+            .await
+            .expect("request #1 emits first token on destination")
+            .unwrap(),
+        Some(proto::request::Event::TextToken { .. })
+    ));
+    assert_eq!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Wave 1 dispatches second active decode handoff after Wave 0 settles"),
+        (vec![11_001], Vec::new()),
+    );
+
+    // While request #2 (`11_001`) is in flight and request #3 (`11_002`) is still queued in Swap #1,
+    // commit Swap #2 (`1P1D -> Unified`). Swap #1's remaining Wave 2 must abort immediately and
+    // Swap #2 must cleanly emit `SetTransfer(keep: [11_001, 11_002])` on Replica 0!
+    *next_policy.lock().unwrap() = Some(SwapRoutePolicy::Unified);
+    assert_eq!(
+        run_program_swap(&leader, 3, "paced-back-to-unified", &launches).await,
+        Phase::Committed
+    );
+    let (r0_handoff, mut r0_keep) = replicas[0]
+        .set_transfers
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Swap #2 emits keep for remaining active requests on Replica 0");
+    r0_keep.sort_unstable();
+    assert!(r0_handoff.is_empty());
+    assert_eq!(r0_keep, vec![11_001, 11_002]);
+    assert!(
+        replicas[0]
+            .set_transfers
+            .recv_timeout(Duration::from_millis(50))
+            .is_err(),
+        "superseded Swap #1 must never emit stale Wave 2 handoff after Swap #2 committed"
+    );
+
+    leader.shutdown().await.unwrap();
+}

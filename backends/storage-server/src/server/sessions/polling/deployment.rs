@@ -346,6 +346,14 @@ struct Queue {
     /// translates back to the internal `pool_id` that [`BufferPool`] tracks. Retained across
     /// refused `Finish` attempts so retries succeed, and removed once `Finish` settles.
     active_copies: BTreeMap<u64, u64>,
+    /// Unanswered allocator upcalls currently in flight for this queue pair, keyed by question ID
+    /// with the arena targeted (`None` for untagged single-ledger questions). Used to defer an
+    /// arriving `Request::SetTarget` until any open upcall on the same arena has been answered so
+    /// a shrink never invalidates an in-flight allocator reply (`Output::Refused`).
+    open_questions: BTreeMap<u64, Option<u32>>,
+    /// `Request::SetTarget` requests already popped from `HotSub` (so a following `Request::Reply`
+    /// is never head-of-line blocked) and waiting for open upcalls on their target arena to finish.
+    deferred_targets: VecDeque<(RequestId, u32, u64)>,
 }
 
 impl Queue {
@@ -355,18 +363,28 @@ impl Queue {
             Lane::Cold => self.pending_cold.push_back(record),
         }
     }
+
+    fn has_open_question_for(&self, arena: u32) -> bool {
+        self.open_questions
+            .values()
+            .any(|&target| target.is_none() || target == Some(arena))
+    }
 }
 
 /// Priority lane on which the buffer pool writes `completion`.
 ///
-/// Bulk/maintenance completions (`Listing`, `Evicted`, `Resized`) travel on [`Lane::Cold`] so a
+/// Bulk/maintenance completions (`Listing`, `Evicted`) travel on [`Lane::Cold`] so a
 /// megabyte-scale cache listing or bulk eviction never head-of-line blocks latency-critical online
 /// completions and allocator upcalls on [`Lane::Hot`].
+///
+/// `Completion::Resized` stays on [`Lane::Hot`] in strict FIFO order with `Completion::Upcall`
+/// (`Allocate` / `Publish` / `Migrate`), preserving `BufferPool`'s `ResizeBeforeUpcall` ordering
+/// on arena growth and preventing hot-lane upcalls from starving shrink `Resized` updates (which
+/// would otherwise make the allocator answer against a stale pre-shrink arena size and trigger
+/// `Output::Refused`).
 const fn completion_lane(completion: &Completion) -> Lane {
     match completion {
-        Completion::Listing { .. } | Completion::Evicted { .. } | Completion::Resized { .. } => {
-            Lane::Cold
-        }
+        Completion::Listing { .. } | Completion::Evicted { .. } => Lane::Cold,
         _ => Lane::Hot,
     }
 }
@@ -420,6 +438,10 @@ pub(super) struct QueueState {
     in_flight: Vec<InFlightState>,
     #[serde(default)]
     active_copies: Vec<(u64, u64)>,
+    #[serde(default)]
+    open_questions: Vec<(u64, Option<u32>)>,
+    #[serde(default)]
+    deferred_targets: Vec<(u64, u32, u64)>,
 }
 
 /// The version of the runtime interface a queue pair handed over without one agreed on: the
@@ -700,11 +722,13 @@ impl Deployment {
             reply_kind: None,
         };
         // Drive online queue-pair inputs first: when no deterministic trace/switchover log is
-        // recording, route queue-pair requests through `take_budgeted(..., 0)` so fast-path online
-        // requests complete in O(1) while O(N) maintenance requests (`List`, shrinking `SetTarget`,
-        // batch `Evict`) enqueue in O(1) and advance in time-bounded, hot-preemptive slices below.
-        // When `watch` is active, run synchronously so recorded completions match `log::replay` /
-        // `replay::replay` order exactly.
+        // recording, route O(N) `Lane::Cold` maintenance requests (`Request::List`, batch
+        // `Request::Evict`) through `take_budgeted(..., 0)` so they enqueue in O(1) and advance in
+        // time-bounded, hot-preemptive slices below. `Request::SetTarget` travels on `Lane::Hot`
+        // and runs synchronously via `Machine::take` so `Completion::Resized` always precedes any
+        // subsequent `Completion::Upcall` (`ResizeBeforeUpcall`). When `watch` is active, run
+        // synchronously so recorded completions match `log::replay` / `replay::replay` order
+        // exactly.
         while let Some(input) = turn.wait() {
             // An empty `Request::Grow` either refuses synchronously (`Cause::Group`/`Cause::Class`)
             // or succeeds synchronously with zero completions; remove any remaining `in_flight`
@@ -718,7 +742,11 @@ impl Deployment {
                 _ => None,
             };
             match input {
-                PoolInput::Request { queue, id, request } if !turn.watch.watching() => {
+                PoolInput::Request {
+                    queue,
+                    id,
+                    request: request @ (Request::List | Request::Evict { .. }),
+                } if !turn.watch.watching() => {
                     self.pool.take_budgeted(queue, id, request, 0);
                 }
                 other => Machine::take(&mut self.pool, other),
@@ -889,6 +917,7 @@ impl Carry<'_> {
                 *self.refused = self.refused.saturating_add(count);
                 tracing::warn!(
                     deployment = self.deployment,
+                    client = queue.0,
                     scheduler = queue.1,
                     count,
                     total = *self.refused,
@@ -916,6 +945,22 @@ impl Carry<'_> {
         };
         let mut request_finished = id.0 != 0;
         if let Some(served) = self.queues.get_mut(&queue) {
+            if let Completion::Upcall {
+                question,
+                arena,
+                demands,
+                ..
+            } = &completion
+            {
+                let target_arena = (*arena).or_else(|| {
+                    let first = demands.first()?.arena;
+                    demands
+                        .iter()
+                        .all(|demand| demand.arena == first)
+                        .then_some(first)
+                });
+                served.open_questions.insert(*question, target_arena);
+            }
             let (out_lane, wire_id) = if id.0 == 0 {
                 (Lane::Hot, id)
             } else if let Some(entry) = served.in_flight.get_mut(&id.0) {
@@ -1244,11 +1289,20 @@ impl Turn<'_> {
                 Ok((_, request)) if Outstanding::replies(&request) => {
                     self.watch
                         .acted(deployment, || Input::Request(id, record.clone()));
-                    if let Request::Reply { question, .. } = &request {
-                        let question = service::span::pool_id(id.0, *question);
-                        service::span::end(service::span::Stage::Question, question);
-                    }
+                    let answered_question = match &request {
+                        Request::Reply { question, .. } => {
+                            let qid = service::span::pool_id(id.0, *question);
+                            service::span::end(service::span::Stage::Question, qid);
+                            Some(*question)
+                        }
+                        _ => None,
+                    };
                     if let Some((kind, input)) = self.to.outstanding.reply_with_kind(id, request) {
+                        if let Some(question) = answered_question
+                            && let Some(served) = self.to.queues.get_mut(&id)
+                        {
+                            served.open_questions.remove(&question);
+                        }
                         self.reply_kind = Some(kind);
                         return Some(input);
                     }
@@ -1301,6 +1355,12 @@ impl Turn<'_> {
                             finish_copy,
                         },
                     );
+                    if let Request::SetTarget { arena, bytes } = request
+                        && served.has_open_question_for(arena)
+                    {
+                        served.deferred_targets.push_back((pool_id, arena, bytes));
+                        continue;
+                    }
                     let mut logged = Vec::new();
                     request.encode(pool_id, &mut logged);
                     let held = service::span::pool_id(id.0, pool_id.0);
@@ -1385,6 +1445,41 @@ impl Backend<BufferPool> for Turn<'_> {
 }
 
 impl Turn<'_> {
+    /// Releases the next deferred `Request::SetTarget` whose target arena no longer has an open
+    /// allocator upcall awaiting a reply, ahead of any further online submissions.
+    fn next_ready_target(&mut self) -> Option<PoolInput> {
+        for (queue_idx, &id) in self.order.iter().enumerate() {
+            let Some(served) = self.to.queues.get_mut(&id) else {
+                continue;
+            };
+            if served.broken {
+                continue;
+            }
+            let ready_pos = served
+                .deferred_targets
+                .iter()
+                .position(|&(_, arena, _)| !served.has_open_question_for(arena));
+            if let Some(pos) = ready_pos
+                && let Some((pool_id, arena, bytes)) = served.deferred_targets.remove(pos)
+            {
+                let request = Request::SetTarget { arena, bytes };
+                let mut logged = Vec::new();
+                request.encode(pool_id, &mut logged);
+                let held = service::span::pool_id(id.0, pool_id.0);
+                service::span::begin(service::span::Stage::Held, held);
+                let input = PoolInput::Request {
+                    queue: id,
+                    id: pool_id,
+                    request,
+                };
+                self.busy = true;
+                self.taken = Some((queue_idx, logged, input));
+                return self.hand_taken();
+            }
+        }
+        None
+    }
+
     /// The turn's next input: the `completed` words that moved, the requests on the submission
     /// queues, each that gave up blocks followed by a word given again, then the clock.
     fn next_input(&mut self) -> Option<PoolInput> {
@@ -1396,6 +1491,9 @@ impl Turn<'_> {
         }
         if self.taken.is_some() {
             return self.hand_taken();
+        }
+        if let Some(input) = self.next_ready_target() {
+            return Some(input);
         }
         loop {
             match self.phase {
@@ -1937,6 +2035,8 @@ impl Deployment {
                     next_pool_id: 1,
                     in_flight: BTreeMap::new(),
                     active_copies: BTreeMap::new(),
+                    open_questions: BTreeMap::new(),
+                    deferred_targets: VecDeque::new(),
                 },
             ));
             registers.push(Registers { completed });
@@ -2341,6 +2441,16 @@ impl Deployment {
                     .iter()
                     .map(|(&engine_id, &pool_id)| (engine_id, pool_id))
                     .collect(),
+                open_questions: served
+                    .open_questions
+                    .iter()
+                    .map(|(&question, &arena)| (question, arena))
+                    .collect(),
+                deferred_targets: served
+                    .deferred_targets
+                    .iter()
+                    .map(|&(pool_id, arena, bytes)| (pool_id.0, arena, bytes))
+                    .collect(),
             });
         }
         Ok(Boundary {
@@ -2449,6 +2559,12 @@ impl Deployment {
                         })
                         .collect(),
                     active_copies: queue.active_copies.into_iter().collect(),
+                    open_questions: queue.open_questions.into_iter().collect(),
+                    deferred_targets: queue
+                        .deferred_targets
+                        .into_iter()
+                        .map(|(pool_id, arena, bytes)| (RequestId(pool_id), arena, bytes))
+                        .collect(),
                 },
             );
         }

@@ -299,6 +299,11 @@ struct WalEntry {
     /// marks `cursor.terminated_reason`, so blocked streams terminate without waiting for another
     /// engine frame.
     terminated: Arc<tokio::sync::Notify>,
+    /// True from the moment a `MigrationCause::Handoff` boundary is received until the
+    /// continuation generates its first token on the destination replica (or the request ends).
+    /// Used by `Replicas::reevaluate_transfers` to pace live-decode handoffs strictly 1-in-flight
+    /// per `(source_replica, dest_replica)` link without waking early before `LocalCopy` completes.
+    resuming_handoff: bool,
 }
 
 impl WalEntry {
@@ -320,6 +325,7 @@ impl WalEntry {
             num_computed_tokens,
             cursor,
             terminated: Arc::new(tokio::sync::Notify::new()),
+            resuming_handoff: false,
         }
     }
 
@@ -418,6 +424,9 @@ pub struct Wal {
     /// Leader-wide monotonic WAL entry identifier so multiple replicas whose `EngineClient`
     /// connection-local IDs each start at 1 never collide in [`WalState::entries`].
     next_id: AtomicU64,
+    /// Wakes paced post-swap handoff loops whenever an in-flight handoff continuation produces
+    /// its first token on the destination replica, diverges via another migration, or ends.
+    handoff_settled: tokio::sync::Notify,
 }
 
 impl Default for Wal {
@@ -425,6 +434,7 @@ impl Default for Wal {
         Self {
             state: Mutex::new(WalState::default()),
             next_id: AtomicU64::new(1),
+            handoff_settled: tokio::sync::Notify::new(),
         }
     }
 }
@@ -548,16 +558,54 @@ impl Wal {
         state.entries.insert(request_id, entry);
     }
 
+    /// Returns a future that resolves when any tracked handoff settles (first token generated on
+    /// its destination replica, non-handoff migration, or stream end). Callers must register this
+    /// future BEFORE checking [`Self::is_handoff_in_flight`] to guarantee zero lost wakeups.
+    pub(crate) fn handoff_settled_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.handoff_settled.notified()
+    }
+
+    fn notify_handoff_settled(&self) {
+        self.handoff_settled.notify_waiters();
+    }
+
+    /// Whether `wal_id` is still waiting to hand off from `(hold, engine_request)` or importing
+    /// its `MigrationCause::Handoff` continuation before emitting its first token on the
+    /// destination replica.
+    pub(crate) fn is_handoff_in_flight(
+        &self,
+        wal_id: RequestId,
+        hold: &Arc<RequestHold>,
+        engine_request: RequestId,
+    ) -> bool {
+        let state = self.lock();
+        let Some(entry) = state.entries.get(&wal_id) else {
+            return false;
+        };
+        let guard = lock_entry(entry);
+        let still_on_source = guard.placement.as_ref().is_some_and(|placement| {
+            Arc::ptr_eq(&placement.hold, hold) && placement.engine_request == engine_request
+        });
+        still_on_source || guard.resuming_handoff
+    }
+
     /// Removes `request_id` only if the slot still points to `entry`, preventing a dropped
     /// handed-over [`RequestEvents`] from evicting a newly taken-over stream that reused the ID.
     fn unregister_entry(&self, request_id: RequestId, entry: &Arc<Mutex<WalEntry>>) {
-        let mut state = self.lock();
-        if state
-            .entries
-            .get(&request_id)
-            .is_some_and(|existing| Arc::ptr_eq(existing, entry))
-        {
-            state.entries.remove(&request_id);
+        let removed = {
+            let mut state = self.lock();
+            if state
+                .entries
+                .get(&request_id)
+                .is_some_and(|existing| Arc::ptr_eq(existing, entry))
+            {
+                state.entries.remove(&request_id).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.notify_handoff_settled();
         }
     }
 
@@ -1515,12 +1563,21 @@ impl RequestEvents {
         match event {
             // A media request's continuation finds its trajectory by key: the stored steps
             // the event states are not part of its record.
-            Event::Migratable { .. } => {
+            Event::Migratable { cause, .. } => {
                 let (epoch, provenance) = self
                     .stream
                     .as_ref()
                     .map_or((0, None), |stream| (stream.epoch(), stream.cache_resume()));
-                lock_entry(&self.entry).placement = None;
+                {
+                    let mut entry = lock_entry(&self.entry);
+                    entry.resuming_handoff = cause == MigrationCause::Handoff;
+                    entry.placement = None;
+                }
+                if cause != MigrationCause::Handoff
+                    && let Some(wal) = &self.wal
+                {
+                    wal.notify_handoff_settled();
+                }
                 self.pending = Migration::of(&event, epoch, provenance);
                 None
             }
@@ -1602,53 +1659,61 @@ impl RequestEvents {
     /// Appends generated tokens once to the single authoritative [`WalEntry`], records real
     /// prefill/decode steps into [`ReplayBuffer`] if attached, and advances the recovery cursor.
     fn keep(&mut self, ids: &[u32]) {
-        if let Some(migrated_at) = self.migrated_at.take() {
+        let migrated = self.migrated_at.take();
+        if let Some(migrated_at) = migrated {
             tracing::info!(
                 wait_ms = migrated_at.elapsed().as_millis() as u64,
                 "a migrated request generates on the engine that serves it"
             );
         }
-        let mut entry = lock_entry(&self.entry);
-        if let Some(Request::Generation(request)) = &entry.request
-            && let Some(replay) = &self.replay_buffer
-        {
-            let has_multimodal = !request.multimodal_inputs.images.is_empty();
-            let seed = request.sampling.seed;
-            if !self.prefill_recorded && !request.prompt_token_ids.is_empty() {
-                self.prefill_recorded = true;
-                replay.record_request_step(ReplayRow {
-                    request_id: self.wal_id.0,
-                    prefix_tokens: Vec::new(),
-                    step_tokens: request.prompt_token_ids.clone(),
-                    followup_tokens: Vec::new(),
-                    seed,
-                    kind: ReplayKind::Prefill,
-                    has_multimodal,
-                });
+        let settled_handoff = {
+            let mut entry = lock_entry(&self.entry);
+            let settled = migrated.is_some() && std::mem::take(&mut entry.resuming_handoff);
+            if let Some(Request::Generation(request)) = &entry.request
+                && let Some(replay) = &self.replay_buffer
+            {
+                let has_multimodal = !request.multimodal_inputs.images.is_empty();
+                let seed = request.sampling.seed;
+                if !self.prefill_recorded && !request.prompt_token_ids.is_empty() {
+                    self.prefill_recorded = true;
+                    replay.record_request_step(ReplayRow {
+                        request_id: self.wal_id.0,
+                        prefix_tokens: Vec::new(),
+                        step_tokens: request.prompt_token_ids.clone(),
+                        followup_tokens: Vec::new(),
+                        seed,
+                        kind: ReplayKind::Prefill,
+                        has_multimodal,
+                    });
+                }
+                if let Some(&prev) = request.generated_token_ids.last() {
+                    let prior_gen = &request.generated_token_ids
+                        [..request.generated_token_ids.len().saturating_sub(1)];
+                    let mut prefix = Vec::with_capacity(
+                        request
+                            .prompt_token_ids
+                            .len()
+                            .saturating_add(prior_gen.len()),
+                    );
+                    prefix.extend_from_slice(&request.prompt_token_ids);
+                    prefix.extend_from_slice(prior_gen);
+                    replay.record_request_step(ReplayRow {
+                        request_id: self.wal_id.0,
+                        prefix_tokens: prefix,
+                        step_tokens: vec![prev],
+                        followup_tokens: Vec::new(),
+                        seed,
+                        kind: ReplayKind::Decode,
+                        has_multimodal,
+                    });
+                }
             }
-            if let Some(&prev) = request.generated_token_ids.last() {
-                let prior_gen = &request.generated_token_ids
-                    [..request.generated_token_ids.len().saturating_sub(1)];
-                let mut prefix = Vec::with_capacity(
-                    request
-                        .prompt_token_ids
-                        .len()
-                        .saturating_add(prior_gen.len()),
-                );
-                prefix.extend_from_slice(&request.prompt_token_ids);
-                prefix.extend_from_slice(prior_gen);
-                replay.record_request_step(ReplayRow {
-                    request_id: self.wal_id.0,
-                    prefix_tokens: prefix,
-                    step_tokens: vec![prev],
-                    followup_tokens: Vec::new(),
-                    seed,
-                    kind: ReplayKind::Decode,
-                    has_multimodal,
-                });
-            }
+            entry.record_tokens(ids, true);
+            settled
+        };
+        if settled_handoff && let Some(wal) = &self.wal {
+            wal.notify_handoff_settled();
         }
-        entry.record_tokens(ids, true);
     }
 
     /// Closes generation after the tokens received, as

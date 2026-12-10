@@ -239,7 +239,7 @@ struct Engine {
 impl Engine {
     fn submit(&mut self, number: u64, request: Request) {
         let lane = match request {
-            Request::List | Request::Evict { .. } | Request::SetTarget { .. } => Lane::Cold,
+            Request::List | Request::Evict { .. } => Lane::Cold,
             _ => Lane::Hot,
         };
         self.submit_on(lane, number, request);
@@ -1589,4 +1589,183 @@ fn zero_maintenance_slice_bounds_hot_drain_and_preserves_orig_lane_symmetry() {
             (RequestId(1), Completion::Listing { keys: Vec::new() })
         )
     );
+}
+
+/// `Request::SetTarget` and `Completion::Resized` travel on `Lane::Hot` strictly in FIFO order
+/// with `Completion::Upcall` (`Allocate`/`Publish`/`Migrate`), so a shrink `SetTarget` followed
+/// immediately by a `Grow` upcall delivers `Completion::Resized` strictly ahead of
+/// `Completion::Upcall` (preventing hot-lane upcalls from starving shrink updates and causing
+/// stale-capacity `Output::Refused`).
+#[test]
+fn set_target_and_resized_travel_on_hot_lane_ahead_of_subsequent_upcalls() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut engine = open(&mut hosted);
+
+    // Attach an owner and submit a shrink `SetTarget` followed immediately by a `Grow` on the
+    // same hot lane.
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+
+    // Shrink arena 0 from 4 units (256 bytes) to 2 units (128 bytes), then immediately ask for a
+    // block allocation via `Grow`.
+    engine.submit(
+        2,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    engine.submit(
+        3,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+
+    // First completion read via `next_completion_prioritized` MUST be `Completion::Resized { 128 }`
+    // on `Lane::Hot`, strictly BEFORE `Completion::Upcall` for `Grow` #3.
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(2), Completion::Resized { bytes: 128 })
+        )
+    );
+    let (lane, (id, upcall)) = engine.completion_with_lane();
+    assert_eq!(lane, Lane::Hot);
+    assert_eq!(id, RequestId(0));
+    let question = match upcall {
+        Completion::Upcall {
+            question,
+            migrate: false,
+            demands,
+            ..
+        } => {
+            assert_eq!(demands.len(), 1);
+            question
+        }
+        other => panic!("expected Allocate upcall after Resized, got {other:?}"),
+    };
+
+    // Because the allocator already observed `Resized { bytes: 128 }`, it places inside `[0, 128)`
+    // and the pool records zero refusals.
+    engine.submit(
+        4,
+        Request::Reply {
+            question,
+            offsets: vec![Some(0)],
+            moves: Vec::new(),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(3), Completion::Place { .. }))
+    ));
+    assert_eq!(hosted.refused, 0);
+}
+
+/// A `Request::SetTarget` shrink arriving while an allocator `Upcall` on the same arena is still
+/// open and awaiting `Request::Reply` must NOT shrink the arena out from under that in-flight
+/// reply: it defers behind the `Reply` without head-of-line blocking `HotSub`, lets the allocator's
+/// pre-shrink offset succeed with zero `Output::Refused`, and executes immediately once the open
+/// question settles.
+#[test]
+fn set_target_shrink_defers_until_open_upcall_reply_settles_with_zero_refusals() {
+    let mut hosted = Deployment::new(DEPLOYMENT, LIMITS, Duration::from_secs(1), None);
+    let mut engine = open(&mut hosted);
+
+    engine.submit(
+        1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 10);
+    assert!(busy);
+    assert_eq!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(1), Completion::Attached { slot: 1 }))
+    );
+
+    // Trigger an open `Allocate` upcall on arena 0 (currently 256 bytes).
+    engine.submit(
+        2,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        },
+    );
+    let (busy, _) = hosted.turn(DEPLOYMENT, 20);
+    assert!(busy);
+    let question = match engine.completion_with_lane() {
+        (
+            Lane::Hot,
+            (
+                RequestId(0),
+                Completion::Upcall {
+                    question,
+                    migrate: false,
+                    ..
+                },
+            ),
+        ) => question,
+        other => panic!("expected open Allocate upcall, got {other:?}"),
+    };
+
+    // Race: `SetTarget(arena: 0, bytes: 128)` arrives on `HotSub` AHEAD of `Reply(question)` which
+    // places the block at offset 192 (valid under pre-shrink 256, past post-shrink 128!).
+    engine.submit(
+        3,
+        Request::SetTarget {
+            arena: 0,
+            bytes: 128,
+        },
+    );
+    engine.submit(
+        4,
+        Request::Reply {
+            question,
+            offsets: vec![Some(192)],
+            moves: Vec::new(),
+        },
+    );
+
+    let (busy, _) = hosted.turn(DEPLOYMENT, 30);
+    assert!(busy);
+
+    // `Reply` must settle FIRST against the pre-shrink 256-byte arena with ZERO refusals, then
+    // `SetTarget(128)` runs and reports `Resized { bytes: 256 }` (held at 256 because offset 192
+    // is live at [192, 256)).
+    assert!(matches!(
+        engine.completion_with_lane(),
+        (Lane::Hot, (RequestId(2), Completion::Place { .. }))
+    ));
+    assert_eq!(
+        engine.completion_with_lane(),
+        (
+            Lane::Hot,
+            (RequestId(3), Completion::Resized { bytes: 256 })
+        )
+    );
+    assert_eq!(hosted.refused, 0);
 }

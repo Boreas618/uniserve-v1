@@ -152,10 +152,13 @@ pub(crate) struct Replicas {
     waiters: AtomicU64,
     /// Monotonic counter incremented before each committed program swap re-evaluation so in-flight
     /// submissions detect racing swaps with a single lock-free atomic read and stale swaps abort.
-    program_epoch: AtomicU64,
+    program_epoch: Arc<AtomicU64>,
+    /// Wakes any in-flight paced post-swap handoff loop immediately when [`Self::program_epoch`]
+    /// advances so a superseded swap exits cleanly without waiting for prior handoffs to settle.
+    program_epoch_notify: Arc<tokio::sync::Notify>,
     /// Serializes post-swap `Wal` transfer updates and `EngineOp::SetTransfer` dispatches so
     /// back-to-back program swaps can never reorder `SetTransfer` across engines.
-    reevaluate_fence: tokio::sync::Mutex<()>,
+    reevaluate_fence: Arc<tokio::sync::Mutex<()>>,
     /// The part share of the epoch update in flight, while its targets serve beside the replicas
     /// they replace ([`Split`]).
     split: std::sync::Mutex<Option<Split>>,
@@ -245,8 +248,9 @@ impl Replicas {
                 epochs,
                 held: AtomicUsize::new(0),
                 waiters: AtomicU64::new(1),
-                program_epoch: AtomicU64::new(0),
-                reevaluate_fence: tokio::sync::Mutex::new(()),
+                program_epoch: Arc::new(AtomicU64::new(0)),
+                program_epoch_notify: Arc::new(tokio::sync::Notify::new()),
+                reevaluate_fence: Arc::new(tokio::sync::Mutex::new(())),
                 split: std::sync::Mutex::new(None),
                 wal,
                 replay_buffer,
@@ -570,9 +574,12 @@ impl Replicas {
         self.program_epoch.load(Ordering::Acquire)
     }
 
-    /// Advances the monotonic program-swap epoch on commit before snapshotting active WAL entries.
+    /// Advances the monotonic program-swap epoch on commit before snapshotting active WAL entries
+    /// and immediately wakes any superseded paced handoff loop.
     pub(super) fn advance_program_epoch(&self) -> u64 {
-        self.program_epoch.fetch_add(1, Ordering::AcqRel) + 1
+        let next = self.program_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.program_epoch_notify.notify_waiters();
+        next
     }
 
     /// Re-evaluates every active generation request against the newly installed `Schedule::pick`
@@ -637,6 +644,10 @@ impl Replicas {
             let hold = item.placement.hold;
             let engine_request = item.placement.engine_request;
             let request_bytes = item.request.encode_wire();
+            let is_active_decode = matches!(
+                &item.request,
+                Request::Generation(generation) if !generation.generated_token_ids.is_empty()
+            );
             routes.spawn(async move {
                 let reply = client
                     .operate(EngineOp::Route {
@@ -646,7 +657,15 @@ impl Replicas {
                         held: Some(held),
                     })
                     .await;
-                (replica, wal_id, hold, current_coords, engine_request, reply)
+                (
+                    replica,
+                    wal_id,
+                    hold,
+                    current_coords,
+                    engine_request,
+                    is_active_decode,
+                    reply,
+                )
             });
         }
 
@@ -655,11 +674,22 @@ impl Replicas {
             wal_id: proto::request::RequestId,
             hold: Arc<RequestHold>,
             engine_request: proto::request::RequestId,
+            dest_replica: u32,
             handoff: bool,
+            is_active_decode: bool,
         }
         let mut decided = Vec::new();
         while let Some(joined) = routes.join_next().await {
-            let Ok((replica, wal_id, hold, current_coords, engine_request, reply)) = joined else {
+            let Ok((
+                replica,
+                wal_id,
+                hold,
+                current_coords,
+                engine_request,
+                is_active_decode,
+                reply,
+            )) = joined
+            else {
                 continue;
             };
             let decode_slot = match reply {
@@ -693,7 +723,9 @@ impl Replicas {
                 wal_id,
                 hold,
                 engine_request,
+                dest_replica: dest.0,
                 handoff: dest != current_coords,
+                is_active_decode,
             });
         }
 
@@ -701,92 +733,297 @@ impl Replicas {
             return;
         }
 
-        // Hold the serialization fence across WAL transfer sync + `SetTransfer` dispatch, and
-        // re-check `program_epoch` under the fence so a slower earlier swap can never overwrite a
-        // newer committed swap's policy on any engine or in `Wal`.
-        let _fence = self.reevaluate_fence.lock().await;
-        if self.program_epoch() != epoch {
-            return;
-        }
+        // Keep `decided` deterministic across JoinSet completion order so each `(source, dest)`
+        // handoff link drains in stable engine-request order.
+        decided.sort_by_key(|item| {
+            (
+                item.replica.ordinal(),
+                item.dest_replica,
+                item.engine_request.0,
+            )
+        });
 
         struct TransferBatch {
             client: Arc<EngineClient>,
             handoff: Vec<u64>,
             keep: Vec<u64>,
         }
-        let mut by_replica: BTreeMap<usize, TransferBatch> = BTreeMap::new();
-        for item in decided {
-            let Some(client) = item
-                .replica
-                .client()
-                .filter(|client| client.supports_live_transfer())
-            else {
-                continue;
-            };
-            // Sync `WalEntry.request.transfer` only if the request is still admitted at the same
-            // `(hold, engine_request)` so subsequent `Drain`/`Transfer`/`exec` continuations carry
-            // the post-swap policy and migrated entries are never overwritten.
-            if !wal.set_transfer_if_placed(
-                item.wal_id,
-                &item.hold,
-                item.engine_request,
-                item.handoff,
-                epoch,
-            ) {
-                continue;
-            }
-            let entry = by_replica
-                .entry(item.replica.ordinal())
-                .or_insert_with(|| TransferBatch {
+
+        struct InFlightHandoff {
+            source_ordinal: usize,
+            wal_id: proto::request::RequestId,
+            hold: Arc<RequestHold>,
+            engine_request: proto::request::RequestId,
+        }
+
+        let dispatch_batches = |batches: BTreeMap<usize, TransferBatch>| async move {
+            let mut updates = tokio::task::JoinSet::new();
+            for (
+                ordinal,
+                TransferBatch {
                     client,
-                    handoff: Vec::new(),
-                    keep: Vec::new(),
+                    handoff,
+                    keep,
+                },
+            ) in batches
+            {
+                if handoff.is_empty() && keep.is_empty() {
+                    continue;
+                }
+                updates.spawn(async move {
+                    let handoff_count = handoff.len();
+                    let keep_count = keep.len();
+                    if let Err(error) = client
+                        .operate(EngineOp::SetTransfer { handoff, keep })
+                        .await
+                    {
+                        warn!(
+                            replica = ordinal,
+                            handoff = handoff_count,
+                            keep = keep_count,
+                            %error,
+                            "applying post-swap transfer flags on replica failed"
+                        );
+                        (ordinal, false)
+                    } else {
+                        info!(
+                            replica = ordinal,
+                            handoff = handoff_count,
+                            keep = keep_count,
+                            "applied post-swap transfer re-evaluation to live requests"
+                        );
+                        (ordinal, true)
+                    }
                 });
-            if item.handoff {
-                entry.handoff.push(item.engine_request.0);
+            }
+            let mut ok_replicas = std::collections::BTreeSet::new();
+            while let Some(joined) = updates.join_next().await {
+                if let Ok((ordinal, true)) = joined {
+                    ok_replicas.insert(ordinal);
+                }
+            }
+            ok_replicas
+        };
+
+        // Partition into:
+        // - immediate entries: all `keep` (`transfer = false`) and all `gen == 0` prefill handoffs
+        //   (prefills hand off naturally at their own prefill boundary without freezing a live
+        //   decode stream);
+        // - paced per-link queues: `gen > 0` active decode handoffs keyed by physical
+        //   `(source_replica, dest_replica)` link. Sending only 1 active decode handoff per link
+        //   at a time keeps the CopyEngine saturated while remaining live decodes continue
+        //   generating tokens at normal ITL instead of freezing together behind a serial copy
+        //   queue.
+        let mut immediate = Vec::new();
+        let mut decode_links: BTreeMap<(usize, u32), std::collections::VecDeque<DecidedTransfer>> =
+            BTreeMap::new();
+        for item in decided {
+            if item.handoff && item.is_active_decode {
+                decode_links
+                    .entry((item.replica.ordinal(), item.dest_replica))
+                    .or_default()
+                    .push_back(item);
             } else {
-                entry.keep.push(item.engine_request.0);
+                immediate.push(item);
             }
         }
 
-        let mut updates = tokio::task::JoinSet::new();
-        for (
-            ordinal,
-            TransferBatch {
-                client,
-                handoff,
-                keep,
-            },
-        ) in by_replica
+        // Wave 0: apply all immediate entries plus the first live-decode handoff on each
+        // `(source_replica, dest_replica)` link under `reevaluate_fence`.
+        let mut in_flight: BTreeMap<(usize, u32), InFlightHandoff> = BTreeMap::new();
         {
-            if handoff.is_empty() && keep.is_empty() {
-                continue;
+            let _fence = self.reevaluate_fence.lock().await;
+            if self.program_epoch() != epoch {
+                return;
             }
-            updates.spawn(async move {
-                let handoff_count = handoff.len();
-                let keep_count = keep.len();
-                if let Err(error) = client
-                    .operate(EngineOp::SetTransfer { handoff, keep })
-                    .await
-                {
-                    warn!(
-                        replica = ordinal,
-                        handoff = handoff_count,
-                        keep = keep_count,
-                        %error,
-                        "applying post-swap transfer flags on replica failed"
-                    );
+            let mut by_replica: BTreeMap<usize, TransferBatch> = BTreeMap::new();
+            for item in immediate {
+                let Some(client) = item
+                    .replica
+                    .client()
+                    .filter(|client| client.supports_live_transfer())
+                else {
+                    continue;
+                };
+                // Sync `WalEntry.request.transfer` only if the request is still admitted at the
+                // same `(hold, engine_request)` so subsequent `Drain`/`Transfer`/`exec`
+                // continuations carry the post-swap policy and migrated entries are never
+                // overwritten.
+                if !wal.set_transfer_if_placed(
+                    item.wal_id,
+                    &item.hold,
+                    item.engine_request,
+                    item.handoff,
+                    epoch,
+                ) {
+                    continue;
+                }
+                let entry =
+                    by_replica
+                        .entry(item.replica.ordinal())
+                        .or_insert_with(|| TransferBatch {
+                            client,
+                            handoff: Vec::new(),
+                            keep: Vec::new(),
+                        });
+                if item.handoff {
+                    entry.handoff.push(item.engine_request.0);
                 } else {
-                    info!(
-                        replica = ordinal,
-                        handoff = handoff_count,
-                        keep = keep_count,
-                        "applied post-swap transfer re-evaluation to live requests"
-                    );
+                    entry.keep.push(item.engine_request.0);
+                }
+            }
+            let mut staged_links = Vec::new();
+            for (&link, queue) in &mut decode_links {
+                while let Some(item) = queue.pop_front() {
+                    let Some(client) = item
+                        .replica
+                        .client()
+                        .filter(|client| client.supports_live_transfer())
+                    else {
+                        continue;
+                    };
+                    if !wal.set_transfer_if_placed(
+                        item.wal_id,
+                        &item.hold,
+                        item.engine_request,
+                        true,
+                        epoch,
+                    ) {
+                        continue;
+                    }
+                    let ordinal = item.replica.ordinal();
+                    let entry = by_replica.entry(ordinal).or_insert_with(|| TransferBatch {
+                        client,
+                        handoff: Vec::new(),
+                        keep: Vec::new(),
+                    });
+                    entry.handoff.push(item.engine_request.0);
+                    staged_links.push((
+                        link,
+                        InFlightHandoff {
+                            source_ordinal: ordinal,
+                            wal_id: item.wal_id,
+                            hold: item.hold,
+                            engine_request: item.engine_request,
+                        },
+                    ));
+                    break;
+                }
+            }
+            let ok_replicas = dispatch_batches(by_replica).await;
+            for (link, flight) in staged_links {
+                if ok_replicas.contains(&flight.source_ordinal) {
+                    in_flight.insert(link, flight);
+                }
+            }
+        }
+        decode_links.retain(|_, queue| !queue.is_empty());
+
+        // Waves 1..K: spawn the event-driven 1-in-flight pipeline per `(source_replica,
+        // dest_replica)` link so `reevaluate_transfers` / `swap_programs` returns immediately once
+        // Wave 0 has landed while remaining live decodes keep generating at normal ITL until their
+        // link's prior handoff continuation emits its first token on the destination replica.
+        if !decode_links.is_empty() {
+            let program_epoch = Arc::clone(&self.program_epoch);
+            let program_epoch_notify = Arc::clone(&self.program_epoch_notify);
+            let reevaluate_fence = Arc::clone(&self.reevaluate_fence);
+            let wal = Arc::clone(&self.wal);
+            tokio::spawn(async move {
+                while !decode_links.is_empty() {
+                    let settled = wal.handoff_settled_notified();
+                    let epoch_changed = program_epoch_notify.notified();
+                    tokio::pin!(settled);
+                    tokio::pin!(epoch_changed);
+                    // Register both `Notified` waiters before inspecting `program_epoch` and
+                    // `is_handoff_in_flight` so `notify_waiters()` called concurrently after the
+                    // check and before `select!` can never drop a wakeup.
+                    settled.as_mut().enable();
+                    epoch_changed.as_mut().enable();
+
+                    if program_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let ready_links: Vec<(usize, u32)> = decode_links
+                        .keys()
+                        .copied()
+                        .filter(|link| {
+                            in_flight.get(link).is_none_or(|flight| {
+                                !wal.is_handoff_in_flight(
+                                    flight.wal_id,
+                                    &flight.hold,
+                                    flight.engine_request,
+                                )
+                            })
+                        })
+                        .collect();
+                    if ready_links.is_empty() {
+                        tokio::select! {
+                            () = &mut settled => {}
+                            () = &mut epoch_changed => {}
+                        }
+                        continue;
+                    }
+
+                    let _fence = reevaluate_fence.lock().await;
+                    if program_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let mut by_replica: BTreeMap<usize, TransferBatch> = BTreeMap::new();
+                    let mut staged_links = Vec::new();
+                    for link in ready_links {
+                        in_flight.remove(&link);
+                        let Some(queue) = decode_links.get_mut(&link) else {
+                            continue;
+                        };
+                        while let Some(item) = queue.pop_front() {
+                            let Some(client) = item
+                                .replica
+                                .client()
+                                .filter(|client| client.supports_live_transfer())
+                            else {
+                                continue;
+                            };
+                            if !wal.set_transfer_if_placed(
+                                item.wal_id,
+                                &item.hold,
+                                item.engine_request,
+                                true,
+                                epoch,
+                            ) {
+                                continue;
+                            }
+                            let ordinal = item.replica.ordinal();
+                            let entry =
+                                by_replica.entry(ordinal).or_insert_with(|| TransferBatch {
+                                    client,
+                                    handoff: Vec::new(),
+                                    keep: Vec::new(),
+                                });
+                            entry.handoff.push(item.engine_request.0);
+                            staged_links.push((
+                                link,
+                                InFlightHandoff {
+                                    source_ordinal: ordinal,
+                                    wal_id: item.wal_id,
+                                    hold: item.hold,
+                                    engine_request: item.engine_request,
+                                },
+                            ));
+                            break;
+                        }
+                    }
+                    if !by_replica.is_empty() {
+                        let ok_replicas = dispatch_batches(by_replica).await;
+                        for (link, flight) in staged_links {
+                            if ok_replicas.contains(&flight.source_ordinal) {
+                                in_flight.insert(link, flight);
+                            }
+                        }
+                    }
+                    decode_links.retain(|_, queue| !queue.is_empty());
                 }
             });
         }
-        while updates.join_next().await.is_some() {}
     }
 
     /// The route the deployment's schedule chooses for `request` over the serving `candidates`,
@@ -943,6 +1180,13 @@ impl Replicas {
         }
         drop(owners);
         Ok(())
+    }
+}
+
+impl Drop for Replicas {
+    fn drop(&mut self) {
+        self.program_epoch.fetch_add(1, Ordering::Release);
+        self.program_epoch_notify.notify_waiters();
     }
 }
 

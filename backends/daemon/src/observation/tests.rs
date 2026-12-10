@@ -1129,3 +1129,59 @@ fn dropped_unretired_target_clears_partition_and_allows_retired_counters_to_drai
     drop(e2);
     assert_eq!(count_series("hlse_batches_total"), 0);
 }
+
+#[test]
+fn expire_gauges_clears_only_gauges_in_live_and_history_without_touching_counters_or_histograms() {
+    let (store, _clock) = store(short());
+    let labels = Labels::default();
+
+    store.set("prefill_groups", &labels, 1, 2.0).unwrap();
+    store
+        .add("generation_tokens_total", &labels, 1, 42.0)
+        .unwrap();
+    store
+        .observe("inter_token_latency_seconds", &labels, 1, 0.05)
+        .unwrap();
+
+    let names = vec![
+        "prefill_groups".to_owned(),
+        "generation_tokens_total".to_owned(),
+        "inter_token_latency_seconds".to_owned(),
+        "unregistered_metric".to_owned(),
+    ];
+    store.expire_gauges(&names);
+
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    assert!(
+        !rows.iter().any(|row| row["name"] == "prefill_groups"),
+        "gauge must be expired from live exposition"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "generation_tokens_total"),
+        "counter must stay present after expire_gauges"
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row["name"] == "inter_token_latency_seconds"),
+        "histogram must stay present after expire_gauges"
+    );
+    // Historical buckets of the expired gauge remain queryable over their window.
+    assert_eq!(
+        store
+            .stats()
+            .series("prefill_groups")
+            .window(Duration::from_secs(60))
+            .last(),
+        Some(2.0)
+    );
+    // A subsequent write immediately restores the gauge in live exposition.
+    store.set("prefill_groups", &labels, 2, 1.0).unwrap();
+    let rows_after: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    assert!(
+        rows_after.iter().any(|row| row["name"] == "prefill_groups"),
+        "fresh gauge sample must re-expose the series"
+    );
+}
