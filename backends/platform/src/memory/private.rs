@@ -409,32 +409,46 @@ pub fn request_reclaim(device: DeviceId, bytes: u64) -> Result<bool> {
 
 /// Held process-local exclusive window lock on one [`DeviceEntry`], cleared cleanly on
 /// [`crate::PrimaryContext::reset_all`] without `Box::leak`.
-pub struct DeviceWindow(Arc<DeviceEntry>);
+///
+/// Tracks lock rank 1 (`DeviceWindow`) in [`crate::driver_gate`] while held so any attempt to
+/// nest a second device window or acquire a window while holding a higher-ranked gate fails
+/// immediately instead of deadlocking.
+pub struct DeviceWindow {
+    entry: Arc<DeviceEntry>,
+    _rank_guard: crate::driver_gate::GateGuard,
+}
 
 impl Drop for DeviceWindow {
     fn drop(&mut self) {
-        let mut held = lock(&self.0.window.0);
+        let mut held = lock(&self.entry.window.0);
         *held = false;
-        self.0.window.1.notify_one();
+        self.entry.window.1.notify_one();
     }
 }
 
 /// Acquires the process-local exclusive device window lock for `device` (without contacting the
 /// Storage Server). Used around local `cuMemCreate` calls so they never race an active
 /// [`MeasuredWindow`] on the same device.
+#[track_caller]
 pub fn lock_device_window(device: DeviceId) -> DeviceWindow {
-    let entry = entry_for(device);
-    let mut held = lock(&entry.window.0);
-    while *held {
-        held = entry
-            .window
-            .1
-            .wait(held)
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (entry, rank_guard) = crate::driver_gate::enter_device_window(|| {
+        let entry = entry_for(device);
+        let mut held = lock(&entry.window.0);
+        while *held {
+            held = entry
+                .window
+                .1
+                .wait(held)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *held = true;
+        drop(held);
+        entry
+    });
+    DeviceWindow {
+        entry,
+        _rank_guard: rank_guard,
     }
-    *held = true;
-    drop(held);
-    DeviceWindow(entry)
 }
 
 /// Exact physical bytes on `device` currently mapped by `PrivateRegion` segments and live

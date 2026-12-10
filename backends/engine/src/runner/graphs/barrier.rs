@@ -15,11 +15,11 @@
 //!
 //! Therefore, local TP ranks perform a **mandatory rendezvous** (no timeout fallback into a
 //! partial collective): early ranks park directly on a `Condvar` until all local ranks arrive.
-//! Only once **all** local ranks have arrived does the last arriving rank enter
-//! [`platform::driver_gate::enter_collective_submit`] (waiting for any active driver-syncing call
-//! to drain already-complete GPU steps) before releasing all ranks into `cuGraphLaunch` together.
-//! Each rank holds a [`LaunchPermit`] across `cuGraphLaunch`; the last permit dropped exits
-//! `driver_gate`.
+//! Only once **all** local ranks have arrived does the last arriving rank acquire a
+//! [`platform::driver_gate::GroupHold`] (waiting for any active driver-syncing call to drain
+//! already-complete GPU steps) before releasing all ranks into `cuGraphLaunch` or eager forward
+//! together. Each rank joins the hold via a [`LaunchPermit`] (recording participation in its own
+//! `ThreadLockState`); the last permit dropped drops the [`platform::driver_gate::GroupHold`].
 //!
 //! If any worker fails before reaching `replay`, hits a sticky CUDA error, or exits/retires, it
 //! calls [`LaunchBarrier::abort_step`] or [`LaunchBarrier::close`] so waiting peers wake up
@@ -45,10 +45,11 @@ pub(crate) enum StepExecution {
     /// Captured graph replay (`cuGraphLaunch`): acquires `GATE (Side A)` only so background stream
     /// capture (`CAPTURE_PLAN_GATE Side A`) can proceed concurrently.
     GraphLaunch,
-    /// Eager multi-rank collective forward: acquires `CAPTURE_PLAN_GATE (Side B) -> GATE (Side A)`
-    /// in strict acyclic order and marks every participating rank thread via
-    /// [`platform::driver_gate::enter_collective_eager_participant`] so internal `run_plan_gated`
-    /// calls run directly under the group's held gates without AB-BA deadlock or self-blocking.
+    /// Eager multi-rank collective forward: acquires a [`platform::driver_gate::GroupHold`] in
+    /// [`platform::driver_gate::GroupMode::Eager`] (`CAPTURE_PLAN_GATE Side B -> GATE Side A`)
+    /// and joins every participating rank thread via [`platform::driver_gate::GroupHold::join`] so
+    /// internal `run_plan_gated` calls run directly under the group's held gates without AB-BA
+    /// deadlock or self-blocking.
     Eager,
 }
 
@@ -83,11 +84,11 @@ struct Epoch {
     /// Lifecycle state: [`GATHERING`] -> [`RELEASED`] (collective gate acquired) or [`ABORTED`].
     status: AtomicU8,
     /// Ranks that have not yet finished launching after [`RELEASED`]; the drop that brings this
-    /// to zero releases the group's `driver_gate` token(s).
+    /// to zero drops [`Self::hold`].
     remaining: AtomicU32,
-    /// Exact group gate tokens held for [`StepExecution::Eager`] from `RELEASED` until `remaining`
-    /// reaches zero.
-    eager_token: Mutex<Option<platform::driver_gate::CollectiveEagerToken>>,
+    /// Joint group lock hold ([`GroupMode::GraphSubmit`] or [`GroupMode::Eager`]) acquired by the
+    /// last arriving rank and dropped by the last finishing rank.
+    hold: Mutex<Option<platform::driver_gate::GroupHold>>,
 }
 
 impl Epoch {
@@ -99,7 +100,7 @@ impl Epoch {
             arrived: AtomicU32::new(0),
             status: AtomicU8::new(GATHERING),
             remaining: AtomicU32::new(parties),
-            eager_token: Mutex::new(None),
+            hold: Mutex::new(None),
         }
     }
 
@@ -111,7 +112,7 @@ impl Epoch {
             arrived: AtomicU32::new(0),
             status: AtomicU8::new(ABORTED),
             remaining: AtomicU32::new(0),
-            eager_token: Mutex::new(None),
+            hold: Mutex::new(None),
         }
     }
 
@@ -135,33 +136,24 @@ struct BarrierState {
 
 /// RAII permit held by one local TP rank across `cuGraphLaunch` or eager collective execution.
 ///
-/// For eager epochs, holds a thread-local [`platform::driver_gate::CollectiveEagerParticipant`]
-/// mark that is cleared before decrementing `epoch.remaining`. The last permit of an epoch
-/// dropped releases the group's token(s) in [`platform::driver_gate`], unblocking any waiting
+/// Holds this thread's [`platform::driver_gate::GroupMember`] participation guard, which is
+/// dropped strictly before decrementing `epoch.remaining`. The last permit of an epoch dropped
+/// drops `epoch.hold` ([`platform::driver_gate::GroupHold`]), unblocking any waiting
 /// driver-syncing calls and stream captures.
 pub(crate) struct LaunchPermit {
-    participant: Option<platform::driver_gate::CollectiveEagerParticipant>,
-    solo_eager: Option<platform::driver_gate::CollectiveEagerScope>,
+    member: Option<platform::driver_gate::GroupMember>,
     epoch: Option<Arc<Epoch>>,
 }
 
 impl Drop for LaunchPermit {
     fn drop(&mut self) {
-        // Clear this thread's participation mark strictly BEFORE releasing the shared group
-        // gates so no thread can observe `in_collective_eager()` after group exit.
-        drop(self.participant.take());
-        drop(self.solo_eager.take());
+        // Clear this thread's participation record strictly BEFORE decrementing `remaining` so
+        // no thread still appears joined when the final permit drops `GroupHold`.
+        drop(self.member.take());
         if let Some(epoch) = self.epoch.take()
             && epoch.remaining.fetch_sub(1, Ordering::AcqRel) == 1
         {
-            match epoch.resolved_kind() {
-                StepExecution::GraphLaunch => platform::driver_gate::exit_collective_submit(),
-                StepExecution::Eager => {
-                    if let Some(token) = lock(&epoch.eager_token).take() {
-                        platform::driver_gate::exit_collective_eager_group(token);
-                    }
-                }
-            }
+            drop(lock(&epoch.hold).take());
         }
     }
 }
@@ -199,8 +191,7 @@ impl LaunchBarrier {
     pub(crate) fn enter(&self, step: u64) -> Result<LaunchPermit> {
         if self.parties <= 1 {
             return Ok(LaunchPermit {
-                participant: None,
-                solo_eager: None,
+                member: None,
                 epoch: None,
             });
         }
@@ -208,13 +199,14 @@ impl LaunchBarrier {
             .map(|(permit, _)| permit)
     }
 
-    /// Rendezvous all `parties` local ranks on `step` and acquire
-    /// `CAPTURE_PLAN_GATE (Side B) -> GATE (Side A)` in strict acyclic lock order before any rank
-    /// executes eager collective kernels, marking each participating rank thread so internal
-    /// `run_plan_gated` calls run directly without re-entering or self-blocking.
+    /// Rendezvous all `parties` local ranks on `step` and acquire a
+    /// [`platform::driver_gate::GroupHold`] in [`platform::driver_gate::GroupMode::Eager`]
+    /// (`CAPTURE_PLAN_GATE Side B -> GATE Side A`) before any rank executes eager collective
+    /// kernels, joining each participating rank thread so internal `run_plan_gated` calls run
+    /// directly without re-entering or self-blocking.
     ///
-    /// For single-rank (`parties <= 1`) callers, directly acquires a solo
-    /// [`platform::driver_gate::CollectiveEagerScope`] so cross-node eager collectives remain
+    /// For single-rank (`parties <= 1`) callers, directly enters a solo
+    /// [`platform::driver_gate::GroupMode::Eager`] hold so cross-node eager collectives remain
     /// serialized against `cuLibraryLoadData` and stream capture.
     ///
     /// # Errors
@@ -223,9 +215,16 @@ impl LaunchBarrier {
     /// [`Error::Invariant`] if ranks disagree on eager vs. graph-launch mode or exceed `parties`.
     pub(crate) fn enter_eager(&self, step: u64) -> Result<LaunchPermit> {
         if self.parties <= 1 {
+            let member = platform::driver_gate::GroupHold::try_enter(
+                platform::driver_gate::GroupMode::Eager,
+            )
+            .map_err(|err| {
+                Error::Invariant(format!(
+                    "solo eager entry for step {step} violated lock order: {err:?}"
+                ))
+            })?;
             return Ok(LaunchPermit {
-                participant: None,
-                solo_eager: Some(platform::driver_gate::enter_collective_eager_scope()),
+                member: Some(member),
                 epoch: None,
             });
         }
@@ -236,10 +235,10 @@ impl LaunchBarrier {
     /// Rendezvous all `parties` local ranks on `step` with deterministic mode consensus: every
     /// rank reports whether it can replay an installed, already-instantiated CUDA graph
     /// ([`StepExecution::GraphLaunch`]) or must execute eagerly ([`StepExecution::Eager`]). If
-    /// every rank reports [`StepExecution::GraphLaunch`], all ranks enter `GATE (Side A)` and
-    /// replay together; if any rank reports [`StepExecution::Eager`], all ranks acquire
-    /// `CAPTURE_PLAN_GATE (Side B) -> GATE (Side A)` with [`CollectiveEagerParticipant`] and
-    /// execute eagerly together without splitting modes across sibling ranks.
+    /// every rank reports [`StepExecution::GraphLaunch`], all ranks share a
+    /// [`platform::driver_gate::GroupHold`] in [`platform::driver_gate::GroupMode::GraphSubmit`];
+    /// if any rank reports [`StepExecution::Eager`], all ranks share a
+    /// [`platform::driver_gate::GroupHold`] in [`platform::driver_gate::GroupMode::Eager`].
     ///
     /// # Errors
     ///
@@ -251,12 +250,23 @@ impl LaunchBarrier {
         requested: StepExecution,
     ) -> Result<(LaunchPermit, StepExecution)> {
         if self.parties <= 1 {
-            let solo_eager = (requested == StepExecution::Eager)
-                .then(platform::driver_gate::enter_collective_eager_scope);
+            let member = if requested == StepExecution::Eager {
+                Some(
+                    platform::driver_gate::GroupHold::try_enter(
+                        platform::driver_gate::GroupMode::Eager,
+                    )
+                    .map_err(|err| {
+                        Error::Invariant(format!(
+                            "solo eager consensus for step {step} violated lock order: {err:?}"
+                        ))
+                    })?,
+                )
+            } else {
+                None
+            };
             return Ok((
                 LaunchPermit {
-                    participant: None,
-                    solo_eager,
+                    member,
                     epoch: None,
                 },
                 requested,
@@ -271,6 +281,13 @@ impl LaunchBarrier {
         requested: StepExecution,
         strict: bool,
     ) -> Result<(LaunchPermit, StepExecution)> {
+        // Lock rank 0 (`LaunchBarrier`): a rank must hold no driver/window locks before entering
+        // the collective rendezvous.
+        platform::driver_gate::check_enter_launch_barrier().map_err(|err| {
+            Error::Invariant(format!(
+                "collective launch barrier for step {step} violated lock order: {err:?}"
+            ))
+        })?;
         // Hold `self.state` across lookup, mode vote accumulation, and arrival count so every
         // rank's vote is guaranteed visible before the last arriving rank reads `resolved_kind()`.
         // `self.state` is strictly released before entering `driver_gate`.
@@ -340,51 +357,61 @@ impl LaunchBarrier {
                 ));
             }
 
-            // All local ranks have arrived. Enter the process-wide gate(s) in strict acyclic
-            // order outside `self.state` so no driver-syncing CUDA call (or capture for eager)
-            // can overlap the collective launch.
-            let acquired_eager = match resolved {
-                StepExecution::GraphLaunch => {
-                    platform::driver_gate::enter_collective_submit();
-                    None
+            // All local ranks have arrived. Acquire the single `GroupHold` outside `self.state`
+            // so no driver-syncing CUDA call (or capture for eager) can overlap the collective.
+            let mode = match resolved {
+                StepExecution::GraphLaunch => platform::driver_gate::GroupMode::GraphSubmit,
+                StepExecution::Eager => platform::driver_gate::GroupMode::Eager,
+            };
+            let acquired = platform::driver_gate::GroupHold::try_acquire(mode).and_then(|hold| {
+                match hold.try_join() {
+                    Ok(member) => Ok((hold, member)),
+                    Err(err) => {
+                        drop(hold);
+                        Err(err)
+                    }
                 }
-                StepExecution::Eager => Some(platform::driver_gate::enter_collective_eager_group()),
+            });
+            let (hold, member) = match acquired {
+                Ok(pair) => pair,
+                Err(err) => {
+                    // Wake parked peer ranks so none can strand on an aborted epoch.
+                    let _guard = lock(&self.state);
+                    let _ = epoch.status.compare_exchange(
+                        GATHERING,
+                        ABORTED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    self.wake.notify_all();
+                    return Err(Error::Invariant(format!(
+                        "collective launch barrier for step {step} failed to acquire group hold: {err:?}"
+                    )));
+                }
             };
 
             let _guard = lock(&self.state);
-            if let Some(token) = acquired_eager {
-                *lock(&epoch.eager_token) = Some(token);
-            }
             if epoch
                 .status
                 .compare_exchange(GATHERING, RELEASED, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
-                let rolled_back = lock(&epoch.eager_token).take();
                 drop(_guard);
-                match resolved {
-                    StepExecution::GraphLaunch => platform::driver_gate::exit_collective_submit(),
-                    StepExecution::Eager => {
-                        if let Some(token) = rolled_back {
-                            platform::driver_gate::exit_collective_eager_group(token);
-                        }
-                    }
-                }
+                drop(member);
+                drop(hold);
                 return Err(Error::State(
                     "a peer rank failed before entering the collective launch barrier",
                 ));
             }
+            *lock(&epoch.hold) = Some(hold);
             self.wake.notify_all();
-            let mut permit = LaunchPermit {
-                participant: None,
-                solo_eager: None,
-                epoch: Some(epoch),
-            };
-            if resolved == StepExecution::Eager {
-                permit.participant =
-                    Some(platform::driver_gate::enter_collective_eager_participant());
-            }
-            return Ok((permit, resolved));
+            return Ok((
+                LaunchPermit {
+                    member: Some(member),
+                    epoch: Some(epoch),
+                },
+                resolved,
+            ));
         }
 
         // Park cleanly on the condition variable without holding `driver_gate`, so any active
@@ -395,16 +422,42 @@ impl LaunchBarrier {
                 RELEASED => {
                     let resolved = epoch.resolved_kind();
                     drop(state);
-                    let mut permit = LaunchPermit {
-                        participant: None,
-                        solo_eager: None,
-                        epoch: Some(epoch),
+                    let joined = {
+                        let hold_guard = lock(&epoch.hold);
+                        hold_guard
+                            .as_ref()
+                            .ok_or_else(|| {
+                                Error::Invariant(format!(
+                                    "released collective epoch for step {step} missing GroupHold"
+                                ))
+                            })
+                            .and_then(|hold| {
+                                hold.try_join().map_err(|err| {
+                                    Error::Invariant(format!(
+                                        "collective launch barrier peer for step {step} violated lock order: {err:?}"
+                                    ))
+                                })
+                            })
                     };
-                    if resolved == StepExecution::Eager {
-                        permit.participant =
-                            Some(platform::driver_gate::enter_collective_eager_participant());
+                    match joined {
+                        Ok(member) => {
+                            return Ok((
+                                LaunchPermit {
+                                    member: Some(member),
+                                    epoch: Some(epoch),
+                                },
+                                resolved,
+                            ));
+                        }
+                        Err(err) => {
+                            // Ensure `epoch.remaining` still decrements so `GroupHold` never leaks.
+                            let _cleanup = LaunchPermit {
+                                member: None,
+                                epoch: Some(epoch),
+                            };
+                            return Err(err);
+                        }
                     }
-                    return Ok((permit, resolved));
                 }
                 ABORTED => {
                     return Err(Error::State(
@@ -696,7 +749,9 @@ mod tests {
                             let _prep = platform::driver_gate::enter_driver_op("pre_eager_prep");
                         }
                         let _permit = barrier.enter_eager(step).expect("eager rendezvous ok");
-                        assert!(platform::driver_gate::in_collective_eager());
+                        assert!(platform::driver_gate::in_group(
+                            platform::driver_gate::GroupMode::Eager
+                        ));
                         in_eager.fetch_add(1, Ordering::AcqRel);
                         let saw_conflict = platform::driver_gate::run_plan_gated(false, || {
                             in_capture.load(Ordering::Acquire)
@@ -710,7 +765,9 @@ mod tests {
                         }
                         in_eager.fetch_sub(1, Ordering::AcqRel);
                     }
-                    assert!(!platform::driver_gate::in_collective_eager());
+                    assert!(!platform::driver_gate::in_group(
+                        platform::driver_gate::GroupMode::Eager
+                    ));
                 })
             })
             .collect();
@@ -738,15 +795,21 @@ mod tests {
                 .enter_consensus(1, StepExecution::Eager)
                 .expect("solo eager consensus");
             assert_eq!(mode, StepExecution::Eager);
-            assert!(platform::driver_gate::in_collective_eager());
+            assert!(platform::driver_gate::in_group(
+                platform::driver_gate::GroupMode::Eager
+            ));
         }
-        assert!(!platform::driver_gate::in_collective_eager());
+        assert!(!platform::driver_gate::in_group(
+            platform::driver_gate::GroupMode::Eager
+        ));
         {
             let (_permit, mode) = solo
                 .enter_consensus(2, StepExecution::GraphLaunch)
                 .expect("solo graph consensus");
             assert_eq!(mode, StepExecution::GraphLaunch);
-            assert!(!platform::driver_gate::in_collective_eager());
+            assert!(!platform::driver_gate::in_group(
+                platform::driver_gate::GroupMode::Eager
+            ));
         }
 
         // 4 local TP ranks with concurrent background stream capture and driver-syncing
@@ -827,7 +890,9 @@ mod tests {
                         assert_eq!(resolved, expected, "rank {rank} step {step}");
                         match resolved {
                             StepExecution::Eager => {
-                                assert!(platform::driver_gate::in_collective_eager());
+                                assert!(platform::driver_gate::in_group(
+                                    platform::driver_gate::GroupMode::Eager
+                                ));
                                 in_eager.fetch_add(1, Ordering::AcqRel);
                                 let saw = platform::driver_gate::run_plan_gated(false, || {
                                     in_capture.load(Ordering::Acquire)
@@ -842,7 +907,12 @@ mod tests {
                                 in_eager.fetch_sub(1, Ordering::AcqRel);
                             }
                             StepExecution::GraphLaunch => {
-                                assert!(!platform::driver_gate::in_collective_eager());
+                                assert!(platform::driver_gate::in_group(
+                                    platform::driver_gate::GroupMode::GraphSubmit
+                                ));
+                                assert!(!platform::driver_gate::in_group(
+                                    platform::driver_gate::GroupMode::Eager
+                                ));
                                 in_graph.fetch_add(1, Ordering::AcqRel);
                                 if in_driver_op.load(Ordering::Acquire) > 0 {
                                     overlap.store(true, Ordering::Release);
@@ -851,7 +921,12 @@ mod tests {
                             }
                         }
                         drop(permit);
-                        assert!(!platform::driver_gate::in_collective_eager());
+                        assert!(!platform::driver_gate::in_group(
+                            platform::driver_gate::GroupMode::Eager
+                        ));
+                        assert!(!platform::driver_gate::in_group(
+                            platform::driver_gate::GroupMode::GraphSubmit
+                        ));
                     }
                 })
             })
@@ -904,5 +979,106 @@ mod tests {
         });
         assert_eq!(c0.join().unwrap(), StepExecution::Eager);
         assert_eq!(c1.join().unwrap(), StepExecution::Eager);
+    }
+
+    #[test]
+    fn group_hold_acquired_by_one_rank_and_released_by_another_blocks_driver_op_until_release() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for (step, eager) in [(1_u64, false), (2_u64, true)] {
+            let barrier = Arc::new(LaunchBarrier::new(2));
+            let (r0_waiting_tx, r0_waiting_rx) = mpsc::sync_channel(1);
+            let (r0_acquired_tx, r0_acquired_rx) = mpsc::sync_channel(1);
+            let (r0_release_tx, r0_release_rx) = mpsc::sync_channel(1);
+            let (r0_released_tx, r0_released_rx) = mpsc::sync_channel(1);
+
+            let b0 = Arc::clone(&barrier);
+            let rank0 = std::thread::spawn(move || {
+                r0_waiting_tx.send(()).unwrap();
+                let permit = if eager {
+                    b0.enter_eager(step).expect("rank 0 eager enter")
+                } else {
+                    b0.enter(step).expect("rank 0 graph enter")
+                };
+                r0_acquired_tx.send(()).unwrap();
+                r0_release_rx.recv().unwrap();
+                drop(permit);
+                r0_released_tx.send(()).unwrap();
+            });
+            r0_waiting_rx.recv().unwrap();
+
+            // Wait deterministically until rank 0 has registered arrival so rank 1 is guaranteed
+            // to be the last arriving thread that acquires the group's gate hold.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let arrived = {
+                    let st = service::lock(&barrier.state);
+                    st.epochs
+                        .iter()
+                        .find(|e| e.step == step)
+                        .map_or(0, |e| e.arrived.load(Ordering::Acquire))
+                };
+                if arrived == 1 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "rank 0 did not arrive at barrier for step {step}"
+                );
+                std::hint::spin_loop();
+            }
+
+            // Rank 1 arrives last (acquiring the group hold) and drops its permit FIRST while
+            // rank 0 still holds its permit.
+            let b1 = Arc::clone(&barrier);
+            let rank1 = std::thread::spawn(move || {
+                let permit = if eager {
+                    b1.enter_eager(step).expect("rank 1 eager enter")
+                } else {
+                    b1.enter(step).expect("rank 1 graph enter")
+                };
+                drop(permit);
+            });
+
+            r0_acquired_rx.recv().unwrap();
+            rank1.join().expect("acquiring rank dropped its permit");
+
+            // Now the acquiring thread (rank 1) has finished, while rank 0 still holds the group's
+            // permit. A concurrent driver op must wait until rank 0 drops its permit.
+            let released = Arc::new(AtomicBool::new(false));
+            let released_obs = Arc::clone(&released);
+            let (driver_ready_tx, driver_ready_rx) = mpsc::sync_channel(1);
+            let (driver_entered_tx, driver_entered_rx) = mpsc::sync_channel(1);
+            let driver = std::thread::spawn(move || {
+                driver_ready_tx.send(()).unwrap();
+                let _op = platform::driver_gate::enter_driver_op("cross_thread_group_release");
+                let saw_released = released_obs.load(Ordering::Acquire);
+                driver_entered_tx.send(saw_released).unwrap();
+            });
+            driver_ready_rx.recv().unwrap();
+
+            assert!(
+                driver_entered_rx
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err(),
+                "driver_op entered before the non-acquiring last rank released step {step}"
+            );
+
+            released.store(true, Ordering::Release);
+            r0_release_tx.send(()).unwrap();
+            r0_released_rx.recv().unwrap();
+
+            let saw_released = driver_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("driver_op did not proceed after last rank released");
+            assert!(
+                saw_released,
+                "driver_op observed group hold released before rank 0 dropped permit"
+            );
+
+            rank0.join().expect("rank 0 exited cleanly");
+            driver.join().expect("driver op exited cleanly");
+        }
     }
 }

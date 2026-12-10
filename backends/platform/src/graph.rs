@@ -29,32 +29,34 @@ use crate::{DeviceGuard, DeviceId, Error, Function, PrimaryContext, Result, Stre
 /// `cuGraphExecDestroy`, `cuGraphDestroy`).
 ///
 /// Lock ordering is strictly acyclic:
-/// `capture_plan_gate < private::lock_device_window(device) < GRAPH_DRIVER_LOCK < driver_gate < CUDA driver locks`.
+/// `LaunchBarrier < private::lock_device_window(device) < CAPTURE_PLAN_GATE < GRAPH_DRIVER_LOCK < GATE < CUDA driver locks`.
 ///
-/// Placing `GRAPH_DRIVER_LOCK` below `lock_device_window(device)` and outside `driver_gate`
+/// Placing `GRAPH_DRIVER_LOCK` below `CAPTURE_PLAN_GATE` and outside `GATE`
 /// serializes multi-rank graph instantiations and deferred graph/exec destroys without ever
-/// piling up `active_b > 1` on `driver_gate` or thrashing the driver's internal graph mutex.
+/// piling up `active_b > 1` on `GATE` or thrashing the driver's internal graph mutex.
 /// Never hold this lock across `MeasuredWindow`, `reclaim::flush()`, or any Storage Server RPC.
 static GRAPH_DRIVER_LOCK: Mutex<()> = Mutex::new(());
 
 /// RAII guard for a single leaf CUDA graph driver call.
 ///
-/// Acquires [`GRAPH_DRIVER_LOCK`] before `driver_gate::enter_driver_op`, and drops `_gate`
-/// strictly BEFORE `_lock` (Rust field declaration drop order) so any waiting foreground
-/// `collective_submit` / `graph_launch` (Side A) always preempts ahead of the next queued
-/// background graph driver op.
+/// Acquires [`GRAPH_DRIVER_LOCK`] (rank 3) before `driver_gate::enter_driver_op` (rank 4), and
+/// drops `_gate` strictly BEFORE `_lock` and `_rank` (Rust field declaration drop order) so any
+/// waiting foreground collective submit / graph launch (Side A) always preempts ahead of the next
+/// queued background graph driver op.
 struct GraphDriverOpGuard {
     _gate: crate::driver_gate::GateGuard,
     _lock: MutexGuard<'static, ()>,
+    _rank: crate::driver_gate::GateGuard,
 }
 
 #[track_caller]
 fn enter_graph_driver_op(tag: &'static str) -> GraphDriverOpGuard {
-    let lock = crate::lock(&GRAPH_DRIVER_LOCK);
+    let (lock, rank) = crate::driver_gate::enter_graph_driver(|| crate::lock(&GRAPH_DRIVER_LOCK));
     let gate = crate::driver_gate::enter_driver_op(tag);
     GraphDriverOpGuard {
         _gate: gate,
         _lock: lock,
+        _rank: rank,
     }
 }
 
@@ -1010,12 +1012,13 @@ mod tests {
                 }));
             }
 
-            // Concurrent foreground Side-A `collective_submit` interleaved across the same rounds.
+            // Concurrent foreground Side-A `GroupHold(GraphSubmit)` interleaved across the same rounds.
             let serving = scope.spawn(move || {
                 start.wait();
                 for _ in 0..ROUNDS {
-                    crate::driver_gate::enter_collective_submit();
-                    crate::driver_gate::exit_collective_submit();
+                    let _hold = crate::driver_gate::GroupHold::enter(
+                        crate::driver_gate::GroupMode::GraphSubmit,
+                    );
                 }
             });
 
@@ -1028,22 +1031,14 @@ mod tests {
         });
         assert_eq!(peak.load(Ordering::Acquire), 1);
 
-        // 2. Foreground Side-A priority: while a live `collective_submit` holds Side A, an
+        // 2. Foreground Side-A priority: while a live `GroupHold(GraphSubmit)` holds Side A, an
         //    incoming `enter_graph_driver_op` must wait cleanly without starving a second Side-A
-        //    `graph_launch` entry, then proceed immediately once Side A exits. Use an RAII guard
-        //    so `exit_collective_submit` always runs even on unwind.
-        struct CollectiveSubmitGuard;
-        impl Drop for CollectiveSubmitGuard {
-            fn drop(&mut self) {
-                crate::driver_gate::exit_collective_submit();
-            }
-        }
-
+        //    `graph_launch` entry, then proceed immediately once Side A exits.
         let state = Arc::new((Mutex::new(false), Condvar::new()));
         let graph_entered = Arc::new(AtomicBool::new(false));
 
-        crate::driver_gate::enter_collective_submit();
-        let submit_guard = CollectiveSubmitGuard;
+        let submit_hold =
+            crate::driver_gate::GroupHold::acquire(crate::driver_gate::GroupMode::GraphSubmit);
         let bg_state = Arc::clone(&state);
         let bg_entered = Arc::clone(&graph_entered);
         let bg = std::thread::spawn(move || {
@@ -1062,12 +1057,12 @@ mod tests {
                 ready = state.1.wait(ready).unwrap();
             }
         }
-        // A second concurrent Side-A graph launch must not block while `collective_submit` is held,
+        // A second concurrent Side-A graph launch must not block while `GroupHold` is held,
         // and the background graph op must not have entered yet.
         let _nested_launch = crate::driver_gate::enter_graph_launch();
         let entered_while_side_a_held = graph_entered.load(Ordering::Acquire);
         drop(_nested_launch);
-        drop(submit_guard);
+        drop(submit_hold);
 
         bg.join()
             .expect("background graph op must finish after Side A exits");

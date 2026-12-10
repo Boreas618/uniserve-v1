@@ -2189,7 +2189,7 @@ mod tests {
     /// `PackageModel::clone_instance` must isolate BOTH `PackageModel::instance` and
     /// `dispatch::Kernels` (including `Runtime::axes`) so a background capture/planning thread
     /// holding its Wasm locks while blocked in `platform::driver_gate::run_plan_gated(true, ..)`
-    /// behind a serving worker's `enter_collective_eager_scope()` never AB-BA deadlocks with the
+    /// behind a serving worker's `GroupHold::enter(GroupMode::Eager)` never AB-BA deadlocks with the
     /// serving worker invoking its own `PackageModel` and `Kernels` stores.
     #[test]
     fn clone_instance_isolates_wasm_model_and_kernel_stores_from_driver_gate_abba() {
@@ -2272,7 +2272,7 @@ mod tests {
         }
 
         // Deterministic AB-BA concurrency check (zero sleep/yield/timeout):
-        // Thread B (serving worker) holds Side A (`enter_collective_eager_scope`).
+        // Thread B (serving worker) holds Side A (`GroupHold::enter(GroupMode::Eager)`).
         // Thread A (capture thread) holds BOTH `capture.instance.0` AND `capture.kernels.loaded().0`,
         // signals Thread B, then blocks inside `driver_gate::run_plan_gated(true, ..)` waiting for
         // Side A to drain. While holding Side A, Thread B locks BOTH `serving.instance.0` and
@@ -2294,7 +2294,8 @@ mod tests {
             });
         });
 
-        let eager_scope = platform::driver_gate::enter_collective_eager_scope();
+        let eager_scope =
+            platform::driver_gate::GroupHold::enter(platform::driver_gate::GroupMode::Eager);
         b_in_eager.wait();
         a_locked_rx.recv().unwrap();
 
