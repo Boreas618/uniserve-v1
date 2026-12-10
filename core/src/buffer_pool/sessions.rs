@@ -3609,6 +3609,25 @@ impl BufferPool {
                     let effects =
                         self.ledger_take(name, super::arena::Input::Lease { lessee: queue });
                     self.apply(effects);
+                    let mut ci: usize = 0;
+                    while ci < arena_ids.len()
+                        invariant
+                            self.inv(),
+                            held_eq(self._ghost_held@, old(self)._ghost_held@),
+                            held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                            held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                            super::keeps_outputs(*old(self), *self),
+                            self.workload.now == old(self).workload.now,
+                            self.topology.regions@.len() == old(self).topology.regions@.len(),
+                            0 <= ci <= arena_ids@.len(),
+                        decreases arena_ids@.len() - ci,
+                    {
+                        let aid = arena_ids[ci];
+                        if aid <= 255 {
+                            self.set_region_target_units(aid as u8, None);
+                        }
+                        ci = ci + 1;
+                    }
                     if prev_client != client {
                         self.purge_dual_mutable_on_takeover(name, arena_ids.as_slice());
                     }
@@ -3668,6 +3687,25 @@ impl BufferPool {
                             self.handoffs.imported_by_block.dom_spec(),
                         );
                     }
+                    let mut ci: usize = 0;
+                    while ci < shared.len()
+                        invariant
+                            self.inv(),
+                            held_eq(self._ghost_held@, old(self)._ghost_held@),
+                            held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                            held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                            super::keeps_outputs(*old(self), *self),
+                            self.workload.now == old(self).workload.now,
+                            self.topology.regions@.len() == old(self).topology.regions@.len(),
+                            0 <= ci <= shared@.len(),
+                        decreases shared@.len() - ci,
+                    {
+                        let aid = shared[ci].0;
+                        if aid <= 255 {
+                            self.set_region_target_units(aid as u8, None);
+                        }
+                        ci = ci + 1;
+                    }
                 }
             }
             // 2. Epoch-private dual-mutable (`kv_rw`) ledger (`LEDGER_MUTABLE`, IDs starting at
@@ -3695,6 +3733,25 @@ impl BufferPool {
                             self.store.cache.vals_spec(),
                             self.handoffs.imported_by_block.dom_spec(),
                         );
+                    }
+                    let mut ci: usize = 0;
+                    while ci < private_rw.len()
+                        invariant
+                            self.inv(),
+                            held_eq(self._ghost_held@, old(self)._ghost_held@),
+                            held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                            held_eq(self._ghost_commit@, old(self)._ghost_commit@),
+                            super::keeps_outputs(*old(self), *self),
+                            self.workload.now == old(self).workload.now,
+                            self.topology.regions@.len() == old(self).topology.regions@.len(),
+                            0 <= ci <= private_rw@.len(),
+                        decreases private_rw@.len() - ci,
+                    {
+                        let aid = private_rw[ci].0;
+                        if aid <= 255 {
+                            self.set_region_target_units(aid as u8, None);
+                        }
+                        ci = ci + 1;
                     }
                 }
             }
