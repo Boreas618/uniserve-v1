@@ -338,13 +338,13 @@ impl HyperConnection {
     /// Normalizes and mixes `streams` (`[tokens, C · H]`) into the read-out representation
     /// `[tokens, H]` for a terminal mixer (`injects == false`).
     ///
-    /// On Blackwell GPUs for the `C = 4, H = 2560, rank = 320` BF16 read-out shape (`tokens <= 128`),
-    /// fuses all five steps (`hc_norm`, `down`, `low_act`, `up`, `mix_gate`) into one cooperative
-    /// PDL kernel over raw weights without materializing `[tokens, C · H]` gate activations.
+    /// On SM10x devices (`capability >= (10, 0)`) when matching the compiled `hyper_mixer.cu`
+    /// BF16 template contract (`tokens <= 128`), fuses all five steps (`hc_norm`, `down`,
+    /// `low_act`, `up`, `mix_gate`) into one cooperative PDL kernel over raw weights without
+    /// materializing `[tokens, C · H]` gate activations.
     pub fn norm_mix(&self, streams: &Tensor) -> Result<Tensor> {
-        const FUSED_STREAMS: usize = 4;
-        const FUSED_HIDDEN: usize = 2560;
-        const FUSED_RANK: usize = 320;
+        use crate::ops::{SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS};
+
         const FUSED_MAX_TOKENS: usize = 128;
         const FUSED_SPLITS: usize = 8;
 
@@ -359,9 +359,9 @@ impl HyperConnection {
         if !self.injects
             && tokens <= FUSED_MAX_TOKENS
             && streams.dtype() == DType::Bf16
-            && self.streams.streams == FUSED_STREAMS
-            && self.streams.hidden == FUSED_HIDDEN
-            && self.rank == FUSED_RANK
+            && self.streams.streams == SPARSE_STREAMS
+            && self.streams.hidden == SPARSE_HIDDEN
+            && self.rank == SPARSE_GATE_RANK
             && self.hc_norm.weight().dtype() == DType::Bf16
             && compute::properties()?.capability >= (10, 0)
             && let Some(down_w) = self.input_mix_weight_down.dense_weight()
@@ -372,10 +372,9 @@ impl HyperConnection {
             let streams = streams.contiguous()?;
             let width = self.streams.width();
             let mut norm_buf = Tensor::temporary(&[tokens, width], DType::Bf16);
-            let mut partial_buf =
-                Tensor::temporary(&[tokens, FUSED_SPLITS, FUSED_RANK], DType::F32);
-            let mut low_buf = Tensor::temporary(&[tokens, FUSED_RANK], DType::Bf16);
-            let mut out = Tensor::temporary(&[tokens, FUSED_HIDDEN], DType::Bf16);
+            let mut partial_buf = Tensor::temporary(&[tokens, FUSED_SPLITS, self.rank], DType::F32);
+            let mut low_buf = Tensor::temporary(&[tokens, self.rank], DType::Bf16);
+            let mut out = Tensor::temporary(&[tokens, self.streams.hidden], DType::Bf16);
             let module = compute::module(HYPER_MIXER_CUDA, &[])?;
             compute::launch(
                 &module,

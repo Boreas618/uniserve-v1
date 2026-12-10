@@ -2302,7 +2302,7 @@ impl BufferPool {
                     }
                     self.reclaim_all(gone);
                     self.evict_client_imported_in_region(client, region);
-                    return Ok(Some(Completion::Shortage { owner: Some(owner) }));
+                    return Ok(Some(Completion::Shortage { owner: Some(owner), rollback_pages: Vec::new() }));
                 }
             }
             let ghost alloc_v = allocated;
@@ -3462,6 +3462,7 @@ impl BufferPool {
     /// shared and visible under P5 (`pins_visible_wf`), while `imp: 1 -> 0` and `cd: 0 -> 1`
     /// preserves `block_roles_ok_fields` and `refs_balanced_fields`.
     #[verifier::spinoff_prover]
+    #[verifier::rlimit(25)]
     fn promote_imported_swap(
         &mut self,
         client: ClientId,
@@ -3540,6 +3541,30 @@ impl BufferPool {
         let ghost pre_imp_rev = self.handoffs.imported_by_block.map_view();
         let removed = self.handoffs.imported_sources.remove(&imp_key);
         let _ = self.handoffs.imported_by_block.remove(&block);
+        let imp_region = self.store.region(block);
+        let bucket_key = (imp_key.client, imp_region);
+        if let Some(mut bucket) = self.handoffs.imported_by_client_region.remove(&bucket_key) {
+            let mut bi: usize = 0;
+            while bi < bucket.len()
+                invariant
+                    0 <= bi <= bucket@.len(),
+                decreases bucket@.len() - bi,
+            {
+                if bucket[bi] == imp_key {
+                    let last = bucket.len() - 1;
+                    if bi < last {
+                        let tail = bucket[last];
+                        bucket.set(bi, tail);
+                    }
+                    let _ = bucket.pop();
+                    break;
+                }
+                bi = bi + 1;
+            }
+            if bucket.len() > 0 {
+                let _ = self.handoffs.imported_by_client_region.insert(bucket_key, bucket);
+            }
+        }
         let _ = (client, removed);
         let ghost pre_tk = self.store.trial_keys;
         let key = *self.store.cache.key_at(cidx);
@@ -3597,6 +3622,14 @@ impl BufferPool {
             assert(self.store.cache.vals_spec() =~= pre_cache_vals.update(cidx as int, new_entry));
             assert(new_entry.device@ =~= pre_entry.device@.push((block, maker)));
             assert(new_entry.host == pre_entry.host);
+            super::lemma_extents_unheld_sound_cache_update(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache_vals,
+                self.store.cache.vals_spec(),
+                cidx as int,
+            );
             assert(self.store.cache.map_view() =~= pre_cache_map.insert(cache_key, new_entry));
 
             assert forall|b: BlockId| #[trigger] seq_sum(self.handoffs.imported_sources.vals_spec(), f_bid_count(b))

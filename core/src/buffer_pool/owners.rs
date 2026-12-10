@@ -1158,7 +1158,7 @@ impl BufferPool {
         let slots = self.workload.groups.val_at(gidx).slots;
         let (block_id, slot) = match self.take_row_and_alloc_block(slots) {
             Some(pair) => pair,
-            None => return Ok(Some(Completion::Shortage { owner: Some(owner) })),
+            None => return Ok(Some(Completion::Shortage { owner: Some(owner), rollback_pages: Vec::new() })),
         };
         let class_count = match self.topology.classes_find(client) {
             Some(cidx) => self.topology.classes.val_at(cidx).0.len(),

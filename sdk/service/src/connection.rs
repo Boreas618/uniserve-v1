@@ -1254,7 +1254,7 @@ pub fn receive_buffer_bytes(socket: BorrowedFd<'_>) -> io::Result<usize> {
 /// Makes a TCP connection fail when its peer's host stops responding, as `liveness` states: an
 /// idle connection is probed after half of the bound and fails when the probes, spread over the
 /// other half, go without a response; sent data left unacknowledged fails it after the whole bound.
-fn keep_alive(stream: &TcpStream, liveness: Liveness) -> io::Result<()> {
+pub fn keep_alive(stream: &TcpStream, liveness: Liveness) -> io::Result<()> {
     use rustix::net::sockopt;
 
     let half = liveness.bound / 2;

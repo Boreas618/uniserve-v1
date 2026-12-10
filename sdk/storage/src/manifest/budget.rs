@@ -207,10 +207,10 @@ mod tests {
                 bytes_per_second: 200_000_000_000,
             },
         ];
-        // Both GPUs share a 320 GB/s Grace C2C pool -> each scales to 160 / 200 = 0.80.
+        // Both GPUs share a 320 GB/s host-node pool -> each scales to 160 / 200 = 0.80.
         let pools = vec![PoolBandwidth {
             pool: Pool {
-                kind: PoolKind::Grace { numa_node: 0 },
+                kind: PoolKind::HostNode { numa_node: 0 },
                 links: vec![h2g0.clone(), h2g1.clone()],
             },
             bytes_per_second: 320_000_000_000,

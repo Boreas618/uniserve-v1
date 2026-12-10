@@ -333,7 +333,7 @@ impl Request {
                 Self::Finish {.. }
                     | Self::Prefetch {.. }
                     | Self::List
-                    | Self::Resize {.. }
+                    | Self::SetTarget {.. }
                     | Self::Replicate {.. }
                     | Self::Import {.. }
             ),
@@ -364,7 +364,7 @@ impl Request {
                 push_u64_le(record, id.0);
                 record.push(16);
             }
-            Self::Resize { arena, bytes } => {
+            Self::SetTarget { arena, bytes } => {
                 push_u64_le(record, id.0);
                 record.push(17);
                 push_u32_le(record, *arena);
@@ -477,7 +477,7 @@ impl Request {
             Self::Finish {.. }
             | Self::Prefetch {.. }
             | Self::List
-            | Self::Resize {.. }
+            | Self::SetTarget {.. }
             | Self::Replicate {.. }
             | Self::Import {.. } => self.encode_part_c(id, record),
             Self::Grow {.. }
@@ -1138,7 +1138,7 @@ impl Request {
             })),
             15 => Self::decode_prefetch(Ghost(id), reader),
             16 => Ok(DecodedRequest::Ready(Self::List)),
-            17 => Ok(DecodedRequest::Ready(Self::Resize {
+            17 => Ok(DecodedRequest::Ready(Self::SetTarget {
                 arena: reader.word()?,
                 bytes: reader.long()?,
             })),

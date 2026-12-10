@@ -2006,7 +2006,7 @@ impl BufferPool {
                     }
                 },
             },
-            Request::Evict { .. } | Request::List | Request::Resize { .. } => Err(Cause::Request),
+            Request::Evict { .. } | Request::List | Request::SetTarget { .. } => Err(Cause::Request),
             Request::Clone {
                 owner,
                 class,

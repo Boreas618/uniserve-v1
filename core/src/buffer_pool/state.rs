@@ -5731,38 +5731,6 @@ impl BufferPool {
         }
     }
 
-    /// Whether `region` is the immutable (`ro`) half of any `[rw, ro]` dual-arena pair declared by
-    /// an open group.
-    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-    pub(crate) fn region_is_immutable(&self, region: u8) -> (yes: bool)
-        requires
-            self.inv(),
-    {
-        let mut g: usize = 0;
-        while g < self.workload.groups.len()
-            invariant
-                self.inv(),
-                0 <= g <= self.workload.groups.keys_spec().len(),
-            decreases self.workload.groups.keys_spec().len() - g,
-        {
-            let group = self.workload.groups.val_at(g);
-            let mut c: usize = 0;
-            while c < group.regions.len()
-                invariant
-                    0 <= c <= group.regions@.len(),
-                decreases group.regions@.len() - c,
-            {
-                let regs = &group.regions[c];
-                if regs.len() == 2 && regs[0] != regs[1] && regs[1] == region {
-                    return true;
-                }
-                c = c + 1;
-            }
-            g = g + 1;
-        }
-        false
-    }
-
     /// O(1) check whether block `bid` is currently indexed as a device copy under `key` in
     /// `self.store.cache`.
     fn is_block_cached_device_at(&self, bid: BlockId, key: &Key) -> (res: bool)
@@ -5803,7 +5771,7 @@ impl BufferPool {
 
     /// O(1) check whether block `bid` is currently indexed as a device copy in `self.store.cache`,
     /// probing `self.store.cached(bid)` directly instead of scanning the full cache.
-    fn is_block_cached_device(&self, bid: BlockId) -> (res: bool)
+    pub(crate) fn is_block_cached_device(&self, bid: BlockId) -> (res: bool)
         requires
             self.inv(),
         ensures
@@ -5820,9 +5788,9 @@ impl BufferPool {
     /// `Hold::Live` range (`!block_unheld_cached_spec`). No tail reclaim may target below this
     /// bound (`TailReclaimSafe` / `NoReclaimBelowReach`).
     ///
-    /// Walks the arena's extent leaves in reverse offset order with zero heap allocation and
-    /// stops at the first pinned range: because held ranges are strictly ordered and disjoint,
-    /// the highest-offset pinned range strictly dominates the end offset of every earlier range.
+    /// Scans per-leaf `max_pinned_end` summaries in reverse leaf order (`O(N / LEAF)`) with zero
+    /// hash lookups and zero heap allocation: the first leaf with `max_pinned_end > 0` strictly
+    /// dominates every earlier leaf and every entry within itself.
     pub fn running_reach(&self, region: u8) -> (reach: u64)
         requires
             self.inv(),
@@ -5835,6 +5803,7 @@ impl BufferPool {
             Some(idx) => idx,
             None => return 0,
         };
+        let ghost lkey = self.paging.ledgers.keys_spec()[lidx as int];
         proof {
             self.paging.ledgers.lemma_map_view_at(lidx as int);
         }
@@ -5844,14 +5813,19 @@ impl BufferPool {
         };
         proof {
             ext.lemma_leaf_partition();
+            reveal(super::extents_unheld_sound);
         }
         let mut li: usize = ext.leaf_count();
         while li > 0
             invariant
                 self.inv(),
+                self.paging.ledgers.dom_spec().contains(lkey),
+                self.paging.ledgers.map_view()[lkey] == self.paging.ledgers.vals_spec()[lidx as int],
                 ext@ == self.arena_held_seq_spec(region),
                 super::arena::ordered(ext@),
                 forall|m: int| 0 <= m < ext@.len() ==> super::arena::held_end(#[trigger] ext@[m]) <= u64::MAX as int,
+                forall|h: super::arena::Held| ext.unheld_contains_spec(h)
+                    ==> self.paging.ledgers.map_view()[lkey].unheld_contains_spec(region as u32, h),
                 0 <= li <= ext.leaf_count_spec(),
                 0 <= ext.leaf_start_spec(li as int) <= ext@.len(),
                 forall|k: int| ext.leaf_start_spec(li as int) <= k < ext@.len()
@@ -5859,191 +5833,56 @@ impl BufferPool {
             decreases li,
         {
             li = li - 1;
-            let leaf = ext.leaf_at(li);
-            proof {
-                ext.lemma_leaf_partition();
-            }
-            let mut lj: usize = leaf.len();
-            while lj > 0
-                invariant
-                    self.inv(),
-                    ext@ == self.arena_held_seq_spec(region),
-                    super::arena::ordered(ext@),
-                    forall|m: int| 0 <= m < ext@.len() ==> super::arena::held_end(#[trigger] ext@[m]) <= u64::MAX as int,
-                    0 <= li < ext.leaf_count_spec(),
-                    leaf@ == ext.leaf_spec(li as int),
-                    0 <= lj <= leaf@.len(),
-                    0 <= ext.leaf_start_spec(li as int),
-                    ext.leaf_start_spec(li as int) + lj as int <= ext@.len(),
-                    forall|k: int| ext.leaf_start_spec(li as int) + lj as int <= k < ext@.len()
-                        ==> !self.held_range_pinned_spec(region, #[trigger] ext@[k]),
-                decreases lj,
-            {
-                lj = lj - 1;
-                let h = leaf[lj];
-                let unheld_cached = match h.hold {
-                    super::arena::Hold::Live(_) => {
-                        let place = (region as u32, h.offset);
-                        match self.paging.places.get(&place) {
-                            Some(bid_ref) => {
-                                let bid = *bid_ref as BlockId;
-                                if bid < self.store.blocks.len() {
-                                    match &self.store.blocks[bid] {
-                                        Some(block) => block.refs <= 1 && self.is_block_cached_device(bid),
-                                        None => false,
-                                    }
-                                } else {
-                                    false
-                                }
-                            },
-                            None => false,
-                        }
-                    },
-                    super::arena::Hold::Retired { .. } | super::arena::Hold::Moving { .. } => false,
-                };
-                if !unheld_cached {
-                    let ghost g = ext.leaf_start_spec(li as int) + lj as int;
-                    proof {
-                        ext.lemma_leaf_partition();
-                        assert(ext@[g] == h);
-                        assert(super::arena::held_end(ext@[g]) <= u64::MAX as int);
-                    }
-                    let end = h.offset + h.bytes;
-                    proof {
-                        assert forall|k: int| 0 <= k < ext@.len()
-                            && self.held_range_pinned_spec(region, #[trigger] ext@[k])
-                        implies super::arena::held_end(ext@[k]) <= end as int by {
-                            if k < g {
-                                super::arena::lemma_ordered_before(ext@, k, g);
-                            } else if k > g {
-                                assert(!self.held_range_pinned_spec(region, ext@[k]));
-                            }
-                        };
-                    }
-                    return end;
-                }
+            let leaf_max = ext.leaf_max_pinned_end(li);
+            if leaf_max > 0 {
                 proof {
                     ext.lemma_leaf_partition();
-                    let g = ext.leaf_start_spec(li as int) + lj as int;
-                    assert(ext@[g] == h);
-                    assert(!self.held_range_pinned_spec(region, ext@[g]));
+                    reveal(super::extents_unheld_sound);
+                    let j0 = choose|j: int| 0 <= j < ext.leaf_spec(li as int).len()
+                        && super::arena::extents::sat_end_spec(#[trigger] ext.leaf_spec(li as int)[j]) == leaf_max;
+                    let g0 = ext.leaf_start_spec(li as int) + j0;
+                    assert(ext@[g0] == ext.leaf_spec(li as int)[j0]);
+                    assert(super::arena::held_end(ext@[g0]) == leaf_max as int);
+                    assert forall|k: int| 0 <= k < ext@.len()
+                        && self.held_range_pinned_spec(region, #[trigger] ext@[k])
+                    implies super::arena::held_end(ext@[k]) <= leaf_max as int by {
+                        if k < ext.leaf_start_spec(li as int) {
+                            super::arena::lemma_ordered_before(ext@, k, g0);
+                        } else if k < ext.leaf_start_spec(li as int + 1) {
+                            let j = k - ext.leaf_start_spec(li as int);
+                            assert(ext@[k] == ext.leaf_spec(li as int)[j]);
+                            if ext.unheld_contains_spec(ext@[k]) {
+                                assert(self.paging.ledgers.map_view()[lkey].unheld_contains_spec(region as u32, ext@[k]));
+                                assert(!self.held_range_pinned_spec(region, ext@[k]));
+                            }
+                            assert(super::arena::extents::sat_end_spec(ext@[k]) <= leaf_max);
+                            assert(super::arena::held_end(ext@[k]) <= leaf_max as int);
+                        } else {
+                            assert(!self.held_range_pinned_spec(region, ext@[k]));
+                        }
+                    };
                 }
+                return leaf_max;
+            }
+            proof {
+                ext.lemma_leaf_partition();
+                reveal(super::extents_unheld_sound);
+                assert forall|k: int| ext.leaf_start_spec(li as int) <= k < ext@.len()
+                implies !self.held_range_pinned_spec(region, #[trigger] ext@[k]) by {
+                    if k < ext.leaf_start_spec(li as int + 1) {
+                        let j = k - ext.leaf_start_spec(li as int);
+                        assert(ext@[k] == ext.leaf_spec(li as int)[j]);
+                        assert(ext.unheld_contains_spec(ext@[k]));
+                        assert(self.paging.ledgers.map_view()[lkey].unheld_contains_spec(region as u32, ext@[k]));
+                        assert(!self.held_range_pinned_spec(region, ext@[k]));
+                    }
+                };
             }
         }
         proof {
             ext.lemma_leaf_partition();
         }
         0
-    }
-
-    /// Authoritative unheld device-cached blocks reaching strictly past `bound_bytes` in `region`,
-    /// returning `(block_id, key, block_region)`, computed in `O(log N + |tail|)` directly from
-    /// the arena's extent tail instead of scanning the full cache.
-    pub fn tail_unheld_blocks(&self, region: u8, bound_bytes: u64) -> (blocks: Vec<(BlockId, Key, u8)>)
-        requires
-            self.inv(),
-        ensures
-            forall|j: int| 0 <= j < blocks@.len() ==> {
-                let (bid, key, _) = #[trigger] blocks@[j];
-                &&& self.block_unheld_cached_spec(bid)
-                &&& self.cache_contains_spec(key)
-                &&& self.block_reaches_past_spec(bid, region as u32, bound_bytes)
-            },
-    {
-        let lidx = match self.arena_ledger(region) {
-            Some(idx) => idx,
-            None => return Vec::new(),
-        };
-        proof {
-            self.paging.ledgers.lemma_map_view_at(lidx as int);
-        }
-        let ext = match self.paging.ledgers.val_at(lidx).arena_extents(region as u32) {
-            Some(e) => e,
-            None => return Vec::new(),
-        };
-        let tail = ext.held_past(bound_bytes);
-        let mut out: Vec<(BlockId, Key, u8)> = Vec::new();
-        let mut seen: DenseMap<BlockId, ()> = DenseMap::new();
-        let mut i: usize = 0;
-        while i < tail.len()
-            invariant
-                self.inv(),
-                seen.wf(),
-                0 <= i <= tail@.len(),
-                forall|j: int| 0 <= j < out@.len() ==> {
-                    let (bid, key, _) = #[trigger] out@[j];
-                    &&& self.block_unheld_cached_spec(bid)
-                    &&& self.cache_contains_spec(key)
-                    &&& self.block_reaches_past_spec(bid, region as u32, bound_bytes)
-                },
-            decreases tail@.len() - i,
-        {
-            let h = tail[i];
-            if let super::arena::Hold::Live(_) = h.hold {
-                let place = (region as u32, h.offset);
-                if let Some(bid_ref) = self.paging.places.get(&place) {
-                    let bid = *bid_ref as BlockId;
-                    if seen.find(&bid).is_none() {
-                        let _ = seen.insert(bid, ());
-                        if bid < self.store.blocks.len() {
-                            if let Some(block) = &self.store.blocks[bid] {
-                                if block.refs <= 1 {
-                                    if let Some(key) = block.cached {
-                                        if self.is_block_cached_device_at(bid, &key)
-                                            && self.reaches_past(bid, region as u32, bound_bytes)
-                                        {
-                                            let ghost before = out@;
-                                            out.push((bid, key, block.region()));
-                                            proof {
-                                                assert forall|j: int| 0 <= j < out@.len() implies {
-                                                    let (b, k, _) = #[trigger] out@[j];
-                                                    &&& self.block_unheld_cached_spec(b)
-                                                    &&& self.cache_contains_spec(k)
-                                                    &&& self.block_reaches_past_spec(b, region as u32, bound_bytes)
-                                                } by {
-                                                    if j < before.len() {
-                                                        assert(out@[j] == before[j]);
-                                                    }
-                                                };
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            i = i + 1;
-        }
-        out
-    }
-
-    /// Computes the authoritative safe tail-reclaim plan for `region`: `safe_bound_bytes` is never
-    /// below [`Self::running_reach`] (`TailReclaimSafe` / `NoReclaimBelowReach`).
-    #[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-    pub fn plan_tail_reclaim(&self, region: u8, retained: bool, target_bytes: u64) -> (plan: TailReclaimPlan)
-        requires
-            self.inv(),
-        ensures
-            plan.region == region,
-            plan.safe_bound_bytes >= plan.running_reach_bytes,
-            plan.safe_bound_bytes >= target_bytes,
-            forall|i: int| 0 <= i < self.arena_held_seq_spec(region).len()
-                && self.held_range_pinned_spec(region, #[trigger] self.arena_held_seq_spec(region)[i])
-                ==> super::arena::held_end(self.arena_held_seq_spec(region)[i]) <= plan.safe_bound_bytes as int,
-    {
-        let reach_bytes = self.region_reach(region);
-        let running_reach_bytes = self.running_reach(region);
-        let safe_bound_bytes = safe_reclaim_bound(running_reach_bytes, target_bytes);
-        let is_immutable = retained || self.region_is_immutable(region);
-        TailReclaimPlan {
-            region,
-            reach_bytes,
-            running_reach_bytes,
-            safe_bound_bytes,
-            is_immutable,
-        }
     }
 
 }
@@ -6061,17 +5900,6 @@ pub struct TailReclaimEntry {
     pub immediately_free_bytes: u64,
     pub unpinned_tail_bytes: u64,
     pub releasable_bytes: u64,
-}
-
-/// Authoritative tail-reclaim plan computed directly from [`BufferPool`].
-#[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TailReclaimPlan {
-    pub region: u8,
-    pub reach_bytes: u64,
-    pub running_reach_bytes: u64,
-    pub safe_bound_bytes: u64,
-    pub is_immutable: bool,
 }
 
 /// Safe tail-reclaim bound that never cuts below `running_reach_bytes` (`NoReclaimBelowReach`).

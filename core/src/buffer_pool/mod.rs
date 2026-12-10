@@ -67,8 +67,6 @@ pub use crate::storage::Class;
 
 pub use image::{FORMATS, Snapshot};
 pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
-#[cfg(any(verus_keep_ghost, test, feature = "verification"))]
-pub use state::TailReclaimPlan;
 pub use state::{
     TailReclaimEntry, allows_switch_reclaim_bound, reclaimable_tail_order, safe_reclaim_bound,
 };
@@ -279,6 +277,12 @@ impl BufferPool {
         &&& self.refs_balanced()
         &&& regions_covered(self.topology.regions@, self.store.blocks@)
         &&& self.roles_inv()
+        &&& extents_unheld_sound(
+            self.paging.ledgers.map_view(),
+            self.paging.places.map_view(),
+            self.store.blocks@,
+            self.store.cache.vals_spec(),
+        )
     }
 
     /// Quiescent public safety invariant enforced across every external [`BufferPool`] and
@@ -379,6 +383,7 @@ impl BufferPool {
             reveal(immutable_partners_wf);
             reveal(trial_keys_wf);
             reveal(non_paged_keys_wf);
+            reveal(extents_unheld_sound);
             res.lemma_new_refines_spec_safety();
         }
         res

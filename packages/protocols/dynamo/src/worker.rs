@@ -82,6 +82,12 @@ pub struct Settings {
     /// routers dial at the host of [`Self::address`]. The schedulers state their pages while
     /// the deployment states `kv_events_config.endpoint`.
     pub events: Option<u16>,
+    /// Maximum per-call etcd timeout permitted on the shared event-plane probe thread.
+    pub probe_timeout: Duration,
+    /// Initial retry backoff after an event-plane etcd refresh failure.
+    pub retry_backoff: Duration,
+    /// Maximum binary shift applied to [`Self::retry_backoff`] on consecutive failures.
+    pub max_retry_shift: u32,
 }
 
 impl Settings {
@@ -100,6 +106,9 @@ impl Settings {
             files: Map::new(),
             planner: true,
             events: None,
+            probe_timeout: Duration::from_millis(500),
+            retry_backoff: Duration::from_secs(1),
+            max_retry_shift: 4,
         }
     }
 }
@@ -502,121 +511,48 @@ fn stated(count: u32) -> Option<u64> {
 const CHECKPOINT_MAGIC: [u8; 4] = *b"DYNW";
 const CHECKPOINT_VERSION: u8 = 1;
 
+/// Wire payload stored by [`Worker`] through [`hlse::encode_checkpoint`].
+type WorkerCheckpoint = (
+    bool,
+    Option<(i64, u64, u32)>,
+    Option<(i64, Option<u64>, bool)>,
+);
+
 impl hlse::Checkpointable for Worker {
     fn save(&mut self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 1 + 1 + 21 + 26);
-        out.extend_from_slice(&CHECKPOINT_MAGIC);
-        out.push(CHECKPOINT_VERSION);
-        out.push(u8::from(self.retired));
-        match self.lease {
-            Some(lease) => {
-                out.push(1);
-                out.extend_from_slice(&lease.id.to_le_bytes());
-                out.extend_from_slice(&lease.instance.to_le_bytes());
-                out.extend_from_slice(&lease.ranks.to_le_bytes());
-            }
-            None => out.push(0),
-        }
-        match self.applying {
-            Some(applying) => {
-                out.push(1);
-                out.extend_from_slice(&applying.decision.to_le_bytes());
-                match applying.proposed {
-                    Some(at) => {
-                        out.push(1);
-                        out.extend_from_slice(&at.as_nanos().to_le_bytes());
-                    }
-                    None => out.push(0),
-                }
-                out.push(u8::from(applying.refused));
-            }
-            None => out.push(0),
-        }
-        out
+        let lease = self
+            .lease
+            .map(|lease| (lease.id, lease.instance, lease.ranks));
+        let applying = self.applying.map(|applying| {
+            (
+                applying.decision,
+                applying.proposed.map(Instant::as_nanos),
+                applying.refused,
+            )
+        });
+        let payload: WorkerCheckpoint = (self.retired, lease, applying);
+        hlse::encode_checkpoint(CHECKPOINT_MAGIC, CHECKPOINT_VERSION, &payload)
     }
 
     fn restore(&mut self, state: Vec<u8>) {
-        if state.len() < 7 || state[0..4] != CHECKPOINT_MAGIC || state[4] != CHECKPOINT_VERSION {
-            return;
-        }
-        fn take<'a>(buf: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = buf.split_at_checked(n)?;
-            *buf = rest;
-            Some(head)
-        }
-        let mut cursor = &state[5..];
-        let Some(&[retired]) = take(&mut cursor, 1) else {
+        let Some((retired, lease, applying)) = hlse::decode_checkpoint::<WorkerCheckpoint>(
+            CHECKPOINT_MAGIC,
+            CHECKPOINT_VERSION,
+            &state,
+        ) else {
             return;
         };
-        let Some(&[has_lease]) = take(&mut cursor, 1) else {
-            return;
-        };
-        let lease = if has_lease == 1 {
-            let Some(id_bytes) = take(&mut cursor, 8) else {
-                return;
-            };
-            let Some(inst_bytes) = take(&mut cursor, 8) else {
-                return;
-            };
-            let Some(ranks_bytes) = take(&mut cursor, 4) else {
-                return;
-            };
-            let (Ok(id), Ok(inst), Ok(ranks)) = (
-                id_bytes.try_into().map(i64::from_le_bytes),
-                inst_bytes.try_into().map(u64::from_le_bytes),
-                ranks_bytes.try_into().map(u32::from_le_bytes),
-            ) else {
-                return;
-            };
-            Some(Lease {
-                id,
-                instance: inst,
-                ranks,
-            })
-        } else {
-            None
-        };
-        let Some(&[has_applying]) = take(&mut cursor, 1) else {
-            return;
-        };
-        let applying = if has_applying == 1 {
-            let Some(dec_bytes) = take(&mut cursor, 8) else {
-                return;
-            };
-            let Some(&[has_proposed]) = take(&mut cursor, 1) else {
-                return;
-            };
-            let proposed = if has_proposed == 1 {
-                let Some(at_bytes) = take(&mut cursor, 8) else {
-                    return;
-                };
-                let Ok(at) = at_bytes.try_into().map(u64::from_le_bytes) else {
-                    return;
-                };
-                Some(Instant::from_nanos(at))
-            } else {
-                None
-            };
-            let Some(&[refused]) = take(&mut cursor, 1) else {
-                return;
-            };
-            let Ok(decision) = dec_bytes.try_into().map(i64::from_le_bytes) else {
-                return;
-            };
-            Some(Applying {
-                decision,
-                proposed,
-                refused: refused != 0,
-            })
-        } else {
-            None
-        };
-        if !cursor.is_empty() {
-            return;
-        }
-        self.retired = retired != 0;
-        self.lease = lease;
-        self.applying = applying;
+        self.retired = retired;
+        self.lease = lease.map(|(id, instance, ranks)| Lease {
+            id,
+            instance,
+            ranks,
+        });
+        self.applying = applying.map(|(decision, proposed, refused)| Applying {
+            decision,
+            proposed: proposed.map(Instant::from_nanos),
+            refused,
+        });
     }
 }
 

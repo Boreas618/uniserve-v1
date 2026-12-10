@@ -37,6 +37,10 @@ pub(crate) struct Handoffs {
     /// O(1) reverse index of [`Self::imported_sources`], mapping each indexed [`BlockId`] back
     /// to its unique [`ImportSourceKey`] (guaranteed unique by `imp <= 1`).
     pub(crate) imported_by_block: DenseMap<BlockId, ImportSourceKey>,
+    /// Secondary index of [`Self::imported_sources`] keyed by `(client, region)` so per-session
+    /// region reclamation runs in `O(|entries in (client, region)|)` instead of scanning the full
+    /// `imported_sources` table.
+    pub(crate) imported_by_client_region: DenseMap<(ClientId, u8), Vec<ImportSourceKey>>,
     /// The blocks of a lend another host's Storage Server borrowed.
     pub(crate) borrows: DenseMap<(u64, ClientId, OwnerId), Vec<BlockId>>,
     /// The trace id of each import's request.
@@ -54,6 +58,7 @@ impl Handoffs {
             self.imported_sources.map_view(),
             self.imported_by_block,
         )
+        &&& self.imported_by_client_region.wf()
         &&& self.borrows.wf()
         &&& self.traces.wf()
     }
@@ -77,6 +82,7 @@ impl Handoffs {
             imports: DenseMap::new(),
             imported_sources: DenseMap::new(),
             imported_by_block: DenseMap::new(),
+            imported_by_client_region: DenseMap::new(),
             borrows: DenseMap::new(),
             traces: DenseMap::new(),
         };
@@ -366,6 +372,14 @@ impl BufferPool {
         }
         let _ = self.handoffs.imported_sources.insert(key, bid);
         let _ = self.handoffs.imported_by_block.insert(bid, key);
+        let region = self.store.region(bid);
+        let bucket_key = (key.client, region);
+        let mut bucket = match self.handoffs.imported_by_client_region.remove(&bucket_key) {
+            Some(v) => v,
+            None => Vec::new(),
+        };
+        bucket.push(key);
+        let _ = self.handoffs.imported_by_client_region.insert(bucket_key, bucket);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
             reveal(imported_by_block_wf);
@@ -547,6 +561,30 @@ impl BufferPool {
             None => return None,
         };
         let _ = self.handoffs.imported_by_block.remove(&bid);
+        let region = self.store.region(bid);
+        let bucket_key = (key.client, region);
+        if let Some(mut bucket) = self.handoffs.imported_by_client_region.remove(&bucket_key) {
+            let mut bi: usize = 0;
+            while bi < bucket.len()
+                invariant
+                    0 <= bi <= bucket@.len(),
+                decreases bucket@.len() - bi,
+            {
+                if bucket[bi] == *key {
+                    let last = bucket.len() - 1;
+                    if bi < last {
+                        let tail = bucket[last];
+                        bucket.set(bi, tail);
+                    }
+                    let _ = bucket.pop();
+                    break;
+                }
+                bi = bi + 1;
+            }
+            if bucket.len() > 0 {
+                let _ = self.handoffs.imported_by_client_region.insert(bucket_key, bucket);
+            }
+        }
         proof {
             reveal(crate::collections::dense_remove_vals_spec);
             assert(self.handoffs.imported_sources.map_view() =~= pre_fwd.remove(*key));
@@ -939,22 +977,23 @@ impl BufferPool {
             final(self).handoffs.imports == old(self).handoffs.imports,
     {
         let mut stale: Vec<ImportSourceKey> = Vec::new();
-        let mut i: usize = 0;
-        while i < self.handoffs.imported_sources.len()
-            invariant
-                self.inv(),
-                0 <= i <= self.handoffs.imported_sources.keys_spec().len(),
-            decreases self.handoffs.imported_sources.keys_spec().len() - i,
-        {
-            let key = *self.handoffs.imported_sources.key_at(i);
-            let bid = *self.handoffs.imported_sources.val_at(i);
-            if key.client == client
-                && self.store.refs(bid) == 1
-                && self.store.region(bid) == region
+        if let Some(bucket) = self.handoffs.imported_by_client_region.get(&(client, region)) {
+            let mut i: usize = 0;
+            while i < bucket.len()
+                invariant
+                    self.inv(),
+                    0 <= i <= bucket@.len(),
+                decreases bucket@.len() - i,
             {
-                stale.push(key);
+                let key = bucket[i];
+                if let Some(idx) = self.handoffs.imported_sources_find(&key) {
+                    let bid = *self.handoffs.imported_sources.val_at(idx);
+                    if self.store.refs(bid) == 1 && self.store.region(bid) == region {
+                        stale.push(key);
+                    }
+                }
+                i = i + 1;
             }
-            i = i + 1;
         }
         let mut k: usize = 0;
         while k < stale.len()

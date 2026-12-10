@@ -3088,7 +3088,7 @@ fn grace(gpus: &[usize], bytes_per_second: u64) -> crate::transfer::PoolBandwidt
         .collect();
     crate::transfer::PoolBandwidth {
         pool: crate::transfer::Pool {
-            kind: crate::transfer::PoolKind::Grace { numa_node: 0 },
+            kind: crate::transfer::PoolKind::HostNode { numa_node: 0 },
             links,
         },
         bytes_per_second,
@@ -3103,7 +3103,7 @@ fn grace(gpus: &[usize], bytes_per_second: u64) -> crate::transfer::PoolBandwidt
 /// division reads over its NVLink egress (100 bytes per second) what the pool cannot carry in
 /// time: 32,000 / (320 + 100) s, the lower bound of the two budgets together.
 #[test]
-fn a_grace_pool_bounds_the_host_copies_of_both_its_gpus() {
+fn a_host_node_pool_bounds_the_host_copies_of_both_its_gpus() {
     let host_links = vec![
         link(LinkEnd::Host, LinkEnd::Device { gpu: gpu(0) }, 200),
         link(LinkEnd::Host, LinkEnd::Device { gpu: gpu(1) }, 200),

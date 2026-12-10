@@ -445,7 +445,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
                 + spec_u64_to_le_bytes(deadline)
         }
         Request::List => seq![16u8],
-        Request::Resize { arena, bytes } => {
+        Request::SetTarget { arena, bytes } => {
             seq![17u8] + spec_u32_to_le_bytes(arena) + spec_u64_to_le_bytes(bytes)
         }
         Request::Replicate { owner, class, at, from, group, after } => {
@@ -573,7 +573,9 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
                 + spec_encode_stamps(after@)
         }
         Completion::Freed { pages } => seq![25u8] + spec_encode_pages(pages@),
-        Completion::Shortage { owner } => seq![26u8] + spec_encode_opt_owner(owner),
+        Completion::Shortage { owner, rollback_pages } => {
+            seq![26u8] + spec_encode_opt_owner(owner) + spec_encode_pages(rollback_pages@)
+        }
         Completion::Returned { owner } => seq![27u8] + spec_u64_to_le_bytes(owner.0),
         Completion::Fixed { pages, fixed } => {
             seq![30u8] + spec_encode_pages(pages@) + seq![if fixed { 1u8 } else { 0u8 }]
@@ -612,7 +614,7 @@ pub open spec fn spec_request_wire_valid(req: Request) -> bool {
             &&& spec_valid_group(group)
             &&& keys@.len() <= u32::MAX
         }
-        Request::List | Request::Resize { .. } => true,
+        Request::List | Request::SetTarget { .. } => true,
         Request::Replicate { group, after, .. } => {
             &&& spec_valid_group(group)
             &&& spec_valid_stamps(after@)
@@ -655,8 +657,8 @@ pub open spec fn spec_completion_wire_valid(comp: Completion) -> bool {
         | Completion::Failed
         | Completion::Prefetched { .. }
         | Completion::Resized { .. }
-        | Completion::Shortage { .. }
         | Completion::Returned { .. } => true,
+        Completion::Shortage { rollback_pages, .. } => rollback_pages@.len() <= u32::MAX,
         Completion::Pinned { blocks, .. } => {
             &&& blocks@.len() <= u32::MAX
             &&& forall|i: int| 0 <= i < blocks@.len() ==> (#[trigger] blocks@[i])@.len() <= u32::MAX

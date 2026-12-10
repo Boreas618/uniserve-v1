@@ -174,7 +174,8 @@ fn an_import_whose_executor_is_lost_fails_and_holds_its_blocks_until_its_end() {
     assert_eq!(
         fixture.grow(3, 1),
         Some(Completion::Shortage {
-            owner: Some(OwnerId(3))
+            owner: Some(OwnerId(3)),
+            rollback_pages: Vec::new(),
         }),
         "a lost task's blocks were given to another owner"
     );
@@ -392,7 +393,8 @@ fn an_import_reads_a_running_owner_s_shared_blocks_while_it_runs_on() {
     assert_eq!(
         fixture.grow(2, 3),
         Some(Completion::Shortage {
-            owner: Some(OwnerId(2))
+            owner: Some(OwnerId(2)),
+            rollback_pages: Vec::new(),
         })
     );
     assert_eq!(
@@ -707,7 +709,8 @@ fn a_borrow_whose_connection_closes_keeps_its_blocks_until_its_revocation_is_ans
     assert_eq!(
         fixture.grow(2, before - 1),
         Some(Completion::Shortage {
-            owner: Some(OwnerId(2))
+            owner: Some(OwnerId(2)),
+            rollback_pages: Vec::new(),
         }),
         "a borrowed block was given while what reads it may still run"
     );
@@ -900,6 +903,7 @@ fn imports_across_two_replicas_that_wait_on_each_other_s_lends_end_with_the_leas
         fixture.checked();
         let short = Some(Completion::Shortage {
             owner: Some(OwnerId(2)),
+            rollback_pages: Vec::new(),
         });
         assert_eq!(asked(&mut fixture, one, crossing(3)), short);
         assert_eq!(asked(&mut fixture, two, crossing(2)), short);
@@ -2430,8 +2434,9 @@ fn shortage_reclaims_unheld_imported_sources_without_disturbing_live_owners_or_p
     );
     assert_eq!(pool.imported_sources_for(3), 1);
 
-    // Session 2 attaches owner 12 and grows 1 block: hits Shortage -> emits Shortage BEFORE Freed,
-    // reclaims ONLY session 2's unheld pos 0 (leaving live owner 11 and session 3 intact).
+    // Session 2 attaches owner 12 and grows 1 block: hits Shortage -> atomically reclaims ONLY
+    // session 2's unheld pos 0 into `Completion::Shortage { rollback_pages }` (leaving live owner
+    // 11 and session 3 intact, with zero split `Output::Freed` timing hazard).
     let _ = ask(
         &mut pool,
         &mut free,
@@ -2453,6 +2458,14 @@ fn shortage_reclaims_unheld_imported_sources_without_disturbing_live_owners_or_p
             items: vec![(OwnerId(12), vec![(0, 64)])],
         },
     );
+    let mut shortage_rollback = Vec::new();
+    for (q, r, c) in &comps {
+        if *q == q2 && *r == grow_id {
+            if let Completion::Shortage { rollback_pages, .. } = c {
+                shortage_rollback.extend(rollback_pages.iter().copied());
+            }
+        }
+    }
     assert!(
         comps
             .iter()
@@ -2460,11 +2473,16 @@ fn shortage_reclaims_unheld_imported_sources_without_disturbing_live_owners_or_p
         "expected Completion::Shortage on full kv_rw: {comps:?}"
     );
     assert!(
-        freed_out
-            .iter()
-            .any(|(q, pages)| *q == q2 && pages.iter().any(|p| p.arena == kv2)),
-        "shortage must reclaim session 2 unheld imported_sources and emit Output::Freed: {freed_out:?}"
+        shortage_rollback.iter().any(|p| p.arena == kv2),
+        "shortage must atomically return session 2's reclaimed imported_sources page inside Completion::Shortage {{ rollback_pages }}: {comps:?}, freed_out={freed_out:?}"
     );
+    assert!(
+        freed_out.is_empty(),
+        "rollback pages must travel atomically in Completion::Shortage without split Output::Freed: {freed_out:?}"
+    );
+    for p in &shortage_rollback {
+        free.entry(p.arena).or_default().insert(p.offset);
+    }
     assert_eq!(
         pool.imported_sources_for(2),
         1,

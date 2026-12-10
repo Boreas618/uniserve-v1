@@ -337,22 +337,18 @@ pub struct KvCacheConfig {
     /// ([`DEFAULT_BOUNDARY_INTERVAL`] unless stated).
     #[reload(step)]
     pub boundary_interval: NonZeroU32,
-    /// The time a copy of cached blocks the scheduler asks for may take
-    /// whatever its size, before it gives the copy up and the request
-    /// computes those tokens instead (as SGLang's `prefetch_timeout_base`):
-    /// a prefetch from the remote store, a copy between the
-    /// host and the device, and a stored trajectory's restore
-    /// ([`DEFAULT_PREFETCH_TIMEOUT_BASE`] unless stated).
-    #[serde(with = "values::duration")]
+    /// Optional fixed timeout floor for a cached-block copy before the scheduler abandons the
+    /// copy and recomputes those tokens (`kv_cache_config.prefetch_timeout_base`). When unset
+    /// alongside `prefetch_timeout_per_ki_token`, the runtime derives copy deadlines from measured
+    /// link bandwidth rather than fixed static timeouts.
+    #[serde(with = "values::optional_duration")]
     #[reload(step)]
-    pub prefetch_timeout_base: Duration,
-    /// The time such a copy may take beyond `prefetch_timeout_base` for
-    /// every 1024 tokens it moves (as SGLang's
-    /// `prefetch_timeout_per_ki_token`)
-    /// ([`DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN`] unless stated).
-    #[serde(with = "values::duration")]
+    pub prefetch_timeout_base: Option<Duration>,
+    /// Optional additional copy timeout per 1024 moved tokens
+    /// (`kv_cache_config.prefetch_timeout_per_ki_token`).
+    #[serde(with = "values::optional_duration")]
     #[reload(step)]
-    pub prefetch_timeout_per_ki_token: Duration,
+    pub prefetch_timeout_per_ki_token: Option<Duration>,
     /// How long a prefill replica keeps the KV of a request it transferred for the decode
     /// replica to import, at most: the decode replica's import returns it earlier
     /// ([`DEFAULT_LEASE`] unless stated).
@@ -411,8 +407,8 @@ impl Default for KvCacheConfig {
             host_gib: None,
             mooncake: None,
             boundary_interval: DEFAULT_BOUNDARY_INTERVAL,
-            prefetch_timeout_base: DEFAULT_PREFETCH_TIMEOUT_BASE,
-            prefetch_timeout_per_ki_token: DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN,
+            prefetch_timeout_base: None,
+            prefetch_timeout_per_ki_token: None,
             lease: DEFAULT_LEASE,
             write_protection: WriteProtection::Always,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
@@ -466,14 +462,6 @@ impl ContextKind {
 /// 64, a policy between the windows a long prompt stores to the host (one per interval) and the
 /// part of an offloaded prompt a continuation of it reuses (whole intervals).
 pub const DEFAULT_BOUNDARY_INTERVAL: NonZeroU32 = nonzero(64);
-
-/// The time a copy may take whatever its size, when the deployment states none
-/// (`kv_cache_config.prefetch_timeout_base`): one second, SGLang's default.
-pub const DEFAULT_PREFETCH_TIMEOUT_BASE: Duration = Duration::from_secs(1);
-
-/// The time a copy may take for every 1024 tokens it moves, when the deployment states none
-/// (`kv_cache_config.prefetch_timeout_per_ki_token`): a quarter second, SGLang's default.
-pub const DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN: Duration = Duration::from_millis(250);
 
 /// Speculative decoding with the model's drafter (`speculative_config`).
 ///

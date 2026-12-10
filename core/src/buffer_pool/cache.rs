@@ -77,6 +77,13 @@ impl BufferPool {
         let idx = self.store.cache.insert_or_get_index(key, entry);
         proof {
             if !old(self).store.cache.dom_spec().contains(key) {
+                lemma_extents_unheld_sound_cache_push(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    self.store.blocks@,
+                    pre_cache,
+                    self.store.cache.vals_spec(),
+                );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
                     self._ghost_held@,
@@ -234,6 +241,14 @@ impl BufferPool {
                 self.store.trial_keys,
                 key,
                 new_e,
+            );
+            lemma_extents_unheld_sound_cache_update(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache,
+                self.store.cache.vals_spec(),
+                eidx as int,
             );
             lemma_cache_drop_visible(
                 self.workload.owners.map_view(),
@@ -440,6 +455,14 @@ impl BufferPool {
                     new_entry,
                 );
             };
+            lemma_extents_unheld_sound_cache_update(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache,
+                self.store.cache.vals_spec(),
+                cidx as int,
+            );
             self._ghost_held = Ghost(held_dec(pre_gh, bid, 1));
             self._ghost_priv = Ghost(held_dec(pre_gp, bid, 1));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
@@ -797,6 +820,14 @@ impl BufferPool {
                     new_entry,
                 );
             };
+            lemma_extents_unheld_sound_cache_update(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache,
+                self.store.cache.vals_spec(),
+                cidx as int,
+            );
             lemma_cache_drop_visible(
                 self.workload.owners.map_view(),
                 self.workload.copies.map_view(),
@@ -1049,6 +1080,10 @@ impl BufferPool {
             // The cache so far keeps every copy it had.
             lemma_kept_refl(self.store.cache.map_view());
         }
+        if let Some(at) = dev_at {
+            let drop_bid = self.store.cache.val_at(cidx).device[at].0;
+            self.clear_block_unheld(drop_bid);
+        }
         let ghost pre_cache = self.store.cache.vals_spec();
         let ghost pre_map = self.store.cache.map_view();
         let ghost pre_entry = pre_cache[cidx as int];
@@ -1122,6 +1157,18 @@ impl BufferPool {
             // stays visible (P5).
             old(self).store.cache.lemma_map_view_at(cidx as int);
             reveal(trial_keys_wf);
+            lemma_extents_unheld_sound_cache_evict(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache,
+                mid_cache,
+                self.store.cache.vals_spec(),
+                cidx as int,
+                dev_at,
+                left,
+                empty,
+            );
             if empty {
                 assert(self.store.cache.map_view() =~= pre_map.remove(key));
                 lemma_trial_keys_wf_remove_key(

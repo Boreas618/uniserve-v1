@@ -1018,11 +1018,10 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                     // - For BF16 state (`32 KiB`, `4 blk/SM = 592 CTAs/wave`), TMA SMEM
                     //   (`gdn_conv_recurrent_norm_smem_kernel`) fits all large batches in one
                     //   wave when `pairs > 2 * sms`.
-                    // - For FP32 state (`64 KiB`) when `pairs > 2 * sms` and `group == 2`
-                    //   (e.g. Qwen3.6 BS=64: `512` pairs -> `256` key-head CTAs <= `2 * sms` =
-                    //   1 wave at `2 blk/SM`), `gdn_conv_recurrent_norm_khead_kernel` runs both
-                    //   value heads of each key head in one CTA with zero cluster sync, 1x Q/K
-                    //   conv1d, and overlapped L2 prefetch of head 1 during head 0 norm/writeback.
+                    // - For FP32 state (`64 KiB`) when `pairs > 2 * sms` and `group == 2`,
+                    //   `gdn_conv_recurrent_norm_khead_kernel` runs both value heads of each key
+                    //   head in one CTA with zero cluster sync, 1x Q/K conv1d, and overlapped L2
+                    //   prefetch of head 1 during head 0 norm/writeback.
                     // - For register-resident `gdn_conv_recurrent_norm_kernel`, use `cluster_v = 4`
                     //   (`64` regs, `0 B` spills) only at tiny batches (`pairs * 8 <= sms`, BS=1..2)
                     //   where 8-CTA clusters fit without GPC cluster contention; use zero-spill

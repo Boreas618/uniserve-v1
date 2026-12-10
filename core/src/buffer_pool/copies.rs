@@ -1685,7 +1685,7 @@ impl BufferPool {
                     };
                 }
                 self.release_obtained(&blocks, Ghost(old(self)._ghost_held@), Ghost(old(self)._ghost_priv@));
-                return Ok(Some(Completion::Shortage { owner: Some(owner) }));
+                return Ok(Some(Completion::Shortage { owner: Some(owner), rollback_pages: Vec::new() }));
             }
         }
         proof {
@@ -2466,7 +2466,7 @@ impl BufferPool {
         if blocks.len() < new_count as usize {
             // A shortage returns the units taken, which leaves every count as before the store.
             self.release_obtained(&blocks, Ghost(old(self)._ghost_held@), Ghost(old(self)._ghost_priv@));
-            return Ok(Some(Completion::Shortage { owner: None }));
+            return Ok(Some(Completion::Shortage { owner: None, rollback_pages: Vec::new() }));
         }
 
         let mut from: Vec<Page> = Vec::new();
@@ -2816,7 +2816,7 @@ impl BufferPool {
                 proof {
                     assert(obt_blocks.len() == 0);
                 }
-                return Ok(Some(Completion::Shortage { owner: Some(owner) }));
+                return Ok(Some(Completion::Shortage { owner: Some(owner), rollback_pages: Vec::new() }));
             }
         };
 
@@ -2906,6 +2906,7 @@ impl BufferPool {
         }))
     }
 
+    #[verifier::spinoff_prover]
     pub(crate) fn restore(
         &mut self,
         queue: QueueId,

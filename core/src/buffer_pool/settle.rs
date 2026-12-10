@@ -1898,6 +1898,14 @@ impl BufferPool {
                 key,
                 new_entry,
             );
+            super::lemma_extents_unheld_sound_cache_update(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                self.store.blocks@,
+                pre_cache,
+                self.store.cache.vals_spec(),
+                cidx as int,
+            );
             assert(block_roles_ok_fields(
                 pre_cache,
                 pre_owners,

@@ -42,9 +42,6 @@ use hlse::register;
 use hlse::stats::stats;
 use hlse::time::{Duration, Instant, secs};
 
-/// Evaluation period of [`TrialJudge`].
-const PERIOD: Duration = secs(1);
-
 /// The thresholds past which the trial controller keeps the kept side of an update. None has a
 /// default: each is measured on the deployment's own workload before it is set.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +68,8 @@ pub struct Thresholds {
     /// base rolls the update back at once ([`TargetLost::Rollback`]) or starts the engine again
     /// in its place and lets the trial go on ([`TargetLost::Relaunch`]).
     pub target_lost: TargetLost,
+    /// Evaluation period of [`TrialJudge`].
+    pub period: Duration,
 }
 
 impl Default for Thresholds {
@@ -82,6 +81,7 @@ impl Default for Thresholds {
             window: None,
             metrics: BTreeMap::new(),
             target_lost: TargetLost::Rollback,
+            period: secs(1),
         }
     }
 }
@@ -208,7 +208,7 @@ impl hlse::Checkpointable for TrialJudge {}
 
 impl Controller for TrialJudge {
     fn period(&self) -> Duration {
-        PERIOD
+        self.thresholds.period.max(Duration::from_millis(1))
     }
 
     fn tune(&mut self, _options: &Options) -> Option<Options> {
@@ -252,7 +252,7 @@ mod tests {
 
     fn options(extra: &[(&str, &str)]) -> Options {
         Options {
-            model: "qwen36".to_owned(),
+            model: "test-model".to_owned(),
             max_model_len: 131_072,
             max_num_batched_tokens: 8192,
             max_running_requests: 128,

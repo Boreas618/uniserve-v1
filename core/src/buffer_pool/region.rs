@@ -1339,6 +1339,9 @@ pub(crate) struct Region {
     /// Paired immutable (`kv_ro`) region when this region is the mutable (`kv_rw`) half of an
     /// open group's `[rw, ro]` dual-arena pair; derived from open groups and maintained in `inv()`.
     pub(crate) immutable_partner: Option<u8>,
+    /// Declarative monotonic target quota (in units) persisted by `Request::SetTarget`; `None`
+    /// when converged or no target watermark is active.
+    pub(crate) target_units: Option<u32>,
 }
 
 impl Region {
@@ -1480,6 +1483,7 @@ impl Region {
             returned: Vec::new(),
             free_units: units,
             immutable_partner: None,
+            target_units: None,
         };
         proof {
             if units > 0 {
@@ -1614,6 +1618,7 @@ impl Region {
             returned,
             free_units,
             immutable_partner: None,
+            target_units: raw.target_units,
         })
     }
 
@@ -1639,6 +1644,35 @@ impl Region {
             res == self.closed,
     {
         self.closed
+    }
+
+    /// Persisted declarative monotonic target capacity (in units), if active.
+    pub(crate) fn target_units(&self) -> (res: Option<u32>)
+        ensures
+            res == self.target_units,
+    {
+        self.target_units
+    }
+
+    /// Updates the declarative monotonic target capacity (in units) without changing region runs
+    /// or unit conservation.
+    pub(crate) fn set_target_units(&mut self, target: Option<u32>)
+        requires
+            old(self).wf(old(self).id),
+        ensures
+            final(self).wf(old(self).id),
+            final(self).state() == old(self).state(),
+            final(self).free@ == old(self).free@,
+            final(self).outside@ == old(self).outside@,
+            final(self).units == old(self).units,
+            final(self).free_units == old(self).free_units,
+            final(self).span == old(self).span,
+            final(self).memory == old(self).memory,
+            final(self).closed == old(self).closed,
+            final(self).immutable_partner == old(self).immutable_partner,
+            final(self).target_units == target,
+    {
+        self.target_units = target;
     }
 
     /// Updates the derived paired immutable region (`kv_ro`) cached on this region.

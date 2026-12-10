@@ -577,7 +577,7 @@ pub const ENGINE_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("HLS
 
 /// The workspace this crate is compiled in, as Cargo locates it: the root the
 /// build's digest covers. Tests that read files another package of the
-/// workspace owns, such as the deployment files under `configs/`, join their
-/// paths to it, and a development build serves it as its sysroot's live source
-/// (`builder::sysroot`); an installed executable never reads it.
+/// workspace owns join their paths to it, and a development build serves it as
+/// its sysroot's live source (`builder::sysroot`); an installed executable
+/// never reads it.
 pub const WORKSPACE: &str = env!("HLSE_WORKSPACE");

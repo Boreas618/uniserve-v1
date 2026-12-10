@@ -4,13 +4,13 @@ use vstd::prelude::*;
 
 use crate::storage::{Location, Page};
 
-#[cfg(verus_keep_ghost)]
-use super::extents;
 use super::invariants::*;
 #[cfg(verus_keep_ghost)]
 use super::retire::lemma_held_not_free;
 use super::types::*;
 use super::{Arenas, BlockId};
+#[cfg(verus_keep_ghost)]
+use super::{extents, unheld_monotone};
 
 verus! {
 
@@ -1708,6 +1708,7 @@ impl Arenas {
                 old(self).publish_demand_counts.map_view(),
             ),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -1880,6 +1881,7 @@ impl Arenas {
                     #[trigger] final(self).view().arenas[sa as int].held.contains(x) <==> ((old(self).view().arenas[sa as int].held.contains(x)
                         && x != src) || x == source_after(*fin, *fl, src))
             },
+            unheld_monotone(*old(self), *final(self)),
     {
         if fin.ok || fl.released.is_some() {
             let mut readers = copy_stamps(&fin.after);
@@ -1944,6 +1946,7 @@ impl Arenas {
                         as int].held.contains(x) && x != dst)
                 &&& !fin.spec_ok() ==> free_in(final(self).view().arenas[da as int].held, dst.offset as int, dst.bytes as int)
             },
+            unheld_monotone(*old(self), *final(self)),
     {
         let mut pages: Vec<Page> = Vec::new();
         match fl.to {
@@ -1977,6 +1980,7 @@ impl Arenas {
         requires
             old(self).outputs.wf(),
         ensures
+            final(self).arenas@ == old(self).arenas@,
             final(self).names == old(self).names,
             final(self).page_pins == old(self).page_pins,
             final(self).all_flight_pages == old(self).all_flight_pages,
@@ -2038,12 +2042,15 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Finished(fin)),
+            unheld_monotone(*old(self), *final(self)),
     {
         // Every arena's ranges are ordered (I1) and a range is found at the place of its offset:
         // facts the steps and lemmas below read whole, so this body only passes them on. Hidden,
         // they are not instantiated over every pair of the ranges of the four ledgers it names.
         hide(ordered);
         hide(extents::place);
+        hide(unheld_monotone);
+        let ghost pre_self = *self;
         let ghost pre = self.view();
         let ghost input = Input::Finished(fin);
         let j = match self.flight_index(fin.id) {
@@ -2052,6 +2059,7 @@ impl Arenas {
                 self.refuse(1);
                 proof {
                     lemma_ignored(pre, self.view(), input);
+                    super::lemma_unheld_monotone_same_arenas(pre_self, *self);
                 }
                 return;
             },
@@ -2116,9 +2124,13 @@ impl Arenas {
                 assert(arena_wf(v0.arenas[da as int].held, v0.arenas[da as int].bytes));
             }
         }
+        let ghost before_src = *self;
         self.end_source(&fin, &fl, sa, Ghost(sk), Ghost(src));
+        let ghost after_src = *self;
         let ghost v1 = self.view();
         proof {
+            super::lemma_unheld_monotone_same_arenas(pre_self, before_src);
+            super::lemma_unheld_monotone_trans(pre_self, before_src, after_src);
             if is_page(fl.to) {
                 if !fl.external {
                     // The destination is not the source: their holds differ, so it keeps its place.
@@ -2132,7 +2144,11 @@ impl Arenas {
             }
         }
         let pages = self.end_destination(&fin, &fl, da, Ghost(dk), Ghost(dst));
+        let ghost after_dst = *self;
         let ghost v2 = self.view();
+        proof {
+            super::lemma_unheld_monotone_trans(pre_self, after_src, after_dst);
+        }
         let ghost dealloc = pages@;
         self.end_outputs(&fin, &fl, pages);
         let ghost s0 = self.view();
@@ -2217,6 +2233,8 @@ impl Arenas {
         let ghost s2 = self.view();
         self.check_waiting();
         proof {
+            super::lemma_unheld_monotone_same_arenas(after_dst, *self);
+            super::lemma_unheld_monotone_trans(pre_self, after_dst, *self);
             lemma_end_done(pre, s1, s2, self.view(), fin, fl, j as int, sa as int, src, da as int, dst);
         }
     }
@@ -2317,6 +2335,7 @@ impl Arenas {
         ensures
             final(self).wf(),
             spec_take(old(self).view(), final(self).view(), Input::Migrated(mig)),
+            unheld_monotone(*old(self), *final(self)),
     {
         let ghost pre = self.view();
         let ghost input = Input::Migrated(mig);
@@ -2389,6 +2408,7 @@ impl Arenas {
                     self.publish_demand_counts.map_view(),
                 ),
                 migrating(pre, self.view()),
+                unheld_monotone(*old(self), *self),
                 forall|j: int| 0 <= j < move_fixed@.len() ==> stated_fixity(self.view(), #[trigger] move_fixed@[j], true),
             decreases mig.moves@.len() - i,
         {

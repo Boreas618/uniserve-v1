@@ -470,34 +470,30 @@ pub struct EndBandwidth {
     pub duplex: u64,
 }
 
-/// The platform a host's hardware plugin describes ([`crate::hardware`]), as a listing names it.
+/// The platform descriptor reported by a host's hardware inventory ([`crate::hardware`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Platform {
-    /// The platform's name, as its plugin states it (`GB200`).
+    /// The platform's reported device product name.
     pub name: String,
-    /// Whether the plugin's statement of which links share a rate was checked against
-    /// measurements of this platform. A plugin written from vendor specifications alone, for a
-    /// platform no measurement has run on, states `false`: its pools are a hypothesis that the
-    /// host's calibration measures but that nothing has confirmed to be all the sharing there is.
+    /// Whether the platform's pool structure has been measured by calibration on this host.
     pub validated: bool,
 }
 
-/// What shares the rate of a [`Pool`]: the hardware a pool's links all cross.
+/// What shares the rate of a [`Pool`]: the host-interconnect hardware a pool's links cross.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum PoolKind {
-    /// The chip-to-chip interconnect of one Grace CPU, by the host NUMA node its memory is: every
-    /// copy between host storage on that node and a GPU attached to it, in either direction,
-    /// crosses it.
-    Grace { numa_node: u32 },
-    /// One GPU's own chip-to-chip port: its copies into and out of host storage together.
-    C2c { gpu: [u8; 16] },
+    /// Shared host-interconnect budget for one OS NUMA node: every copy between host storage on
+    /// that node and any GPU attached to it, in either direction, shares this budget.
+    HostNode { numa_node: u32 },
+    /// One GPU's bidirectional host port: its copies into and out of host storage together.
+    HostPort { gpu: [u8; 16] },
 }
 
 /// Links of one host whose copies share one rate beyond what each link and each end sustains
 /// alone ([`LinkBandwidth`], [`EndBandwidth`]): a budget that spans several ends, which no end's
-/// egress, ingress or duplex states. The host's hardware plugin states which links share
-/// ([`crate::hardware::Hardware::pools`]); its calibration measures the rate.
+/// egress, ingress or duplex states. Shared host pools are derived from OS NUMA affinity
+/// ([`crate::hardware::host_link_pools`]); calibration measures each pool's rate.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Pool {
     pub kind: PoolKind,

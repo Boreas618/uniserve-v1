@@ -12,7 +12,8 @@ fn an_owner_gets_the_lowest_slot_row_and_then_the_one_given_up_last() {
     assert_eq!(
         full,
         Some(Completion::Shortage {
-            owner: Some(OwnerId(3))
+            owner: Some(OwnerId(3)),
+            rollback_pages: Vec::new(),
         })
     );
 
@@ -102,7 +103,8 @@ fn a_grow_item_is_placed_whole_or_short() {
     assert_eq!(
         fixture.grow(1, 5),
         Some(Completion::Shortage {
-            owner: Some(OwnerId(1))
+            owner: Some(OwnerId(1)),
+            rollback_pages: Vec::new(),
         })
     );
     assert_eq!(fixture.free(UNITS), 1);
@@ -392,7 +394,8 @@ fn an_eviction_while_no_batch_runs_gives_its_page_to_the_short_grow() {
     assert_eq!(
         fixture.grow(2, 1),
         Some(Completion::Shortage {
-            owner: Some(OwnerId(2))
+            owner: Some(OwnerId(2)),
+            rollback_pages: Vec::new(),
         })
     );
 
@@ -1321,7 +1324,7 @@ fn bounded_shrink_resize_evict_region_trial_lifecycle_and_close_drop() {
     fixture.pool.take_budgeted(
         QUEUE,
         resize_id,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(UNITS),
             bytes: 3 * PAGE,
         },
@@ -1474,7 +1477,7 @@ fn bounded_shrink_resize_evict_region_trial_lifecycle_and_close_drop() {
 #[test]
 fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_semantics() {
     // 6,000-block paged cache + host copies + trial lifecycle exercising O(log N + |tail|)
-    // `running_reach`, `tail_unheld_blocks`, `ShrinkResize`, single-pass `holdings`,
+    // `running_reach`, `ConvergeTarget`, single-pass `holdings`,
     // `non_paged_keys` region eviction, and `trial_keys` commit/rollback sweeps.
     let key_u32 = |n: u32| {
         let mut bytes = [0u8; 32];
@@ -1559,16 +1562,7 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
     let expected_pinned_end = u64::from(PIN_INDEX + 2) * PAGE;
     assert_eq!(fixture.pool.running_reach(UNITS), expected_pinned_end);
 
-    // `tail_unheld_blocks` past `(SHRINK_BOUND_BLOCKS + 1) * PAGE` returns exactly the 500 tail
-    // blocks (`5501..=6000`), deduplicated and without scanning lower blocks.
     let bound_bytes = u64::from(SHRINK_BOUND_BLOCKS + 1) * PAGE;
-    let tail = fixture.pool.tail_unheld_blocks(UNITS, bound_bytes);
-    assert_eq!(tail.len(), (TOTAL_BLOCKS - SHRINK_BOUND_BLOCKS) as usize);
-    for &(_, k, region) in &tail {
-        assert_eq!(region, UNITS);
-        let idx = u32::from_le_bytes(k.0[..4].try_into().unwrap());
-        assert!(idx > SHRINK_BOUND_BLOCKS && idx <= TOTAL_BLOCKS);
-    }
 
     // Store 32 blocks to HOST and verify single-pass `holdings()` returns exact counts on both tiers.
     let host_keys: Vec<Key> = (1..=HOST_BLOCKS).map(key_u32).collect();
@@ -1620,7 +1614,7 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
     fixture.pool.take_budgeted(
         QUEUE,
         shrink_id,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(UNITS),
             bytes: bound_bytes,
         },
@@ -1655,7 +1649,7 @@ fn large_cache_tail_reach_shrink_host_retire_and_trial_sweep_preserve_exact_sema
     // Resize up by 4 pages so trial sessions have room past `bound_bytes`.
     let grow_arena = fixture.submit(
         trial2,
-        Request::Resize {
+        Request::SetTarget {
             arena: u32::from(UNITS),
             bytes: bound_bytes + 4 * PAGE,
         },
@@ -2003,11 +1997,11 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     assert!(fixture.pool.check().is_ok());
 
     // Only sibling session 2's committed block remains cached, and snapshot/resume succeeds under
-    // unchanged wire format 17.
+    // format 18 (declarative `Region.target_units`).
     assert_eq!(fixture.pool.holdings()[0].1, vec![sibling_key]);
     assert_eq!(
         crate::buffer_pool::FORMATS,
-        crate::storage::Versions::new(17, 17)
+        crate::storage::Versions::new(18, 18)
     );
     let snap = fixture
         .pool
@@ -2016,4 +2010,49 @@ fn bounded_end_50k_blocks_bounds_single_turn_work_hides_closed_blocks_and_preser
     let (restored, _) = BufferPool::resume(snap).expect("resume after bounded drain must succeed");
     assert!(restored.check().is_ok());
     assert_eq!(restored.holdings()[0].1, vec![sibling_key]);
+}
+
+#[test]
+fn set_target_shrink_converges_automatically_when_pinned_tail_releases() {
+    let mut fixture = Fixture::new();
+    // Grow 4 pages: owner 1 holds page 1..=3, commits page 3 and stays pinned until released.
+    fixture.attach(1, PREFILL);
+    assert_eq!(fixture.allocate(1, 0, 3), [1, 2, 3]);
+    assert_eq!(
+        fixture.commit(1, 2, 30, Vec::new()),
+        Some(Completion::Committed)
+    );
+
+    // Ask to shrink down to 2 pages while page 3 is still pinned by owner 1.
+    let shrink_id = fixture.submit(
+        QUEUE,
+        Request::SetTarget {
+            arena: u32::from(UNITS),
+            bytes: 2 * PAGE,
+        },
+    );
+    // Shrink records the declarative target (2 pages) but cannot cut below pinned page 3 yet.
+    assert_eq!(
+        fixture.response(shrink_id),
+        Some(Completion::Resized { bytes: 5 * PAGE })
+    );
+    assert_eq!(fixture.pool.running_reach(UNITS), 4 * PAGE);
+
+    // Detaching owner 1 unpins page 3 (making it unheld cached) and frees pages 1..=2.
+    assert_eq!(fixture.detach(1, Vec::new()), Some(Completion::Done));
+    // `running_reach` immediately drops to 0 in O(N/LEAF) without scanning blocks.
+    assert_eq!(fixture.pool.running_reach(UNITS), 0);
+
+    // Evicting the unheld tail key returns page 3; `return_due` automatically converges the
+    // pending `SetTarget` shrink down to 2 pages without a second `SetTarget` request.
+    assert_eq!(
+        fixture.ask(Request::Evict {
+            keys: vec![key(30)]
+        }),
+        Some(Completion::Evicted {
+            keys: vec![key(30)]
+        })
+    );
+    assert_eq!(fixture.pool.region_units(UNITS), 2);
+    fixture.checked();
 }

@@ -687,9 +687,14 @@ impl Completion {
                 record.push(25);
                 push_pages(record, pages.as_slice());
             }
-            Self::Shortage { owner } => {
+            Self::Shortage { owner, rollback_pages } => {
                 record.push(26);
                 push_opt_owner(record, owner);
+                push_pages(record, rollback_pages.as_slice());
+                proof {
+                    assert(record@ =~= base + seq![26u8] + spec_encode_opt_owner(*owner)
+                        + spec_encode_pages(rollback_pages@));
+                }
             }
             Self::Returned { owner } => {
                 record.push(27);
@@ -1197,6 +1202,44 @@ impl Completion {
         Ok(comp)
     }
 
+    pub(super) fn decode_shortage(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_completion_wire_valid(comp)
+                    && spec_u64_to_le_bytes(id.0) + seq![26u8] + old(reader).rem()
+                        =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![26u8];
+        let ghost r0 = reader.rem();
+        let owner = reader.opt_owner()?;
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_encode_opt_owner(owner);
+        proof {
+            lemma_seq_step(b0, spec_encode_opt_owner(owner), r1, r0);
+        }
+        let rollback_pages = reader.pages()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_encode_pages(rollback_pages@);
+        let comp = Self::Shortage { owner, rollback_pages };
+        proof {
+            lemma_seq_step(b1, spec_encode_pages(rollback_pages@), r2, r1);
+            assert(b0 + r0 == b2 + r2);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b2);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b2, r2, b2 + r2);
+        }
+        Ok(comp)
+    }
+
     /// Decodes completion variants 22 through 27 after the record's identity and tag.
     ///
     /// Every variant of three or more fields is decoded by its own function whose proof chains
@@ -1229,9 +1272,7 @@ impl Completion {
             25 => Ok(Self::Freed {
                 pages: reader.pages()?,
             }),
-            26 => Ok(Self::Shortage {
-                owner: reader.opt_owner()?,
-            }),
+            26 => Self::decode_shortage(Ghost(id), reader),
             _ => Ok(Self::Returned {
                 owner: OwnerId(reader.long()?),
             }),

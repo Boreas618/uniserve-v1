@@ -300,38 +300,6 @@ impl BlockStore {
         }
     }
 
-    /// Snapshots all keys indexed under non-paged region `region` in O(|entries_in_region|).
-    pub(crate) fn non_paged_keys_of(&self, region: u8) -> Vec<Key>
-        requires
-            non_paged_keys_wf(self.non_paged_keys),
-    {
-        proof {
-            reveal(non_paged_keys_wf);
-        }
-        let idx = match self.non_paged_keys.find(&region) {
-            Some(i) => i,
-            None => return Vec::new(),
-        };
-        proof {
-            self.non_paged_keys.lemma_map_view_at(idx as int);
-        }
-        let inner = self.non_paged_keys.val_at(idx);
-        let n = inner.len();
-        let mut out: Vec<Key> = Vec::with_capacity(n);
-        let mut i: usize = 0;
-        while i < n
-            invariant
-                inner.wf(),
-                n == inner.keys_spec().len(),
-                0 <= i <= n,
-            decreases n - i,
-        {
-            out.push(*inner.key_at(i));
-            i = i + 1;
-        }
-        out
-    }
-
     pub(crate) fn refs(&self, id: BlockId) -> (res: u32)
         ensures
             res == if (id as int) < self.blocks@.len() {
@@ -752,6 +720,7 @@ impl BufferPool {
                 ==> final(self)._ghost_held@ == old(self)._ghost_held@,
     {
         if id < self.store.blocks.len() {
+            self.clear_block_unheld(id);
             let ghost pre_blocks = self.store.blocks@;
             let ghost pre_gh = self._ghost_held@;
             let mut slot = self.store.blocks[id].take();
@@ -766,6 +735,7 @@ impl BufferPool {
             self.store.blocks.set(id, slot);
             proof {
                 if retained {
+                    reveal(extents_unheld_sound);
                     lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
                     self._ghost_held = Ghost(held_inc(pre_gh, id, 1));
                     assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
@@ -889,6 +859,13 @@ impl BufferPool {
             self.store.blocks.set(id, slot);
             proof {
                 lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+                lemma_extents_unheld_sound_blocks_monotone(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    pre_blocks,
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
+                );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
                     self._ghost_held@,
@@ -983,6 +960,13 @@ impl BufferPool {
             self.store.blocks.set(id, slot);
             proof {
                 lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+                lemma_extents_unheld_sound_blocks_monotone(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    pre_blocks,
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
+                );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
                     self._ghost_held@,
@@ -1083,6 +1067,13 @@ impl BufferPool {
             self.store.blocks.set(id, slot);
             proof {
                 lemma_regions_covered_same_runs(self.topology.regions@, pre_blocks, self.store.blocks@);
+                lemma_extents_unheld_sound_blocks_monotone(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    pre_blocks,
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
+                );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
                     self._ghost_held@,
@@ -1335,6 +1326,17 @@ impl BufferPool {
             regions_covered(old(self).topology.regions@, old(self).store.blocks@)
                 ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
+            extents_unheld_sound(
+                old(self).paging.ledgers.map_view(),
+                old(self).paging.places.map_view(),
+                old(self).store.blocks@,
+                old(self).store.cache.vals_spec(),
+            ) ==> extents_unheld_sound(
+                final(self).paging.ledgers.map_view(),
+                final(self).paging.places.map_view(),
+                final(self).store.blocks@,
+                final(self).store.cache.vals_spec(),
+            ),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1422,6 +1424,20 @@ impl BufferPool {
                         self.topology.sessions.map_view(),
                     );
                 }
+                if extents_unheld_sound(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    pre_blocks,
+                    self.store.cache.vals_spec(),
+                ) {
+                    lemma_extents_unheld_sound_blocks_monotone(
+                        self.paging.ledgers.map_view(),
+                        self.paging.places.map_view(),
+                        pre_blocks,
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                    );
+                }
             }
         }
     }
@@ -1438,6 +1454,17 @@ impl BufferPool {
             regions_covered(old(self).topology.regions@, old(self).store.blocks@)
                 ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
+            extents_unheld_sound(
+                old(self).paging.ledgers.map_view(),
+                old(self).paging.places.map_view(),
+                old(self).store.blocks@,
+                old(self).store.cache.vals_spec(),
+            ) ==> extents_unheld_sound(
+                final(self).paging.ledgers.map_view(),
+                final(self).paging.places.map_view(),
+                final(self).store.blocks@,
+                final(self).store.cache.vals_spec(),
+            ),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1530,6 +1557,20 @@ impl BufferPool {
                         self.topology.sessions.map_view(),
                     );
                 }
+                if extents_unheld_sound(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    pre_blocks,
+                    self.store.cache.vals_spec(),
+                ) {
+                    lemma_extents_unheld_sound_blocks_monotone(
+                        self.paging.ledgers.map_view(),
+                        self.paging.places.map_view(),
+                        pre_blocks,
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                    );
+                }
             }
         }
     }
@@ -1544,6 +1585,17 @@ impl BufferPool {
             regions_covered(old(self).topology.regions@, old(self).store.blocks@)
                 ==> regions_covered(final(self).topology.regions@, final(self).store.blocks@),
             old(self).roles_inv() ==> final(self).roles_inv(),
+            extents_unheld_sound(
+                old(self).paging.ledgers.map_view(),
+                old(self).paging.places.map_view(),
+                old(self).store.blocks@,
+                old(self).store.cache.vals_spec(),
+            ) ==> extents_unheld_sound(
+                final(self).paging.ledgers.map_view(),
+                final(self).paging.places.map_view(),
+                final(self).store.blocks@,
+                final(self).store.cache.vals_spec(),
+            ),
             final(self)._ghost_held@ == old(self)._ghost_held@,
             final(self)._ghost_priv@ == old(self)._ghost_priv@,
             final(self)._ghost_commit@ == old(self)._ghost_commit@,
@@ -1629,6 +1681,20 @@ impl BufferPool {
                         self.handoffs.imported_sources.vals_spec(),
                         self.workload.owners.map_view(),
                         self.topology.sessions.map_view(),
+                    );
+                }
+                if extents_unheld_sound(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    pre_blocks,
+                    self.store.cache.vals_spec(),
+                ) {
+                    lemma_extents_unheld_sound_blocks_monotone(
+                        self.paging.ledgers.map_view(),
+                        self.paging.places.map_view(),
+                        pre_blocks,
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
                     );
                 }
             }
@@ -1719,6 +1785,12 @@ impl BufferPool {
             old(self).refs_balanced(),
             regions_covered_except(old(self).topology.regions@, old(self).store.blocks@, block.runs@),
             old(self).roles_inv(),
+            extents_unheld_sound(
+                old(self).paging.ledgers.map_view(),
+                old(self).paging.places.map_view(),
+                old(self).store.blocks@,
+                old(self).store.cache.vals_spec(),
+            ),
             block.wf(old(self).topology.regions@),
             forall|b2: int, k1: int, k2: int|
                 0 <= b2 < old(self).store.blocks@.len()
@@ -1762,6 +1834,12 @@ impl BufferPool {
                 self.refs_balanced(),
                 regions_covered_except(self.topology.regions@, self.store.blocks@, block.runs@),
                 self.roles_inv(),
+                extents_unheld_sound(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
+                ),
                 self._ghost_held@ == old(self)._ghost_held@,
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
@@ -1809,6 +1887,13 @@ impl BufferPool {
         proof {
             self._ghost_held = Ghost(held_inc(pre_gh, id, bref as nat));
             self._ghost_priv = Ghost(held_inc(pre_gp, id, 1));
+            lemma_extents_unheld_sound_blocks_monotone(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                old_blocks,
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+            );
             assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
                 assert forall|r: int, u: int|
                     0 <= r < self.topology.regions@.len()
@@ -2280,6 +2365,13 @@ impl BufferPool {
         self.store.blocks.set(id, slot);
         proof {
             lemma_immutable_partners_wf_frame(old_regions, self.topology.regions@, self.workload.groups.vals_spec(), self.workload.groups.vals_spec());
+            lemma_extents_unheld_sound_blocks_monotone(
+                self.paging.ledgers.map_view(),
+                self.paging.places.map_view(),
+                old(self).store.blocks@,
+                self.store.blocks@,
+                self.store.cache.vals_spec(),
+            );
             assert(run.unit_set().subset_of(old_regions[r_idx as int].free_set()));
             assert(regions_covered(self.topology.regions@, self.store.blocks@)) by {
                 assert forall|r: int, u: int|
@@ -2568,6 +2660,13 @@ impl BufferPool {
             self.set_block_refs(id, refs - 1);
             proof {
                 self._ghost_held = Ghost(held_dec(pre_gh, id, 1));
+                lemma_extents_unheld_sound_blocks_monotone(
+                    self.paging.ledgers.map_view(),
+                    self.paging.places.map_view(),
+                    pre_blocks,
+                    self.store.blocks@,
+                    self.store.cache.vals_spec(),
+                );
                 assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                     self.store.blocks@,
                     self._ghost_held@,
@@ -2632,6 +2731,9 @@ impl BufferPool {
             // The holder left was the cache (in a closed region) or a stale import-dedup entry:
             // let go of that last reference too so the block frees immediately.
             if refs != 2 || (!self.uncache_closed(id) && !self.unimport_stale(id)) {
+                if refs == 2 {
+                    self.mark_block_unheld(id);
+                }
                 return;
             }
         }
@@ -2679,6 +2781,7 @@ impl BufferPool {
             forall|b: int| 0 <= b < final(self).store.blocks@.len() && b != id as int ==>
                 final(self).store.blocks@[b] == old(self).store.blocks@[b],
     {
+        self.clear_block_unheld(id);
         let ghost pre_blocks = self.store.blocks@;
         let ghost pre_gh = self._ghost_held@;
         proof {
@@ -2702,6 +2805,7 @@ impl BufferPool {
         let taken = crate::collections::vec_replace(&mut self.store.blocks, id, None);
         self.store.free_blocks.push(id);
         proof {
+            reveal(extents_unheld_sound);
             self._ghost_held = Ghost(held_dec(pre_gh, id, 1));
             assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
                 self.store.blocks@,
