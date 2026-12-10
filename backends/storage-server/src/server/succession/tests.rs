@@ -574,11 +574,13 @@ fn a_successor_refusing_the_versions_leaves_the_server_serving() {
 
     // A successor of another build reads the versions and refuses them.
     let (theirs, told) = switch_over(&control);
-    let mut successor = Link::new(theirs);
-    let (message, _) = successor.receive::<Message>().unwrap().unwrap();
+    let mut successor = Connection::new(theirs).unwrap();
+    let (message, _) = successor.recv_next_with::<Message>().unwrap();
     assert!(matches!(message, Message::Versions { .. }));
     successor
-        .send(&Reply::Refused("protocol 99".into()), Vec::new())
+        .deliver(&SuccessionReply::Refused {
+            reason: "protocol 99".into(),
+        })
         .unwrap();
     let refusal = told.recv().unwrap().unwrap_err();
     assert!(refusal.contains("protocol 99"), "{refusal}");
@@ -630,15 +632,15 @@ fn a_successor_refusing_the_boundary_leaves_the_server_serving() {
 
     // A successor accepts the versions, reads the pre-copy and refuses the boundary.
     let (theirs, told) = switch_over(&control);
-    let mut successor = Link::new(theirs);
+    let mut successor = Connection::new(theirs).unwrap();
     let mut boundary = false;
     while !boundary {
-        let (message, _) = successor.receive::<Message>().unwrap().unwrap();
+        let (message, _) = successor.recv_next_with::<Message>().unwrap();
         match message {
-            Message::Versions { .. } => successor.send(&Reply::Accepted, Vec::new()).unwrap(),
+            Message::Versions { .. } => successor.deliver(&SuccessionReply::Accepted).unwrap(),
             Message::Ledger(snapshot) => {
                 successor
-                    .send(&Reply::LedgerReady(snapshot.version), Vec::new())
+                    .deliver(&SuccessionReply::Prepared(snapshot.version))
                     .unwrap();
             }
             Message::Boundary(_) => boundary = true,
@@ -646,10 +648,9 @@ fn a_successor_refusing_the_boundary_leaves_the_server_serving() {
         }
     }
     successor
-        .send(
-            &Reply::Refused("the state does not take".into()),
-            Vec::new(),
-        )
+        .deliver(&SuccessionReply::Refused {
+            reason: "the state does not take".into(),
+        })
         .unwrap();
     let refusal = told.recv().unwrap().unwrap_err();
     assert!(refusal.contains("the state does not take"), "{refusal}");
@@ -730,13 +731,13 @@ fn a_ledger_change_during_precopy_resyncs_before_the_boundary() {
         settings: None,
         outcome,
     });
-    let mut proxy = Link::new(theirs);
+    let mut proxy = Connection::new(theirs).unwrap();
     let mut forwarded = Vec::new();
     let first_version = loop {
-        let (message, descriptors) = proxy.receive::<Message>().unwrap().unwrap();
+        let (message, descriptors) = proxy.recv_next_with::<Message>().unwrap();
         match message {
             Message::Versions { .. } => {
-                proxy.send(&Reply::Accepted, Vec::new()).unwrap();
+                proxy.deliver(&SuccessionReply::Accepted).unwrap();
                 forwarded.push((message, descriptors));
             }
             Message::Ledger(snapshot) => {
@@ -748,17 +749,17 @@ fn a_ledger_change_during_precopy_resyncs_before_the_boundary() {
         }
     };
 
-    // Mutate the ledger while the predecessor is waiting for `LedgerReady(first_version)`.
+    // Mutate the ledger while the predecessor is waiting for `Prepared(first_version)`.
     publish(&mut worker, Key([2; 32]), "during");
     proxy
-        .send(&Reply::LedgerReady(first_version), Vec::new())
+        .deliver(&SuccessionReply::Prepared(first_version))
         .unwrap();
 
     // The predecessor must send a second `Message::Ledger` with a newer version before the
     // boundary, and a real successor replaying the whole stream must serve both tensors.
     let (real_ours, real_theirs) = UnixStream::pair().unwrap();
     let successor = succeeding(real_theirs);
-    let real_link = Link::new(real_ours);
+    let mut real_link = Connection::new(real_ours).unwrap();
     let mut ledgers = 0usize;
     for (message, descriptors) in forwarded {
         if matches!(message, Message::Ledger(_)) {
@@ -766,25 +767,24 @@ fn a_ledger_change_during_precopy_resyncs_before_the_boundary() {
         }
         let is_versions = matches!(message, Message::Versions { .. });
         let is_ledger = matches!(message, Message::Ledger(_));
-        real_link.send(&message, descriptors).unwrap();
+        real_link.send_owned(&message, descriptors).unwrap();
+        real_link.flush().unwrap();
         if is_versions || is_ledger {
-            let _ = Link::new(real_link.stream.try_clone().unwrap())
-                .receive::<Reply>()
-                .unwrap();
+            let _ = real_link.recv_next::<SuccessionReply>().unwrap();
         }
     }
-    let mut real_reader = Link::new(real_link.stream.try_clone().unwrap());
     loop {
-        let (message, descriptors) = proxy.receive::<Message>().unwrap().unwrap();
+        let (message, descriptors) = proxy.recv_next_with::<Message>().unwrap();
         let is_ledger = matches!(message, Message::Ledger(_));
         let is_boundary = matches!(message, Message::Boundary(_));
         if is_ledger {
             ledgers += 1;
         }
-        real_link.send(&message, descriptors).unwrap();
+        real_link.send_owned(&message, descriptors).unwrap();
+        real_link.flush().unwrap();
         if is_ledger || is_boundary {
-            let (reply, _) = real_reader.receive::<Reply>().unwrap().unwrap();
-            proxy.send(&reply, Vec::new()).unwrap();
+            let reply = real_link.recv_next::<SuccessionReply>().unwrap();
+            proxy.deliver(&reply).unwrap();
             if is_boundary {
                 break;
             }

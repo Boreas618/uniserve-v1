@@ -272,7 +272,27 @@ impl Connection {
             .iter()
             .map(|descriptor| descriptor.try_clone_to_owned())
             .collect::<io::Result<Vec<_>>>()?;
-        self.queue(message, owned)
+        self.send_owned(message, owned)
+    }
+
+    /// Like [`Connection::send_with`], taking ownership of `descriptors` directly without
+    /// duplicating them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Connection::send`], and `InvalidInput` for descriptors over TCP.
+    pub fn send_owned<M: Message>(
+        &mut self,
+        message: &M,
+        descriptors: Vec<OwnedFd>,
+    ) -> io::Result<()> {
+        if !descriptors.is_empty() && matches!(self.socket, Socket::Tcp(_)) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "descriptors cross only a Unix socket",
+            ));
+        }
+        self.queue(message, descriptors)
     }
 
     /// Sends `message` and waits until the socket took it and every frame queued before it: the

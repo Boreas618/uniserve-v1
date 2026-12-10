@@ -524,7 +524,7 @@ async fn prepare_switchover(
         identity.host.clone(),
         deployment.to_owned(),
     )?);
-    let jobs = checkpoint::restore_switchover_jobs(std::mem::take(&mut payload.jobs))?;
+    let jobs = checkpoint::restore_jobs(std::mem::take(&mut payload.jobs), None)?;
     Ok(PreparedTake {
         payload,
         config,

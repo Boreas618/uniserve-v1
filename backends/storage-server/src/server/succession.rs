@@ -36,7 +36,7 @@
 //!    thread stops just for the time from its stop to the successor's take-over of the pools.
 //! 4. **Take-over.** The successor checks the versions again, replays each pool's last records,
 //!    opens the queue pairs (after the predecessor's last ring operation) and serves them,
-//!    rebuilds the main loop, and states it serves ([`Reply::Serving`]); the predecessor lets go
+//!    rebuilds the main loop, and states it serves ([`HandoverReply::Serving`]); the predecessor lets go
 //!    of everything without another write. A successor that cannot take the boundary over
 //!    refuses it before it serves anything, and the predecessor serves on with everything it
 //!    held.
@@ -46,6 +46,7 @@
 //! itself (its daemon's own connections) passes over with it; the successor's owner re-binds
 //! those to the successor's process once the predecessor ends ([`Server::rebind`]).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
@@ -63,7 +64,9 @@ use hlse_core::device_storage::{DeviceStorage, Image as LedgerImage};
 use serde::{Deserialize, Serialize};
 use service::frame::MAX_DESCRIPTORS;
 use service::host::{SocketLock, SocketLockSnapshot};
-use service::{Checkpointable as _, Connection, ConnectionSnapshot, FdTable};
+use service::{
+    Checkpointable as _, Connection, ConnectionSnapshot, FdTable, HandoverReply, Message as _,
+};
 
 use super::connections::Connections;
 use super::exposures::Exposures;
@@ -138,18 +141,18 @@ pub(in crate::server) enum Message {
     Boundary(Box<State>),
 }
 
-/// What the successor answers.
-#[derive(Debug, Serialize, Deserialize)]
-enum Reply {
-    /// It speaks every version the predecessor stated.
-    Accepted,
-    /// It restored and tallied the pre-copied [`Message::Ledger`] snapshot of this version.
-    LedgerReady(LedgerVersion),
-    /// It does not go on with the handover, for this reason; it serves nothing.
-    Refused(String),
-    /// It serves from the boundary on, under this process id.
-    Serving(u32),
+impl service::Message for Message {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        service::msgpack::encode(self)
+    }
+
+    fn decode(payload: &[u8]) -> io::Result<Self> {
+        service::msgpack::decode_lenient(payload)
+    }
 }
+
+/// Answer sent by the Storage Server's successor over the shared handover [`Connection`].
+type SuccessionReply = HandoverReply<LedgerVersion>;
 
 /// The main loop's state at the boundary, whose file descriptors are indexed into the frame's
 /// [`FdTable`]: listener, lock, optional TCP listener, pidfds, client connections, and queue pairs.
@@ -273,99 +276,27 @@ impl Pidfds {
     }
 }
 
-/// Writes one frame of `payload` with `descriptors` to `socket`, waiting for room as long as it
-/// takes.
-fn send_frame(socket: BorrowedFd<'_>, payload: &[u8], descriptors: Vec<OwnedFd>) -> io::Result<()> {
-    for mut segment in service::frame::segments(payload, descriptors)? {
-        while !segment.sent() {
-            match segment.send(socket) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    wait(socket, rustix::event::PollFlags::OUT, None)?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    Ok(())
-}
+/// Pre-encoded [`Message`] frame queued on [`Outbox`] so the writer thread transmits the bytes
+/// through [`Connection::send_owned`] without re-encoding or copying multi-megabyte snapshots.
+struct PreEncoded(Cell<Vec<u8>>);
 
-/// Waits until `socket` is ready for `flags`, at most `timeout`.
-fn wait(
-    socket: BorrowedFd<'_>,
-    flags: rustix::event::PollFlags,
-    timeout: Option<Duration>,
-) -> io::Result<()> {
-    let timeout = timeout.map(|timeout| rustix::time::Timespec {
-        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
-        tv_nsec: i64::from(timeout.subsec_nanos()),
-    });
-    let mut fds = [rustix::event::PollFd::new(&socket, flags)];
-    match rustix::event::poll(&mut fds, timeout.as_ref()) {
-        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// One end of the handover's socket pair: frames received and not yet taken.
-struct Link {
-    stream: UnixStream,
-    bytes: Vec<u8>,
-    descriptors: VecDeque<OwnedFd>,
-}
-
-impl Link {
-    fn new(stream: UnixStream) -> Self {
-        Self {
-            stream,
-            bytes: Vec::new(),
-            descriptors: VecDeque::new(),
-        }
+impl service::Message for PreEncoded {
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        Ok(self.0.take())
     }
 
-    /// Sends `message` with `descriptors`.
-    fn send<T: Serialize>(&self, message: &T, descriptors: Vec<OwnedFd>) -> io::Result<()> {
-        let payload = ::storage::protocol::encode(message)?;
-        send_frame(self.stream.as_fd(), &payload, descriptors)
-    }
-
-    /// The next frame, decoded, with its descriptors: waits for it on a blocking stream, and is
-    /// `None` on a non-blocking one until it arrived whole.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the peer closed its end, the stream fails or the frame does not decode.
-    fn receive<T: for<'de> Deserialize<'de>>(&mut self) -> io::Result<Option<(T, Vec<OwnedFd>)>> {
-        loop {
-            if let Some((payload, descriptors)) =
-                service::frame::take(&mut self.bytes, &mut self.descriptors)
-            {
-                return Ok(Some((::storage::protocol::decode(&payload)?, descriptors)));
-            }
-            let mut buffer = vec![0_u8; 1 << 16];
-            match service::frame::receive_with_descriptors(
-                self.stream.as_fd(),
-                &mut buffer,
-                &mut self.descriptors,
-            ) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "the other end of the handover closed its link",
-                    ));
-                }
-                Ok(received) => self.bytes.extend_from_slice(&buffer[..received]),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
+    fn decode(_payload: &[u8]) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "PreEncoded is write-only",
+        ))
     }
 }
 
 /// Where the predecessor's main loop and its pools' thread send what the successor reads: a
-/// thread of its own writes each frame in the order it was sent, so neither waits for the
-/// socket. A message that cannot be encoded fails the outbox, and no boundary is placed on it.
+/// thread of its own writes each frame in the order it was sent over a dedicated [`Connection`]
+/// writer end, so neither waits for the socket. A message that cannot be encoded fails the outbox,
+/// and no boundary is placed on it.
 #[derive(Clone)]
 pub(in crate::server) struct Outbox {
     frames: mpsc::Sender<(Vec<u8>, Vec<OwnedFd>)>,
@@ -373,15 +304,16 @@ pub(in crate::server) struct Outbox {
 }
 
 impl Outbox {
-    /// The outbox of `stream`, whose writing thread ends once every outbox of it dropped or a
+    /// The outbox of `connection`, whose writing thread ends once every outbox of it dropped or a
     /// write failed.
-    fn start(stream: UnixStream) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
+    fn start(mut connection: Connection) -> io::Result<(Self, JoinHandle<io::Result<()>>)> {
         let (frames, written) = mpsc::channel::<(Vec<u8>, Vec<OwnedFd>)>();
         let writer = std::thread::Builder::new()
             .name("storage-handover".into())
             .spawn(move || {
                 for (payload, descriptors) in written {
-                    send_frame(stream.as_fd(), &payload, descriptors)?;
+                    connection.send_owned(&PreEncoded(Cell::new(payload)), descriptors)?;
+                    connection.flush()?;
                 }
                 Ok(())
             })?;
@@ -395,7 +327,7 @@ impl Outbox {
     /// Sends `message` with `descriptors` after everything sent before, returning its encoded
     /// byte length (0 on encoding failure).
     pub(in crate::server) fn send(&self, message: &Message, descriptors: Vec<OwnedFd>) -> usize {
-        match ::storage::protocol::encode(message) {
+        match message.encode() {
             Ok(payload) => {
                 let len = payload.len();
                 if self.frames.send((payload, descriptors)).is_err() {
@@ -443,8 +375,8 @@ enum Phase {
     Proposed,
     /// The storages left to send, by number.
     Copying(Vec<StorageId>),
-    /// A pre-copied [`Message::Ledger`] snapshot was sent; waiting for [`Reply::LedgerReady`]
-    /// while the server and its buffer pools keep serving.
+    /// A pre-copied [`Message::Ledger`] snapshot was sent; waiting for
+    /// [`HandoverReply::Prepared`] while the server and its buffer pools keep serving.
     SyncingLedger(LedgerVersion),
     /// The pools' snapshots were sent; carries the ledger version the successor already restored
     /// and tallied, if any.
@@ -533,7 +465,7 @@ enum Step {
 /// A switchover under way on the predecessor.
 pub(super) struct Switching {
     settings: ::storage::Settings,
-    link: Link,
+    link: Connection,
     outbox: Outbox,
     writer: Option<JoinHandle<io::Result<()>>>,
     phase: Phase,
@@ -551,7 +483,7 @@ impl Switching {
     /// The switchover link's descriptor, polled so the successor's replies wake the main loop
     /// immediately.
     pub(super) fn link_fd(&self) -> BorrowedFd<'_> {
-        self.link.stream.as_fd()
+        self.link.as_fd()
     }
 
     /// Whether the main loop pauses reading new non-child client requests so a follow-up ledger
@@ -563,7 +495,7 @@ impl Switching {
 
     /// How long the main loop may wait while the switchover converges:
     /// - `Some(Duration::ZERO)` while storage descriptor batches remain to send;
-    /// - `None` while awaiting the successor's initial `Reply::Accepted` on `link_fd()`;
+    /// - `None` while awaiting the successor's initial `HandoverReply::Accepted` on `link_fd()`;
     /// - `Some(remaining_until_convergence)` otherwise so every real event (including the
     ///   buffer-pool thread's one-shot quiet wake) wakes `poll(2)` directly with zero spin.
     pub(super) fn wait(&self) -> Option<Duration> {
@@ -606,8 +538,8 @@ impl Server {
             return;
         }
         let started = (|| -> io::Result<Switching> {
-            let (outbox, writer) = Outbox::start(channel.try_clone()?)?;
-            channel.set_nonblocking(true)?;
+            let link = Connection::new(channel)?;
+            let (outbox, writer) = Outbox::start(link.writer()?)?;
             let settings = settings.unwrap_or_else(|| self.settings.clone());
             let (protocol, runtime) = self.versions_in_use();
             outbox.send(
@@ -621,7 +553,7 @@ impl Server {
             );
             Ok(Switching {
                 settings,
-                link: Link::new(channel),
+                link,
                 outbox,
                 writer: Some(writer),
                 phase: Phase::Proposed,
@@ -701,17 +633,15 @@ impl Server {
     /// main loop serves nothing meanwhile, since its clients and its pools are the successor's
     /// once it serves.
     fn answer(&mut self, switching: &mut Switching, taken: Taken) -> io::Result<Step> {
-        switching.link.stream.set_nonblocking(false)?;
-        match switching.link.receive::<Reply>() {
-            Ok(Some((Reply::Serving(successor), _))) => Ok(Step::Serving(successor)),
-            Ok(Some((Reply::Refused(reason), _))) => Ok(Step::Refused(
+        match switching.link.recv_next::<SuccessionReply>() {
+            Ok(HandoverReply::Serving { pid }) => Ok(Step::Serving(pid)),
+            Ok(HandoverReply::Refused { reason }) => Ok(Step::Refused(
                 format!("the successor refuses the boundary: {reason}"),
                 Some(taken),
             )),
-            Ok(Some((reply, _))) => Err(io::Error::other(format!(
+            Ok(reply) => Err(io::Error::other(format!(
                 "the successor answered the boundary with {reply:?}"
             ))),
-            Ok(None) => Err(io::Error::other("the successor's link does not block")),
             Err(error) => Err(io::Error::other(format!(
                 "the successor did not answer the boundary, and may serve its pools: {error}"
             ))),
@@ -744,12 +674,13 @@ impl Server {
         }
         let reply = switching
             .link
-            .receive::<Reply>()
-            .map_err(|error| failed("the successor's link", error))?
-            .map(|(reply, _)| reply);
+            .try_recv::<SuccessionReply>()
+            .map_err(|error| failed("the successor's link", error))?;
         match (&mut switching.phase, reply) {
-            (_, Some(Reply::Refused(reason))) => Err(format!("the successor refuses: {reason}")),
-            (Phase::Proposed, Some(Reply::Accepted)) => {
+            (_, Some(HandoverReply::Refused { reason })) => {
+                Err(format!("the successor refuses: {reason}"))
+            }
+            (Phase::Proposed, Some(HandoverReply::Accepted)) => {
                 // The storages the pre-copy sends: every one but those whose allocation is under
                 // way, which the boundary carries once it settled.
                 let pending: Vec<StorageId> = self
@@ -762,7 +693,7 @@ impl Server {
                 switching.phase = Phase::Copying(pending);
                 Ok(None)
             }
-            (Phase::SyncingLedger(expected), Some(Reply::LedgerReady(ready))) => {
+            (Phase::SyncingLedger(expected), Some(HandoverReply::Prepared(ready))) => {
                 if ready != *expected {
                     return Err(format!(
                         "the successor prepared ledger {ready:?} instead of {expected:?}"
@@ -1203,7 +1134,7 @@ impl Server {
         node: String,
         program: Option<Program>,
     ) -> io::Result<Succession> {
-        let mut link = Link::new(channel);
+        let mut link = Connection::new(channel)?;
         let mut restoring: Option<Restoring> = None;
         let mut image_format = FORMATS.newest();
         let mut stored: HashMap<StorageId, OwnedFd> = HashMap::new();
@@ -1211,9 +1142,7 @@ impl Server {
         // The first restore or replay that failed: the boundary is refused then.
         let mut failure: Option<String> = None;
         loop {
-            let (message, descriptors) = link
-                .receive::<Message>()?
-                .ok_or_else(|| io::Error::other("the handover's link does not block"))?;
+            let (message, descriptors) = link.recv_next_with::<Message>()?;
             match message {
                 Message::Versions {
                     protocol,
@@ -1222,12 +1151,14 @@ impl Server {
                     settings,
                 } => {
                     if let Err(reason) = speaks(&protocol, &runtime, format) {
-                        link.send(&Reply::Refused(reason.clone()), Vec::new())?;
+                        link.deliver(&SuccessionReply::Refused {
+                            reason: reason.clone(),
+                        })?;
                         return Err(io::Error::other(reason));
                     }
                     image_format = format;
                     restoring = Some(Restoring::start(&settings.server)?);
-                    link.send(&Reply::Accepted, Vec::new())?;
+                    link.deliver(&SuccessionReply::Accepted)?;
                 }
                 Message::Storages(numbers) => {
                     if numbers.len() != descriptors.len() {
@@ -1256,7 +1187,9 @@ impl Server {
                 }
                 Message::Ledger(snapshot) => {
                     if let Some(reason) = failure.take() {
-                        link.send(&Reply::Refused(reason.clone()), Vec::new())?;
+                        link.deliver(&SuccessionReply::Refused {
+                            reason: reason.clone(),
+                        })?;
                         return Err(io::Error::other(reason));
                     }
                     // Return descriptors from any earlier pre-copy round so still-live storages
@@ -1270,10 +1203,12 @@ impl Server {
                         Ok(ready) => {
                             let version = ready.version;
                             prepared = Some(ready);
-                            link.send(&Reply::LedgerReady(version), Vec::new())?;
+                            link.deliver(&SuccessionReply::Prepared(version))?;
                         }
                         Err(error) => {
-                            link.send(&Reply::Refused(error.to_string()), Vec::new())?;
+                            link.deliver(&SuccessionReply::Refused {
+                                reason: error.to_string(),
+                            })?;
                             return Err(error);
                         }
                     }
@@ -1300,11 +1235,15 @@ impl Server {
                     };
                     return match taken {
                         Ok(taken) => {
-                            link.send(&Reply::Serving(std::process::id()), Vec::new())?;
+                            link.deliver(&SuccessionReply::Serving {
+                                pid: std::process::id(),
+                            })?;
                             Ok(taken)
                         }
                         Err(error) => {
-                            link.send(&Reply::Refused(error.to_string()), Vec::new())?;
+                            link.deliver(&SuccessionReply::Refused {
+                                reason: error.to_string(),
+                            })?;
                             Err(error)
                         }
                     };
