@@ -28,6 +28,7 @@ mod published;
 pub(crate) mod replay;
 #[cfg(test)]
 mod tests;
+pub(crate) mod turnstile;
 pub(crate) mod worker;
 
 /// The launch generation the sanitizer's ranks connect to the Storage Server under: one no engine
@@ -101,6 +102,14 @@ struct SanitizerSpec {
     /// already verified on this host, so the sanitizer child skips the throwaway
     /// `cuMulticastCreate` + `cuMemRelease` probe.
     multicast_probed: Option<bool>,
+    /// Inherited `memfd` descriptor of the host [`turnstile::TurnstileHub`] session when this
+    /// sanitizer shares physical GPUs with a resident `Process`.
+    #[serde(default)]
+    turnstile_fd: Option<i32>,
+    /// Inherited non-blocking `eventfd` of the host [`turnstile::TurnstileHub`] signaled on
+    /// `PHASE_ENGINE -> PHASE_REQUESTED` for event-driven cross-host `WatchTurnstile` wakeup.
+    #[serde(default)]
+    turnstile_event_fd: Option<i32>,
 }
 
 /// Process role in a single-host or multi-host sanitizer group.
@@ -290,6 +299,7 @@ struct ChildState {
     stderr: Arc<Mutex<VecDeque<u8>>>,
     section: Option<Arc<ChildSection>>,
     members: Option<(Arc<dyn MemberHosts>, u64)>,
+    turnstile: Option<turnstile::RegisteredSession>,
 }
 
 impl ChildState {
@@ -298,6 +308,9 @@ impl ChildState {
     /// `waitid(WEXITED | WNOWAIT)` + `Condvar` fallback when `pidfd_open` is unavailable), and
     /// escalates to `kill_group` only after `timeout` truly elapses.
     fn orderly_shutdown(&mut self, timeout: Duration) {
+        if let Some(turnstile) = &self.turnstile {
+            turnstile.revoke();
+        }
         let deadline = Instant::now() + timeout;
         let _ = write_frame(&mut self.ipc, &SanitizerRequest::Shutdown);
         let left = deadline.saturating_duration_since(Instant::now());
@@ -416,6 +429,9 @@ impl ChildState {
     }
 
     fn kill_and_reap(&mut self) {
+        if let Some(turnstile) = &self.turnstile {
+            turnstile.revoke();
+        }
         self.gate.kill_if_alive(self.section.as_deref());
         self.reap_locked();
     }
@@ -532,6 +548,9 @@ pub(crate) struct Sanitizer {
     /// Most recent real `ReplayBatch` snapshot delivered by the daemon leader, retained so a
     /// same-epoch `ApplyProgram -> Prepare` escalation never stalls waiting on an empty batch list.
     last_batches: Mutex<Vec<ReplayBatch>>,
+    /// Process-owned GPU gang-window turnstile hub captured at construction so child spawns always
+    /// bind the host's turnstile regardless of which control or job thread triggers the spawn.
+    turnstiles: Option<Arc<turnstile::TurnstileHub>>,
 }
 
 impl Sanitizer {
@@ -610,6 +629,7 @@ impl Sanitizer {
             members,
             instances: AtomicU64::new(0),
             last_batches: Mutex::new(Vec::new()),
+            turnstiles: crate::process::control::host::current_turnstile_hub(),
         })
     }
 
@@ -791,6 +811,8 @@ impl Sanitizer {
             replay_tokens: settings.replay_tokens,
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
             multicast_probed,
+            turnstile_fd: None,
+            turnstile_event_fd: None,
         }
     }
 
@@ -1297,12 +1319,22 @@ impl Sanitizer {
     }
 
     fn spawn_child(&self, spec: &SanitizerSpec) -> Result<ChildState> {
+        let turnstiles = self
+            .turnstiles
+            .clone()
+            .or_else(crate::process::control::host::current_turnstile_hub);
         let Some(hosts) = &self.members else {
             let spec = SanitizerSpec {
                 role: Role::Alone,
                 ..spec.clone()
             };
-            return spawn_child(&spec, &self.program, self.section.as_ref(), &[]);
+            return spawn_child(
+                &spec,
+                &self.program,
+                self.section.as_ref(),
+                &[],
+                turnstiles.as_ref(),
+            );
         };
         let world = spec
             .launch
@@ -1347,6 +1379,7 @@ impl Sanitizer {
             &self.program,
             self.section.as_ref(),
             &[link.as_raw_fd(), ranks.as_raw_fd()],
+            turnstiles.as_ref(),
         )?;
         drop((link, ranks));
         child.members = Some((Arc::clone(hosts), instance));
@@ -1442,19 +1475,55 @@ fn spawn_child(
     program: &Path,
     section: Option<&Arc<ChildSection>>,
     listeners: &[i32],
+    turnstiles: Option<&Arc<turnstile::TurnstileHub>>,
 ) -> Result<ChildState> {
+    let mut spec = spec.clone();
+    let mut inherited = listeners.to_vec();
+    let device_uuids = turnstile::resolve_device_uuids(&spec.launch.devices);
+    let registered_turnstile = if !device_uuids.is_empty()
+        && let Some(hub) = turnstiles
+    {
+        let registered =
+            hub.register_session(device_uuids, spec.launch.engine_config.sanitizer.timeout)?;
+        let fd = registered.raw_fd();
+        spec.turnstile_fd = Some(fd);
+        inherited.push(fd);
+        if let Some(efd) = registered.event_fd() {
+            spec.turnstile_event_fd = Some(efd);
+            inherited.push(efd);
+        }
+        Some(registered)
+    } else {
+        None
+    };
+
     let (ipc, theirs) = UnixStream::pair().context("making the sanitizer's socket pair")?;
-    let process = spawn_process(spec, program, section, Some(theirs.as_raw_fd()), listeners)?;
+    let process = spawn_process(
+        &spec,
+        program,
+        section,
+        Some(theirs.as_raw_fd()),
+        &inherited,
+    )?;
     drop(theirs);
+    let gate = Arc::new(ChildGate::new(process.pid));
+    if let Some(registered) = &registered_turnstile {
+        let kill_gate = Arc::clone(&gate);
+        let kill_section = section.cloned();
+        registered.set_timeout_callback(move || {
+            kill_gate.kill_if_alive(kill_section.as_deref());
+        });
+    }
     Ok(ChildState {
         child: process.child,
         pid: process.pid,
-        gate: Arc::new(ChildGate::new(process.pid)),
+        gate,
         ipc,
         _lifeline: process.lifeline,
         stderr: process.stderr,
         section: section.cloned(),
         members: None,
+        turnstile: registered_turnstile,
     })
 }
 

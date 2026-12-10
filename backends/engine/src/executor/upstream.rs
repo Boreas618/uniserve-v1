@@ -16,7 +16,10 @@ use super::messages::{
 };
 use super::peers::Liveness;
 use super::route::Route;
-use crate::worker::completion::{Status, Submission};
+use crate::batch::BatchOutput;
+use crate::process::control::host::CancelSignal;
+use crate::process::sanitizer::turnstile::{GroupKey, TurnstileHub};
+use crate::worker::completion::{Status, Submission, SubmissionId};
 use crate::worker::{Error, Result};
 
 /// What a peer runs a data plane's operation with: its typed [`OperatedReply`], or its failure in
@@ -30,13 +33,16 @@ type Operation = (u64, DataOperation);
 
 /// One job of this process's ranks the responder waits for, in the order it was passed: the
 /// number of the frame that carried it, the group whose ended sequence its response states (none
-/// for a generation's switch, commit or rollback), and its submission.
-type Awaited = (u64, Option<GroupId>, Submission);
+/// for a generation's switch, commit or rollback), its submission, and whether the responder must
+/// await completion of any pending local upstream-notifying (`notify_upstream == true`) sanitizer
+/// turn on this host right after `submission` completes (`QuiesceTurnstile { wait_peer_turn: true }`).
+type Awaited = (u64, Option<GroupId>, Submission, bool);
 
 /// A peer's side of its connection to the scheduler node: hands every job the scheduler node
 /// sends to this process's ranks, and responds to each once its ranks completed it.
 pub struct Upstream {
     closing: Arc<AtomicBool>,
+    watch_cancel: Arc<CancelSignal>,
     responses: Sender<FromPeer>,
     wake: service::Wake,
     /// The link's thread, which returns the connection when the scheduler node closed it in
@@ -117,38 +123,47 @@ impl Upstream {
         let (readying, readiness) = crossbeam_channel::unbounded::<Awaited>();
         let (cold_readying, cold_readiness) = crossbeam_channel::unbounded::<Awaited>();
         let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
+        let (turnstile_watches, watching_turnstile) = crossbeam_channel::unbounded::<u64>();
         let closing = Arc::new(AtomicBool::new(false));
+        let watch_cancel = Arc::new(CancelSignal::default());
         let wake = channel.wake();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
+        let peer_turnstiles = slot_ctx.turnstiles.clone();
+        let peer_engine = slot_ctx.epoch_key.as_ref().map(|(_, _, engine)| *engine);
 
         spawned.threads.push(respond(
             "peer-responder",
             awaited,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
+            peer_turnstiles.clone(),
         )?);
         spawned.threads.push(respond(
             "peer-tables",
             tabled,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
+            None,
         )?);
         spawned.threads.push(respond(
             "peer-readiness",
             readiness,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
+            None,
         )?);
         spawned.threads.push(respond(
             "peer-cold-readiness",
             cold_readiness,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
+            None,
         )?);
 
         let operator = {
             let responses = responses.clone();
             let wake = wake.clone();
-            let slot_ctx = crate::process::control::host::EpochContext::current();
+            let slot_ctx = slot_ctx.clone();
 
             std::thread::Builder::new()
                 .name("peer-operations".into())
@@ -171,10 +186,44 @@ impl Upstream {
         };
         spawned.threads.push(operator);
 
+        let turnstile_watcher = {
+            let responses = responses.clone();
+            let wake = wake.clone();
+            let cancel = Arc::clone(&watch_cancel);
+            let hub = peer_turnstiles.clone();
+            std::thread::Builder::new()
+                .name("peer-turnstile".into())
+                .spawn(move || {
+                    let mut last_token = None;
+                    for id in watching_turnstile {
+                        let Some(cancel_fd) = cancel.wake_fd() else {
+                            return;
+                        };
+                        let Some(hub) = hub.as_ref() else {
+                            return;
+                        };
+                        let Some(token) = hub.wait_request_or_cancel(last_token, cancel_fd) else {
+                            return;
+                        };
+                        last_token = Some(token);
+                        let response = MainProcessResponse::result(BatchOutput::default(), &[], 0);
+                        if responses.send(FromPeer { id, response }).is_err() {
+                            return;
+                        }
+                        wake.wake();
+                    }
+                })
+                .map_err(|error| {
+                    Error::transport_source("starting the peer's turnstile watcher thread", error)
+                })?
+        };
+        spawned.threads.push(turnstile_watcher);
+
         let link = {
             let closing = Arc::clone(&closing);
             let outbound = responses.clone();
             let outbound_wake = wake.clone();
+            let watch_cancel = Arc::clone(&watch_cancel);
 
             std::thread::Builder::new()
                 .name("peer-upstream".into())
@@ -187,15 +236,18 @@ impl Upstream {
                         operations: &operations,
                         responses: &outbound,
                         wake: &outbound_wake,
+                        turnstile_watches: &turnstile_watches,
                     };
-                    upstream_link(
+                    let held = upstream_link(
                         channel,
                         route.as_ref(),
                         lanes,
                         &responded,
-                        &liveness,
-                        &closing,
-                    )
+                        (&liveness, &closing),
+                        (peer_turnstiles.as_deref(), peer_engine),
+                    );
+                    watch_cancel.trigger();
+                    held
                 })
                 .map_err(|error| Error::transport_source("starting the peer link", error))?
         };
@@ -203,6 +255,7 @@ impl Upstream {
         let threads = std::mem::take(&mut spawned.threads);
         Ok(Self {
             closing,
+            watch_cancel,
             responses,
             wake,
             link: Mutex::new(Some(link)),
@@ -234,6 +287,7 @@ impl Upstream {
     /// this process's end.
     pub fn close(&self) {
         self.closing.store(true, Ordering::Release);
+        self.watch_cancel.trigger();
         self.wake.wake();
 
         if let Some(link) = lock(&self.link).take() {
@@ -272,14 +326,21 @@ fn respond(
     awaited: Receiver<Awaited>,
     (responses, wake): (Sender<FromPeer>, service::Wake),
     route: Arc<Route>,
+    turnstiles: Option<Arc<TurnstileHub>>,
 ) -> Result<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            for (id, group, submission) in awaited {
+            for (id, group, submission, wait_peer_turn) in awaited {
                 // Each rank stated its ended sequence before its part completed, so the
                 // group's is read once the job completed.
                 let status = submission.wait();
+                if wait_peer_turn
+                    && matches!(status, Status::Success(_))
+                    && let Some(hub) = &turnstiles
+                {
+                    hub.wait_pending_upstream_turn();
+                }
                 let ended = group.map_or(Ok(0), |group| route.completed(group));
                 let response = match (status, ended) {
                     (Status::Success((output, requests)), Ok(ended)) => {
@@ -318,6 +379,7 @@ struct DispatchLanes<'a> {
     operations: &'a Sender<Operation>,
     responses: &'a Sender<FromPeer>,
     wake: &'a service::Wake,
+    turnstile_watches: &'a Sender<u64>,
 }
 
 /// A peer's side of its connection: hands each job the scheduler node sends to this process's
@@ -330,8 +392,8 @@ fn upstream_link(
     route: &Route,
     lanes: DispatchLanes<'_>,
     responded: &Receiver<FromPeer>,
-    liveness: &Liveness,
-    closing: &AtomicBool,
+    (liveness, closing): (&Liveness, &AtomicBool),
+    (turnstiles, engine_id): (Option<&TurnstileHub>, Option<u64>),
 ) -> Option<Connection> {
     let DispatchLanes {
         waiting,
@@ -341,6 +403,7 @@ fn upstream_link(
         operations,
         responses,
         wake,
+        turnstile_watches,
     } = lanes;
     let failure = loop {
         if closing.load(Ordering::Acquire) {
@@ -379,7 +442,22 @@ fn upstream_link(
                     sequence,
                     pass,
                     batch,
-                } => (Some(batch.group), route.run(sequence, *batch, pass)),
+                    yield_step,
+                } => {
+                    if yield_step
+                        && let Some(hub) = turnstiles
+                        && let Some(engine) = engine_id
+                    {
+                        hub.schedule_coordinated_yield(
+                            GroupKey {
+                                engine,
+                                group: u32::from(batch.group.0),
+                            },
+                            sequence,
+                        );
+                    }
+                    (Some(batch.group), route.run(sequence, *batch, pass))
+                }
                 MainProcessRequest::Map {
                     group,
                     slot,
@@ -391,7 +469,7 @@ fn upstream_link(
                     // acknowledgements behind an active GPU batch in `waiting`.
                     match mapped(route, group, slot, request.as_deref(), &completion) {
                         Ok(submission) => {
-                            if tables.send((id, Some(group), submission)).is_err() {
+                            if tables.send((id, Some(group), submission, false)).is_err() {
                                 failed = Some("the peer's table responder ended".into());
                                 break;
                             }
@@ -412,7 +490,7 @@ fn upstream_link(
                         .and_then(|requests| route.stamp(group, requests))
                     {
                         Ok(submission) => {
-                            if tables.send((id, Some(group), submission)).is_err() {
+                            if tables.send((id, Some(group), submission, false)).is_err() {
                                 failed = Some("the peer's table responder ended".into());
                                 break;
                             }
@@ -433,7 +511,7 @@ fn upstream_link(
                     // Its response waits on the capture threads, never in the jobs' order.
                     match route.ready(generation, buckets) {
                         Ok(submission) => {
-                            if readying.send((id, None, submission)).is_err() {
+                            if readying.send((id, None, submission, false)).is_err() {
                                 failed = Some("the peer's readiness responder ended".into());
                                 break;
                             }
@@ -482,7 +560,7 @@ fn upstream_link(
                     // batches.
                     match route.cold_ready(group, generation, key) {
                         Ok(submission) => {
-                            if cold_readying.send((id, None, submission)).is_err() {
+                            if cold_readying.send((id, None, submission, false)).is_err() {
                                 failed = Some("the peer's cold-readiness responder ended".into());
                                 break;
                             }
@@ -511,6 +589,46 @@ fn upstream_link(
                         "the session was relayed once, at this process's start".to_owned(),
                     )),
                 ),
+                MainProcessRequest::QuiesceTurnstile { wait_peer_turn } => {
+                    match route.quiesce_turnstile(false) {
+                        Ok(Some(submission)) => {
+                            if waiting
+                                .send((id, None, submission, wait_peer_turn))
+                                .is_err()
+                            {
+                                failed = Some("the peer responder ended".into());
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(None) if wait_peer_turn => {
+                            // Never block the socket loop waiting on a peer sanitizer turn even on
+                            // a route with zero local groups: hand an already-completed submission
+                            // off to `peer-responder` so `wait_pending_upstream_turn()` runs there.
+                            let (submission, state) = Submission::pending(SubmissionId(0));
+                            state.finish(Status::Success((BatchOutput::default(), Vec::new())));
+                            if waiting.send((id, None, submission, true)).is_err() {
+                                failed = Some("the peer responder ended".into());
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok(None) => {
+                            let response =
+                                MainProcessResponse::result(BatchOutput::default(), &[], 0);
+                            if let Err(error) = channel.send(&FromPeer { id, response }) {
+                                failed = Some(format!("responding to the scheduler node: {error}"));
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(error) => (None, Err(error)),
+                    }
+                }
+                MainProcessRequest::WatchTurnstile => {
+                    let _ = turnstile_watches.send(id);
+                    continue;
+                }
                 MainProcessRequest::Close => {
                     // The scheduler node's orderly end: this process ends in order with it, and
                     // closes the connection last, which the scheduler node waits for. Nothing
@@ -523,7 +641,7 @@ fn upstream_link(
 
             match submitted {
                 Ok(submission) => {
-                    if waiting.send((id, group, submission)).is_err() {
+                    if waiting.send((id, group, submission, false)).is_err() {
                         failed = Some("the peer responder ended".into());
                         break;
                     }
@@ -964,6 +1082,7 @@ mod tests {
                             sequence: given,
                             pass: passed,
                             batch,
+                            ..
                         },
                     ) = next_request(&mut channel)
                     else {
@@ -1439,5 +1558,808 @@ mod tests {
         assert!(head_liveness.peer_closed_in_order());
 
         remote.close();
+    }
+
+    /// Regression test for Defect 2a (`TP8` host-independent `yield_step: bool` coordination):
+    /// With 1 local worker on Leader (engine 77) and 1 peer worker on Peer (engine 78), when
+    /// Node 0's `TurnstileHub` has a pending `Sanitizer` request (`gen = 0`), `Route` stamps
+    /// `yield_step = true` onto the next `Submit` so BOTH Leader and Peer (`Upstream`) schedule
+    /// `seq = 1` under their own local `engine_id`; a pipelined second batch (`queue_depth >= 2`)
+    /// for the same `gen = 0` does NOT double-schedule; once `gen = 0` finishes and `gen = 1` is
+    /// posted, both hosts schedule `seq = 3`.
+    #[test]
+    fn route_stamps_host_independent_yield_step_across_leader_and_upstream_peer() {
+        use std::collections::BTreeSet;
+
+        use crate::executor::tests::{GROUP as TEST_GROUP, decode as test_decode};
+        use crate::process::control::host::EpochContext;
+        use crate::process::sanitizer::turnstile::{TurnstileClient, TurnstileHub};
+
+        let (listener, address) = listener();
+        let (peer_liveness, _) = self::liveness();
+        let (head_liveness, _) = self::liveness();
+
+        let hub_leader = Arc::new(TurnstileHub::default());
+        let hub_peer = Arc::new(TurnstileHub::default());
+
+        let hub_peer_bg = Arc::clone(&hub_peer);
+        let peer = std::thread::spawn(move || {
+            let mut ctx = EpochContext::default();
+            ctx.turnstiles = Some(hub_peer_bg);
+            ctx.epoch_key = Some(("tp8-dep".to_owned(), 1, 78));
+            ctx.all_local_groups = false;
+            let _guard = ctx.enter();
+
+            let channel = register(&address, 4, 19, LONG).expect("the peer registers");
+            let (peer_route, peer_workers) = super::super::tests::node(1);
+            let upstream =
+                Upstream::serve_jobs(channel, peer_route, peer_liveness).expect("the peer serves");
+            (upstream, peer_workers)
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 19, LONG)
+            .expect("the peer registers")
+            .pop()
+            .expect("one peer");
+        let remote = Remote::spawn(accepted, channel, head_liveness).expect("remote");
+        let (upstream, _peer_workers) = peer.join().expect("the peer");
+
+        let mut head_ctx = EpochContext::default();
+        head_ctx.turnstiles = Some(Arc::clone(&hub_leader));
+        head_ctx.epoch_key = Some(("tp8-dep".to_owned(), 1, 77));
+        head_ctx.all_local_groups = false;
+        let _head_guard = head_ctx.enter();
+
+        // Build a 2-rank group spanning 1 local worker on Leader + 1 remote peer.
+        let (_, local_workers) = super::super::tests::node(1);
+        let watermark = Watermark::new(TEST_GROUP, 2, Vec::new());
+        let route = Route::new(
+            vec![watermark],
+            local_workers,
+            vec![(vec![TEST_GROUP], Arc::clone(&remote))],
+        )
+        .expect("multi-host TP route");
+
+        let key_leader = GroupKey {
+            engine: 77,
+            group: u32::from(TEST_GROUP.0),
+        };
+        let key_peer = GroupKey {
+            engine: 78,
+            group: u32::from(TEST_GROUP.0),
+        };
+
+        // Register a sanitizer leader session on Leader and member session on Peer.
+        let reg_leader = hub_leader
+            .register_session(BTreeSet::from([[0x10_u8; 16]]), Duration::from_secs(5))
+            .expect("register leader");
+        let reg_peer = hub_peer
+            .register_member_session(BTreeSet::from([[0x11_u8; 16]]), Duration::from_secs(5))
+            .expect("register peer member");
+        let cli_leader =
+            TurnstileClient::from_dup_fds(reg_leader.raw_fd(), reg_leader.event_fd()).unwrap();
+        let cli_peer = TurnstileClient::from_dup_fds(reg_peer.raw_fd(), None).unwrap();
+        let _pending_peer0 = cli_peer.post_request().expect("post peer gen 0");
+        let pending0 = cli_leader.post_request().expect("post leader gen 0");
+
+        // Batch 1: BOTH Leader and Peer `TurnstileHub` must receive `seq = 1`.
+        let sub1 = route.submit(test_decode(1, 1)).expect("submit 1");
+        let status1 = sub1.wait();
+        assert!(
+            matches!(status1, Status::Success(_)),
+            "batch 1: {status1:?}"
+        );
+        assert!(hub_leader.has_coordinated_yield(key_leader, 1));
+        assert!(hub_peer.has_coordinated_yield(key_peer, 1));
+
+        // Batch 2 while `gen = 0` is STILL pending (models `queue_depth = 2`): must NOT
+        // double-schedule a second yield for the same `(session, gen = 0)`.
+        let sub2 = route.submit(test_decode(2, 1)).expect("submit 2");
+        let status2 = sub2.wait();
+        assert!(
+            matches!(status2, Status::Success(_)),
+            "batch 2: {status2:?}"
+        );
+        assert!(!hub_leader.has_coordinated_yield(key_leader, 2));
+        assert!(!hub_peer.has_coordinated_yield(key_peer, 2));
+
+        // Complete `gen = 0` (`gen` advances `0 -> 1`) and post `gen = 1`.
+        let guard0 = pending0.acquire(Duration::from_secs(5)).expect("acquire 0");
+        drop(guard0);
+        let _pending1 = cli_leader.post_request().expect("post gen 1");
+
+        // Batch 3: BOTH hosts must schedule `seq = 3`.
+        let sub3 = route.submit(test_decode(3, 1)).expect("submit 3");
+        let status3 = sub3.wait();
+        assert!(
+            matches!(status3, Status::Success(_)),
+            "batch 3: {status3:?}"
+        );
+        assert!(hub_leader.has_coordinated_yield(key_leader, 3));
+        assert!(hub_peer.has_coordinated_yield(key_peer, 3));
+
+        remote.close();
+        upstream.close();
+    }
+
+    /// Regression test for Defect 2a (peer-only solo `Sanitizer` + `WatchTurnstile` clean close +
+    /// `SanitizerMember` non-wakeup):
+    /// 1. A `SanitizerMember` session (`register_member_session`) on Peer does NOT prematurely
+    ///    wake `WatchTurnstile` (preventing a 3-way deadlock before Leader posts Phase 2).
+    /// 2. A peer-only solo `Sanitizer` session (`register_session`) on Peer wakes `WatchTurnstile`
+    ///    event-driven via `eventfd`, notifies Leader's `Route`, and `Route` stamps `yield_step =
+    ///    true` on the next `Submit` so Peer schedules its local yield while Leader does NOT.
+    /// 3. `upstream.close()` cancels the re-armed `WatchTurnstile` immediately without hanging.
+    #[test]
+    fn upstream_watch_turnstile_notifies_route_on_peer_only_sanitizer_and_exits_cleanly_on_close() {
+        use std::collections::BTreeSet;
+
+        use crate::executor::tests::{GROUP as TEST_GROUP, decode as test_decode};
+        use crate::process::control::host::EpochContext;
+        use crate::process::sanitizer::turnstile::{TurnstileClient, TurnstileHub};
+
+        let (listener, address) = listener();
+        let (peer_liveness, _) = self::liveness();
+        let (head_liveness, _) = self::liveness();
+
+        let hub_leader = Arc::new(TurnstileHub::default());
+        let hub_peer = Arc::new(TurnstileHub::default());
+
+        let hub_peer_bg = Arc::clone(&hub_peer);
+        let peer = std::thread::spawn(move || {
+            let mut ctx = EpochContext::default();
+            ctx.turnstiles = Some(hub_peer_bg);
+            ctx.epoch_key = Some(("tp8-solo-peer".to_owned(), 1, 89));
+            ctx.all_local_groups = false;
+            let _guard = ctx.enter();
+
+            let channel = register(&address, 4, 21, LONG).expect("the peer registers");
+            let (peer_route, peer_workers) = super::super::tests::node(1);
+            let upstream =
+                Upstream::serve_jobs(channel, peer_route, peer_liveness).expect("the peer serves");
+            (upstream, peer_workers)
+        });
+
+        let (accepted, channel) = accept(&listener, 1, 21, LONG)
+            .expect("the peer registers")
+            .pop()
+            .expect("one peer");
+        let remote = Remote::spawn(accepted, channel, head_liveness).expect("remote");
+        let (upstream, _peer_workers) = peer.join().expect("the peer");
+
+        let mut head_ctx = EpochContext::default();
+        head_ctx.turnstiles = Some(Arc::clone(&hub_leader));
+        head_ctx.epoch_key = Some(("tp8-solo-peer".to_owned(), 1, 88));
+        head_ctx.all_local_groups = false;
+        let _head_guard = head_ctx.enter();
+
+        let watermark = Watermark::new(TEST_GROUP, 1, Vec::new());
+        let route = Route::new(
+            vec![watermark],
+            Vec::new(),
+            vec![(vec![TEST_GROUP], Arc::clone(&remote))],
+        )
+        .expect("peer route");
+        let key_leader = GroupKey {
+            engine: 88,
+            group: u32::from(TEST_GROUP.0),
+        };
+        let key_peer = GroupKey {
+            engine: 89,
+            group: u32::from(TEST_GROUP.0),
+        };
+
+        // First verify a multi-host `SanitizerMember` session does NOT wake `WatchTurnstile`.
+        {
+            let reg_member = hub_peer
+                .register_member_session(BTreeSet::from([[0x19_u8; 16]]), Duration::from_secs(5))
+                .expect("register member");
+            let cli_member = TurnstileClient::from_dup_fds(reg_member.raw_fd(), None).unwrap();
+            let _pending_member = cli_member.post_request().expect("post member gen 0");
+            for seq in 1_u64..=3 {
+                let sub = route
+                    .submit(test_decode(seq, 1))
+                    .expect("submit member check");
+                assert!(matches!(sub.wait(), Status::Success(_)));
+                assert!(
+                    !hub_peer.has_coordinated_yield(key_peer, seq),
+                    "SanitizerMember Phase 1 must not trigger WatchTurnstile"
+                );
+            }
+        }
+
+        // Now register a solo `Sanitizer` ONLY on Peer and post `PHASE_REQUESTED (gen = 0)`.
+        let reg_peer = hub_peer
+            .register_session(BTreeSet::from([[0x20_u8; 16]]), Duration::from_secs(5))
+            .expect("register peer");
+        let cli_peer =
+            TurnstileClient::from_dup_fds(reg_peer.raw_fd(), reg_peer.event_fd()).unwrap();
+        let _pending_peer = cli_peer.post_request().expect("post peer gen 0");
+
+        // Submit batches until the event-driven `WatchTurnstile` reply has landed at Leader's
+        // `Remote` (bounded loopback RTTs, zero sleep).
+        let mut scheduled_seq = None;
+        for seq in 4_u64..=20 {
+            let sub = route.submit(test_decode(seq, 1)).expect("submit follow-up");
+            let status = sub.wait();
+            assert!(
+                matches!(status, Status::Success(_)),
+                "seq {seq}: {status:?}"
+            );
+            if hub_peer.has_coordinated_yield(key_peer, seq) {
+                scheduled_seq = Some(seq);
+                break;
+            }
+        }
+        let seq =
+            scheduled_seq.expect("Peer WatchTurnstile must notify Leader Route to schedule yield");
+        assert!(
+            !hub_leader.has_coordinated_yield(key_leader, seq),
+            "Leader without local workers must not schedule a local yield"
+        );
+
+        // `upstream.close()` must cancel the re-armed `WatchTurnstile` immediately without hanging.
+        let began = std::time::Instant::now();
+        upstream.close();
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "upstream.close() must wake parked WatchTurnstile immediately"
+        );
+        remote.close();
+    }
+
+    /// Regression test for Defect 3 (`TEP8` cluster-wide drain fence via `QuiesceTurnstile` +
+    /// remote-only head + peer-only solo sanitizer) AND Defect 2b (`DP2×TP4` simultaneous
+    /// Leader + Peer standalone sanitizers without mutual starvation):
+    /// 1. In `TEP8` (`expert_union = true`, remote-only head with zero local workers), when
+    ///    Leader holds `PHASE_GRANTED`, a concurrent union `Route::submit` drains all in-flight
+    ///    peer work via `QuiesceTurnstile` and parks on `wait_turn_complete` without dispatching
+    ///    the next batch until Leader releases `TurnGuard`. Subsequently, a peer-only solo
+    ///    sanitizer triggers `QuiesceTurnstile` drain and stamps `yield_step = true` on the
+    ///    post-drain batch.
+    /// 2. In `DP2×TP4` (local-only group on Leader + remote-only group on Peer) with BOTH hosts
+    ///    running independent solo sanitizers simultaneously, `decide_group_yield` polls
+    ///    `WatchTurnstile` without short-circuiting behind Leader's hub so Peer never starves.
+    #[test]
+    fn tep8_union_drain_fence_and_dp2_dual_host_non_starvation() {
+        use std::collections::BTreeSet;
+
+        use crate::executor::tests::{GROUP as PEER_GROUP, decode as test_decode};
+        use crate::process::control::host::EpochContext;
+        use crate::process::sanitizer::turnstile::{TurnstileClient, TurnstileHub};
+
+        // Part 1: `TEP8` (`expert_union = true`) remote-only head with drain fence + peer-only.
+        {
+            let (listener, address) = listener();
+            let (peer_liveness, _) = self::liveness();
+            let (head_liveness, _) = self::liveness();
+            let hub_leader = Arc::new(TurnstileHub::default());
+            let hub_peer = Arc::new(TurnstileHub::default());
+
+            let hub_peer_bg = Arc::clone(&hub_peer);
+            let peer = std::thread::spawn(move || {
+                let mut ctx = EpochContext::default();
+                ctx.turnstiles = Some(hub_peer_bg);
+                ctx.epoch_key = Some(("tep8-dep".to_owned(), 1, 92));
+                ctx.all_local_groups = false;
+                ctx.expert_union = true;
+                let _guard = ctx.enter();
+
+                let channel = register(&address, 4, 25, LONG).expect("peer registers");
+                let (peer_route, peer_workers) = super::super::tests::node(1);
+                let upstream =
+                    Upstream::serve_jobs(channel, peer_route, peer_liveness).expect("peer serves");
+                (upstream, peer_workers)
+            });
+
+            let (accepted, channel) = accept(&listener, 1, 25, LONG)
+                .expect("accept")
+                .pop()
+                .expect("one peer");
+            let remote = Remote::spawn(accepted, channel, head_liveness).expect("remote");
+            let (upstream, _peer_workers) = peer.join().expect("peer");
+
+            let mut head_ctx = EpochContext::default();
+            head_ctx.turnstiles = Some(Arc::clone(&hub_leader));
+            head_ctx.epoch_key = Some(("tep8-dep".to_owned(), 1, 91));
+            head_ctx.all_local_groups = false;
+            head_ctx.expert_union = true;
+            let _head_guard = head_ctx.enter();
+
+            let watermark = Watermark::new(PEER_GROUP, 1, Vec::new());
+            let route = Arc::new(
+                Route::new(
+                    vec![Arc::clone(&watermark)],
+                    Vec::new(),
+                    vec![(vec![PEER_GROUP], Arc::clone(&remote))],
+                )
+                .expect("tep8 route"),
+            );
+
+            // Batch 1 runs normally before any sanitizer turn.
+            let sub1 = route.submit(test_decode(1, 1)).expect("submit batch 1");
+            assert!(matches!(sub1.wait(), Status::Success(_)));
+            assert_eq!(watermark.completed(), 1);
+
+            // Leader sanitizer holds `PHASE_GRANTED (gen = 0)`.
+            let reg_leader = hub_leader
+                .register_session(BTreeSet::from([[0x30_u8; 16]]), Duration::from_secs(5))
+                .expect("register leader");
+            let cli_leader =
+                TurnstileClient::from_dup_fds(reg_leader.raw_fd(), reg_leader.event_fd()).unwrap();
+            let guard0 = cli_leader
+                .acquire(Duration::from_secs(5))
+                .expect("acquire gen 0");
+
+            // Submitting Batch 2 on a worker thread must drain via `QuiesceTurnstile` and block
+            // behind `union_fence` until `guard0` drops (never dispatching Batch 2 early).
+            let (entered_tx, entered_rx) = crossbeam_channel::bounded::<()>(1);
+            let route_bg = Arc::clone(&route);
+            let submitter = std::thread::spawn(move || {
+                let _ = entered_tx.send(());
+                let sub2 = route_bg.submit(test_decode(2, 1)).expect("submit batch 2");
+                sub2.wait()
+            });
+            entered_rx.recv_timeout(LONG).expect("submitter started");
+            // While `guard0` is held, Batch 2 cannot advance `watermark` past 1; release `guard0`
+            // so `wait_turn_complete` wakes event-driven and dispatches Batch 2.
+            drop(guard0);
+            let status2 = submitter.join().expect("submitter join");
+            assert!(
+                matches!(status2, Status::Success(_)),
+                "batch 2 after TEP8 turn release: {status2:?}"
+            );
+            assert_eq!(watermark.completed(), 2);
+            drop(reg_leader);
+
+            // Verify `wait_pending_upstream_turn()` strictly ignores `SanitizerMember`
+            // (`notify_upstream = false`) and returns immediately.
+            {
+                let reg_member = hub_peer
+                    .register_member_session(
+                        BTreeSet::from([[0x33_u8; 16]]),
+                        Duration::from_secs(5),
+                    )
+                    .expect("register peer member");
+                let cli_member = TurnstileClient::from_dup_fds(reg_member.raw_fd(), None).unwrap();
+                let _guard_member = cli_member
+                    .acquire(Duration::from_secs(5))
+                    .expect("member acquire");
+                hub_peer.wait_pending_upstream_turn();
+            }
+
+            // Now test peer-only standalone `Sanitizer` on `TEP8`: `WatchTurnstile` triggers
+            // `QuiesceTurnstile { wait_peer_turn: true }` so Peer's `peer-responder` awaits
+            // `hub_peer.wait_pending_upstream_turn()` under `union_fence.write()`, and `TEP8`
+            // NEVER stamps per-group `yield_step = true` on `Submit`.
+            let reg_peer = hub_peer
+                .register_session(BTreeSet::from([[0x31_u8; 16]]), Duration::from_secs(5))
+                .expect("register peer solo");
+            let cli_peer =
+                TurnstileClient::from_dup_fds(reg_peer.raw_fd(), reg_peer.event_fd()).unwrap();
+            let guard_peer0 = cli_peer
+                .acquire(Duration::from_secs(5))
+                .expect("peer solo acquire gen 0");
+            let key_peer = GroupKey {
+                engine: 92,
+                group: u32::from(PEER_GROUP.0),
+            };
+            let route_peer_bg = Arc::clone(&route);
+            let peer_submitter = std::thread::spawn(move || {
+                for seq in 3_u64..=8 {
+                    let sub = route_peer_bg
+                        .submit(test_decode(seq, 1))
+                        .expect("submit tep8 peer solo");
+                    assert!(matches!(sub.wait(), Status::Success(_)));
+                }
+            });
+            drop(guard_peer0);
+            peer_submitter.join().expect("peer submitter join");
+            for seq in 3_u64..=8 {
+                assert!(
+                    !hub_peer.has_coordinated_yield(key_peer, seq),
+                    "TEP8 must never stamp per-group yield_step on seq {seq}"
+                );
+            }
+
+            remote.close();
+            upstream.close();
+        }
+
+        // Part 1b: Deterministic wire-level `TEP8` queued-peer-batch drain proof AND local-only
+        // group triggering `QuiesceTurnstile { wait_peer_turn: true }` (Round-3 Defect 3A & 3B):
+        // 1. Batch 1 is held IN-FLIGHT on Peer when Leader's `Sanitizer` posts `PHASE_REQUESTED`
+        //    and Batch 2 is submitted -> `Route` MUST issue `QuiesceTurnstile { wait_peer_turn: false }`
+        //    BEFORE `Submit(2, yield_step: false)`!
+        // 2. When Peer's `WatchTurnstile` completes (peer-only solo sanitizer) and Leader's
+        //    LOCAL-ONLY group (`remotes = []`) enters `enter_union_step` first, `Route` MUST
+        //    send `QuiesceTurnstile { wait_peer_turn: true }` to Peer under `union_fence.write()`
+        //    (preventing silent drop of `peer_yield` AND blocking concurrent peer-group submits
+        //    until Peer's standalone sanitizer finishes!).
+        {
+            let (head_liveness, _) = self::liveness();
+            let hub_leader = Arc::new(TurnstileHub::default());
+            let (batch1_arrived_tx, batch1_arrived_rx) = crossbeam_channel::bounded::<()>(1);
+            let (quiesce_arrived_tx, quiesce_arrived_rx) = crossbeam_channel::bounded::<()>(1);
+            let (finish_batch1_tx, finish_batch1_rx) = crossbeam_channel::bounded::<()>(1);
+            let (peer_wait_quiesce_tx, peer_wait_quiesce_rx) = crossbeam_channel::bounded::<()>(1);
+            let (release_peer_turn_tx, release_peer_turn_rx) = crossbeam_channel::bounded::<()>(1);
+
+            let (remote, peer_thread) = linked(4, 27, head_liveness, move |mut channel| {
+                // Step 1: Receive `Submit(seq = 1)` (capture lazy `WatchTurnstile` id) and hold
+                // Batch 1 IN-FLIGHT without replying.
+                let mut watch_id = None;
+                let id1 = loop {
+                    let (id, req) = next_request(&mut channel);
+                    match req {
+                        MainProcessRequest::WatchTurnstile => {
+                            watch_id = Some(id);
+                            continue;
+                        }
+                        MainProcessRequest::Submit {
+                            sequence: 1,
+                            yield_step: false,
+                            ..
+                        } => break id,
+                        other => panic!("expected Submit(1), got {other:?}"),
+                    }
+                };
+                let _ = batch1_arrived_tx.send(());
+
+                // Step 2: While Batch 1 is STILL in flight, the next frame MUST be
+                // `QuiesceTurnstile { wait_peer_turn: false }`, NOT `Submit(2)`!
+                let id_quiesce = loop {
+                    let (id, req) = next_request(&mut channel);
+                    match req {
+                        MainProcessRequest::WatchTurnstile => {
+                            watch_id = Some(id);
+                            continue;
+                        }
+                        MainProcessRequest::QuiesceTurnstile {
+                            wait_peer_turn: false,
+                        } => break id,
+                        other => {
+                            panic!("expected QuiesceTurnstile(false) behind batch 1, got {other:?}")
+                        }
+                    }
+                };
+                let _ = quiesce_arrived_tx.send(());
+
+                // Step 3: Release Batch 1 and `QuiesceTurnstile` in FIFO order.
+                finish_batch1_rx
+                    .recv_timeout(LONG)
+                    .expect("release queued batch 1");
+                respond(
+                    &mut channel,
+                    id1,
+                    MainProcessResponse::result(BatchOutput::default(), &[], 1),
+                );
+                respond(
+                    &mut channel,
+                    id_quiesce,
+                    MainProcessResponse::result(BatchOutput::default(), &[], 0),
+                );
+
+                // Step 4: ONLY after `Sanitizer` completes its turn does `Submit(seq = 2)` arrive
+                // (strictly with `yield_step: false`).
+                let id2 = loop {
+                    let (id, req) = next_request(&mut channel);
+                    match req {
+                        MainProcessRequest::WatchTurnstile => {
+                            watch_id = Some(id);
+                            continue;
+                        }
+                        MainProcessRequest::Submit {
+                            sequence: 2,
+                            yield_step: false,
+                            ..
+                        } => break id,
+                        other => panic!("expected Submit(2, false) after turn, got {other:?}"),
+                    }
+                };
+                respond(
+                    &mut channel,
+                    id2,
+                    MainProcessResponse::result(BatchOutput::default(), &[], 2),
+                );
+
+                // Step 5 (Scenario 3B): Reply to `WatchTurnstile` (peer-only solo sanitizer);
+                // Leader's LOCAL-ONLY group entering `enter_union_step` MUST still emit
+                // `QuiesceTurnstile { wait_peer_turn: true }` on Peer!
+                let wid = watch_id.expect("Route must have armed WatchTurnstile");
+                respond(
+                    &mut channel,
+                    wid,
+                    MainProcessResponse::result(BatchOutput::default(), &[], 0),
+                );
+                let id_peer_quiesce = loop {
+                    let (id, req) = next_request(&mut channel);
+                    match req {
+                        MainProcessRequest::WatchTurnstile => continue,
+                        MainProcessRequest::QuiesceTurnstile {
+                            wait_peer_turn: true,
+                        } => break id,
+                        other => panic!(
+                            "expected QuiesceTurnstile(wait_peer_turn=true) from local-only group \
+                             entry, got {other:?}"
+                        ),
+                    }
+                };
+                let _ = peer_wait_quiesce_tx.send(());
+                release_peer_turn_rx
+                    .recv_timeout(LONG)
+                    .expect("release peer turn");
+                respond(
+                    &mut channel,
+                    id_peer_quiesce,
+                    MainProcessResponse::result(BatchOutput::default(), &[], 0),
+                );
+
+                // Step 6 (Scenario 3A): Follow-up peer-group `Submit(3)` MUST arrive ONLY after
+                // `QuiesceTurnstile(true)` completed, with `yield_step: false`.
+                let id3 = loop {
+                    let (id, req) = next_request(&mut channel);
+                    match req {
+                        MainProcessRequest::WatchTurnstile => continue,
+                        MainProcessRequest::Submit {
+                            sequence: 3,
+                            yield_step: false,
+                            ..
+                        } => break id,
+                        other => panic!("expected Submit(3, false) after peer turn, got {other:?}"),
+                    }
+                };
+                respond(
+                    &mut channel,
+                    id3,
+                    MainProcessResponse::result(BatchOutput::default(), &[], 3),
+                );
+
+                loop {
+                    let (_, req) = next_request(&mut channel);
+                    if matches!(req, MainProcessRequest::Close) {
+                        break;
+                    }
+                }
+            });
+
+            let mut head_ctx = EpochContext::default();
+            head_ctx.turnstiles = Some(Arc::clone(&hub_leader));
+            head_ctx.epoch_key = Some(("tep8-queued-dep".to_owned(), 1, 93));
+            head_ctx.all_local_groups = false;
+            head_ctx.expert_union = true;
+            let _head_guard = head_ctx.enter();
+
+            // 2-group `TEP8` route:
+            // - `PEER_GROUP` (`GroupId(3)`) is LOCAL-ONLY on Leader (`remotes = []`)
+            // - `GROUP` (`GroupId(0)`) is REMOTE-ONLY on Peer (`workers = []`, `remotes = [remote]`)
+            let (_, local_workers) = super::super::tests::node(1);
+            let wm_local = Watermark::new(PEER_GROUP, 1, Vec::new());
+            let wm_remote = Watermark::new(GROUP, 1, Vec::new());
+            let route = Arc::new(
+                Route::new(
+                    vec![wm_local, wm_remote],
+                    local_workers,
+                    vec![(vec![GROUP], Arc::clone(&remote))],
+                )
+                .expect("tep8 2-group route"),
+            );
+            let remote_decode = |seq: u64| ScheduleOutput {
+                group: GROUP,
+                ..test_decode(seq, 1)
+            };
+
+            // Dispatch Batch 1 on remote group and wait until Peer holds it in-flight.
+            let sub1 = route.submit(remote_decode(1)).expect("submit 1");
+            batch1_arrived_rx
+                .recv_timeout(LONG)
+                .expect("peer received batch 1");
+
+            // Register Leader sanitizer and hold `PHASE_GRANTED (gen = 0)`.
+            let reg_leader = hub_leader
+                .register_session(BTreeSet::from([[0x32_u8; 16]]), Duration::from_secs(5))
+                .expect("register leader");
+            let cli_leader =
+                TurnstileClient::from_dup_fds(reg_leader.raw_fd(), reg_leader.event_fd()).unwrap();
+            let guard0 = cli_leader
+                .acquire(Duration::from_secs(5))
+                .expect("acquire gen 0");
+
+            // Submit Batch 2 on remote group while Batch 1 is STILL in-flight on Peer.
+            let route_bg = Arc::clone(&route);
+            let submitter2 = std::thread::spawn(move || {
+                let sub2 = route_bg.submit(remote_decode(2)).expect("submit 2");
+                sub2.wait()
+            });
+
+            // Peer MUST observe `QuiesceTurnstile { wait_peer_turn: false }` while Batch 1 is queued.
+            quiesce_arrived_rx
+                .recv_timeout(LONG)
+                .expect("Route must issue QuiesceTurnstile while batch 1 is queued");
+
+            // Let Peer naturally drain queued Batch 1 and complete `QuiesceTurnstile`.
+            let _ = finish_batch1_tx.send(());
+            assert!(matches!(sub1.wait(), Status::Success(_)));
+
+            // Release `guard0`: `enter_union_step` wakes and transmits `Submit(2)`.
+            drop(guard0);
+            assert!(matches!(
+                submitter2.join().expect("submitter 2"),
+                Status::Success(_)
+            ));
+            drop(reg_leader);
+
+            // Now submit on Leader's LOCAL-ONLY group (`PEER_GROUP`, `remotes = []`) after Peer
+            // completed `WatchTurnstile`: MUST NOT drop `peer_yield` — MUST issue
+            // `QuiesceTurnstile { wait_peer_turn: true }` to Peer while holding `union_fence`!
+            let local_done = Arc::new(AtomicBool::new(false));
+            let local_done_bg = Arc::clone(&local_done);
+            let route_local = Arc::clone(&route);
+            let local_submitter = std::thread::spawn(move || {
+                for seq in 10_u64..=30 {
+                    let sub = route_local
+                        .submit(test_decode(seq, 1))
+                        .expect("submit local-only group");
+                    assert!(matches!(sub.wait(), Status::Success(_)));
+                    if local_done_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            });
+
+            peer_wait_quiesce_rx.recv_timeout(LONG).expect(
+                "local-only group must trigger QuiesceTurnstile(wait_peer_turn=true) on Peer",
+            );
+
+            // Concurrently submit Batch 3 on the remote group while `QuiesceTurnstile(true)` is
+            // still blocked on Peer: `union_fence.write()` holds Batch 3 back until Peer finishes
+            // its standalone sanitizer turn!
+            let route_bg3 = Arc::clone(&route);
+            let submitter3 = std::thread::spawn(move || {
+                let sub3 = route_bg3.submit(remote_decode(3)).expect("submit 3");
+                sub3.wait()
+            });
+
+            local_done.store(true, Ordering::Release);
+            let _ = release_peer_turn_tx.send(());
+            local_submitter.join().expect("local submitter join");
+            assert!(matches!(
+                submitter3.join().expect("submitter 3"),
+                Status::Success(_)
+            ));
+
+            remote.close();
+            peer_thread.join().expect("peer thread");
+        }
+
+        // Part 2: `DP2×TP4` with simultaneous Leader solo sanitizer + Peer solo sanitizer.
+        {
+            let (listener, address) = listener();
+            let (peer_liveness, _) = self::liveness();
+            let (head_liveness, _) = self::liveness();
+            let hub_leader = Arc::new(TurnstileHub::default());
+            let hub_peer = Arc::new(TurnstileHub::default());
+
+            let hub_peer_bg = Arc::clone(&hub_peer);
+            let peer = std::thread::spawn(move || {
+                let mut ctx = EpochContext::default();
+                ctx.turnstiles = Some(hub_peer_bg);
+                ctx.epoch_key = Some(("dp2-dep".to_owned(), 1, 96));
+                ctx.all_local_groups = false;
+                let _guard = ctx.enter();
+
+                let channel = register(&address, 4, 26, LONG).expect("peer registers");
+                let (peer_route, peer_workers) = super::super::tests::node(1);
+                let upstream =
+                    Upstream::serve_jobs(channel, peer_route, peer_liveness).expect("peer serves");
+                (upstream, peer_workers)
+            });
+
+            let (accepted, channel) = accept(&listener, 1, 26, LONG)
+                .expect("accept")
+                .pop()
+                .expect("one peer");
+            let remote = Remote::spawn(accepted, channel, head_liveness).expect("remote");
+            let (upstream, _peer_workers) = peer.join().expect("peer");
+
+            let mut head_ctx = EpochContext::default();
+            head_ctx.turnstiles = Some(Arc::clone(&hub_leader));
+            head_ctx.epoch_key = Some(("dp2-dep".to_owned(), 1, 95));
+            head_ctx.all_local_groups = false;
+            let _head_guard = head_ctx.enter();
+
+            // Model `DP2×TP4`: `PEER_GROUP` lives exclusively on Leader (`remotes = []`), while
+            // `GROUP` lives exclusively on Peer (`workers = []`, `remotes = [remote]`).
+            let (_, local_workers) = super::super::tests::node(1);
+            let wm_local = Watermark::new(PEER_GROUP, 1, Vec::new());
+            let wm_remote = Watermark::new(GROUP, 1, Vec::new());
+            let route = Route::new(
+                vec![wm_local, wm_remote],
+                local_workers,
+                vec![(vec![GROUP], Arc::clone(&remote))],
+            )
+            .expect("dp2 route");
+
+            // Register independent solo sanitizers simultaneously on BOTH Leader AND Peer.
+            let reg_leader = hub_leader
+                .register_session(BTreeSet::from([[0x40_u8; 16]]), Duration::from_secs(5))
+                .expect("register leader");
+            let cli_leader =
+                TurnstileClient::from_dup_fds(reg_leader.raw_fd(), reg_leader.event_fd()).unwrap();
+            let pending_leader0 = cli_leader.post_request().expect("post leader gen 0");
+
+            let reg_peer = hub_peer
+                .register_session(BTreeSet::from([[0x41_u8; 16]]), Duration::from_secs(5))
+                .expect("register peer");
+            let cli_peer =
+                TurnstileClient::from_dup_fds(reg_peer.raw_fd(), reg_peer.event_fd()).unwrap();
+            let pending_peer0 = cli_peer.post_request().expect("post peer gen 0");
+
+            let key_local = GroupKey {
+                engine: 95,
+                group: u32::from(PEER_GROUP.0),
+            };
+            let key_remote = GroupKey {
+                engine: 96,
+                group: u32::from(GROUP.0),
+            };
+
+            // Local-only group schedules yield for Leader's sanitizer.
+            let sub_local = route.submit(test_decode(1, 1)).expect("submit local group");
+            assert!(matches!(sub_local.wait(), Status::Success(_)));
+            assert!(
+                hub_leader.has_coordinated_yield(key_local, 1),
+                "local-only DP group must schedule yield on Leader"
+            );
+
+            // Remote-only group arms `WatchTurnstile` even on the very same turn where Leader's
+            // hub ALSO has a pending request (no short-circuit behind `hub_leader`).
+            let sub_remote1 = route.submit(batch(1)).expect("submit remote 1");
+            let _ = sub_remote1.wait();
+            assert!(
+                hub_peer.has_coordinated_yield(key_remote, 1),
+                "remote-only DP group must receive yield_step on seq 1"
+            );
+
+            // Wait for `WatchTurnstile` #1 (Peer `gen = 0`) to land while `pending_leader0` is
+            // STILL active — must advance `peer_epoch` (`0 -> 1`) and stamp another `yield_step`.
+            let mut peer_gen0_seq = None;
+            for seq in 2_u64..=20 {
+                let sub = route.submit(batch(seq)).expect("submit remote gen 0");
+                let _ = sub.wait();
+                if hub_peer.has_coordinated_yield(key_remote, seq) {
+                    peer_gen0_seq = Some(seq);
+                    break;
+                }
+            }
+            let after_gen0 = peer_gen0_seq
+                .expect("Peer solo sanitizer gen 0 WatchTurnstile must not be starved by Leader");
+
+            // Now advance Peer's solo sanitizer (`0 -> 1`) while Leader's `pending_leader0` is
+            // STILL pending — `WatchTurnstile` #2 must deliver `gen = 1` as well!
+            let guard_peer0 = pending_peer0
+                .acquire(Duration::from_secs(5))
+                .expect("peer acquire 0");
+            drop(guard_peer0);
+            let _pending_peer1 = cli_peer.post_request().expect("post peer gen 1");
+
+            let mut saw_peer_gen1 = false;
+            for seq in (after_gen0 + 1)..=(after_gen0 + 20) {
+                let sub = route.submit(batch(seq)).expect("submit remote gen 1");
+                let _ = sub.wait();
+                if hub_peer.has_coordinated_yield(key_remote, seq) {
+                    saw_peer_gen1 = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_peer_gen1,
+                "Peer solo sanitizer gen 1 must not be starved while Leader sanitizer gen 0 is pending"
+            );
+            drop(pending_leader0);
+
+            remote.close();
+            upstream.close();
+        }
     }
 }

@@ -108,6 +108,9 @@ pub(super) struct Thread {
     stamp_lander: Option<crate::runner::Lander<StampLanding>>,
     /// Monotonic key assigned to parked [`Job::FinishStamp`] jobs.
     next_stamp: u64,
+    /// Cross-process GPU gang-window turnstile handle for coordinating non-MPS `Sanitizer`
+    /// replay steps on overlapping GPUs (`None` for host-only workers or cross-host epochs).
+    turnstile: Option<crate::process::sanitizer::turnstile::WorkerTurnstile>,
 }
 
 /// The moves carried out with one batch: their `Moved`, and the pending work over their copies'
@@ -201,6 +204,7 @@ impl Thread {
             nvtx_ranges,
             stamp_lander: None,
             next_stamp: 0,
+            turnstile: None,
         }
     }
 
@@ -253,6 +257,29 @@ impl Thread {
         };
         service::span::label(label);
 
+        if let Some(device) = self.device
+            && let Some(hub) = crate::process::control::host::current_turnstile_hub()
+            && let Some(scope) = crate::process::control::host::current_epoch_worker_scope()
+            && let Ok(uuid) = device.uuid()
+        {
+            use crate::process::sanitizer::turnstile::{GroupKey, WorkerMode, WorkerTurnstile};
+            let mode = match (scope.all_local_groups, scope.expert_union) {
+                (true, false) => WorkerMode::LocalGroup,
+                (true, true) => WorkerMode::LocalUnion,
+                (false, false) => WorkerMode::CoordinatedGroup,
+                (false, true) => WorkerMode::CoordinatedUnion,
+            };
+            self.turnstile = Some(WorkerTurnstile::new(
+                hub,
+                uuid.0,
+                GroupKey {
+                    engine: scope.engine,
+                    group: u32::from(self.tables.group().0),
+                },
+                mode,
+            ));
+        }
+
         while let Some(Entry {
             job,
             submission,
@@ -261,6 +288,9 @@ impl Thread {
         }) = self.queue.next()
         {
             if let Some(sticky) = &self.sticky {
+                if let Some(turnstile) = &mut self.turnstile {
+                    turnstile.release();
+                }
                 // Nothing is issued to an unusable context, and the job fails with the sticky
                 // error instead of a launch error that would hide it.
                 self.queue
@@ -376,6 +406,11 @@ impl Thread {
     /// capture thread, the transports and the communicators are quarantined for the process's
     /// life instead, so nothing a use may still address is released.
     fn retire(&mut self) {
+        // Release any active turnstile slot before tearing down runners and communicators so a
+        // retiring worker never strands a co-resident sanitizer waiting for the GPU gang window.
+        if let Some(turnstile) = &mut self.turnstile {
+            turnstile.release();
+        }
         // Close every current collective launch barrier (including any attached dynamically via
         // shape/model updates) before tearing down runners and communicators.
         self.close_launch_barriers();
@@ -500,6 +535,42 @@ impl Thread {
             self.launch(sequence);
         }
 
+        let gpu_batch_job = matches!(&job, Job::Execute { batch, .. } if !empty(batch))
+            || matches!(&job, Job::Resume { .. });
+        if let Job::Execute {
+            batch, sequence, ..
+        } = &job
+            && !empty(batch)
+            && let Some(turnstile) = &mut self.turnstile
+        {
+            use crate::process::sanitizer::turnstile::StepKind;
+            let is_union_token_forward = forwards(batch)
+                && !batch.shape.is_media()
+                && batch.media.is_empty()
+                && matches!(batch.shape.extent, crate::batch::BatchExtent::None)
+                && !matches!(batch.shape.mode, crate::batch::StepMode::Default)
+                && self.runners.iter().any(|r| r.serves(&batch.shape));
+            let kind = if batch.shape.is_expert_join() {
+                StepKind::ExpertJoin {
+                    asked_round: batch.id.0.saturating_add(1),
+                }
+            } else if alone(batch).ok().flatten().is_some()
+                || (turnstile.is_union() && !is_union_token_forward)
+            {
+                StepKind::Solo
+            } else if let Some(seq) = *sequence {
+                StepKind::Collective(seq)
+            } else {
+                StepKind::Solo
+            };
+            let device = self.device;
+            turnstile.before_execute(kind, || {
+                if let Some(device) = device {
+                    let _ = platform::quiesce(device);
+                }
+            });
+        }
+
         let is_batch = matches!(job, Job::Execute { .. } | Job::Resume { .. });
         let turn = {
             // The device work this turn issues belongs to the job's number, in the memory trace.
@@ -519,7 +590,7 @@ impl Thread {
             self.check_sticky();
         }
 
-        match (turn, sequence) {
+        let result = match (turn, sequence) {
             (Ok(ControlFlow::Continue(job)), _) => Ok(Turn::Continue(job)),
             (Ok(ControlFlow::Break(ended)), None) if ended.detached => Ok(Turn::Detached),
             (Ok(ControlFlow::Break(mut ended)), None) => {
@@ -551,7 +622,14 @@ impl Thread {
                 }
                 Err(error)
             }
+        };
+        if gpu_batch_job
+            && !matches!(result, Ok(Turn::Continue(_)))
+            && let Some(turnstile) = &mut self.turnstile
+        {
+            turnstile.after_step_completed();
         }
+        result
     }
 
     /// The rank launched the group's job number `sequence`. The group hands its ranks its numbers
@@ -715,6 +793,9 @@ impl Thread {
                     // unmapped; the observation of the device covers the writes.
                     let written = self.write_tables()?;
                     self.quiesce()?;
+                    if let Some(turnstile) = &mut self.turnstile {
+                        turnstile.on_quiesce();
+                    }
                     written.wait()?;
                 }
                 operation(&mut self.runners)?;

@@ -87,7 +87,7 @@ pub struct SeedSummary {
 /// semantics across layouts. Per-rank physical byte sizes (`bytes_per_position`) and display names
 /// (`name`) scale with tensor-parallel degree (e.g. `TP4 <-> TP2` doubles per-rank KV and GDN
 /// state bytes) and are intentionally ignored here; physical layout compatibility is verified by
-/// `SlotModelSignature`, `Numerics`, `block_size`, and Storage Server's `arena::plan`.
+/// `PrefixCompatibility`, `Numerics`, `block_size`, and Storage Server's `arena::plan`.
 pub(super) fn decls_keying_compatible(a: &[ContextDecl], b: &[ContextDecl]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b.iter()).all(|(x, y)| {
@@ -290,6 +290,131 @@ pub(super) struct PrefixSeed {
     /// When `Some(n)`, waiting for `n` queued `Request::List` completions so the target's serving
     /// machine learns every newly committed block before replying.
     pub(super) awaiting_lists: Option<usize>,
+}
+
+/// RAII guard that detaches every pinned temporary helper owner on its predecessor scheduler even
+/// if target seeding disconnects, fails, or unwinds.
+struct UnpinGuard<'a> {
+    schedulers: &'a [Sender<super::Message>],
+    per_scheduler: Vec<Vec<OwnerId>>,
+}
+
+impl Drop for UnpinGuard<'_> {
+    fn drop(&mut self) {
+        for (inbox, owners) in self.schedulers.iter().zip(self.per_scheduler.drain(..)) {
+            if !owners.is_empty() {
+                let _ = inbox.send(super::Message::UnpinSharedPrefixes(owners));
+            }
+        }
+    }
+}
+
+/// Coordinates cross-layout shared-prefix seeding (`PinSharedPrefixes -> SeedSharedPrefixes ->
+/// UnpinSharedPrefixes`) from `predecessors` (filtered by `Process` for deployment and
+/// `PrefixCompatibility`, ordered newest predecessor epoch first) into `target_schedulers`.
+///
+/// Stops after the newest predecessor epoch that yields pinned shared prefixes and guarantees
+/// predecessor helper-owner detachment via [`UnpinGuard`] before returning.
+pub(crate) fn seed_from_predecessors(
+    deployment: &str,
+    target_epoch: u64,
+    predecessors: &[(u64, Vec<Sender<super::Message>>)],
+    target_schedulers: &[Sender<super::Message>],
+) -> SeedSummary {
+    let began = Instant::now();
+    if target_schedulers.is_empty() || predecessors.is_empty() {
+        return SeedSummary::default();
+    }
+
+    let mut total = SeedSummary::default();
+    for (pred_epoch, pred_schedulers) in predecessors {
+        if pred_schedulers.is_empty() {
+            continue;
+        }
+
+        // Phase 1: ask every predecessor scheduler concurrently to pin deduplicated shared
+        // prefixes from its active running requests onto temporary helper owners.
+        let mut pin_replies = Vec::with_capacity(pred_schedulers.len());
+        for (index, inbox) in pred_schedulers.iter().enumerate() {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            if inbox.send(super::Message::PinSharedPrefixes(tx)).is_ok() {
+                pin_replies.push((index, rx));
+            }
+        }
+
+        let mut pinned = Vec::new();
+        let mut per_scheduler: Vec<Vec<OwnerId>> = vec![Vec::new(); pred_schedulers.len()];
+        for (index, rx) in pin_replies {
+            if let Ok(mut items) = rx.recv() {
+                for item in &items {
+                    per_scheduler[index].push(item.pred_owner);
+                }
+                pinned.append(&mut items);
+            }
+        }
+
+        // Detach every temporary helper owner on the predecessor as soon as this iteration leaves
+        // scope, regardless of target disconnection or early exit.
+        let _unpin = UnpinGuard {
+            schedulers: pred_schedulers,
+            per_scheduler,
+        };
+
+        if pinned.is_empty() {
+            continue;
+        }
+
+        // Phase 2: broadcast the pinned prefixes to every target scheduler concurrently so each
+        // target group imports (`0` duplicate HBM copies for already pre-copied blocks, plus
+        // resharded boundary overwritten snapshots) and commits them into its prefix cache.
+        let mut seed_replies = Vec::with_capacity(target_schedulers.len());
+        for inbox in target_schedulers {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            if inbox
+                .send(super::Message::SeedSharedPrefixes(pinned.clone(), tx))
+                .is_ok()
+            {
+                seed_replies.push(rx);
+            }
+        }
+
+        let mut epoch_summary = SeedSummary::default();
+        for rx in seed_replies {
+            if let Ok(summary) = rx.recv() {
+                epoch_summary.prefixes = epoch_summary.prefixes.saturating_add(summary.prefixes);
+                epoch_summary.imported_blocks = epoch_summary
+                    .imported_blocks
+                    .saturating_add(summary.imported_blocks);
+                epoch_summary.committed_blocks = epoch_summary
+                    .committed_blocks
+                    .saturating_add(summary.committed_blocks);
+            }
+        }
+
+        tracing::info!(
+            deployment,
+            pred_epoch = *pred_epoch,
+            target_epoch,
+            pinned_prefixes = pinned.len(),
+            seeded_prefixes = epoch_summary.prefixes,
+            imported_blocks = epoch_summary.imported_blocks,
+            committed_blocks = epoch_summary.committed_blocks,
+            "finished cross-layout shared prefix seeding from predecessor epoch"
+        );
+
+        total.prefixes = total.prefixes.saturating_add(epoch_summary.prefixes);
+        total.imported_blocks = total
+            .imported_blocks
+            .saturating_add(epoch_summary.imported_blocks);
+        total.committed_blocks = total
+            .committed_blocks
+            .saturating_add(epoch_summary.committed_blocks);
+        // Seed once from the newest compatible predecessor epoch holding active prefixes.
+        break;
+    }
+
+    total.elapsed_ms = began.elapsed().as_millis() as u64;
+    total
 }
 
 impl Scheduler {
