@@ -130,6 +130,9 @@ pub(super) struct Task {
     /// The host-local links this task copies over (used to coordinate shared pool and end
     /// budgets across concurrent pre-copy tasks).
     links: BTreeSet<Link>,
+    /// All local GPUs touched by any span of this task (including remote-source or
+    /// remote-destination spans whose local endpoint is a GPU).
+    gpus: BTreeSet<[u8; 16]>,
 }
 
 /// Who submitted a task, and learns of its progress and end.
@@ -395,6 +398,9 @@ pub(super) struct Transfers {
     pub(super) fallback_local_copies: Vec<((String, u64), u64, Vec<Span>)>,
     /// Peers' RDMA exposures, landings, staging, and borrow revocations.
     pub(super) exposures: Exposures,
+    /// Local GPUs touched by each active (registering, live, or landing) RDMA exposure, keyed by
+    /// exposure number; cleared on deregistration, registration failure, or disconnect.
+    exposure_gpus: BTreeMap<u64, BTreeSet<[u8; 16]>>,
     /// The tasks whose copies with another host the Transfer Server did not see end
     /// ([`TaskStatus::Lost`]), with its process and the bytes they touch: those copies may
     /// still reach the bytes until that process exits.
@@ -452,14 +458,14 @@ struct Total {
 }
 
 impl Transfers {
-    /// Whether any active transfer task copies over a link touching `gpu`.
+    /// Whether any active transfer task touches `gpu` (across both local and remote spans).
     pub(super) fn has_task_touching_gpu(&self, gpu: [u8; 16]) -> bool {
-        let target = LinkEnd::Device { gpu };
-        self.tasks.values().any(|task| {
-            task.links
-                .iter()
-                .any(|link| link.source == target || link.destination == target)
-        })
+        self.tasks.values().any(|task| task.gpus.contains(&gpu))
+    }
+
+    /// Whether any active (registering, live, or landing) RDMA exposure touches `gpu`.
+    pub(super) fn has_exposure_touching_gpu(&self, gpu: [u8; 16]) -> bool {
+        self.exposure_gpus.values().any(|gpus| gpus.contains(&gpu))
     }
 
     /// Whether any freed device storage releases are queued to be pushed to the Transfer Server.
@@ -515,6 +521,7 @@ impl Transfers {
             local_copies: BTreeMap::new(),
             fallback_local_copies: Vec::new(),
             exposures: Exposures::new(),
+            exposure_gpus: BTreeMap::new(),
             lingering: BTreeMap::new(),
             freeing: None,
             unsent: Vec::new(),
@@ -749,6 +756,11 @@ impl Server {
                     },
                     Vec::new(),
                 );
+                for &gpu in gpus {
+                    if let Some(loc) = self.store.names.find_gpu(&gpu) {
+                        self.on_transfer_context_pinned(loc);
+                    }
+                }
                 Ok(Handling::Response(
                     Response::SessionOpened { session },
                     Vec::new(),
@@ -957,6 +969,18 @@ impl Server {
         }
         let (number, ranges, transport, write) =
             self.transfers.exposures.begin(client, request, exposing);
+        let mut gpus = BTreeSet::new();
+        for range in &ranges {
+            if let Allocation::Storage { storage } = range.allocation
+                && let Some(backing) = self.store.storages.get(&storage)
+                && let ::storage::protocol::Location::Device { gpu } = backing.record.location
+            {
+                gpus.insert(gpu);
+            }
+        }
+        if !gpus.is_empty() {
+            self.transfers.exposure_gpus.insert(number, gpus.clone());
+        }
         tracing::debug!(
             exposure = number,
             ranges = ranges.len(),
@@ -974,6 +998,11 @@ impl Server {
             },
             Vec::new(),
         );
+        for gpu in gpus {
+            if let Some(loc) = self.store.names.find_gpu(&gpu) {
+                self.on_transfer_context_pinned(loc);
+            }
+        }
     }
 
     /// The Transfer Server registered the ranges of exposure `number`, or failed to: the peer's
@@ -992,6 +1021,9 @@ impl Server {
             failure,
             "the Transfer Server placed an exposure"
         );
+        if failure.is_some() {
+            self.transfers.exposure_gpus.remove(&number);
+        }
         match self
             .transfers
             .exposures
@@ -1080,6 +1112,7 @@ impl Server {
             failure,
             "the Transfer Server let an exposure go"
         );
+        self.transfers.exposure_gpus.remove(&number);
         if let Some((client, request, reply)) =
             self.transfers.exposures.deregistered(number, failure)
         {
@@ -1199,6 +1232,7 @@ impl Server {
         let mut needed: BTreeMap<Allocation, Mapping> = BTreeMap::new();
         let mut round_demands: BTreeMap<u32, BTreeMap<Link, u64>> = BTreeMap::new();
         let mut task_links: BTreeSet<Link> = BTreeSet::new();
+        let mut task_gpus: BTreeSet<[u8; 16]> = BTreeSet::new();
         let mut bytes = 0_u64;
         for (span, round) in spans.iter().zip(span_rounds) {
             if span.bytes == 0 || span.rows == 0 {
@@ -1252,6 +1286,9 @@ impl Server {
                     .checked_mul(span.rows)
                     .and_then(|copied| bytes.checked_add(copied))
                     .ok_or_else(|| invalid("the spans' bytes overflow"))?;
+                if let LinkEnd::Device { gpu } = source.end {
+                    task_gpus.insert(gpu);
+                }
                 moves.push(Move {
                     source: source.allocation.clone(),
                     source_offset,
@@ -1333,7 +1370,13 @@ impl Server {
             bytes = bytes
                 .checked_add(copied)
                 .ok_or_else(|| invalid("the spans' bytes overflow"))?;
+            if let LinkEnd::Device { gpu } = destination.end {
+                task_gpus.insert(gpu);
+            }
             if let Some(source_end) = source_end {
+                if let LinkEnd::Device { gpu } = source_end {
+                    task_gpus.insert(gpu);
+                }
                 let link = Link {
                     source: source_end,
                     destination: destination.end.clone(),
@@ -1384,6 +1427,7 @@ impl Server {
             lost: None,
             touches,
             links: task_links,
+            gpus: task_gpus,
         };
         Ok(self.forward_task(transfer_server, task, moves, rounds.clone(), pre_copy))
     }
@@ -1460,6 +1504,13 @@ impl Server {
         self.give(transfer_server, from.allocation.clone(), &from);
         self.give(transfer_server, to.allocation.clone(), &to);
 
+        let mut task_gpus = BTreeSet::new();
+        if let LinkEnd::Device { gpu } = from.end {
+            task_gpus.insert(gpu);
+        }
+        if let LinkEnd::Device { gpu } = to.end {
+            task_gpus.insert(gpu);
+        }
         let link = Link {
             source: from.end.clone(),
             destination: to.end.clone(),
@@ -1480,6 +1531,7 @@ impl Server {
             lost: None,
             touches,
             links: task_links,
+            gpus: task_gpus,
         };
         self.forward_task(transfer_server, task, moves, Rounds::default(), pre_copy);
         Ok(())
@@ -1562,6 +1614,7 @@ impl Server {
             lost: None,
             touches,
             links: BTreeSet::new(),
+            gpus: BTreeSet::new(),
         };
         self.forward_task(transfer_server, task, moves, Rounds::default(), Vec::new());
     }
@@ -1668,6 +1721,7 @@ impl Server {
         let number = self.transfers.next_task;
         self.transfers.next_task += 1;
         let priority = task.priority;
+        let touched_gpus: Vec<[u8; 16]> = task.gpus.iter().copied().collect();
         tracing::info!(
             task = number,
             spans = moves.len(),
@@ -1688,6 +1742,11 @@ impl Server {
             },
             Vec::new(),
         );
+        for gpu in touched_gpus {
+            if let Some(loc) = self.store.names.find_gpu(&gpu) {
+                self.on_transfer_context_pinned(loc);
+            }
+        }
         number
     }
 
@@ -1938,7 +1997,7 @@ impl Server {
 
     fn close_transfer(&mut self, session: u64) {
         self.transfers.sessions.remove(&session);
-        self.transfers.session_gpus.remove(&session);
+        let gpus = self.transfers.session_gpus.remove(&session);
         if let Some(transfer) = self.transfers.client {
             self.connections.push_event(
                 transfer,
@@ -1948,6 +2007,18 @@ impl Server {
                 },
                 Vec::new(),
             );
+        }
+        if let Some(gpus) = gpus {
+            for gpu in gpus {
+                if let Some(loc) = self.store.names.find_gpu(&gpu) {
+                    let overrun = self.reclaim.overrun_on(loc);
+                    if overrun > 0 {
+                        self.arm_transfer_context_release(loc, overrun);
+                    } else {
+                        self.maybe_release_idle_transfer_context(loc);
+                    }
+                }
+            }
         }
     }
 
@@ -2004,6 +2075,7 @@ impl Server {
         self.transfers.calibration.clear_on_disconnect();
         self.transfers.sessions.clear();
         self.transfers.session_gpus.clear();
+        self.transfers.exposure_gpus.clear();
         // The process may still copy until it has exited: it is ended, and its tasks end
         // once it has, so no submitter reads a destination or reuses a source a copy of
         // theirs still touches.

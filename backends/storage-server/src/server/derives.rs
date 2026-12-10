@@ -94,6 +94,21 @@ impl Derives {
     pub(super) fn has_allocating(&self, storage: u64) -> bool {
         self.allocating.contains_key(&storage)
     }
+
+    /// Whether any active derivation currently awaits a Transfer Server device allocation on
+    /// `location`.
+    pub(super) fn has_allocating_on(
+        &self,
+        location: hlse_core::device_storage::LocationId,
+    ) -> bool {
+        self.active.values().any(|deriving| {
+            deriving.allocating > 0
+                && deriving
+                    .targets
+                    .iter()
+                    .any(|(_, derive)| derive.location() == location)
+        })
+    }
 }
 
 impl Server {
@@ -388,6 +403,10 @@ impl Server {
             );
             self.derives.allocating.insert(derive.storage(), tag);
         }
+        let pinned_locs: BTreeSet<hlse_core::device_storage::LocationId> = targets
+            .iter()
+            .map(|(_, derive)| derive.location())
+            .collect();
         self.derives.active.insert(
             tag,
             Deriving {
@@ -407,6 +426,9 @@ impl Server {
                 allocated: None,
             },
         );
+        for loc in pinned_locs {
+            self.note_transfer_context_pinned(loc);
+        }
         Ok(Handling::Held)
     }
 
