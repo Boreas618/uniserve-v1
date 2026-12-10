@@ -1215,15 +1215,50 @@ fn reclaim_claimed_regions(
     // candidates and `select!` across their replies and event-driven cancellation, releasing
     // whichever region drains first without serial per-region slicing.
     if !is_cancelled() && freed_bytes < bytes && !pinned.is_empty() {
-        let mut waiting: Vec<(ReclaimCandidate, usize, u32, Option<u8>, _)> =
-            Vec::with_capacity(pinned.len());
-        for mut candidate in pinned {
-            if is_cancelled() {
-                for (c, ..) in &waiting {
-                    if let Some(inbox) = schedulers.get(c.scheduler) {
+        type BoundEntry = (
+            ReclaimCandidate,
+            usize,
+            u32,
+            Option<u8>,
+            crossbeam_channel::Receiver<Bounded>,
+        );
+
+        /// RAII guard lifting `Message::Bound` for every still-waiting candidate on any exit path
+        /// (cancellation, error `?`, disconnected reply, or normal exit).
+        struct BoundWaiters<'a> {
+            schedulers: &'a [Sender<Message>],
+            entries: Vec<BoundEntry>,
+        }
+
+        impl Drop for BoundWaiters<'_> {
+            fn drop(&mut self) {
+                for (c, ..) in &self.entries {
+                    if let Some(inbox) = self.schedulers.get(c.scheduler) {
                         let _ = inbox.send(Message::LiftBound(Some(c.number)));
                     }
                 }
+            }
+        }
+
+        /// RAII guard unregistering a Stage-2 `SwitchHostState::cancel_waiters` entry on every
+        /// exit path, including `?` errors and disconnected scheduler channels.
+        struct CancelRegistration<'a> {
+            switch_host: &'a Mutex<SwitchHostState>,
+            waiter_id: u64,
+        }
+
+        impl Drop for CancelRegistration<'_> {
+            fn drop(&mut self) {
+                lock(self.switch_host).unregister_cancel_waiter(self.waiter_id);
+            }
+        }
+
+        let mut waiting = BoundWaiters {
+            schedulers,
+            entries: Vec::with_capacity(pinned.len()),
+        };
+        for mut candidate in pinned {
+            if is_cancelled() {
                 return Ok(None);
             }
             let remaining = bytes.saturating_sub(freed_bytes);
@@ -1245,14 +1280,7 @@ fn reclaim_claimed_regions(
                         held_by_running = true;
                         continue;
                     }
-                    PeerReturn::Cancelled => {
-                        for (c, ..) in &waiting {
-                            if let Some(inb) = schedulers.get(c.scheduler) {
-                                let _ = inb.send(Message::LiftBound(Some(c.number)));
-                            }
-                        }
-                        return Ok(None);
-                    }
+                    PeerReturn::Cancelled => return Ok(None),
                 };
             let dual_peer = dual_info.map(|info| info.peer_region);
             if let Some(info) = dual_info {
@@ -1306,11 +1334,6 @@ fn reclaim_claimed_regions(
                     unheld_keys,
                 )?
             {
-                for (c, ..) in &waiting {
-                    if let Some(inb) = schedulers.get(c.scheduler) {
-                        let _ = inb.send(Message::LiftBound(Some(c.number)));
-                    }
-                }
                 return Ok(None);
             }
             let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
@@ -1323,26 +1346,27 @@ fn reclaim_claimed_regions(
                     reply_tx,
                 ))
                 .map_err(|_| stopped(candidate.scheduler))?;
-            waiting.push((candidate, first, kept, dual_peer, reply_rx));
+            waiting
+                .entries
+                .push((candidate, first, kept, dual_peer, reply_rx));
         }
 
-        if !waiting.is_empty() && freed_bytes < bytes {
+        if !waiting.entries.is_empty() && freed_bytes < bytes {
             let Some((waiter_id, cancel_rx)) =
                 lock(switch_host).register_cancel_waiter(gpu, start_lift_epoch, active_group)
             else {
-                for (c, ..) in &waiting {
-                    if let Some(inbox) = schedulers.get(c.scheduler) {
-                        let _ = inbox.send(Message::LiftBound(Some(c.number)));
-                    }
-                }
                 return Ok(None);
             };
+            let _cancel_guard = CancelRegistration {
+                switch_host,
+                waiter_id,
+            };
             let mut cancelled = false;
-            while !waiting.is_empty() && freed_bytes < bytes {
+            while !waiting.entries.is_empty() && freed_bytes < bytes {
                 let chosen = {
                     let mut select = Select::new();
                     let cancel_idx = select.recv(&cancel_rx);
-                    for (_, _, _, _, rx) in &waiting {
+                    for (_, _, _, _, rx) in &waiting.entries {
                         select.recv(rx);
                     }
                     let oper = select.select();
@@ -1352,7 +1376,7 @@ fn reclaim_claimed_regions(
                         None
                     } else {
                         let pos = idx - 1;
-                        let outcome = oper.recv(&waiting[pos].4).ok();
+                        let outcome = oper.recv(&waiting.entries[pos].4).ok();
                         Some((pos, outcome))
                     }
                 };
@@ -1360,7 +1384,7 @@ fn reclaim_claimed_regions(
                     cancelled = true;
                     break;
                 };
-                let (mut candidate, first, kept, dual_peer, _) = waiting.remove(pos);
+                let (mut candidate, first, kept, dual_peer, _) = waiting.entries.remove(pos);
                 let inbox = schedulers
                     .get(candidate.scheduler)
                     .ok_or_else(|| stopped(candidate.scheduler))?;
@@ -1385,10 +1409,7 @@ fn reclaim_claimed_regions(
                             freed_bytes = freed_bytes.saturating_add(released);
                         }
                     }
-                    None => {
-                        lock(switch_host).unregister_cancel_waiter(waiter_id);
-                        return Err(stopped(candidate.scheduler));
-                    }
+                    None => return Err(stopped(candidate.scheduler)),
                     Some(Bounded::Held {
                         units,
                         reach,
@@ -1419,20 +1440,10 @@ fn reclaim_claimed_regions(
                     Some(Bounded::Unkept { .. }) => {}
                 }
             }
-            lock(switch_host).unregister_cancel_waiter(waiter_id);
-            for (c, ..) in &waiting {
-                if let Some(inbox) = schedulers.get(c.scheduler) {
-                    let _ = inbox.send(Message::LiftBound(Some(c.number)));
-                }
-            }
+            drop(_cancel_guard);
+            drop(waiting);
             if cancelled || is_cancelled() {
                 return Ok(None);
-            }
-        } else {
-            for (c, ..) in &waiting {
-                if let Some(inbox) = schedulers.get(c.scheduler) {
-                    let _ = inbox.send(Message::LiftBound(Some(c.number)));
-                }
             }
         }
     }

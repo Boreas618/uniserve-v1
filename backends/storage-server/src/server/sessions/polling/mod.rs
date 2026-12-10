@@ -117,6 +117,12 @@ impl Notifier {
         }
     }
 
+    /// Wakes the server's main loop `poll(2)` directly without enqueuing a notice (used when a
+    /// switchover quiet-watch observes every deployment's buffer pool become quiet).
+    pub(super) fn wake(&self) {
+        let _ = rustix::io::write(&*self.wake, b"q");
+    }
+
     /// Delivers the answer of a helper thread reading another host's retained weights.
     pub(in crate::server) fn peer_weights(
         &self,
@@ -176,6 +182,7 @@ impl Thread {
                     limits,
                     notifier: thread_notifier,
                     trace: None,
+                    quiet_watch: None,
                 };
                 serve(&jobs, waker, pools);
             })?;
@@ -318,6 +325,11 @@ pub(super) struct Pools {
     notifier: Notifier,
     /// The directory of the pools' traces, while the server records them.
     trace: Option<PathBuf>,
+    /// One-shot switchover quiet watch armed when [`Self::boundary`] returns `Ok(None)` because a
+    /// deployment still has active work or maintenance: once every deployment becomes quiet under
+    /// this quarantine set, [`Self::turn`] clears the watch and wakes the main loop's `poll(2)`
+    /// via `notifier.wake()`.
+    quiet_watch: Option<BTreeSet<(String, (QueueId, RequestId))>>,
 }
 
 impl Pools {
@@ -336,6 +348,15 @@ impl Pools {
             self.notify(notice);
         }
         self.report_retired();
+        if let Some(quarantined) = &self.quiet_watch
+            && self
+                .deployments
+                .iter()
+                .all(|(deployment, hosted)| hosted.is_quiet(deployment, quarantined))
+        {
+            self.quiet_watch = None;
+            self.notifier.wake();
+        }
         // The logs leave in batches as the thread goes idle, so a turn that responds steps
         // sends nothing; the successor replays them as they arrive.
         if !busy {
@@ -772,8 +793,10 @@ impl Pools {
             .iter()
             .all(|(deployment, hosted)| hosted.is_quiet(deployment, quarantined));
         if !quiet {
+            self.quiet_watch = Some(quarantined.clone());
             return Ok(None);
         }
+        self.quiet_watch = None;
         // The last batches leave before the boundary, which carries only what the thread
         // logged since.
         self.send_logs();
@@ -799,6 +822,7 @@ impl Pools {
     /// The handover that carries the pools ended: their snapshots and logs leave no more.
     pub(super) fn end_precopy(&mut self) {
         self.outbox = None;
+        self.quiet_watch = None;
         for hosted in self.deployments.values_mut() {
             hosted.drop_log();
         }
@@ -807,6 +831,7 @@ impl Pools {
     /// The successor serves the pools: the thread lets go of them without another ring
     /// operation, its queue pairs' mappings closing with them.
     pub(super) fn retire(&mut self) {
+        self.quiet_watch = None;
         self.deployments.clear();
     }
 

@@ -129,7 +129,12 @@ impl ServingAccounting {
 
 impl StorageAccounting for ServingAccounting {
     fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
-        let _ = take_last_quota_refusal();
+        // Do NOT clear `LAST_QUOTA_REFUSAL` on `Ok(_)`: `platform::private::reserve` calls
+        // `prev_backend.charge(device, committed)` to roll back a multi-round reserve AFTER a
+        // later round's `ErrorKind::Quota` failure on this same thread. Clearing upfront is done
+        // at each outer `allocation.rs` reserve entry and on non-quota `Err` below.
+        // Wave-2 note: once `backends/platform` unlocks, replace this TLS bridge with typed
+        // `platform::Error::Quota`.
         match self.this.inner.transport.reserve(
             self.gpu,
             self.total,
@@ -149,7 +154,10 @@ impl StorageAccounting for ServingAccounting {
                 record_quota_refusal(detail.clone());
                 Err(platform::Error::InvalidArgument(detail))
             }
-            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
+            Err(error) => {
+                let _ = take_last_quota_refusal();
+                Err(platform::Error::InvalidArgument(error.to_string()))
+            }
         }
     }
 
@@ -418,7 +426,6 @@ pub(super) struct ShadowAccounting {
 
 impl StorageAccounting for ShadowAccounting {
     fn charge(&self, device: DeviceId, bytes: u64) -> platform::Result<()> {
-        let _ = take_last_quota_refusal();
         self.private_bytes.store(bytes, Ordering::Release);
         let total_shadow = bytes.saturating_add(self.driver_bytes.load(Ordering::Acquire));
         match self.client.reserve(
@@ -440,7 +447,10 @@ impl StorageAccounting for ShadowAccounting {
                 record_quota_refusal(detail.clone());
                 Err(platform::Error::InvalidArgument(detail))
             }
-            Err(error) => Err(platform::Error::InvalidArgument(error.to_string())),
+            Err(error) => {
+                let _ = take_last_quota_refusal();
+                Err(platform::Error::InvalidArgument(error.to_string()))
+            }
         }
     }
 

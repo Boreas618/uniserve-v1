@@ -446,13 +446,9 @@ enum Phase {
     /// A pre-copied [`Message::Ledger`] snapshot was sent; waiting for [`Reply::LedgerReady`]
     /// while the server and its buffer pools keep serving.
     SyncingLedger(LedgerVersion),
-    /// The pools' snapshots were sent; `prepared` names the ledger version the successor already
-    /// restored and tallied, if any, and `pool_busy` is true only while the buffer-pool thread is
-    /// draining a maintenance sweep after the main loop is already idle.
-    Converging {
-        prepared: Option<LedgerVersion>,
-        pool_busy: bool,
-    },
+    /// The pools' snapshots were sent; carries the ledger version the successor already restored
+    /// and tallied, if any.
+    Converging(Option<LedgerVersion>),
 }
 
 /// A ledger snapshot already validated, restored, and tallied in the successor before the
@@ -562,29 +558,21 @@ impl Switching {
     /// pre-copy round is guaranteed to converge without livelock while the buffer pools serve on.
     pub(super) fn pause_client_intake(&self) -> bool {
         self.ledger_rounds >= 2
-            && matches!(
-                self.phase,
-                Phase::SyncingLedger(_) | Phase::Converging { .. }
-            )
+            && matches!(self.phase, Phase::SyncingLedger(_) | Phase::Converging(_))
     }
 
     /// How long the main loop may wait while the switchover converges:
-    /// - `Some(Duration::ZERO)` while storage descriptor batches remain to send or the buffer-pool
-    ///   thread is finishing an in-progress maintenance sweep after the main loop is idle;
+    /// - `Some(Duration::ZERO)` while storage descriptor batches remain to send;
     /// - `None` while awaiting the successor's initial `Reply::Accepted` on `link_fd()`;
-    /// - `Some(remaining_until_convergence)` otherwise so every real event wakes `poll(2)`
-    ///   directly with zero fixed polling timer.
+    /// - `Some(remaining_until_convergence)` otherwise so every real event (including the
+    ///   buffer-pool thread's one-shot quiet wake) wakes `poll(2)` directly with zero spin.
     pub(super) fn wait(&self) -> Option<Duration> {
         match self.phase {
-            Phase::Copying(_)
-            | Phase::Converging {
-                pool_busy: true, ..
-            } => Some(Duration::ZERO),
+            Phase::Copying(_) => Some(Duration::ZERO),
             Phase::Proposed => None,
-            Phase::SyncingLedger(_)
-            | Phase::Converging {
-                pool_busy: false, ..
-            } => Some(CONVERGENCE.saturating_sub(self.began.elapsed())),
+            Phase::SyncingLedger(_) | Phase::Converging(_) => {
+                Some(CONVERGENCE.saturating_sub(self.began.elapsed()))
+            }
         }
     }
 }
@@ -780,10 +768,7 @@ impl Server {
                         "the successor prepared ledger {ready:?} instead of {expected:?}"
                     ));
                 }
-                switching.phase = Phase::Converging {
-                    prepared: Some(ready),
-                    pool_busy: false,
-                };
+                switching.phase = Phase::Converging(Some(ready));
                 self.try_converge(switching, lock)
             }
             (_, Some(reply)) => Err(format!("the successor answered {reply:?} out of turn")),
@@ -810,10 +795,7 @@ impl Server {
                     self.sessions
                         .precopy(switching.outbox.clone())
                         .map_err(|error| failed("snapshotting the buffer pools", error))?;
-                    switching.phase = Phase::Converging {
-                        prepared: None,
-                        pool_busy: false,
-                    };
+                    switching.phase = Phase::Converging(None);
                 }
                 Ok(None)
             }
@@ -826,7 +808,7 @@ impl Server {
                 }
                 Ok(None)
             }
-            (Phase::Converging { .. }, None) => self.try_converge(switching, lock),
+            (Phase::Converging(_), None) => self.try_converge(switching, lock),
             (Phase::Proposed, None) => Ok(None),
         }
     }
@@ -857,13 +839,10 @@ impl Server {
             ));
         }
         if !self.main_loop_quiet() {
-            if let Phase::Converging { pool_busy, .. } = &mut switching.phase {
-                *pool_busy = false;
-            }
             return Ok(None);
         }
         let prepared = match switching.phase {
-            Phase::Converging { prepared, .. } => prepared,
+            Phase::Converging(prepared) => prepared,
             _ => return Ok(None),
         };
         let current = self.ledger_state_version();
@@ -924,9 +903,6 @@ impl Server {
             .boundary(&mut fds)
             .map_err(|error| failed("placing the buffer pools' boundary", error))?
         else {
-            if let Phase::Converging { pool_busy, .. } = &mut switching.phase {
-                *pool_busy = !self.sessions.has_active_tasks();
-            }
             return Ok(None);
         };
         let stopped = Instant::now();
