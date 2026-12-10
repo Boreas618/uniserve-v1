@@ -6537,3 +6537,372 @@ fn pending_reclaim_converges_immediately_without_deadline_on_target_release_and_
         ),
     }
 }
+
+/// Regression for `#1909` (P0-1): without a 30s wall-clock pending deadline, any waiter waiting on
+/// `StorageTag::TransferContext` release must converge immediately whenever `TransferContext` is
+/// pinned (or becomes pinned) by peer `StorageTag::Staging > 0` or `Request::OpenSession`,
+/// including when `Waiter::Reclaim` (`bytes == 0`) sits at the FIFO head with a coexisting
+/// unabsorbed `overrun > 0`.
+#[test]
+fn pinned_transfer_context_converges_immediately_without_hanging() {
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        ContextBytes, Event, Link, LinkBandwidth, LinkEnd, Location, Request as ServerRequest,
+        Response as ServerResponse,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Host,
+                    },
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: vec![ContextBytes {
+                    gpu: GPU,
+                    bytes: 400,
+                }],
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline()))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(
+            Claimant::Head,
+            1,
+            vec![scope("text", 0), scope("text", 1)],
+            Vec::new(),
+        )
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    // Note: no engine head (`epoch > 0`) is connected, so no engine epoch is reclaimable.
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    worker
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 400)])
+        .unwrap();
+
+    let settle_transfer_tag = |transfer: &mut ::storage::Client, tag: StorageTag, bytes: u64| {
+        let wb = transfer
+            .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(wb, None, Some(deadline())).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+        let we = transfer
+            .submit(
+                &ServerRequest::WindowEnd {
+                    gpu: GPU,
+                    total: 2000,
+                    tag,
+                    bytes,
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(we, None, Some(deadline())).unwrap(),
+            ::storage::client::Wait::Done(_)
+        ));
+    };
+    let reserve_transfer_staging = |transfer: &mut ::storage::Client, bytes: u64| {
+        let id = transfer
+            .submit(
+                &ServerRequest::Quota {
+                    gpu: GPU,
+                    total: 2000,
+                    limit: None,
+                    outside_limit: None,
+                    reservations: vec![(StorageTag::Staging, bytes)],
+                },
+                &[],
+            )
+            .unwrap();
+        assert!(matches!(
+            transfer.wait_response(id, None, Some(deadline())).unwrap(),
+            ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+        ));
+    };
+    let expect_transfer_reclaim = |transfer: &mut ::storage::Client, expected: u64| loop {
+        match transfer.wait_next_event(None, Some(deadline())).unwrap() {
+            ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+                assert_eq!((gpu, bytes), (GPU, expected));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => {
+                panic!("expected Event::Reclaim({expected}) on Transfer Server, got {other:?}")
+            }
+        }
+    };
+
+    // Sub-case A: Transfer Server holds both `TransferContext = 400` and peer `Staging = 100`
+    // (total 900 / 1000). Because live peer staging holds a GPU `Hold`, `TransferContext` cannot
+    // be released; both `AllocateBatch(200)` (`shortfall = 100 <= 400`) and `RequestReclaim(300)`
+    // must converge immediately without hanging.
+    settle_transfer_tag(&mut transfer, StorageTag::TransferContext, 400);
+    reserve_transfer_staging(&mut transfer, 100);
+
+    let alloc_a = worker
+        .submit(
+            &ServerRequest::AllocateBatch {
+                location: Location::Device { gpu: GPU },
+                sizes: vec![200],
+                segments: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    match worker
+        .wait_response(alloc_a, None, Some(deadline()))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((
+            ServerResponse::Error {
+                kind: ErrorKind::Quota,
+                message,
+            },
+            _,
+        )) => {
+            assert!(
+                message.contains("past its quota of 1000 bytes"),
+                "expected deployment quota limit 1000, got: {message}"
+            );
+        }
+        other => panic!(
+            "AllocateBatch must refuse immediately when Staging > 0 pins TransferContext, got {other:?}"
+        ),
+    }
+
+    let reclaim_a = worker
+        .submit(
+            &ServerRequest::RequestReclaim {
+                gpu: GPU,
+                bytes: 300,
+            },
+            &[],
+        )
+        .unwrap();
+    match worker
+        .wait_response(reclaim_a, None, Some(deadline()))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((ServerResponse::ReclaimSettled { freed: 0 }, _)) => {}
+        other => panic!(
+            "RequestReclaim must settle immediately with 0 when Staging > 0 pins TransferContext, got {other:?}"
+        ),
+    }
+
+    // Sub-case B1: Release `Staging` to 0 so `TransferContext = 400` is releasable (`800 / 1000`).
+    // `AllocateBatch(300)` (`shortfall = 100 <= 400`) suspends waiting on `TransferContext`, then
+    // `OpenSession` pins the GPU -> `AllocateBatch` must refuse immediately.
+    reserve_transfer_staging(&mut transfer, 0);
+    let alloc_b = worker
+        .submit(
+            &ServerRequest::AllocateBatch {
+                location: Location::Device { gpu: GPU },
+                sizes: vec![300],
+                segments: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    expect_transfer_reclaim(&mut transfer, 100);
+    let session_b1 = daemon.open_session(vec![GPU]).unwrap();
+    match worker
+        .wait_response(alloc_b, None, Some(deadline()))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((
+            ServerResponse::Error {
+                kind: ErrorKind::Quota,
+                message,
+            },
+            _,
+        )) => {
+            assert!(
+                message.contains("past its quota of 1000 bytes"),
+                "expected deployment quota limit 1000, got: {message}"
+            );
+        }
+        other => panic!(
+            "suspended AllocateBatch must refuse immediately once OpenSession pins TransferContext, got {other:?}"
+        ),
+    }
+    daemon.close_session(session_b1).unwrap();
+
+    // Sub-case B2: `RequestReclaim(600)` suspends with `bytes = 0` awaiting `TransferContext`,
+    // then `OpenSession` pins the GPU -> `RequestReclaim` must settle `ReclaimSettled(0)` at once.
+    let reclaim_b = worker
+        .submit(
+            &ServerRequest::RequestReclaim {
+                gpu: GPU,
+                bytes: 600,
+            },
+            &[],
+        )
+        .unwrap();
+    expect_transfer_reclaim(&mut transfer, 600);
+    let session_b2 = daemon.open_session(vec![GPU]).unwrap();
+    match worker
+        .wait_response(reclaim_b, None, Some(deadline()))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((ServerResponse::ReclaimSettled { freed: 0 }, _)) => {}
+        other => panic!(
+            "suspended RequestReclaim must settle immediately once OpenSession pins TransferContext, got {other:?}"
+        ),
+    }
+    daemon.close_session(session_b2).unwrap();
+
+    // Sub-case C: Coexisting `overrun > 0` while `Waiter::Reclaim` (`bytes == 0`) sits at the FIFO
+    // head awaiting `TransferContext`. Once `OpenSession` pins `TransferContext` (making it
+    // unreleasable), `Waiter::Reclaim` must settle immediately instead of stalling in the overrun
+    // branch of `try_resolve_pending`.
+    let mut worker2 = epoch_worker(&server.socket, scope("text", 1), 1, claim);
+    worker2.window_begin(GPU).unwrap();
+    worker2
+        .window_end(GPU, 2000, StorageTag::Process, 300)
+        .unwrap(); // 400 + 400 + 300 = 1100 > 1000 -> overrun = 100!
+    expect_transfer_reclaim(&mut transfer, 100);
+    let reclaim_c = worker
+        .submit(
+            &ServerRequest::RequestReclaim {
+                gpu: GPU,
+                bytes: 600,
+            },
+            &[],
+        )
+        .unwrap();
+    let session_c = daemon.open_session(vec![GPU]).unwrap();
+    match worker
+        .wait_response(reclaim_c, None, Some(deadline()))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((ServerResponse::ReclaimSettled { freed: 0 }, _)) => {}
+        other => panic!(
+            "Waiter::Reclaim (bytes=0) with coexisting overrun must settle immediately once pinned, got {other:?}"
+        ),
+    }
+    // Clear the Process overrun before closing `session_c` so closing the session does not
+    // re-arm an overrun `Event::Reclaim` on our mock Transfer Server before Sub-case D.
+    worker2
+        .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Process, 0)])
+        .unwrap();
+    daemon.close_session(session_c).unwrap();
+
+    // Sub-case D: `RequestReclaim(600)` suspends awaiting `TransferContext`, then Transfer Server
+    // books `Staging = 50` (pinning the GPU's `Session` via a peer staging `Hold`) ->
+    // `RequestReclaim` must settle immediately with `freed: 0`.
+    let reclaim_d = worker
+        .submit(
+            &ServerRequest::RequestReclaim {
+                gpu: GPU,
+                bytes: 600,
+            },
+            &[],
+        )
+        .unwrap();
+    expect_transfer_reclaim(&mut transfer, 600);
+    reserve_transfer_staging(&mut transfer, 50);
+    match worker
+        .wait_response(reclaim_d, None, Some(deadline()))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((ServerResponse::ReclaimSettled { freed: 0 }, _)) => {}
+        other => panic!(
+            "suspended RequestReclaim must settle immediately once Transfer Server raises Staging > 0, got {other:?}"
+        ),
+    }
+
+    // Sub-case E: `AllocateBatch(300)` suspends awaiting `TransferContext` (`800 / 1000`), then
+    // Transfer Server raises `Staging = 50` (simulating `Hold::reserve_staging` while holding a
+    // GPU `Hold`): must NOT AB-BA deadlock — `AllocateBatch` refuses immediately and Transfer
+    // Server's `Quota(Staging=50)` succeeds cleanly.
+    reserve_transfer_staging(&mut transfer, 0);
+    let alloc_e = worker
+        .submit(
+            &ServerRequest::AllocateBatch {
+                location: Location::Device { gpu: GPU },
+                sizes: vec![300],
+                segments: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    expect_transfer_reclaim(&mut transfer, 100);
+    reserve_transfer_staging(&mut transfer, 50);
+    match worker
+        .wait_response(alloc_e, None, Some(deadline()))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((
+            ServerResponse::Error {
+                kind: ErrorKind::Quota,
+                message,
+            },
+            _,
+        )) => {
+            assert!(
+                message.contains("past its quota of 1000 bytes"),
+                "expected deployment quota limit 1000, got: {message}"
+            );
+        }
+        other => panic!(
+            "suspended AllocateBatch must refuse immediately once Transfer Server raises Staging > 0, got {other:?}"
+        ),
+    }
+    reserve_transfer_staging(&mut transfer, 0);
+
+    // Sub-case F: `Waiter::Reclaim` (`bytes == 0`) with coexisting `Process` overrun (`overrun =
+    // 500 > 0` so releasing `TransferContext = 400` still leaves `100` bytes of `Process` overrun)
+    // must settle immediately with `freed: 400` as soon as Transfer Server drops `TransferContext`
+    // to `0`, without stalling on the remaining `Process` overrun.
+    worker2.window_begin(GPU).unwrap();
+    worker2
+        .window_end(GPU, 2000, StorageTag::Process, 700)
+        .unwrap(); // 400 (Private) + 400 (TransferContext) + 700 (Process) = 1500 -> overrun = 500
+    expect_transfer_reclaim(&mut transfer, 500);
+    let reclaim_f = worker
+        .submit(
+            &ServerRequest::RequestReclaim {
+                gpu: GPU,
+                bytes: 600,
+            },
+            &[],
+        )
+        .unwrap();
+    settle_transfer_tag(&mut transfer, StorageTag::TransferContext, 0);
+    match worker
+        .wait_response(reclaim_f, None, Some(deadline()))
+        .unwrap()
+    {
+        ::storage::client::Wait::Done((ServerResponse::ReclaimSettled { freed }, _)) => {
+            assert_eq!(freed, 400);
+        }
+        other => panic!(
+            "Waiter::Reclaim (bytes=0) with coexisting Process overrun must settle with 400 once TransferContext yields, got {other:?}"
+        ),
+    }
+}

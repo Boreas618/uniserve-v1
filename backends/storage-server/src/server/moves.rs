@@ -74,6 +74,16 @@ impl Moves {
     pub(super) fn has_allocating(&self, storage: u64) -> bool {
         self.allocating.contains_key(&storage)
     }
+
+    /// Whether any weight move currently awaits a Transfer Server device allocation on `location`.
+    pub(super) fn has_allocating_on(
+        &self,
+        location: hlse_core::device_storage::LocationId,
+    ) -> bool {
+        self.allocating
+            .values()
+            .any(|(_, _, copy)| copy.location() == location)
+    }
 }
 
 impl Server {
@@ -281,9 +291,11 @@ impl Server {
                     },
                     Vec::new(),
                 );
+                let target_loc = copy.location();
                 self.moves
                     .allocating
                     .insert(copy.target(), (tag, index, copy));
+                self.note_transfer_context_pinned(target_loc);
             }
         }
     }
