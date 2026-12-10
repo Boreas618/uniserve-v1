@@ -12,7 +12,7 @@ use super::{ReclaimCandidate, ReleaseContext, gpu_reclaim_info, tail_plan};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
 use crate::scheduler::{Bounded, Message};
-use crate::storage::pool::info::DualReclaimInfo;
+use crate::storage::pool::info::DualLayout;
 
 /// Refreshes the scheduler's dual-arena unmapped free-pool units after parking or detaching
 /// segments so `DualExpandPolicy` always sees exact live free capacity relative to the buffer
@@ -41,7 +41,7 @@ pub(super) fn sync_dual_pool_capacity(
 pub(super) enum PeerReturn {
     /// Either not a dual-arena region (`None`), or all peer-borrowed handles have been parked
     /// (`peer_borrowed == 0`).
-    Ready(Option<DualReclaimInfo>),
+    Ready(Option<DualLayout>),
     /// Running requests on a retained borrowing peer (`kv_ro`) still hold borrowed handles past
     /// the wait deadline; callers may defer into Pass 2 (where `kv_ro` compacts via
     /// `evacuate_tail`), but must NOT detach while `peer_borrowed > 0`.
@@ -74,7 +74,7 @@ pub(super) fn return_peer_borrowed_segments(
     }
     let Some(mut info) = ctx
         .binding
-        .dual_reclaim_info(&candidate.groups, candidate.number)?
+        .dual_layout(&candidate.groups, candidate.number)?
     else {
         return Ok(PeerReturn::Ready(None));
     };
@@ -208,7 +208,7 @@ pub(super) fn return_peer_borrowed_segments(
                 .park_dual_segments(&candidate.groups, info.peer_region, park_count)?;
             let mut updated = ctx
                 .binding
-                .dual_reclaim_info(&candidate.groups, candidate.number)?;
+                .dual_layout(&candidate.groups, candidate.number)?;
             let mut restored_peer_owned = 0_u32;
             // If writable `kv_rw` had its own handles stacked above buried `kv_ro` handles,
             // immediately re-map those `kv_rw`-owned handles back via owner-first `map_free` so
@@ -239,7 +239,7 @@ pub(super) fn return_peer_borrowed_segments(
                     })?;
                     updated = ctx
                         .binding
-                        .dual_reclaim_info(&candidate.groups, candidate.number)?;
+                        .dual_layout(&candidate.groups, candidate.number)?;
                 }
             }
             if restored_peer_owned == 0 {
@@ -300,7 +300,7 @@ pub(super) fn return_peer_borrowed_segments(
                     sync_dual_pool_capacity(ctx.binding, peer_inbox, candidate, info.peer_region)?;
                     let updated = ctx
                         .binding
-                        .dual_reclaim_info(&candidate.groups, candidate.number)?;
+                        .dual_layout(&candidate.groups, candidate.number)?;
                     if updated.is_none_or(|u| u.peer_borrowed == 0) {
                         return Ok(PeerReturn::Ready(updated));
                     }
@@ -329,7 +329,7 @@ pub(super) fn release_parked_owned_tail(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
     candidate: &mut ReclaimCandidate,
-    info: DualReclaimInfo,
+    info: DualLayout,
     region_shared: &BTreeSet<storage::Segment>,
     remaining: u64,
     credited_peers: &mut BTreeSet<[u8; 16]>,
@@ -412,7 +412,7 @@ pub(super) fn release_region_tail(
         let keep_owned = if dual_peer.is_some()
             && let Some(info) = ctx
                 .binding
-                .dual_reclaim_info(&candidate.groups, candidate.number)?
+                .dual_layout(&candidate.groups, candidate.number)?
         {
             let safe = info.safe_keep_owned(from_u32, bounded_mapped);
             if safe >= info.owned {

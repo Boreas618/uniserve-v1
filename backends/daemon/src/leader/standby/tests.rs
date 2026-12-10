@@ -14,8 +14,8 @@ const SERVING: u64 = 7;
 
 /// A process whose next engine's generation the caller took one after
 /// the serving one, as the counter gives it.
-fn process(host: &str, epoch: Option<u64>) -> MainProcess {
-    MainProcess {
+fn process(host: &str, epoch: Option<u64>) -> RunningProcess {
+    RunningProcess {
         host: host.to_owned(),
         group: format!("main-{host}"),
         rank: 0,
@@ -212,15 +212,15 @@ fn a_serving_epoch_starts_one_standby_a_generation_ahead_of_each_member() {
 #[test]
 fn the_standby_generation_is_the_epoch_layers_number_and_is_never_computed() {
     let mut standbys = Standbys::new(vec![
-        MainProcess {
+        RunningProcess {
             standby_generation: Some(1000),
             ..process("a", None)
         },
-        MainProcess {
+        RunningProcess {
             standby_generation: Some(2001),
             ..process("b", Some(3))
         },
-        MainProcess {
+        RunningProcess {
             standby_generation: Some(2002),
             ..process("c", Some(3))
         },

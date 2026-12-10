@@ -29,7 +29,7 @@ use service::{Connection, lock};
 /// Bounded non-blocking writer handle for the daemon process interface.
 ///
 /// Control-thread reports and package outbound connection asks enqueue onto a dedicated writer
-/// thread so a slow socket write on an outbound ask never blocks `MainProcess::report` heartbeats
+/// thread so a slow socket write on an outbound ask never blocks `EpochLoop::report` heartbeats
 /// and frames never interleave on the wire.
 #[derive(Clone)]
 pub(crate) struct ProcessLink {

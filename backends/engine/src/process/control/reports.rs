@@ -18,9 +18,9 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use crossbeam_channel::Sender;
 use proto::config::Tuning;
-use service::{Connection, lock};
+use service::Connection;
 
-use super::MainProcess;
+use super::EpochLoop;
 use super::jobs::{FnJob, Lane, OperatedJob};
 use super::lifecycle::{self, Lifecycle};
 pub(in crate::process) use super::program::{Instances, ProgramReady, program_applied};
@@ -30,7 +30,7 @@ use crate::process::updates::{epoch, operations};
 use crate::scheduler::Message;
 use crate::storage::client::StorageClient;
 
-impl MainProcess {
+impl EpochLoop {
     /// States the lifecycle state the engine is in on every live front, `described` with what it
     /// serves ([`Self::engine_info`]), which the daemon records from the state a start or a
     /// promotion ends in. A state that changes nothing the engine serves (`Draining`, a drained
@@ -122,24 +122,6 @@ impl MainProcess {
     /// metrics sum since the start.
     pub(in crate::process) fn stats(&mut self, scheduler: usize, stats: SchedulerStats) {
         self.telemetry.record_scheduler_stats(scheduler, &stats);
-
-        // Feed observed decode step latency into colocated sanitizer pacing without touching the
-        // scheduler hot path.
-        if let Some(decode) = stats
-            .domain_stats
-            .iter()
-            .find(|domain| domain.domain == "decode" && domain.completed_batches > 0)
-        {
-            let total_us = decode
-                .launch_us
-                .saturating_add(decode.device_us)
-                .saturating_add(decode.completion_us);
-            let mean_step_us = total_us / decode.completed_batches;
-            if mean_step_us > 0 {
-                self.sanitizer
-                    .record_serving_step(std::time::Duration::from_micros(mean_step_us));
-            }
-        }
 
         let rank = u32::try_from(scheduler).unwrap_or(u32::MAX);
         self.broadcast(&from_engine::Kind::Stats(wire::Stats {
@@ -352,7 +334,6 @@ impl MainProcess {
         }
         tracing::error!(%reason, sticky_fault = self.sticky_fault, "the epoch fails");
         self.lifecycle = Lifecycle::Failed;
-        self.sync_cold_capture_idle();
         // A front reads its frames in order: told first that this engine failed, a daemon holds
         // the requests that then leave it until another engine serves. Told after, it would
         // submit them again to this engine, which still reads as serving, and lose them with it.
@@ -427,7 +408,7 @@ impl MainProcess {
     }
 }
 
-impl MainProcess {
+impl EpochLoop {
     /// Runs `operation`, an operation the daemon commands on every rank, beside the batches, and
     /// responds command `id` of front `front` with every rank's reports; an operation the command
     /// could not state is refused, and so is one while the engine starts.
@@ -613,7 +594,7 @@ impl MainProcess {
     /// then stored as the snapshot the schedulers share, which a step that runs does not see.
     /// Every scheduler inbox receives [`Message::Retune`] so even idle schedulers apply the new
     /// snapshot immediately. The control threads take what they read themselves at their next turn
-    /// ([`MainProcess::retune`]).
+    /// ([`EpochLoop::retune`]).
     pub(in crate::process) fn tune(&mut self, front: usize, tune: &proto::request::wire::Tune) {
         let ((binding, snapshot, schedulers), tuning) =
             match (self.engine.as_ref(), Tuning::of_command(tune)) {
@@ -803,30 +784,13 @@ impl MainProcess {
             }
             Ok(wire::CacheChange::Grow) => {
                 let relist = Arc::clone(&self.storage.relist_predecessor);
-                let switch_host = Arc::clone(&self.storage.switch_host);
                 self.dispatch(OperatedJob::new(Lane::Serial, front, id, move || {
                     super::super::updates::settle_retired_predecessor(
                         &schedulers,
                         &binding,
                         &relist,
                     );
-                    let grown = epoch::grow(&schedulers, &head, &binding);
-                    if lock(&switch_host).ready_to_detach()
-                        && let Err(error) = operations::reclaim::detach_switch_host(
-                            &schedulers,
-                            &head,
-                            &binding,
-                            &switch_host,
-                            false,
-                        )
-                    {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "detaching temporary switch host regions after CacheChange::Grow \
-                             failed"
-                        );
-                    }
-                    grown.map(|_| None)
+                    epoch::grow(&schedulers, &head, &binding).map(|_| None)
                 }));
             }
             Ok(wire::CacheChange::Fraction) => {
@@ -970,7 +934,7 @@ fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
                 })
                 .collect(),
         }),
-        // A read of the spans responds with its own message ([`MainProcess::read_spans`]).
+        // A read of the spans responds with its own message ([`EpochLoop::read_spans`]).
         RankReports::Spans(_) => return None,
     })
 }
@@ -981,7 +945,7 @@ fn rank_reports(reports: RankReports) -> Option<wire::operated::Reports> {
 ///
 /// Candidate-epoch rejections and recoverable failures (`FaultKind::Start`, `Promote`, `Drain`,
 /// `Commit`, `Rollback`, `Release`, `Scheduler`, `Weights`, `Work`, and orderly `ProcessExit`)
-/// remain non-sticky by default; `MainProcess::end` still escalates to sticky if a worker fault,
+/// remain non-sticky by default; `EpochLoop::end` still escalates to sticky if a worker fault,
 /// unhealthy `DeviceRuntime`, or failed `Engine::close` teardown is observed.
 pub(in crate::process) fn report_requires_sticky_fault(report: &proto::process::Report) -> bool {
     match &report.kind {
@@ -1003,7 +967,7 @@ mod tests {
     use proto::request::wire::{self, event, from_engine};
     use service::Connection;
 
-    use super::super::MainProcess;
+    use super::super::EpochLoop;
     use super::super::lifecycle;
     use crate::process::ingress::requests::RequestStream;
 
@@ -1015,7 +979,7 @@ mod tests {
     fn a_failing_engine_tells_its_daemon_before_its_requests_leave_as_migratable() {
         let (engine_requests, daemon_requests) = UnixStream::pair().unwrap();
         let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-        let mut main = MainProcess::new(
+        let mut main = EpochLoop::new(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
             proto::Version(proto::ENGINE_INTERFACE.newest()),
@@ -1082,7 +1046,7 @@ mod tests {
     fn hold_sanitizer_rejects_corrupt_replay_batches() {
         let (engine_requests, daemon_requests) = UnixStream::pair().unwrap();
         let (engine_process, _daemon_process) = UnixStream::pair().unwrap();
-        let mut main = MainProcess::new(
+        let mut main = EpochLoop::new(
             Connection::new(engine_requests).unwrap(),
             std::num::NonZeroU32::MIN,
             proto::Version(proto::ENGINE_INTERFACE.newest()),

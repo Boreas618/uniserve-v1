@@ -19,7 +19,9 @@ use tracing::{debug, info, warn};
 
 use super::prepare::stats_sink;
 use super::replay_buffer::ReplayBuffer;
-use super::standby::{Action, MainProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms};
+use super::standby::{
+    Action, RunningProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms,
+};
 use super::wal::{self, Continuity, Migrator, Next, RequestEvents, Router, Wal};
 use crate::config::Config;
 use crate::engine::client::{
@@ -1973,14 +1975,14 @@ fn first_rank(ranks: &BTreeMap<String, u32>, host: &str) -> anyhow::Result<u32> 
 fn domain_processes(
     serving: &EngineClient,
     config: &proto::config::EngineConfig,
-) -> anyhow::Result<Vec<MainProcess>> {
+) -> anyhow::Result<Vec<RunningProcess>> {
     let processes = serving.processes();
     let ranks = first_ranks(config)?;
     let spans = processes.len() > 1;
     processes
         .into_iter()
         .map(|process| {
-            Ok(MainProcess {
+            Ok(RunningProcess {
                 rank: first_rank(&ranks, &process.host)?,
                 host: process.host,
                 group: crate::engine::control::ENGINE_GROUP.to_owned(),

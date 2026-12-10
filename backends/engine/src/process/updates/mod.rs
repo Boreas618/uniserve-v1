@@ -20,10 +20,12 @@ use crossbeam_channel::Sender;
 use proto::process::command;
 use proto::request::wire;
 
-use self::jobs::{CommitJob, CommitPeerJob, InstallProgramJob, PrepareJob, RollbackJob, SwitchJob};
+use self::jobs::{
+    CommitOutcome, PrepareInputs, ProgramSwap, apply_program_swap, prepare_generation,
+};
 use self::verify::Verifier;
-use super::control::MainProcess;
-use super::control::jobs::{Lane, OperatedJob, SilentJob};
+use super::control::EpochLoop;
+use super::control::jobs::{FnJob, Lane, OperatedJob, SilentJob};
 use super::control::lifecycle::{self, Update};
 use super::control::reports::{self, starting};
 use super::topology::shapes;
@@ -83,7 +85,7 @@ pub(super) fn open_controllers<'slot>(
         .ok_or_else(|| anyhow::anyhow!("controller host unavailable"))
 }
 
-impl MainProcess {
+impl EpochLoop {
     /// One command of the process interface.
     pub(in crate::process) fn command(&mut self, command: proto::process::Command) {
         let Some(kind) = command.kind else {
@@ -320,9 +322,8 @@ impl MainProcess {
                 }
             }
         };
-        self.dispatch(PrepareJob {
+        let inputs = PrepareInputs {
             generation,
-            updating,
             stated_graphs,
             builtins,
             package,
@@ -345,7 +346,12 @@ impl MainProcess {
             egress,
             probing,
             markers,
-        });
+        };
+        self.dispatch(FnJob::new(
+            Lane::Detached("work"),
+            move || prepare_generation(inputs),
+            move |result, proc: &mut EpochLoop| proc.prepared(generation, updating, result),
+        ));
     }
 
     /// Runs `job` (CUDA module loading for generation `generation`) on the operations thread at
@@ -405,16 +411,23 @@ impl MainProcess {
         let Some(engine) = self.engine.as_ref() else {
             return self.operated(front, id, Err(starting()));
         };
-        self.dispatch(InstallProgramJob {
-            front,
-            id,
-            schedulers: engine.inboxes(),
-            chat: Arc::clone(&self.services.chat),
-            router: Arc::clone(&self.services.router),
-            handlers: Arc::clone(&self.services.handlers),
-            program,
-            queued: std::time::Instant::now(),
-        });
+        let schedulers = engine.inboxes();
+        let chat = Arc::clone(&self.services.chat);
+        let router = Arc::clone(&self.services.router);
+        let handlers = Arc::clone(&self.services.handlers);
+        let queued = std::time::Instant::now();
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || apply_program_swap(&schedulers, &chat, &router, &handlers, *program, queued),
+            move |ProgramSwap {
+                      target,
+                      built,
+                      result,
+                  },
+                  proc: &mut EpochLoop| {
+                proc.program_installed(front, id, target, built, result);
+            },
+        ));
     }
 
     /// Finalizes an [`proto::reload::Effect::Program`] swap once every scheduler switched cleanly:
@@ -683,19 +696,25 @@ impl MainProcess {
         let failed: generation::Failed = Box::new(move |reason| {
             let _ = control.post(move |proc| proc.switching_failed(generation, reason));
         });
-        self.dispatch(SwitchJob {
-            generation,
-            schedulers,
-            route,
-            workers,
-            served,
-            failed,
-            schedule,
-            limits,
-            kept_numerics,
-            numerics,
-            shaped: shaped.map(Box::new),
-        });
+        let shaped = shaped.map(Box::new);
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || {
+                generation::switch(
+                    &schedulers,
+                    route.as_ref(),
+                    &workers,
+                    &served,
+                    (generation, failed),
+                    &schedule,
+                    limits.as_ref().map(|(next, kept)| (next, kept)),
+                    (kept_numerics, numerics),
+                )
+            },
+            move |result, proc: &mut EpochLoop| {
+                proc.switched(generation, (shaped.map(|s| *s), numerics), result);
+            },
+        ));
     }
 
     /// The switch to `generation`, of graph options `shaped` where they differ from the serving
@@ -779,10 +798,16 @@ impl MainProcess {
         // trial began: the regions the generation replaced on its devices are given back.
         let binding = Arc::clone(&engine.execution.binding);
         if engine.peers.upstream.is_some() {
-            return self.dispatch(CommitPeerJob {
-                binding,
-                generation,
-            });
+            return self.dispatch(FnJob::new(
+                Lane::Serial,
+                move || {
+                    binding
+                        .commit_regions(generation)
+                        .and_then(|()| binding.commit_models(generation))
+                        .map_err(anyhow::Error::from)
+                },
+                move |result, proc: &mut EpochLoop| proc.committed(generation, result),
+            ));
         }
         let schedulers = engine.inboxes();
         let route = engine.execution.groups.clone();
@@ -805,20 +830,54 @@ impl MainProcess {
         // Generation numbers are the daemon's, so it is not the trial's number less one.
         let kept = self.generations.kept.unwrap_or(self.generations.generation);
         let updating = self.generations.updating;
-        self.dispatch(CommitJob {
-            generation,
-            kept,
-            updating,
-            schedulers,
-            route,
-            workers,
-            binding,
-            served,
-            switching,
-            limits,
-            kept_numerics,
-            renumbered,
-        });
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || {
+                // The trial's buckets after its hottest group switch before the commit; a switch
+                // that failed ends the trial in a rollback instead.
+                if let Some(Err(error)) = switching.map(generation::Switching::finish) {
+                    let reason = format!(
+                        "generation {generation}'s buckets did not switch before its commit: {error:#}"
+                    );
+                    let rolled = generation::rollback(
+                        &schedulers,
+                        route.as_deref(),
+                        (&workers, &binding),
+                        &served,
+                        ((generation, kept), kept_numerics),
+                        limits.as_ref(),
+                    );
+                    return CommitOutcome::RolledBack {
+                        update: updating,
+                        kept,
+                        reason,
+                        result: rolled,
+                    };
+                }
+                let committed = generation::commit(
+                    &schedulers,
+                    route.as_deref(),
+                    (&workers, &binding),
+                    generation,
+                    renumbered,
+                );
+                CommitOutcome::Committed {
+                    generation,
+                    result: committed,
+                }
+            },
+            move |outcome, proc: &mut EpochLoop| match outcome {
+                CommitOutcome::Committed { generation, result } => {
+                    proc.committed(generation, result)
+                }
+                CommitOutcome::RolledBack {
+                    kept,
+                    update,
+                    reason,
+                    result,
+                } => proc.rolled_back(kept, update, reason, result),
+            },
+        ));
     }
 
     /// The switch of generation `generation`'s buckets during its trial failed for `reason`: a
@@ -948,20 +1007,28 @@ impl MainProcess {
             switching.stop();
         }
         let updating = self.generations.updating;
-        self.dispatch(RollbackJob {
-            generation,
-            kept,
-            updating,
-            reason,
-            schedulers,
-            route,
-            workers,
-            binding,
-            served,
-            limits,
-            kept_numerics,
-            switching,
-        });
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || {
+                let rolled = generation::rollback(
+                    &schedulers,
+                    route.as_deref(),
+                    (&workers, &binding),
+                    &served,
+                    ((generation, kept), kept_numerics),
+                    limits.as_ref(),
+                );
+                if let Some(Err(error)) = switching.map(generation::Switching::finish) {
+                    tracing::info!(
+                        generation,
+                        %error,
+                        "the trial's buckets stopped switching"
+                    );
+                }
+                rolled
+            },
+            move |result, proc: &mut EpochLoop| proc.rolled_back(kept, updating, reason, result),
+        ));
     }
 
     /// Grows the KV cache into what the update's reclaim gave back of the processes'

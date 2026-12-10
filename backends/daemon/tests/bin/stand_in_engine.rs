@@ -19,9 +19,9 @@
 //!   launch's world states (`world.inherited.store`), as a group's first rank serves the group's
 //!   collective store, responds to it `served <engine>` with the engine number its launch states, and
 //!   exits with status 0.
-//! - `host`, `host-serves-store`, `host-exiting-race`, `host-sticky-fault`: resident `EngineHost`
-//!   stand-ins speaking the `--host-control` (`FromHost`/`ToHost` + `SCM_RIGHTS`) protocol for
-//!   testing same-build EpochSlot multiplexing, per-slot stop, last-slot exit race, and sticky
+//! - `host`, `host-serves-store`, `host-exiting-race`, `host-sticky-fault`: resident engine
+//!   process stand-ins speaking the `--host-control` (`FromHost`/`ToHost` + `SCM_RIGHTS`) protocol
+//!   for testing same-build epoch multiplexing, per-epoch stop, last-epoch exit race, and sticky
 //!   fault crash recovery.
 
 #![forbid(unsafe_code)]
@@ -119,7 +119,7 @@ fn act() -> anyhow::Result<()> {
         }
         "host" | "host-serves-store" | "host-exiting-race" | "host-sticky-fault" => {
             let control_fd = host_control.context("host stand-in requires --host-control FD")?;
-            run_host(launch, control_fd, lifeline)
+            serve_host(launch, control_fd, lifeline)
         }
         other => anyhow::bail!("no stand-in engine of model {other}"),
     }
@@ -143,9 +143,9 @@ fn spawn_store_responder(store: std::net::TcpListener, engine: u64) {
     });
 }
 
-/// Runs the resident `EngineHost` stand-in over `--host-control`, multiplexing `SpawnEpoch` and
+/// Runs the resident engine stand-in over `--host-control`, multiplexing `SpawnEpoch` and
 /// `StopEpoch` requests in one OS process.
-fn run_host(
+fn serve_host(
     initial: proto::config::EngineArgs,
     control_fd: OwnedFd,
     lifeline: OwnedFd,

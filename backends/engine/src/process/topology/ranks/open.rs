@@ -185,7 +185,7 @@ impl Drop for OpenAbortGuard<'_> {
 }
 
 /// Runs `work` on one scoped `rank-open-{index}` thread per item, inheriting the current
-/// [`crate::process::control::host::SlotContext`]. Any rank failure, panic, or thread-spawn
+/// [`crate::process::control::host::EpochContext`]. Any rank failure, panic, or thread-spawn
 /// error immediately aborts `union_groups` and sets the shared `open_abort` flag so sibling ranks
 /// blocked in `HostGroup` collectives unwind immediately, joins every spawned thread, and reports
 /// the root-cause failure(s) before secondary abort consequences.
@@ -200,7 +200,7 @@ where
     S: Send,
     T: Send,
 {
-    let open_ctx = crate::process::control::host::SlotContext::current();
+    let open_ctx = crate::process::control::host::EpochContext::current();
     let open_abort = AtomicBool::new(false);
     let count = items.len();
     let outcomes: Vec<(u32, Result<T>)> = std::thread::scope(|scope| {
@@ -343,7 +343,7 @@ fn initial_dual_targets(
     existing_ro: u32,
     (standing_by, replaces, coexisting): (bool, bool, bool),
 ) -> (u32, u32) {
-    let warm_rw = crate::storage::pool::warm_rw_segments(units);
+    let warm_rw = units;
     let ro_empty = existing_ro == 0;
     let creates = !standing_by && (!replaces || ro_empty);
     if ro_empty {
@@ -415,7 +415,7 @@ fn open_rank(
     open_abort: &AtomicBool,
 ) -> Result<(Segments, Option<Segments>)> {
     let check_open_alive = || -> Result<()> {
-        if crate::process::control::host::slot_shutting_down() {
+        if crate::process::control::host::epoch_shutting_down() {
             bail!("epoch slot shutting down");
         }
         if open_abort.load(Ordering::Acquire) {
@@ -915,7 +915,7 @@ pub(crate) fn bind(
         })()?;
         host_tasks.push(task);
     }
-    let host_ctx = crate::process::control::host::SlotContext::current();
+    let host_ctx = crate::process::control::host::EpochContext::current();
     let host_registrations: Vec<Result<Vec<Place>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = host_tasks
             .into_iter()

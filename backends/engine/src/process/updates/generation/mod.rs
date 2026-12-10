@@ -357,7 +357,7 @@ pub(crate) fn kernels(
         .iter()
         .flatten()
         .any(|(_, staged)| staged.needs_load());
-    let slot_ctx = crate::process::control::host::SlotContext::current();
+    let slot_ctx = crate::process::control::host::EpochContext::current();
 
     let (ready, peer_phase1_pending) = match (plan, options) {
         (Plan::Shapes(shapes), Some(options)) if local_needs_load => {
@@ -874,7 +874,7 @@ type PreparedWorkerModules =
     Vec<Option<(platform::DeviceId, crate::modules::kernels::PreparedModules)>>;
 
 /// Runs `work` concurrently across `items` inside one [`std::thread::scope`], propagating the
-/// calling thread's [`SlotContext`](crate::process::control::host::SlotContext) (including its
+/// calling thread's [`EpochContext`](crate::process::control::host::EpochContext) (including its
 /// [`ops::SourceScope`] and `DeviceRuntime`) into every spawned child thread so kernel resolution
 /// and model opening never lose their bound slot scope.
 fn map_in_slot<I, R, F>(items: I, panic_label: &str, work: F) -> Result<Vec<R>>
@@ -884,7 +884,7 @@ where
     R: Send,
     F: Fn(usize, I::Item) -> Result<R> + Sync,
 {
-    let slot_ctx = crate::process::control::host::SlotContext::current();
+    let slot_ctx = crate::process::control::host::EpochContext::current();
     std::thread::scope(|scope| {
         let handles: Vec<_> = items
             .into_iter()
@@ -979,9 +979,12 @@ fn stage_modules(
                 .collect();
             match (worker.device(), compiler) {
                 (Some(device), Some(compiler)) if !lacking.is_empty() => {
-                    let staged = compiler.prepare_load(device, &lacking).with_context(|| {
-                        format!("staging the generation's modules for device {}", device.0)
-                    })?;
+                    let staged =
+                        compiler
+                            .prepare_load(device, &lacking, None)
+                            .with_context(|| {
+                                format!("staging the generation's modules for device {}", device.0)
+                            })?;
                     Ok(Some((device, staged)))
                 }
                 _ => Ok(None),

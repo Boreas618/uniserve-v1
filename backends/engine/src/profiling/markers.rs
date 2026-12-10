@@ -255,7 +255,7 @@ type CalibratorWorker = (
 );
 
 /// Range markers for a set of devices and the probe points each generation places, owned per
-/// `Engine` / `EpochSlot`. Dropping a [`Markers`] stops and joins its background calibration
+/// `Engine` / epoch. Dropping a [`Markers`] stops and joins its background calibration
 /// thread.
 pub(crate) struct Markers {
     /// Per-device marker resources; newly added devices (such as layout expansions) install

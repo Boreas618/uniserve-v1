@@ -40,7 +40,7 @@ use crate::config::StandbyStorage;
 
 /// One node's engine of an epoch, as the standby rules see it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MainProcess {
+pub struct RunningProcess {
     /// The node, by host identity.
     pub host: String,
     /// The engine's group and rank, which its standby repeats.
@@ -170,7 +170,7 @@ struct Standby {
 
 #[derive(Debug, Clone)]
 struct Node {
-    process: MainProcess,
+    process: RunningProcess,
     standby: Option<Standby>,
     /// It cannot run again after a device fault; no action names it.
     gone: bool,
@@ -196,7 +196,7 @@ pub struct Standbys {
 impl Standbys {
     /// The standbys of the epoch's engines, one per node; the failure
     /// domains are derived from the cross-node epochs they join.
-    pub fn new(processes: Vec<MainProcess>) -> Self {
+    pub fn new(processes: Vec<RunningProcess>) -> Self {
         let mut domains: Vec<Vec<usize>> = Vec::new();
         let mut epoch_domain: BTreeMap<u64, usize> = BTreeMap::new();
         let mut domain_of = vec![0; processes.len()];
@@ -237,7 +237,7 @@ impl Standbys {
 
     /// The failure domains: the engines replaced, promoted or
     /// relaunched together.
-    pub fn domains(&self) -> Vec<Vec<&MainProcess>> {
+    pub fn domains(&self) -> Vec<Vec<&RunningProcess>> {
         self.domains
             .iter()
             .map(|domain| {

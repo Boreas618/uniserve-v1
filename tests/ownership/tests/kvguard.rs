@@ -178,7 +178,8 @@ fn b11_releasing_a_cached_block_ends_only_the_owner_s_reference() {
     assert_eq!(
         pool.grow(1, 4),
         Some(Completion::Shortage {
-            owner: Some(OwnerId(1))
+            owner: Some(OwnerId(1)),
+            rollback_pages: Vec::new(),
         })
     );
     let pinned = pool.ask(Request::Pin {
@@ -218,7 +219,8 @@ fn b12_a_block_is_never_placed_where_a_block_is_held() {
     assert_eq!(
         aliased,
         Some(Completion::Shortage {
-            owner: Some(OwnerId(2))
+            owner: Some(OwnerId(2)),
+            rollback_pages: Vec::new(),
         })
     );
     assert!(pool.refused > 0, "the aliasing offsets were taken");

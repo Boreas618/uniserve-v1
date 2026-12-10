@@ -42,7 +42,7 @@ use proto::request::{
     RejectionKind, RequestId, SamplingParams,
 };
 
-use crate::process::control::MainProcess;
+use crate::process::control::EpochLoop;
 use crate::process::control::lifecycle::Lifecycle;
 use crate::scheduler::Message;
 
@@ -50,7 +50,7 @@ use crate::scheduler::Message;
 pub(in crate::process) type HeldRequest = (usize, wire::Request, Vec<Arc<MappedMedia>>);
 
 /// Admitted request streams, completed-request takeover journals, front-to-engine request id
-/// mapping, and admission pause gate owned by [`MainProcess`].
+/// mapping, and admission pause gate owned by [`EpochLoop`].
 pub(in crate::process) struct ServingStreams {
     /// The admitted requests' streams, by the engine's identity of each request.
     pub(in crate::process) streams: HashMap<RequestId, RequestStream>,
@@ -240,7 +240,7 @@ pub(crate) struct RequestStream {
     scheduler: usize,
     /// The events written for it so far: the position a takeover names and a consumer reports.
     sent: u64,
-    /// The units written for it so far ([`MainProcess::events`]): the number of the unit the
+    /// The units written for it so far ([`EpochLoop::events`]): the number of the unit the
     /// next recorded event belongs to.
     units: u64,
     /// The events past the last position its consumer reported consumed, each at its position,
@@ -370,7 +370,7 @@ pub(crate) fn candidate(named: Option<u32>, in_flight: &[u32]) -> usize {
         .map_or(0, |(index, _)| index)
 }
 
-impl MainProcess {
+impl EpochLoop {
     /// Takes the requests of one submission, in order: each waits at the gate while admissions
     /// are paused, and is otherwise admitted ([`Self::admit`]). `media` are the condition media
     /// that came with the submission, request by request in condition order: each video request
@@ -1064,13 +1064,13 @@ mod tests {
         front: UnixStream,
         process: UnixStream,
     ) -> (
-        MainProcess,
+        EpochLoop,
         Receiver<Message>,
         Sender<crate::scheduler::Output>,
     ) {
         let launch = testkit::serving::launch();
         let config = &launch.engine_config;
-        let mut main = MainProcess::new(
+        let mut main = EpochLoop::new(
             Connection::new(front).unwrap(),
             std::num::NonZeroU32::new(WINDOW).unwrap(),
             proto::Version(proto::ENGINE_INTERFACE.newest()),
@@ -1095,7 +1095,6 @@ mod tests {
                     inbox,
                     outputs,
                     thread: std::thread::spawn(|| {}),
-                    idle: true,
                 }],
                 bounds: shapes::Bounds::of(Vec::new(), ceilings, limits, (scheduling, None)),
                 tuning: Arc::new(ArcSwap::from_pointee(proto::config::Tuning::of(
@@ -1147,7 +1146,7 @@ mod tests {
     }
 
     /// The scheduler writes `count` token events of the request.
-    fn generate(main: &mut MainProcess, count: usize) {
+    fn generate(main: &mut EpochLoop, count: usize) {
         let token = Event::TextToken {
             id: 7,
             logprob: None,

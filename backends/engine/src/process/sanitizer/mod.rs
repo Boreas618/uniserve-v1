@@ -747,10 +747,6 @@ impl Sanitizer {
         *service::lock(&self.settings) = settings;
     }
 
-    /// Cross-boundary placeholder retained solely until `updates/state.rs` removes its forwarding
-    /// call on post-Wave-1 integration. Software jitter pacing has been removed.
-    pub(crate) fn record_serving_step(&self, _duration: Duration) {}
-
     /// Builds a [`SanitizerSpec`] with the parent engine's already-loaded module keys (so cache
     /// lookup hits `by_record` without regenerating requests) and pre-resolved builder
     /// `(Environment, Toolchain)`.

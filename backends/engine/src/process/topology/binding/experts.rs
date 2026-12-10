@@ -82,7 +82,7 @@ impl WeightBinding {
         // The ranks derive what copies give them from one copy manifest of the host, which they
         // meet to compute ([`crate::storage::derive::host`]).
         let shares = crate::storage::derive::host::HostPlan::shares(inputs.len());
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         let orders: Vec<Result<Vec<(WeightKey, bool)>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = inputs
                 .iter()

@@ -2,14 +2,14 @@
 //!
 //! Provides the serving-rank accounting multiplexer ([`DeviceAccounting`]), dedicated
 //! measurement-window connection ([`ServingAccounting`]), sanitizer shadow accounting
-//! ([`ShadowAccounting`]), and per-slot RAII unregister guard ([`SlotAccountingGuard`]).
+//! ([`ShadowAccounting`]), and per-slot RAII unregister guard ([`AccountingGuard`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use platform::DeviceId;
-use platform::private::{AccountingGuard, StorageAccounting};
+use platform::private::StorageAccounting;
 use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::protocol::ErrorKind;
@@ -156,7 +156,7 @@ impl StorageAccounting for ServingAccounting {
 }
 
 /// Process-wide per-device multiplexer keeping `platform::private` accounting live across
-/// overlapping `EpochSlot`s inside one `hlse engine` host.
+/// overlapping co-resident epochs inside one `hlse engine` host.
 ///
 /// Enforces a strict single-owner invariant per `(OS PID, GPU)`: at any instant, only the newest
 /// registered slot (`slots.last()`) holds `StorageTag::Process` and `StorageTag::Private`
@@ -180,7 +180,7 @@ pub(super) struct DeviceAccounting {
     pub(super) device: DeviceId,
     pub(super) slots: Mutex<Vec<(u64, u64, Arc<ServingAccounting>)>>,
     pub(super) window_holder: Mutex<Option<Arc<ServingAccounting>>>,
-    pub(super) platform_guard: Mutex<Option<AccountingGuard>>,
+    pub(super) platform_guard: Mutex<Option<platform::private::AccountingGuard>>,
 }
 
 impl DeviceAccounting {
@@ -207,7 +207,7 @@ impl DeviceAccounting {
         self: &Arc<Self>,
         epoch: u64,
         backend: Arc<ServingAccounting>,
-    ) -> platform::Result<Option<SlotAccountingGuard>> {
+    ) -> platform::Result<Option<AccountingGuard>> {
         let token = NEXT_ACCOUNTING_TOKEN.fetch_add(1, Ordering::Relaxed);
         let superseded: Vec<Arc<ServingAccounting>> = {
             // Wait for any active in-process `MeasuredWindow` on `self.device` to complete before
@@ -251,7 +251,7 @@ impl DeviceAccounting {
             }
             backend.sync_owner(self.device);
         }
-        Ok(Some(SlotAccountingGuard::serving(Arc::clone(self), token)))
+        Ok(Some(AccountingGuard::serving(Arc::clone(self), token)))
     }
 
     pub(super) fn active(&self) -> platform::Result<Arc<ServingAccounting>> {
@@ -313,14 +313,14 @@ impl StorageAccounting for DeviceAccounting {
 
 pub(super) static NEXT_ACCOUNTING_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-/// RAII accounting registration for one rank of one `EpochSlot` (or a standalone sanitizer child).
-pub(crate) struct SlotAccountingGuard {
-    _standalone: Option<AccountingGuard>,
+/// RAII accounting registration for one rank of one epoch (or a standalone sanitizer child).
+pub(crate) struct AccountingGuard {
+    _standalone: Option<platform::private::AccountingGuard>,
     slot: Option<(Arc<DeviceAccounting>, u64)>,
 }
 
-impl SlotAccountingGuard {
-    pub(super) fn standalone(guard: AccountingGuard) -> Self {
+impl AccountingGuard {
+    pub(super) fn standalone(guard: platform::private::AccountingGuard) -> Self {
         Self {
             _standalone: Some(guard),
             slot: None,
@@ -335,7 +335,7 @@ impl SlotAccountingGuard {
     }
 }
 
-impl Drop for SlotAccountingGuard {
+impl Drop for AccountingGuard {
     fn drop(&mut self) {
         let Some((hub, token)) = self.slot.take() else {
             return;

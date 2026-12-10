@@ -110,8 +110,6 @@ enum Activity {
     Map(RequestId),
     Stamp(usize),
     FinishStamp(usize),
-    AttachHostRegions(usize),
-    DetachHostRegions(usize),
     Capture,
     Prepare(u64),
     Captured(u64, usize, Bucket),
@@ -132,8 +130,6 @@ impl Activity {
             Job::Map { id, .. } => Self::Map(*id),
             Job::Stamp(requests) => Self::Stamp(requests.len()),
             Job::FinishStamp { requests, .. } => Self::FinishStamp(requests.len()),
-            Job::AttachHostRegions { regions, .. } => Self::AttachHostRegions(regions.len()),
-            Job::DetachHostRegions(regions) => Self::DetachHostRegions(regions.len()),
             Job::Capture { .. } => Self::Capture,
             Job::Prepare(next, _) => Self::Prepare(next.number()),
             Job::Captured { generation, key } => Self::Captured(*generation, key.0, key.1.clone()),
@@ -165,12 +161,6 @@ impl Activity {
             Self::Stamp(count) => format!("applying and stamping {count} requests"),
             Self::FinishStamp(count) => {
                 format!("finishing settle for {count} stamped requests")
-            }
-            Self::AttachHostRegions(count) => {
-                format!("registering {count} temporary host regions on the block tables")
-            }
-            Self::DetachHostRegions(count) => {
-                format!("removing {count} temporary host regions from the block tables")
             }
             Self::Capture => "warming up: capturing the runners' active buckets".to_owned(),
             Self::Prepare(number) => format!("preparing generation {number}"),

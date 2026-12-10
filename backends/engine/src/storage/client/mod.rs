@@ -65,8 +65,8 @@ use storage::protocol::{Request, Response, Sharing, UnitRun};
 use storage::runtime::{Open, Opened};
 use storage::{Claim, Client, Key, Location, Quota, Role, Scope, StorageTag, TensorRecord};
 
+pub(crate) use accounting::{AccountingGuard, ReclaimGpuInfo};
 use accounting::{DeviceAccounting, ServingAccounting, ShadowAccounting};
-pub(crate) use accounting::{ReclaimGpuInfo, SlotAccountingGuard};
 #[cfg(test)]
 pub(in crate::storage) use rpc::available_device_room_from_quotas;
 use transport::{FullDuplex, unexpected_response};
@@ -154,7 +154,7 @@ struct StorageClientInner {
     /// `WindowOwner` identity.
     window_launch: Option<(PathBuf, Role)>,
     /// Host-owned registry of live in-process device buffers for zero-IPC P2P copies across
-    /// co-resident `EpochSlot`s.
+    /// co-resident co-resident epochs.
     buffers: Arc<DeviceBufferRegistry>,
 }
 
@@ -316,8 +316,8 @@ impl StorageClient {
         })
     }
 
-    /// Returns the host-owned [`DeviceBufferRegistry`] shared by all co-resident `EpochSlot`s
-    /// bound to this client's `EngineHost` (or a client-local registry outside a host).
+    /// Returns the host-owned [`DeviceBufferRegistry`] shared by all co-resident co-resident epochs
+    /// bound to this client's `hlse engine` host (or a client-local registry outside a host).
     pub(crate) fn device_buffers(&self) -> &Arc<DeviceBufferRegistry> {
         &self.inner.buffers
     }
@@ -328,7 +328,7 @@ impl StorageClient {
     /// dedicated Storage Server connection without deadlocking on `self.state`.
     ///
     /// Serving ranks register into the per-device [`DeviceAccounting`] (one entry per distinct
-    /// epoch on `device`) so co-resident `EpochSlot`s seamlessly share `platform::private` and a
+    /// epoch on `device`) so co-resident co-resident epochs seamlessly share `platform::private` and a
     /// retiring slot cleanly zeroes its own `ProcessQuota` without tearing down accounting for
     /// surviving slots. Returns `Ok(None)` if another rank of the same epoch already registered
     /// `device`.
@@ -336,7 +336,7 @@ impl StorageClient {
         self: &Arc<Self>,
         device: DeviceId,
         tag: StorageTag,
-    ) -> Result<Option<SlotAccountingGuard>> {
+    ) -> Result<Option<AccountingGuard>> {
         let Some((socket, role)) = self.inner.window_launch.clone() else {
             return Ok(None);
         };
@@ -357,7 +357,7 @@ impl StorageClient {
                     client: dedicated,
                 }) as Arc<dyn StorageAccounting>)
             })?;
-            return Ok(guard.map(SlotAccountingGuard::standalone));
+            return Ok(guard.map(AccountingGuard::standalone));
         }
 
         let hub = DeviceAccounting::for_device(device);

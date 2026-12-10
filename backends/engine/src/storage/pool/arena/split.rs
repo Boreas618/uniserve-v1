@@ -598,16 +598,6 @@ pub(super) type Split = (
     (usize, usize),
 );
 
-/// Upper bound on initial `MutableArena` seed count for a dual-arena pool of `total` physical
-/// segments.
-///
-/// Returns `total` directly (no fixed fraction or cap) so forbidden `ranks/open.rs` bounds initial
-/// writable seeding purely by the model's declared initial working-set demand and actual arena
-/// room.
-pub(crate) fn warm_rw_segments(total: u32) -> u32 {
-    total
-}
-
 /// Computes initial `(target_ro, target_rw)` segment counts summing to `target_total` for a
 /// dual-arena (`"always"`) rank whose full region spans `units` segments and currently holds
 /// `existing = (existing_ro, existing_rw)` segments in the buffer pool's segment tables.

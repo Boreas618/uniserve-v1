@@ -86,7 +86,6 @@ use tensor::{DType, Tensor};
 use self::arena::{Arena, ArenaProtection, StepLayout};
 pub(crate) use self::arena::{
     ArenaSubregion, ArenaSubregion as Subregion, Extent, StepGrowHandle, initial_dual_seed,
-    warm_rw_segments,
 };
 pub use self::arena::{MigrationDirection, View};
 pub use self::blocks::Blocks;

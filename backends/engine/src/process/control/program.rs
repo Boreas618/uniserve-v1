@@ -6,14 +6,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use proto::request::wire;
 
-use super::MainProcess;
+use super::EpochLoop;
 use super::jobs::{FnJob, Lane};
 use super::reports::starting;
 use crate::executor::messages::RankOperation;
 use crate::process::ingress::{handlers, router};
 use crate::process::updates::generation;
 
-/// What a program's modules take, as `MainProcess::apply_program` classifies them: a swap at the
+/// What a program's modules take, as `EpochLoop::apply_program` classifies them: a swap at the
 /// next step boundary of the program prepared beside serving, or a generation with the modules
 /// built, as the reply hands them to the siblings.
 enum Program {
@@ -97,7 +97,7 @@ impl Instances {
     }
 }
 
-impl MainProcess {
+impl EpochLoop {
     /// `ApplyProgram`: replaces the serving generation's packages (the built-in packages and the
     /// deployment's) with `req`'s at the next step boundary (`Effect::Program`) when their modules
     /// compute on the devices as the serving ones do (`modules::computes_alike`: every layer's
@@ -253,7 +253,7 @@ impl MainProcess {
     }
 
     /// Prepares `replaced`, the program a swap just replaced, again beside serving, and keeps it
-    /// once ready ([`MainProcess::kept_program`]): a swap back to it then takes it at the next
+    /// once ready ([`EpochLoop::kept_program`]): a swap back to it then takes it at the next
     /// step. Its modules are this process's already, so nothing builds or compiles; its
     /// instances are new, as a swap to it would instantiate them.
     pub(in crate::process) fn keep_program(

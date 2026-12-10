@@ -23,7 +23,7 @@ pub(super) struct RetainedSourceBatch {
     tensors: HashMap<(Key, Gpu), (usize, u64, u64)>,
 }
 
-/// Attempts to derive all `tensors` from `spans` directly inside this resident `EngineHost` via
+/// Attempts to derive all `tensors` from `spans` directly inside this resident `hlse engine` host via
 /// `DeviceRuntime::copy_engine().submit_ops(..., CopyPriority::Background)`, skipping the Transfer
 /// Server entirely.
 ///

@@ -141,7 +141,7 @@ impl Upstream {
         let operator = {
             let responses = responses.clone();
             let wake = wake.clone();
-            let slot_ctx = crate::process::control::host::SlotContext::current();
+            let slot_ctx = crate::process::control::host::EpochContext::current();
 
             std::thread::Builder::new()
                 .name("peer-operations".into())

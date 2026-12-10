@@ -101,13 +101,10 @@ fn arena_classify_range_enforces_single_and_dual_bounds() {
 /// updates.
 #[test]
 fn initial_dual_seed_funds_rw_first_on_fresh_regions_and_preserves_existing() {
-    use super::{initial_dual_seed, warm_rw_segments};
+    use super::initial_dual_seed;
 
     assert_eq!(initial_dual_seed(0, (0, 0), 0), (0, 0));
     assert_eq!(initial_dual_seed(10, (0, 0), 1), (0, 1));
-    assert_eq!(warm_rw_segments(0), 0);
-    assert_eq!(warm_rw_segments(1), 1);
-    assert_eq!(warm_rw_segments(7_928), 7_928);
     assert_eq!(initial_dual_seed(7_928, (0, 0), 7_928), (1, 7_927));
     assert_eq!(initial_dual_seed(26_900, (0, 0), 991), (1, 990));
     assert_eq!(initial_dual_seed(8_042, (0, 0), 125), (1, 124));

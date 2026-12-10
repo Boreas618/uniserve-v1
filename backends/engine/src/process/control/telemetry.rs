@@ -1,5 +1,5 @@
 //! Control-loop telemetry and hosted Wasm/processor services owned by
-//! [`MainProcess`](super::MainProcess).
+//! [`EpochLoop`](super::EpochLoop).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,7 +25,7 @@ pub(in crate::process) struct Telemetry {
     pub(in crate::process) lifetime: Vec<[u64; 3]>,
     /// Next wall-clock deadline to emit periodic process metrics (`None` when disabled).
     pub(in crate::process) next_metrics: Option<Instant>,
-    /// Last `Tuning` snapshot applied to the control thread (`MainProcess::retune`).
+    /// Last `Tuning` snapshot applied to the control thread (`EpochLoop::retune`).
     pub(in crate::process) tuned: Option<Arc<Tuning>>,
     /// Cached end-sorted span snapshots so multi-page `ReadSpans` queries do not re-scan rings.
     pub(in crate::process) span_pager: Arc<Mutex<service::span::Pager>>,

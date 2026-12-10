@@ -1,8 +1,8 @@
-//! Background job dispatch for the engine's control thread ([`super::MainProcess`]).
+//! Background job dispatch for the engine's control thread ([`super::EpochLoop`]).
 //!
 //! Off-control-thread work implements [`Job`]: each job declares the [`Lane`] it runs on, produces
 //! a typed [`Job::Output`] off the control thread, and applies that output back onto
-//! [`super::MainProcess`] in [`Job::finish`] without a central `Completed` enum dispatch table.
+//! [`super::EpochLoop`] in [`Job::finish`] without a central `Completed` enum dispatch table.
 //!
 //! Persistent worker pools keep the hot serving path (`HandleBytes`, `FormatEvents`, `Route`,
 //! `FormatJob`, `Notify`, `/metrics`, `/admin/query`) free of per-RPC OS thread creation while
@@ -14,8 +14,8 @@ use std::num::NonZeroUsize;
 use anyhow::{Context as _, Result};
 use crossbeam_channel::{Receiver, Sender};
 
-use super::MainProcess;
-use super::host::SlotContext;
+use super::EpochLoop;
+use super::host::EpochContext;
 
 /// Derives `(work_threads, query_threads)` for an epoch's persistent inference RPC (`WorkPool`)
 /// and `/admin/query` (`QueryPool`) worker pools from typed [`proto::config::WorkerConfig`], the
@@ -86,7 +86,7 @@ pub(crate) enum Lane {
 }
 
 /// Background work executed off the control thread whose typed [`Output`](Self::Output) is
-/// applied back on [`MainProcess`] when it completes.
+/// applied back on [`EpochLoop`] when it completes.
 pub(crate) trait Job: Send + 'static {
     /// Typed outcome produced off the control thread.
     type Output: Send + 'static;
@@ -104,12 +104,12 @@ pub(crate) trait Job: Send + 'static {
     fn run(self) -> Self::Output;
 
     /// Applies the job's outcome on the control thread.
-    fn finish(output: Self::Output, proc: &mut MainProcess);
+    fn finish(output: Self::Output, proc: &mut EpochLoop);
 }
 
-/// Type-erased completion applied on the control thread (`MainProcess::serve`).
+/// Type-erased completion applied on the control thread (`EpochLoop::serve`).
 pub(crate) trait Finished: Send {
-    fn apply(self: Box<Self>, proc: &mut MainProcess);
+    fn apply(self: Box<Self>, proc: &mut EpochLoop);
 }
 
 /// Boxed completion sent from a worker lane back to the control thread.
@@ -118,15 +118,15 @@ pub(crate) type Done = Box<dyn Finished>;
 struct FinishedJob<J: Job>(J::Output);
 
 impl<J: Job> Finished for FinishedJob<J> {
-    fn apply(self: Box<Self>, proc: &mut MainProcess) {
+    fn apply(self: Box<Self>, proc: &mut EpochLoop) {
         J::finish(self.0, proc);
     }
 }
 
 struct Callback<F>(F);
 
-impl<F: FnOnce(&mut MainProcess) + Send + 'static> Finished for Callback<F> {
-    fn apply(self: Box<Self>, proc: &mut MainProcess) {
+impl<F: FnOnce(&mut EpochLoop) + Send + 'static> Finished for Callback<F> {
+    fn apply(self: Box<Self>, proc: &mut EpochLoop) {
         (self.0)(proc);
     }
 }
@@ -158,12 +158,12 @@ pub(crate) struct ControlHandle {
 impl ControlHandle {
     /// Enqueues `apply` to run on the control thread. Returns `false` if the control thread has
     /// already exited.
-    pub(crate) fn post(&self, apply: impl FnOnce(&mut MainProcess) + Send + 'static) -> bool {
+    pub(crate) fn post(&self, apply: impl FnOnce(&mut EpochLoop) + Send + 'static) -> bool {
         self.tx.send(Box::new(Callback(apply))).is_ok()
     }
 }
 
-/// Persistent worker lanes and completion channel owned by [`MainProcess`].
+/// Persistent worker lanes and completion channel owned by [`EpochLoop`].
 ///
 /// Dropping the queue closes every pool channel and joins all persistent worker threads so
 /// retiring one epoch inside a multi-epoch [`super::host::Process`] leaves zero leaked OS threads.
@@ -175,7 +175,7 @@ pub(crate) struct JobQueue {
     query_pool: Option<Sender<Task>>,
     handles: Vec<std::thread::JoinHandle<()>>,
     detach_on_drop: bool,
-    context: SlotContext,
+    context: EpochContext,
 }
 
 impl Drop for JobQueue {
@@ -202,7 +202,7 @@ impl Drop for JobQueue {
 impl JobQueue {
     /// Starts the serialized operations thread and persistent worker pools bound to `context`.
     pub(crate) fn with_context(
-        context: SlotContext,
+        context: EpochContext,
         work_threads: usize,
         query_threads: usize,
     ) -> Result<Self> {
@@ -333,7 +333,7 @@ impl JobQueue {
         }
     }
 
-    /// Spawns `job` on a named detached thread bound to this queue's [`SlotContext`] and returns
+    /// Spawns `job` on a named detached thread bound to this queue's [`EpochContext`] and returns
     /// its [`JoinHandle`](std::thread::JoinHandle) so callers such as rank startup can join
     /// orderly unwind before retiring an epoch.
     ///
@@ -379,7 +379,7 @@ fn spawn_pool(
     name: &str,
     count: usize,
     done: &Sender<Done>,
-    context: &SlotContext,
+    context: &EpochContext,
 ) -> Result<(Sender<Task>, Vec<std::thread::JoinHandle<()>>)> {
     let (tx, rx) = crossbeam_channel::unbounded::<Task>();
     let mut handles = Vec::with_capacity(count);
@@ -410,7 +410,7 @@ fn spawn_pool(
 }
 
 /// Job that computes an `Operated` reply off the control thread and answers `(front, id)` via
-/// [`MainProcess::operated`].
+/// [`EpochLoop::operated`].
 pub(crate) struct OperatedJob<F> {
     lane: Lane,
     front: usize,
@@ -450,7 +450,7 @@ where
         (self.front, self.id, (self.work)())
     }
 
-    fn finish((front, id, result): Self::Output, proc: &mut MainProcess) {
+    fn finish((front, id, result): Self::Output, proc: &mut EpochLoop) {
         proc.operated(front, id, result);
     }
 }
@@ -467,7 +467,7 @@ pub(crate) struct FnJob<W, F, O> {
 impl<W, F, O> FnJob<W, F, O>
 where
     W: FnOnce() -> O + Send + 'static,
-    F: FnOnce(O, &mut MainProcess) + Send + 'static,
+    F: FnOnce(O, &mut EpochLoop) + Send + 'static,
     O: Send + 'static,
 {
     pub(crate) fn new(lane: Lane, work: W, finish: F) -> Self {
@@ -483,7 +483,7 @@ where
 impl<W, F, O> Job for FnJob<W, F, O>
 where
     W: FnOnce() -> O + Send + 'static,
-    F: FnOnce(O, &mut MainProcess) + Send + 'static,
+    F: FnOnce(O, &mut EpochLoop) + Send + 'static,
     O: Send + 'static,
 {
     type Output = (O, F);
@@ -496,7 +496,7 @@ where
         ((self.work)(), self.finish)
     }
 
-    fn finish((output, finish): Self::Output, proc: &mut MainProcess) {
+    fn finish((output, finish): Self::Output, proc: &mut EpochLoop) {
         finish(output, proc);
     }
 }
@@ -530,7 +530,7 @@ impl<F: FnOnce() + Send + 'static> Job for SilentJob<F> {
         (self.work)();
     }
 
-    fn finish((): (), _proc: &mut MainProcess) {}
+    fn finish((): (), _proc: &mut EpochLoop) {}
 }
 
 #[cfg(test)]
@@ -558,12 +558,13 @@ mod tests {
             self.value
         }
 
-        fn finish(_output: usize, _proc: &mut MainProcess) {}
+        fn finish(_output: usize, _proc: &mut EpochLoop) {}
     }
 
     #[test]
     fn serial_lane_preserves_fifo_order_and_silent_jobs_skip_notifications() {
-        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
+        let queue =
+            JobQueue::with_context(EpochContext::default(), 1, 1).expect("job queue starts");
         let log = Arc::new(Mutex::new(Vec::new()));
 
         // Silent job runs first on the serial lane without emitting a completion.
@@ -597,7 +598,8 @@ mod tests {
 
     #[test]
     fn detached_lane_and_control_handle_deliver_completions() {
-        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
+        let queue =
+            JobQueue::with_context(EpochContext::default(), 1, 1).expect("job queue starts");
         let ran = Arc::new(Mutex::new(Vec::new()));
 
         let ran_detached = Arc::clone(&ran);
@@ -622,7 +624,8 @@ mod tests {
 
     #[test]
     fn dropping_job_queue_joins_all_pool_threads() {
-        let queue = JobQueue::with_context(SlotContext::default(), 1, 1).expect("job queue starts");
+        let queue =
+            JobQueue::with_context(EpochContext::default(), 1, 1).expect("job queue starts");
         let sentinel = Arc::new(());
         let carried = Arc::clone(&sentinel);
         queue

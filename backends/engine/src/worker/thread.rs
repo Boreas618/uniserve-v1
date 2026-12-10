@@ -666,14 +666,6 @@ impl Thread {
                     requests,
                 ))))
             }
-            Job::AttachHostRegions { regions, parts } => {
-                self.tables.attach_host_regions(&regions, &parts);
-                Ok(done)
-            }
-            Job::DetachHostRegions(regions) => {
-                self.tables.detach_host_regions(&regions);
-                Ok(done)
-            }
             Job::Capture { profile } => {
                 self.capture(profile)?;
                 Ok(done)

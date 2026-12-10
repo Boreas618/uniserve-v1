@@ -494,7 +494,7 @@ impl ModelRunner {
             (source.clone(), constants("stamp")),
             (source, constants("clock")),
         ];
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         let compiled = std::thread::scope(|scope| {
             let handles: Vec<_> = self
                 .devices

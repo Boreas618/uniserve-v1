@@ -9,7 +9,7 @@
 //! Invariants enforced here:
 //! - `HostHello` is delivered over `--host-control` immediately before CUDA runtime initialization
 //!   so the daemon knows the process is live without waiting on driver init.
-//! - Every epoch runs in an isolated [`SlotContext`] binding its own [`ops::SourceScope`],
+//! - Every epoch runs in an isolated [`EpochContext`] binding its own [`ops::SourceScope`],
 //!   [`CancelSignal`], and [`DeviceRuntime`] reference across its control thread, job pools, rank
 //!   startup threads, and schedulers.
 //! - Active epochs and model signatures are keyed by `(deployment, epoch, engine_id)` so distinct
@@ -29,7 +29,7 @@
 //!   serving epochs stay live without interruption.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -41,11 +41,10 @@ use anyhow::{Context as _, Result, bail};
 use crossbeam_channel::{Receiver, Sender};
 use platform::DeviceId;
 use platform::runtime::{DeviceKind, DeviceRuntime, RuntimeConfig};
-use proto::config::{ContextKind, EngineArgs, EngineConfig};
+use proto::config::EngineArgs;
 use proto::process::{
     EpochExited, EpochSpawned, FromHost, HostHello, SpawnEpoch, ToHost, from_host, to_host,
 };
-use proto::request::{ModelDtype, PrefixCacheDtype};
 use service::{Connection, lock};
 
 use super::{Input, state_shared_memory};
@@ -150,115 +149,30 @@ impl CancelSignal {
 /// Unique identity of one hosted epoch instance inside [`Process`]: `(deployment, epoch, engine)`.
 type EpochKey = (String, u64, u64);
 
-/// Weights and KV-encoding identity of one active epoch hosted in this [`Process`].
-///
-/// Cross-layout shared-prefix seeding (`scheduler::prefix_seed`) requires two coexisting epochs to
-/// match identically on weights (`model`, `base`, `lora_path`, `locks`, `dtype`) and KV storage
-/// element types (`kv_dtype`, `kv_dtypes`) with `prefix_caching == true` before promoting
-/// resharded prefix blocks into the target's prefix cache.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ModelSignature {
-    model: String,
-    base: Option<String>,
-    lora_path: Option<String>,
-    locks_model: Option<String>,
-    locks_adapter: Option<String>,
-    locks_base: Option<String>,
-    locks_drafter: Option<String>,
-    dtype: ModelDtype,
-    kv_dtype: Option<PrefixCacheDtype>,
-    kv_dtypes: BTreeMap<ContextKind, PrefixCacheDtype>,
-    prefix_caching: bool,
-}
-
-impl ModelSignature {
-    pub(crate) fn of(config: &EngineConfig) -> Self {
-        Self {
-            model: config.model.model.clone(),
-            base: config.model.base.clone(),
-            lora_path: config.model.lora_path.clone(),
-            locks_model: config.model.locks.model.clone(),
-            locks_adapter: config.model.locks.adapter.clone(),
-            locks_base: config.model.locks.base.clone(),
-            locks_drafter: config.model.locks.drafter.clone(),
-            dtype: config.model.dtype,
-            kv_dtype: config.kv_cache.dtype,
-            kv_dtypes: config.kv_cache.dtypes.clone(),
-            prefix_caching: config.kv_cache.prefix_caching,
-        }
-    }
-
-    #[cfg(test)]
-    fn same_weights_and_kv_encoding(&self, other: &Self) -> bool {
-        self.model == other.model
-            && self.base == other.base
-            && self.lora_path == other.lora_path
-            && self.locks_model == other.locks_model
-            && self.locks_adapter == other.locks_adapter
-            && self.locks_base == other.locks_base
-            && self.locks_drafter == other.locks_drafter
-            && self.dtype == other.dtype
-            && self.kv_dtype == other.kv_dtype
-            && self.kv_dtypes == other.kv_dtypes
-    }
-}
-
-type EpochModelMap = Arc<Mutex<HashMap<EpochKey, ModelSignature>>>;
-
-/// Returns `true` iff both `pred_epoch` and `target_epoch` of `deployment` are registered in the
-/// active [`Process`]'s [`SlotContext`] with identical model weights and KV-cache element
-/// encodings and `target_epoch` has prefix caching enabled.
-#[cfg(test)]
-pub(crate) fn slots_prefix_compatible(
-    deployment: &str,
-    pred_epoch: u64,
-    target_epoch: u64,
-) -> bool {
-    let Some(epoch_models) = CURRENT_CONTEXT.with(|cell| cell.borrow().epoch_models.clone()) else {
-        return false;
-    };
-    let models = lock(&epoch_models);
-    let pred = models
-        .iter()
-        .find(|((dep, ep, _), _)| dep == deployment && *ep == pred_epoch)
-        .map(|(_, sig)| sig);
-    let target = models
-        .iter()
-        .find(|((dep, ep, _), _)| dep == deployment && *ep == target_epoch)
-        .map(|(_, sig)| sig);
-    match (pred, target) {
-        (Some(pred), Some(target)) => {
-            target.prefix_caching && pred.same_weights_and_kv_encoding(target)
-        }
-        _ => false,
-    }
-}
-
 thread_local! {
     /// Per-thread epoch execution context inherited explicitly across every thread spawned for an
     /// epoch (`JobQueue`, rank loaders, schedulers).
-    static CURRENT_CONTEXT: RefCell<SlotContext> = RefCell::new(SlotContext::default());
+    static CURRENT_CONTEXT: RefCell<EpochContext> = RefCell::new(EpochContext::default());
 }
 
 /// Cloneable thread-local execution context propagated from an epoch's control thread into every
 /// worker, loader, scheduler, and job-pool thread belonging to that epoch.
 #[derive(Clone, Default)]
-pub(crate) struct SlotContext {
+pub(crate) struct EpochContext {
     pub(crate) source_scope: Option<ops::SourceScope>,
     pub(crate) runtime: Option<Arc<dyn DeviceRuntime>>,
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
-    epoch_models: Option<EpochModelMap>,
     /// Epoch-scoped strong references to opened [`weights::Checkpoint`] handles so sequential
     /// loads inside one epoch share mmaps/FDs via the weak checkpoint table and drop them
     /// automatically when the epoch exits.
     checkpoints: Option<Arc<Mutex<Vec<Arc<weights::Checkpoint>>>>>,
 }
 
-/// RAII guard restoring the calling thread's previous [`SlotContext`] and [`ops::SourceScope`] on
+/// RAII guard restoring the calling thread's previous [`EpochContext`] and [`ops::SourceScope`] on
 /// drop.
 pub(crate) struct ContextGuard {
-    previous: SlotContext,
+    previous: EpochContext,
     _source: Option<ops::ScopeGuard>,
 }
 
@@ -271,7 +185,7 @@ impl Drop for ContextGuard {
     }
 }
 
-impl SlotContext {
+impl EpochContext {
     /// Captures the calling thread's active execution context (inheriting `ops::current_scope()`
     /// when unset on the context itself).
     pub(crate) fn current() -> Self {
@@ -317,7 +231,7 @@ impl SlotContext {
         }
     }
 
-    /// Spawns `work` inside `scope` while inheriting this [`SlotContext`] (including its
+    /// Spawns `work` inside `scope` while inheriting this [`EpochContext`] (including its
     /// [`ops::SourceScope`], [`DeviceRuntime`], [`CancelSignal`], and [`DeviceBufferRegistry`]).
     pub(crate) fn spawn_scoped<'scope, 'env, F, T>(
         &self,
@@ -335,7 +249,7 @@ impl SlotContext {
         })
     }
 
-    /// Spawns named `work` inside `scope` while inheriting this [`SlotContext`].
+    /// Spawns named `work` inside `scope` while inheriting this [`EpochContext`].
     pub(crate) fn spawn_scoped_named<'scope, 'env, F, T>(
         &self,
         scope: &'scope std::thread::Scope<'scope, 'env>,
@@ -356,18 +270,18 @@ impl SlotContext {
     }
 }
 
-/// Returns the active [`DeviceRuntime`] bound to the calling thread's [`SlotContext`], if any.
+/// Returns the active [`DeviceRuntime`] bound to the calling thread's [`EpochContext`], if any.
 pub(crate) fn current_runtime() -> Option<Arc<dyn DeviceRuntime>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().runtime.clone())
 }
 
 /// Returns the resident [`Process`]'s shared [`DeviceBufferRegistry`] bound to the calling
-/// thread's [`SlotContext`], if any.
+/// thread's [`EpochContext`], if any.
 pub(crate) fn current_device_buffers() -> Option<Arc<DeviceBufferRegistry>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().device_buffers.clone())
 }
 
-/// Returns the active [`CancelSignal`] bound to the calling thread's [`SlotContext`], if any.
+/// Returns the active [`CancelSignal`] bound to the calling thread's [`EpochContext`], if any.
 pub(crate) fn current_cancel() -> Option<Arc<CancelSignal>> {
     CURRENT_CONTEXT.with(|cell| cell.borrow().cancel.clone())
 }
@@ -387,7 +301,7 @@ pub(crate) fn runtime_healthy() -> bool {
 
 /// Returns `true` when the calling thread belongs to an epoch whose orderly shutdown
 /// (`StopEpoch`, `SIGTERM`, or `Shutdown`) has begun.
-pub(crate) fn slot_shutting_down() -> bool {
+pub(crate) fn epoch_shutting_down() -> bool {
     CURRENT_CONTEXT.with(|cell| {
         cell.borrow()
             .cancel
@@ -711,12 +625,10 @@ impl Process {
         ) -> Result<Epoch>,
     {
         let device_buffers = Arc::new(DeviceBufferRegistry::new());
-        let epoch_models: EpochModelMap = Arc::new(Mutex::new(HashMap::new()));
         let _runtime_scope = {
-            let mut ctx = SlotContext::current();
+            let mut ctx = EpochContext::current();
             ctx.runtime = Some(Arc::clone(&runtime));
             ctx.device_buffers = Some(Arc::clone(&device_buffers));
-            ctx.epoch_models = Some(Arc::clone(&epoch_models));
             ctx.enter()
         };
         let (events_tx, events_rx): (Sender<ProcessEvent>, Receiver<ProcessEvent>) =
@@ -767,10 +679,6 @@ impl Process {
             initial_launch.epoch,
             initial_engine,
         );
-        lock(&epoch_models).insert(
-            initial_key.clone(),
-            ModelSignature::of(&initial_launch.engine_config),
-        );
         let initial_scope = ops::SourceScope::new();
         let initial_epoch = match spawn_epoch(
             SpawnPayload::initial(initial_launch),
@@ -780,7 +688,6 @@ impl Process {
         ) {
             Ok(epoch) => epoch,
             Err(error) => {
-                lock(&epoch_models).remove(&initial_key);
                 let reason = format!("spawning initial epoch {initial_engine}: {error:#}");
                 send_from_host(
                     &mut control_writer,
@@ -925,8 +832,6 @@ impl Process {
                             payload.launch.epoch,
                             target_engine,
                         );
-                        let target_sig = ModelSignature::of(&payload.launch.engine_config);
-                        lock(&epoch_models).insert(target_key.clone(), target_sig);
                         let scope = ops::SourceScope::new();
                         match spawn_epoch(
                             payload,
@@ -946,7 +851,6 @@ impl Process {
                                 );
                             }
                             Err(error) => {
-                                lock(&epoch_models).remove(&target_key);
                                 send_from_host(
                                     &mut control_writer,
                                     from_host::Kind::EpochSpawned(EpochSpawned {
@@ -983,7 +887,6 @@ impl Process {
                 ProcessEvent::EpochExited(done) => {
                     let key: EpochKey = (done.deployment, done.epoch, done.engine);
                     let removed = epochs.remove(&key);
-                    lock(&epoch_models).remove(&key);
 
                     let health = runtime.health();
                     let is_sticky = done.sticky_fault || !health.is_healthy();
@@ -1189,7 +1092,7 @@ impl Process {
                         .with_context(|| format!("creating cancel signal for epoch {engine}"))?,
                 );
                 let epoch_cancel = Arc::clone(&cancel);
-                let mut ctx = SlotContext::current().with_checkpoint_scope();
+                let mut ctx = EpochContext::current().with_checkpoint_scope();
                 ctx.source_scope = Some(source_scope);
                 ctx.runtime = Some(runtime);
                 ctx.cancel = Some(Arc::clone(&epoch_cancel));
@@ -1213,32 +1116,6 @@ impl Process {
                 })
             },
         )
-    }
-}
-
-/// Runs the production resident engine [`Process`] for `initial_launch` and optional
-/// `--host-control` Unix socketpair `host_control`.
-///
-/// # Errors
-///
-/// Returns an error when runtime initialization fails or the process exits on an epoch or device
-/// fault. Library callers always receive a normal `Result`; the `hlse engine` binary command owns
-/// fast `libc::_exit` termination in [`crate::command`].
-pub fn run_host(initial_launch: EngineArgs, host_control: Option<Connection>) -> Result<()> {
-    match Process::run_session(initial_launch, host_control) {
-        Ok(()) => Ok(()),
-        Err((reason, true, wedged_engine)) => {
-            tracing::error!(
-                error = %reason,
-                "engine process encountered a sticky device or epoch fault"
-            );
-            service::exit_reason::state(&reason);
-            state_shared_memory();
-            // Do not drop potentially wedged worker handles on sticky device faults.
-            let _ = wedged_engine.map(std::mem::ManuallyDrop::new);
-            Err(anyhow::anyhow!(reason))
-        }
-        Err((reason, false, _)) => Err(anyhow::anyhow!(reason)),
     }
 }
 
@@ -1365,7 +1242,7 @@ mod tests {
         launch1.deployment = "test-deployment-coexist".to_owned();
         launch1.engine_config.kv_cache.prefix_caching = true;
 
-        let (ctx_tx, ctx_rx) = crossbeam_channel::unbounded::<SlotContext>();
+        let (ctx_tx, ctx_rx) = crossbeam_channel::unbounded::<EpochContext>();
         let (leased_tx, leased_rx) = crossbeam_channel::unbounded::<u64>();
         let rt_host = Arc::clone(&rt_dyn);
         let host_thread = std::thread::spawn(move || {
@@ -1382,7 +1259,7 @@ mod tests {
                     let (tx, rx) = crossbeam_channel::unbounded();
                     let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
                     let epoch_cancel = Arc::clone(&cancel);
-                    let mut ctx = SlotContext::current();
+                    let mut ctx = EpochContext::current();
                     ctx.source_scope = Some(scope);
                     ctx.runtime = Some(Arc::clone(&runtime));
                     ctx.cancel = Some(Arc::clone(&epoch_cancel));
@@ -1409,7 +1286,7 @@ mod tests {
                                     "Process must trigger cancel synchronously before queuing \
                                      Input::Terminate"
                                 );
-                                assert!(slot_shutting_down());
+                                assert!(epoch_shutting_down());
                                 break;
                             }
                         }
@@ -1498,16 +1375,11 @@ mod tests {
             rt.slab_pool().epoch_bytes(EpochId(20), DeviceId(0)),
             slab_bytes
         );
-        // Outside the process's SlotContext, neither runtime nor epoch models leak globally.
+        // Outside the process's EpochContext, the runtime does not leak globally.
         assert!(!has_runtime());
-        assert!(!slots_prefix_compatible("test-deployment-coexist", 10, 20));
-        let host_ctx = ctx_rx
+        let _host_ctx = ctx_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("process epoch context");
-        {
-            let _entered = host_ctx.enter();
-            assert!(slots_prefix_compatible("test-deployment-coexist", 10, 20));
-        }
         assert!(!rt.was_reset());
 
         // 3. Stop Epoch 1 (non-last): runtime MUST NOT reset; Epoch 1's slab returns to free list.
@@ -1542,10 +1414,6 @@ mod tests {
             slab_bytes
         );
         assert_eq!(rt.slab_pool().stats(DeviceId(0)).free_slabs, 1);
-        {
-            let _entered = host_ctx.enter();
-            assert!(!slots_prefix_compatible("test-deployment-coexist", 10, 20));
-        }
 
         // 4. Stop Epoch 2 (last): runtime MUST reset cleanly and process thread exits Ok(()).
         daemon
@@ -1987,8 +1855,8 @@ mod tests {
 
     /// End-to-end resident `Process` regression for `#1466`: when a co-resident candidate epoch
     /// (`epoch=4`) has already installed its started `Engine` and is refused by the sanitizer with
-    /// a numerical bound failure (`poison_tampered_bytes == 0`), `MainProcess::sanitized` +
-    /// `MainProcess::end` closes only the candidate `Engine` cleanly, emits
+    /// a numerical bound failure (`poison_tampered_bytes == 0`), `EpochLoop::sanitized` +
+    /// `EpochLoop::end` closes only the candidate `Engine` cleanly, emits
     /// `EpochExited { code: 1, sticky_fault: false }`, keeps the serving predecessor epoch
     /// (`epoch=3`) and `Process` alive, and lets `Process` accept a subsequent hot update.
     #[test]
@@ -2018,18 +1886,18 @@ mod tests {
                     let epoch = launch.epoch;
                     let (tx, rx) = crossbeam_channel::unbounded();
                     let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
-                    let ctx = SlotContext {
+                    let ctx = EpochContext {
                         source_scope: Some(scope),
                         runtime: Some(runtime),
                         cancel: Some(Arc::clone(&cancel)),
-                        ..SlotContext::default()
+                        ..EpochContext::default()
                     };
                     let candidate_closed = Arc::clone(&candidate_closed_epoch);
                     let next_update = Arc::clone(&next_update_epoch);
                     let thread = std::thread::spawn(move || {
                         let _guard = ctx.enter();
                         if engine == 2 {
-                            // Exercise the real `MainProcess::sanitized` -> `MainProcess::end`
+                            // Exercise the real `EpochLoop::sanitized` -> `EpochLoop::end`
                             // path with a started `Engine` installed on the candidate epoch.
                             let (eng_req, _dm_req) = UnixStream::pair().unwrap();
                             let (eng_proc, _dm_proc) = UnixStream::pair().unwrap();
@@ -2038,7 +1906,7 @@ mod tests {
                                 epoch: 3,
                                 ..Default::default()
                             });
-                            let mut main = super::super::MainProcess::new(
+                            let mut main = super::super::EpochLoop::new(
                                 Connection::new(eng_req).unwrap(),
                                 std::num::NonZeroU32::MIN,
                                 proto::Version(proto::ENGINE_INTERFACE.newest()),
@@ -2269,131 +2137,5 @@ mod tests {
         ));
         let result = host_thread.join().expect("join process");
         assert!(result.is_ok(), "expected clean session exit");
-    }
-
-    #[test]
-    fn same_epoch_distinct_engines_do_not_erase_each_others_model_signature() {
-        let rt = mock_runtime();
-        let rt_dyn: Arc<dyn DeviceRuntime> = Arc::clone(&rt) as Arc<dyn DeviceRuntime>;
-        let (daemon_sock, host_sock) = UnixStream::pair().expect("UnixStream::pair");
-        let mut daemon = Connection::new(daemon_sock).expect("daemon Connection");
-        let host_conn = Connection::new(host_sock).expect("host Connection");
-        let (ctx_tx, ctx_rx) = crossbeam_channel::unbounded::<SlotContext>();
-
-        let mut launch1 = test_launch(1, 10);
-        launch1.engine_config.kv_cache.prefix_caching = true;
-
-        let host_thread = std::thread::spawn(move || {
-            Process::run_with_runtime(
-                rt_dyn,
-                launch1,
-                Some(host_conn),
-                false,
-                move |payload, runtime, scope, done_tx| {
-                    let (launch, _, _) = payload.into_parts();
-                    let deployment = launch.deployment.clone();
-                    let engine = launch.engine;
-                    let epoch = launch.epoch;
-                    let (tx, rx) = crossbeam_channel::unbounded();
-                    let cancel = Arc::new(CancelSignal::new().expect("cancel signal"));
-                    let mut ctx = SlotContext::current();
-                    ctx.source_scope = Some(scope);
-                    ctx.runtime = Some(runtime);
-                    ctx.cancel = Some(Arc::clone(&cancel));
-                    let _ = ctx_tx.send(ctx);
-                    let thread = std::thread::spawn(move || {
-                        let _ = rx.recv();
-                        let _ = done_tx.send(EpochExit {
-                            deployment,
-                            engine,
-                            epoch,
-                            code: 0,
-                            reason: String::new(),
-                            sticky_fault: false,
-                            wedged_engine: None,
-                        });
-                    });
-                    Ok(Epoch {
-                        inbox: tx,
-                        cancel,
-                        thread,
-                    })
-                },
-            )
-        });
-
-        let _hello: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("HostHello")
-            .expect("HostHello");
-
-        // Spawn a second engine (id=2) with the SAME `(deployment, epoch=10)` and a target epoch
-        // (id=3, epoch=11).
-        for (req_id, engine, epoch) in [(1, 2_u64, 10_u64), (2, 3_u64, 11_u64)] {
-            let mut launch = test_launch(engine, epoch);
-            launch.engine_config.kv_cache.prefix_caching = true;
-            daemon
-                .deliver(&ToHost {
-                    kind: Some(to_host::Kind::SpawnEpoch(SpawnEpoch {
-                        request_id: req_id,
-                        engine,
-                        inherited_count: 0,
-                        has_req_fd: false,
-                        has_proc_fd: false,
-                        launch: serde_json::to_vec(&launch).expect("json"),
-                    })),
-                })
-                .expect("send SpawnEpoch");
-            let ack: FromHost = daemon
-                .recv(Duration::from_secs(5))
-                .expect("ack")
-                .expect("ack");
-            assert!(matches!(
-                ack.kind,
-                Some(from_host::Kind::EpochSpawned(EpochSpawned { ref error, .. })) if error.is_empty()
-            ));
-        }
-
-        let ctx = ctx_rx.recv_timeout(Duration::from_secs(5)).expect("ctx");
-
-        // Stop engine 1 of epoch 10: engine 2 of epoch 10 is still active, so prefix compatibility
-        // between epoch 10 and epoch 11 MUST remain true until engine 2 also exits.
-        daemon
-            .deliver(&ToHost {
-                kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                    engine: 1,
-                    reason: "retire first engine".to_owned(),
-                })),
-            })
-            .expect("stop 1");
-        let _ex1: FromHost = daemon
-            .recv(Duration::from_secs(5))
-            .expect("ex1")
-            .expect("ex1");
-        {
-            let _entered = ctx.enter();
-            assert!(slots_prefix_compatible("test-deployment", 10, 11));
-        }
-
-        // Stopping engine 2 removes the last active key for epoch 10.
-        for engine in [2_u64, 3_u64] {
-            daemon
-                .deliver(&ToHost {
-                    kind: Some(to_host::Kind::StopEpoch(proto::process::StopEpoch {
-                        engine,
-                        reason: "retire".to_owned(),
-                    })),
-                })
-                .expect("stop");
-            let _ex: FromHost = daemon
-                .recv(Duration::from_secs(5))
-                .expect("ex")
-                .expect("ex");
-        }
-        {
-            let _entered = ctx.enter();
-            assert!(!slots_prefix_compatible("test-deployment", 10, 11));
-        }
-        host_thread.join().expect("join").expect("clean exit");
     }
 }

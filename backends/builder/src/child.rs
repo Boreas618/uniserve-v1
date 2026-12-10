@@ -54,8 +54,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 pub use service::{Cancel, Cancellation};
@@ -184,7 +183,6 @@ pub struct Child {
     files: Vec<PathBuf>,
     timeout: Duration,
     memory: u64,
-    cancel: Option<Arc<AtomicBool>>,
     cancel_signal: Option<CancelSignal>,
 }
 
@@ -206,16 +204,8 @@ impl Child {
             files: Vec::new(),
             timeout,
             memory,
-            cancel: None,
             cancel_signal: None,
         }
-    }
-
-    /// Cancels the child and kills its process tree when `flag` becomes `true`.
-    #[must_use]
-    pub fn cancel_on(mut self, flag: Arc<AtomicBool>) -> Self {
-        self.cancel = Some(flag);
-        self
     }
 
     /// Cancels the child and kills its process tree immediately when `cancel` signals, without
@@ -319,13 +309,9 @@ impl Child {
         };
 
         if self
-            .cancel
+            .cancel_signal
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
-            || self
-                .cancel_signal
-                .as_ref()
-                .is_some_and(|signal| signal.0.is_cancelled())
+            .is_some_and(|signal| signal.0.is_cancelled())
         {
             return Ok(Finished {
                 outcome: Outcome::Cancelled,
@@ -452,13 +438,9 @@ impl Child {
             if limited.is_none() {
                 let now = Instant::now();
                 if self
-                    .cancel
+                    .cancel_signal
                     .as_ref()
-                    .is_some_and(|flag| flag.load(Ordering::Acquire))
-                    || self
-                        .cancel_signal
-                        .as_ref()
-                        .is_some_and(|signal| signal.0.is_cancelled())
+                    .is_some_and(|signal| signal.0.is_cancelled())
                 {
                     limited = Some(Outcome::Cancelled);
                 } else if now >= deadline {
@@ -492,7 +474,7 @@ impl Child {
             // Compute exact event-driven `poll(2)` wait duration: infinite once cancelled/timed-out
             // and waiting solely on `reaper_pidfd`, otherwise the exact wall-clock deadline (plus
             // descriptor wakeups for `cancel_signal` and `exec_read`, zero polling when no RSS cap
-            // or legacy AtomicBool flag is active).
+            // is active).
             let mut watch = Vec::with_capacity(3);
             if let Some(pidfd) = &reaper_pidfd {
                 watch.push(pidfd.as_raw_fd());
@@ -515,7 +497,7 @@ impl Child {
                     });
                     until = until.min(next_mem);
                 }
-                if self.cancel.is_some() || reaper_pidfd.is_none() {
+                if reaper_pidfd.is_none() {
                     until = until.min(MEMORY_CHECK_INTERVAL);
                 }
                 Some(until)

@@ -1,10 +1,10 @@
 //! Generation-update, storage-growth/reclaim, and sanitizer state machines owned by
-//! [`MainProcess`](crate::process::control::MainProcess).
+//! [`EpochLoop`](crate::process::control::EpochLoop).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use proto::request::wire;
 
@@ -14,7 +14,6 @@ use crate::process::control::lifecycle::Update;
 use crate::process::control::reports;
 use crate::process::sanitizer;
 use crate::process::topology::ranks;
-use crate::process::topology::start::Engine;
 use crate::storage::client::StorageLaunch;
 
 /// Generation-update and host-program hot-swap state tracked on the control thread.
@@ -91,12 +90,10 @@ pub(in crate::process) struct EpochStorage {
     pub(in crate::process) launch: Option<StorageLaunch>,
     /// Deferred grow requested while the engine was starting, parked, or draining.
     pub(in crate::process) grow: bool,
-    /// Whether an incremental `GrowRoundJob` chain is currently running on `Lane::Serial`.
+    /// Whether an incremental grow-round chain is currently running on `Lane::Serial`.
     pub(in crate::process) grow_in_flight: bool,
-    /// Shared retrigger flag observed by the active `GrowRoundJob` chain.
+    /// Shared retrigger flag observed by the active grow-round chain.
     pub(in crate::process) grow_retrigger: Arc<AtomicBool>,
-    /// Last idle-gate value pushed to workers' background cold-capture threads.
-    pub(in crate::process) cold_capture_allowed: Option<bool>,
     /// Predecessor epoch whose retirement triggers `Message::Relist` on schedulers.
     pub(in crate::process) relist_predecessor: Arc<Mutex<Option<u64>>>,
     /// Timestamp when the last promotion opened admission, cleared once opening completes.
@@ -108,7 +105,7 @@ pub(in crate::process) struct EpochStorage {
     /// Background watcher consuming `Event::Reclaim` / `Event::LiftReclaim` / `Event::LocalCopy`.
     pub(in crate::process) reclaim_watch: Option<operations::reclaim::ReclaimWatch>,
     /// Active GPU reclaim coordination state.
-    pub(in crate::process) switch_host: Arc<Mutex<operations::reclaim::SwitchHostState>>,
+    pub(in crate::process) switch_host: Arc<Mutex<operations::reclaim::ReclaimState>>,
 }
 
 impl EpochStorage {
@@ -118,32 +115,18 @@ impl EpochStorage {
             grow: false,
             grow_in_flight: false,
             grow_retrigger: Arc::new(AtomicBool::new(false)),
-            cold_capture_allowed: None,
             relist_predecessor: Arc::new(Mutex::new(None)),
             promoted: None,
             readied: None,
             prepared_experts: BTreeMap::new(),
             reclaim_watch: None,
-            switch_host: Arc::new(Mutex::new(operations::reclaim::SwitchHostState::default())),
+            switch_host: Arc::new(Mutex::new(operations::reclaim::ReclaimState::default())),
         }
     }
 
     /// Stops the head reclaim watcher cleanly before closing the engine's Storage Server session.
     pub(in crate::process) fn stop_reclaim_watch(&mut self) {
         drop(self.reclaim_watch.take());
-    }
-
-    /// Clears in-flight GPU reclaim coordination during non-sticky shutdown.
-    pub(in crate::process) fn detach_switch_host_orderly(&self, engine: &Engine) {
-        if let Some(head) = engine.execution.head.as_ref() {
-            let _ = operations::reclaim::detach_switch_host(
-                &engine.inboxes(),
-                head,
-                &engine.execution.binding,
-                &self.switch_host,
-                true,
-            );
-        }
     }
 
     /// Records per-GPU bytes reported by `PrepareExperts` for upcoming KV tail shrinking.
@@ -180,13 +163,6 @@ impl SanitizerState {
     pub(in crate::process) fn apply_settings(&self, config: proto::config::SanitizerConfig) {
         if let Some(sanitizer) = &self.handle {
             sanitizer.set_settings(sanitizer::SanitizerSettings::from_config(config));
-        }
-    }
-
-    /// Feeds observed decode step latency from periodic scheduler stats into sanitizer pacing.
-    pub(in crate::process) fn record_serving_step(&self, duration: Duration) {
-        if let Some(sanitizer) = &self.handle {
-            sanitizer.record_serving_step(duration);
         }
     }
 }

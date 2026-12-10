@@ -156,7 +156,7 @@ fn decode_reply<R: DeserializeOwned>(reply: &[u8]) -> Result<R> {
 /// panic) unwinds straight to the host without running guest stack `Drop`s or post-call restore
 /// code — so neither holding a `RefCell` guard nor `Option::take`-removing the slot can survive a
 /// trap in a reused built-in instance. Non-reentrancy for the same `(origin, entry)` is enforced
-/// on the host stack (`StoreState::calls` in `backends/registry`), which always unwinds on traps.
+/// on the host call stack in `backends/registry`, which always unwinds on traps.
 #[cfg(target_arch = "wasm32")]
 mod table {
     use std::cell::{RefCell, UnsafeCell};
@@ -207,7 +207,7 @@ mod table {
         // SAFETY: `entry` was bounds-checked against `REGISTRATIONS`, each slot is heap-pinned in
         // its own `Pin<Box<UnsafeCell<Handler>>>` for the lifetime of the Wasm instance (so table
         // growth never moves it and traps never delete or poison it), the Wasm instance runs
-        // single-threaded, and the host's `StoreState::calls` stack rejects same-entry re-entrancy.
+        // single-threaded, and the host call stack rejects same-entry re-entrancy.
         let handler = unsafe { &mut *ptr };
         handler(method, input)
     }

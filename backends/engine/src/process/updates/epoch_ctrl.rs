@@ -9,16 +9,13 @@ use anyhow::Result;
 use crossbeam_channel::Receiver;
 use service::lock;
 
-use super::jobs::{
-    DrainStartJob, DrainWaitJob, ExpertsRoomJob, GrowRoundJob, OpenAdmissionJob, ReadyPromotionJob,
-    ReleaseShrunkJob, SanitizeSuccessionJob, SuspendGraphsJob, settle_retired_predecessor,
-};
+use super::jobs::{GrowState, dispatch_grow_round, settle_retired_predecessor};
 use super::verify::format_succession_refusal;
 use super::{epoch, operations};
 use crate::executor::messages::RankOperation;
-use crate::process::control::jobs::{Lane, SilentJob};
+use crate::process::control::jobs::{FnJob, Lane, SilentJob};
 use crate::process::control::lifecycle::{self, Lifecycle, Update};
-use crate::process::control::{Input, MainProcess, state_shared_memory};
+use crate::process::control::{EpochLoop, Input, state_shared_memory};
 use crate::process::sanitizer;
 use crate::process::topology::ranks;
 use crate::process::topology::start::Engine;
@@ -33,7 +30,7 @@ pub(super) struct SuccessionRefusal {
     pub(super) sticky_fault: bool,
 }
 
-impl MainProcess {
+impl EpochLoop {
     /// Handles an unsolicited Storage Server `Event::Reclaim { gpu, bytes }` on a detached
     /// reclaim worker without blocking the control thread or `Lane::Serial`.
     fn on_reclaim(&mut self, gpu: [u8; 16], bytes: u64) {
@@ -217,7 +214,6 @@ impl MainProcess {
             .handlers
             .set_probing(engine.observability.probing.clone());
         self.engine = Some(engine);
-        self.sync_cold_capture_idle();
         // The start formed every communicator of the epoch, those the packages open included.
         state_shared_memory();
         // An engine that failed while it started is left as it is when the control thread ends.
@@ -250,11 +246,11 @@ impl MainProcess {
         let predecessor = ranks::beside(&self.launch);
         let compile_timeout = self.launch.engine_config.builder.timeout;
         if let (Some(predecessor), Some(sanitizer)) = (predecessor, self.sanitizer.handle.clone()) {
-            return self.dispatch(SanitizeSuccessionJob {
-                sanitizer,
-                predecessor,
-                compile_timeout,
-            });
+            return self.dispatch(FnJob::new(
+                Lane::Serial,
+                move || sanitizer.succeed(predecessor, compile_timeout).map(Some),
+                |sanitized, proc: &mut EpochLoop| proc.sanitized(sanitized),
+            ));
         }
         if let Some(predecessor) = predecessor
             && self
@@ -408,9 +404,21 @@ impl MainProcess {
         if self.launch.standby_storage == proto::request::StandbyStorage::Suspended
             && let Some(engine) = self.engine.as_ref()
         {
-            return self.dispatch(SuspendGraphsJob {
-                binding: Arc::clone(&engine.execution.binding),
-            });
+            let binding = Arc::clone(&engine.execution.binding);
+            return self.dispatch(FnJob::new(
+                Lane::Serial,
+                move || binding.suspend_graphs(),
+                |suspended, proc: &mut EpochLoop| match suspended {
+                    Ok(()) => proc.park(),
+                    Err(error) => {
+                        let reason = format!("suspending the graph storage: {error}");
+                        proc.fail(
+                            reason.clone(),
+                            lifecycle::fault(proto::process::FaultKind::Start, reason, None),
+                        );
+                    }
+                },
+            ));
         }
         // An epoch update's target is readied before it parks: everything its promotion would
         // do that does not wait for its predecessor's drain, so the promotion only resizes its
@@ -420,15 +428,14 @@ impl MainProcess {
             && let Some(engine) = self.engine.as_ref()
             && let Some(head) = engine.execution.head.clone()
         {
-            return self.dispatch(ReadyPromotionJob {
-                schedulers: engine.inboxes(),
-                head,
-                binding: Arc::clone(&engine.execution.binding),
-                epoch: self.launch.epoch,
-                shares_regions: engine.transition.shares_regions,
-                switch_host: Arc::clone(&self.storage.switch_host),
-                config: self.launch.engine_config.clone(),
-            });
+            let schedulers = engine.inboxes();
+            let binding = Arc::clone(&engine.execution.binding);
+            let epoch = self.launch.epoch;
+            return self.dispatch(FnJob::new(
+                Lane::Serial,
+                move || epoch::ready_promotion(&schedulers, &head, &binding, epoch),
+                |readied, proc: &mut EpochLoop| proc.readied(readied),
+            ));
         }
         self.park();
     }
@@ -460,7 +467,6 @@ impl MainProcess {
     /// The start ends parked. A grow kept during the start waits for the promotion.
     pub(super) fn park(&mut self) {
         self.lifecycle = lifecycle::started(true);
-        self.sync_cold_capture_idle();
         self.announce(true);
         let shares = self
             .engine
@@ -494,13 +500,28 @@ impl MainProcess {
         let readied = self.storage.readied.take().is_some();
         let promoted = Instant::now();
         self.storage.promoted = Some(promoted);
-        self.dispatch(OpenAdmissionJob {
-            schedulers,
-            head,
-            binding,
-            readied,
-            promoted,
-        });
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || {
+                // The operations thread takes the opening after the jobs queued before it.
+                let queued_ms = promoted.elapsed().as_secs_f64() * 1e3;
+                let opened = epoch::promote(&schedulers, head.as_ref(), &binding, readied);
+                if let Ok(opening) = &opened {
+                    tracing::info!(
+                        queued_ms,
+                        readied,
+                        restore_ms = opening.restore_ms,
+                        reserve_ms = opening.reserve_ms,
+                        resize_ms = opening.resize_ms,
+                        growth_ms = opening.growth_ms,
+                        resized_ms = opening.resized_ms,
+                        "the promotion's opening, part by part"
+                    );
+                }
+                opened
+            },
+            |opened, proc: &mut EpochLoop| proc.opened(opened),
+        ));
     }
 
     pub(super) fn opened(&mut self, opened: Result<epoch::Opening>) {
@@ -526,7 +547,6 @@ impl MainProcess {
         // connected more of NCCL's transports since the start ended.
         state_shared_memory();
         self.lifecycle = Lifecycle::Serving;
-        self.sync_cold_capture_idle();
         self.announce(true);
         // The admission pause: from the promotion to the moment every scheduler was sent
         // `Resume`, after which each admits at its next step; the opening alone, as every start
@@ -551,67 +571,16 @@ impl MainProcess {
         // on the daemon's side, which the next update's line counts.
         self.state_ledger(format!("the start of engine {}", self.launch.engine));
         self.release();
-        // Probe for any incremental switch-host growth after admission is open (outside the
-        // admission-pause critical section). Already-adopted regions that did not grow skip both
-        // `attach_host` and `Relist`.
-        if self
-            .engine
-            .as_ref()
-            .and_then(|engine| engine.transition.shares_regions)
-            == Some(true)
-            && let Ok((schedulers, head, binding)) = self.segment_parts()
-        {
-            let switch_host = Arc::clone(&self.storage.switch_host);
-            let config = self.launch.engine_config.clone();
-            self.dispatch(SilentJob::serial(move || {
-                if let Err(error) = operations::reclaim::adopt_existing_switch_host(
-                    &schedulers,
-                    &head,
-                    &binding,
-                    &switch_host,
-                    &config,
-                ) {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "adopting predecessor temporary switch host regions after promotion failed"
-                    );
-                }
-            }));
-        }
         self.grow_kept();
         // When the predecessor lived on another host or already exited before promotion (so no
         // local Storage Server `Grow` notification will fire for its retirement), settle exact
-        // solo process storage and start deferred background cold bucket captures right away.
+        // solo process storage right away.
         if lock(&self.storage.relist_predecessor).is_some()
-            && let Ok((schedulers, head, binding)) = self.segment_parts()
+            && let Ok((schedulers, _head, binding)) = self.segment_parts()
         {
             let relist = Arc::clone(&self.storage.relist_predecessor);
-            let switch_host = Arc::clone(&self.storage.switch_host);
             self.dispatch(SilentJob::serial(move || {
-                if settle_retired_predecessor(&schedulers, &binding, &relist)
-                    && lock(&switch_host).ready_to_detach()
-                {
-                    if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "growing KV cache after predecessor retirement failed"
-                        );
-                    }
-                    if lock(&switch_host).ready_to_detach()
-                        && let Err(error) = operations::reclaim::detach_switch_host(
-                            &schedulers,
-                            &head,
-                            &binding,
-                            &switch_host,
-                            false,
-                        )
-                    {
-                        tracing::warn!(
-                            error = %format!("{error:#}"),
-                            "detaching adopted switch host regions after predecessor exit failed"
-                        );
-                    }
-                }
+                let _ = settle_retired_predecessor(&schedulers, &binding, &relist);
             }));
         }
 
@@ -736,7 +705,6 @@ impl MainProcess {
             Ok(false) => return,
             Err(report) => return self.report(report),
         }
-        self.sync_cold_capture_idle();
         if let Some(generation) = lifecycle::discarded_by_drain(&mut self.generations.update) {
             self.discard(generation);
             let reason =
@@ -775,15 +743,45 @@ impl MainProcess {
         let head = engine.execution.head.clone();
         let binding = Arc::clone(&engine.execution.binding);
         let (epoch, shrink) = (drain.epoch, drain.shrink);
-        self.dispatch(DrainStartJob {
-            epoch,
-            schedulers,
-            head,
-            binding,
-            deadline,
-            shrink,
-            lend,
-        });
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || {
+                let replies = epoch::drain(&schedulers, deadline, shrink, lend);
+                let parked_freed = if shrink && let Some(head) = head.as_ref() {
+                    match epoch::release_parked_dual_segments(head, &binding) {
+                        Ok(freed) => freed,
+                        Err(error) => {
+                            tracing::warn!(
+                                error = %format!("{error:#}"),
+                                "releasing parked dual-arena segments at drain start failed"
+                            );
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                (replies, parked_freed)
+            },
+            move |(replies, parked_freed), proc: &mut EpochLoop| {
+                for (devices, bytes) in parked_freed {
+                    let launch = &proc.launch;
+                    let hosts =
+                        epoch::by_host(&launch.engine_config.parallel, &launch.host, devices);
+                    for (host, devices) in hosts {
+                        let shrunk = proto::process::Shrunk {
+                            devices,
+                            bytes,
+                            host,
+                        };
+                        proc.report(lifecycle::report(proto::process::report::Kind::Shrunk(
+                            shrunk,
+                        )));
+                    }
+                }
+                proc.draining(epoch, replies);
+            },
+        ));
     }
 
     /// Every scheduler was told to drain, and `replies` arrive once each drained.
@@ -798,7 +796,23 @@ impl MainProcess {
                 );
             }
         };
-        self.dispatch(DrainWaitJob { epoch, replies });
+        self.dispatch(FnJob::new(
+            Lane::Detached("work"),
+            move || {
+                // A scheduler that stopped drops its reply; its `Failed` output says why.
+                for reply in replies {
+                    let _ = reply.recv();
+                }
+            },
+            move |(), proc: &mut EpochLoop| {
+                proc.outputs_sent();
+                proc.dispatch(FnJob::new(
+                    Lane::Serial,
+                    || (),
+                    move |(), proc: &mut EpochLoop| proc.drained(epoch),
+                ));
+            },
+        ));
     }
 
     pub(super) fn drained(&mut self, epoch: u64) {
@@ -806,7 +820,6 @@ impl MainProcess {
             return;
         }
         let serves_again = lifecycle::drained(&mut self.lifecycle, &mut self.storage.grow);
-        self.sync_cold_capture_idle();
         self.metrics();
         self.report(lifecycle::drained_report(epoch));
         self.announce(false);
@@ -829,13 +842,36 @@ impl MainProcess {
         };
         let schedulers = engine.inboxes();
         let binding = Arc::clone(&engine.execution.binding);
-        self.dispatch(ReleaseShrunkJob {
-            schedulers,
-            head,
-            binding,
-            region,
-            units,
-        });
+        self.dispatch(FnJob::new(
+            Lane::Serial,
+            move || epoch::release(&schedulers, &head, &binding, region, units),
+            move |released, proc: &mut EpochLoop| match released {
+                // One report per host whose quotas the release freed memory in: the daemon has the
+                // target engines with ranks there grow into it.
+                Ok((devices, bytes)) => {
+                    let launch = &proc.launch;
+                    let hosts =
+                        epoch::by_host(&launch.engine_config.parallel, &launch.host, devices);
+                    for (host, devices) in hosts {
+                        let shrunk = proto::process::Shrunk {
+                            devices,
+                            bytes,
+                            host,
+                        };
+                        proc.report(lifecycle::report(proto::process::report::Kind::Shrunk(
+                            shrunk,
+                        )));
+                    }
+                }
+                Err(error) => {
+                    let reason = format!("releasing region {region} past unit {units}: {error:#}");
+                    proc.fail(
+                        reason.clone(),
+                        lifecycle::fault(proto::process::FaultKind::Release, reason, None),
+                    );
+                }
+            },
+        ));
     }
 
     /// `Grow`, or a promotion with `grow`: the ranks create the segments their quotas now hold,
@@ -853,10 +889,9 @@ impl MainProcess {
             return;
         }
         // `Command::Grow` arrives when a failed target epoch rolls back or a predecessor retires
-        // and the serving epoch reclaims full GPU headroom. Cancel any active/queued SwitchReclaim
-        // immediately on the control thread and lift scheduler bounds so an in-flight `reclaim_gpu`
-        // aborts before attaching temporary host storage, offloading, or blocking Pass 2 — and so
-        // `GrowRoundJob` sees `active_gpus` empty and detaches any temporary switch host regions.
+        // and the serving epoch reclaims full GPU headroom. Cancel any active/queued reclaim
+        // immediately on the control thread and lift scheduler bounds so an in-flight reclaim
+        // aborts before blocking Pass 2.
         if lock(&self.storage.switch_host).clear_all_pending()
             && let Some(engine) = self.engine.as_ref()
         {
@@ -886,18 +921,21 @@ impl MainProcess {
             .engine
             .as_ref()
             .map(|engine| Arc::clone(&engine.transition.transfers));
-        self.dispatch(GrowRoundJob {
-            schedulers,
-            head,
-            binding,
-            relist,
-            switch_host,
-            grow_retrigger,
-            transfers,
-            round: 1,
-            first_round: true,
-            blocked_grants: std::collections::BTreeSet::new(),
-        });
+        dispatch_grow_round(
+            self,
+            GrowState {
+                schedulers,
+                head,
+                binding,
+                relist,
+                switch_host,
+                grow_retrigger,
+                transfers,
+                round: 1,
+                first_round: true,
+                blocked_grants: std::collections::BTreeSet::new(),
+            },
+        );
     }
 
     /// Applies the grow kept while the engine could not grow, once it serves.
@@ -915,15 +953,23 @@ impl MainProcess {
             && let Ok((schedulers, head, binding)) = self.segment_parts()
         {
             let wait = self.launch.engine_config.worker.join_timeout;
-            self.dispatch(ExpertsRoomJob {
-                front,
-                id,
-                schedulers,
-                head,
-                binding,
-                devices,
-                wait,
-            });
+            self.dispatch(FnJob::new(
+                Lane::Serial,
+                move || {
+                    operations::shrink_for_limits(
+                        &schedulers,
+                        &head,
+                        &binding,
+                        &devices,
+                        false,
+                        wait,
+                    )
+                },
+                move |result, proc: &mut EpochLoop| match result {
+                    Ok(()) => proc.on_ranks(front, id, Ok(RankOperation::StartExperts)),
+                    Err(error) => proc.operated(front, id, Err(error)),
+                },
+            ));
         } else {
             self.on_ranks(front, id, Ok(RankOperation::StartExperts));
         }

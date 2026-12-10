@@ -192,7 +192,7 @@ pub(super) struct Verification {
 }
 
 /// Formats a cross-epoch sanitizer refusal identically for both overlapped (`start::start`) and
-/// post-start (`MainProcess::succeeded`) epoch update verification paths.
+/// post-start (`EpochLoop::succeeded`) epoch update verification paths.
 pub(crate) fn format_succession_refusal(
     predecessor: u64,
     metrics: &sanitizer::GateMetrics,

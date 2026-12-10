@@ -201,7 +201,7 @@ pub(crate) fn profile(
         crate::runner::Forward::graphs(instance).set_defer_profile_symmetric(true);
     }
 
-    let slot_ctx = crate::process::control::host::SlotContext::current();
+    let slot_ctx = crate::process::control::host::EpochContext::current();
     let found = std::thread::scope(
         |scope| -> Result<Vec<(Profiles, Vec<ops::collective::DeferredSymmetric>)>> {
             let mut threads = Vec::with_capacity(beside.len());

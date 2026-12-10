@@ -53,7 +53,7 @@ impl SegmentReach {
 /// (`Immutable` or `Mutable`) used by switch reclaim, shrink, and sleep so callers always bound
 /// mapped coordinates and return peer-borrowed handles before detaching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct DualReclaimInfo {
+pub(crate) struct DualLayout {
     /// Buffer-pool region number of the opposite dual-arena subregion (`kv_rw` for `kv_ro` and
     /// vice versa).
     pub peer_region: u8,
@@ -79,7 +79,7 @@ pub(crate) struct DualReclaimInfo {
     pub seg_units: u32,
 }
 
-impl DualReclaimInfo {
+impl DualLayout {
     /// Returns the smallest `keep_owned` count at or above `from` that `DualPool::detach` can
     /// accept without shrinking mapped slots below `bounded_mapped` or dropping `peer_borrowed`
     /// handles (`NoUnboundedDetach` + `MutablePeerPreserved`).

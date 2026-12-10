@@ -128,14 +128,7 @@ pub(super) fn start_peer(
 
     let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
     served(&mut capacities, (&ranks, &workers), &open)?;
-    let binding = weight_binding(
-        launch,
-        model_runner,
-        &ranks,
-        &workers,
-        Vec::new(),
-        host_parts,
-    )?;
+    let binding = weight_binding(launch, model_runner, &ranks, &workers, Vec::new())?;
     // The first rank this peer holds orders its member among the sandbox's others.
     let first_rank = ranks
         .iter()
@@ -321,7 +314,6 @@ pub(super) fn weight_binding(
     ranks: &[LoadedRank],
     workers: &[Arc<Worker>],
     remotes: Vec<(Vec<GroupId>, Arc<Remote>)>,
-    host_parts: Arc<crate::storage::pool::host_pages::HostParts>,
 ) -> Result<Arc<WeightBinding>> {
     let mut served = Vec::with_capacity(ranks.len());
     for (rank, worker) in ranks.iter().zip(workers) {
@@ -331,9 +323,7 @@ pub(super) fn weight_binding(
     }
 
     let target = LoadTarget::of(&launch.engine_config, model_runner.experts());
-    Ok(Arc::new(
-        WeightBinding::new(served, target, remotes).with_host_parts(host_parts),
-    ))
+    Ok(Arc::new(WeightBinding::new(served, target, remotes)))
 }
 
 /// Installs the probe points of the devices `model_runner` serves, after setting the NVTX

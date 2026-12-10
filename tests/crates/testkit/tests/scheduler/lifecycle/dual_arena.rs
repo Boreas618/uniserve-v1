@@ -392,7 +392,7 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
     }
     harness.apply(Message::LiftBound(Some(region)));
     harness.run(10);
-    assert!(harness.detach_switch_host("switch-host-1"));
+    assert!(harness.detach_host_region("switch-host-1"));
     harness.resize("kv-0", 64);
 
     // Post-detach arrival matching the exact formerly-offloaded prompt must finish cleanly without
@@ -446,7 +446,7 @@ fn detach_host_clears_tier_state_without_vanished_livelock_and_allows_second_swi
         "switch 2 must store recomputed tail blocks into fresh host region: \
          demoted2={demoted2:?} stores={switch2_stores}"
     );
-    assert!(harness.detach_switch_host("switch-host-2"));
+    assert!(harness.detach_host_region("switch-host-2"));
 }
 
 /// When `free_pool == 0` and `ro` is full of unheld cached blocks (including while prior LRU

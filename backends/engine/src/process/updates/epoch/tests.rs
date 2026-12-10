@@ -892,7 +892,7 @@ fn grant_held_stops_at_held_unit_without_creating_segment_table_holes() {
 }
 
 /// Regression test for Defect A (`#812` `TP8->TP4` and `dev-r0` `TP2->TP4` Drain crash):
-/// `DualReclaimInfo::safe_keep_owned` clamps `keep_owned` to the exact conservation floor that
+/// `DualLayout::safe_keep_owned` clamps `keep_owned` to the exact conservation floor that
 /// keeps `DualPool::detach(Mutable, keep_owned, bounded_mapped)` above `bounded_mapped` across
 /// `peer_borrowed > 0`, `parked_owned > 0`, and `borrowed_tail > 0`, preventing
 /// `DualPoolRule::UnboundedMappedSlot` refusals while releasing every unborrowed parked and tail
@@ -904,9 +904,9 @@ fn dual_reclaim_info_safe_keep_owned_prevents_unbounded_mapped_slot_across_peer_
     };
     use hlse_core::machine::Machine;
 
-    use crate::storage::pool::info::DualReclaimInfo;
+    use crate::storage::pool::info::DualLayout;
 
-    let info_of = |pool: &DualPool, sub: Subregion| -> DualReclaimInfo {
+    let info_of = |pool: &DualPool, sub: Subregion| -> DualLayout {
         let peer = match sub {
             Subregion::Immutable => Subregion::Mutable,
             Subregion::Mutable => Subregion::Immutable,
@@ -915,7 +915,7 @@ fn dual_reclaim_info_safe_keep_owned_prevents_unbounded_mapped_slot_across_peer_
             Subregion::Immutable => (pool.ro_held() as u32, pool.rw_held() as u32),
             Subregion::Mutable => (pool.rw_held() as u32, pool.ro_held() as u32),
         };
-        DualReclaimInfo {
+        DualLayout {
             peer_region: 1,
             mapped,
             peer_mapped,
@@ -1044,7 +1044,7 @@ fn dual_reclaim_info_safe_keep_owned_prevents_unbounded_mapped_slot_across_peer_
 
     // Case 3: `borrowed_tail > mapped - bounded_mapped` with `parked_owned > 0` releases ONLY
     // `parked_owned` from `free_slots` without shrinking mapped slots below `bounded_mapped`.
-    let synthetic = DualReclaimInfo {
+    let synthetic = DualLayout {
         peer_region: 1,
         mapped: 10,
         peer_mapped: 2,
@@ -1080,7 +1080,7 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
     use crate::executor::tests::GROUP;
     use crate::process::topology::binding::{Target, WeightBinding};
     use crate::storage::client::StorageClient;
-    use crate::storage::pool::info::DualReclaimInfo;
+    use crate::storage::pool::info::DualLayout;
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
     let server = StorageServer::start();
@@ -1187,7 +1187,7 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
                     let reply = {
                         let mut p = peer_pool_bg.lock().unwrap();
                         match &operation {
-                            DataOperation::DualReclaimInfo { region, .. } => {
+                            DataOperation::DualLayout { region, .. } => {
                                 let (sub, peer_sub, peer_region, mapped, peer_mapped) =
                                     if *region == ro_num {
                                         (
@@ -1206,7 +1206,7 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
                                             p.ro_held() as u32,
                                         )
                                     };
-                                OperatedReply::DualReclaim(Some(DualReclaimInfo {
+                                OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
@@ -1307,7 +1307,7 @@ fn release_parked_dual_segments_frees_unmapped_free_slots_without_touching_mappe
 ///    `!block_within_client_mapped` (`blocks.rs:620`) and preventing subsequent `Grant` calls from
 ///    failing with `"is free or in a region"`.
 /// 2. `expand_dual_arena(RwToRo)` must NOT migrate ungrantable `column = 3` `Mutable` handles into
-///    `kv_ro` while `ro_units + rw_units + free_units < max_dual` (`GrowRoundJob` still creating
+///    `kv_ro` while `ro_units + rw_units + free_units < max_dual` (grow rounds still creating
 ///    real `column = 0` `Immutable` segments), instead cancelling locally with `donor_pinned: true`.
 #[test]
 fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_growing() {
@@ -1324,7 +1324,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
     use crate::executor::tests::GROUP;
     use crate::process::topology::binding::{Target, WeightBinding};
     use crate::storage::client::StorageClient;
-    use crate::storage::pool::info::DualReclaimInfo;
+    use crate::storage::pool::info::DualLayout;
     use testkit::serving::{DEPLOYMENT, StorageServer};
 
     let server = StorageServer::start();
@@ -1397,7 +1397,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
                                 p.free_slots().len() as u32 * SEGMENT_UNITS,
                                 SEGMENT_UNITS,
                             ))),
-                            DataOperation::DualReclaimInfo { region, .. } => {
+                            DataOperation::DualLayout { region, .. } => {
                                 let (sub, peer_sub, peer_region, mapped, peer_mapped) =
                                     if *region == ro_num {
                                         (
@@ -1416,7 +1416,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
                                             p.ro_held() as u32,
                                         )
                                     };
-                                OperatedReply::DualReclaim(Some(DualReclaimInfo {
+                                OperatedReply::DualLayout(Some(DualLayout {
                                     peer_region,
                                     mapped,
                                     peer_mapped,
@@ -1491,7 +1491,7 @@ fn ask_resizes_caps_kv_ro_to_granted_segments_and_rw_to_ro_defers_while_pool_gro
     assert_eq!(
         cancelled,
         Some((ro_num, true)),
-        "RwToRo while GrowRoundJob still has headroom must defer without borrowing Mutable segments"
+        "RwToRo while grow rounds still have headroom must defer without borrowing Mutable segments"
     );
 
     drop(binding);

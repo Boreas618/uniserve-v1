@@ -9,7 +9,7 @@ fn credit_freed_skips_residual_reclaim_arrived_during_release_and_reports_cleare
     let gpu_a = [1u8; 16];
     let gpu_b = [2u8; 16];
     let gpu_c = [3u8; 16];
-    let mut state = SwitchHostState::default();
+    let mut state = ReclaimState::default();
 
     // Both GPU A and GPU C have pre-release queued demands; GPU B has none yet.
     assert!(state.enqueue_reclaim(gpu_a, 2_300_000_000));
@@ -34,7 +34,7 @@ fn credit_freed_skips_residual_reclaim_arrived_during_release_and_reports_cleare
 #[test]
 fn enqueue_reclaim_supersedes_stale_larger_demand_with_latest_residual_shortfall() {
     let gpu_b = [2u8; 16];
-    let mut state = SwitchHostState::default();
+    let mut state = ReclaimState::default();
 
     assert!(state.enqueue_reclaim(gpu_b, 2_300_000_000));
     let pre_gens = state.snapshot_gens(&[gpu_b]);
@@ -349,7 +349,7 @@ fn local_copy_pipeline_overlaps_submissions_without_blocking_on_prior_completion
 fn clear_all_pending_aborts_in_flight_reclaim_and_cancels_queued() {
     let gpu_a = [0x11_u8; 16];
     let gpu_b = [0x22_u8; 16];
-    let switch_host = Mutex::new(SwitchHostState::default());
+    let switch_host = Mutex::new(ReclaimState::default());
 
     assert!(lock(&switch_host).enqueue_reclaim(gpu_a, 4 << 30));
     assert!(lock(&switch_host).enqueue_reclaim(gpu_b, 8 << 30));
@@ -386,11 +386,11 @@ fn ask_bound_unblocks_and_sends_lift_bound_when_cancelled_mid_wait() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::SwitchHostState;
+    use super::ReclaimState;
     use crate::scheduler::{Bounded, Message};
 
     let gpu = [0x33_u8; 16];
-    let switch_host = Arc::new(Mutex::new(SwitchHostState::default()));
+    let switch_host = Arc::new(Mutex::new(ReclaimState::default()));
     let start_lift_epoch = lock(&switch_host).enter_direct_reclaim(gpu);
     let (tx, rx) = crossbeam_channel::unbounded();
 
@@ -436,7 +436,7 @@ fn shared_region_group_coalesces_tp_gpus_and_isolates_disjoint_lifts() {
     let gpu_2 = [0x03_u8; 16];
     let gpu_3 = [0x04_u8; 16];
     let gpu_disjoint = [0x05_u8; 16];
-    let mut state = SwitchHostState::default();
+    let mut state = ReclaimState::default();
 
     // All four TP GPUs receive `Event::Reclaim`, plus one disjoint GPU on region 2.
     assert!(state.enqueue_reclaim(gpu_0, 2 << 30));
@@ -702,9 +702,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
                                 }
                                 OperatedReply::Devices(Vec::new())
                             }
-                            DataOperation::DualReclaimInfo { .. } => {
-                                OperatedReply::DualReclaim(None)
-                            }
+                            DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
                             DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
                                 crate::storage::client::ReclaimGpuInfo::default(),
                             ),
@@ -795,7 +793,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
             }
         });
 
-        let switch_host = Mutex::new(SwitchHostState::default());
+        let switch_host = Mutex::new(ReclaimState::default());
         let started = Instant::now();
         reclaim_gpu_with_deadline(
             std::slice::from_ref(&tx),
@@ -915,7 +913,7 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
 }
 
 /// Regression: if one Stage-2 candidate's scheduler disconnects mid-`Select` (`None =>` error),
-/// RAII guards MUST unregister the `SwitchHostState::cancel_waiters` entry AND send
+/// RAII guards MUST unregister the `ReclaimState::cancel_waiters` entry AND send
 /// `Message::LiftBound` to every remaining bound sibling candidate so no scheduler is left pinned
 /// and no cancel waiter leaks.
 #[test]
@@ -1052,7 +1050,7 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
                                 .collect();
                             OperatedReply::Tables(vec![Some(CacheTable { segments, held: 2 })])
                         }
-                        DataOperation::DualReclaimInfo { .. } => OperatedReply::DualReclaim(None),
+                        DataOperation::DualLayout { .. } => OperatedReply::DualLayout(None),
                         DataOperation::ReclaimGpuInfo { .. } => OperatedReply::ReclaimGpuInfo(
                             crate::storage::client::ReclaimGpuInfo::default(),
                         ),
@@ -1150,7 +1148,7 @@ fn stage2_select_error_lifts_remaining_bound_siblings_and_unregisters_cancel_wai
         }
     });
 
-    let switch_host = Mutex::new(SwitchHostState::default());
+    let switch_host = Mutex::new(ReclaimState::default());
     let result = reclaim_gpu_with_deadline(
         &[tx0.clone(), tx1.clone()],
         &head,

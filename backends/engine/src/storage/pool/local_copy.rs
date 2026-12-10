@@ -1,5 +1,5 @@
 //! In-process device buffer address registry for zero-IPC same-context P2P copies between
-//! co-resident `EpochSlot`s inside one `hlse engine` host process.
+//! co-resident co-resident epochs inside one `hlse engine` host process.
 //!
 //! Each rank registers its mapped weight tensors and KV arena segments by `(Key, gpu_uuid)` with
 //! an `Arc` keepalive token. When a sibling epoch in the same OS process derives weights
@@ -258,7 +258,7 @@ struct RegisteredEntry {
 }
 
 /// Process-wide registry mapping `(Key, gpu_uuid)` to live in-process device buffers across all
-/// active `EpochSlot`s.
+/// active co-resident epochs.
 ///
 /// Multiple epochs mapping the same read-only weight or shared `kv_ro` segment each register under
 /// their own monotonic token so retiring an earlier epoch unregisters only its token without

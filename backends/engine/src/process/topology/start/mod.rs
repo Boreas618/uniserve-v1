@@ -136,7 +136,7 @@ impl EarlySanitizer {
         sanitizer.weights_published();
         sanitizer.begin_early()?;
         let worker = Arc::clone(&sanitizer);
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         let handle = std::thread::Builder::new()
             .name("sanitizer-early-succeed".to_owned())
             .spawn(move || {
@@ -406,7 +406,7 @@ impl Engine {
                     );
                 }
             }
-            let slot_ctx = crate::process::control::host::SlotContext::current();
+            let slot_ctx = crate::process::control::host::EpochContext::current();
             let thread = std::thread::Builder::new()
                 .name(format!("scheduler-{index}"))
                 .spawn(move || {
@@ -418,7 +418,6 @@ impl Engine {
                 inbox,
                 outputs,
                 thread,
-                idle: true,
             });
         }
 
@@ -567,10 +566,10 @@ pub(crate) fn start(
     liveness: Arc<Liveness>,
     (store, egress): (Arc<crate::stats::Store>, Arc<dyn registry::Egress>),
 ) -> Result<Engine> {
-    // Standalone tests calling `start` outside `EngineHost` enter an isolated `SourceScope` here
+    // Standalone tests calling `start` outside `hlse engine` host enter an isolated `SourceScope` here
     // so `modules::kernels::{serve, start}` never touch a process-global fallback.
     let _standalone_scope = ops::current_scope().is_none().then(|| {
-        let mut ctx = crate::process::control::host::SlotContext::current();
+        let mut ctx = crate::process::control::host::EpochContext::current();
         ctx.source_scope = Some(ops::SourceScope::new());
         ctx.enter()
     });
@@ -590,7 +589,7 @@ pub(crate) fn start(
     let ctx_preload: Vec<_> = if meta {
         Vec::new()
     } else {
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         launch
             .devices
             .iter()
@@ -611,7 +610,7 @@ pub(crate) fn start(
     // The compile environment of the executable's sysroot is brought to its lock while the
     // packages' modules build: a sysroot the host has not served before (an image's first
     // epoch) runs `uv sync` and describes its toolchain, seconds the start would otherwise
-    // wait for after the builds. Co-resident subsequent epoch slots in the same `EngineHost`
+    // wait for after the builds. Co-resident subsequent epoch slots in the same `hlse engine` host
     // reuse the already-initialized `Compiler` directly with zero `uv sync`.
     let environment = (!meta && crate::modules::kernels::compiler().is_none())
         .then(crate::modules::kernels::Syncing::spawn)
@@ -871,14 +870,7 @@ pub(crate) fn start(
     // a relaunch's quota holds past the memory its lost predecessor left, here and on every
     // peer. A standby commits nothing until it is promoted. A peer kept its media groups' slots
     // before it responded.
-    let binding = weight_binding(
-        launch,
-        &model_runner,
-        &ranks,
-        &workers,
-        remotes.clone(),
-        host_parts,
-    )?;
+    let binding = weight_binding(launch, &model_runner, &ranks, &workers, remotes.clone())?;
     // Join any overlapped epoch-update sanitizer BEFORE `epoch::settle_warm` so:
     // 1. Orderly userspace teardown (`workers = 0`, `Item::Sanitizer = 0`) finishes before
     //    `settle_warm` instantiates graphs and grows KV segments (zero `MeasuredWindow` or

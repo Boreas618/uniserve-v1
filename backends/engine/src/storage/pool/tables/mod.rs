@@ -270,30 +270,6 @@ impl PageTable {
         self
     }
 
-    /// Registers dynamically attached temporary switch-time host regions and their per-rank copy
-    /// part bits so [`Self::map`] admits both device->host `Store` and host->device `Load` copies
-    /// over those regions.
-    pub(crate) fn attach_host_regions(
-        &mut self,
-        regions: &[(u8, u64)],
-        parts: &[(u8, Option<u32>)],
-    ) {
-        for &(region, part_bytes) in regions {
-            self.regions.insert(region, part_bytes);
-        }
-        for &(region, bit) in parts {
-            self.parts.insert(region, bit);
-        }
-    }
-
-    /// Removes detached temporary switch-time host regions from this rank's mapped region table.
-    pub(crate) fn detach_host_regions(&mut self, regions: &[u8]) {
-        for region in regions {
-            self.regions.remove(region);
-            self.parts.remove(region);
-        }
-    }
-
     /// The worker group whose rank this page table belongs to.
     pub(crate) fn group(&self) -> GroupId {
         self.group

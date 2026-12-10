@@ -230,7 +230,7 @@ impl WeightBinding {
             })
             .collect();
         let target = &target;
-        let slot_ctx = crate::process::control::host::SlotContext::current();
+        let slot_ctx = crate::process::control::host::EpochContext::current();
         let loads: Vec<Option<Result<(Model, LoadedCandidate)>>> = std::thread::scope(|scope| {
             let loading: Vec<_> = indices
                 .into_iter()

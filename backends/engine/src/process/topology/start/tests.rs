@@ -89,7 +89,7 @@ fn start_on_meta(server: &StorageServer, launch: &EngineArgs) -> Engine {
 
 /// Opens admission on `engine` as its process does when the engine is promoted: once its start
 /// ends unparked, and at each `Promote` that finds it parked, a rollback's included
-/// (`MainProcess::open_admission`). Every start settled its memory before it parked.
+/// (`EpochLoop::open_admission`). Every start settled its memory before it parked.
 fn open_admission(engine: &Engine) {
     promote(
         &engine.inboxes(),
