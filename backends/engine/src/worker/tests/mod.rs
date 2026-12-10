@@ -3636,16 +3636,19 @@ fn change_model_with_empty_order_gates_switch_and_ready_on_preplan_tiers() {
     // Capture thread has entered `run_preplans` on `cold_prefill` and is paused on our gate.
     assert_eq!(entered_rx.recv().unwrap(), cold_prefill);
 
-    // Both `worker.ready(2, None)` and `worker.switch(2)` must stay pending until the cold
-    // preplan tier finishes.
+    // `worker.ready(2, None)`, `worker.switch_buckets(2, ...)`, and `worker.switch(2)` must all
+    // stay pending until the cold preplan tier finishes.
     let ready = worker.ready(2, None);
     assert!(ready.status().is_none());
+    let switch_bucket = worker.switch_buckets(2, vec![(0, hot.clone())]).unwrap();
+    assert!(switch_bucket.status().is_none());
     let switch = worker.switch(2).unwrap();
     assert!(switch.status().is_none());
 
-    // Release the cold preplan tier: both settle cleanly and gen 2 begins serving.
+    // Release the cold preplan tier: all three settle cleanly and gen 2 begins serving.
     release_tx.send(Ok(())).unwrap();
     output_of(&ready);
+    output_of(&switch_bucket);
     output_of(&switch);
     assert_eq!(generations(&worker), [2]);
 }

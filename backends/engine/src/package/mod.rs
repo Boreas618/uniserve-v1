@@ -1399,17 +1399,24 @@ impl PackageModel {
         }
         // Isolate `Model::open` from any enclosing `examine` / `capture` context so reopening
         // over cached tensors never records `open`'s weight-loading operator calls into the
-        // caller's launch table or touches a capture stream.
+        // caller's launch table, touches a capture stream, panics when no `SourceScope` is
+        // entered, or resolves hot-updated open-time kernel sources against stale gen-0
+        // `SourceScope::sources()`.
         let open_ctx = ops::Context::meta(None);
-        open_ctx.set_kernels(Arc::new(crate::modules::kernels::generation(0)));
+        let open_kernels = ops::current_scope()
+            .map(|scope| crate::modules::kernels::generation_in(&scope, 0))
+            .unwrap_or_else(|| crate::modules::kernels::meta_generation(0));
+        open_ctx.set_kernels(Arc::new(open_kernels));
         let open_guard = open_ctx.enter();
         let entered = ops::packages::enter(packages);
+        let reopen_guard = host::enter_cached_reopen();
         let model = Runtime::with_lending(&host, &mut registry, |registry| {
             let checkpoint = lend_checkpoint(registry, &self.architecture)?;
             registry
                 .call::<_, u64>(MODEL, &self.architecture, OPEN, &(checkpoint, self.mesh))
                 .map_err(refused)
         });
+        drop(reopen_guard);
         drop(entered);
         drop(open_guard);
         registry.downgrade_owned(Objects::TENSOR_INTERFACE);

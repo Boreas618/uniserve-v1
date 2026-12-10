@@ -1525,9 +1525,7 @@ impl Thread {
                 .as_ref()
                 .filter(|s| s.number() != target_gen)
                 .cloned();
-            if let Err(error) =
-                capturer.enqueue_cold_capture(target_gen, kernels, serving, key, false)
-            {
+            if let Err(error) = capturer.enqueue_cold_capture(target_gen, kernels, serving, key) {
                 tracing::warn!(
                     device = ?self.device,
                     runner = index,
@@ -2251,6 +2249,10 @@ impl Thread {
     /// each on its runner, validating every runner before mutating any so a failure never leaves
     /// a partial cross-runner switch.
     fn switch_buckets(&mut self, number: u64, keys: &[Key]) -> Result<()> {
+        // Symmetric pre-plan guard with `Thread::switch`: partial bucket switches must never
+        // bypass unfinished or failed `Work::preplans` for `number`.
+        self.readiness.wait_preplans_ready(number)?;
+
         let mut per_runner: Vec<(usize, Vec<Bucket>)> = Vec::new();
         for (index, runner) in self.runners.iter().enumerate() {
             let buckets: Vec<Bucket> = keys
