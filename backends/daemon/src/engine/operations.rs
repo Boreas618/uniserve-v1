@@ -112,9 +112,18 @@ impl EngineClient {
                 trial,
                 now_ns,
                 events,
+                policy_states,
+                snapshot_only,
             } => {
-                self.tune_controllers_op(options, trial, now_ns, events)
-                    .await
+                self.tune_controllers_op(
+                    options,
+                    trial,
+                    now_ns,
+                    events,
+                    policy_states,
+                    snapshot_only,
+                )
+                .await
             }
         }
     }
@@ -419,7 +428,11 @@ impl EngineClient {
         trial: Option<Vec<u8>>,
         now_ns: u64,
         events: Vec<wire::ControllerEvent>,
+        policy_states: Vec<proto::config::PolicyState>,
+        snapshot_only: bool,
     ) -> Result<EngineReply, String> {
+        let policy_states: Vec<wire::PolicyState> =
+            policy_states.into_iter().map(Into::into).collect();
         match self
             .ask(move |id| {
                 wire::engine_command::Kind::TuneControllers(wire::TuneControllers {
@@ -428,6 +441,8 @@ impl EngineClient {
                     trial,
                     now_ns,
                     events,
+                    policy_states,
+                    snapshot_only,
                 })
             })
             .await?
@@ -440,6 +455,7 @@ impl EngineClient {
                         .map(|answer| (answer.controller, answer.proposed))
                         .collect(),
                     next_ns: decision.next_ns,
+                    policy_states: decision.policy_states.into_iter().map(Into::into).collect(),
                 })
             }
             other => Err(unexpected("tune_controllers", other)),

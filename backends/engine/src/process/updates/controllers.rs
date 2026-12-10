@@ -16,10 +16,11 @@ use hlse::objects::{Metrics, Scheduler};
 use hlse::observation::{EventRow, Instrument, StatRow};
 use hlse::options::Options;
 use hlse::time::Duration;
-use registry::{Access, Budget, Module, Objects, Registry};
+use proto::config::PolicyState;
+use registry::{Access, Budget, Module, Objects, PolicyKind, Registry};
 
 /// Interface name of deployment controllers.
-const INTERFACE: &str = "Controller";
+const INTERFACE: &str = PolicyKind::Controller.interface();
 
 /// Method indices of `#[interface] pub trait Controller` (`hlse::controller`).
 const PERIOD: u32 = 0;
@@ -328,6 +329,10 @@ pub(crate) struct Tuned {
     pub(crate) answers: Vec<Answer>,
     /// When the next controller is due; `None` when no controller is registered.
     pub(crate) next_ns: Option<u64>,
+    /// Updated [`hlse::Checkpointable`] soft state captured from registered controllers after this
+    /// call, returned to the leader daemon for persistence across epoch updates, faults, and
+    /// restarts.
+    pub(crate) policy_states: Vec<PolicyState>,
 }
 
 impl Tuned {
@@ -369,6 +374,11 @@ pub(crate) struct ControllerHost {
     /// When each controller called periodically is due next, by key, in nanoseconds of the
     /// base's clock; a controller not yet called is due at once.
     due: BTreeMap<String, u64>,
+    /// Last soft state restored into or saved from each controller key on this host instance,
+    /// avoiding redundant restores on consecutive calls to the same engine while automatically
+    /// restoring whenever the daemon's state advances (new engine, program swap, trap reload, or
+    /// failover from another replica).
+    last_saved: BTreeMap<String, Vec<u8>>,
 }
 
 impl ControllerHost {
@@ -402,26 +412,109 @@ impl ControllerHost {
             registry,
             shared,
             due: BTreeMap::new(),
+            last_saved: BTreeMap::new(),
         })
     }
 
+    /// Restores any `Controller` soft states from `states` whose bytes differ from what this host
+    /// instance last saved or restored (covering fresh engine starts, program swaps, post-trap
+    /// reinstantiation, and multi-replica failover).
+    pub(crate) fn restore_policies(&mut self, states: &[PolicyState]) {
+        for policy in states {
+            if PolicyKind::from_interface(&policy.interface) != Some(PolicyKind::Controller)
+                || policy.state.is_empty()
+            {
+                continue;
+            }
+            if self.last_saved.get(&policy.key).map(Vec::as_slice) == Some(policy.state.as_slice())
+            {
+                continue;
+            }
+            if !self.registry.resolves(INTERFACE, &policy.key) {
+                continue;
+            }
+            match self.registry.restore_policy(
+                PolicyKind::Controller,
+                &policy.key,
+                policy.state.clone(),
+            ) {
+                Ok(()) => {
+                    self.last_saved
+                        .insert(policy.key.clone(), policy.state.clone());
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        controller = policy.key,
+                        "restoring controller soft state failed: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Snapshots [`hlse::Checkpointable`] soft state from every registered controller through the
+    /// unified [`PolicyKind::Controller`] registry path.
+    pub(crate) fn save_policies(&mut self) -> Vec<PolicyState> {
+        let mut saved = Vec::new();
+        for key in self.registry.keys(INTERFACE) {
+            match self.registry.save_policy(PolicyKind::Controller, &key) {
+                Ok(bytes) => {
+                    if bytes.is_empty() && !self.last_saved.contains_key(&key) {
+                        continue;
+                    }
+                    if bytes.is_empty() {
+                        self.last_saved.remove(&key);
+                    } else {
+                        self.last_saved.insert(key.clone(), bytes.clone());
+                    }
+                    saved.push(PolicyState {
+                        interface: INTERFACE.to_owned(),
+                        key,
+                        state: bytes,
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        controller = key,
+                        "saving controller soft state failed: {error}"
+                    );
+                }
+            }
+        }
+        saved
+    }
+
     /// Calls `tune` of each controller `asked` names with `options`, lending `context`, and
-    /// returns every answer.
-    ///
-    /// Each controller is asked on its own: one whose call fails (its instance trapped, it ran
-    /// out of fuel) answers nothing, is logged, and leaves the others to answer. A deployment's
-    /// instance that trapped is loaded again before the next call, so its controllers start anew
-    /// at their next period.
+    /// returns every answer without restoring external policy states.
     pub(crate) fn tune(
         &mut self,
         options: &Options,
         context: ControllerContext,
         asked: Asked,
     ) -> Tuned {
+        self.tune_with_policies(options, context, asked, &[])
+    }
+
+    /// Restores any daemon-owned `Controller` soft states in `incoming_states`, calls `tune` of
+    /// each controller `asked` names with `options` and `context`, and captures updated
+    /// [`hlse::Checkpointable`] soft state for all registered controllers.
+    ///
+    /// Each controller is asked on its own: one whose call fails (its instance trapped, it ran
+    /// out of fuel) answers nothing, is logged, and leaves the others to answer. A deployment's
+    /// instance that trapped is loaded again before the next call and restores the daemon's last
+    /// saved state before running again.
+    pub(crate) fn tune_with_policies(
+        &mut self,
+        options: &Options,
+        context: ControllerContext,
+        asked: Asked,
+        incoming_states: &[PolicyState],
+    ) -> Tuned {
         self.shared.ctx.store(Arc::new(context));
         if let Some(ended) = self.registry.deployment_ended() {
             match self.registry.reinstantiate_deployment() {
                 Ok(()) => {
+                    self.last_saved.clear();
                     tracing::info!("the deployment's controllers are loaded again after: {ended}")
                 }
                 Err(error) => {
@@ -429,6 +522,8 @@ impl ControllerHost {
                 }
             }
         }
+
+        self.restore_policies(incoming_states);
 
         let mut answers = Vec::new();
         for key in self.registry.keys(INTERFACE) {
@@ -458,9 +553,12 @@ impl ControllerHost {
             }
         }
 
+        let policy_states = self.save_policies();
+
         Tuned {
             answers,
             next_ns: self.due.values().min().copied(),
+            policy_states,
         }
     }
 
@@ -840,5 +938,199 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id, 2);
         assert_eq!(events[0].kind, "serving");
+    }
+
+    /// The `tests/deployments/layout` deployment package compiled to wasm32.
+    fn layout_deployment() -> &'static Module {
+        static MODULE: OnceLock<Module> = OnceLock::new();
+        MODULE.get_or_init(|| {
+            let directory =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/deployments/layout");
+            crate::package::module(&proto::config::Package {
+                directory: directory.to_string_lossy().into_owned(),
+                digest: String::new(),
+                kernels: proto::config::Kernels::new(),
+            })
+            .expect("the layout test deployment builds")
+        })
+    }
+
+    /// Real wasm32 `tests/deployments/layout` controller explores unmeasured `(tp, dp)` layouts,
+    /// emits `hlse_layout_tokens_per_second` gauges into the engine's `stats::Store`, persists
+    /// soft state through `ControllerHost` across a fresh host instance (simulating an epoch
+    /// replacement), and reuses stored records without re-exploring on returning to a measured
+    /// range.
+    #[test]
+    fn layout_wasm_controller_persists_state_across_hosts_and_publishes_gauges() {
+        const RUNNING: &str = "hlse_scheduler_running_requests";
+        const TOKENS: &str = "generation_tokens_total";
+        const THROUGHPUT: &str = "hlse_layout_tokens_per_second";
+
+        let builtins = registry::tree_builtins().expect("built-in packages build");
+        let store1 = Arc::new(crate::stats::Store::new());
+        let mut host1 = ControllerHost::open_with(
+            builtins,
+            Some(layout_deployment()),
+            &store1,
+            Arc::new(registry::Unreachable),
+        )
+        .expect("open layout controller host 1");
+
+        let mut options = sample_options(&[]);
+        options.tensor_parallel_size = 2;
+        options.data_parallel_size = 1;
+
+        let make_ctx = |now_ns: u64, running: f64, tokens_rate: f64| {
+            let mut ctx = periodic(now_ns);
+            ctx.series.insert(
+                RUNNING.to_owned(),
+                SeriesReadings {
+                    p50: running,
+                    ..SeriesReadings::default()
+                },
+            );
+            ctx.series.insert(
+                TOKENS.to_owned(),
+                SeriesReadings {
+                    rate: tokens_rate,
+                    ..SeriesReadings::default()
+                },
+            );
+            ctx
+        };
+
+        // Call 1 (t = 5s): serving (2, 1) at high load (running = 8 >= 4, range 1); first window.
+        let t1 = host1.tune_with_policies(
+            &options,
+            make_ctx(5_000_000_000, 8.0, 100.0),
+            Asked::Due(5_000_000_000),
+            &[],
+        );
+        assert!(
+            t1.answers
+                .iter()
+                .any(|a| a.controller == "layout" && a.proposed.is_none()),
+            "{t1:?}"
+        );
+        assert!(
+            t1.policy_states
+                .iter()
+                .any(|p| p.interface == "Controller" && p.key == "layout" && !p.state.is_empty()),
+            "layout soft state must be saved after first tune: {t1:?}"
+        );
+
+        // Call 2 (t = 10s): measures (2, 1) = 100 tok/s at range 1, proposes untried (1, 2), and
+        // publishes the gauge into `store1`.
+        let t2 = host1.tune_with_policies(
+            &options,
+            make_ctx(10_000_000_000, 8.0, 100.0),
+            Asked::Due(10_000_000_000),
+            &t1.policy_states,
+        );
+        let proposed = t2
+            .answers
+            .iter()
+            .find(|a| a.controller == "layout")
+            .and_then(|a| a.proposed.as_ref())
+            .expect("layout explores (1, 2)");
+        assert_eq!(
+            (proposed.tensor_parallel_size, proposed.data_parallel_size),
+            (1, 2)
+        );
+        let samples1 = store1.take();
+        assert!(
+            samples1.iter().any(|s| {
+                s.kind == registry::Kind::Gauge
+                    && s.name == THROUGHPUT
+                    && (s.value - 100.0).abs() < 1e-6
+                    && s.labels
+                        .iter()
+                        .any(|(k, v)| k == "tensor_parallel_size" && v == "2")
+                    && s.labels
+                        .iter()
+                        .any(|(k, v)| k == "data_parallel_size" && v == "1")
+                    && s.labels.iter().any(|(k, v)| k == "range" && v == "1")
+            }),
+            "expected layout gauge in store1: {samples1:?}"
+        );
+
+        // Simulate epoch switch to (1, 2): open a brand-new `ControllerHost` and pass the daemon's
+        // persisted `policy_states` from `t2`.
+        let store2 = Arc::new(crate::stats::Store::new());
+        let mut host2 = ControllerHost::open_with(
+            builtins,
+            Some(layout_deployment()),
+            &store2,
+            Arc::new(registry::Unreachable),
+        )
+        .expect("open layout controller host 2");
+        options.tensor_parallel_size = 1;
+        options.data_parallel_size = 2;
+
+        // Call 3 (t = 15s): first window on (1, 2) restores prior records and publishes (2, 1).
+        let t3 = host2.tune_with_policies(
+            &options,
+            make_ctx(15_000_000_000, 8.0, 150.0),
+            Asked::Due(15_000_000_000),
+            &t2.policy_states,
+        );
+        assert!(
+            t3.answers
+                .iter()
+                .any(|a| a.controller == "layout" && a.proposed.is_none()),
+            "{t3:?}"
+        );
+
+        // Call 4 (t = 20s): measures (1, 2) = 150 tok/s at range 1 -> faster than (2, 1) (100).
+        let t4 = host2.tune_with_policies(
+            &options,
+            make_ctx(20_000_000_000, 8.0, 150.0),
+            Asked::Due(20_000_000_000),
+            &t3.policy_states,
+        );
+        assert!(
+            t4.answers
+                .iter()
+                .any(|a| a.controller == "layout" && a.proposed.is_none()),
+            "{t4:?}"
+        );
+        let samples2 = store2.take();
+        assert!(
+            samples2.iter().any(|s| {
+                s.kind == registry::Kind::Gauge
+                    && s.name == THROUGHPUT
+                    && (s.value - 150.0).abs() < 1e-6
+                    && s.labels
+                        .iter()
+                        .any(|(k, v)| k == "tensor_parallel_size" && v == "1")
+                    && s.labels
+                        .iter()
+                        .any(|(k, v)| k == "data_parallel_size" && v == "2")
+                    && s.labels.iter().any(|(k, v)| k == "range" && v == "1")
+            }),
+            "expected (1, 2) layout gauge in store2: {samples2:?}"
+        );
+
+        // Simulate failover back to `host1` (which still held older state from t2) while serving
+        // (2, 1) at range 1: because daemon's `t4.policy_states` differs from `host1.last_saved`,
+        // `host1` restores `t4.policy_states` before `tune` and immediately proposes (1, 2)!
+        options.tensor_parallel_size = 2;
+        options.data_parallel_size = 1;
+        let t5 = host1.tune_with_policies(
+            &options,
+            make_ctx(25_000_000_000, 8.0, 100.0),
+            Asked::Due(25_000_000_000),
+            &t4.policy_states,
+        );
+        let switched = t5
+            .answers
+            .iter()
+            .find(|a| a.controller == "layout")
+            .and_then(|a| a.proposed.as_ref())
+            .expect("host1 must restore daemon state and immediately pick (1, 2)");
+        assert_eq!(
+            (switched.tensor_parallel_size, switched.data_parallel_size),
+            (1, 2)
+        );
     }
 }

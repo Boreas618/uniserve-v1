@@ -678,6 +678,7 @@ async fn commit_and_promote(
         payload.admissions_paused,
         true,
     )?;
+    leader.restore_policy_states(payload.policy_states);
 
     // Signal the old leader that engines have attached so it may detach and run OldStop -> OldEnd.
     let _ = incoming.leader.deliver(&proto::process::FromMember {

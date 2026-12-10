@@ -353,6 +353,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deployment-layout"
+version = "2.0.0"
+dependencies = [
+ "controllers",
+ "hlse",
+]
+
+[[package]]
 name = "deployment-minimax-h3"
 version = "2.0.0"
 dependencies = [

@@ -1110,6 +1110,21 @@ message Operated {
   }
 }
 
+// Opaque soft state of one `hlse::Checkpointable` policy implementation
+// (`Schedule`, `Allocator`, `KvConnector`, or `Controller`), owned persistently
+// by the leader daemon across epoch updates, engine faults, and daemon
+// restarts/switchovers.
+message PolicyState {
+  // Policy interface name (`"Schedule"`, `"Allocator"`, `"KvConnector"`, or
+  // `"Controller"`).
+  string interface = 1;
+  // Registration key within the interface (e.g. `"schedule"`, `"allocator"`,
+  // `"kv"`, `"layout"`).
+  string key = 2;
+  // Bytes returned by `hlse::Checkpointable::save` (passed back to `restore`).
+  bytes state = 3;
+}
+
 // Evaluate registered wasm `Controller` packages with current options, optional
 // active update trial context, and time-series snapshot. With `trial`, every
 // controller is asked (an update's judgment); without, from version
@@ -1132,6 +1147,14 @@ message TuneControllers {
   // `controller::events()` returns. A call that lends events asks every
   // controller.
   repeated ControllerEvent events = 6;
+  // Persisted soft state for `hlse::Checkpointable` policies owned by the
+  // leader daemon, restored before the engine's first call after startup,
+  // program swap, reinstantiation, or cross-replica failover.
+  repeated PolicyState policy_states = 7;
+  // When true, do not invoke `Controller::tune` or advance periodic timers;
+  // only snapshot current `Checkpointable` policy states (`Controller`,
+  // `Schedule`, `Allocator`, `KvConnector`) back in `ControllerDecision`.
+  bool snapshot_only = 8;
 }
 
 // Hold the engine's sanitizer ended while an epoch update prepares, or release
@@ -1233,6 +1256,10 @@ message ControllerDecision {
   // When the next controller is due, on the clock of `TuneControllers.now_ns`;
   // absent when no controller is registered.
   optional uint64 next_ns = 4;
+  // Updated soft state captured from `hlse::Checkpointable` policies
+  // (`Controller`, `Schedule`, `Allocator`, `KvConnector`) after this call,
+  // persisted by the leader daemon across epoch updates, faults, and restarts.
+  repeated PolicyState policy_states = 5;
 }
 
 // One controller's answer to `Controller::tune`.

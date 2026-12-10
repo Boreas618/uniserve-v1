@@ -88,6 +88,7 @@ mod tests {
             standby_storage: crate::config::StandbyStorage::Resident,
             world_size: 1,
             weight_peers: Vec::new(),
+            policy_states: Vec::new(),
         }
     }
 

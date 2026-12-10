@@ -801,31 +801,62 @@ fn scripted_units(
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::TuneControllers(tune)),
                     })) => {
-                        let proposed = (!tune.events.is_empty()).then(|| {
-                            let mut options: hlse::options::Options =
-                                hlse::abi::decode(&tune.options)
-                                    .expect("the daemon lends options that decode");
-                            options.max_running_requests +=
-                                u32::try_from(tune.events.len()).unwrap_or(u32::MAX);
-                            hlse::abi::encode(&options).expect("the options encode")
-                        });
-                        let period =
-                            u64::try_from(controller_period.as_nanos()).unwrap_or(u64::MAX);
-                        let decision = wire::ControllerDecision {
-                            answers: vec![wire::ControllerAnswer {
-                                controller: "stepping".to_owned(),
-                                proposed,
-                            }],
-                            next_ns: Some(tune.now_ns.saturating_add(period)),
-                            ..Default::default()
-                        };
-                        let operated = wire::Operated {
-                            id: tune.id,
-                            reports: Some(wire::operated::Reports::ControllerDecision(decision)),
-                            ..Default::default()
-                        };
-                        let _ = tunes.send(tune);
-                        write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                        if tune.snapshot_only {
+                            let decision = wire::ControllerDecision {
+                                policy_states: tune.policy_states.clone(),
+                                ..Default::default()
+                            };
+                            let operated = wire::Operated {
+                                id: tune.id,
+                                reports: Some(wire::operated::Reports::ControllerDecision(
+                                    decision,
+                                )),
+                                ..Default::default()
+                            };
+                            write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                        } else {
+                            let proposed = (!tune.events.is_empty()).then(|| {
+                                let mut options: hlse::options::Options =
+                                    hlse::abi::decode(&tune.options)
+                                        .expect("the daemon lends options that decode");
+                                options.max_running_requests +=
+                                    u32::try_from(tune.events.len()).unwrap_or(u32::MAX);
+                                hlse::abi::encode(&options).expect("the options encode")
+                            });
+                            // Simulate a stateful controller advancing a counter in soft state
+                            // across calls and across engine replacements.
+                            let prev_count = tune
+                                .policy_states
+                                .iter()
+                                .find(|p| p.interface == "Controller" && p.key == "stepping")
+                                .and_then(|p| <[u8; 8]>::try_from(p.state.as_slice()).ok())
+                                .map_or(0_u64, u64::from_le_bytes);
+                            let next_count = prev_count.saturating_add(1);
+                            let period =
+                                u64::try_from(controller_period.as_nanos()).unwrap_or(u64::MAX);
+                            let decision = wire::ControllerDecision {
+                                answers: vec![wire::ControllerAnswer {
+                                    controller: "stepping".to_owned(),
+                                    proposed,
+                                }],
+                                next_ns: Some(tune.now_ns.saturating_add(period)),
+                                policy_states: vec![wire::PolicyState {
+                                    interface: "Controller".to_owned(),
+                                    key: "stepping".to_owned(),
+                                    state: next_count.to_le_bytes().to_vec(),
+                                }],
+                                ..Default::default()
+                            };
+                            let operated = wire::Operated {
+                                id: tune.id,
+                                reports: Some(wire::operated::Reports::ControllerDecision(
+                                    decision,
+                                )),
+                                ..Default::default()
+                            };
+                            let _ = tunes.send(tune);
+                            write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                        }
                     }
                     // A program the updater asks of the engine, answered as the test directs: the
                     // engine's thread waits for the answer, as an engine replies only once its

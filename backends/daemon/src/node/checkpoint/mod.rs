@@ -406,6 +406,10 @@ struct ServingState {
     /// retention of a closed epoch still proves the engines this daemon saw end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     launches: Vec<LaunchRecord>,
+    /// Daemon-owned [`hlse::Checkpointable`] soft states across all four policy interfaces
+    /// (`Schedule`, `Allocator`, `KvConnector`, `Controller`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    policy_states: Vec<proto::config::PolicyState>,
 }
 
 /// Node supervision snapshot and predecessor-image rollback metadata carried across succession.
@@ -734,8 +738,10 @@ pub(crate) async fn exec(
     let resume_streams = streams.clone();
     let outcome = async {
         connections.flush_outbound().await;
-        // Then the drivers of the running jobs, whose records go over with their streams.
+        // Then the drivers of the running jobs, whose records go over with their streams, and
+        // live `Checkpointable` policy soft states captured before engine controls freeze.
         let jobs = leader.jobs().save().await;
+        let policy_states = leader.snapshot_live_policy_states(None).await;
         let _jobs_paused = JobsPaused::new(Arc::clone(&leader));
         let pause_ms = stopped.elapsed().as_secs_f64() * 1e3;
 
@@ -836,6 +842,7 @@ pub(crate) async fn exec(
                 admissions_paused: leader.paused(),
                 highest_epoch: leader.epochs().highest_epoch(),
                 launches: leader.updater().launch_records(),
+                policy_states,
             },
             supervision: SupervisionState {
                 service,
@@ -1855,6 +1862,7 @@ async fn restore(
                 admissions_paused,
                 highest_epoch,
                 launches,
+                policy_states,
             },
         supervision,
         ingress,
@@ -2008,6 +2016,7 @@ async fn restore(
         admissions_paused,
         next == Next::Serve,
     ));
+    leader.restore_policy_states(policy_states);
 
     let Ok(instance) = service::Instance::restore(instance, &mut fds, &());
     let mut ready = Ready::new(None, instance.path());

@@ -276,6 +276,21 @@ impl Schedule {
         self.boundary.samples()
     }
 
+    /// Saves the serving schedule's opaque [`hlse::Checkpointable`] soft state.
+    pub(crate) fn save_state(&mut self) -> Result<Vec<u8>, Fault> {
+        self.decide(|schedule| schedule.save())
+    }
+
+    /// Restores opaque [`hlse::Checkpointable`] soft state into the serving schedule.
+    ///
+    /// Empty state bytes are a no-op.
+    pub(crate) fn restore_state(&mut self, state: Vec<u8>) -> Result<(), Fault> {
+        if state.is_empty() {
+            return Ok(());
+        }
+        self.decide(|schedule| schedule.restore(state))
+    }
+
     /// What a schedule of this scheduler is instantiated over ([`Preparation`]), which another
     /// thread instantiates a schedule with while this one serves.
     pub(crate) fn preparation(&self) -> Preparation {
@@ -1367,5 +1382,22 @@ mod tests {
             .expect("committed fault falls back to built-in arrival");
         assert!(!schedule.on_trial());
         assert_eq!(schedule.reject(Vec::new()).unwrap(), Vec::<usize>::new());
+    }
+
+    /// `Schedule::{save_state, restore_state}` round-trips soft state across two independent
+    /// `Schedule` instances (simulating an epoch switch where the daemon hands saved schedule
+    /// state to the successor epoch).
+    #[test]
+    fn schedule_save_and_restore_state_crosses_independent_instances() {
+        let builtins = registry::tree_builtins().expect("built-in packages build");
+        let fuel = proto::config::DEFAULT_SCHEDULE_FUEL.get();
+        let mut sched1 = Schedule::new(builtins.clone(), None, fuel).expect("sched1 opens");
+        let saved = sched1.save_state().expect("sched1 saves state");
+
+        let mut sched2 = Schedule::new(builtins.clone(), None, fuel).expect("sched2 opens");
+        sched2
+            .restore_state(saved.clone())
+            .expect("sched2 restores state");
+        assert_eq!(sched2.save_state().expect("sched2 re-saves state"), saved);
     }
 }
