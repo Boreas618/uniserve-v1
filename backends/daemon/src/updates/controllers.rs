@@ -39,24 +39,17 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::clock;
-use crate::config::Config;
-use crate::engine::client::{EngineClient, EngineOp, EngineReply};
+use crate::engine::client::{EngineOp, EngineReply};
+use crate::leader::Leader;
 use crate::observation::{Event, Kind, Store};
-use crate::updates::Updater;
 use crate::updates::observe::{controller_options, next_record};
 
-/// The serving state the controller loop reads on each tick: the deployment's updater, inference
-/// request counters, a live engine client, and the serving configuration.
-pub(crate) trait Source: Send + Sync {
-    fn updater(&self) -> &Arc<Updater>;
-    fn request_counts(&self) -> (u64, u64);
-    fn any_client(&self) -> Option<Arc<EngineClient>>;
-    fn serving_config(&self) -> Config;
-}
+/// Initial backoff after a transient engine RPC error while calling controllers (doubles up to
+/// [`RPC_BACKOFF_MAX`] and resets on the next successful call or engine status change).
+const RPC_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
 
-/// How long the loop waits to look again when it cannot call the controllers (no engine serves,
-/// an update is in flight and not on trial, a call failed).
-const RETRY: Duration = Duration::from_secs(1);
+/// Upper cap for transient controller RPC error backoff.
+const RPC_BACKOFF_MAX: Duration = Duration::from_secs(5);
 
 /// The most lifecycle events one call lends; the rest are lent at the next call, made at once.
 const LENT_PER_CALL: usize = 256;
@@ -83,12 +76,14 @@ pub(crate) struct Proposal {
 /// Why the loop woke.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wake {
-    /// The next controller is due, or the loop looks again after [`RETRY`].
+    /// The next controller is due, or an RPC backoff elapsed.
     Due,
     /// The store appended an event, of whichever kind.
     Appended,
     /// A scheduler of the trial in flight reported.
     Reading,
+    /// The updater's phase or serving engine status changed.
+    StateChanged,
 }
 
 /// Calls the controllers of `leader`'s deployment until `stop`, lending the lifecycle events
@@ -99,8 +94,8 @@ enum Wake {
 /// `from` is the caller's, read before the deployment serves: the loop starts on a task of its
 /// own, whose first poll may come after the node recorded its `serving` event, and the
 /// controllers are lent that event and every later one whenever the loop starts.
-pub(crate) async fn run<S: Source + 'static>(
-    leader: Arc<S>,
+pub(crate) async fn run(
+    leader: Arc<Leader>,
     store: Store,
     from: u64,
     proposals: mpsc::UnboundedSender<Proposal>,
@@ -109,20 +104,32 @@ pub(crate) async fn run<S: Source + 'static>(
 ) {
     let mut appended = store.subscribe();
     appended.borrow_and_update();
+    let mut phases = leader.updater().watch();
+    phases.borrow_and_update();
+    let mut status_changes = leader.status_changes();
     // The last event the controllers were lent, or that the loop passed over: the controllers
     // observe what happens from when the deployment serves.
     let mut lent = from;
     lent_to.send_replace(lent);
-    let mut due = Instant::now();
+    // `Some(instant)` schedules a wake at the next controller period or RPC error backoff;
+    // `None` parks purely event-driven on `appended`, `phases`, `status_changes`, and `readings`.
+    let mut due: Option<Instant> = Some(Instant::now());
+    let mut rpc_backoff = RPC_BACKOFF_INITIAL;
     let mut readings: Option<(u64, Vec<tokio::sync::watch::Receiver<u64>>)> = None;
 
     loop {
         let records = readings
             .as_mut()
             .map_or(&mut [][..], |(_, records)| records.as_mut_slice());
+        let timer = async {
+            match due {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
         let wake = tokio::select! {
             () = stop.cancelled() => return,
-            () = tokio::time::sleep_until(due) => Wake::Due,
+            () = timer => Wake::Due,
             changed = appended.changed() => {
                 if changed.is_err() {
                     return;
@@ -130,6 +137,13 @@ pub(crate) async fn run<S: Source + 'static>(
                 Wake::Appended
             }
             () = next_record(records) => Wake::Reading,
+            changed = phases.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                Wake::StateChanged
+            }
+            () = status_changes.changed() => Wake::StateChanged,
         };
 
         // The trial whose readings the loop waits on follows the update in flight.
@@ -154,11 +168,11 @@ pub(crate) async fn run<S: Source + 'static>(
         let judged = match in_flight {
             None => None,
             Some((number, Phase::Trial)) => {
-                match updater.sample_trial(number, leader.request_counts()) {
+                match updater.sample_trial(number, leader.recorder().requests().counts()) {
                     Some(sample) => Some((number, sample)),
-                    // The trial has not begun yet: its follower begins it once it saw the phase.
+                    // The trial has not begun yet: `begin_trial` notifies `phases`.
                     None => {
-                        due = due.min(Instant::now() + RETRY);
+                        due = None;
                         continue;
                     }
                 }
@@ -166,10 +180,9 @@ pub(crate) async fn run<S: Source + 'static>(
             // Preparing: the serving side serves unchanged, and the controllers are called with
             // its options, as when no update is in flight.
             Some((_, Phase::Preparing)) => None,
-            // Switching: service moves to the target, whose options are not yet on trial; the
-            // controllers are called again once the trial begins.
+            // Switching/Committed/etc.: wait event-driven on `phases` until the trial or idle.
             Some(_) => {
-                due = Instant::now() + RETRY;
+                due = None;
                 continue;
             }
         };
@@ -178,7 +191,8 @@ pub(crate) async fn run<S: Source + 'static>(
         }
 
         let Some(client) = leader.any_client() else {
-            due = Instant::now() + RETRY;
+            // No serving engine yet: wake immediately on `status_changes` when one starts.
+            due = None;
             continue;
         };
 
@@ -200,7 +214,7 @@ pub(crate) async fn run<S: Source + 'static>(
                     Ok(options) => options,
                     Err(error) => {
                         warn!("the controllers' options do not encode: {error}");
-                        due = Instant::now() + RETRY;
+                        due = None;
                         continue;
                     }
                 };
@@ -215,34 +229,36 @@ pub(crate) async fn run<S: Source + 'static>(
         };
 
         let (answers, next_ns) = match client.operate(op).await {
-            Ok(EngineReply::ControllerDecision { answers, next_ns }) => (answers, next_ns),
+            Ok(EngineReply::ControllerDecision { answers, next_ns }) => {
+                rpc_backoff = RPC_BACKOFF_INITIAL;
+                (answers, next_ns)
+            }
             Ok(other) => {
                 warn!(
                     ?other,
                     "the engine answered the controllers' call otherwise"
                 );
-                due = Instant::now() + RETRY;
+                due = Some(Instant::now() + rpc_backoff);
+                rpc_backoff = rpc_backoff.saturating_mul(2).min(RPC_BACKOFF_MAX);
                 continue;
             }
             Err(error) => {
                 debug!(%error, "the controllers were not called");
-                due = Instant::now() + RETRY;
+                due = Some(Instant::now() + rpc_backoff);
+                rpc_backoff = rpc_backoff.saturating_mul(2).min(RPC_BACKOFF_MAX);
                 continue;
             }
         };
         // The events this call lent are not lent again.
         lent = read_to;
         lent_to.send_replace(lent);
-        due = match next_ns {
-            Some(next_ns) => {
-                let until = next_ns.saturating_sub(clock::now_unix_nanos());
-                Instant::now() + Duration::from_nanos(until)
-            }
-            None => Instant::now() + RETRY,
-        };
+        due = next_ns.map(|next_ns| {
+            let until = next_ns.saturating_sub(clock::now_unix_nanos());
+            Instant::now() + Duration::from_nanos(until)
+        });
         if read_to < last {
             // More lifecycle events wait than one call lends.
-            due = Instant::now();
+            due = Some(Instant::now());
         }
 
         for (controller, proposed) in answers {

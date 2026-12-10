@@ -59,7 +59,7 @@ use crate::observation::record::Recorder;
 use crate::updates::observe::{Observer, span as observe_span};
 use crate::updates::{Transition, Updater};
 
-pub(crate) use self::prepare::{replica_id, stats_sink};
+pub(crate) use self::prepare::stats_sink;
 pub use self::replica::AdapterSelection;
 pub(crate) use self::replica::{Adapter, EngineSnapshot, Replica};
 pub(crate) use self::replicas::{Quiescence, StatusChanges};
@@ -108,6 +108,14 @@ impl Leader {
     /// Waits for a currently serving replica and returns its live `EngineClient`.
     pub(crate) async fn wait_client(&self) -> Result<Arc<EngineClient>, SubmitError> {
         self.replicas.wait_client().await
+    }
+
+    /// Waits for a currently serving replica's `EngineClient` distinct from `excluded`.
+    pub(crate) async fn wait_client_other_than(
+        &self,
+        excluded: &Arc<EngineClient>,
+    ) -> Result<Arc<EngineClient>, SubmitError> {
+        self.replicas.wait_client_other_than(excluded).await
     }
 
     /// Snapshots all serving `(replica, scheduler)` slots for engine-hosted `Schedule::pick`
@@ -615,7 +623,7 @@ impl Leader {
         let logging = &options.service.logging;
         let stats_logger = logging
             .log_stats
-            .then(|| StatsLogger::start(recorder.log().clone(), logging.stats_interval));
+            .then(|| StatsLogger::start(Arc::clone(recorder.log()), logging.stats_interval));
         let mut replica_options = options.clone();
         replica_options.checkpoint.served_model_name = Some(served_model_name.clone());
         let wal = Arc::new(Wal::new());
@@ -732,9 +740,7 @@ impl Leader {
             .submit(request, Some(target.first.scheduler), target.decode)
             .await?;
         drop(submit);
-        let served = scheduler.map_or(replica.ordinal() as u32, |scheduler| {
-            replica_id(replica.ordinal(), scheduler)
-        });
+        let served = u32::try_from(replica.ordinal()).unwrap_or(u32::MAX);
         Ok((events, (served, scheduler)))
     }
 
@@ -829,38 +835,5 @@ impl Leader {
     /// The epochs this node keeps.
     pub(crate) fn epochs(&self) -> Arc<Epochs> {
         Arc::clone(&self.epochs)
-    }
-}
-
-impl crate::updates::controllers::Source for Leader {
-    fn updater(&self) -> &Arc<Updater> {
-        self.updater()
-    }
-
-    fn request_counts(&self) -> (u64, u64) {
-        self.recorder().requests().counts()
-    }
-
-    fn any_client(&self) -> Option<Arc<EngineClient>> {
-        self.any_client()
-    }
-
-    fn serving_config(&self) -> Config {
-        self.serving_config()
-    }
-}
-
-/// The spans of a serving deployment.
-pub(crate) struct DeploymentSpans(pub(crate) std::sync::Weak<Leader>);
-
-impl crate::observation::spans::Source for DeploymentSpans {
-    fn read(&self) -> futures::future::BoxFuture<'static, Vec<crate::observation::Event>> {
-        let leader = self.0.upgrade();
-        Box::pin(async move {
-            match leader {
-                Some(leader) => leader.spans().await,
-                None => Vec::new(),
-            }
-        })
     }
 }

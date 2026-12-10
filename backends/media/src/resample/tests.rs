@@ -127,3 +127,27 @@ fn rasters_beyond_the_resample_bound_are_refused() {
         assert!(matches!(coprime, Err(Error::Invalid(_))), "{coprime:?}");
     }
 }
+
+/// Concurrent large resizes share the bounded global resample pool and produce identical rasters.
+#[test]
+fn concurrent_large_lanczos_resizes_are_deterministic_on_shared_pool() {
+    let (width, height) = (320_u32, 256_u32);
+    let (out_width, out_height) = (384_u32, 300_u32);
+    let source: Vec<u8> = (0..(width as usize * height as usize * 3))
+        .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+    let baseline = lanczos_resize(&source, width, height, out_width, out_height).unwrap();
+
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let input = source.clone();
+            std::thread::spawn(move || {
+                lanczos_resize(&input, width, height, out_width, out_height).unwrap()
+            })
+        })
+        .collect();
+    for handle in handles {
+        let actual = handle.join().unwrap();
+        assert_eq!(actual, baseline);
+    }
+}

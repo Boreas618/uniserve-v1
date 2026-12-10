@@ -560,20 +560,12 @@ impl Predecessor {
         }
         end(1)
     }
-}
 
-/// Refuses the succession for a failure while this process takes the deployment over.
-pub(super) trait OrRefuse<T> {
-    /// The value, or, for an error, the refusal of the succession ([`Predecessor::refuse`]),
-    /// which ends this process before anything taken over is dropped.
-    fn or_refuse(self, predecessor: &mut Predecessor) -> T;
-}
-
-impl<T, E: Into<anyhow::Error>> OrRefuse<T> for Result<T, E> {
-    fn or_refuse(self, predecessor: &mut Predecessor) -> T {
-        match self {
+    /// Unwraps `result` or refuses the succession before anything taken over is dropped.
+    pub(super) fn require<T, E: Into<anyhow::Error>>(&mut self, result: Result<T, E>) -> T {
+        match result {
             Ok(value) => value,
-            Err(error) => predecessor.refuse(&error.into()),
+            Err(error) => self.refuse(&error.into()),
         }
     }
 }

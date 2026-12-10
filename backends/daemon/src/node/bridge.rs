@@ -21,7 +21,7 @@ use tracing::warn;
 
 use super::checkpoint::StreamSnapshot;
 use super::responses::{
-    ActiveStreams, InFlightTracker, Response, Resume, drive_compute_request, drive_subscription,
+    ActiveStreams, Response, Resume, StreamPermit, drive_compute_request, drive_subscription,
     end_unfinished, http_error_response, refuse_compute, response_head_deadline,
     resume_compute_request, serve_job,
 };
@@ -37,11 +37,9 @@ pub(super) struct Bridge {
     recorder: Recorder,
     /// Weak: the connections own their consumer, and so this bridge.
     connections: Weak<ConnectionManager>,
-    /// Where the responses the bridge starts are registered, so that an exec's pause reaches
-    /// them.
+    /// Where the responses the bridge starts are registered (so an exec's pause reaches them) and
+    /// where in-flight compute admissions are bounded by `server_config.max_concurrent_requests`.
     streams: Arc<ActiveStreams>,
-    /// The compute responses in flight, bounded by `server_config.max_concurrent_requests`.
-    in_flight: Arc<InFlightTracker>,
     /// What ends the connections the bridge dials to deliver a response elsewhere
     /// (`ComputeTask::reply_to`): the deployment's outbound connections' token.
     dialed: CancellationToken,
@@ -97,7 +95,6 @@ impl Bridge {
         recorder: Recorder,
         connections: &Arc<ConnectionManager>,
         streams: Arc<ActiveStreams>,
-        in_flight: Arc<InFlightTracker>,
         dialed: CancellationToken,
         media: Arc<crate::media::Connector>,
     ) -> Arc<Self> {
@@ -106,7 +103,6 @@ impl Bridge {
             recorder,
             connections: Arc::downgrade(connections),
             streams,
-            in_flight,
             dialed,
             media,
         })
@@ -128,7 +124,6 @@ impl Bridge {
         let leader = Arc::clone(&self.leader);
         let recorder = self.recorder.clone();
         let connections = Weak::clone(&self.connections);
-        let in_flight = Arc::clone(&self.in_flight);
         Arc::new(
             move |streams: &Arc<ActiveStreams>, stream: StreamSnapshot| {
                 // The node's connections outlive every deployment it serves, and this resumption is
@@ -141,18 +136,18 @@ impl Bridge {
                 let leader = Arc::clone(&leader);
                 let unfinished = recorder.clone();
                 let recorder = recorder.clone();
-                let permit = in_flight.acquire_unbounded();
+                let permit = streams.admit_unbounded();
                 let request_timeout = leader.server_config().request_timeout;
-                let started = streams.spawn(conn_id, streamed, |pause, registration| {
+                let started = streams.spawn(conn_id, streamed, Some(permit), |pause, permit| {
                     let response = Response {
                         conn_id,
                         leader,
                         recorder,
                         conns: response_conns,
                         pause,
-                        registration,
+                        permit,
                     };
-                    resume_compute_request(response, stream, permit, request_timeout)
+                    resume_compute_request(response, stream, request_timeout)
                 });
                 if !started {
                     end_unfinished(&conns, conn_id, streamed);
@@ -516,6 +511,7 @@ impl Bridge {
                 conn_id,
                 true,
                 false,
+                None,
                 consumed,
                 response,
                 move |response| drive_subscription(response, subscription),
@@ -536,6 +532,7 @@ impl Bridge {
                 conn_id,
                 false,
                 creates,
+                None,
                 consumed,
                 Vec::new(),
                 move |response| serve_job(response, job, slots),
@@ -559,7 +556,7 @@ impl Bridge {
         let max_in_flight = server.max_concurrent_requests.map_or(usize::MAX, |limit| {
             usize::try_from(limit.get()).unwrap_or(usize::MAX)
         });
-        let Some(permit) = self.in_flight.try_acquire(max_in_flight) else {
+        let Some(permit) = self.streams.try_admit(max_in_flight) else {
             self.recorder.requests().ended(true);
             return ByteDecision::Commit {
                 consumed,
@@ -594,11 +591,10 @@ impl Bridge {
             conn_id,
             task.streamed,
             true,
+            Some(permit),
             consumed,
             response,
-            move |response| {
-                drive_compute_request(response, task, routes, permit, request_timeout, arrived)
-            },
+            move |response| drive_compute_request(response, task, routes, request_timeout, arrived),
         )
     }
 
@@ -668,7 +664,8 @@ impl Bridge {
         let max_in_flight = server.max_concurrent_requests.map_or(usize::MAX, |limit| {
             usize::try_from(limit.get()).unwrap_or(usize::MAX)
         });
-        let permit = self.in_flight.try_acquire(max_in_flight);
+        let permit = self.streams.try_admit(max_in_flight);
+        let overloaded = permit.is_none();
         let target = |slot: Option<u32>| slot.and_then(|index| slots.get(index as usize).copied());
         let routes = std::iter::once((task.prefill_slot, task.decode_slot))
             .chain(
@@ -683,47 +680,37 @@ impl Bridge {
         let request_timeout = server.request_timeout;
         let started = self
             .streams
-            .spawn(dialed, task.streamed, |pause, registration| {
+            .spawn(dialed, task.streamed, permit, |pause, permit| {
                 let response = Response {
                     conn_id: dialed,
                     leader,
                     recorder,
                     conns: response_conns,
                     pause,
-                    registration,
+                    permit,
                 };
                 async move {
-                    match permit {
-                        Some(permit) => {
-                            drive_compute_request(
-                                response,
-                                task,
-                                routes,
-                                permit,
-                                request_timeout,
-                                arrived,
-                            )
+                    if !overloaded {
+                        drive_compute_request(response, task, routes, request_timeout, arrived)
                             .await;
-                        }
-                        None => {
-                            let Response {
-                                conn_id,
-                                leader,
-                                recorder,
-                                conns,
-                                ..
-                            } = response;
-                            refuse_compute(
-                                leader,
-                                recorder,
-                                conns,
-                                conn_id,
-                                task.session,
-                                proto::request::RejectionKind::Overloaded,
-                                "Too many concurrent requests".to_owned(),
-                            )
-                            .await;
-                        }
+                    } else {
+                        let Response {
+                            conn_id,
+                            leader,
+                            recorder,
+                            conns,
+                            ..
+                        } = response;
+                        refuse_compute(
+                            leader,
+                            recorder,
+                            conns,
+                            conn_id,
+                            task.session,
+                            proto::request::RejectionKind::Overloaded,
+                            "Too many concurrent requests".to_owned(),
+                        )
+                        .await;
                     }
                 }
             });
@@ -758,6 +745,7 @@ impl Bridge {
         conn_id: ConnId,
         streamed: bool,
         inference: bool,
+        permit: Option<StreamPermit>,
         consumed: usize,
         initial: Vec<u8>,
         response: F,
@@ -771,14 +759,14 @@ impl Bridge {
         let unfinished = self.recorder.clone();
         let start: StreamStart = Box::new(move |_delivered| {
             let response_conns = Arc::clone(&conns);
-            let started = streams.spawn(conn_id, streamed, |pause, registration| {
+            let started = streams.spawn(conn_id, streamed, permit, |pause, permit| {
                 response(Response {
                     conn_id,
                     leader,
                     recorder,
                     conns: response_conns,
                     pause,
-                    registration,
+                    permit,
                 })
             });
             if !started {

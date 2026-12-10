@@ -119,12 +119,12 @@ pub(crate) struct ModuleExports {
 impl ModuleExports {
     pub(crate) fn bind(
         instance: &wasmtime::Instance,
-        store: &mut Store<StoreState>,
+        store: &mut Store<Host>,
     ) -> Result<(Self, MainFunc)> {
         let memory = instance
             .get_memory(&mut *store, "memory")
             .ok_or_else(|| Error::Load("the module exports no memory".to_owned()))?;
-        let export = |store: &mut Store<StoreState>, name: &str| {
+        let export = |store: &mut Store<Host>, name: &str| {
             instance
                 .get_func(&mut *store, name)
                 .ok_or_else(|| Error::Load(format!("the module exports no `{name}`")))
@@ -164,8 +164,9 @@ impl ModuleExports {
     }
 }
 
-/// The `Store`'s data shared by both `builtins` and `deployment` instances inside a `Registry`.
-pub(crate) struct StoreState {
+/// Host context carried inside a wasmtime `Store` and shared by `builtins` and `deployment`
+/// instances of a [`crate::Registry`].
+pub(crate) struct Host {
     pub(crate) objects: Objects,
     pub(crate) table: CoreRegistry<Entry>,
     /// Which origin is currently current `main` or executing an active frame.
@@ -175,11 +176,8 @@ pub(crate) struct StoreState {
     /// the handles lent to it or made by it.
     instances: [usize; 2],
     /// Exported handles of the instantiated modules, indexed by [`Origin`]. Each is shared by
-    /// reference within the store: a [`ModuleExports`] holds wasmtime function types, whose
-    /// clone and drop count references on the engine's shared type registry, which every thread
-    /// that calls a module of the process updates; a call takes the store's own `Arc` instead.
-    pub(crate) builtins_exports: Option<Arc<ModuleExports>>,
-    pub(crate) deployment_exports: Option<Arc<ModuleExports>>,
+    /// reference within the store so calls avoid cloning wasmtime's function type handles.
+    pub(crate) exports: [Option<Arc<ModuleExports>>; 2],
     /// Text of the last boundary error read by `hlse::error`.
     pub(crate) error: String,
     /// Panic text reported by `hlse::panic` right before a wasm trap.
@@ -194,6 +192,9 @@ pub(crate) struct StoreState {
     pub(crate) wasm_remaining_ticks: Option<u64>,
     /// Engine epoch observed when control last entered wasm execution for the active call.
     pub(crate) wasm_entered_epoch: Option<u64>,
+    /// Nesting depth of active timed wasm invocations on this store (`> 0` holds one active slot
+    /// on the process-wide `hlse-epoch` ticker so it ticks only while timed calls run).
+    active_timed_depth: u32,
     /// The budget the active call was armed with, which a host object's delivery replenishes
     /// ([`replenish_budget`]); `None` before the first call.
     pub(crate) budget: Option<Budget>,
@@ -227,22 +228,34 @@ pub(crate) struct StoreState {
     pub(crate) fuel_accumulated: u64,
 }
 
-impl StoreState {
-    pub(crate) fn exports(&self, origin: Origin) -> Option<Arc<ModuleExports>> {
-        match origin {
-            Origin::Builtin => self.builtins_exports.clone(),
-            Origin::Deployment => self.deployment_exports.clone(),
+impl Drop for Host {
+    fn drop(&mut self) {
+        if self.active_timed_depth > 0 {
+            self.active_timed_depth = 0;
+            crate::leave_timed_call();
         }
+    }
+}
+
+impl Host {
+    pub(crate) fn exports(&self, origin: Origin) -> Option<Arc<ModuleExports>> {
+        self.exports[origin as usize].clone()
+    }
+
+    pub(crate) fn set_exports(&mut self, origin: Origin, exports: Option<Arc<ModuleExports>>) {
+        self.exports[origin as usize] = exports;
+    }
+
+    pub(crate) fn has_builtins(&self) -> bool {
+        self.exports[Origin::Builtin as usize].is_some()
     }
 
     /// The linear memory of `origin`'s module instance: a handle into the store, read without
     /// taking its exports.
     pub(crate) fn memory(&self, origin: Origin) -> Option<Memory> {
-        let exports = match origin {
-            Origin::Builtin => self.builtins_exports.as_deref(),
-            Origin::Deployment => self.deployment_exports.as_deref(),
-        };
-        exports.map(|exports| exports.memory)
+        self.exports[origin as usize]
+            .as_deref()
+            .map(|exports| exports.memory)
     }
 
     /// The number in `objects` of `origin`'s module instance.
@@ -326,21 +339,21 @@ pub fn take_crossings() -> u64 {
 
 /// Creates a fresh [`Store`] configured with fuel metering, epoch interruption, memory limits,
 /// and boundary crossing instrumentation.
-pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreState>> {
+pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<Host>> {
     let engine = crate::engine()?;
-    let state = StoreState {
+    let host = Host {
         objects,
         table: CoreRegistry::new(),
         active_origin: Origin::Builtin,
         // Table 0 is the base's own: no module instance reaches it.
         instances: [0; 2],
-        builtins_exports: None,
-        deployment_exports: None,
+        exports: [None, None],
         error: String::new(),
         panic: None,
         fault: None,
         wasm_remaining_ticks: None,
         wasm_entered_epoch: None,
+        active_timed_depth: 0,
         budget: None,
         limits: StoreLimitsBuilder::new()
             .memory_size(budget.memory)
@@ -357,7 +370,7 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
         taken_down: Vec::new(),
         fuel_accumulated: 0,
     };
-    let mut store = Store::new(engine, state);
+    let mut store = Store::new(engine, host);
     store.limiter(|state| &mut state.limits);
     store.epoch_deadline_callback(|mut store| {
         let state = store.data_mut();
@@ -379,7 +392,8 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
     store.call_hook(|mut store, hook| {
         match hook {
             CallHook::CallingWasm | CallHook::ReturningFromHost => {
-                if matches!(hook, CallHook::CallingWasm) {
+                let calling_wasm = matches!(hook, CallHook::CallingWasm);
+                if calling_wasm {
                     CROSSINGS.set(CROSSINGS.get() + 1);
                 }
                 let state = store.data_mut();
@@ -388,11 +402,18 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
                         state.fault = Some(Fault::EpochTimeout);
                         return Err(wasmtime::Error::msg(Fault::EpochTimeout.to_string()));
                     }
+                    if calling_wasm {
+                        if state.active_timed_depth == 0 {
+                            crate::enter_timed_call();
+                        }
+                        state.active_timed_depth = state.active_timed_depth.saturating_add(1);
+                    }
                     state.wasm_entered_epoch = Some(crate::current_epoch_acquire());
                 }
             }
             CallHook::CallingHost | CallHook::ReturningFromWasm => {
-                if matches!(hook, CallHook::CallingHost) {
+                let returning_wasm = matches!(hook, CallHook::ReturningFromWasm);
+                if !returning_wasm {
                     CROSSINGS.set(CROSSINGS.get() + 1);
                 }
                 let state = store.data_mut();
@@ -402,6 +423,12 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
                     let elapsed = crate::current_epoch_acquire().saturating_sub(entered);
                     *remaining_ticks = remaining_ticks.saturating_sub(elapsed);
                 }
+                if returning_wasm && state.active_timed_depth > 0 {
+                    state.active_timed_depth -= 1;
+                    if state.active_timed_depth == 0 {
+                        crate::leave_timed_call();
+                    }
+                }
             }
         }
         Ok(())
@@ -410,7 +437,7 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<StoreS
 }
 
 /// Arms fuel and epoch deadline for one call into `store`.
-pub(crate) fn arm_budget(store: &mut Store<StoreState>, budget: Budget) -> Result<()> {
+pub(crate) fn arm_budget(store: &mut Store<Host>, budget: Budget) -> Result<()> {
     store
         .set_fuel(budget.fuel)
         .map_err(|error| Error::Ended(format!("setting the call's fuel: {error}")))?;
@@ -446,7 +473,7 @@ pub(super) fn memory_slice(data: &[u8], pointer: u32, len: u32) -> wasmtime::Res
 /// `entry::method`, and decodes the `Result<T, String>` envelope directly from linear memory
 /// before freeing, avoiding an extra copy and allocating/crossing nothing for `()`-returning calls.
 pub(crate) fn exchange_respond(
-    mut ctx: impl AsContextMut<Data = StoreState>,
+    mut ctx: impl AsContextMut<Data = Host>,
     exports: &ModuleExports,
     entry: Entry,
     method: u32,
@@ -507,7 +534,7 @@ pub(crate) fn respond(message: &[u8]) -> Result<Vec<u8>> {
 
 /// Non-consuming classification of a wasmtime trap (used inside host imports so the outer
 /// `Registry::invoke` still observes the original `fault`/`panic` state while unwinding).
-pub(crate) fn peek_trap(state: &StoreState, error: &wasmtime::Error) -> Error {
+pub(crate) fn peek_trap(state: &Host, error: &wasmtime::Error) -> Error {
     if let Some(fault) = &state.fault {
         return Error::Fault(fault.clone());
     }
@@ -523,7 +550,7 @@ pub(crate) fn peek_trap(state: &StoreState, error: &wasmtime::Error) -> Error {
 }
 
 /// Classifies a wasmtime trap into a typed [`Error::Fault`] or [`Error::Ended`].
-pub(crate) fn classify_trap(state: &mut StoreState, error: &wasmtime::Error) -> Error {
+pub(crate) fn classify_trap(state: &mut Host, error: &wasmtime::Error) -> Error {
     let classified = peek_trap(state, error);
     state.fault = None;
     state.panic = None;
@@ -531,7 +558,7 @@ pub(crate) fn classify_trap(state: &mut StoreState, error: &wasmtime::Error) -> 
 }
 
 /// Hands `span` to the store's observer.
-pub(crate) fn observe(state: &mut StoreState, span: &Span) {
+pub(crate) fn observe(state: &mut Host, span: &Span) {
     if let Some(observer) = state.observer.as_mut() {
         observer(span);
     }

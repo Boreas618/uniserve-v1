@@ -22,7 +22,6 @@
 //! downloads on the blocking pool for an async caller and cancels them when its future is
 //! dropped.
 
-use std::io;
 use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -110,17 +109,11 @@ fn is_checkpoint_locator(locator: &str) -> bool {
         && !locator.starts_with("../")
 }
 
-/// The id of scheduler `scheduler` of engine `ordinal` among the deployment's replicas.
-pub(crate) fn replica_id(ordinal: usize, scheduler: u32) -> u32 {
-    u32::try_from(ordinal)
-        .unwrap_or(u32::MAX)
-        .saturating_add(scheduler)
-}
-
 /// Records what replica `replica`'s engine reports into the deployment's observation store, as
-/// one target of it: once the engine ended, the series its reports wrote are marked stale.
+/// one isolated epoch-scoped target partition: once the engine ends, its live partition leaves
+/// `/metrics` in O(1) while preserving historical SQL buckets.
 pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: usize) -> StatsSink {
-    let replica = replica as u32;
+    let replica = u32::try_from(replica).unwrap_or(u32::MAX);
     let recorder = recorder.target();
     Box::new(move |report| match report {
         Stats::Scheduler {
@@ -130,26 +123,30 @@ pub(crate) fn stats_sink(observer: Arc<Observer>, recorder: Recorder, replica: u
         } => {
             observer.record(epoch, scheduler, &stats);
             let at = record::Scheduler {
-                replica: replica_id(replica as usize, scheduler),
+                replica,
                 scheduler,
+                epoch,
             };
             recorder.scheduler(at, &stats);
         }
-        Stats::Memory(devices) => recorder.memory(replica, &devices),
-        Stats::Weights(ranks) => recorder.weights(replica, &ranks),
-        Stats::RoutingRefusals(refusals) => recorder.routing_refusals(replica, refusals),
+        Stats::Memory { epoch, devices } => recorder.memory(replica, epoch, &devices),
+        Stats::Weights { epoch, ranks } => recorder.weights(replica, epoch, &ranks),
+        Stats::RoutingRefusals { epoch, refusals } => {
+            recorder.routing_refusals(replica, epoch, refusals)
+        }
         Stats::Conformance { epoch, checked } => recorder.conformance(replica, epoch, &checked),
-        Stats::LivePages(pages) => {
+        Stats::LivePages { epoch, pages } => {
             for (index, page) in pages.into_iter().enumerate() {
                 let scheduler = u32::try_from(index).unwrap_or(u32::MAX);
                 let at = record::Scheduler {
-                    replica: replica_id(replica as usize, scheduler),
+                    replica,
                     scheduler,
+                    epoch,
                 };
                 recorder.attach_live_page(at, page);
             }
         }
-        Stats::Ended => recorder.retire(),
+        Stats::Ended { .. } => recorder.retire(),
     })
 }
 
@@ -252,35 +249,61 @@ fn resolve_one(
     Ok(Some(resolved))
 }
 
-/// The pinned base release (`hf://<owner>/<name>@<revision>`) a layered video pipeline export
-/// such as FastH3 OmniRef continues, as its contract (`fastvideo_inference.json`'s
-/// `base_model_revision`) states it: `None` for a checkpoint without a contract, or whose
-/// contract pins no base.
+/// The pinned base release (`hf://<owner>/<name>@<revision>`) a layered modular pipeline
+/// checkpoint continues, read from top-level JSON metadata files (`base_model_revision`): `None`
+/// for a checkpoint whose metadata pins no base.
 ///
 /// The pin is resolved as a Hub release alone: a checkpoint's own metadata never names a local
 /// directory the deployment then reads.
 ///
 /// # Errors
 ///
-/// A contract that cannot be read, is not JSON, or states its pin as anything but a string.
+/// A top-level JSON metadata file that cannot be read, is not JSON, states `base_model_revision`
+/// as anything other than a string, or disagrees with another top-level metadata file.
 fn pipeline_base(directory: &Path) -> anyhow::Result<Option<String>> {
-    let path = directory.join("fastvideo_inference.json");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-    };
-    let contract: serde_json::Value =
-        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
-    match contract.get("base_model_revision") {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::String(pin)) => Ok(Some(pin.clone())),
-        Some(other) => bail!(
-            "{} states `base_model_revision` as {other}: state the pinned base release \
-             `hf://<owner>/<name>@<revision>`",
-            path.display()
-        ),
+    let mut json_files = std::collections::BTreeSet::new();
+    let entries = std::fs::read_dir(directory)
+        .with_context(|| format!("reading checkpoint directory {}", directory.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("reading entry in {}", directory.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(std::ffi::OsStr::to_str) == Some("json")
+            && entry
+                .file_type()
+                .map(|kind| kind.is_file() || kind.is_symlink())
+                .unwrap_or(false)
+        {
+            json_files.insert(path);
+        }
     }
+    let mut found: Option<(PathBuf, String)> = None;
+    for path in json_files {
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let manifest: serde_json::Value =
+            serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+        match manifest.get("base_model_revision") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(pin)) => {
+                if let Some((prev_path, prev_pin)) = &found {
+                    ensure!(
+                        prev_pin == pin,
+                        "{} and {} state conflicting `base_model_revision` values (`{prev_pin}` vs `{pin}`)",
+                        prev_path.display(),
+                        path.display()
+                    );
+                } else {
+                    found = Some((path, pin.clone()));
+                }
+            }
+            Some(other) => bail!(
+                "{} states `base_model_revision` as {other}: state the pinned base release \
+                 `hf://<owner>/<name>@<revision>`",
+                path.display()
+            ),
+        }
+    }
+    Ok(found.map(|(_, pin)| pin))
 }
 
 /// Resolves every checkpoint `config` names through one `hlse-download` child (`download`,
@@ -381,36 +404,30 @@ fn resolve_through(
     })
 }
 
-/// How long a change's checkpoints may take to download before the change is refused. The
-/// download child reports that it is resolving every second while its transfer stalls, so the
-/// silence bound ([`download::SILENCE`]) does not end a stalled transfer: this bound does, whatever
-/// the download's own timeouts miss. It holds no lock meanwhile ([`resolve_checkpoints`]), so it
-/// delays only the change that waits on it.
-pub(crate) const FETCH_DEADLINE: Duration = Duration::from_secs(4 * 3600);
-
 /// Resolves every checkpoint `config` names, fetching what the local cache lacks, on the blocking
 /// pool: each through its lock in `locks` (a revision's record, for a revision started again; empty
-/// for a new revision) and otherwise through the reference `config` states. A resolution that has
-/// not ended by `deadline` is cancelled and fails.
+/// for a new revision) and otherwise through the reference `config` states.
 ///
-/// Dropping the returned future cancels the resolution: the download child is ended and reaped.
+/// Progress liveness is enforced by the `hlse-download` helper's progress-gated heartbeats
+/// (`download::SILENCE`) rather than an artificial wall-clock transfer cap. Dropping the returned
+/// future cancels the resolution: the download child is ended and reaped.
 ///
 /// # Errors
 ///
-/// As [`resolve_through`], and a resolution past `deadline`.
+/// As [`resolve_through`], including helper silence or cancellation.
 pub(crate) async fn resolve_checkpoints(
     config: &Config,
     locks: &Locks,
-    deadline: Duration,
 ) -> anyhow::Result<Checkpoints> {
-    resolve_within(config, locks, deadline, None).await
+    resolve_within(config, locks, None, None).await
 }
 
-/// [`resolve_checkpoints`] through `download`, the `hlse-download` child when one runs already.
+/// [`resolve_checkpoints`] through `download`, the `hlse-download` child when one runs already,
+/// with an optional outer wall-clock `deadline` (used by cancellation tests).
 async fn resolve_within(
     config: &Config,
     locks: &Locks,
-    deadline: Duration,
+    deadline: Option<Duration>,
     download: Option<download::Client>,
 ) -> anyhow::Result<Checkpoints> {
     let (cancel, cancellation) =
@@ -419,17 +436,20 @@ async fn resolve_within(
     let resolving = tokio::task::spawn_blocking(move || {
         resolve_through(&config, &locks, Some(&cancellation), download)
     });
-    let resolved = match tokio::time::timeout(deadline, resolving).await {
-        Ok(resolved) => resolved,
-        Err(_) => {
-            // Cancelling ends the download child, whose resolution then ends with the
-            // cancellation; the thread is left to end by itself.
-            drop(cancel);
-            bail!(
-                "the checkpoints did not download within {}s",
-                deadline.as_secs()
-            );
-        }
+    let resolved = match deadline {
+        Some(deadline) => match tokio::time::timeout(deadline, resolving).await {
+            Ok(resolved) => resolved,
+            Err(_) => {
+                // Cancelling ends the download child, whose resolution then ends with the
+                // cancellation; the thread is left to end by itself.
+                drop(cancel);
+                bail!(
+                    "the checkpoints did not download within {}s",
+                    deadline.as_secs()
+                );
+            }
+        },
+        None => resolving.await,
     };
     // `cancel` lives in this future: dropping the future before the resolution ends cancels it.
     drop(cancel);
@@ -678,12 +698,9 @@ mod tests {
         exposed
     }
 
-    /// Once an engine ended while another replica still serves, every gauge series its reports
-    /// wrote leaves `/metrics` (keeping the surviving replica's gauges intact), while monotonic
-    /// counters stay cumulative across live replica/topology changes (`DP4 -> TP4`, `DEP4 -> DP4`,
-    /// or replica relaunch) so deployment-wide counter sums never step backward. A replacement's
-    /// reports continue its replica's counters monotonically from the carried baseline, and once
-    /// the final engine in the deployment ends, every gauge and counter leaves `/metrics`.
+    /// Once an engine ends, its epoch-scoped live target partition leaves `/metrics` in O(1)
+    /// without disturbing surviving replicas or successor epochs, while SQL history retains every
+    /// epoch's buckets.
     #[test]
     fn an_ended_engines_series_leave_the_exposition() {
         let origin = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
@@ -700,8 +717,8 @@ mod tests {
         let observer = Arc::new(Observer::new(crate::updates::observe::span(
             &Config::default().service.update,
         )));
-        let report = |running: u64, kv_pages: u64| Stats::Scheduler {
-            epoch: 1,
+        let report = |epoch: u64, running: u64, kv_pages: u64| Stats::Scheduler {
+            epoch,
             scheduler: 0,
             stats: Box::new(proto::report::SchedulerStats {
                 revision: 1,
@@ -720,48 +737,52 @@ mod tests {
         let first = stats_sink(Arc::clone(&observer), recorder.clone(), 0);
         let lost = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
         tick(1);
-        first(report(3, 30));
-        lost(report(5, 50));
+        first(report(1, 3, 30));
+        lost(report(1, 5, 50));
         tick(2);
-        lost(Stats::Ended);
+        lost(Stats::Ended { epoch: 1 });
         let running = "hlse_scheduler_running_requests";
         let admitted = "hlse_scheduler_admitted_requests_total";
         assert_eq!(exposed(&recorder, running), [("0".to_owned(), 3.0)]);
-        assert_eq!(
-            exposed(&recorder, admitted),
-            [("0".to_owned(), 2.0), ("1".to_owned(), 2.0)]
-        );
+        assert_eq!(exposed(&recorder, admitted), [("0".to_owned(), 2.0)]);
         // Replica 0's device tier and its empty host tier.
         assert_eq!(
             exposed(&recorder, "hlse_kv_cache_used_pages"),
             [("0".to_owned(), 0.0), ("0".to_owned(), 30.0)]
         );
 
-        // Replica 1's next engine reports, and then the engine it replaced on another relaunch
-        // ends after its own last report: gauges follow the live engine while counters continue
-        // monotonically from the carried baseline (2.0 + 2.0 + 2.0 = 6.0).
-        let relaunched = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
+        // Overlapping relaunch on replica 1 (epoch 2 replaced by epoch 3): retiring epoch 2
+        // removes only epoch 2's live series while epoch 3 remains intact and SQL retains all 6.
         let replaced = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
+        let relaunched = stats_sink(Arc::clone(&observer), recorder.clone(), 1);
         tick(3);
-        replaced(report(7, 70));
+        replaced(report(2, 7, 70));
         tick(4);
-        relaunched(report(1, 10));
+        relaunched(report(3, 1, 10));
         tick(5);
-        replaced(Stats::Ended);
+        replaced(Stats::Ended { epoch: 2 });
         assert_eq!(
             exposed(&recorder, running),
             [("0".to_owned(), 3.0), ("1".to_owned(), 1.0)]
         );
         assert_eq!(
             exposed(&recorder, admitted),
-            [("0".to_owned(), 2.0), ("1".to_owned(), 6.0)]
+            [("0".to_owned(), 2.0), ("1".to_owned(), 2.0)]
+        );
+        assert_eq!(
+            recorder
+                .store()
+                .stats()
+                .series(admitted)
+                .label("replica", "1")
+                .window(Duration::from_secs(60))
+                .sum(),
+            Some(6.0)
         );
 
-        // Once the remaining surviving engines end, every gauge and monotonic counter leaves
-        // `/metrics` cleanly while the store keeps their history.
         tick(6);
-        first(Stats::Ended);
-        relaunched(Stats::Ended);
+        first(Stats::Ended { epoch: 1 });
+        relaunched(Stats::Ended { epoch: 3 });
         assert!(exposed(&recorder, running).is_empty());
         assert!(exposed(&recorder, admitted).is_empty());
         assert!(exposed(&recorder, "hlse_kv_cache_used_pages").is_empty());
@@ -1138,7 +1159,7 @@ mod tests {
         for _ in 0..100 {
             match download::Client::spawn(Command::new(script)) {
                 Ok(client) => return client,
-                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => panic!("spawning the stand-in download helper: {error}"),
@@ -1167,7 +1188,7 @@ mod tests {
         let fetched = resolve_within(
             &config,
             &Locks::default(),
-            Duration::from_millis(300),
+            Some(Duration::from_millis(300)),
             Some(client),
         )
         .await;

@@ -90,11 +90,26 @@ fn snapshots_and_retention_expose_exact_stats_and_events() {
             .is_empty()
     );
 
+    // Aging past fine retention yields coarse buckets with exact 5s `end_ns` (not hardcoded 1s).
+    at(&clock, 20.0);
+    let coarse = rows(&store, "stats", &[name], usize::MAX);
+    let coarse_rows = coarse.as_array().unwrap();
+    assert_eq!(coarse_rows.len(), 1);
+    assert_eq!(
+        coarse_rows[0]["end_ns"].as_i64().unwrap() - coarse_rows[0]["time"].as_i64().unwrap(),
+        5_000_000_000,
+        "coarse bucket must report its 5s tier width, not hardcoded 1s"
+    );
+
     // Aging past coarse retention folds into a single retired summary; forgetting drops it.
     at(&clock, 60.0);
     let aged = rows(&store, "stats", &[], usize::MAX);
     assert_eq!(aged.as_array().unwrap().len(), 1);
     assert_eq!(aged[0]["value"], 5.0);
+    assert_eq!(
+        aged[0]["end_ns"].as_i64().unwrap() - aged[0]["time"].as_i64().unwrap(),
+        5_000_000_000,
+    );
     store.forget(1);
     let forgotten = rows(&store, "stats", &[], usize::MAX);
     assert_eq!(forgotten.as_array().unwrap().len(), 0);
@@ -389,6 +404,13 @@ fn concurrent_writes_and_wait_free_prometheus_scrapes_are_exact_and_monotonic() 
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let store = Store::new(Arc::new(System), Retention::default()).unwrap();
+    store
+        .register_metric(
+            "hlse_expert_tokens_total",
+            Instrument::Counter,
+            ExportPolicy::HistoryOnly,
+        )
+        .unwrap();
     let writers = 6_usize;
     let iters = 1_500_usize;
     let done = Arc::new(AtomicBool::new(false));
@@ -521,26 +543,41 @@ fn concurrent_writes_and_wait_free_prometheus_scrapes_are_exact_and_monotonic() 
 fn stats_log_concurrent_usage_and_occupancy_retire_cleanly() {
     use proto::report::SchedulerStats;
 
-    let log = log::StatsLog::default();
+    let (store, _clock) = store(Retention::default());
+    let recorder = record::Recorder::new(store, 1);
     let threads = 4_usize;
     let per_thread = 1_000_u64;
+    let targets: Vec<_> = (0..threads).map(|_| recorder.target()).collect();
+
     std::thread::scope(|scope| {
-        for idx in 0..threads {
-            let log = log.clone();
+        for (idx, target) in targets.iter().enumerate() {
+            let log = Arc::clone(recorder.log());
             scope.spawn(move || {
                 for _ in 0..per_thread {
                     log.usage(10, 3);
                 }
-                let mut stats = SchedulerStats::default();
+                let mut stats = SchedulerStats {
+                    revision: 1,
+                    num_running_reqs: 4,
+                    num_waiting_reqs: 1,
+                    prefix_cache_usage: 0.5,
+                    ..SchedulerStats::default()
+                };
                 stats.prefix_cache_stats.base.queries = 100;
                 stats.prefix_cache_stats.base.hits = 75;
-                stats.prefix_cache_usage = 0.5;
-                log.scheduler(idx as u32, 0, 4, 1, &stats);
+                target.scheduler(
+                    record::Scheduler {
+                        replica: idx as u32,
+                        scheduler: 0,
+                        epoch: 1,
+                    },
+                    &stats,
+                );
             });
         }
     });
 
-    let line = log.take_line(2.0);
+    let line = recorder.log().take_line(2.0);
     assert_eq!(line.prompt_tokens, threads as u64 * per_thread * 10);
     assert_eq!(line.generation_tokens, threads as u64 * per_thread * 3);
     assert_eq!(line.running, threads as u64 * 4);
@@ -548,8 +585,11 @@ fn stats_log_concurrent_usage_and_occupancy_retire_cleanly() {
     assert!((line.cache_usage - 0.5).abs() < 1e-9);
     assert!((line.prefix_cache_hit_rate - 0.75).abs() < 1e-9);
 
-    // Next interval with no new reports clears both token sums and retired occupancy.
-    let idle = log.take_line(2.0);
+    // Retiring every active target clears occupancy immediately from the single live store.
+    for target in targets {
+        target.retire();
+    }
+    let idle = recorder.log().take_line(2.0);
     assert_eq!(
         (
             idle.prompt_tokens,
@@ -560,4 +600,34 @@ fn stats_log_concurrent_usage_and_occupancy_retire_cleanly() {
         (0, 0, 0, 0)
     );
     assert_eq!(idle.cache_usage, 0.0);
+}
+
+#[test]
+fn declarative_active_revision_only_policy_filters_older_revisions_from_metrics() {
+    let (store, clock) = store(Retention::default());
+    store
+        .register_metric(
+            "custom_profile_seconds",
+            Instrument::Histogram,
+            ExportPolicy::ActiveRevisionOnly,
+        )
+        .unwrap();
+    at(&clock, 1.0);
+    let rev1 = labels(&[("kernel", "old_kernel")]);
+    let rev2 = labels(&[("kernel", "new_kernel")]);
+    store
+        .observe("custom_profile_seconds", &rev1, 1, 0.002)
+        .unwrap();
+    store
+        .observe("custom_profile_seconds", &rev2, 2, 0.001)
+        .unwrap();
+
+    let prom_rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    let kernels: Vec<&str> = prom_rows
+        .iter()
+        .filter(|row| row["name"] == "custom_profile_seconds")
+        .filter_map(|row| row["labels"]["kernel"].as_str())
+        .collect();
+    assert_eq!(kernels, ["new_kernel"]);
 }

@@ -1,13 +1,12 @@
-//! The loop that hands every engine of the deployment its time series: the buckets of each
-//! metric the leader's observation store holds, which the engine keeps and lends its packages
-//! (`hlse::stats`: a schedule's, a controller's, a probe's readings).
+//! Incremental hand-over of observation time series to every serving engine so engine-hosted
+//! packages (`hlse::stats`) read fresh buckets without resending unchanged history.
 //!
-//! Once a [`PERIOD`] the loop reads each metric's buckets that began within the last [`RESENT`]
-//! (every label set and revision combined, as `Series::window` combines them) and sends them to
-//! every engine whose connection agreed on `proto::SERIES` or later. A bucket an engine holds is
-//! replaced by the one sent of its metric and start, so a bucket still filling, or one a late
-//! report added to, reaches the engine whole within [`RESENT`] of its start.
+//! Each connected engine tracks the last table write generation it successfully received. On each
+//! [`PERIOD`] tick, only fine buckets modified strictly after that generation (including late
+//! reports that folded into an earlier bucket within [`RESENT`]) are serialized and pushed; idle
+//! ticks skip locking the stats table altogether.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,43 +18,25 @@ use crate::engine::client::EngineOp;
 use crate::leader::Leader;
 use crate::observation::Stats;
 
-/// How often the engines are handed the series: the width of a bucket of the store's fine tier.
+/// How often dirty buckets are flushed to engines: the width of the store's fine tier.
 const PERIOD: Duration = Duration::from_secs(1);
 
-/// The span of the buckets each hand-over carries: a bucket is sent again for as long as a
-/// scheduler's report may still add to it.
+/// Maximum lookback span for late-arriving writes and initial hydration of a newly connected
+/// engine.
 const RESENT: Duration = Duration::from_secs(5);
 
-/// The buckets of every metric `stats` holds that began within the last [`RESENT`].
-pub(crate) fn recent(stats: &Stats) -> Vec<wire::SeriesMetric> {
-    stats
-        .names()
-        .into_iter()
-        .filter_map(|name| {
-            let window = stats.series(&name).window(RESENT);
-            let instrument = window.instrument()?;
-            let buckets: Vec<wire::SeriesBucket> = window
-                .buckets()
-                .iter()
-                .map(|(start, value)| wire::SeriesBucket {
-                    start_ns: *start,
-                    value: Some(value.into()),
-                })
-                .collect();
-            (!buckets.is_empty()).then(|| wire::SeriesMetric {
-                name,
-                instrument: wire::Instrument::from(instrument).into(),
-                buckets,
-            })
-        })
-        .collect()
+/// Returns `(current_generation, dirty_metrics)` for fine buckets within [`RESENT`] written
+/// strictly after `since_generation`.
+pub(crate) fn recent_since(stats: &Stats, since_generation: u64) -> (u64, Vec<wire::SeriesMetric>) {
+    stats.dirty_since(RESENT, since_generation)
 }
 
-/// Hands the engines of `leader`'s replicas the series of `stats` once a [`PERIOD`] until `stop`.
-/// A hand-over that fails is logged and the next one carries the buckets again.
+/// Incrementally hands each engine of `leader`'s replicas only the series buckets dirtied since
+/// its last successful delivery until `stop`.
 pub(crate) async fn run(leader: Arc<Leader>, stats: Stats, stop: CancellationToken) {
     let mut ticks = tokio::time::interval(PERIOD);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut synced: HashMap<usize, u64> = HashMap::new();
 
     loop {
         tokio::select! {
@@ -70,25 +51,47 @@ pub(crate) async fn run(leader: Arc<Leader>, stats: Stats, stop: CancellationTok
             .filter(|client| client.interface().is_some())
             .collect();
         if clients.is_empty() {
-            continue;
-        }
-        let metrics = recent(&stats);
-        if metrics.is_empty() {
+            synced.clear();
             continue;
         }
 
-        // Each engine is handed the buckets on its own, so a slow engine delays no other; one
-        // that has not answered within a period is handed the next buckets anyway.
-        for client in clients {
-            let metrics = metrics.clone();
-            tokio::spawn(async move {
-                let sent = tokio::time::timeout(PERIOD, client.operate(EngineOp::Series(metrics)));
-                match sent.await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(error)) => debug!(%error, "an engine was not handed the series"),
-                    Err(_) => debug!("an engine did not take the series within a period"),
+        let live_keys: Vec<usize> = clients.iter().map(|c| Arc::as_ptr(c) as usize).collect();
+        synced.retain(|key, _| live_keys.contains(key));
+
+        // Cache dirty snapshots per distinct `since_generation` within this tick so all synced
+        // engines sharing the same generation encode once.
+        let mut by_generation: HashMap<u64, (u64, Vec<wire::SeriesMetric>)> = HashMap::new();
+        let mut delivered = Vec::with_capacity(clients.len());
+
+        for (client, key) in clients.into_iter().zip(live_keys) {
+            let since = synced.get(&key).copied().unwrap_or(0);
+            let (gen_now, metrics) = by_generation
+                .entry(since)
+                .or_insert_with(|| recent_since(&stats, since));
+            if metrics.is_empty() {
+                synced.insert(key, *gen_now);
+                continue;
+            }
+            let target_gen = *gen_now;
+            let payload = metrics.clone();
+            delivered.push((
+                key,
+                target_gen,
+                tokio::spawn(async move {
+                    tokio::time::timeout(PERIOD, client.operate(EngineOp::Series(payload))).await
+                }),
+            ));
+        }
+
+        for (key, target_gen, task) in delivered {
+            match task.await {
+                Ok(Ok(Ok(_))) => {
+                    synced.insert(key, target_gen);
                 }
-            });
+                Ok(Ok(Err(error))) => debug!(%error, "an engine was not handed the series"),
+                Ok(Err(_)) => debug!("an engine did not take the series within a period"),
+                Err(_) => {}
+            }
         }
     }
 }
@@ -102,7 +105,6 @@ mod tests {
 
     use super::*;
 
-    /// A clock the test sets.
     struct Manual(Mutex<SystemTime>);
 
     impl Clock for Manual {
@@ -111,18 +113,14 @@ mod tests {
         }
     }
 
-    /// A hand-over carries each metric's buckets of the last [`RESENT`], every label set of a
-    /// bucket combined, under the metric's instrument; a metric with no bucket in that span is
-    /// not carried.
     #[test]
-    fn a_hand_over_carries_the_recent_buckets_of_each_metric() {
+    fn a_hand_over_carries_the_recent_buckets_and_skips_unchanged_history() {
         let origin = SystemTime::UNIX_EPOCH + Duration::from_secs(86_400);
         let clock = Arc::new(Manual(Mutex::new(origin)));
         let store = Store::new(Arc::clone(&clock) as Arc<dyn Clock>, Retention::default())
             .expect("the default retention is valid");
         let replica = |name: &str| -> Labels { [("replica".to_owned(), name.to_owned())].into() };
 
-        // One write a second for ten seconds on each of two replicas, and an older metric.
         store.add("stale_total", &replica("0"), 1, 1.0).unwrap();
         for second in 0..10 {
             *service::lock(&clock.0) = origin + Duration::from_secs(20 + second);
@@ -134,14 +132,12 @@ mod tests {
                 .unwrap();
         }
 
-        let metrics = recent(&store.stats());
+        let (gen1, metrics) = recent_since(&store.stats(), 0);
         let names: Vec<&str> = metrics.iter().map(|metric| metric.name.as_str()).collect();
         assert_eq!(names, ["tokens_total", "ttft_seconds"]);
 
         let tokens = &metrics[0];
         assert_eq!(tokens.instrument(), wire::Instrument::Counter);
-        // At second 29 the last five seconds begin at second 24: the buckets of seconds
-        // 24..=29, each the sum of both replicas' writes.
         assert_eq!(tokens.buckets.len(), 6);
         let start =
             |second: u64| i64::try_from((Duration::from_secs(86_400 + second)).as_nanos()).unwrap();
@@ -155,5 +151,25 @@ mod tests {
         }
         assert_eq!(metrics[1].instrument(), wire::Instrument::Histogram);
         assert_eq!(metrics[1].buckets.len(), 6);
+
+        // Idle tick after syncing: zero unchanged buckets resent.
+        let (gen2, idle) = recent_since(&store.stats(), gen1);
+        assert_eq!(gen2, gen1);
+        assert!(idle.is_empty());
+
+        // Late write into an earlier bucket within RESENT dirties only that single bucket.
+        *service::lock(&clock.0) = origin + Duration::from_secs(26);
+        store.add("tokens_total", &replica("0"), 1, 2.0).unwrap();
+        *service::lock(&clock.0) = origin + Duration::from_secs(29);
+        let (gen3, delta) = recent_since(&store.stats(), gen2);
+        assert!(gen3 > gen2);
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].name, "tokens_total");
+        assert_eq!(delta[0].buckets.len(), 1);
+        assert_eq!(delta[0].buckets[0].start_ns, start(26));
+        assert_eq!(
+            delta[0].buckets[0].value,
+            Some(wire::series_bucket::Value::Number(8.0))
+        );
     }
 }

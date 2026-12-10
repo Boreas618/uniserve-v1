@@ -8,7 +8,7 @@ use hlse_core::{Access, Fault, Handle};
 use wasmtime::{Caller, Linker, Memory, TypedFunc};
 
 use super::store::{
-    Entry, KERNEL, ModuleExports, Origin, Span, StoreState, clear_replenished, exchange_respond,
+    Entry, Host, KERNEL, ModuleExports, Origin, Span, clear_replenished, exchange_respond,
     memory_slice, observe, peek_trap, take_replenished,
 };
 use crate::objects::Objects;
@@ -18,8 +18,8 @@ use crate::{Error, Result};
 pub(crate) const PROBE: &str = "probe";
 
 /// Process-wide pre-linked `hlse` boundary import linker shared across instantiations.
-pub(crate) fn shared_linker() -> Result<&'static Linker<StoreState>> {
-    static LINKER: OnceLock<std::result::Result<Linker<StoreState>, String>> = OnceLock::new();
+pub(crate) fn shared_linker() -> Result<&'static Linker<Host>> {
+    static LINKER: OnceLock<std::result::Result<Linker<Host>, String>> = OnceLock::new();
     let linker = LINKER.get_or_init(|| {
         let engine = crate::engine().map_err(|error| error.to_string())?;
         let mut linker = Linker::new(engine);
@@ -30,12 +30,12 @@ pub(crate) fn shared_linker() -> Result<&'static Linker<StoreState>> {
 }
 
 /// Returns the cached [`ModuleExports`] for the currently active wasm instance.
-fn active_exports(caller: &Caller<'_, StoreState>) -> Option<Arc<ModuleExports>> {
+fn active_exports(caller: &Caller<'_, Host>) -> Option<Arc<ModuleExports>> {
     caller.data().exports(caller.data().active_origin)
 }
 
 /// Returns the linear memory of the currently executing module, using cached exports first.
-fn active_memory(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<Memory> {
+fn active_memory(caller: &mut Caller<'_, Host>) -> wasmtime::Result<Memory> {
     if let Some(memory) = caller.data().memory(caller.data().active_origin) {
         return Ok(memory);
     }
@@ -49,7 +49,7 @@ fn active_memory(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<Memory
 ///
 /// Empty slices return `0` (`pack(0, 0)`) directly without calling `hlse_alloc`: the guest's
 /// `abi::guest::take(0)` returns an empty `Vec` without calling `hlse_free`.
-fn give(caller: &mut Caller<'_, StoreState>, bytes: &[u8]) -> wasmtime::Result<u64> {
+fn give(caller: &mut Caller<'_, Host>, bytes: &[u8]) -> wasmtime::Result<u64> {
     if bytes.is_empty() {
         return Ok(0);
     }
@@ -100,13 +100,13 @@ pub(super) fn encode_inline_object_reply(reply: &[u8]) -> Option<i64> {
 }
 
 /// Records an application error for `hlse::error` and returns [`abi::FAILED`].
-fn failed(caller: &mut Caller<'_, StoreState>, error: String) -> i32 {
+fn failed(caller: &mut Caller<'_, Host>, error: String) -> i32 {
     caller.data_mut().error = error;
     abi::FAILED
 }
 
 /// Records a boundary [`Fault`] and returns a wasmtime trap immediately aborting the call.
-fn fault_trap(caller: &mut Caller<'_, StoreState>, fault: Fault) -> wasmtime::Error {
+fn fault_trap(caller: &mut Caller<'_, Host>, fault: Fault) -> wasmtime::Error {
     let message = fault.to_string();
     caller.data_mut().fault = Some(fault);
     wasmtime::Error::msg(message)
@@ -130,7 +130,7 @@ fn check_raw_operator_arguments(
     pointer: u32,
     count: u32,
 ) -> wasmtime::Result<std::result::Result<(), Fault>> {
-    const INLINE_BORROWS: usize = 16;
+    use crate::objects::INLINE_BORROWS;
 
     let total_bytes = count
         .checked_mul(ARG_ENTRY as u32)
@@ -203,7 +203,7 @@ fn check_raw_operator_arguments(
 
 /// Decodes operator call arguments from `entries` directly out of the caller's linear memory.
 fn decode_arguments(
-    caller: &mut Caller<'_, StoreState>,
+    caller: &mut Caller<'_, Host>,
     memory: &Memory,
     pointer: u32,
     count: u32,
@@ -247,7 +247,7 @@ fn decode_arguments(
 /// completes in 1 boundary crossing (zero host `alloc`/`memory.write`/`free` crossings on
 /// `Ok(())`), falling back to stack-encoded `alloc` + `invoke` + `free` for older modules.
 fn launch_same_instance(
-    caller: &mut Caller<'_, StoreState>,
+    caller: &mut Caller<'_, Host>,
     entry: Entry,
     typed: u32,
 ) -> wasmtime::Result<std::result::Result<(), String>> {
@@ -309,7 +309,7 @@ fn launch_same_instance(
 /// under handles of the caller's table, the arguments are the caller's again
 /// (`Objects::inherit`), and what else was lent for the call ends (`Handles::unnest`).
 fn launch_cross_instance(
-    caller: &mut Caller<'_, StoreState>,
+    caller: &mut Caller<'_, Host>,
     caller_mem: &Memory,
     entry: Entry,
     arguments: &[Argument],
@@ -445,7 +445,7 @@ fn launch_cross_instance(
 /// Ends the callee's call of a [`launch_cross_instance`]: every argument `lent` on from the
 /// caller's table (`here`) to the callee's (`there`) comes back to the caller, and what else was
 /// lent to the callee for the call ends.
-fn inherit(state: &mut StoreState, (here, there): (usize, usize), lent: &[(Handle, Handle)]) {
+fn inherit(state: &mut Host, (here, there): (usize, usize), lent: &[(Handle, Handle)]) {
     for (handle, callee_handle) in lent {
         // The callee can neither release an argument (it is lent for its call) nor take one
         // (only the base takes back what it lent), so each is in its table to come back.
@@ -465,7 +465,7 @@ fn inherit(state: &mut StoreState, (here, there): (usize, usize), lent: &[(Handl
     reason = "paired shadow comparison needs caller memory, entry, launch mode, and decoded args"
 )]
 fn compared_module(
-    caller: &mut Caller<'_, StoreState>,
+    caller: &mut Caller<'_, Host>,
     caller_mem: &Memory,
     key: &str,
     entry: Entry,
@@ -585,7 +585,7 @@ const INLINE_KEY_BYTES: usize = 128;
 
 /// Links the base's imports of the `hlse` module (`register`, `object`, `startup`, `call`,
 /// `invoke_mounted`, `error`, `panic`, `probe`), each a host function below, onto `linker`.
-pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
+pub(crate) fn link(linker: &mut Linker<Host>) -> wasmtime::Result<()> {
     const M: &str = abi::IMPORTS;
 
     linker.func_wrap(M, "register", register)?;
@@ -603,7 +603,7 @@ pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
 /// `register`: records a registration of the calling module (its interface, key, entry and
 /// dispatch index) in the instance's table, before `main` returns and seals it.
 fn register(
-    mut caller: Caller<'_, StoreState>,
+    mut caller: Caller<'_, Host>,
     interface: u32,
     interface_len: u32,
     key: u32,
@@ -648,7 +648,7 @@ fn register(
 /// over the built-in module, or a second package's in the same module, would cover the base's
 /// and decide every request's length and every token's cache slot. A module instantiated alone
 /// (`Instance`, which reads a module's registrations) is the bottom of its own table.
-fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> {
+fn reservation(state: &Host, interface: &str, key: &str) -> Option<Fault> {
     if interface != KERNEL {
         return None;
     }
@@ -659,8 +659,7 @@ fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> 
              the base's own accounts and is the built-in packages' alone"
         ))
     };
-    let over_builtins =
-        state.active_origin == Origin::Deployment && state.builtins_exports.is_some();
+    let over_builtins = state.active_origin == Origin::Deployment && state.has_builtins();
     let again = state
         .registered
         .iter()
@@ -675,7 +674,7 @@ fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> 
 /// `object`: calls `method` of the object behind `handle` (an `interface` the instance holds)
 /// with `input`, its reply returned inline when it fits an `i64`, else lent in linear memory.
 fn object(
-    mut caller: Caller<'_, StoreState>,
+    mut caller: Caller<'_, Host>,
     handle: u32,
     interface: u32,
     interface_len: u32,
@@ -689,15 +688,16 @@ fn object(
         let (data, state) = memory.data_and_store_mut(&mut caller);
         let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
         let input = memory_slice(data, input_ptr, input_len)?;
-        // A charged backend bounds its wait by what the call's deadline leaves, restored by RAII
-        // even on unwind.
-        let _remaining_guard =
-            crate::egress::with_remaining(state.wasm_remaining_ticks.map(|ticks| {
-                std::time::Duration::from_millis(ticks.saturating_mul(crate::EPOCH_TICK_MS))
-            }));
-        let outcome = state
-            .objects
-            .dispatch_object(handle, interface, method, input);
+        // A charged backend bounds its wait by what the call's deadline leaves, restored even on
+        // unwind.
+        let remaining = state.wasm_remaining_ticks.map(|ticks| {
+            std::time::Duration::from_millis(ticks.saturating_mul(crate::EPOCH_TICK_MS))
+        });
+        let outcome = crate::egress::with_remaining(remaining, || {
+            state
+                .objects
+                .dispatch_object(handle, interface, method, input)
+        });
 
         // A charged service's time counts as the instance's own: once it spends the
         // call's remaining deadline, the return into the instance traps with
@@ -739,7 +739,7 @@ fn object(
 
 /// `startup`: the handle of the object of `interface` the base lent the instance at its start.
 fn startup(
-    mut caller: Caller<'_, StoreState>,
+    mut caller: Caller<'_, Host>,
     interface: u32,
     interface_len: u32,
 ) -> wasmtime::Result<i64> {
@@ -762,7 +762,7 @@ fn startup(
 /// `call`: runs the kernel `key` on the tensor arguments the instance passes, each handle checked
 /// in the instance's own table before any kernel or operator backend is reached.
 fn call(
-    mut caller: Caller<'_, StoreState>,
+    mut caller: Caller<'_, Host>,
     key_ptr: u32,
     key_len: u32,
     typed: u32,
@@ -864,7 +864,7 @@ fn call(
 
             // A trap out of the kernel's call is the fault of the innermost kernel of the
             // deployment's module it unwound, which the registry takes down. Track the active
-            // kernel entry on `StoreState::calls` (which always unwinds on host return or trap) so
+            // kernel entry on `Host::calls` (which always unwinds on host return or trap) so
             // same-entry re-entrancy is rejected before entering Wasm without mutating guest table
             // state across trap boundaries.
             let launched = if caller.data().calls.contains(&entry) {
@@ -958,7 +958,7 @@ fn call(
     reason = "the import's wasm signature: two strings, a method and an input in linear memory"
 )]
 fn invoke_mounted(
-    mut caller: Caller<'_, StoreState>,
+    mut caller: Caller<'_, Host>,
     interface: u32,
     interface_len: u32,
     key: u32,
@@ -977,7 +977,7 @@ fn invoke_mounted(
         (interface, key, input)
     };
     let failure =
-        |caller: &mut Caller<'_, StoreState>, error: String| Ok(i64::from(failed(caller, error)));
+        |caller: &mut Caller<'_, Host>, error: String| Ok(i64::from(failed(caller, error)));
 
     // The implementation mounted at the path that covers `key`, as a kernel's call
     // resolves its kernel by the longest registered path.
@@ -1062,13 +1062,13 @@ fn invoke_mounted(
 }
 
 /// `error`: lends the instance the message of its last failed import call.
-fn error(mut caller: Caller<'_, StoreState>) -> wasmtime::Result<u64> {
+fn error(mut caller: Caller<'_, Host>) -> wasmtime::Result<u64> {
     let error = std::mem::take(&mut caller.data_mut().error);
     give(&mut caller, error.as_bytes())
 }
 
 /// `panic`: records the message of the instance's panic, which the trap that follows reports.
-fn panic(mut caller: Caller<'_, StoreState>, pointer: u32, len: u32) -> wasmtime::Result<()> {
+fn panic(mut caller: Caller<'_, Host>, pointer: u32, len: u32) -> wasmtime::Result<()> {
     let memory = active_memory(&mut caller)?;
     let message =
         std::str::from_utf8(memory_slice(memory.data(&caller), pointer, len)?)?.to_owned();
@@ -1077,6 +1077,6 @@ fn panic(mut caller: Caller<'_, StoreState>, pointer: u32, len: u32) -> wasmtime
 }
 
 /// [`PROBE`]: notes the entry (`exit == 0`) or exit of the rewritten function `function`.
-fn probe(mut caller: Caller<'_, StoreState>, function: u32, exit: u32) {
+fn probe(mut caller: Caller<'_, Host>, function: u32, exit: u32) {
     caller.data_mut().objects.notify_probe(function, exit != 0);
 }

@@ -12,7 +12,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
-use futures::future::BoxFuture;
 use proto::admin::Phase;
 use proto::checkpoint::Locks;
 use tokio_util::sync::CancellationToken;
@@ -20,20 +19,20 @@ use tracing::{debug, info, warn};
 
 use super::bridge::{Bridge, service_unavailable};
 use super::checkpoint::{self, Change, ExecContext, Next, Resumed, StreamSnapshot, Submitted};
-use super::responses::{ActiveStreams, InFlightTracker};
+use super::responses::ActiveStreams;
 use super::status::{self, NodeState};
 use crate::config::{AdminConfig, Config, ServerConfig, Stated};
-use crate::connections::command::{self, CommandService};
+use crate::connections::command;
 use crate::connections::listener::{Listener, ListenerSnapshot};
 use crate::connections::ready::{Ready, create_instance};
 use crate::connections::{ConnectionManager, Consumer};
-use crate::leader::{DeploymentSpans, Leader};
+use crate::leader::Leader;
 use crate::observation::Kind;
 use crate::observation::format;
 use crate::observation::record::Recorder;
 use crate::package::Package;
 use crate::package::revision::{
-    Handing, KEPT, Record, Revisions, Status, SwitchoverAnswer, SwitchoverOutcome,
+    KEPT, Record, Revisions, Status, Switching, SwitchoverAnswer, SwitchoverOutcome,
 };
 use crate::package::trace::Trace;
 use crate::supervision::{Daemon, IncomingSwitchover, MemberEnded, Starting};
@@ -49,7 +48,7 @@ use converge::Followed;
 pub(crate) use converge::roll_back_members;
 mod member;
 pub(crate) use member::run_resumed_member;
-use member::{HandingRecovery, member, recover_handing};
+use member::{SwitchingRecovery, member, recover_switching};
 
 pub(super) const START: &str = "start";
 
@@ -63,8 +62,8 @@ enum Serving {
     Idle,
     Starting,
     Deployment(Arc<LiveDeployment>),
-    /// Frozen while handing leadership over to another host (`Leadership.tla`: `handing`).
-    Handing,
+    /// Frozen while switching leadership over to another host (`Leadership.tla`: `handing`).
+    Switching,
     Stopping,
 }
 
@@ -111,7 +110,7 @@ pub(crate) struct Start {
 }
 
 /// The node's state.
-struct Node {
+pub(crate) struct Node {
     server: ServerConfig,
     address: AdminConfig,
     deployment: String,
@@ -126,9 +125,9 @@ struct Node {
     shutdown: CancellationToken,
     serving: Mutex<Serving>,
     applying: tokio::sync::Mutex<()>,
-    /// Set once a planned leader handover has completed (`OldEnd`): the command reply triggers
+    /// Set once a planned leader switchover has completed (`OldEnd`): the command reply triggers
     /// clean daemon exit immediately after flushing `Report::Ended`.
-    handed: AtomicBool,
+    switched: AtomicBool,
     trace: std::sync::OnceLock<Option<Arc<Trace>>>,
 }
 
@@ -213,6 +212,7 @@ pub async fn serve(
     package: Package,
     node: Option<String>,
     ready: Option<service::ReadyFd>,
+    start_lock: Option<command::StartLock>,
     shutdown: CancellationToken,
 ) -> Result<()> {
     // The image an exec runs again is copied into memory now, while its pages are cached from
@@ -229,6 +229,7 @@ pub async fn serve(
             deployment,
             identity,
             ready,
+            start_lock,
             shutdown,
         ))
         .await;
@@ -239,26 +240,26 @@ pub async fn serve(
         .context("invalid serving configuration")?;
 
     let revisions = Revisions::open(crate::package::revision::directory(&deployment)?)?;
-    if let Some(handing) = revisions.handing()? {
-        // `Leadership.tla::RestartNode`: a node that crashed while `handing` never leads or
+    if let Some(switching) = revisions.switching()? {
+        // `Leadership.tla::RestartNode`: a node that crashed while switching never leads or
         // applies again until the target confirms whether it took the revision.
-        match recover_handing(handing, &deployment, &package.config, shutdown.clone()).await? {
-            HandingRecovery::Taken => {
+        match recover_switching(switching, &deployment, &package.config, shutdown.clone()).await? {
+            SwitchingRecovery::Taken => {
                 revisions.remove_all()?;
                 info!(
                     deployment = %deployment,
-                    "target confirmed leader handover; removed old state directory and exiting"
+                    "target confirmed leader switchover; removed old state directory and exiting"
                 );
                 return Ok(());
             }
-            HandingRecovery::Resume => {
-                revisions.clear_handing()?;
+            SwitchingRecovery::Resume => {
+                revisions.clear_switching()?;
                 info!(
                     deployment = %deployment,
-                    "target did not take leader handover; resuming leader from current revision"
+                    "target did not take leader switchover; resuming leader from current revision"
                 );
             }
-            HandingRecovery::Stopped => return Ok(()),
+            SwitchingRecovery::Stopped => return Ok(()),
         }
     }
     revisions.abandon()?;
@@ -272,6 +273,9 @@ pub async fn serve(
     let admin = Listener::bind_over(&admin_path, 0o600)
         .with_context(|| format!("binding the admin socket {}", admin_path.display()))?;
     let command = command::Listener::bind(&deployment)?;
+    // `daemon.sock` is now bound and accepting connections; release `start.lock` so concurrent
+    // `hlse serve` invocations connect as updates rather than racing startup.
+    drop(start_lock);
     let join = identity.join.as_ref().map(Daemon::bind_join).transpose()?;
     ready.set_endpoints(
         Some(listener.endpoint()?),
@@ -425,7 +429,7 @@ pub(crate) async fn run_with_admin(
         shutdown,
         serving: Mutex::new(Serving::Idle),
         applying: tokio::sync::Mutex::new(()),
-        handed: AtomicBool::new(false),
+        switched: AtomicBool::new(false),
         trace: std::sync::OnceLock::new(),
     });
     // Until a deployment's engines serve (`Node::serve`), the node answers by itself.
@@ -437,11 +441,7 @@ pub(crate) async fn run_with_admin(
             })));
     }
 
-    command::serve(
-        command,
-        Arc::clone(&node) as Arc<dyn CommandService>,
-        &node.shutdown,
-    );
+    command::serve(command, Arc::clone(&node), &node.shutdown);
     let (routed, routes) = tokio::sync::oneshot::channel();
     let mut own = Some(match first {
         First::Package { package, join } => {
@@ -519,7 +519,7 @@ pub(crate) async fn run_with_admin(
             admin_server.abort();
         }
     }
-    if node.handed.load(Ordering::Acquire)
+    if node.switched.load(Ordering::Acquire)
         && let Ok(socket) = command::socket(&node.deployment)
         && let Some(dir) = socket.parent()
     {
@@ -529,50 +529,6 @@ pub(crate) async fn run_with_admin(
         return Err(error);
     }
     served
-}
-
-impl CommandService for Node {
-    fn submit(
-        &self,
-        address: String,
-        image: PathBuf,
-        sysroot: Option<builder::sysroot::Named>,
-        held: CancellationToken,
-        connection: Option<OwnedFd>,
-    ) -> BoxFuture<'_, Result<Record, String>> {
-        Box::pin(self.submit_package(address, image, sysroot, held, connection))
-    }
-
-    fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
-        self.phases()
-    }
-
-    fn probe_line(&self, span: Duration) -> Option<String> {
-        self.probe_line_completed(span)
-    }
-
-    fn probe_comparison(&self, switched: i64, span: Duration) -> Vec<String> {
-        format::comparison(
-            &self.recorder.store().stats(),
-            &self.recorder.probed(),
-            switched,
-            span,
-        )
-    }
-
-    fn series(&self, names: &[String], last: Duration, every: Duration) -> Vec<String> {
-        let names = match names {
-            [] => self.recorder.probed(),
-            names => names.to_vec(),
-        };
-        format::series(&self.recorder.store().stats(), &names, last, every)
-    }
-
-    fn on_ended(&self) {
-        if self.handed.load(Ordering::Acquire) {
-            self.shutdown.cancel();
-        }
-    }
 }
 
 impl Node {
@@ -601,7 +557,7 @@ impl Node {
         *service::lock(&self.serving) = serving;
     }
 
-    fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
+    pub(crate) fn phases(&self) -> Option<tokio::sync::watch::Receiver<Option<(u64, Phase)>>> {
         self.live().map(|live| live.leader.update_watch())
     }
 
@@ -613,12 +569,35 @@ impl Node {
         )
     }
 
-    fn probe_line_completed(&self, span: Duration) -> Option<String> {
+    pub(crate) fn probe_line_completed(&self, span: Duration) -> Option<String> {
         format::completed_line(
             &self.recorder.store().stats(),
             &self.recorder.probed(),
             span,
         )
+    }
+
+    pub(crate) fn probe_comparison(&self, switched: i64, span: Duration) -> Vec<String> {
+        format::comparison(
+            &self.recorder.store().stats(),
+            &self.recorder.probed(),
+            switched,
+            span,
+        )
+    }
+
+    pub(crate) fn series(&self, names: &[String], last: Duration, every: Duration) -> Vec<String> {
+        let names = match names {
+            [] => self.recorder.probed(),
+            names => names.to_vec(),
+        };
+        format::series(&self.recorder.store().stats(), &names, last, every)
+    }
+
+    pub(crate) fn on_ended(&self) {
+        if self.switched.load(Ordering::Acquire) {
+            self.shutdown.cancel();
+        }
     }
 
     /// Applies the package at `address`, which a command running `image` in an environment that
@@ -630,7 +609,7 @@ impl Node {
     /// it and the deployment serves the built-in packages, compile environment and engines of the
     /// command's sysroot. Otherwise this daemon reads and applies it. A command whose environment
     /// could not be read (`None`) states this daemon's sysroot.
-    async fn submit_package(
+    pub(crate) async fn submit_package(
         &self,
         address: String,
         image: PathBuf,
@@ -695,7 +674,7 @@ impl Node {
     fn live(&self) -> Option<Arc<LiveDeployment>> {
         match &*service::lock(&self.serving) {
             Serving::Deployment(live) => Some(Arc::clone(live)),
-            Serving::Idle | Serving::Starting | Serving::Handing | Serving::Stopping => None,
+            Serving::Idle | Serving::Starting | Serving::Switching | Serving::Stopping => None,
         }
     }
 
@@ -706,7 +685,7 @@ impl Node {
             deployment: self.deployment.clone(),
             instance: self.instance.clone(),
             connections: Arc::clone(&self.connections),
-            active_streams: Arc::clone(&self.active_streams) as Arc<dyn checkpoint::StreamPauser>,
+            active_streams: Arc::clone(&self.active_streams),
             listeners,
             fds,
             leader: Arc::clone(&live.leader),
@@ -842,11 +821,7 @@ impl Node {
         let name = crate::config::served_model_name(config).to_owned();
         self.set(Serving::Starting);
         status::node(&self.recorder, NodeState::Starting, &name, None);
-        let resolving = crate::leader::prepare::resolve_checkpoints(
-            config,
-            locks,
-            crate::leader::prepare::FETCH_DEADLINE,
-        );
+        let resolving = crate::leader::prepare::resolve_checkpoints(config, locks);
         tokio::select! {
             resolved = resolving => match resolved {
                 Ok(checkpoints) => Ok(Some(checkpoints)),
@@ -1065,9 +1040,16 @@ impl Node {
             lent_to,
             status_stop.clone(),
         ));
-        self.recorder
-            .store()
-            .read_spans(Some(Arc::new(DeploymentSpans(Arc::downgrade(&leader)))));
+        let span_leader = Arc::downgrade(&leader);
+        self.recorder.store().read_spans(Some(Arc::new(move || {
+            let leader = span_leader.upgrade();
+            Box::pin(async move {
+                match leader {
+                    Some(leader) => leader.spans().await,
+                    None => Vec::new(),
+                }
+            })
+        })));
         self.set(Serving::Deployment(Arc::new(LiveDeployment {
             leader: Arc::clone(&leader),
             daemon: Arc::clone(&daemon),
@@ -1083,7 +1065,6 @@ impl Node {
                 &config.service.server,
                 &config.checkpoint.media,
             ));
-        let in_flight = Arc::new(InFlightTracker::default());
         // The media the deployment's video requests name by URL resolve under its policy here,
         // on the leader, where its media directory lies.
         let media = Arc::new(
@@ -1097,7 +1078,6 @@ impl Node {
             self.recorder.clone(),
             &self.connections,
             Arc::clone(&self.active_streams),
-            Arc::clone(&in_flight),
             egress_stop.clone(),
             media,
         );
@@ -1157,7 +1137,7 @@ impl Node {
         token.cancelled().await;
         printer.abort();
         generations.abort();
-        if self.handed.load(Ordering::Acquire) {
+        if self.switched.load(Ordering::Acquire) {
             status_stop.cancel();
             egress_stop.cancel();
             self.active_streams.set_resume(None);
@@ -1165,7 +1145,7 @@ impl Node {
             self.recorder.store().read_spans(None);
             info!(
                 deployment = name,
-                "old leader exited after planned handover"
+                "old leader exited after planned switchover"
             );
             return Ok(());
         }
@@ -1197,7 +1177,7 @@ impl Node {
                 },
                 async {
                     leader.drained().await;
-                    in_flight.drained().await;
+                    self.active_streams.drained().await;
                 },
             );
             self.connections.flush_outbound().await;
@@ -1208,7 +1188,7 @@ impl Node {
         if drained.is_err() {
             warn!(
                 deployment = name,
-                in_flight = in_flight.count(),
+                in_flight = self.active_streams.count(),
                 controllers_lent_stopping = *lent.borrow() >= stopping,
                 "the shutdown budget ran out; requests in flight abort"
             );
@@ -1273,11 +1253,11 @@ impl Node {
             };
             if matches!(
                 *service::lock(&self.serving),
-                Serving::Stopping | Serving::Handing
+                Serving::Stopping | Serving::Switching
             ) {
                 info!(
                     controller = proposal.controller,
-                    "a controller's options are not submitted while stopping or handing over"
+                    "a controller's options are not submitted while stopping or switching over"
                 );
                 continue;
             }
@@ -1426,13 +1406,10 @@ impl Node {
         // takes the deployment's turn, so no other change, and no replica's replacement, waits on
         // a download; the resolution is bounded and cancelled with this future. The revision
         // records what they resolved to, and every engine the change launches opens it.
-        let checkpoints = crate::leader::prepare::resolve_checkpoints(
-            &package.config,
-            &Locks::default(),
-            crate::leader::prepare::FETCH_DEADLINE,
-        )
-        .await
-        .map_err(ChangeError::state)?;
+        let checkpoints =
+            crate::leader::prepare::resolve_checkpoints(&package.config, &Locks::default())
+                .await
+                .map_err(ChangeError::state)?;
         // A package that steers the epoch update in flight is an input of that update: it takes
         // no turn of its own, which the update's change holds until the update ended.
         if let Some(record) = Box::pin(self.steer(&package, submitter)).await? {

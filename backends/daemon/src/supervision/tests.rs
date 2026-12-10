@@ -1154,18 +1154,17 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
     assert!(pid_alive(spawned.pid));
 
     let member_thread = std::thread::spawn(move || {
-        let MemberEnded::Exec(incoming) = member.wait_member().unwrap() else {
+        let MemberEnded::Exec { request, state } = member.wait_member().unwrap() else {
             panic!("expected MemberEnded::Exec");
         };
-        assert_eq!(incoming.request.image, "/opt/hlse/next");
-        assert_eq!(incoming.request.digest, "abc123");
-        assert!(incoming.request.has_sysroot);
-        assert_eq!(incoming.request.sysroot, "/opt/hlse/sysroot");
-        let id = incoming.request.id;
+        assert_eq!(request.image, "/opt/hlse/next");
+        assert_eq!(request.digest, "abc123");
+        assert!(request.has_sysroot);
+        assert_eq!(request.sysroot, "/opt/hlse/sysroot");
+        let id = request.id;
         // Exercise the full ServiceSnapshot::Member checkpoint -> restore round trip.
         let mut fds = ::service::FdTable::new();
-        let snap = incoming
-            .state
+        let snap = state
             .checkpoint(&mut fds)
             .map_err(|failure| failure.error)
             .unwrap();
@@ -1187,15 +1186,15 @@ fn member_exec_handoff_preserves_running_process_and_commits() {
         Daemon::resume_member_state(*state).unwrap()
     });
 
-    let outcome = leader
+    let (succeeded, errors) = leader
         .member_exec(
             "/opt/hlse/next".to_owned(),
             "abc123".to_owned(),
             Some(Some("/opt/hlse/sysroot".to_owned())),
         )
         .unwrap();
-    assert_eq!(outcome.succeeded, vec!["member".to_owned()]);
-    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(succeeded, vec!["member".to_owned()]);
+    assert!(errors.is_empty(), "{errors:?}");
     assert!(
         pid_alive(spawned.pid),
         "supervised engine on member must survive member exec handoff"
@@ -1270,14 +1269,13 @@ fn member_exec_partial_failure_rolls_back_upgraded_member() {
     };
 
     let m1_thread = std::thread::spawn(move || {
-        let MemberEnded::Exec(mut incoming) = m1.wait_member().unwrap() else {
+        let MemberEnded::Exec { request, mut state } = m1.wait_member().unwrap() else {
             panic!("m1 expected MemberEnded::Exec");
         };
-        incoming
-            .state
-            .reply_member_exec(incoming.request.id, true, String::new())
+        state
+            .reply_member_exec(request.id, true, String::new())
             .unwrap();
-        let m1 = Daemon::resume_member_state(incoming.state).unwrap();
+        let m1 = Daemon::resume_member_state(*state).unwrap();
 
         let MemberEnded::ExecRollback { id, mut state } = m1.wait_member().unwrap() else {
             panic!("m1 expected MemberEnded::ExecRollback");
@@ -1286,34 +1284,31 @@ fn member_exec_partial_failure_rolls_back_upgraded_member() {
         Daemon::resume_member_state(*state).unwrap()
     });
     let m2_thread = std::thread::spawn(move || {
-        let MemberEnded::Exec(mut incoming) = m2.wait_member().unwrap() else {
+        let MemberEnded::Exec { request, mut state } = m2.wait_member().unwrap() else {
             panic!("m2 expected MemberEnded::Exec");
         };
-        incoming
-            .state
+        state
             .reply_member_exec(
-                incoming.request.id,
+                request.id,
                 false,
                 "opening /missing/hlse: ENOENT".to_owned(),
             )
             .unwrap();
-        Daemon::resume_member_state(incoming.state).unwrap()
+        Daemon::resume_member_state(*state).unwrap()
     });
 
-    let outcome = leader
+    let (succeeded, errors) = leader
         .member_exec("/missing/hlse".to_owned(), "deadbeef".to_owned(), None)
         .unwrap();
-    assert_eq!(outcome.succeeded, vec!["m1".to_owned()]);
+    assert_eq!(succeeded, vec!["m1".to_owned()]);
     assert_eq!(
-        outcome.errors,
+        errors,
         vec![("m2".to_owned(), "opening /missing/hlse: ENOENT".to_owned())]
     );
 
-    let rb = leader
-        .member_exec_rollback(Some(outcome.succeeded))
-        .unwrap();
-    assert_eq!(rb.succeeded, vec!["m1".to_owned()]);
-    assert!(rb.errors.is_empty(), "{:?}", rb.errors);
+    let (rb_succeeded, rb_errors) = leader.member_exec_rollback(Some(succeeded)).unwrap();
+    assert_eq!(rb_succeeded, vec!["m1".to_owned()]);
+    assert!(rb_errors.is_empty(), "{rb_errors:?}");
 
     let mut m1 = m1_thread.join().unwrap();
     let mut m2 = m2_thread.join().unwrap();
@@ -1358,24 +1353,20 @@ fn member_disconnect_during_exec_fails_without_hanging() {
     let mut leader = leader_thread.join().unwrap();
 
     let member_thread = std::thread::spawn(move || {
-        let MemberEnded::Exec(incoming) = member.wait_member().unwrap() else {
+        let MemberEnded::Exec { request, state } = member.wait_member().unwrap() else {
             panic!("expected MemberEnded::Exec");
         };
-        drop(incoming);
+        drop((request, state));
     });
 
-    let outcome = leader
+    let (succeeded, errors) = leader
         .member_exec("/bin/true".to_owned(), String::new(), None)
         .unwrap();
     member_thread.join().unwrap();
-    assert!(outcome.succeeded.is_empty());
-    assert_eq!(outcome.errors.len(), 1);
-    assert_eq!(outcome.errors[0].0, "member");
-    assert!(
-        outcome.errors[0].1.contains("disconnected"),
-        "{}",
-        outcome.errors[0].1
-    );
+    assert!(succeeded.is_empty());
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].0, "member");
+    assert!(errors[0].1.contains("disconnected"), "{}", errors[0].1);
     leader.stop().unwrap();
 }
 

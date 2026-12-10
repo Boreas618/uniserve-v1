@@ -60,10 +60,11 @@ pub(crate) struct Observer {
     /// How long a sample is kept after it arrived, in nanoseconds; it only grows
     /// ([`Self::retain`]).
     retention_ns: AtomicU64,
-    /// Each scheduler's free positions (tokens) in its latest report, of whichever epoch: those
-    /// a request it admits now can take, free or held by cached blocks no request holds
-    /// (`Pages::positions`), what the leader's schedule reads as a group's free positions.
-    free: std::sync::Mutex<BTreeMap<u32, u64>>,
+    /// Each `(epoch, scheduler)`'s free positions (tokens) in its latest report: those a request
+    /// it admits now can take, free or held by cached blocks no request holds (`Pages::positions`).
+    /// Keyed by `(epoch, scheduler)` so a draining predecessor epoch never overwrites a live
+    /// successor epoch's free positions during hot switchovers.
+    free: std::sync::Mutex<BTreeMap<(u64, u32), u64>>,
     /// Counts the records, which every reader waits on to decide as each one arrives.
     records: watch::Sender<u64>,
 }
@@ -96,7 +97,7 @@ impl Observer {
         // What a request routed to the scheduler can take, in positions: its cached blocks no
         // request holds count, as its shortages give them up once the request is admitted.
         let free = stats.device_pages.positions;
-        service::lock(&self.free).insert(scheduler, free);
+        service::lock(&self.free).insert((epoch, scheduler), free);
         {
             // The sample is stamped under the lock, so the samples stand in the order of their
             // stamps and a reader that reads up to an instant it took before locking misses none
@@ -131,10 +132,10 @@ impl Observer {
         self.records.send_modify(|records| *records += 1);
     }
 
-    /// The positions a request routed to `scheduler` can take in its latest report
+    /// The positions a request routed to `scheduler` of `epoch` can take in its latest report
     /// (`Pages::positions`), or `None` before its first.
-    pub(crate) fn free_positions(&self, scheduler: u32) -> Option<u64> {
-        service::lock(&self.free).get(&scheduler).copied()
+    pub(crate) fn free_positions_for(&self, epoch: u64, scheduler: u32) -> Option<u64> {
+        service::lock(&self.free).get(&(epoch, scheduler)).copied()
     }
 
     /// `epoch`'s rates over the reports it made in `[from, until)`; `None` without a batch among
@@ -611,9 +612,9 @@ mod tests {
     /// its pages are parts of its arenas, each holding many blocks, so they are no count of
     /// positions. A report of a full cache offers none.
     #[test]
-    fn the_route_is_offered_the_positions_a_scheduler_reports() {
+    fn the_route_is_offered_the_positions_a_scheduler_reports_isolated_by_epoch() {
         let observer = Observer::new(Duration::from_secs(60));
-        assert_eq!(observer.free_positions(0), None);
+        assert_eq!(observer.free_positions_for(1, 0), None);
         let report = |used: u64, positions: u64| SchedulerStats {
             device_pages: proto::report::Pages {
                 used,
@@ -625,9 +626,12 @@ mod tests {
         };
 
         observer.record(1, 0, &report(16, 400_000));
-        assert_eq!(observer.free_positions(0), Some(400_000));
+        assert_eq!(observer.free_positions_for(1, 0), Some(400_000));
+        // A second epoch reporting on the same scheduler never collides with epoch 1.
+        observer.record(2, 0, &report(8, 512_000));
         observer.record(1, 0, &report(256, 0));
-        assert_eq!(observer.free_positions(0), Some(0));
+        assert_eq!(observer.free_positions_for(1, 0), Some(0));
+        assert_eq!(observer.free_positions_for(2, 0), Some(512_000));
     }
 
     /// Every record changes what a reader waits on, whichever observer of several it reads.

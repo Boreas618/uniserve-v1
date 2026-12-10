@@ -29,12 +29,13 @@
 //! `serve --succeed FD` (`daemon::succession`), the successor, which goes on with the deployment
 //! its predecessor passes on over the channel at that descriptor.
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use daemon::connections::command::{Report, Submit};
+use daemon::connections::command::{Report, StartLock, Submit};
 use daemon::package::Package;
 use daemon::package::revision::{Record, Status};
 use service::UnixSocket;
@@ -76,47 +77,52 @@ pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
         );
         Ok(())
     };
-    // Fast path for updating a live local deployment: peek `[package].name` from `Cargo.toml`
-    // and submit directly to the running daemon so `cargo metadata` and source hashing run once
-    // in the daemon rather than once in the CLI and again in the daemon.
-    if let Some((name, directory)) = Package::peek_local_name(&address) {
-        let socket = daemon::connections::command::socket(&name)?;
+    if !serving() {
+        // Serialize concurrent `hlse serve` invocations for the same deployment with an exclusive
+        // `flock` on `<runtime>/<deployment>/start.lock`. If no daemon is listening yet, transfer
+        // the lock descriptor into the serving child (the shell closes its own copy immediately
+        // after spawning), and release it once `daemon.sock` is bound and accepting.
+        if let Some((name, directory)) = Package::peek_local_name(&address) {
+            let start_lock = StartLock::acquire(&name)?;
+            let socket = daemon::connections::command::socket(&name)?;
+            if let Some(stream) = rpc::connect_optional(&socket)? {
+                drop(start_lock);
+                updates(&name)?;
+                return update(stream, &name, &directory.to_string_lossy(), None);
+            }
+            return become_shell(args.ready_fd, start_lock);
+        }
+        let package = Package::read(&address)?;
+        let start_lock = StartLock::acquire(&package.name)?;
+        let socket = daemon::connections::command::socket(&package.name)?;
         if let Some(stream) = rpc::connect_optional(&socket)? {
-            updates(&name)?;
-            return update(stream, &name, &directory.to_string_lossy(), None);
+            drop(start_lock);
+            updates(&package.name)?;
+            return update(
+                stream,
+                &package.name,
+                &package.source.address,
+                Some(&package.source.digest),
+            );
         }
-        if !serving() {
-            return become_shell(args.ready_fd);
-        }
-    }
-    let package = Package::read(&address)?;
-    let socket = daemon::connections::command::socket(&package.name)?;
-    if let Some(stream) = rpc::connect_optional(&socket)? {
-        updates(&package.name)?;
-        return update(
-            stream,
-            &package.name,
-            &package.source.address,
-            Some(&package.source.digest),
-        );
+        return become_shell(args.ready_fd, start_lock);
     }
 
-    if !serving() {
-        return become_shell(args.ready_fd);
-    }
-    // Take the shell's descriptors and the readiness descriptor before `run_daemon` starts the
-    // multi-threaded Tokio runtime, so `FD_CLOEXEC` is set while this process is still
-    // single-threaded.
+    // Take the shell's descriptors, the inherited startup lock, and the readiness descriptor
+    // before `run_daemon` starts the multi-threaded Tokio runtime, so `FD_CLOEXEC` is set while
+    // this process is still single-threaded.
     service::shell::inherit()
         .context("taking the daemon's supervisor shell")?
         .context("the serving process names no supervisor shell")?;
+    let start_lock = args.start_lock_fd.map(StartLock::inherit).transpose()?;
     let ready = args
         .ready_fd
         .map(service::ReadyFd::inherit)
         .transpose()
         .context("taking the readiness descriptor")?;
+    let package = Package::read(&address)?;
     run_daemon(log, |shutdown| {
-        daemon::serve(package, args.node, ready, shutdown)
+        daemon::serve(package, args.node, ready, start_lock, shutdown)
     })
 }
 
@@ -126,12 +132,18 @@ fn serving() -> bool {
 }
 
 /// Becomes the supervisor shell of the daemon this command starts: starts this command again as
-/// the serving process, which inherits the readiness descriptor `ready`, and ends the way the
-/// serving process ended.
-fn become_shell(ready: Option<i32>) -> Result<ExitCode> {
-    let args = std::env::args_os().collect();
-    let ended = service::shell::run(args, ready.into_iter().collect())
-        .context("starting the daemon's serving process")?;
+/// the serving process, which inherits the readiness descriptor `ready` and the exclusive startup
+/// `start_lock` (which the serving process drops once `daemon.sock` is bound), and ends the way
+/// the serving process ended.
+fn become_shell(ready: Option<i32>, start_lock: StartLock) -> Result<ExitCode> {
+    let lock_fd = start_lock.into_raw_fd();
+    let mut args: Vec<OsString> = std::env::args_os().collect();
+    args.push(OsString::from("--start-lock-fd"));
+    args.push(OsString::from(lock_fd.to_string()));
+    let mut inherit: Vec<i32> = ready.into_iter().collect();
+    inherit.push(lock_fd);
+    let ended =
+        service::shell::run(args, inherit).context("starting the daemon's serving process")?;
     Ok(shell_ended(ended))
 }
 

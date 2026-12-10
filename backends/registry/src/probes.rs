@@ -316,57 +316,53 @@ pub fn close_probe(
     Ok(samples)
 }
 
-struct ObserverState {
-    closing: Option<Arc<Closed>>,
-    samples: Vec<Sample>,
+fn closed_span(closing: Option<&Closed>, span: u64) -> Option<&Closed> {
+    let closing = closing?;
+    match span {
+        1 => Some(closing),
+        2 => closing.reference.as_deref(),
+        _ => None,
+    }
 }
 
-impl ObserverState {
-    fn closed(&self, span: u64) -> Option<&Closed> {
-        let closing = self.closing.as_deref()?;
-        match span {
-            1 => Some(closing),
-            2 => closing.reference.as_deref(),
-            _ => None,
-        }
-    }
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Shared observer state backing the `SpanStore` and `RequestStore` services of a [`Runtime`],
 /// and the sink of the metrics its probes write, which [`Runtime::take`] drains.
 #[derive(Clone)]
-pub struct Observer(Arc<Mutex<ObserverState>>);
+pub struct Observer {
+    closing: Arc<Mutex<Option<Arc<Closed>>>>,
+    samples: Arc<Mutex<Vec<Sample>>>,
+}
 
 impl Sink for Observer {
     fn write(&self, sample: Sample) {
-        self.lock().samples.push(sample);
+        lock(&self.samples).push(sample);
     }
 }
 
 impl Observer {
     fn new() -> Self {
-        Self(Arc::new(Mutex::new(ObserverState {
-            closing: None,
-            samples: Vec::new(),
-        })))
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, ObserverState> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        Self {
+            closing: Arc::new(Mutex::new(None)),
+            samples: Arc::new(Mutex::new(Vec::new())),
+        }
     }
 
     fn begin_close(&self, closed: Arc<Closed>) {
-        self.lock().closing = Some(closed);
+        *lock(&self.closing) = Some(closed);
     }
 
     fn end_close(&self) {
-        self.lock().closing = None;
+        *lock(&self.closing) = None;
     }
 
     fn drain_samples(&self, out: &mut Vec<Sample>) {
-        out.append(&mut self.lock().samples);
+        out.append(&mut lock(&self.samples));
     }
 
     /// The object table of a probe's instance: the services every host lends, reading the
@@ -382,14 +378,13 @@ impl Observer {
 
 impl Metrics for Observer {
     fn span_field(&self, span: u64, field: u32) -> Vec<u8> {
-        let guard = self.lock();
-        let Some(closed) = guard.closed(span) else {
+        let guard = lock(&self.closing);
+        let Some(closed) = closed_span(guard.as_deref(), span) else {
             return Vec::new();
         };
-        let encode = |value: &dyn erased::Message| value.encode();
 
         match SpanField::from_wire(field) {
-            Some(SpanField::Function) => encode(&closed.function),
+            Some(SpanField::Function) => hlse::abi::encode(&closed.function).unwrap_or_default(),
             Some(SpanField::Request) => closed
                 .request
                 .map(|id| id.to_le_bytes().to_vec())
@@ -401,12 +396,24 @@ impl Metrics for Observer {
                 .collect(),
             Some(SpanField::Record) => closed.record.clone(),
             Some(SpanField::Reference) => match (span, &closed.reference) {
-                (1, Some(reference)) => encode(&span_of(reference, 2)),
+                (1, Some(reference)) => {
+                    hlse::abi::encode(&span_of(reference, 2)).unwrap_or_default()
+                }
                 _ => Vec::new(),
             },
-            Some(SpanField::Queue) => closed.queue.as_ref().map(|q| encode(q)).unwrap_or_default(),
-            Some(SpanField::Batch) => closed.batch.as_ref().map(|b| encode(b)).unwrap_or_default(),
-            Some(SpanField::Candidates) => encode(&closed.candidates),
+            Some(SpanField::Queue) => closed
+                .queue
+                .as_ref()
+                .and_then(|q| hlse::abi::encode(q).ok())
+                .unwrap_or_default(),
+            Some(SpanField::Batch) => closed
+                .batch
+                .as_ref()
+                .and_then(|b| hlse::abi::encode(b).ok())
+                .unwrap_or_default(),
+            Some(SpanField::Candidates) => {
+                hlse::abi::encode(&closed.candidates).unwrap_or_default()
+            }
             None => Vec::new(),
         }
     }
@@ -414,8 +421,8 @@ impl Metrics for Observer {
 
 impl Scheduler for Observer {
     fn request_field(&self, request: u64, field: u32) -> u64 {
-        let guard = self.lock();
-        let record = guard.closing.as_deref().and_then(|closing| {
+        let guard = lock(&self.closing);
+        let record = guard.as_deref().and_then(|closing| {
             closing
                 .records
                 .iter()
@@ -428,18 +435,6 @@ impl Scheduler for Observer {
                 .find(|record| record.id == request)
         });
         record.map_or(0, |record| record.field(field))
-    }
-}
-
-mod erased {
-    pub(super) trait Message {
-        fn encode(&self) -> Vec<u8>;
-    }
-
-    impl<T: serde::Serialize> Message for T {
-        fn encode(&self) -> Vec<u8> {
-            hlse::abi::encode(self).unwrap_or_default()
-        }
     }
 }
 

@@ -48,6 +48,16 @@ impl Stats {
             revision: None,
         }
     }
+
+    /// Returns `(current_generation, dirty_metrics)` for fine buckets within `span` written
+    /// strictly after `since_generation`.
+    pub(crate) fn dirty_since(
+        &self,
+        span: Duration,
+        since_generation: u64,
+    ) -> (u64, Vec<proto::request::wire::SeriesMetric>) {
+        self.core.dirty_series_since(span, since_generation)
+    }
 }
 
 /// The series of one metric that a selection of labels and a revision

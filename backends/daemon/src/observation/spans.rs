@@ -17,8 +17,8 @@
 //! gave the request, [`next_trace`]) or the `batch` (`<epoch>.<batch id>`, which names one batch
 //! in the deployment), its `stage`, and the `bytes` a stage moved.
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
@@ -26,11 +26,8 @@ use service::span::{Label, Name, Process, Span};
 
 use super::{Event, Fields, Kind, Labels};
 
-/// What reads a deployment's spans from its processes' rings.
-pub(crate) trait Source: Send + Sync {
-    /// The spans the deployment's processes keep that ended within its window, as events.
-    fn read(&self) -> BoxFuture<'static, Vec<Event>>;
-}
+/// Async callback that reads a deployment's spans from its processes' rings.
+pub(crate) type Reader = Arc<dyn Fn() -> BoxFuture<'static, Vec<Event>> + Send + Sync>;
 
 /// Where a process that recorded spans runs, as the reader that gathered them knows it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -269,21 +266,7 @@ mod tests {
         assert_eq!(since(now, Duration::from_secs(1_000)), 0);
     }
 
-    /// The spans a source reads, as the leader's does.
-    struct Fixed {
-        events: Vec<Event>,
-        reads: AtomicUsize,
-    }
-
-    impl Source for Fixed {
-        fn read(&self) -> BoxFuture<'static, Vec<Event>> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            let events = self.events.clone();
-            Box::pin(async move { events })
-        }
-    }
-
-    /// A query of `span` events reads them through the store's source beside the rows it
+    /// A query of `span` events reads them through the store's reader beside the rows it
     /// holds; a query of another kind reads none. The timeline's selection of a request (its
     /// own spans, its membership records and the spans of its batches) selects them by SQL.
     #[tokio::test]
@@ -322,11 +305,14 @@ mod tests {
             epoch: Some(3),
             host: None,
         };
-        let source = Arc::new(Fixed {
-            events: spans.iter().map(|span| event(span, place, 1)).collect(),
-            reads: AtomicUsize::new(0),
-        });
-        store.read_spans(Some(Arc::clone(&source) as Arc<dyn Source>));
+        let events: Vec<Event> = spans.iter().map(|span| event(span, place, 1)).collect();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader_reads = Arc::clone(&reads);
+        store.read_spans(Some(Arc::new(move || {
+            reader_reads.fetch_add(1, Ordering::Relaxed);
+            let events = events.clone();
+            Box::pin(async move { events })
+        })));
 
         let rows = |kinds: &'static [&'static str]| {
             let store = store.clone();
@@ -339,7 +325,7 @@ mod tests {
             }
         };
         assert_eq!(rows(&["log"]).await.len(), 1);
-        assert_eq!(source.reads.load(Ordering::Relaxed), 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
         assert_eq!(rows(&[]).await.len(), 6);
 
         let all_spans = rows(&["span"]).await;

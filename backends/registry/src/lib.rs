@@ -17,8 +17,8 @@ mod registry;
 mod rewrite;
 mod stats;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 pub use build::{BUILD_TIMEOUT, clean_root, tree_builtins};
@@ -56,6 +56,36 @@ pub(crate) const EPOCH_TICK_MS: u64 = 10;
 /// Monotonic tick counter incremented right before `wasmtime::Engine::increment_epoch` so
 /// per-crossing wasm-only time accounting reads one atomic instead of calling `Instant::now()`.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Number of timed wasm calls currently in flight across the process. The `hlse-epoch` ticker
+/// parks completely when zero timed calls run and wakes immediately when the first timed call
+/// starts, avoiding idle periodic CPU wakeups.
+static ACTIVE_TIMED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Wakeup primitive pairing with [`ACTIVE_TIMED_CALLS`] so the `hlse-epoch` thread sleeps
+/// indefinitely while idle and advances the engine epoch only while timed calls are active.
+static EPOCH_WAKE: OnceLock<(Mutex<()>, Condvar)> = OnceLock::new();
+
+fn epoch_wake() -> &'static (Mutex<()>, Condvar) {
+    EPOCH_WAKE.get_or_init(|| (Mutex::new(()), Condvar::new()))
+}
+
+/// Marks one timed wasm call active, waking the `hlse-epoch` ticker if it was parked idle.
+#[inline]
+pub(crate) fn enter_timed_call() {
+    if ACTIVE_TIMED_CALLS.fetch_add(1, Ordering::AcqRel) == 0 {
+        let (lock, condvar) = epoch_wake();
+        let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        condvar.notify_one();
+    }
+}
+
+/// Marks one timed wasm call ended; once the last timed call finishes, `hlse-epoch` parks on its
+/// next tick boundary until another timed call starts.
+#[inline]
+pub(crate) fn leave_timed_call() {
+    ACTIVE_TIMED_CALLS.fetch_sub(1, Ordering::AcqRel);
+}
 
 /// Current engine epoch tick with Acquire ordering, pairing with the ticker's Release increment.
 #[inline]
@@ -165,13 +195,25 @@ pub fn engine() -> Result<&'static wasmtime::Engine> {
         let engine = wasmtime::Engine::new(&config)
             .map_err(|error| format!("this host has no engine for package modules: {error}"))?;
         let ticker = engine.clone();
+        let wake = epoch_wake();
         std::thread::Builder::new()
             .name("hlse-epoch".to_owned())
             .spawn(move || {
+                let (lock, condvar) = wake;
+                let tick = Duration::from_millis(EPOCH_TICK_MS);
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                 loop {
-                    std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));
-                    EPOCH.fetch_add(1, Ordering::Release);
-                    ticker.increment_epoch();
+                    while ACTIVE_TIMED_CALLS.load(Ordering::Acquire) == 0 {
+                        guard = condvar.wait(guard).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    let (next_guard, _) = condvar
+                        .wait_timeout(guard, tick)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = next_guard;
+                    if ACTIVE_TIMED_CALLS.load(Ordering::Acquire) > 0 {
+                        EPOCH.fetch_add(1, Ordering::Release);
+                        ticker.increment_epoch();
+                    }
                 }
             })
             .map_err(|error| format!("starting the wasmtime epoch ticker thread: {error}"))?;

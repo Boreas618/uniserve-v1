@@ -1,7 +1,7 @@
 # The source archives the `vendored` feature builds FFmpeg and libx264 from
-# (`build.rs`), each pinned by its SHA-256. The media component's source
-# release (`tools/release/media_source.sh`) holds these archives in `archives/`
-# beside this file, where the build takes them instead of fetching them.
+# (`build.rs`), each pinned by its SHA-256. An offline source release holds
+# these archives in `archives/` beside this file, where the build takes them
+# instead of fetching them.
 #
 #   url        where the archive is fetched from
 #   sha256     the archive's SHA-256, in hexadecimal

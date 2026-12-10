@@ -34,15 +34,15 @@ use super::prepare::{
     Checkpoints, deployment, epoch_hosts, epoch_launches, installed_media, prepare_engine,
     replica_configs, stats_sink,
 };
-use super::replica::{ControlThrottle, Ended, EpochTarget, Replica, apply_program, take};
+use super::replica::{Ended, EpochTarget, Replica, apply_program, take};
 use super::replicas::Replicas;
 use crate::config::{Config, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
-use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp};
+use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
 use crate::epoch::{Change, Epoch};
 use crate::updates::UpdateError;
 use crate::updates::change::{Convergence, Serving, Sides};
-use crate::updates::interference::{StepRateLimiter, Throttle, control as throttle_control};
+use crate::updates::interference::{InterferenceBaseline, control as throttle_control};
 use crate::updates::observe::{
     Observer, Trial, TrialBaseline, controller_options, span as observe_span,
 };

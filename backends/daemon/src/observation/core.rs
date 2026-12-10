@@ -1,27 +1,28 @@
 //! Shared storage core of the observation store, held behind `Arc` by [`super::Store`], its
 //! cursors ([`super::cursor`]), and the lazy read views ([`super::view`]).
 //!
-//! Hot-path scalar metric writes (`Counter` / `Gauge`) and `/metrics` scrapes are lock-free:
-//! - Live series state sits behind [`ArcSwap<LiveTable>`] with per-series atomic cells
-//!   (`AtomicU64` storing `f64::to_bits`, `AtomicI64` timestamps, wait-free `ArcSwapOption` for
-//!   histograms), so steady-state writes and `/metrics` scrapes never acquire the historical
-//!   `stats::Table` mutex.
-//! - Local engine schedulers attach size-sealed [`service::AtomicPage`] shared-memory counters
-//!   into [`ArcSwap<LivePages>`]; `/metrics` folds live atomic values directly without waiting
-//!   for periodic `Output::Stats` flushes and without double-counting when those reports fold
-//!   into historical time buckets.
-//! - Historical fine/coarse bucketing is offloaded through a lock-free MPSC `crossbeam_channel`
-//!   and drained on demand by SQL / window queries (plus non-blocking `try_lock` bounded drains
-//!   under sustained write-only traffic to bound memory without ever blocking hot writers).
+//! Single-source architecture:
+//! - Every engine target (`TargetId > 0`) and the deployment root (`ROOT_TARGET = 0`) owns its
+//!   own lock-free [`TargetState`] partition inside [`ArcSwap<BTreeMap<u64, Arc<TargetState>>>`].
+//!   Each target's engine metrics carry its `epoch` label and its own local scheduler
+//!   [`service::AtomicPage`] bindings directly — eliminating cross-epoch label collisions,
+//!   counter inheritance, retired carries, remote gauge carries, and `+1ns` timestamp staleness
+//!   hacks. Retiring a target is a single O(1) map removal while preserving all historical
+//!   buckets in `stats::Table`.
+//! - Metric export semantics (`Standard`, `HistoryOnly`, `ActiveRevisionOnly`) are declared via
+//!   [`ExportPolicy`] at registration time rather than hardcoded by metric name.
+//! - Historical fine/coarse bucketing flows through a bounded `crossbeam_channel` sized from
+//!   [`Retention`]; when full under write-only load, writers flush a batch cleanly without
+//!   dropping samples or using ad-hoc try-drain threshold/budget magic constants.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use proto::report::live;
 use service::AtomicPage;
 use tokio::sync::watch;
@@ -36,6 +37,9 @@ pub const WRITER: &str = "writer";
 /// The label of a `revision` event's submitter: `start`, `operator`, a controller's name, or
 /// `dynamo` for the Dynamo sidecar's planner.
 pub const SUBMITTER: &str = "submitter";
+
+/// Target partition ID for deployment-level metrics not owned by a single engine process.
+pub(super) const ROOT_TARGET: u64 = 0;
 
 /// Sentinel bit pattern in `AtomicU64` representing an absent / stale scalar series (`Store::check`
 /// rejects all non-finite values, so `NaN` can never collide with a valid reading).
@@ -76,40 +80,42 @@ pub(super) const LIVE_COUNTERS: [(usize, &str); LIVE_COUNTER_COUNT] = [
     ),
 ];
 
-/// Gauge metrics backed by a local scheduler's [`AtomicPage`]: `(gauge_idx_0_to_2, page_slot, name)`.
-const LIVE_GAUGES: [(usize, usize, &str); 5] = [
-    (0, live::NUM_RUNNING_REQS, "num_requests_running"),
-    (0, live::NUM_RUNNING_REQS, "hlse_scheduler_running_requests"),
-    (1, live::NUM_WAITING_REQS, "num_requests_waiting"),
-    (1, live::NUM_WAITING_REQS, "hlse_scheduler_waiting_requests"),
-    (
-        2,
-        live::BATCHES_IN_FLIGHT,
-        "hlse_scheduler_batches_in_flight",
-    ),
+/// Gauge metrics backed by a local scheduler's [`AtomicPage`]: `(page_slot, name)`.
+const LIVE_GAUGES: [(usize, &str); 5] = [
+    (live::NUM_RUNNING_REQS, "num_requests_running"),
+    (live::NUM_RUNNING_REQS, "hlse_scheduler_running_requests"),
+    (live::NUM_WAITING_REQS, "num_requests_waiting"),
+    (live::NUM_WAITING_REQS, "hlse_scheduler_waiting_requests"),
+    (live::BATCHES_IN_FLIGHT, "hlse_scheduler_batches_in_flight"),
 ];
 
-/// High-cardinality per-expert counter omitted from `/metrics` (`stats` SQL table only), so its
-/// thousands of `(layer, expert)` label sets never inflate `LiveTable`.
-const EXPERT_TOKENS_METRIC: &str = "hlse_expert_tokens_total";
+/// Declarative `/metrics` exposition policy for a registered metric.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExportPolicy {
+    /// Exported in both SQL `stats` and Prometheus `/metrics` across active targets.
+    #[default]
+    Standard,
+    /// Recorded in historical SQL `stats` only; omitted from live `/metrics` tables (used for
+    /// high-cardinality per-expert breakdowns).
+    HistoryOnly,
+    /// Exported on `/metrics` only for the highest active configuration revision (used for
+    /// high-cardinality per-kernel profiling histograms).
+    ActiveRevisionOnly,
+}
 
-/// Backlog threshold at which a hot writer attempts a non-blocking `try_lock` drain of the
-/// historical folding channel so write-only deployments never accumulate unbounded queued ops.
-const HISTORY_TRY_DRAIN_THRESHOLD: usize = 4096;
-
-/// Maximum ops drained during one non-blocking hot-writer `try_lock` pass.
-const HISTORY_TRY_DRAIN_BUDGET: usize = 512;
+#[derive(Clone, Copy, Debug)]
+struct MetricSpec {
+    instrument: Instrument,
+    export: ExportPolicy,
+}
 
 /// Returns the index in [`LIVE_COUNTERS`] if `name` is one of the live-page counter metrics.
 pub(super) fn live_counter_index(name: &str) -> Option<usize> {
     LIVE_COUNTERS.iter().position(|&(_, metric)| metric == name)
 }
 
-fn live_gauge_index(name: &str) -> Option<usize> {
-    LIVE_GAUGES
-        .iter()
-        .find(|&&(_, _, metric)| metric == name)
-        .map(|&(idx, _, _)| idx)
+fn is_live_gauge(name: &str) -> bool {
+    LIVE_GAUGES.iter().any(|&(_, metric)| metric == name)
 }
 
 /// Validates a Prometheus metric name: ASCII letters, digits, and `_`, not starting with a digit.
@@ -128,14 +134,15 @@ fn validate_name(name: &str) -> Result<(), Error> {
     }
 }
 
-/// Parses exact `{replica, scheduler}` labels into `(replica, scheduler)` for live-page overlays.
-fn scheduler_key(labels: &Labels) -> Option<(u32, u32)> {
-    if labels.len() != 2 {
+/// Parses exact `{replica, scheduler, epoch}` labels into `(replica, scheduler, epoch)`.
+fn scheduler_epoch_key(labels: &Labels) -> Option<(u32, u32, u64)> {
+    if labels.len() != 3 {
         return None;
     }
     let replica = labels.get("replica")?.parse::<u32>().ok()?;
     let scheduler = labels.get("scheduler")?.parse::<u32>().ok()?;
-    Some((replica, scheduler))
+    let epoch = labels.get("epoch")?.parse::<u64>().ok()?;
+    Some((replica, scheduler, epoch))
 }
 
 /// The source of the times the store records and reads windows against.
@@ -309,6 +316,29 @@ impl AtomicSeries {
         }
     }
 
+    fn expire(&self) {
+        match &self.storage {
+            SeriesStorage::Counter {
+                value_bits,
+                last_ns,
+                ..
+            } => {
+                value_bits.store(STALE_BITS, Ordering::Release);
+                last_ns.store(i64::MIN, Ordering::Release);
+            }
+            SeriesStorage::Gauge { last_ns, .. } => {
+                last_ns.store(i64::MIN, Ordering::Release);
+            }
+            SeriesStorage::Histogram {
+                current,
+                write_lock,
+            } => {
+                let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                current.store(None);
+            }
+        }
+    }
+
     fn mark_stale(&self, before: i64) {
         match &self.storage {
             SeriesStorage::Counter {
@@ -379,6 +409,7 @@ impl AtomicSeries {
                 Some(Bucket {
                     start: ns,
                     value: Value::Number(f64::from_bits(bits)),
+                    generation: 0,
                 })
             }
             SeriesStorage::Gauge {
@@ -397,6 +428,7 @@ impl AtomicSeries {
                 Some(Bucket {
                     start: ns,
                     value: Value::Number(f64::from_bits(bits)),
+                    generation: 0,
                 })
             }
             SeriesStorage::Histogram { current, .. } => {
@@ -404,6 +436,7 @@ impl AtomicSeries {
                 Some(Bucket {
                     start: snap.start,
                     value: Value::Histogram(snap.histogram.clone()),
+                    generation: 0,
                 })
             }
         }
@@ -422,42 +455,13 @@ struct LiveTable {
 }
 
 impl LiveTable {
-    fn get_series(
-        &self,
-        name: &str,
-        labels: &Labels,
-        revision: u64,
-        instrument: Instrument,
-    ) -> Result<Option<Arc<AtomicSeries>>, Error> {
-        let Some(metric) = self.metrics.get(name) else {
-            return Ok(None);
-        };
-        if metric.instrument != instrument {
-            return Err(Error::Instrument {
-                name: name.to_owned(),
-                existing: metric.instrument,
-                requested: instrument,
-            });
-        }
-        let Some(revisions) = metric.series.get(labels) else {
-            return Ok(None);
-        };
-        Ok(revisions
+    fn get_series(&self, name: &str, labels: &Labels, revision: u64) -> Option<Arc<AtomicSeries>> {
+        let metric = self.metrics.get(name)?;
+        let revisions = metric.series.get(labels)?;
+        revisions
             .iter()
             .find(|(rev, _)| *rev == revision)
-            .map(|(_, series)| Arc::clone(series)))
-    }
-
-    fn check_metric_instrument(&self, name: &str, instrument: Instrument) -> Result<bool, Error> {
-        match self.metrics.get(name) {
-            Some(metric) if metric.instrument != instrument => Err(Error::Instrument {
-                name: name.to_owned(),
-                existing: metric.instrument,
-                requested: instrument,
-            }),
-            Some(_) => Ok(true),
-            None => Ok(false),
-        }
+            .map(|(_, series)| Arc::clone(series))
     }
 
     fn insert_series(
@@ -466,16 +470,7 @@ impl LiveTable {
         labels: &Labels,
         revision: u64,
         instrument: Instrument,
-    ) -> Result<Arc<AtomicSeries>, Error> {
-        if let Some(metric) = self.metrics.get(name)
-            && metric.instrument != instrument
-        {
-            return Err(Error::Instrument {
-                name: name.to_owned(),
-                existing: metric.instrument,
-                requested: instrument,
-            });
-        }
+    ) -> Arc<AtomicSeries> {
         let metric = match self.metrics.get_mut(name) {
             Some(existing) => Arc::make_mut(existing),
             None => Arc::make_mut(self.metrics.entry(name.to_owned()).or_insert_with(|| {
@@ -487,80 +482,124 @@ impl LiveTable {
         };
         let revisions = metric.series.entry(labels.clone()).or_default();
         if let Some((_, existing)) = revisions.iter().find(|(rev, _)| *rev == revision) {
-            return Ok(Arc::clone(existing));
+            return Arc::clone(existing);
         }
         let series = Arc::new(AtomicSeries::new(instrument));
         revisions.push((revision, Arc::clone(&series)));
-        Ok(series)
-    }
-
-    fn ensure_metric(&mut self, name: &str, instrument: Instrument) -> Result<(), Error> {
-        if let Some(metric) = self.metrics.get(name) {
-            if metric.instrument != instrument {
-                return Err(Error::Instrument {
-                    name: name.to_owned(),
-                    existing: metric.instrument,
-                    requested: instrument,
-                });
-            }
-            return Ok(());
-        }
-        self.metrics.insert(
-            name.to_owned(),
-            Arc::new(LiveMetric {
-                instrument,
-                series: HashMap::new(),
-            }),
-        );
-        Ok(())
+        series
     }
 }
 
-/// One active local engine target's shared-memory [`AtomicPage`] bound to `(replica, scheduler)`.
-struct LiveTarget {
+/// One local scheduler's shared-memory [`AtomicPage`] bound directly to its owning engine target.
+struct LivePageBinding {
     page: Arc<AtomicPage>,
-    /// Counter values already folded into `LiveTable` by this target *before* its `AtomicPage`
-    /// attached (zero on normal startup where `State(info)` precedes `Output::Stats`).
-    offset: [u64; LIVE_COUNTER_COUNT],
-    /// Highest configuration revision observed on this target.
     revision: AtomicU64,
 }
 
-/// Active remote-peer gauge contributions on a `(replica, scheduler)` that also hosts a local
-/// `AtomicPage` (only populated during cross-host switchovers).
-#[derive(Default)]
-struct RemoteGaugeCarry {
+/// Snapshot of live occupancy and step count reported by one scheduler interval.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SchedulerReading {
+    pub(super) running: u64,
+    pub(super) waiting: u64,
+    pub(super) cache_usage: f64,
+    pub(super) steps: u64,
+    pub(super) revision: u64,
+}
+
+/// Lock-free per-scheduler live occupancy and step-delta bookkeeping owned by one engine target.
+struct LiveSchedulerState {
     running: AtomicU64,
     waiting: AtomicU64,
-    in_flight: AtomicU64,
+    cache_usage_bits: AtomicU64,
+    last_steps: AtomicU64,
 }
 
-/// Registry of active local [`AtomicPage`]s and retired switchover counter carries, published via
-/// [`ArcSwap`] so `/metrics` scrapes linearize wait-free across `Output::Stats` folds and epoch
-/// handovers with zero double-counting.
-#[derive(Clone, Default)]
-struct LivePages {
-    by_scheduler: BTreeMap<(u32, u32), BTreeMap<u64, Arc<LiveTarget>>>,
-    /// Accumulated final counter values of targets retired while another target survived on the
-    /// same `(replica, scheduler)`. Cleared once the last target on `(replica, scheduler)` retires.
-    retired_counters: BTreeMap<(u32, u32), ([u64; LIVE_COUNTER_COUNT], u64)>,
-    /// Remote-peer gauge carry per `(replica, scheduler)` for mixed local+remote overlap.
-    remote_gauges: BTreeMap<(u32, u32), Arc<RemoteGaugeCarry>>,
-}
-
-impl LivePages {
-    fn is_empty(&self) -> bool {
-        self.by_scheduler.is_empty() && self.retired_counters.is_empty()
+impl Default for LiveSchedulerState {
+    fn default() -> Self {
+        Self {
+            running: AtomicU64::new(0),
+            waiting: AtomicU64::new(0),
+            cache_usage_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_steps: AtomicU64::new(0),
+        }
     }
 }
 
-/// Precomputed overlay for one `(replica, scheduler)` during a single wait-free `/metrics` pass.
-struct SchedulerOverlay {
-    /// Live summed `[running, waiting, batches_in_flight]` + max revision when at least one local
-    /// `AtomicPage` is active on this scheduler.
-    active_gauges: Option<([u64; 3], u64)>,
-    /// Live + retired-carry values for the 6 monotonic counters + max revision.
-    counters: ([u64; LIVE_COUNTER_COUNT], u64),
+/// Live telemetry partition owned by one engine target (`target_id > 0`) or by the deployment root
+/// (`ROOT_TARGET = 0`). Retiring an engine target simply removes its `TargetState` from
+/// `Core::targets` in O(1), atomically clearing all of its live series, `AtomicPage`s, and
+/// scheduler occupancy without touching any other epoch's state.
+struct TargetState {
+    live: ArcSwap<LiveTable>,
+    live_insert_lock: Mutex<()>,
+    pages: ArcSwap<BTreeMap<(u32, u32, u64), Arc<LivePageBinding>>>,
+    pages_lock: Mutex<()>,
+    schedulers: ArcSwap<BTreeMap<(u32, u32, u64), Arc<LiveSchedulerState>>>,
+    schedulers_lock: Mutex<()>,
+}
+
+impl Default for TargetState {
+    fn default() -> Self {
+        Self {
+            live: ArcSwap::from_pointee(LiveTable::default()),
+            live_insert_lock: Mutex::new(()),
+            pages: ArcSwap::from_pointee(BTreeMap::new()),
+            pages_lock: Mutex::new(()),
+            schedulers: ArcSwap::from_pointee(BTreeMap::new()),
+            schedulers_lock: Mutex::new(()),
+        }
+    }
+}
+
+impl TargetState {
+    fn get_or_insert_series(
+        &self,
+        name: &str,
+        labels: &Labels,
+        revision: u64,
+        instrument: Instrument,
+    ) -> Arc<AtomicSeries> {
+        let table = self.live.load();
+        if let Some(series) = table.get_series(name, labels, revision) {
+            return series;
+        }
+        drop(table);
+
+        let _guard = self
+            .live_insert_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.live.load();
+        if let Some(series) = current.get_series(name, labels, revision) {
+            return series;
+        }
+        let mut next = (**current).clone();
+        let series = next.insert_series(name, labels, revision, instrument);
+        self.live.store(Arc::new(next));
+        series
+    }
+
+    fn scheduler_state(&self, key: (u32, u32, u64)) -> Arc<LiveSchedulerState> {
+        let current = self.schedulers.load();
+        if let Some(state) = current.get(&key) {
+            return Arc::clone(state);
+        }
+        drop(current);
+
+        let _guard = self
+            .schedulers_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.schedulers.load();
+        if let Some(state) = current.get(&key) {
+            return Arc::clone(state);
+        }
+        let mut next = (**current).clone();
+        let state = Arc::new(LiveSchedulerState::default());
+        next.insert(key, Arc::clone(&state));
+        self.schedulers.store(Arc::new(next));
+        state
+    }
 }
 
 /// Deferred historical time-bucket operation sent lock-free from writers to `stats::Table`.
@@ -586,33 +625,32 @@ enum HistoryOp {
     },
 }
 
-/// Shared state of one observation store, independent of the DataFusion tables and read views
-/// that project it.
+/// Shared state of one observation store, independent of the read views and cursors that project
+/// it.
 pub(super) struct Core {
     clock: Arc<dyn Clock>,
     limits: stats::Limits,
-    /// Wait-free live series map for scalar hot-path writes and `/metrics` scrapes.
-    live: ArcSwap<LiveTable>,
-    /// Cold-path lock taken only when inserting a brand-new `(name, labels, revision)` series or
-    /// reconciling `LiveTable` after `forget(revision)`.
-    live_insert_lock: Mutex<()>,
-    /// Highest configuration revision written (for `kernel_seconds` active-revision filtering).
+    /// Declared metric instruments and export policies, read wait-free on every write and scrape.
+    registry: ArcSwap<HashMap<String, MetricSpec>>,
+    registry_lock: Mutex<()>,
+    /// Live telemetry partitions keyed by `target_id` (`0` = deployment root, `1..` = engine
+    /// targets), read wait-free on writes, `/metrics` scrapes, and `StatsLog` lines.
+    targets: ArcSwap<BTreeMap<u64, Arc<TargetState>>>,
+    targets_lock: Mutex<()>,
+    /// Highest configuration revision written (for `ExportPolicy::ActiveRevisionOnly`).
     latest_revision: AtomicU64,
-    /// Active local scheduler [`AtomicPage`] overlays read wait-free on `/metrics`.
-    live_pages: ArcSwap<LivePages>,
-    /// Cold-path lock taken only when attaching/detaching an engine's [`AtomicPage`].
-    live_pages_lock: Mutex<()>,
-    /// Lock-free channel offloading historical fine/coarse bucketing to `stats`.
+    /// Monotonic write sequence bumped on every stats write so idle series ticks avoid locking.
+    write_seq: AtomicU64,
+    /// Bounded channel offloading historical fine/coarse bucketing to `stats`.
     history_tx: Sender<HistoryOp>,
     history_rx: Receiver<HistoryOp>,
-    pending_history: AtomicUsize,
     /// Historical time-bucketed table drained on demand by SQL / window queries.
     stats: Mutex<stats::Table>,
     events: Mutex<events::Table>,
     /// The id of the last appended event, which subscriptions wait on.
     appended: watch::Sender<u64>,
     /// What reads the deployment's spans for a query of `span` events ([`spans`]).
-    spans: Mutex<Option<Arc<dyn spans::Source>>>,
+    spans: Mutex<Option<spans::Reader>>,
 }
 
 impl fmt::Debug for Core {
@@ -626,27 +664,25 @@ impl fmt::Debug for Core {
 impl Core {
     pub(super) fn new(clock: Arc<dyn Clock>, retention: Retention) -> Result<Self, Error> {
         let limits = stats::Limits::new(&retention)?;
-        // Each store, which is each image of the daemon's, numbers its events from its start
-        // time in nanoseconds since the Unix epoch: above every id an earlier image issued (an
-        // image appends far fewer than one event a nanosecond), so an id a reader names from an
-        // earlier image reads from the oldest event this store keeps, never from the middle of
-        // its events. This holds while the host's clock does not step back across the images.
         let first = u64::try_from(nanos(clock.now())).unwrap_or(0) + 1;
         let events = events::Table::starting(first);
         let appended = watch::Sender::new(events.last());
-        let (history_tx, history_rx) = crossbeam_channel::unbounded();
+        let (history_tx, history_rx) = crossbeam_channel::bounded(limits.history_capacity);
+
+        let mut initial_targets = BTreeMap::new();
+        initial_targets.insert(ROOT_TARGET, Arc::new(TargetState::default()));
 
         Ok(Self {
             clock,
             limits,
-            live: ArcSwap::from_pointee(LiveTable::default()),
-            live_insert_lock: Mutex::new(()),
+            registry: ArcSwap::from_pointee(HashMap::new()),
+            registry_lock: Mutex::new(()),
+            targets: ArcSwap::from_pointee(initial_targets),
+            targets_lock: Mutex::new(()),
             latest_revision: AtomicU64::new(0),
-            live_pages: ArcSwap::from_pointee(LivePages::default()),
-            live_pages_lock: Mutex::new(()),
+            write_seq: AtomicU64::new(0),
             history_tx,
             history_rx,
-            pending_history: AtomicUsize::new(0),
             stats: Mutex::new(stats::Table::new(limits)),
             events: Mutex::new(events),
             appended,
@@ -654,7 +690,6 @@ impl Core {
         })
     }
 
-    /// The id of the last appended event, which changes with each append.
     pub(super) fn appended(&self) -> watch::Receiver<u64> {
         self.appended.subscribe()
     }
@@ -663,9 +698,124 @@ impl Core {
         self.clock.now()
     }
 
-    /// The fine tier's bucket width, in nanoseconds.
     pub(super) fn fine_width(&self) -> i64 {
         self.limits.fine_width
+    }
+
+    /// Declares a metric's `instrument` and [`ExportPolicy`]. Idempotent when the same instrument
+    /// is re-registered (upgrading export policy if explicitly specified).
+    pub(super) fn register_metric(
+        &self,
+        name: &str,
+        instrument: Instrument,
+        export: ExportPolicy,
+    ) -> Result<(), Error> {
+        validate_name(name)?;
+        let _guard = self
+            .registry_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.registry.load();
+        if let Some(existing) = current.get(name) {
+            if existing.instrument != instrument {
+                return Err(Error::Instrument {
+                    name: name.to_owned(),
+                    existing: existing.instrument,
+                    requested: instrument,
+                });
+            }
+            if existing.export == export {
+                return Ok(());
+            }
+        }
+        let mut next = (**current).clone();
+        next.insert(name.to_owned(), MetricSpec { instrument, export });
+        self.registry.store(Arc::new(next));
+        Ok(())
+    }
+
+    /// Ensures `name` is registered with `instrument` and returns its [`ExportPolicy`].
+    fn ensure_metric(&self, name: &str, instrument: Instrument) -> Result<ExportPolicy, Error> {
+        let current = self.registry.load();
+        if let Some(spec) = current.get(name) {
+            if spec.instrument != instrument {
+                return Err(Error::Instrument {
+                    name: name.to_owned(),
+                    existing: spec.instrument,
+                    requested: instrument,
+                });
+            }
+            return Ok(spec.export);
+        }
+        drop(current);
+
+        let _guard = self
+            .registry_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.registry.load();
+        if let Some(spec) = current.get(name) {
+            if spec.instrument != instrument {
+                return Err(Error::Instrument {
+                    name: name.to_owned(),
+                    existing: spec.instrument,
+                    requested: instrument,
+                });
+            }
+            return Ok(spec.export);
+        }
+        let mut next = (**current).clone();
+        next.insert(
+            name.to_owned(),
+            MetricSpec {
+                instrument,
+                export: ExportPolicy::Standard,
+            },
+        );
+        self.registry.store(Arc::new(next));
+        Ok(ExportPolicy::Standard)
+    }
+
+    fn target_state(&self, target_id: u64) -> Arc<TargetState> {
+        let current = self.targets.load();
+        if let Some(state) = current.get(&target_id) {
+            return Arc::clone(state);
+        }
+        drop(current);
+
+        let _guard = self
+            .targets_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.targets.load();
+        if let Some(state) = current.get(&target_id) {
+            return Arc::clone(state);
+        }
+        let mut next = (**current).clone();
+        let state = Arc::new(TargetState::default());
+        next.insert(target_id, Arc::clone(&state));
+        self.targets.store(Arc::new(next));
+        state
+    }
+
+    /// Atomically removes an engine target partition in O(1). All live series, attached
+    /// `AtomicPage`s, and scheduler occupancy of `target_id` leave `/metrics` and `StatsLog`
+    /// immediately while historical buckets in `stats::Table` stay intact.
+    pub(super) fn retire_target(&self, target_id: u64) {
+        if target_id == ROOT_TARGET {
+            return;
+        }
+        let _guard = self
+            .targets_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.targets.load();
+        if !current.contains_key(&target_id) {
+            return;
+        }
+        let mut next = (**current).clone();
+        next.remove(&target_id);
+        self.targets.store(Arc::new(next));
     }
 
     fn apply_history_op(table: &mut stats::Table, op: HistoryOp) {
@@ -710,98 +860,27 @@ impl Core {
     }
 
     fn drain_history_all(&self, table: &mut stats::Table) {
-        let mut drained = 0_usize;
         while let Ok(op) = self.history_rx.try_recv() {
             Self::apply_history_op(table, op);
-            drained += 1;
-        }
-        if drained > 0 {
-            let _ = self
-                .pending_history
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(drained))
-                });
         }
     }
 
     fn enqueue_history(&self, op: HistoryOp) {
-        let _ = self.history_tx.send(op);
-        let pending = self.pending_history.fetch_add(1, Ordering::Relaxed) + 1;
-        if pending >= HISTORY_TRY_DRAIN_THRESHOLD
-            && let Ok(mut table) = self.stats.try_lock()
-        {
-            let mut drained = 0_usize;
-            while drained < HISTORY_TRY_DRAIN_BUDGET {
-                match self.history_rx.try_recv() {
-                    Ok(queued) => {
-                        Self::apply_history_op(&mut table, queued);
-                        drained += 1;
-                    }
-                    Err(_) => break,
-                }
+        self.write_seq.fetch_add(1, Ordering::Release);
+        match self.history_tx.try_send(op) {
+            Ok(()) => {}
+            Err(TrySendError::Full(overflow)) => {
+                let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+                self.drain_history_all(&mut table);
+                Self::apply_history_op(&mut table, overflow);
             }
-            if drained > 0 {
-                let _ =
-                    self.pending_history
-                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                            Some(cur.saturating_sub(drained))
-                        });
-            }
+            Err(TrySendError::Disconnected(_)) => {}
         }
     }
 
-    /// Resolves `(name, labels, revision)` in `LiveTable` wait-free on the hot path, falling back
-    /// to a copy-on-write insert under `live_insert_lock` only on first sight of a series.
-    fn get_or_insert_series(
+    pub(super) fn record_for(
         &self,
-        name: &str,
-        labels: &Labels,
-        revision: u64,
-        instrument: Instrument,
-    ) -> Result<Arc<AtomicSeries>, Error> {
-        let table = self.live.load();
-        if let Some(series) = table.get_series(name, labels, revision, instrument)? {
-            return Ok(series);
-        }
-        drop(table);
-
-        let _guard = self
-            .live_insert_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let current = self.live.load();
-        if let Some(series) = current.get_series(name, labels, revision, instrument)? {
-            return Ok(series);
-        }
-        let mut next = (**current).clone();
-        let series = next.insert_series(name, labels, revision, instrument)?;
-        self.live.store(Arc::new(next));
-        Ok(series)
-    }
-
-    fn ensure_metric_instrument(&self, name: &str, instrument: Instrument) -> Result<(), Error> {
-        let table = self.live.load();
-        if table.check_metric_instrument(name, instrument)? {
-            return Ok(());
-        }
-        drop(table);
-
-        let _guard = self
-            .live_insert_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let current = self.live.load();
-        if current.check_metric_instrument(name, instrument)? {
-            return Ok(());
-        }
-        let mut next = (**current).clone();
-        next.ensure_metric(name, instrument)?;
-        self.live.store(Arc::new(next));
-        Ok(())
-    }
-
-    pub(super) fn record(
-        &self,
+        target_id: u64,
         name: &str,
         labels: &Labels,
         revision: u64,
@@ -809,12 +888,12 @@ impl Core {
         value: Value,
     ) -> Result<(), Error> {
         validate_name(name)?;
+        let export = self.ensure_metric(name, instrument)?;
         let now = nanos(self.now());
 
-        if name == EXPERT_TOKENS_METRIC {
-            self.ensure_metric_instrument(name, instrument)?;
-        } else {
-            let series = self.get_or_insert_series(name, labels, revision, instrument)?;
+        if export != ExportPolicy::HistoryOnly {
+            let target = self.target_state(target_id);
+            let series = target.get_or_insert_series(name, labels, revision, instrument);
             series.record(&value, now);
         }
         self.latest_revision.fetch_max(revision, Ordering::Release);
@@ -829,9 +908,8 @@ impl Core {
         Ok(())
     }
 
-    /// Records a counter delta into historical time buckets only (without modifying `AtomicSeries`),
-    /// used when a local engine's [`AtomicPage`] is already the live `/metrics` source of truth so
-    /// periodic `Output::Stats` folds never race or double-count.
+    /// Records a counter delta into historical time buckets only (when a local engine's
+    /// [`AtomicPage`] is already the live `/metrics` source of truth).
     pub(super) fn record_history_counter(
         &self,
         name: &str,
@@ -840,7 +918,7 @@ impl Core {
         delta: f64,
     ) -> Result<(), Error> {
         validate_name(name)?;
-        self.ensure_metric_instrument(name, Instrument::Counter)?;
+        self.ensure_metric(name, Instrument::Counter)?;
         let now = nanos(self.now());
         self.latest_revision.fetch_max(revision, Ordering::Release);
         self.enqueue_history(HistoryOp::Record {
@@ -856,8 +934,9 @@ impl Core {
 
     /// Records a batch of counter updates lock-free using a single wall-clock read and a single
     /// historical channel send.
-    pub(super) fn record_counters_batch(
+    pub(super) fn record_counters_batch_for(
         &self,
+        target_id: u64,
         name: &str,
         revision: u64,
         entries: &[(Labels, f64)],
@@ -874,49 +953,35 @@ impl Core {
                 });
             }
         }
+        let export = self.ensure_metric(name, Instrument::Counter)?;
         let now = nanos(self.now());
-        if name == EXPERT_TOKENS_METRIC {
-            self.ensure_metric_instrument(name, Instrument::Counter)?;
-        } else {
-            // Fast path: check whether all entries already exist in `LiveTable`.
-            let table = self.live.load();
-            let mut missing = false;
-            for (labels, _) in entries {
-                if table
-                    .get_series(name, labels, revision, Instrument::Counter)?
-                    .is_none()
-                {
-                    missing = true;
-                    break;
-                }
-            }
+
+        if export != ExportPolicy::HistoryOnly {
+            let target = self.target_state(target_id);
+            let table = target.live.load();
+            let missing = entries
+                .iter()
+                .any(|(labels, _)| table.get_series(name, labels, revision).is_none());
             if !missing {
                 for (labels, value) in entries {
-                    if let Some(series) =
-                        table.get_series(name, labels, revision, Instrument::Counter)?
-                    {
+                    if let Some(series) = table.get_series(name, labels, revision) {
                         series.record(&Value::Number(*value), now);
                     }
                 }
             } else {
                 drop(table);
                 let resolved = {
-                    let _guard = self
+                    let _guard = target
                         .live_insert_lock
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
-                    let current = self.live.load();
+                    let current = target.live.load();
                     let mut next = (**current).clone();
                     let mut out = Vec::with_capacity(entries.len());
                     for (labels, _) in entries {
-                        out.push(next.insert_series(
-                            name,
-                            labels,
-                            revision,
-                            Instrument::Counter,
-                        )?);
+                        out.push(next.insert_series(name, labels, revision, Instrument::Counter));
                     }
-                    self.live.store(Arc::new(next));
+                    target.live.store(Arc::new(next));
                     out
                 };
                 for (series, (_, value)) in resolved.iter().zip(entries) {
@@ -934,10 +999,10 @@ impl Core {
         Ok(())
     }
 
-    /// Records a heterogeneous batch of probe samples lock-free on the hot path using a single
-    /// wall-clock read and a single historical channel send.
-    pub(super) fn record_batch<'a>(
+    /// Records a heterogeneous batch of observations lock-free on `target_id`.
+    pub(super) fn record_batch_for<'a>(
         &self,
+        target_id: u64,
         revision: u64,
         entries: impl IntoIterator<Item = (&'a str, Labels, Instrument, Value)>,
     ) -> Result<(), Error> {
@@ -948,65 +1013,62 @@ impl Core {
         if collected.is_empty() {
             return Ok(());
         }
-        for (name, _, _, _) in &collected {
+        let mut policies = Vec::with_capacity(collected.len());
+        for (name, _, instrument, _) in &collected {
             validate_name(name)?;
+            policies.push(self.ensure_metric(name, *instrument)?);
         }
         let now = nanos(self.now());
 
-        let table = self.live.load();
-        let mut missing = false;
-        for (name, labels, instrument, _) in &collected {
-            if name == EXPERT_TOKENS_METRIC {
-                if !table.check_metric_instrument(name, *instrument)? {
-                    missing = true;
-                    break;
-                }
-            } else if table
-                .get_series(name, labels, revision, *instrument)?
-                .is_none()
-            {
-                missing = true;
-                break;
-            }
-        }
-
-        if !missing {
-            for (name, labels, instrument, value) in &collected {
-                if name != EXPERT_TOKENS_METRIC
-                    && let Some(series) = table.get_series(name, labels, revision, *instrument)?
-                {
-                    series.record(value, now);
-                }
-            }
-        } else {
-            drop(table);
-            let resolved = {
-                let _guard = self
-                    .live_insert_lock
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                let current = self.live.load();
-                let mut next = (**current).clone();
-                let mut out = Vec::with_capacity(collected.len());
-                for (name, labels, instrument, _) in &collected {
-                    if name == EXPERT_TOKENS_METRIC {
-                        next.ensure_metric(name, *instrument)?;
-                        out.push(None);
-                    } else {
-                        out.push(Some(next.insert_series(
-                            name,
-                            labels,
-                            revision,
-                            *instrument,
-                        )?));
+        let has_live = policies.iter().any(|&p| p != ExportPolicy::HistoryOnly);
+        if has_live {
+            let target = self.target_state(target_id);
+            let table = target.live.load();
+            let missing = collected
+                .iter()
+                .zip(&policies)
+                .any(|((name, labels, _, _), &policy)| {
+                    policy != ExportPolicy::HistoryOnly
+                        && table.get_series(name, labels, revision).is_none()
+                });
+            if !missing {
+                for ((name, labels, _, value), &policy) in collected.iter().zip(&policies) {
+                    if policy != ExportPolicy::HistoryOnly
+                        && let Some(series) = table.get_series(name, labels, revision)
+                    {
+                        series.record(value, now);
                     }
                 }
-                self.live.store(Arc::new(next));
-                out
-            };
-            for (series, (_, _, _, value)) in resolved.iter().zip(&collected) {
-                if let Some(series) = series {
-                    series.record(value, now);
+            } else {
+                drop(table);
+                let resolved = {
+                    let _guard = target
+                        .live_insert_lock
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let current = target.live.load();
+                    let mut next = (**current).clone();
+                    let mut out = Vec::with_capacity(collected.len());
+                    for ((name, labels, instrument, _), &policy) in collected.iter().zip(&policies)
+                    {
+                        if policy == ExportPolicy::HistoryOnly {
+                            out.push(None);
+                        } else {
+                            out.push(Some(next.insert_series(
+                                name,
+                                labels,
+                                revision,
+                                *instrument,
+                            )));
+                        }
+                    }
+                    target.live.store(Arc::new(next));
+                    out
+                };
+                for (series, (_, _, _, value)) in resolved.iter().zip(&collected) {
+                    if let Some(series) = series {
+                        series.record(value, now);
+                    }
                 }
             }
         }
@@ -1020,383 +1082,222 @@ impl Core {
         Ok(())
     }
 
-    /// Registers a local scheduler's [`AtomicPage`] for `target_id` on `(replica, scheduler)`.
-    /// Idempotent across repeated `State(info)` announcements (e.g., `Parked` -> `Serving`).
+    /// Attaches a local scheduler's [`AtomicPage`] directly to `target_id` under
+    /// `(replica, scheduler, epoch)`. Idempotent across repeated `State(info)` announcements.
     pub(super) fn attach_live_page(
         &self,
         target_id: u64,
-        at: (u32, u32),
+        key: (u32, u32, u64),
         page: Arc<AtomicPage>,
-        pre_attach: [u64; LIVE_COUNTER_COUNT],
         revision: u64,
     ) {
         for &(_, name) in &LIVE_COUNTERS {
-            let _ = self.ensure_metric_instrument(name, Instrument::Counter);
+            let _ = self.ensure_metric(name, Instrument::Counter);
         }
-        for &(_, _, name) in &LIVE_GAUGES {
-            let _ = self.ensure_metric_instrument(name, Instrument::Gauge);
+        for &(_, name) in &LIVE_GAUGES {
+            let _ = self.ensure_metric(name, Instrument::Gauge);
         }
-        let _guard = self
-            .live_pages_lock
+        let target = self.target_state(target_id);
+        let _guard = target
+            .pages_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let current = self.live_pages.load();
-        if let Some(existing) = current
-            .by_scheduler
-            .get(&at)
-            .and_then(|targets| targets.get(&target_id))
-        {
+        let current = target.pages.load();
+        if let Some(existing) = current.get(&key) {
             existing.revision.fetch_max(revision, Ordering::Relaxed);
             return;
         }
         let mut next = (**current).clone();
-        next.by_scheduler.entry(at).or_default().insert(
-            target_id,
-            Arc::new(LiveTarget {
+        next.insert(
+            key,
+            Arc::new(LivePageBinding {
                 page,
-                offset: pre_attach,
                 revision: AtomicU64::new(revision),
             }),
         );
-        self.live_pages.store(Arc::new(next));
+        target.pages.store(Arc::new(next));
         self.latest_revision.fetch_max(revision, Ordering::Release);
     }
 
-    /// Wait-free check whether `target_id` has an attached live [`AtomicPage`] on `at`, updating
-    /// its observed `revision` when present.
-    pub(super) fn touch_live_page(&self, target_id: u64, at: (u32, u32), revision: u64) -> bool {
-        let pages = self.live_pages.load();
-        if let Some(target) = pages
-            .by_scheduler
-            .get(&at)
-            .and_then(|targets| targets.get(&target_id))
-        {
-            target.revision.fetch_max(revision, Ordering::Relaxed);
-            return true;
-        }
-        false
-    }
-
-    /// Updates remote-peer gauge contributions for `(replica, scheduler)` when remote targets
-    /// coexist with a local [`AtomicPage`] on the same scheduler slot.
-    pub(super) fn set_remote_gauges(
-        &self,
-        at: (u32, u32),
-        running: u64,
-        waiting: u64,
-        in_flight: u64,
-    ) {
-        let pages = self.live_pages.load();
-        if let Some(carry) = pages.remote_gauges.get(&at) {
-            carry.running.store(running, Ordering::Relaxed);
-            carry.waiting.store(waiting, Ordering::Relaxed);
-            carry.in_flight.store(in_flight, Ordering::Relaxed);
-            return;
-        }
-        if running == 0 && waiting == 0 && in_flight == 0 {
-            return;
-        }
-        if !pages.by_scheduler.contains_key(&at) {
-            return;
-        }
-        drop(pages);
-
-        let _guard = self
-            .live_pages_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let current = self.live_pages.load();
-        if let Some(carry) = current.remote_gauges.get(&at) {
-            carry.running.store(running, Ordering::Relaxed);
-            carry.waiting.store(waiting, Ordering::Relaxed);
-            carry.in_flight.store(in_flight, Ordering::Relaxed);
-            return;
-        }
-        let mut next = (**current).clone();
-        next.remote_gauges.insert(
-            at,
-            Arc::new(RemoteGaugeCarry {
-                running: AtomicU64::new(running),
-                waiting: AtomicU64::new(waiting),
-                in_flight: AtomicU64::new(in_flight),
-            }),
-        );
-        self.live_pages.store(Arc::new(next));
-    }
-
-    /// Atomically detaches all [`AtomicPage`]s owned by `target_id`.
-    ///
-    /// While any engine target remains live in the deployment (checked after removing `target_id`
-    /// from both `scheduler_queues` and `by_scheduler`), every detached scheduler's final live
-    /// counter totals are transferred into `retired_counters` in the same `ArcSwap` store so
-    /// deployment-wide `/metrics` counter sums never step backward across topology shrinks or
-    /// scheduler-layout switches (e.g. `DP4 -> TP4`, `DEP4 -> DP4`, `DEP4 -> TP4`). Once the final
-    /// target in the deployment retires, all retired carries and remote gauges are cleared cleanly
-    /// so every series leaves `/metrics`.
-    pub(super) fn detach_live_pages(
+    /// Updates live scheduler occupancy for `target_id` on `(replica, scheduler, epoch)`, returns
+    /// `(has_live_page, delta_steps)` lock-free on steady-state reports.
+    pub(super) fn update_scheduler_state(
         &self,
         target_id: u64,
-        emptied_slots: &[(u32, u32)],
-        has_queue_survivors: impl FnOnce() -> bool,
-    ) {
-        let _guard = self
-            .live_pages_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let current = self.live_pages.load();
-        let mut next = (**current).clone();
-        let mut detached: Vec<((u32, u32), Arc<LiveTarget>)> = Vec::new();
-        let keys: Vec<(u32, u32)> = next.by_scheduler.keys().copied().collect();
-        for at in keys {
-            let mut remove_slot = false;
-            if let Some(targets) = next.by_scheduler.get_mut(&at)
-                && let Some(retired) = targets.remove(&target_id)
-            {
-                detached.push((at, retired));
-                if targets.is_empty() {
-                    remove_slot = true;
-                }
-            }
-            if remove_slot {
-                next.by_scheduler.remove(&at);
-                next.remote_gauges.remove(&at);
-            }
-        }
-        let mut cleared_remote = false;
-        for at in emptied_slots {
-            if !next.by_scheduler.contains_key(at) && next.remote_gauges.remove(at).is_some() {
-                cleared_remote = true;
-            }
-        }
-
-        let deployment_alive = !next.by_scheduler.is_empty() || has_queue_survivors();
-        if deployment_alive {
-            if detached.is_empty() && !cleared_remote {
-                return;
-            }
-            for (at, retired) in detached {
-                let entry = next
-                    .retired_counters
-                    .entry(at)
-                    .or_insert(([0; LIVE_COUNTER_COUNT], 0));
-                for (idx, &(slot, _)) in LIVE_COUNTERS.iter().enumerate() {
-                    let live_val = retired
-                        .page
-                        .load(slot, Ordering::Acquire)
-                        .saturating_sub(retired.offset[idx]);
-                    entry.0[idx] = entry.0[idx].saturating_add(live_val);
-                }
-                entry.1 = entry.1.max(retired.revision.load(Ordering::Relaxed));
-            }
+        key: (u32, u32, u64),
+        reading: SchedulerReading,
+    ) -> (bool, u64) {
+        let target = self.target_state(target_id);
+        let pages = target.pages.load();
+        let is_live = if let Some(binding) = pages.get(&key) {
+            binding
+                .revision
+                .fetch_max(reading.revision, Ordering::Relaxed);
+            true
         } else {
-            if detached.is_empty()
-                && !cleared_remote
-                && next.retired_counters.is_empty()
-                && next.remote_gauges.is_empty()
-            {
-                return;
-            }
-            next.retired_counters.clear();
-            next.remote_gauges.clear();
-        }
-        self.live_pages.store(Arc::new(next));
+            false
+        };
+        drop(pages);
+
+        let state = target.scheduler_state(key);
+        state.running.store(reading.running, Ordering::Relaxed);
+        state.waiting.store(reading.waiting, Ordering::Relaxed);
+        state
+            .cache_usage_bits
+            .store(reading.cache_usage.to_bits(), Ordering::Relaxed);
+        let prev_steps = state.last_steps.fetch_max(reading.steps, Ordering::Relaxed);
+        let delta_steps = reading.steps.saturating_sub(prev_steps);
+        (is_live, delta_steps)
     }
 
-    /// Wait-free `/metrics` visit combining `LiveTable` with active local [`AtomicPage`] overlays,
-    /// matching `stats::Table::prometheus_rows` semantics in O(series) time with zero mutexes.
+    /// Wait-free snapshot of active scheduler occupancy across all live targets for `StatsLog`:
+    /// `(running_sum, waiting_sum, average_cache_usage)`.
+    pub(super) fn scheduler_occupancy_summary(&self) -> (u64, u64, f64) {
+        let targets = self.targets.load();
+        let mut running = 0_u64;
+        let mut waiting = 0_u64;
+        let mut usage_sum = 0.0_f64;
+        let mut usage_count = 0_usize;
+
+        for target in targets.values() {
+            let schedulers = target.schedulers.load();
+            let pages = target.pages.load();
+            for (key, state) in schedulers.iter() {
+                if let Some(binding) = pages.get(key) {
+                    running = running.saturating_add(
+                        binding.page.load(live::NUM_RUNNING_REQS, Ordering::Relaxed),
+                    );
+                    waiting = waiting.saturating_add(
+                        binding.page.load(live::NUM_WAITING_REQS, Ordering::Relaxed),
+                    );
+                } else {
+                    running = running.saturating_add(state.running.load(Ordering::Relaxed));
+                    waiting = waiting.saturating_add(state.waiting.load(Ordering::Relaxed));
+                }
+                usage_sum += f64::from_bits(state.cache_usage_bits.load(Ordering::Relaxed));
+                usage_count += 1;
+            }
+            for (key, binding) in pages.iter() {
+                if !schedulers.contains_key(key) {
+                    running = running.saturating_add(
+                        binding.page.load(live::NUM_RUNNING_REQS, Ordering::Relaxed),
+                    );
+                    waiting = waiting.saturating_add(
+                        binding.page.load(live::NUM_WAITING_REQS, Ordering::Relaxed),
+                    );
+                }
+            }
+        }
+        let cache_usage = if usage_count == 0 {
+            0.0
+        } else {
+            usage_sum / usage_count as f64
+        };
+        (running, waiting, cache_usage)
+    }
+
+    /// Wait-free `/metrics` visit across all live target partitions and their attached
+    /// [`AtomicPage`]s. Each row is passed with its exact bucket `end_ns`.
     pub(super) fn visit_prometheus_rows(
         &self,
-        mut visit: impl FnMut(&str, Instrument, &Labels, u64, &Bucket),
+        mut visit: impl FnMut(&str, Instrument, &Labels, u64, &Bucket, i64),
     ) {
-        let live = self.live.load();
-        let pages = self.live_pages.load();
+        let registry = self.registry.load();
+        let targets = self.targets.load();
         let latest_revision = self.latest_revision.load(Ordering::Acquire);
+        let fine_width = self.limits.fine_width;
 
-        let (overlay_now, overlays) = if pages.is_empty() {
-            (0_i64, BTreeMap::new())
-        } else {
-            let now = nanos(self.now());
-            let mut map: BTreeMap<(u32, u32), SchedulerOverlay> = BTreeMap::new();
-            let mut schedulers: BTreeSet<(u32, u32)> = pages.by_scheduler.keys().copied().collect();
-            schedulers.extend(pages.retired_counters.keys().copied());
+        for target in targets.values() {
+            let live = target.live.load();
+            let pages = target.pages.load();
 
-            for at in schedulers {
-                let mut counters = pages
-                    .retired_counters
-                    .get(&at)
-                    .copied()
-                    .unwrap_or(([0; LIVE_COUNTER_COUNT], 0));
-                let active_gauges = pages.by_scheduler.get(&at).and_then(|targets| {
-                    if targets.is_empty() {
-                        return None;
-                    }
-                    let (mut running, mut waiting, mut in_flight) = pages
-                        .remote_gauges
-                        .get(&at)
-                        .map_or((0_u64, 0_u64, 0_u64), |carry| {
-                            (
-                                carry.running.load(Ordering::Relaxed),
-                                carry.waiting.load(Ordering::Relaxed),
-                                carry.in_flight.load(Ordering::Relaxed),
-                            )
-                        });
-                    let mut rev = 0_u64;
-                    for target in targets.values() {
-                        running = running.saturating_add(
-                            target.page.load(live::NUM_RUNNING_REQS, Ordering::Relaxed),
-                        );
-                        waiting = waiting.saturating_add(
-                            target.page.load(live::NUM_WAITING_REQS, Ordering::Relaxed),
-                        );
-                        in_flight = in_flight.saturating_add(
-                            target.page.load(live::BATCHES_IN_FLIGHT, Ordering::Relaxed),
-                        );
-                        let target_rev = target.revision.load(Ordering::Relaxed);
-                        rev = rev.max(target_rev);
-                        counters.1 = counters.1.max(target_rev);
-                        for (idx, &(slot, _)) in LIVE_COUNTERS.iter().enumerate() {
-                            let val = target
-                                .page
-                                .load(slot, Ordering::Relaxed)
-                                .saturating_sub(target.offset[idx]);
-                            counters.0[idx] = counters.0[idx].saturating_add(val);
-                        }
-                    }
-                    Some(([running, waiting, in_flight], rev))
-                });
-                map.insert(
-                    at,
-                    SchedulerOverlay {
-                        active_gauges,
-                        counters,
-                    },
-                );
-            }
-            (now, map)
-        };
-
-        let mut emitted: BTreeSet<(&str, (u32, u32))> = BTreeSet::new();
-
-        for (name, metric) in &live.metrics {
-            if name == EXPERT_TOKENS_METRIC {
-                continue;
-            }
-            // High-cardinality per-kernel profiling histograms (`kernel_seconds`) are exported on
-            // `/metrics` only while recorded on the active revision.
-            let active_revision_only = name == "kernel_seconds";
-            let instrument = metric.instrument;
-            let gauge_slot = (!overlays.is_empty() && instrument == Instrument::Gauge)
-                .then(|| live_gauge_index(name))
-                .flatten();
-            let counter_slot = (!overlays.is_empty() && instrument == Instrument::Counter)
-                .then(|| live_counter_index(name))
-                .flatten();
-
-            for (labels, revisions) in &metric.series {
-                if active_revision_only && !revisions.iter().any(|(rev, _)| *rev == latest_revision)
-                {
+            for (name, metric) in &live.metrics {
+                let policy = registry
+                    .get(name.as_str())
+                    .map_or(ExportPolicy::Standard, |spec| spec.export);
+                if policy == ExportPolicy::HistoryOnly {
                     continue;
                 }
-                let mut combined: Option<(u64, Bucket)> = None;
-                for (revision, series) in revisions {
-                    let revision = *revision;
-                    if active_revision_only && revision != latest_revision {
+                let active_revision_only = policy == ExportPolicy::ActiveRevisionOnly;
+                let instrument = metric.instrument;
+                let live_backed = !pages.is_empty()
+                    && ((instrument == Instrument::Gauge && is_live_gauge(name))
+                        || (instrument == Instrument::Counter
+                            && live_counter_index(name).is_some()));
+
+                for (labels, revisions) in &metric.series {
+                    if live_backed
+                        && scheduler_epoch_key(labels).is_some_and(|key| pages.contains_key(&key))
+                    {
                         continue;
                     }
-                    let Some(total) = series.read() else {
+                    if active_revision_only
+                        && !revisions.iter().any(|(rev, _)| *rev == latest_revision)
+                    {
                         continue;
-                    };
-                    match &mut combined {
-                        None => combined = Some((revision, total)),
-                        Some((best_rev, acc)) => {
-                            if instrument == Instrument::Gauge {
-                                if (total.start, revision) >= (acc.start, *best_rev) {
-                                    *best_rev = revision;
-                                    *acc = total;
+                    }
+                    let mut combined: Option<(u64, Bucket)> = None;
+                    for &(revision, ref series) in revisions {
+                        if active_revision_only && revision != latest_revision {
+                            continue;
+                        }
+                        let Some(total) = series.read() else {
+                            continue;
+                        };
+                        match &mut combined {
+                            None => combined = Some((revision, total)),
+                            Some((best_rev, acc)) => {
+                                if instrument == Instrument::Gauge {
+                                    if (total.start, revision) >= (acc.start, *best_rev) {
+                                        *best_rev = revision;
+                                        *acc = total;
+                                    }
+                                } else {
+                                    *best_rev = (*best_rev).max(revision);
+                                    acc.start = acc.start.max(total.start);
+                                    acc.value.fold(&total.value, instrument);
                                 }
-                            } else {
-                                *best_rev = (*best_rev).max(revision);
-                                acc.start = acc.start.max(total.start);
-                                acc.value.fold(&total.value, instrument);
                             }
                         }
                     }
+                    if let Some((revision, bucket)) = combined {
+                        let end_ns = bucket.start.saturating_add(fine_width);
+                        visit(name.as_str(), instrument, labels, revision, &bucket, end_ns);
+                    }
                 }
+            }
 
-                if let Some(at) = scheduler_key(labels)
-                    && let Some(ov) = overlays.get(&at)
-                {
-                    if let Some(slot_idx) = gauge_slot
-                        && let Some((gauges, ov_rev)) = ov.active_gauges
-                    {
-                        emitted.insert((name.as_str(), at));
-                        let (rev, start) =
-                            combined.as_ref().map_or((ov_rev, overlay_now), |(r, b)| {
-                                ((*r).max(ov_rev), b.start.max(overlay_now))
-                            });
-                        combined = Some((
-                            rev,
-                            Bucket {
-                                start,
-                                value: Value::Number(gauges[slot_idx] as f64),
-                            },
-                        ));
-                    } else if let Some(slot_idx) = counter_slot {
-                        let delta = ov.counters.0[slot_idx];
-                        if delta > 0 {
-                            emitted.insert((name.as_str(), at));
-                            let ov_rev = ov.counters.1;
-                            combined = Some(match combined {
-                                Some((rev, mut acc)) => {
-                                    acc.start = acc.start.max(overlay_now);
-                                    acc.value = Value::Number(acc.value.number() + delta as f64);
-                                    (rev.max(ov_rev), acc)
-                                }
-                                None => (
-                                    ov_rev,
-                                    Bucket {
-                                        start: overlay_now,
-                                        value: Value::Number(delta as f64),
-                                    },
-                                ),
-                            });
+            if !pages.is_empty() {
+                let now = nanos(self.now());
+                let end_ns = now.saturating_add(fine_width);
+                for (&(replica, scheduler, epoch), binding) in pages.iter() {
+                    let labels: Labels = [
+                        ("replica".to_owned(), replica.to_string()),
+                        ("scheduler".to_owned(), scheduler.to_string()),
+                        ("epoch".to_owned(), epoch.to_string()),
+                    ]
+                    .into();
+                    let rev = binding.revision.load(Ordering::Relaxed);
+                    for &(slot, name) in &LIVE_GAUGES {
+                        let value = binding.page.load(slot, Ordering::Relaxed) as f64;
+                        let bucket = Bucket {
+                            start: now,
+                            value: Value::Number(value),
+                            generation: 0,
+                        };
+                        visit(name, Instrument::Gauge, &labels, rev, &bucket, end_ns);
+                    }
+                    for &(slot, name) in &LIVE_COUNTERS {
+                        let count = binding.page.load(slot, Ordering::Relaxed);
+                        if count > 0 {
+                            let bucket = Bucket {
+                                start: now,
+                                value: Value::Number(count as f64),
+                                generation: 0,
+                            };
+                            visit(name, Instrument::Counter, &labels, rev, &bucket, end_ns);
                         }
                     }
-                }
-
-                if let Some((revision, bucket)) = combined {
-                    visit(name.as_str(), instrument, labels, revision, &bucket);
-                }
-            }
-        }
-
-        // Emit active live-page metrics whose series have not yet appeared in `LiveTable`
-        // (e.g., before the first periodic `Output::Stats` flush arrives).
-        for (&at, ov) in &overlays {
-            let labels: Labels = [
-                ("replica".to_owned(), at.0.to_string()),
-                ("scheduler".to_owned(), at.1.to_string()),
-            ]
-            .into();
-            if let Some((gauges, ov_rev)) = ov.active_gauges {
-                for &(slot_idx, _, name) in &LIVE_GAUGES {
-                    if !emitted.contains(&(name, at)) {
-                        let bucket = Bucket {
-                            start: overlay_now,
-                            value: Value::Number(gauges[slot_idx] as f64),
-                        };
-                        visit(name, Instrument::Gauge, &labels, ov_rev, &bucket);
-                    }
-                }
-            }
-            for (slot_idx, &(_, name)) in LIVE_COUNTERS.iter().enumerate() {
-                let delta = ov.counters.0[slot_idx];
-                if delta > 0 && !emitted.contains(&(name, at)) {
-                    let bucket = Bucket {
-                        start: overlay_now,
-                        value: Value::Number(delta as f64),
-                    };
-                    visit(name, Instrument::Counter, &labels, ov.counters.1, &bucket);
                 }
             }
         }
@@ -1412,33 +1313,48 @@ impl Core {
         id
     }
 
-    /// Wait-free lookup of a metric's registered [`Instrument`] (`None` before its first write).
-    pub(super) fn instrument(&self, name: &str) -> Option<Instrument> {
-        self.live
-            .load()
-            .metrics
-            .get(name)
-            .map(|metric| metric.instrument)
-    }
-
-    /// The id of the last event appended, `0` before the first.
     pub(super) fn last_event(&self) -> u64 {
         *self.appended.borrow()
     }
 
-    pub(super) fn mark_stale(&self, name: &str, before: i64, matches: impl Fn(&Labels) -> bool) {
-        let live = self.live.load();
-        if let Some(metric) = live.metrics.get(name) {
-            for (labels, revisions) in &metric.series {
-                if !matches(labels) {
-                    continue;
-                }
-                for (_, series) in revisions {
-                    series.mark_stale(before);
+    pub(super) fn expire(&self, name: &str, matches: impl Fn(&Labels) -> bool) {
+        let targets = self.targets.load();
+        for target in targets.values() {
+            let live = target.live.load();
+            if let Some(metric) = live.metrics.get(name) {
+                for (labels, revisions) in &metric.series {
+                    if !matches(labels) {
+                        continue;
+                    }
+                    for (_, series) in revisions {
+                        series.expire();
+                    }
                 }
             }
         }
-        drop(live);
+        drop(targets);
+
+        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        self.drain_history_all(&mut table);
+        table.expire(name, matches);
+    }
+
+    pub(super) fn mark_stale(&self, name: &str, before: i64, matches: impl Fn(&Labels) -> bool) {
+        let targets = self.targets.load();
+        for target in targets.values() {
+            let live = target.live.load();
+            if let Some(metric) = live.metrics.get(name) {
+                for (labels, revisions) in &metric.series {
+                    if !matches(labels) {
+                        continue;
+                    }
+                    for (_, series) in revisions {
+                        series.mark_stale(before);
+                    }
+                }
+            }
+        }
+        drop(targets);
 
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         self.drain_history_all(&mut table);
@@ -1453,53 +1369,56 @@ impl Core {
             (table.revision_totals(revision), table.latest_revision())
         };
 
-        let _guard = self
-            .live_insert_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let current = self.live.load();
-        let mut next = (**current).clone();
-        next.metrics.retain(|name, metric_arc| {
-            let instrument = metric_arc.instrument;
-            let metric = Arc::make_mut(metric_arc);
-            metric.series.retain(|labels, revisions| {
-                if let Some(pos) = revisions.iter().position(|(rev, _)| *rev == revision) {
-                    match remaining.get(&(name.clone(), labels.clone())) {
-                        Some(bucket) => {
-                            revisions[pos].1 =
-                                Arc::new(AtomicSeries::from_bucket(instrument, bucket.as_ref()));
-                        }
-                        None => {
-                            revisions.swap_remove(pos);
+        let targets = self.targets.load();
+        for target in targets.values() {
+            let _guard = target
+                .live_insert_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let current = target.live.load();
+            let mut next = (**current).clone();
+            next.metrics.retain(|name, metric_arc| {
+                let instrument = metric_arc.instrument;
+                let metric = Arc::make_mut(metric_arc);
+                metric.series.retain(|labels, revisions| {
+                    if let Some(pos) = revisions.iter().position(|(rev, _)| *rev == revision) {
+                        match remaining.get(&(name.clone(), labels.clone())) {
+                            Some(bucket) => {
+                                revisions[pos].1 = Arc::new(AtomicSeries::from_bucket(
+                                    instrument,
+                                    bucket.as_ref(),
+                                ));
+                            }
+                            None => {
+                                revisions.swap_remove(pos);
+                            }
                         }
                     }
-                }
-                !revisions.is_empty()
+                    !revisions.is_empty()
+                });
+                !metric.series.is_empty()
             });
-            !metric.series.is_empty() || name == EXPERT_TOKENS_METRIC
-        });
-        self.live.store(Arc::new(next));
+            target.live.store(Arc::new(next));
+        }
         self.latest_revision.store(new_latest, Ordering::Release);
     }
 
-    pub(super) fn read_spans(&self, source: Option<Arc<dyn spans::Source>>) {
-        *self.spans.lock().unwrap_or_else(PoisonError::into_inner) = source;
+    pub(super) fn read_spans(&self, reader: Option<spans::Reader>) {
+        *self.spans.lock().unwrap_or_else(PoisonError::into_inner) = reader;
     }
 
-    /// The spans the source reads, as events; none without a source.
     pub(super) async fn spans(&self) -> Vec<Event> {
-        let source = self
+        let reader = self
             .spans
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        match source {
-            Some(source) => source.read().await,
+        match reader {
+            Some(reader) => reader().await,
             None => Vec::new(),
         }
     }
 
-    /// Ages the `stats` table to `now` and reads it.
     #[cfg(test)]
     pub(super) fn read_stats<T>(&self, now: i64, read: impl FnOnce(&stats::Table) -> T) -> T {
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1508,7 +1427,6 @@ impl Core {
         read(&table)
     }
 
-    /// Ages only `names` (or every metric when `None`) to `now` and reads the `stats` table.
     pub(super) fn read_stats_named<T>(
         &self,
         names: Option<&[String]>,
@@ -1521,20 +1439,16 @@ impl Core {
         read(&table)
     }
 
-    /// The series of the metrics `names` selects (every metric when `None`) in the `stats` table
-    /// now, each by its name, label set and revision.
     pub(super) fn stats_series(&self, names: Option<&[String]>) -> Vec<(String, Labels, u64)> {
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
         self.drain_history_all(&mut table);
         table.series(names)
     }
 
-    /// Ages one series of the `stats` table to now and visits its rows, under one hold of the
-    /// table's lock: a series reads at one instant, as one timeline without overlap.
     pub(super) fn read_series(
         &self,
         series: (&str, &Labels, u64),
-        visit: impl FnMut(Instrument, &Bucket),
+        visit: impl FnMut(Instrument, &Bucket, i64),
     ) {
         let now = nanos(self.now());
         let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1542,7 +1456,28 @@ impl Core {
         table.read_series(series, now, visit);
     }
 
-    /// Ages the `events` table to now and reads it.
+    /// Returns `(current_generation, dirty_metrics)` for fine buckets within `span` written
+    /// strictly after `since_generation`. Lock-free early exit when no stats writes occurred.
+    pub(super) fn dirty_series_since(
+        &self,
+        span: Duration,
+        since_generation: u64,
+    ) -> (u64, Vec<proto::request::wire::SeriesMetric>) {
+        if since_generation > 0 && self.write_seq.load(Ordering::Acquire) <= since_generation {
+            return (since_generation, Vec::new());
+        }
+        let now = nanos(self.now());
+        let span_ns = i64::try_from(span.as_nanos()).unwrap_or(i64::MAX);
+        let mut table = self.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        self.drain_history_all(&mut table);
+        let current_gen = table.generation();
+        if current_gen <= since_generation {
+            return (current_gen, Vec::new());
+        }
+        let metrics = table.dirty_recent(now, span_ns, since_generation);
+        (current_gen, metrics)
+    }
+
     pub(super) fn read_events<T>(&self, read: impl FnOnce(&events::Table) -> T) -> T {
         let now = self.now();
         let mut table = self.events.lock().unwrap_or_else(PoisonError::into_inner);

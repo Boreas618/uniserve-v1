@@ -19,8 +19,7 @@ pub(crate) use self::imports::PROBE;
 pub(crate) use self::imports::shared_linker;
 pub use self::store::{Budget, Entry, Origin, Span, replenish_budget, take_crossings};
 pub(crate) use self::store::{
-    KERNEL, ModuleExports, StoreState, arm_budget, classify_trap, exchange_respond, new_store,
-    observe,
+    Host, KERNEL, ModuleExports, arm_budget, classify_trap, exchange_respond, new_store, observe,
 };
 use crate::objects::Objects;
 use crate::{Error, Result};
@@ -285,8 +284,8 @@ impl Module {
     /// `origin` and `budget`, recording its exports in `store` and renewing its handle table.
     pub(crate) fn run_main(
         &self,
-        store: &mut Store<StoreState>,
-        linker: &Linker<StoreState>,
+        store: &mut Store<Host>,
+        linker: &Linker<Host>,
         origin: Origin,
         budget: Budget,
     ) -> Result<ModuleExports> {
@@ -297,8 +296,8 @@ impl Module {
     /// without exiting the previous slot (used during transactional store rebuilds).
     pub(crate) fn run_main_fresh(
         &self,
-        store: &mut Store<StoreState>,
-        linker: &Linker<StoreState>,
+        store: &mut Store<Host>,
+        linker: &Linker<Host>,
         origin: Origin,
         budget: Budget,
     ) -> Result<(ModuleExports, usize)> {
@@ -309,8 +308,8 @@ impl Module {
 
     fn run_main_inner(
         &self,
-        store: &mut Store<StoreState>,
-        linker: &Linker<StoreState>,
+        store: &mut Store<Host>,
+        linker: &Linker<Host>,
         origin: Origin,
         budget: Budget,
         exit_previous: bool,
@@ -321,11 +320,9 @@ impl Module {
             .map_err(|error| Error::Load(format!("the module does not instantiate: {error}")))?;
         let (exports, main) = ModuleExports::bind(&instance, store)?;
 
-        let shared = Some(Arc::new(exports.clone()));
-        match origin {
-            Origin::Builtin => store.data_mut().builtins_exports = shared,
-            Origin::Deployment => store.data_mut().deployment_exports = shared,
-        }
+        store
+            .data_mut()
+            .set_exports(origin, Some(Arc::new(exports.clone())));
         if exit_previous {
             store.data_mut().renew(origin)?;
         } else {

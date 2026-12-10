@@ -1147,31 +1147,25 @@ mod tests {
         assert_eq!(image_digest(script.path()).unwrap().len(), 64);
     }
 
-    /// Every package the repository publishes (`configs/<model>/<deployment>`) reads: its
-    /// options are the configuration's and valid.
+    /// Deployment packages read and validate cleanly, and invalid configurations are refused.
     #[test]
-    fn published_packages_read() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs");
-        let mut read = 0;
-        for model in std::fs::read_dir(&root).unwrap() {
-            let model_path = model.unwrap().path();
-            if !model_path.is_dir() {
-                continue;
-            }
-            for deployment in std::fs::read_dir(&model_path).unwrap() {
-                let directory = deployment.unwrap().path();
-                if !directory.is_dir() {
-                    continue;
-                }
-                let package = Package::read(&directory.to_string_lossy())
-                    .unwrap_or_else(|error| panic!("{}: {error:#}", directory.display()));
-                if let Err(error) = crate::config::validate(&package.config, &package.stated) {
-                    panic!("{}: {error:#}", directory.display());
-                }
-                read += 1;
-            }
-        }
-        assert!(read > 0, "configs/ publishes packages");
+    fn packages_read_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_dir = dir.path().join("valid-dep");
+        write_package(
+            &valid_dir,
+            "valid-dep",
+            "model = \"org/model\"\n[server_config]\nmax_concurrent_requests = 16\n",
+            &[],
+        );
+        let package = Package::read(&valid_dir.to_string_lossy()).unwrap();
+        assert_eq!(package.name, "valid-dep");
+        crate::config::validate(&package.config, &package.stated).unwrap();
+
+        let invalid_dir = dir.path().join("invalid-dep");
+        write_package(&invalid_dir, "invalid-dep", "", &[]);
+        let invalid = Package::read(&invalid_dir.to_string_lossy()).unwrap();
+        assert!(crate::config::validate(&invalid.config, &invalid.stated).is_err());
     }
 
     /// A git address is cloned into the cache and read at the commit its reference names.

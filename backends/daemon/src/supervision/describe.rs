@@ -188,8 +188,9 @@ fn run(mut command: Command, input: &[u8], bound: Duration) -> Result<Vec<u8>, S
                                 [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
                             let _ = rustix::event::poll(&mut fds, Some(&timeout));
                         } else {
-                            // Fallback only if `pidfd_open` failed (e.g. process already racing exit).
-                            std::thread::yield_now();
+                            // Fallback only if `pidfd_open` failed (e.g. process already racing
+                            // exit): park briefly rather than busy-spinning with `yield_now`.
+                            std::thread::park_timeout(remaining.min(Duration::from_millis(5)));
                         }
                     }
                     Err(error) => break Err(format!("awaiting the description: {error}")),
