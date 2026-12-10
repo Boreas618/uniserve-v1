@@ -19,18 +19,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use rustix::event::{EventfdFlags, PollFd, PollFlags, Timespec, eventfd, poll};
-use rustix::fs::{
-    CWD, FileType, FlockOperation, MemfdFlags, Mode, SealFlags, fcntl_add_seals, flock,
-    memfd_create, mknodat,
-};
+use rustix::fs::{CWD, FileType, FlockOperation, MemfdFlags, Mode, flock, memfd_create, mknodat};
 use rustix::pipe::{PipeFlags, pipe_with};
 use rustix::process::{Pid, PidfdFlags, Resource, Rlimit, getrlimit, setrlimit};
-
-/// Seals that freeze an anonymous memory file against further writes, resizing, or seal changes.
-const IMMUTABLE_SEALS: SealFlags = SealFlags::WRITE
-    .union(SealFlags::SHRINK)
-    .union(SealFlags::GROW)
-    .union(SealFlags::SEAL);
 
 /// Write ends kept open for the lifetime of the process by [`stop_signals`] so installed signal
 /// handlers never write to a closed or reused file descriptor.
@@ -568,27 +559,6 @@ pub fn memfd(name: &CStr) -> io::Result<OwnedFd> {
     memfd_create(name, MemfdFlags::CLOEXEC).map_err(io::Error::from)
 }
 
-/// Creates a close-on-exec anonymous memory file that allows sealing
-/// (`memfd_create(MFD_CLOEXEC | MFD_ALLOW_SEALING)`).
-///
-/// # Errors
-///
-/// Fails with the OS error from `memfd_create(2)`.
-pub fn sealable_memfd(name: &CStr) -> io::Result<File> {
-    let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)
-        .map_err(io::Error::from)?;
-    Ok(File::from(fd))
-}
-
-/// Seals a sealable memory file against writes, resizing, and further seal changes.
-///
-/// # Errors
-///
-/// Fails with the OS error from `fcntl(F_ADD_SEALS)`.
-pub fn seal_memfd(fd: BorrowedFd<'_>) -> io::Result<()> {
-    fcntl_add_seals(fd, IMMUTABLE_SEALS).map_err(io::Error::from)
-}
-
 /// Writes `bytes` into a new anonymous memory file, rewinds it to offset 0, and seals it against
 /// further mutation.
 ///
@@ -596,10 +566,10 @@ pub fn seal_memfd(fd: BorrowedFd<'_>) -> io::Result<()> {
 ///
 /// Fails when the file cannot be created, written, rewound, or sealed.
 pub fn sealed_memfd(name: &CStr, bytes: &[u8]) -> io::Result<OwnedFd> {
-    let mut file = sealable_memfd(name)?;
+    let mut file = crate::shm::anonymous(name, (!bytes.is_empty()).then_some(bytes.len()))?;
     file.write_all(bytes)?;
     file.rewind()?;
-    seal_memfd(file.as_fd())?;
+    crate::shm::seal(&file)?;
     Ok(OwnedFd::from(file))
 }
 
