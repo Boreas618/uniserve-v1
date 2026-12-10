@@ -1825,12 +1825,27 @@ fn partial_free_flushes_renotified_reclaim_without_followup_rpc() {
         other => panic!("expected initial Event::Reclaim(400), got {other:?}"),
     }
 
-    // Free only 150 bytes WITHOUT sending `reclaimed()` or any other follow-up RPC on any client.
-    // The re-notified `Event::Reclaim(250)` emitted by `drain_freed_gpus` must arrive immediately.
+    // Free 150 bytes mid-pass (remaining shortfall = 250 <= 400 in-flight): Storage Server must
+    // suppress redundant mid-pass `Event::Reclaim(250)` while the engine's reclaim pass is active,
+    // then immediately serialize and flush `Event::Reclaim(250)` in the same `Server::turn` once
+    // `reclaimed(GPU, false)` ends the pass without needing any follow-up client RPC or timer.
     pred_worker
         .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 750)])
         .unwrap();
+    assert!(
+        matches!(
+            pred_head
+                .wait_next_event(
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(50))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "mid-pass partial free with shrinking shortfall must not spam redundant Event::Reclaim"
+    );
 
+    pred_head.reclaimed(GPU, false).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
         ::storage::client::Wait::Done((::storage::protocol::Event::Reclaim { gpu, bytes }, _)) => {
@@ -1840,11 +1855,18 @@ fn partial_free_flushes_renotified_reclaim_without_followup_rpc() {
         other => panic!("expected immediate flushed Event::Reclaim(250), got {other:?}"),
     }
 
-    // Free remaining 250 bytes -> target completes cleanly without any follow-up `reclaimed()`.
+    // Free remaining 250 bytes -> target completes cleanly and `LiftReclaim` flushes immediately
+    // from `drain_freed_gpus` in the same `Server::turn` without any follow-up `reclaimed()`.
     pred_worker
         .reserve(GPU, 2000, Some(1000), vec![(StorageTag::Private, 500)])
         .unwrap();
     let _target_worker = target_thread.join().unwrap();
+    match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((::storage::protocol::Event::LiftReclaim { gpu }, _)) => {
+            assert_eq!(gpu, GPU);
+        }
+        other => panic!("expected immediate flushed Event::LiftReclaim, got {other:?}"),
+    }
 }
 
 /// Regression test: a raising reservation whose shortfall is 0 while another process holds the
@@ -3593,17 +3615,23 @@ fn same_epoch_multi_replica_reclaim_targets_only_resident_gpu_head_and_ignores_f
         "foreign GPU-0 head's exhausted=true must not fail epoch 2 on GPU 1"
     );
 
-    // Partial free on GPU 1 (800 -> 700, remaining shortfall = 100) immediately re-notifies ONLY
-    // decode (and a subsequent `reclaimed(gpu1, false)` likewise re-notifies ONLY decode).
+    // Partial free on GPU 1 mid-pass (800 -> 700, remaining shortfall = 100 <= 200) suppresses
+    // mid-pass spam on both heads; reporting `reclaimed(gpu1, false)` immediately re-notifies ONLY
+    // the resident GPU-1 decode head with the exact remaining 100 bytes.
     decode_worker
         .reserve(gpu1, 2000, Some(1000), vec![(StorageTag::Private, 700)])
         .unwrap();
-    assert_eq!(
-        next_event(&mut decode_head, deadline),
-        Event::Reclaim {
-            gpu: gpu1,
-            bytes: 100,
-        }
+    assert!(
+        matches!(
+            decode_head
+                .wait_next_event(
+                    None,
+                    Some(std::time::Instant::now() + std::time::Duration::from_millis(50))
+                )
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "mid-pass partial free must not emit duplicate Event::Reclaim before reclaimed()"
     );
     decode_head.reclaimed(gpu1, false).unwrap();
     assert_eq!(
@@ -5202,5 +5230,832 @@ fn control_plane_reclaim_targets_oldest_epoch_before_cache_segment_preference() 
             ::storage::client::Wait::TimedOut
         ),
         "starting successor epoch 2 must not be targeted ahead of predecessor epoch 1"
+    );
+}
+
+/// Regression test (`P0-1`): `physical_shortfall` applies `releasing_bytes_on(location)` ONLY
+/// against whole-GPU physical room (`device.room`), never against a single deployment's logical
+/// `quota.limit` or `proposed_limit`. When `device_total > quota_limit`:
+/// - tightening a deployment's logical quota (`add_bytes == 0`) succeeds immediately while another
+///   deployment's fabric storage is in `releasing_bytes`;
+/// - an allocation that fits BOTH the deployment's logical quota AND whole-GPU physical room
+///   (`dev.usage + releasing + add <= dev.room`, even when `usage + releasing + add > quota.limit`)
+///   dispatches immediately without blocking on `Request::Released`;
+/// - an allocation that fits logical quota (`raw_shortfall == 0`) but would exceed `dev.room`
+///   (`dev.usage + releasing + add > dev.room`) waits cleanly until `Request::Released` and then
+///   dispatches immediately.
+#[test]
+fn physical_release_barrier_bounds_only_device_room_not_deployment_quota_limit() {
+    use std::os::fd::AsFd as _;
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        Event, FabricHandle, Link, LinkBandwidth, LinkEnd, Location, Request as ServerRequest,
+        Response as ServerResponse,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Host,
+                    },
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    // Deployment A (`model`) has `quota.limit = 1000` on a `1200`-byte physical GPU (`total > limit`).
+    let mut head_a = head(&server.socket);
+    let claim_a = head_a
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head_a.publish(vec![1]).unwrap();
+    let mut worker_a = epoch_worker(&server.socket, scope("text", 0), 1, claim_a);
+    worker_a
+        .reserve(GPU, 1200, Some(1000), vec![(StorageTag::Private, 400)])
+        .unwrap();
+
+    // Deployment B (`other`) holds a 400-byte fabric-backed storage on the same GPU.
+    let scope_b = Scope {
+        deployment: "other".into(),
+        group: "text".into(),
+        rank: 0,
+    };
+    let mut head_b = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "other".into(),
+            epoch: 0,
+            generation: 0,
+            claim: None,
+        },
+    )
+    .unwrap();
+    let claim_b = head_b
+        .claim(Claimant::Head, 1, vec![scope_b.clone()], Vec::new())
+        .unwrap();
+    head_b.publish(vec![1]).unwrap();
+    let mut worker_b = Client::connect(
+        &server.socket,
+        Role::Worker {
+            scope: scope_b,
+            generation: 1,
+            claim: claim_b,
+            epoch: 1,
+        },
+    )
+    .unwrap();
+    worker_b
+        .reserve(GPU, 1200, Some(1000), vec![(StorageTag::Private, 0)])
+        .unwrap();
+    let b_alloc_req = worker_b
+        .submit(
+            &ServerRequest::Allocate {
+                location: Location::Device { gpu: GPU },
+                bytes: 400,
+                segment: None,
+            },
+            &[],
+        )
+        .unwrap();
+    let b_storage = loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((
+                Event::Allocate {
+                    request,
+                    gpu,
+                    bytes,
+                },
+                _,
+            )) => {
+                assert_eq!((gpu, bytes), (GPU, 400));
+                let fd = memfd(&vec![0u8; bytes as usize]);
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::Allocated {
+                            request,
+                            bytes,
+                            fabric: Some(FabricHandle([5u8; 64])),
+                            failure: None,
+                        },
+                        &[fd.as_fd()],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                break request;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::Allocate(400) for dep B, got {other:?}"),
+        }
+    };
+    assert!(matches!(
+        worker_b
+            .wait_response(b_alloc_req, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Allocated { .. }, _))
+    ));
+    worker_b
+        .put(
+            vec![b_storage],
+            vec![tensor(key(71), "dep_b_weight", 0, 0, Sharing::Private)],
+        )
+        .unwrap();
+
+    // Deployment B frees its 400-byte fabric storage: ledger usage drops to 400 while
+    // `releasing_bytes_on(GPU) == 400` until Transfer Server replies `Request::Released`.
+    let b_retain_req = worker_b
+        .submit(
+            &ServerRequest::Retain {
+                keys: Vec::new(),
+                at: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::StoragesReleased { storages }, _)) => {
+                assert_eq!(storages, vec![b_storage]);
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::StoragesReleased([b_storage]), got {other:?}"),
+        }
+    }
+
+    // 1. Tightening Deployment A's logical quota (`1000 -> 950`, `add_bytes == 0`) succeeds
+    //    immediately even while Deployment B's 400 bytes are physically releasing.
+    worker_a
+        .reserve(GPU, 1200, Some(950), vec![(StorageTag::Private, 400)])
+        .unwrap();
+
+    // 2. Deployment A allocates 300 bytes (`[150, 150]`):
+    //    - logical: 400 + 300 = 700 <= 950 (`compute_shortfall == 0`);
+    //    - physical: 400 + 400 (releasing) + 300 = 1100 <= 1200 (`dev.room`), EVEN THOUGH
+    //      400 + 400 + 300 = 1100 > Deployment A's quota limit 950!
+    //    Must dispatch `Event::AllocateBatch` IMMEDIATELY without waiting for `Request::Released`.
+    let fit_req = worker_a
+        .submit(
+            &ServerRequest::AllocateBatch {
+                location: Location::Device { gpu: GPU },
+                sizes: vec![150, 150],
+                segments: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((
+                Event::AllocateBatch {
+                    request,
+                    gpu,
+                    storages,
+                },
+                _,
+            )) => {
+                assert_eq!(gpu, GPU);
+                let sizes: Vec<u64> = storages.iter().map(|&(_, b)| b).collect();
+                assert_eq!(sizes, vec![150, 150]);
+                let fds: Vec<_> = storages
+                    .iter()
+                    .map(|&(_, b)| memfd(&vec![0u8; b as usize]))
+                    .collect();
+                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+                let entries: Vec<_> = storages
+                    .into_iter()
+                    .map(|(sid, b)| (sid, b, None))
+                    .collect();
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::AllocatedBatch {
+                            request,
+                            storages: entries,
+                            failure: None,
+                        },
+                        &borrowed,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => {
+                panic!("expected immediate Event::AllocateBatch([150, 150]), got {other:?}")
+            }
+        }
+    }
+    assert!(matches!(
+        worker_a
+            .wait_response(fit_req, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::AllocatedBatch { .. }, _))
+    ));
+
+    // 3. Deployment A now allocates 200 more bytes (`[100, 100]`):
+    //    - logical: 700 + 200 = 900 <= 950 (`compute_shortfall == 0`);
+    //    - physical: 700 + 400 (releasing) + 200 = 1300 > 1200 (`physical_shortfall == 100 > 0`).
+    //    Must wait until Deployment B's `Request::Released` clears physical HBM.
+    let blocked_req = worker_a
+        .submit(
+            &ServerRequest::AllocateBatch {
+                location: Location::Device { gpu: GPU },
+                sizes: vec![100, 100],
+                segments: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    let barrier_req = worker_a
+        .submit(&ServerRequest::Usage { gpus: vec![GPU] }, &[])
+        .unwrap();
+    assert!(matches!(
+        worker_a
+            .wait_response(barrier_req, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+    ));
+    let quiet_until = Instant::now() + Duration::from_millis(50);
+    loop {
+        match transfer.wait_next_event(None, Some(quiet_until)).unwrap() {
+            ::storage::client::Wait::TimedOut => break,
+            ::storage::client::Wait::Done((Event::AllocateBatch { .. }, _)) => {
+                panic!("Event::AllocateBatch([100, 100]) must wait for dep B Request::Released");
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("unexpected wait during physical room barrier: {other:?}"),
+        }
+    }
+
+    // Transfer Server finishes releasing Deployment B's storage -> Deployment A proceeds immediately.
+    let rel_ack = transfer
+        .submit(
+            &ServerRequest::Released {
+                storages: vec![b_storage],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(rel_ack, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+    assert!(matches!(
+        worker_b
+            .wait_response(b_retain_req, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((
+                Event::AllocateBatch {
+                    request,
+                    gpu,
+                    storages,
+                },
+                _,
+            )) => {
+                assert_eq!(gpu, GPU);
+                let sizes: Vec<u64> = storages.iter().map(|&(_, b)| b).collect();
+                assert_eq!(sizes, vec![100, 100]);
+                let fds: Vec<_> = storages
+                    .iter()
+                    .map(|&(_, b)| memfd(&vec![0u8; b as usize]))
+                    .collect();
+                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+                let entries: Vec<_> = storages
+                    .into_iter()
+                    .map(|(sid, b)| (sid, b, None))
+                    .collect();
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::AllocatedBatch {
+                            request,
+                            storages: entries,
+                            failure: None,
+                        },
+                        &borrowed,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::AllocateBatch([100, 100]), got {other:?}"),
+        }
+    }
+    assert!(matches!(
+        worker_a
+            .wait_response(blocked_req, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::AllocatedBatch { .. }, _))
+    ));
+}
+
+/// Regression test (`P0-3`): when a reclaiming waiter's logical shortfall has already reached `0`
+/// in the ledger via an in-flight fabric release (`releasing_bytes > 0`, `physical_shortfall > 0`),
+/// receiving `Request::Reclaimed { exhausted: true }` before Transfer Server sends
+/// `Request::Released` must NOT prematurely refuse the ledger-satisfied waiter with
+/// `ErrorKind::Quota`. It must wait in FIFO order until `Request::Released` completes it, and only
+/// then replay `exhausted: true` so any truly unsatisfied waiter behind it fails cleanly.
+#[test]
+fn exhausted_reclaim_report_during_in_flight_physical_release_waits_for_released_and_succeeds() {
+    use std::os::fd::AsFd as _;
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{
+        Event, FabricHandle, Link, LinkBandwidth, LinkEnd, Location, Request as ServerRequest,
+        Response as ServerResponse,
+    };
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Host,
+                    },
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(
+            Claimant::Head,
+            2,
+            vec![scope("text", 0), scope("text", 1)],
+            Vec::new(),
+        )
+        .unwrap();
+
+    let mut pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    pred_worker
+        .reserve(GPU, 1000, Some(1000), vec![(StorageTag::Private, 200)])
+        .unwrap();
+
+    // Epoch 1 allocates a 600-byte fabric-backed segment (total 800 / 1000).
+    let alloc_req = pred_worker
+        .submit(
+            &ServerRequest::Allocate {
+                location: Location::Device { gpu: GPU },
+                bytes: 600,
+                segment: segment(1, 0),
+            },
+            &[],
+        )
+        .unwrap();
+    let s1 = loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((
+                Event::Allocate {
+                    request,
+                    gpu,
+                    bytes,
+                },
+                _,
+            )) => {
+                assert_eq!((gpu, bytes), (GPU, 600));
+                let fd = memfd(&vec![0u8; bytes as usize]);
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::Allocated {
+                            request,
+                            bytes,
+                            fabric: Some(FabricHandle([3u8; 64])),
+                            failure: None,
+                        },
+                        &[fd.as_fd()],
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                break request;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::Allocate(600), got {other:?}"),
+        }
+    };
+    assert!(matches!(
+        pred_worker
+            .wait_response(alloc_req, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Allocated { .. }, _))
+    ));
+    pred_worker
+        .put(
+            vec![s1],
+            vec![tensor(key(81), "values#0/0", 0, 0, Sharing::Private)],
+        )
+        .unwrap();
+
+    // First Epoch 2 worker asks for 600 bytes (`shortfall = 400`, enqueued with `bytes = 400`
+    // targeting Epoch 1). Second Epoch 2 worker asks for 500 more bytes (`shortfall = 300`, truly
+    // impossible once Epoch 1 is left with only its 200-byte private reservation + worker 1's 600).
+    let mut succ1 = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    let req1 = succ1
+        .submit(
+            &ServerRequest::AllocateBatch {
+                location: Location::Device { gpu: GPU },
+                sizes: vec![300, 300],
+                segments: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!((gpu, bytes), (GPU, 400));
+        }
+        other => panic!("expected Event::Reclaim(400), got {other:?}"),
+    }
+
+    let mut succ2 = epoch_worker(&server.socket, scope("text", 1), 2, claim);
+    let req2 = succ2
+        .submit(
+            &ServerRequest::AllocateBatch {
+                location: Location::Device { gpu: GPU },
+                sizes: vec![500],
+                segments: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    let barrier = succ2
+        .submit(&ServerRequest::Usage { gpus: vec![GPU] }, &[])
+        .unwrap();
+    assert!(matches!(
+        succ2.wait_response(barrier, None, Some(deadline)).unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::Usage(_), _))
+    ));
+
+    // Epoch 1 frees its ONLY 600-byte fabric segment (`ledger_usage` drops 800 -> 200 so `req1`'s
+    // logical shortfall is NOW 0 while `releasing_bytes == 600` puts `physical_shortfall == 400`),
+    // and immediately reports `Reclaimed { exhausted: true }` BEFORE `Request::Released` arrives.
+    let retain_req = pred_worker
+        .submit(
+            &ServerRequest::Retain {
+                keys: Vec::new(),
+                at: Vec::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((Event::StoragesReleased { storages }, _)) => {
+                assert_eq!(storages, vec![s1]);
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::StoragesReleased([s1]), got {other:?}"),
+        }
+    }
+    pred_head.reclaimed(GPU, true).unwrap();
+
+    // `req1` must remain held in `ReclaimQueue` (neither refused with `ErrorKind::Quota` nor
+    // dispatched as `Event::AllocateBatch` ahead of `Request::Released`).
+    let quiet_until = Instant::now() + Duration::from_millis(50);
+    loop {
+        match transfer.wait_next_event(None, Some(quiet_until)).unwrap() {
+            ::storage::client::Wait::TimedOut => break,
+            ::storage::client::Wait::Done((Event::AllocateBatch { .. }, _)) => {
+                panic!("Event::AllocateBatch must not dispatch before Request::Released");
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("unexpected wait while verifying deferred exhausted: {other:?}"),
+        }
+    }
+    assert!(
+        matches!(
+            succ1
+                .wait_response(req1, None, Some(Instant::now() + Duration::from_millis(20)))
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "ledger-satisfied waiter awaiting Request::Released must not be failed by exhausted=true"
+    );
+
+    // Transfer Server completes `cuMemRelease` (`Request::Released`): `req1` dispatches and
+    // succeeds immediately, then deferred `exhausted: true` replays so `req2` fails cleanly.
+    let rel_ack = transfer
+        .submit(&ServerRequest::Released { storages: vec![s1] }, &[])
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(rel_ack, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+    assert!(matches!(
+        pred_worker
+            .wait_response(retain_req, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    loop {
+        match transfer.wait_next_event(None, Some(deadline)).unwrap() {
+            ::storage::client::Wait::Done((
+                Event::AllocateBatch {
+                    request,
+                    gpu,
+                    storages,
+                },
+                _,
+            )) => {
+                assert_eq!(gpu, GPU);
+                let sizes: Vec<u64> = storages.iter().map(|&(_, b)| b).collect();
+                assert_eq!(sizes, vec![300, 300]);
+                let fds: Vec<_> = storages
+                    .iter()
+                    .map(|&(_, b)| memfd(&vec![0u8; b as usize]))
+                    .collect();
+                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+                let entries: Vec<_> = storages
+                    .into_iter()
+                    .map(|(sid, b)| (sid, b, None))
+                    .collect();
+                let ack = transfer
+                    .submit(
+                        &ServerRequest::AllocatedBatch {
+                            request,
+                            storages: entries,
+                            failure: None,
+                        },
+                        &borrowed,
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    transfer.wait_response(ack, None, Some(deadline)).unwrap(),
+                    ::storage::client::Wait::Done(_)
+                ));
+                break;
+            }
+            ::storage::client::Wait::Done(_) => {}
+            other => panic!("expected Event::AllocateBatch([300, 300]), got {other:?}"),
+        }
+    }
+
+    assert!(matches!(
+        succ1.wait_response(req1, None, Some(deadline)).unwrap(),
+        ::storage::client::Wait::Done((ServerResponse::AllocatedBatch { .. }, _))
+    ));
+    assert!(matches!(
+        succ2.wait_response(req2, None, Some(deadline)).unwrap(),
+        ::storage::client::Wait::Done((
+            ServerResponse::Error {
+                kind: ErrorKind::Quota,
+                ..
+            },
+            _
+        ))
+    ));
+}
+
+/// Regression test (`P0-4`):
+/// 1. Mid-pass shrinking partial frees suppress redundant `Event::Reclaim` storms while a covering
+///    reclaim pass is already in flight, whereas a strictly larger new demand immediately wakes
+///    with `Event::Reclaim(larger)`.
+/// 2. Under an active driver overrun paired with a larger `Waiter::Reclaim` shortfall, reporting
+///    `Request::Reclaimed { exhausted: false }` emits exactly ONE coalesced `Event::Reclaim` in
+///    that turn (never two back-to-back events).
+#[test]
+fn mid_pass_partial_free_suppresses_storm_and_overrun_reclaimed_emits_single_event() {
+    use std::time::{Duration, Instant};
+
+    use ::storage::protocol::{Event, Link, LinkBandwidth, LinkEnd, Request as ServerRequest};
+
+    let (server, mut transfer, _transfer_keepalive, _handoff_dir) =
+        crate::server::with_transfer_client();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let meas_id = transfer
+        .submit(
+            &ServerRequest::Measured {
+                links: vec![LinkBandwidth {
+                    link: Link {
+                        source: LinkEnd::Host,
+                        destination: LinkEnd::Host,
+                    },
+                    bytes_per_second: 1 << 30,
+                }],
+                ends: Vec::new(),
+                reads: Vec::new(),
+                contexts: Vec::new(),
+                platform: None,
+                pools: Vec::new(),
+                rows: Vec::new(),
+                granularities: vec![(GPU, 1)],
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer
+            .wait_response(meas_id, None, Some(deadline))
+            .unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    daemon
+        .claim(
+            Claimant::Head,
+            2,
+            vec![scope("text", 0), scope("text", 1)],
+            Vec::new(),
+        )
+        .unwrap();
+
+    let mut pred_head = Client::connect(
+        &server.socket,
+        Role::Head {
+            deployment: "model".to_owned(),
+            epoch: 1,
+            generation: 1,
+            claim: Some(claim),
+        },
+    )
+    .unwrap();
+    let mut pred_worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    pred_worker
+        .reserve(GPU, 1000, Some(1000), vec![(StorageTag::Private, 900)])
+        .unwrap();
+
+    // 1. Epoch 2 submits `RequestReclaim(400)` -> Epoch 1 receives `Event::Reclaim(400)`.
+    let mut succ1 = epoch_worker(&server.socket, scope("text", 0), 2, claim);
+    let _req1 = succ1
+        .submit(
+            &ServerRequest::RequestReclaim {
+                gpu: GPU,
+                bytes: 400,
+            },
+            &[],
+        )
+        .unwrap();
+    match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!((gpu, bytes), (GPU, 400));
+        }
+        other => panic!("expected initial Event::Reclaim(400), got {other:?}"),
+    }
+
+    // Multiple mid-pass partial frees (900 -> 800 -> 700, remaining 300 -> 200 <= 400) before
+    // `reclaimed()` must emit ZERO mid-pass `Event::Reclaim` events.
+    pred_worker
+        .reserve(GPU, 1000, Some(1000), vec![(StorageTag::Private, 800)])
+        .unwrap();
+    pred_worker
+        .reserve(GPU, 1000, Some(1000), vec![(StorageTag::Private, 700)])
+        .unwrap();
+    assert!(
+        matches!(
+            pred_head
+                .wait_next_event(None, Some(Instant::now() + Duration::from_millis(50)))
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "mid-pass decreasing partial frees must not cause an Event::Reclaim storm"
+    );
+
+    // A strictly larger new demand (`600 > 400`) immediately emits `Event::Reclaim(600)`.
+    let mut succ2 = epoch_worker(&server.socket, scope("text", 1), 2, claim);
+    let _req2 = succ2
+        .submit(
+            &ServerRequest::RequestReclaim {
+                gpu: GPU,
+                bytes: 600,
+            },
+            &[],
+        )
+        .unwrap();
+    match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!((gpu, bytes), (GPU, 600));
+        }
+        other => panic!("expected Event::Reclaim(600) on strictly larger demand, got {other:?}"),
+    }
+
+    // 2. Introduce a 100-byte driver overrun while `succ1` (remaining 200) and `succ2` (demand 600)
+    //    are queued (`total = 700 + 400 = 1100`, 100-byte overrun). When Epoch 1 reports
+    //    `reclaimed(GPU, false)`, `ReclaimQueue::do_reclaimed` emits both `RetryPending` and
+    //    `SendReclaim`; Storage Server must coalesce them into ONE `Event::Reclaim` in that turn.
+    let wb = transfer
+        .submit(&ServerRequest::WindowBegin { gpu: GPU }, &[])
+        .unwrap();
+    assert!(matches!(
+        transfer.wait_response(wb, None, Some(deadline)).unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+    let we = transfer
+        .submit(
+            &ServerRequest::WindowEnd {
+                gpu: GPU,
+                total: 1000,
+                tag: StorageTag::TransferContext,
+                bytes: 400,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        transfer.wait_response(we, None, Some(deadline)).unwrap(),
+        ::storage::client::Wait::Done(_)
+    ));
+
+    pred_head.reclaimed(GPU, false).unwrap();
+    match pred_head.wait_next_event(None, Some(deadline)).unwrap() {
+        ::storage::client::Wait::Done((Event::Reclaim { gpu, bytes }, _)) => {
+            assert_eq!(gpu, GPU);
+            assert!(
+                bytes >= 300,
+                "expected coalesced Event::Reclaim >= 300, got {bytes}"
+            );
+        }
+        other => panic!(
+            "expected single coalesced Event::Reclaim after overrun reclaimed, got {other:?}"
+        ),
+    }
+    assert!(
+        matches!(
+            pred_head
+                .wait_next_event(None, Some(Instant::now() + Duration::from_millis(50)))
+                .unwrap(),
+            ::storage::client::Wait::TimedOut
+        ),
+        "must not emit a second duplicate Event::Reclaim in the same turn under active overrun"
     );
 }

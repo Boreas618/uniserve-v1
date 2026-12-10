@@ -258,6 +258,13 @@ impl Waiter {
                 let ledger_freed = baseline.saturating_sub(server.device_ledger_usage(*loc));
                 bytes.saturating_sub(ledger_freed)
             }
+            Self::Derive { members, .. } | Self::Restore { members, .. } => {
+                let Some(&(_, needed)) = members.get(&location) else {
+                    return 0;
+                };
+                let caller = self.caller(server, client);
+                server.compute_shortfall(caller, location, needed, true, None)
+            }
             _ => self.promotion_need(server, client).map_or(0, |(add, iq)| {
                 let caller = self.caller(server, client);
                 server.compute_shortfall(caller, location, add, iq, self.proposed_limit())
@@ -461,12 +468,19 @@ pub(super) struct Coordinator {
     /// to yield its `StorageTag::TransferContext` when idle; cleared once `TransferContext`
     /// settles to `0` on that GPU or the Transfer Server disconnects.
     transfer_reclaim_in_flight: BTreeSet<LocationId>,
-    /// Latest `Event::Reclaim` byte demand notified for each `(gpu, deployment, epoch)` since the
-    /// last [`Request::Reclaimed`] report, lift, or retirement. Suppresses identical same-level
-    /// duplicate notifications (e.g. when `SendReclaim` and `RetryPending` run in the same turn or
-    /// an unrelated `Request::Released` arrives) while immediately delivering any changed remaining
-    /// shortfall after a partial free or any remaining shortfall after `Request::Reclaimed`.
+    /// Maximum `Event::Reclaim` byte demand currently in flight for each `(gpu, deployment, epoch)`
+    /// since the last [`Request::Reclaimed`] report, lift, or retirement. Suppresses redundant
+    /// mid-pass `Event::Reclaim` notifications while an engine pass is already freeing segments
+    /// (`bytes <= in_flight`), immediately re-notifying mid-pass only when demand strictly grows
+    /// (`bytes > in_flight`) and re-notifying any remaining shortfall once [`Request::Reclaimed`]
+    /// clears the marker.
     in_flight_reclaim: BTreeMap<(LocationId, DeploymentId, u64), u64>,
+    /// Engine head `Request::Reclaimed { exhausted: true }` reports deferred while `location` has
+    /// in-flight Transfer Server physical releases (`releasing_bytes > 0`) that already satisfy a
+    /// pending waiter's ledger shortfall (`remaining_shortfall == 0`). Replayed immediately once
+    /// `Request::Released` resolves those waiters (or cleared if a fresh `Event::Reclaim` or
+    /// `exhausted: false` report supersedes them).
+    deferred_exhausted: BTreeMap<LocationId, Vec<ClientId>>,
     timer: Timer,
     pending_deadline: Duration,
 }
@@ -480,6 +494,7 @@ impl Coordinator {
             freed_gpus: BTreeSet::new(),
             transfer_reclaim_in_flight: BTreeSet::new(),
             in_flight_reclaim: BTreeMap::new(),
+            deferred_exhausted: BTreeMap::new(),
             timer: Timer::new()?,
             pending_deadline: DEFAULT_PENDING_DEADLINE,
         })
@@ -493,7 +508,9 @@ impl Coordinator {
         bytes: u64,
     ) {
         self.in_flight_reclaim
-            .insert((location, deployment, epoch), bytes);
+            .entry((location, deployment, epoch))
+            .and_modify(|cur| *cur = (*cur).max(bytes))
+            .or_insert(bytes);
     }
 
     fn clear_reclaim_notified(
@@ -520,7 +537,30 @@ impl Coordinator {
     ) -> bool {
         self.in_flight_reclaim
             .get(&(location, deployment, epoch))
-            .is_none_or(|&in_flight| bytes != in_flight)
+            .is_none_or(|&in_flight| bytes > in_flight)
+    }
+
+    fn defer_exhausted(&mut self, location: LocationId, proc_id: ClientId) {
+        let heads = self.deferred_exhausted.entry(location).or_default();
+        if !heads.contains(&proc_id) {
+            heads.push(proc_id);
+        }
+    }
+
+    fn clear_deferred_exhausted_head(&mut self, location: LocationId, proc_id: ClientId) {
+        if let Some(heads) = self.deferred_exhausted.get_mut(&location) {
+            heads.retain(|&id| id != proc_id);
+            if heads.is_empty() {
+                self.deferred_exhausted.remove(&location);
+            }
+        }
+    }
+
+    fn remove_deferred_exhausted_client(&mut self, proc_id: ClientId) {
+        self.deferred_exhausted.retain(|_, heads| {
+            heads.retain(|&id| id != proc_id);
+            !heads.is_empty()
+        });
     }
 
     pub(super) fn note_freed_gpu(&mut self, location: LocationId) {
@@ -648,6 +688,7 @@ impl Server {
             .filter(|ov| ov.owner == owner)
             .map(|ov| ov.gpu)
             .collect();
+        self.reclaim.remove_deferred_exhausted_client(proc_id);
         self.reclaim
             .pending
             .retain(|_, entry| entry.client != proc_id);
@@ -664,6 +705,11 @@ impl Server {
             .collect();
         for (loc, dep, ep) in orphan_keys {
             self.reclaim.clear_reclaim_notified(loc, dep, ep);
+        }
+        let deferred_locs: Vec<LocationId> =
+            self.reclaim.deferred_exhausted.keys().copied().collect();
+        for loc in deferred_locs {
+            self.replay_deferred_exhausted(loc);
         }
         for loc in overrun_gpus {
             self.on_gpu_space_freed(loc);
@@ -899,6 +945,7 @@ impl Server {
         if !self.reclaim.queue.pending_on(location).is_empty() {
             self.try_resolve_pending(location);
         }
+        self.replay_deferred_exhausted(location);
         self.maybe_release_idle_transfer_context(location);
     }
 
@@ -945,6 +992,11 @@ impl Server {
             if self.reclaim.pending.contains_key(&req_id) {
                 self.step_reclaim(ReclaimInput::ExpireOne { id: req_id });
             }
+        }
+        let deferred_locs: Vec<LocationId> =
+            self.reclaim.deferred_exhausted.keys().copied().collect();
+        for loc in deferred_locs {
+            self.replay_deferred_exhausted(loc);
         }
         self.reclaim.arm_timer();
     }
@@ -1126,6 +1178,22 @@ impl Server {
             );
             return Ok(Handling::ok(Response::ReclaimNoted));
         }
+        if exhausted && !self.reclaim.queue.pending_on(location).is_empty() {
+            // Settle any waiter that already fits both logically and physically before evaluating
+            // `exhausted: true`.
+            self.try_resolve_pending(location);
+        }
+        if exhausted && self.has_waiter_awaiting_physical_release(location) {
+            // At least one reclaiming waiter on `location` already has `remaining_shortfall == 0`
+            // in the ledger and is waiting strictly for Transfer Server `cuMemRelease`
+            // (`Request::Released`). Defer `exhausted: true` until `Request::Released` resolves
+            // those ledger-satisfied waiters in FIFO order so they are never falsely failed with
+            // `ErrorKind::Quota`.
+            self.reclaim.defer_exhausted(location, proc_id);
+            return Ok(Handling::ok(Response::ReclaimNoted));
+        }
+        self.reclaim
+            .clear_deferred_exhausted_head(location, proc_id);
         if let Some(Role::Head {
             deployment, epoch, ..
         }) = self
@@ -1209,6 +1277,11 @@ impl Server {
             deployment: dep,
             epoch,
         });
+        let deferred_locs: Vec<LocationId> =
+            self.reclaim.deferred_exhausted.keys().copied().collect();
+        for loc in deferred_locs {
+            self.replay_deferred_exhausted(loc);
+        }
         self.reclaim.arm_timer();
         let expired = before.saturating_sub(self.reclaim.pending.len()) as u64;
         Ok(Handling::ok(Response::PendingExpired { expired }))
@@ -1718,15 +1791,13 @@ impl Server {
     }
 
     /// O(active epochs + procs) equivalent of `DeviceStorage::gpu_epoch_holders(location)` backed
-    /// by the incremental `Tally` storage index and active `Derives` table rather than scanning
-    /// every tensor and storage in the ledger.
+    /// by the incremental `Tally` storage index rather than scanning every tensor and storage in
+    /// the ledger.
     fn gpu_epoch_holders(&self, location: LocationId) -> BTreeSet<(DeploymentId, u64)> {
         let mut holders = BTreeSet::new();
         self.store
             .tally
             .extend_gpu_storage_epochs(location, &mut holders);
-        self.derives
-            .extend_gpu_deriving_epochs(location, &self.store.ledger, &mut holders);
         for (_, st) in self.store.ledger.list_procs() {
             if st.lifecycle == hlse_core::device_storage::ProcLifecycle::Connected
                 && st
@@ -1883,7 +1954,9 @@ impl Server {
     }
 
     /// Exact physical shortfall for a guarded raise on `location`, adding any bytes still held
-    /// physically on the GPU by the Transfer Server awaiting `cuMemRelease` (`Request::Released`).
+    /// physically on the GPU by the Transfer Server awaiting `cuMemRelease` (`Request::Released`)
+    /// strictly against the whole-GPU physical room (`device.room`), never against a single
+    /// deployment's logical quota limit.
     ///
     /// When [`Self::compute_shortfall`] is `0` while `physical_shortfall > 0`, the ledger already
     /// has sufficient room and the request must wait as a zero-shortfall FIFO waiter until
@@ -1897,14 +1970,89 @@ impl Server {
         in_quota: bool,
         proposed_limit: Option<u64>,
     ) -> u64 {
+        let logical = self.compute_shortfall(caller, location, add_bytes, in_quota, proposed_limit);
         let releasing = self.transfers.releasing_bytes_on(location);
-        self.compute_shortfall(
-            caller,
-            location,
-            add_bytes.saturating_add(releasing),
-            in_quota,
-            proposed_limit,
-        )
+        if releasing == 0 || add_bytes == 0 {
+            return logical;
+        }
+        let physical_room = self.store.ledger.device(location).room.or_else(|| {
+            self.store
+                .names
+                .gpu(location)
+                .and_then(|gpu| self.store.totals.get(&gpu).copied())
+                .filter(|&total| total > 0)
+        });
+        let physical_room_deficit = physical_room.map_or(0, |room| {
+            let need = self
+                .store
+                .ledger
+                .device(location)
+                .usage()
+                .unwrap_or(u64::MAX)
+                .saturating_add(self.pending_derive_rounding(location))
+                .saturating_add(add_bytes)
+                .saturating_add(releasing);
+            need.saturating_sub(room)
+                .saturating_add(self.reclaim.overrun_on(location))
+        });
+        logical.max(physical_room_deficit)
+    }
+
+    /// Whether `location` currently has in-flight Transfer Server physical releases
+    /// (`releasing_bytes > 0`) AND at least one reclaiming pending waiter (`pending_bytes > 0`)
+    /// whose logical ledger shortfall is already `0`.
+    fn has_waiter_awaiting_physical_release(&self, location: LocationId) -> bool {
+        if self.transfers.releasing_bytes_on(location) == 0 {
+            return false;
+        }
+        self.reclaim
+            .queue
+            .pending_on(location)
+            .into_iter()
+            .any(|req_id| {
+                self.reclaim.queue.pending_bytes(req_id).unwrap_or(0) > 0
+                    && self.reclaim.pending.get(&req_id).is_some_and(|payload| {
+                        payload
+                            .waiter
+                            .remaining_shortfall(self, payload.client, location)
+                            == 0
+                    })
+            })
+    }
+
+    /// Replays any deferred `Request::Reclaimed { exhausted: true }` reports on `location` once no
+    /// reclaiming waiter remains blocked solely on in-flight `Request::Released` physical frees.
+    fn replay_deferred_exhausted(&mut self, location: LocationId) {
+        if !self.reclaim.deferred_exhausted.contains_key(&location)
+            || self.has_waiter_awaiting_physical_release(location)
+        {
+            return;
+        }
+        let Some(heads) = self.reclaim.deferred_exhausted.remove(&location) else {
+            return;
+        };
+        for proc_id in heads {
+            if !self.head_handles_gpu(proc_id, location) {
+                continue;
+            }
+            if let Some(Role::Head {
+                deployment, epoch, ..
+            }) = self
+                .connections
+                .clients
+                .get(&proc_id)
+                .and_then(|client| client.role.as_ref())
+                && *epoch > 0
+                && let Some(dep) = self.store.names.find_deployment(deployment)
+            {
+                self.reclaim.clear_reclaim_notified(location, dep, *epoch);
+            }
+            self.step_reclaim(ReclaimInput::Reclaimed {
+                proc_id,
+                gpu: location,
+                exhausted: true,
+            });
+        }
     }
 
     /// Ledger-accounted bytes on `location` (ledger device usage + unabsorbed overruns, excluding
@@ -2276,16 +2424,11 @@ impl Server {
                     if let Some(gpu_uuid) = self.store.names.gpu(gpu)
                         && self.head_handles_gpu(proc_id, gpu)
                     {
+                        self.reclaim.clear_deferred_exhausted_head(gpu, proc_id);
                         self.reclaim
                             .note_reclaim_notified(gpu, deployment, epoch, bytes);
-                        self.connections.push_event(
-                            proc_id,
-                            Event::Reclaim {
-                                gpu: gpu_uuid,
-                                bytes,
-                            },
-                            Vec::new(),
-                        );
+                        self.connections
+                            .push_reclaim_event(proc_id, gpu_uuid, bytes);
                     }
                 }
                 ReclaimOutput::LiftReclaim {
@@ -2439,8 +2582,10 @@ impl Server {
 
     /// Re-notifies live, non-exhausted engine heads currently targeted for `location` in
     /// [`ReclaimQueue`] with the exact remaining `shortfall` when the FIFO head pending entry
-    /// still cannot fit after space freed, head promotion, or a partial `Request::Reclaimed`
-    /// report, suppressing identical same-level duplicate notifications in the same cycle.
+    /// still cannot fit after head promotion, a strictly larger demand, or a partial
+    /// `Request::Reclaimed` report. Suppresses mid-pass shrinking re-notifications while a
+    /// covering pass is already in flight (`bytes <= in_flight`) and coalesces multiple same-turn
+    /// notifications into one `Event::Reclaim` per `(client, gpu)`.
     fn renotify_remaining_shortfall(&mut self, location: LocationId, shortfall: u64) {
         if shortfall == 0 {
             return;
@@ -2471,14 +2616,8 @@ impl Server {
             self.reclaim
                 .note_reclaim_notified(location, dep, epoch, shortfall);
             for cid in heads {
-                self.connections.push_event(
-                    cid,
-                    Event::Reclaim {
-                        gpu,
-                        bytes: shortfall,
-                    },
-                    Vec::new(),
-                );
+                self.reclaim.clear_deferred_exhausted_head(location, cid);
+                self.connections.push_reclaim_event(cid, gpu, shortfall);
             }
         }
     }
@@ -2494,24 +2633,12 @@ impl Server {
             let Some(&head_id) = queued.first() else {
                 return;
             };
-            let overrun = self.reclaim.overrun_on(location);
-            if overrun > 0 {
+            if self.reclaim.overrun_on(location) > 0 {
                 if self.reclaim.queue.pending_bytes(head_id) == Some(0)
                     && self.promote_head_if_needed(location, head_id)
                 {
                     continue;
                 }
-                let head_remaining = self
-                    .reclaim
-                    .pending
-                    .get(&head_id)
-                    .map(|payload| {
-                        payload
-                            .waiter
-                            .remaining_shortfall(self, payload.client, location)
-                    })
-                    .unwrap_or(0);
-                self.renotify_remaining_shortfall(location, overrun.max(head_remaining));
                 return;
             }
             let operation_primary = match self.reclaim.pending.get(&head_id) {
