@@ -82,12 +82,35 @@ async fn a_job_survives_the_daemons_exec() {
     )
     .await;
 
-    // The exec's pause, and the records as the checkpoint carries them.
+    // The exec's pause, and the records as the checkpoint carries them (both descriptor-backed
+    // in-place succession and inline-byte cross-host switchover use `JobSnapshot`).
+    let saved = leader.jobs().save().await;
+    let inline = save_jobs(saved.clone(), None).unwrap();
+    let inline_encoded = service::msgpack::encode(&inline).unwrap();
+    let inline_decoded: Vec<JobSnapshot> = service::msgpack::decode(&inline_encoded).unwrap();
+    let inline_restored = restore_jobs(inline_decoded, None).unwrap();
+    assert_eq!(inline_restored.len(), saved.len());
+    let inline_kept = inline_restored
+        .iter()
+        .find(|job| job.record.id == kept.id)
+        .expect("kept job restored inline");
+    assert_eq!(
+        inline_kept.media.as_ref().unwrap().bytes.bytes(),
+        &kept_video[..]
+    );
+
     let mut fds = FdTable::new();
-    let checkpointed = checkpoint_jobs(leader.jobs().save().await, &mut fds).unwrap();
+    let checkpointed = save_jobs(saved, Some(&mut fds)).unwrap();
     let encoded = service::msgpack::encode(&checkpointed).unwrap();
     drop(leader);
     let checkpointed: Vec<JobSnapshot> = service::msgpack::decode(&encoded).unwrap();
+
+    // A descriptor-backed snapshot cannot be restored without an `FdTable`.
+    let missing_table: Vec<JobSnapshot> = service::msgpack::decode(&encoded).unwrap();
+    assert!(
+        restore_jobs(missing_table, None).is_err(),
+        "descriptor-backed job media must fail cleanly when no FdTable is supplied"
+    );
 
     // The next image reaches the same engine, which continues the running request.
     let rest = made_video.clone();
@@ -100,7 +123,7 @@ async fn a_job_survives_the_daemons_exec() {
         Arrival::Submitted(_) => Vec::new(),
     });
     let next = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
-    let jobs = restore_jobs(checkpointed, &mut fds).unwrap();
+    let jobs = restore_jobs(checkpointed, Some(&mut fds)).unwrap();
     next.jobs().restore(jobs, &limits, unix_now());
     resume(&next);
 
@@ -396,7 +419,7 @@ fn switchover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() 
         replicas: Vec<SwitchoverReplica>,
         adapters: std::collections::BTreeMap<String, Adapter>,
         admissions_paused: bool,
-        jobs: Vec<SwitchoverJob>,
+        jobs: Vec<JobSnapshot>,
         peer_secret: Option<[u8; 32]>,
         spoken: Vec<u32>,
     }

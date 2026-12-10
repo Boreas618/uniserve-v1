@@ -34,7 +34,7 @@ use std::sync::mpsc::Receiver;
 use anyhow::Context as _;
 use builder::sysroot::Named;
 use serde::{Deserialize, Serialize};
-use service::Connection;
+use service::{Connection, HandoverReply};
 use tracing::{info, warn};
 
 use super::Proposal;
@@ -60,29 +60,7 @@ enum ToSuccessor {
     Passed,
 }
 
-/// What the successor answers.
-#[derive(Debug, Serialize, Deserialize)]
-enum FromSuccessor {
-    /// It goes on with the proposal.
-    Accepted,
-    /// It does not go on, for `reason`, and ends. When it took the storage server over, the
-    /// frame carries the predecessor's end of the channel it hands the server back through.
-    Refused { reason: String },
-    /// It serves the deployment the boundary handed over.
-    Serving,
-}
-
 impl service::Message for ToSuccessor {
-    fn encode(&self) -> std::io::Result<Vec<u8>> {
-        service::msgpack::encode(self)
-    }
-
-    fn decode(payload: &[u8]) -> std::io::Result<Self> {
-        service::msgpack::decode_lenient(payload)
-    }
-}
-
-impl service::Message for FromSuccessor {
     fn encode(&self) -> std::io::Result<Vec<u8>> {
         service::msgpack::encode(self)
     }
@@ -173,11 +151,13 @@ impl Successor {
             .deliver(&ToSuccessor::Propose(proposal))
             .context("sending the successor the proposal")?;
         match self.answer()? {
-            (FromSuccessor::Accepted, _) => Ok(()),
-            (FromSuccessor::Refused { reason }, _) => {
+            (HandoverReply::Accepted, _) => Ok(()),
+            (HandoverReply::Refused { reason }, _) => {
                 anyhow::bail!("the successor refuses the proposal: {reason}")
             }
-            (FromSuccessor::Serving, _) => anyhow::bail!("the successor answered out of turn"),
+            (HandoverReply::Serving { .. } | HandoverReply::Prepared(()), _) => {
+                anyhow::bail!("the successor answered out of turn")
+            }
         }
     }
 
@@ -271,12 +251,12 @@ impl Successor {
             });
         }
         match self.answer() {
-            Ok((FromSuccessor::Serving, _)) => Ok(()),
-            Ok((FromSuccessor::Refused { reason }, channel)) => Err(Refusal {
+            Ok((HandoverReply::Serving { .. }, _)) => Ok(()),
+            Ok((HandoverReply::Refused { reason }, channel)) => Err(Refusal {
                 error: anyhow::anyhow!("the successor does not serve the boundary: {reason}"),
                 storage: self.take_back(node, channel).map(Box::new),
             }),
-            Ok((FromSuccessor::Accepted, _)) => Err(Refusal {
+            Ok((HandoverReply::Accepted | HandoverReply::Prepared(()), _)) => Err(Refusal {
                 error: anyhow::anyhow!("the successor answered the boundary out of turn"),
                 storage: None,
             }),
@@ -313,7 +293,7 @@ impl Successor {
             return None;
         }
         match self.answer() {
-            Ok((FromSuccessor::Refused { .. }, channel)) => self.take_back(node, channel),
+            Ok((HandoverReply::Refused { .. }, channel)) => self.take_back(node, channel),
             Ok(_) | Err(_) => self.take_back(node, None),
         }
     }
@@ -346,10 +326,10 @@ impl Successor {
     }
 
     /// The successor's next answer, with the descriptor its frame carried.
-    fn answer(&mut self) -> anyhow::Result<(FromSuccessor, Option<OwnedFd>)> {
+    fn answer(&mut self) -> anyhow::Result<(HandoverReply, Option<OwnedFd>)> {
         let (answer, mut descriptors) = self
             .channel
-            .recv_next_with::<FromSuccessor>()
+            .recv_next_with::<HandoverReply>()
             .context("the successor's channel ended")?;
         Ok((answer, descriptors.pop()))
     }
@@ -453,7 +433,7 @@ impl Predecessor {
     /// Fails when the channel fails.
     pub(super) fn accept(&mut self) -> anyhow::Result<()> {
         self.channel
-            .deliver(&FromSuccessor::Accepted)
+            .deliver(&HandoverReply::<()>::Accepted)
             .context("accepting the proposal")
     }
 
@@ -514,7 +494,9 @@ impl Predecessor {
         if let Some(storage) = &self.storage {
             storage.rebind(self.pid);
         }
-        if let Err(error) = self.channel.deliver(&FromSuccessor::Serving) {
+        if let Err(error) = self.channel.deliver(&HandoverReply::<()>::Serving {
+            pid: std::process::id(),
+        }) {
             warn!(%error, "telling the predecessor this process serves failed");
             return;
         }
@@ -537,7 +519,7 @@ impl Predecessor {
                     .and_then(|(ours, theirs)| {
                         let told = storage.switch_to(ours, None);
                         self.channel
-                            .send_with(&FromSuccessor::Refused { reason }, &[theirs.as_fd()])
+                            .send_with(&HandoverReply::<()>::Refused { reason }, &[theirs.as_fd()])
                             .and_then(|()| self.channel.flush())
                             .context("refusing")?;
                         drop(theirs);
@@ -553,7 +535,10 @@ impl Predecessor {
                 }
             }
             None => {
-                if let Err(error) = self.channel.deliver(&FromSuccessor::Refused { reason }) {
+                if let Err(error) = self
+                    .channel
+                    .deliver(&HandoverReply::<()>::Refused { reason })
+                {
                     warn!(%error, "telling the predecessor this process refuses failed");
                 }
             }
