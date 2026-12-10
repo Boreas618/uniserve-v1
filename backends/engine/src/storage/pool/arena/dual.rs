@@ -20,20 +20,6 @@ use crate::storage::exclusive::{CachePlaneRun, CacheSegment};
 /// Static Storage Server `(segment, part_index, run)` tuple per physical `SlotHandle::handle_id`.
 pub(super) type HandleMeta = (CacheSegment, usize, Option<CachePlaneRun>);
 
-/// Pre-detach snapshot retained on [`DualShell`] so [`Arena::reconcile_released`] can reconstruct
-/// exact surviving `ro_slots`, `rw_slots`, `free_slots`, and handle metadata after a partial
-/// [`SplitRelease::run`] failure at any of its stages.
-pub(super) struct DetachSnapshot {
-    pub(super) subregion: Subregion,
-    pub(super) pre_ro: Vec<SlotHandle>,
-    pub(super) pre_rw: Vec<SlotHandle>,
-    pub(super) pre_free: Vec<SlotHandle>,
-    pub(super) post_step2_free: Vec<SlotHandle>,
-    pub(super) pre_meta: HashMap<u64, HandleMeta>,
-    pub(super) release_parked_indices: Vec<usize>,
-    pub(super) park_tail_count: usize,
-}
-
 /// Stateless execution shell over the Verus-verified [`DualPool`] machine inside a single
 /// contiguous [`platform::DualMapping`] (`[ImmutableArena | GuardPage | MutableArena | StepPages]`).
 pub(super) struct DualShell {
@@ -45,13 +31,6 @@ pub(super) struct DualShell {
     pub(super) meta: HashMap<u64, HandleMeta>,
     /// Monotonic handle identifier generator for newly seeded/restored physical handles.
     pub(super) next_handle_id: u64,
-    /// Derived `CachePlaneRun` slice of `pool.ro_slots()` for `Arena::runs` / `runs_of(Immutable)`.
-    pub(super) ro_runs: Vec<CachePlaneRun>,
-    /// Derived `CachePlaneRun` slice of `pool.rw_slots()` for `Arena::runs_of(Mutable)`.
-    pub(super) rw_runs: Vec<CachePlaneRun>,
-    /// Derived segment table slices for `Arena::subregion_segments` (conserving `ro + rw == N`).
-    pub(super) ro_table_segments: Vec<CacheSegment>,
-    pub(super) rw_table_segments: Vec<CacheSegment>,
     /// Layout-derived steady working-set target (in segments) for `MutableArena` (`kv_rw`),
     /// capped at `balanced_dual_rw(capacity)`. Steady growth funds `kv_rw` up to
     /// `rw_warm_segments.max(rw_demand_segments)` first and directs remaining GPU capacity into
@@ -61,9 +40,9 @@ pub(super) struct DualShell {
     /// allowing demand-driven `epoch::grow` to fund active `kv_rw` demand directly before filling
     /// `ImmutableArena` (`kv_ro`) without hard-coding a larger cold-start `kv_rw` budget.
     pub(super) rw_demand_segments: u32,
-    /// Pre-detach snapshot from the most recent `detach_release_subregion`, used only if its
-    /// [`SplitRelease::run`] fails mid-way and triggers [`Arena::reconcile_released`].
-    pub(super) last_detach: Option<DetachSnapshot>,
+    /// Whole cloned [`DualPool`] and metadata saved right before `detach_release_subregion`, used
+    /// only if its [`SplitRelease::run`] fails mid-way and triggers [`Arena::reconcile_released`].
+    pub(super) pre_detach: Option<(DualPool, HashMap<u64, HandleMeta>)>,
     /// True while a two-phase out-of-lock VMM operation (`MapFree`, `MoveRange`, or `ParkRange`)
     /// is executing outside `Mutex<KvStorage>`, preventing overlapping mutation of `self.pool`
     /// before the physical VMM call commits or rolls back.
@@ -148,46 +127,40 @@ impl DualShell {
         (indices, Some(dual_ro))
     }
 
-    /// Rebuilds read-only slice views (`ro_runs`, `ro_table_segments`, `rw_table_segments`)
-    /// directly from [`DualPool`]'s authoritative slot vectors.
-    pub(super) fn sync_views(&mut self, all_ro: &[CacheSegment], own_epoch: u64) {
-        self.ro_runs.clear();
+    /// Computes the `CachePlaneRun` list for `sub` directly from [`DualPool`]'s authoritative
+    /// slot vector and `self.meta` on demand.
+    pub(super) fn runs_for(&self, sub: Subregion) -> Vec<CachePlaneRun> {
+        let (slots, held) = match sub {
+            Subregion::Immutable => (self.pool.ro_slots(), self.pool.ro_held()),
+            Subregion::Mutable => (self.pool.rw_slots(), self.pool.rw_held()),
+        };
+        let mut runs = Vec::with_capacity(held);
         let mut first = 0_u32;
-        for h in self.pool.ro_slots() {
+        for h in slots {
             if let Some((segment, _, run)) = self.meta.get(&h.handle_id) {
                 if let Some(mut run) = run.clone() {
                     run.first = first;
                     run.count = segment.units;
-                    self.ro_runs.push(run);
+                    runs.push(run);
                 }
                 first += segment.units;
             }
         }
-        if self.ro_runs.len() != self.pool.ro_held() {
-            self.ro_runs.clear();
+        if runs.len() != held {
+            runs.clear();
         }
-        self.rw_runs.clear();
-        let mut rw_first = 0_u32;
-        for h in self.pool.rw_slots() {
-            if let Some((segment, _, run)) = self.meta.get(&h.handle_id) {
-                if let Some(mut run) = run.clone() {
-                    run.first = rw_first;
-                    run.count = segment.units;
-                    self.rw_runs.push(run);
-                }
-                rw_first += segment.units;
-            }
-        }
-        if self.rw_runs.len() != self.pool.rw_held() {
-            self.rw_runs.clear();
-        }
+        runs
+    }
 
+    /// Computes the conserved physical segment budget `(ro_target, rw_target)` directly from
+    /// [`DualPool`] ownership and live `rw_warm_segments` / `rw_demand_segments` targets.
+    fn table_targets(&self) -> (u32, u32) {
         // Physical conservation for `create_fitting` / `whole` / `fitting_segments`:
-        // `rw_table_segments.len() + ro_table_segments.len() == pool.capacity() == N`,
-        // `rw_owned <= rw_table_segments.len()`, and `ro_owned <= ro_table_segments.len()`.
-        // Budget `MutableArena` (`rw`) to its layout-derived working set (`rw_warm_segments`) or
-        // live demand floor (`rw_demand_segments`) rather than rigidly pinning 50% of large GPUs
-        // in non-shareable `kv_rw`; remaining capacity flows into shareable `ImmutableArena` (`ro`).
+        // `rw_target + ro_target == pool.capacity() == N`, `rw_owned <= rw_target`, and
+        // `ro_owned <= ro_target`. Budget `MutableArena` (`rw`) to its layout-derived working set
+        // (`rw_warm_segments`) or live demand floor (`rw_demand_segments`) rather than rigidly
+        // pinning 50% of large GPUs in non-shareable `kv_rw`; remaining capacity flows into
+        // shareable `ImmutableArena` (`ro`).
         let total = self.pool.capacity() as u32;
         let ro_owned = self.pool.owned_count(Subregion::Immutable) as u32;
         let rw_owned = self.pool.owned_count(Subregion::Mutable) as u32;
@@ -200,42 +173,70 @@ impl DualShell {
             .max(rw_owned)
             .min(total.saturating_sub(ro_owned));
         let ro_target = total.saturating_sub(rw_target);
+        (ro_target, rw_target)
+    }
 
-        let used_parts: HashSet<usize> = self.meta.values().map(|m| m.1).collect();
-        // Rebuild `ro_table_segments[0..ro_owned]` across ALL three slot pools (`ro_slots`,
-        // `free_slots`, and `rw_slots`) in strictly ascending `handle_id` (chronological creation)
-        // order so `RoToRw` borrowing and `AllocateParked(front=true)` never omit borrowed handles
-        // or reorder previously granted Storage Server segment ordinals.
-        let mut owned_ro: Vec<(u64, CacheSegment)> = self
-            .pool
-            .ro_slots()
-            .iter()
-            .chain(self.pool.free_slots())
-            .chain(self.pool.rw_slots())
-            .filter(|h| h.owner == Subregion::Immutable)
-            .filter_map(|h| self.meta.get(&h.handle_id).map(|m| (h.handle_id, m.0)))
-            .collect();
-        owned_ro.sort_unstable_by_key(|&(id, _)| id);
-        self.ro_table_segments.clear();
-        for (_, seg) in owned_ro {
-            self.ro_table_segments.push(seg);
+    /// Target segment-table length for `sub` (conserving `ro + rw == capacity`).
+    pub(super) fn table_target_len(&self, sub: Subregion) -> u32 {
+        let (ro_target, rw_target) = self.table_targets();
+        match sub {
+            Subregion::Immutable => ro_target,
+            Subregion::Mutable => rw_target,
         }
-        for (idx, &seg) in all_ro.iter().enumerate() {
-            if self.ro_table_segments.len() >= ro_target as usize {
-                break;
-            }
-            if !used_parts.contains(&idx) {
-                self.ro_table_segments.push(seg);
-            }
-        }
+    }
 
-        self.rw_table_segments.clear();
-        for (i, seg) in all_ro.iter().take(rw_target as usize).enumerate() {
-            self.rw_table_segments.push(CacheSegment {
-                epoch: own_epoch,
-                ordinal: i as u32,
-                units: seg.units,
-            });
+    /// Computes the segment table for `sub` directly from [`DualPool`]'s authoritative slot pools
+    /// on demand (conserving `ro.len() + rw.len() == pool.capacity()`).
+    pub(super) fn table_segments_for(
+        &self,
+        sub: Subregion,
+        all_ro: &[CacheSegment],
+        own_epoch: u64,
+    ) -> Vec<CacheSegment> {
+        let (ro_target, rw_target) = self.table_targets();
+        match sub {
+            Subregion::Immutable => {
+                let used_parts: HashSet<usize> = self.meta.values().map(|m| m.1).collect();
+                // Rebuild `ro_table_segments[0..ro_owned]` across ALL three slot pools (`ro_slots`,
+                // `free_slots`, and `rw_slots`) in strictly ascending `handle_id` (chronological
+                // creation) order so `RoToRw` borrowing and `AllocateParked(front=true)` never
+                // omit borrowed handles or reorder previously granted Storage Server segment
+                // ordinals.
+                let mut owned_ro: Vec<(u64, CacheSegment)> = self
+                    .pool
+                    .ro_slots()
+                    .iter()
+                    .chain(self.pool.free_slots())
+                    .chain(self.pool.rw_slots())
+                    .filter(|h| h.owner == Subregion::Immutable)
+                    .filter_map(|h| self.meta.get(&h.handle_id).map(|m| (h.handle_id, m.0)))
+                    .collect();
+                owned_ro.sort_unstable_by_key(|&(id, _)| id);
+
+                let mut out = Vec::with_capacity(ro_target as usize);
+                for (_, seg) in owned_ro {
+                    out.push(seg);
+                }
+                for (idx, &seg) in all_ro.iter().enumerate() {
+                    if out.len() >= ro_target as usize {
+                        break;
+                    }
+                    if !used_parts.contains(&idx) {
+                        out.push(seg);
+                    }
+                }
+                out
+            }
+            Subregion::Mutable => all_ro
+                .iter()
+                .take(rw_target as usize)
+                .enumerate()
+                .map(|(i, seg)| CacheSegment {
+                    epoch: own_epoch,
+                    ordinal: i as u32,
+                    units: seg.units,
+                })
+                .collect(),
         }
     }
 
@@ -248,50 +249,58 @@ impl DualShell {
         ro_held: usize,
         rw_held: usize,
         parked_count: usize,
-        all_ro: &[CacheSegment],
-        own_epoch: u64,
     ) {
         let cap = self.pool.capacity();
         let (surviving_ro, surviving_rw, surviving_free, source_meta) =
-            if let Some(snap) = self.last_detach.take() {
-                let mut post_step1_free = snap.pre_free.clone();
-                if !snap.release_parked_indices.is_empty() {
-                    let mut remove: Vec<usize> = snap
-                        .release_parked_indices
-                        .iter()
-                        .copied()
-                        .filter(|&idx| idx < post_step1_free.len())
-                        .collect();
-                    remove.sort_unstable_by(|a, b| b.cmp(a));
-                    remove.dedup();
-                    for idx in remove {
-                        post_step1_free.remove(idx);
-                    }
-                }
-                let (sub_held, pre_sub_len) = match snap.subregion {
-                    Subregion::Immutable => (ro_held, snap.pre_ro.len()),
-                    Subregion::Mutable => (rw_held, snap.pre_rw.len()),
+            if let Some((pre_pool, pre_meta)) = self.pre_detach.take() {
+                let post_step2_free = self.pool.free_slots().to_vec();
+                let post_step2_ids: HashSet<u64> =
+                    post_step2_free.iter().map(|h| h.handle_id).collect();
+                // Handles that remained in `free_slots` after Step 1 (parked release) and before
+                // Step 2 (tail parking) are the pre-detach free handles that still exist in the
+                // post-detach `free_slots`.
+                let post_step1_free: Vec<SlotHandle> = pre_pool
+                    .free_slots()
+                    .iter()
+                    .copied()
+                    .filter(|h| post_step2_ids.contains(&h.handle_id))
+                    .collect();
+                let step1_removed = pre_pool
+                    .free_slots()
+                    .len()
+                    .saturating_sub(post_step1_free.len());
+                let park_tail_count = post_step2_free.len().saturating_sub(post_step1_free.len());
+                let (sub_held, pre_sub_len) = if self.pool.ro_held() < pre_pool.ro_held() {
+                    (ro_held, pre_pool.ro_held())
+                } else {
+                    (rw_held, pre_pool.rw_held())
                 };
-                let step2_done = snap.park_tail_count > 0
-                    && parked_count == snap.post_step2_free.len()
-                    && sub_held <= pre_sub_len.saturating_sub(snap.park_tail_count);
-                let step1_done = !snap.release_parked_indices.is_empty()
-                    && parked_count == post_step1_free.len();
+                let step2_done = park_tail_count > 0
+                    && parked_count == post_step2_free.len()
+                    && sub_held <= pre_sub_len.saturating_sub(park_tail_count);
+                let step1_done = step1_removed > 0 && parked_count == post_step1_free.len();
                 let free = if step2_done {
-                    snap.post_step2_free
+                    post_step2_free
                 } else if step1_done {
                     post_step1_free
-                } else if parked_count == snap.pre_free.len() {
-                    snap.pre_free
+                } else if parked_count == pre_pool.free_slots().len() {
+                    pre_pool.free_slots().to_vec()
                 } else {
-                    snap.post_step2_free
-                        .into_iter()
-                        .take(parked_count)
-                        .collect()
+                    post_step2_free.into_iter().take(parked_count).collect()
                 };
-                let ro = snap.pre_ro.into_iter().take(ro_held).collect::<Vec<_>>();
-                let rw = snap.pre_rw.into_iter().take(rw_held).collect::<Vec<_>>();
-                (ro, rw, free, snap.pre_meta)
+                let ro = pre_pool
+                    .ro_slots()
+                    .iter()
+                    .take(ro_held)
+                    .copied()
+                    .collect::<Vec<_>>();
+                let rw = pre_pool
+                    .rw_slots()
+                    .iter()
+                    .take(rw_held)
+                    .copied()
+                    .collect::<Vec<_>>();
+                (ro, rw, free, pre_meta)
             } else {
                 let ro = self.pool.ro_slots().iter().take(ro_held).copied().collect();
                 let rw = self.pool.rw_slots().iter().take(rw_held).copied().collect();
@@ -341,7 +350,6 @@ impl DualShell {
         self.pool = pool;
         self.meta = meta;
         self.vmm_in_flight = false;
-        self.sync_views(all_ro, own_epoch);
     }
 
     /// Previews a `DualPoolInput::MapFree` transition on a cloned [`DualPool`] without advancing
@@ -385,8 +393,6 @@ impl DualShell {
         target: Subregion,
         requested: usize,
         planned: &DualPoolOutput,
-        all_ro: &[CacheSegment],
-        own_epoch: u64,
     ) -> Result<u32> {
         self.vmm_in_flight = false;
         let DualPoolOutput::MapFree {
@@ -417,7 +423,6 @@ impl DualShell {
                          parked={parked_indices:?}"
                     )));
                 }
-                self.sync_views(all_ro, own_epoch);
                 Ok(n as u32)
             }
             Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
@@ -459,11 +464,7 @@ impl DualShell {
 
     /// Commits `DualPoolInput::CompleteRetire` onto live `self.pool` after the physical VMM range
     /// move/park succeeded outside `Mutex<KvStorage>`.
-    pub(super) fn commit_complete_retire(
-        &mut self,
-        all_ro: &[CacheSegment],
-        own_epoch: u64,
-    ) -> Result<(u32, u32)> {
+    pub(super) fn commit_complete_retire(&mut self) -> Result<(u32, u32)> {
         self.vmm_in_flight = false;
         self.pool.take(DualPoolInput::CompleteRetire);
         match self.pool.next() {
@@ -479,8 +480,7 @@ impl DualShell {
                 )));
             }
         }
-        self.last_detach = None;
-        self.sync_views(all_ro, own_epoch);
+        self.pre_detach = None;
         Ok((self.pool.ro_held() as u32, self.pool.rw_held() as u32))
     }
 
@@ -638,13 +638,11 @@ impl Arena {
                 .segments
                 .as_mut()
                 .ok_or(Error::State("dual arena must be segmented"))?;
-            let own_epoch = segments.own_epoch;
-            let all_ro = &segments.segments;
             let dual = segments
                 .dual
                 .as_mut()
                 .ok_or(Error::State("dual pool missing"))?;
-            dual.commit_map_free(target, requested, planned, all_ro, own_epoch)?
+            dual.commit_map_free(target, requested, planned)?
         };
         self.sync_extents();
         Ok(mapped)
@@ -677,8 +675,6 @@ impl Arena {
             .segments
             .as_mut()
             .ok_or(Error::State("dual arena must be segmented to rehome"))?;
-        let own_epoch = segments.own_epoch;
-        let all_ro = &segments.segments;
         let dual = segments
             .dual
             .as_mut()
@@ -702,22 +698,19 @@ impl Arena {
                 )));
             }
         };
-        dual.sync_views(all_ro, own_epoch);
         Ok(rehomed)
     }
 
     /// Updates the scheduler-observed live `MutableArena` (`kv_rw`) segment demand floor so
     /// demand-driven `epoch::grow` funds active `kv_rw` demand directly before growing `kv_ro`.
     pub(crate) fn set_dual_rw_demand(&mut self, demand_segments: u32) {
-        if let Some(device) = self.device.as_mut()
-            && let Some(segments) = device.segments.as_mut()
+        if let Some(dual) = self
+            .device
+            .as_mut()
+            .and_then(|d| d.segments.as_mut())
+            .and_then(|s| s.dual.as_mut())
         {
-            let own_epoch = segments.own_epoch;
-            let all_ro = &segments.segments;
-            if let Some(dual) = segments.dual.as_mut() {
-                dual.rw_demand_segments = demand_segments;
-                dual.sync_views(all_ro, own_epoch);
-            }
+            dual.rw_demand_segments = demand_segments;
         }
     }
 
@@ -947,13 +940,11 @@ impl Arena {
                 .segments
                 .as_mut()
                 .ok_or(Error::State("dual arena must be segmented"))?;
-            let own_epoch = segments.own_epoch;
-            let all_ro = &segments.segments;
             let dual = segments
                 .dual
                 .as_mut()
                 .ok_or(Error::State("dual pool missing"))?;
-            dual.commit_complete_retire(all_ro, own_epoch)?
+            dual.commit_complete_retire()?
         };
         self.sync_extents();
         Ok((ro_held, rw_held))

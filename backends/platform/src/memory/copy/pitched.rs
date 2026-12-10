@@ -4,7 +4,7 @@
 
 use super::{require_batch_stream, trace_copy_ends};
 use crate::driver::{Handle, driver};
-use crate::memory::lease::{Event, Lease, Memory, Recording};
+use crate::memory::lease::{Access, Event, Lease, Memory, ReadOnly, Recording};
 use crate::sys::cuda as sys;
 use crate::{Error, Result, Stream};
 
@@ -15,10 +15,13 @@ use crate::{Error, Result, Stream};
 /// byte distance between rows and `layer` the number of rows between layer
 /// starts. With `height == 1` the pitch is unused, and with `depth == 1` the
 /// layer is unused. Every row of every layer lies inside its operand's lease
-/// ([`PitchedBatch::push`] checks it).
+/// ([`Pitched::validate`] / [`PitchedBatch::push`] checks it).
+///
+/// Parameterized by destination lease access `A` (default [`ReadOnly`], or
+/// [`crate::ReadWrite`] for base-private writable dual-mapping aliases).
 #[derive(Clone, Debug)]
-pub struct Pitched {
-    pub destination: Lease,
+pub struct Pitched<A: Access = ReadOnly> {
+    pub destination: Lease<A>,
     pub destination_pitch: usize,
     pub destination_layer: usize,
     pub source: Lease,
@@ -29,8 +32,78 @@ pub struct Pitched {
     pub depth: usize,
 }
 
-impl Pitched {
-    fn validate(&self) -> Result<()> {
+impl<A: Access> Pitched<A> {
+    /// Constructs a contiguous 1D pitched copy (`height == 1, depth == 1`) between equal-length
+    /// leases.
+    pub fn linear(destination: Lease<A>, source: Lease) -> Result<Self> {
+        if destination.bytes() != source.bytes() {
+            return Err(Error::invalid(format!(
+                "linear pitched copy lengths differ (dst={}, src={})",
+                destination.bytes(),
+                source.bytes()
+            )));
+        }
+        let bytes = usize::try_from(destination.bytes())
+            .map_err(|_| Error::invalid("linear pitched copy length exceeds address space"))?;
+        let copy = Self {
+            destination,
+            destination_pitch: bytes,
+            destination_layer: 1,
+            source,
+            source_pitch: bytes,
+            source_layer: 1,
+            width: bytes,
+            height: 1,
+            depth: 1,
+        };
+        copy.validate()?;
+        Ok(copy)
+    }
+
+    /// Total payload bytes transferred by this copy (`width * height * depth`).
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.width
+            .saturating_mul(self.height)
+            .saturating_mul(self.depth)
+    }
+
+    /// Whether this copy transfers a single contiguous 1D byte range.
+    #[must_use]
+    pub const fn is_linear(&self) -> bool {
+        self.depth == 1
+            && (self.height == 1
+                || (self.source_pitch == self.width && self.destination_pitch == self.width))
+    }
+
+    /// Collapses tightly packed 2D (`depth == 1`) copies into canonical contiguous 1D form and
+    /// canonicalizes single-row pitches.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        if self.depth == 1 {
+            if self.height == 1 {
+                self.source_pitch = self.width;
+                self.destination_pitch = self.width;
+                self.source_layer = 1;
+                self.destination_layer = 1;
+            } else if self.source_pitch == self.width
+                && self.destination_pitch == self.width
+                && let Some(total) = self.width.checked_mul(self.height)
+            {
+                self.width = total;
+                self.height = 1;
+                self.source_pitch = total;
+                self.destination_pitch = total;
+                self.source_layer = 1;
+                self.destination_layer = 1;
+            }
+        }
+        self
+    }
+
+    /// Validates positive extents, non-overlapping row/layer strides, and that every row of every
+    /// layer lies strictly within its source and destination [`Lease`].
+    pub fn validate(&self) -> Result<()> {
         if self.width == 0 || self.height == 0 || self.depth == 0 {
             return Err(Error::invalid("pitched copy extents must be positive"));
         }
@@ -51,26 +124,27 @@ impl Pitched {
             )));
         }
 
-        for (operand, lease, pitch, layer) in [
+        for (operand, lease_bytes, pitch, layer) in [
             (
                 "destination",
-                &self.destination,
+                self.destination.bytes(),
                 self.destination_pitch,
                 self.destination_layer,
             ),
-            ("source", &self.source, self.source_pitch, self.source_layer),
+            (
+                "source",
+                self.source.bytes(),
+                self.source_pitch,
+                self.source_layer,
+            ),
         ] {
-            let span = self
-                .span(pitch, layer)
-                .filter(|&span| span <= lease.bytes());
+            let span = self.span(pitch, layer).filter(|&span| span <= lease_bytes);
             if span.is_none() {
                 return Err(Error::invalid(format!(
                     "a pitched copy's {operand} of {} layers of {} rows of {} bytes at a pitch \
-                     of {pitch} and {layer} rows a layer reaches past its lease of {} bytes",
-                    self.depth,
-                    self.height,
-                    self.width,
-                    lease.bytes()
+                     of {pitch} and {layer} rows a layer reaches past its lease of {lease_bytes} \
+                     bytes",
+                    self.depth, self.height, self.width,
                 )));
             }
         }
@@ -79,7 +153,7 @@ impl Pitched {
 
     /// The bytes an operand of row stride `pitch` and `layer` rows a layer spans from its first
     /// byte to the end of its last row; `None` past the address space.
-    fn span(&self, pitch: usize, layer: usize) -> Option<u64> {
+    pub(crate) fn span(&self, pitch: usize, layer: usize) -> Option<u64> {
         let (row, layer) = self.strides(pitch, layer)?;
         let last_layer = (self.depth - 1).checked_mul(layer)?;
         let last_row = (self.height - 1).checked_mul(row)?;
@@ -101,11 +175,32 @@ impl Pitched {
     }
 
     /// Whether both ends are device memory, which the batched call copies.
-    fn between_devices(&self) -> bool {
-        self.destination.memory() == Memory::Device && self.source.memory() == Memory::Device
+    pub(crate) fn between_devices(&self) -> bool {
+        self.destination.raw_memory() == Memory::Device && self.source.memory() == Memory::Device
     }
 
-    fn operand(&self, pointer: u64, pitch: usize, layer: usize) -> sys::CUmemcpy3DOperand {
+    pub(crate) fn dst_address(&self) -> u64 {
+        self.destination.raw_address()
+    }
+
+    pub(crate) fn dst_trace_id(&self) -> u64 {
+        self.destination.trace_id()
+    }
+
+    pub(crate) fn src_address(&self) -> u64 {
+        self.source.address()
+    }
+
+    pub(crate) fn src_trace_id(&self) -> u64 {
+        self.source.trace_id()
+    }
+
+    pub(crate) fn operand(
+        &self,
+        pointer: u64,
+        pitch: usize,
+        layer: usize,
+    ) -> sys::CUmemcpy3DOperand {
         // For pointer operands the driver measures rows in bytes (the element
         // of an untyped pointer is one byte) and layers in rows.
         sys::CUmemcpy3DOperand {

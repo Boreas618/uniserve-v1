@@ -187,18 +187,16 @@ impl WeightStore {
     /// it backs live device memory (for zero-IPC intra-host weight derivation).
     pub(super) fn with_live_buffer(&self, key: Key, mut mapping: Mapping) -> Mapping {
         if mapping.length > 0 && mapping.storage.device().is_some() {
-            let keepalive: std::sync::Weak<dyn std::any::Any + Send + Sync> =
-                Arc::downgrade(&mapping.storage)
-                    as std::sync::Weak<dyn std::any::Any + Send + Sync>;
             let reg = self.client.device_buffers().register(
                 key,
-                LiveDeviceBuffer::new_weak(
+                LiveDeviceBuffer::from_storage(
                     self.device,
                     self.gpu,
-                    mapping.address(),
-                    None,
+                    Arc::downgrade(&mapping.storage),
+                    mapping.offset,
                     mapping.length,
-                    keepalive,
+                    false,
+                    false,
                 ),
             );
             mapping.registration = Some(Arc::new(reg));

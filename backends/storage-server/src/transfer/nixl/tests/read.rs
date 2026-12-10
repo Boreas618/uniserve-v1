@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use ::storage::settings::Transports;
 use platform::{
-    DeviceAllocation, DeviceId, DeviceRange, Lease, PeerMapping, Protection, SegmentedMapping,
-    Stream,
+    DeviceAllocation, DeviceId, DeviceRange, DualMapping, Lease, PeerMapping, Protection,
+    SegmentKind, Stream,
 };
 use rustix::mm::{MapFlags, ProtFlags};
 
@@ -310,16 +310,16 @@ fn read_into_host_mapped_again(agent: &Agent, peer: &str, source: Region) {
 fn read_into_device_mapped_again(device: DeviceId, agent: &Agent, peer: &str, source: Region) {
     let granularity = DeviceAllocation::granularity(device).unwrap();
     let length = REGION_BYTES.next_multiple_of(granularity);
-    let mut range = SegmentedMapping::reserve(device, &[length], &[]).unwrap();
+    let mut range = DualMapping::reserve(device, &[(length, SegmentKind::ReadWrite)], &[]).unwrap();
     let before: Vec<u8> = (0..REGION_BYTES).map(destination_byte).collect();
     for key in [DESTINATION_KEY, DESTINATION_KEY + 1] {
         let allocation = DeviceAllocation::retainable(device, length, &[]).unwrap();
         upload(device, &allocation, &before);
         let descriptor = allocation.export_descriptor().unwrap().unwrap();
-        range.import(0, &descriptor).unwrap();
+        range.import_segments(&[(0, &descriptor)]).unwrap();
         let destination = Region {
             segment: Segment::Device,
-            address: range.address(),
+            address: range.kernel_address(),
             len: REGION_BYTES,
             key,
         };
@@ -329,7 +329,7 @@ fn read_into_device_mapped_again(device: DeviceId, agent: &Agent, peer: &str, so
         read_spans(agent, peer, source, destination);
         assert_expected(&download(device, &allocation, REGION_BYTES));
         drop(registration);
-        range.release(0).unwrap();
+        range.release_segment(0).unwrap();
     }
 }
 
