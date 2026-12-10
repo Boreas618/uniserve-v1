@@ -68,8 +68,8 @@ impl WeightStore {
     }
 
     /// Like [`Self::derive_tensor`], returning `Ok(Err(reason))` when the GPU's quota refuses
-    /// after server-side `ReclaimQueue` admission, so bounded-staging callers can halve their wave
-    /// budget without losing typed quota-refusal distinction.
+    /// after server-side `ReclaimQueue` admission, so bounded-staging callers can fall back to
+    /// single-conversion waves without losing typed quota-refusal distinction.
     pub(crate) fn try_derive_within_room(
         &self,
         what: &str,

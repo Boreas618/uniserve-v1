@@ -11,8 +11,7 @@ use weights::WeightKey;
 
 use super::local::retain_sources;
 use super::{
-    Derived, RetainedRecordGuard, SmallBlob, WAVE_STAGING_BUDGET, converted, host,
-    is_resource_refusal, temp_key,
+    Derived, RetainedRecordGuard, SmallBlob, converted, host, is_resource_refusal, temp_key,
 };
 use crate::error::{Error, Result};
 use crate::storage::client::byte_tensor;
@@ -136,10 +135,38 @@ impl Drop for ReusableStaging {
 }
 
 /// Whether a Storage Server refusal text indicates the pending reclaim already timed out or the
-/// update was explicitly cancelled (`ReclaimRefusal::Deadline`), so halving optional wave staging
-/// and re-submitting would only waste another full 30 s reclaim deadline rather than fitting.
+/// update was explicitly cancelled (`ReclaimRefusal::Deadline`), so falling back to smaller
+/// optional wave staging and re-submitting would only waste another reclaim deadline.
 fn is_reclaim_terminal_refusal(reason: &str) -> bool {
     reason.contains("reclaim deadline expired") || reason.contains("update cancelled")
+}
+
+/// Aligns `bytes` down to the largest multiple of `gran` (`gran >= 1`) that does not exceed
+/// `bytes`, so a Storage Server allocation rounded up to `gran` never exceeds the available room.
+fn align_down(bytes: u64, gran: u64) -> u64 {
+    let step = gran.max(1);
+    bytes - (bytes % step)
+}
+
+/// Computes the reusable wave staging budget from immediately free GPU ledger room (`free_room`)
+/// after reserving `base_bytes` for conversion targets and index scratch.
+///
+/// Uses only already-free room when tight (clamped down to `min_staging` so optional staging never
+/// forces live KV cache eviction), and expands up to `total_staging` when free room permits.
+fn reusable_staging_budget(
+    free_room: Option<u64>,
+    base_bytes: u64,
+    gran: u64,
+    min_staging: u64,
+    total_staging: u64,
+) -> u64 {
+    match free_room {
+        Some(free) => {
+            let after_base = align_down(free.saturating_sub(base_bytes), gran);
+            after_base.clamp(min_staging, total_staging)
+        }
+        None => total_staging,
+    }
 }
 
 /// Bin-packs a rank's small direct weights (`< granularity`) into `gran`-sized pack storages
@@ -393,8 +420,9 @@ impl WaveConverter<'_> {
 /// 2. One-time upload of deduplicated single-matrix `weights::Runs` tables into the reusable scratch;
 /// 3. Pre-Wave-0 negotiation of reusable staging: if any rank fell back to per-wave derivation,
 ///    ranks holding an unused reusable staging release it synchronously before Wave 0 allocates;
-/// 4. Host-coordinated multi-GB waves (`Request::Submit` into reusable staging, or
-///    `Request::Derive` fallback with strictly monotonic budget halving on capacity refusal);
+/// 4. Host-coordinated conversion waves sized from live Storage Server quota room (`Request::Submit`
+///    into reusable staging, or `Request::Derive` fallback with direct single-conversion fallback
+///    on transient capacity refusal);
 /// 5. Async `gather_runs` launches per wave with one stream sync per wave, and one final
 ///    `Request::Put` publishing all converted target weights together.
 pub(super) fn convert_host_waves(
@@ -453,6 +481,10 @@ pub(super) fn convert_host_waves(
         .map(|weight| weight.staging.next_multiple_of(16))
         .max()
         .unwrap_or(0);
+    let total_staging = conversions
+        .iter()
+        .map(|weight| weight.staging.next_multiple_of(16))
+        .fold(0_u64, u64::saturating_add);
 
     let gran = store.granularity();
     let small_packs = small_blob.map(|blob| plan_small_packs(blob, gran));
@@ -470,55 +502,81 @@ pub(super) fn convert_host_waves(
     base_sizes.push(index_scratch_bytes);
 
     let (mut allocated, reusable_cap) = if all_local && min_staging > 0 {
-        let mut try_budget = WAVE_STAGING_BUDGET;
-        loop {
-            let cap = exact_wave_staging_capacity(conversions, try_budget);
+        let base_bytes: u64 = base_sizes
+            .iter()
+            .map(|&bytes| bytes.next_multiple_of(gran.max(1)))
+            .fold(0_u64, u64::saturating_add);
+        let free_room = client
+            .available_device_room(&[store.gpu()])?
+            .get(&store.gpu())
+            .copied()
+            .flatten();
+        let preferred_budget =
+            reusable_staging_budget(free_room, base_bytes, gran, min_staging, total_staging);
+        let preferred_cap = exact_wave_staging_capacity(conversions, preferred_budget);
+
+        let try_with_cap = |cap: u64| -> Result<std::result::Result<Vec<_>, String>> {
             let mut sizes = base_sizes.clone();
             sizes.push(cap);
-            let attempt = store.try_allocate_batch(
+            match store.try_allocate_batch(
                 "allocating conversion targets, index scratch, and reusable wave staging",
                 &sizes,
-            );
-            let refusal = match attempt {
-                Ok(Ok(batch)) => break (batch, Some(cap)),
+            ) {
+                Ok(Ok(batch)) => Ok(Ok(batch)),
                 Ok(Err(reason)) => {
                     if is_reclaim_terminal_refusal(&reason) {
-                        return Err(Error::Unsupported(reason));
+                        Err(Error::Unsupported(reason))
+                    } else {
+                        Ok(Err(reason))
                     }
-                    reason
                 }
                 Err(error) if is_resource_refusal(&error) => {
                     let report = crate::error::report(&error);
                     if is_reclaim_terminal_refusal(&report) {
-                        return Err(error);
+                        Err(error)
+                    } else {
+                        Ok(Err(report))
                     }
-                    report
                 }
-                Err(error) => return Err(error),
-            };
-            let next_budget = (try_budget / 2).max(min_staging);
-            if cap > min_staging && next_budget < try_budget {
-                tracing::info!(
-                    device = %store.device(),
-                    previous_cap = cap,
-                    next_budget,
-                    reason = %refusal,
-                    "halving reusable wave staging allocation after capacity refusal"
-                );
-                try_budget = next_budget;
-            } else {
-                tracing::info!(
-                    device = %store.device(),
-                    min_staging,
-                    reason = %refusal,
-                    "reusable wave staging did not fit alongside targets; falling back to \
-                     per-wave derived staging"
-                );
-                let batch = store.allocate_batch(
-                    "allocating conversion target weights and gather index",
-                    &base_sizes,
-                )?;
-                break (batch, None);
+                Err(error) => Err(error),
+            }
+        };
+
+        match try_with_cap(preferred_cap)? {
+            Ok(batch) => (batch, Some(preferred_cap)),
+            Err(refusal) => {
+                // Concurrent ranks may have consumed part of the queried free room; fall back
+                // directly once to the exact minimum single-conversion staging floor before
+                // dropping reusable staging altogether.
+                let retry = if preferred_cap > min_staging {
+                    tracing::info!(
+                        device = %store.device(),
+                        preferred_cap,
+                        min_staging,
+                        reason = %refusal,
+                        "retrying reusable wave staging at minimum single-conversion floor"
+                    );
+                    try_with_cap(min_staging)?
+                } else {
+                    Err(refusal)
+                };
+                match retry {
+                    Ok(batch) => (batch, Some(min_staging)),
+                    Err(reason) => {
+                        tracing::info!(
+                            device = %store.device(),
+                            min_staging,
+                            reason = %reason,
+                            "reusable wave staging did not fit alongside targets; falling back to \
+                             per-wave derived staging"
+                        );
+                        let batch = store.allocate_batch(
+                            "allocating conversion target weights and gather index",
+                            &base_sizes,
+                        )?;
+                        (batch, None)
+                    }
+                }
             }
         }
     } else {
@@ -657,7 +715,6 @@ pub(super) fn convert_host_waves(
     let conversion_stream = platform::Stream::with_background_green_context(store.device()).ok();
     let mut converted_bytes = 0_u64;
     let mut wave_count = 0_usize;
-    let mut budget = WAVE_STAGING_BUDGET;
     let reusable_mode = reusable_map.is_some();
     let wave_result: Result<()> = (|| {
         let mut cursor = 0_usize;
@@ -667,7 +724,7 @@ pub(super) fn convert_host_waves(
                 if let Some(stagings) = &reusable_map {
                     submit_conversion_wave(store, shared, cursors, stagings)
                 } else {
-                    derive_conversion_wave(store, shared, cursors, &mut budget)
+                    derive_conversion_wave(store, shared, cursors)
                 }
             })?;
             match step {
@@ -705,37 +762,31 @@ pub(super) fn convert_host_waves(
                             }
                             stream.synchronize()?;
                         } else {
-                            struct EndLenderOnDrop<'a>(&'a host::WaveDecision, usize, bool);
-                            impl Drop for EndLenderOnDrop<'_> {
-                                fn drop(&mut self) {
-                                    if self.2 {
-                                        self.0.end_lender_retention(self.1);
-                                    }
-                                }
-                            }
-                            let mut end_lender = EndLenderOnDrop(&decision, rank, !is_driver);
-
                             if !is_driver {
-                                let staging_keys: Vec<Key> =
-                                    slice.stagings.iter().map(|(key, _)| *key).collect();
-                                if !staging_keys.is_empty() {
-                                    let (found, _) = client.get(
-                                        "retaining wave conversion staging",
-                                        staging_keys.clone(),
-                                        Mode::Read,
-                                        vec![here],
-                                    )?;
-                                    if found.tensors.len() != staging_keys.len() {
-                                        return Err(Error::Invalid(format!(
-                                            "wave {wave_seq} staging published {} of {} records",
-                                            found.tensors.len(),
-                                            staging_keys.len()
-                                        )));
+                                let retain_result: Result<()> = (|| {
+                                    let staging_keys: Vec<Key> =
+                                        slice.stagings.iter().map(|(key, _)| *key).collect();
+                                    if !staging_keys.is_empty() {
+                                        let (found, _) = client.get(
+                                            "retaining wave conversion staging",
+                                            staging_keys.clone(),
+                                            Mode::Read,
+                                            vec![here],
+                                        )?;
+                                        if found.tensors.len() != staging_keys.len() {
+                                            return Err(Error::Invalid(format!(
+                                                "wave {wave_seq} staging published {} of {} records",
+                                                found.tensors.len(),
+                                                staging_keys.len()
+                                            )));
+                                        }
+                                        client.record_retained(staging_keys);
                                     }
-                                    client.record_retained(staging_keys);
-                                }
+                                    Ok(())
+                                })(
+                                );
                                 decision.end_lender_retention(rank);
-                                end_lender.2 = false;
+                                retain_result?;
                             }
 
                             // Launch every conversion slice in the wave asynchronously and sync
@@ -961,14 +1012,15 @@ fn submit_conversion_wave(
 
 /// Builds and derives one host-wide conversion staging wave covering all converting ranks that
 /// still have remaining conversions (`cursors[r] < parts[r].conversions.len()`), packing each
-/// GPU's 16-byte-aligned conversions into a single contiguous staging blob and scheduling all
-/// spans across GPUs in permutation `Rounds`. Automatically halves `budget` strictly monotonically
-/// on quota or resource refusal whenever any rank in the wave holds more than one conversion.
+/// GPU's 16-byte-aligned conversions into a single contiguous staging blob sized to that GPU's
+/// live unallocated quota room and scheduling all spans across GPUs in permutation `Rounds`.
+///
+/// Falls back directly once to one conversion per participating rank if concurrent allocations
+/// cause a transient capacity refusal on a multi-conversion wave.
 fn derive_conversion_wave(
     store: &WeightStore,
     shared: &host::Plan,
     cursors: &BTreeMap<usize, usize>,
-    budget: &mut u64,
 ) -> Result<Option<host::WaveDecision>> {
     let any_remaining = cursors
         .iter()
@@ -980,12 +1032,27 @@ fn derive_conversion_wave(
     let client = store.client();
     let epoch = client.epoch();
     let driver_rank = shared.waves.driver_rank();
+    let gran = store.granularity().max(1);
 
-    loop {
+    let mut participating_gpus: Vec<[u8; 16]> = Vec::new();
+    for (&r, &start) in cursors {
+        if start >= shared.parts[r].conversions.len() {
+            continue;
+        }
+        let gpu = shared.request.target.ranks[r]
+            .gpu
+            .ok_or_else(|| Error::Invariant("target rank missing GPU UUID".into()))?;
+        if !participating_gpus.contains(&gpu) {
+            participating_gpus.push(gpu);
+        }
+    }
+    let rooms = client.available_device_room(&participating_gpus)?;
+
+    for single_conversion_only in [false, true] {
         let mut wave_tensors: Vec<(Location, TensorRecord)> = Vec::new();
         let mut wave_spans: Vec<Span> = Vec::new();
         let mut slices: BTreeMap<usize, host::WaveRankSlice> = BTreeMap::new();
-        let mut can_halve = false;
+        let mut packed_multi = false;
 
         for (&r, &start) in cursors {
             let convs = &shared.parts[r].conversions;
@@ -996,24 +1063,47 @@ fn derive_conversion_wave(
                 .gpu
                 .ok_or_else(|| Error::Invariant("target rank missing GPU UUID".into()))?;
             let here = Location::Device { gpu };
+            let gpu_room = rooms
+                .get(&gpu)
+                .copied()
+                .flatten()
+                .map(|free| align_down(free, gran));
 
-            // Always advance by at least 1 conversion; pack more while total staging <= budget.
+            // Always advance by at least 1 conversion; when not in single-conversion fallback,
+            // pack additional conversions while exact ledger-rounded staging fits in live free room.
             let mut end = start;
-            let mut staged = 0_u64;
+            let mut packed_bytes = 0_u64;
+            let mut standalone_bytes = 0_u64;
             while end < convs.len() {
-                let next_bytes = convs[end].staging;
-                if end > start && staged.saturating_add(next_bytes) > *budget {
+                if single_conversion_only && end > start {
                     break;
                 }
-                staged = staged.saturating_add(next_bytes);
+                let next_bytes = convs[end].staging;
+                let (next_packed, next_standalone) =
+                    if next_bytes > 0 && next_bytes.is_multiple_of(16) {
+                        (packed_bytes.saturating_add(next_bytes), standalone_bytes)
+                    } else {
+                        (
+                            packed_bytes,
+                            standalone_bytes.saturating_add(next_bytes.next_multiple_of(gran)),
+                        )
+                    };
+                let ledger_bytes = next_packed
+                    .next_multiple_of(gran)
+                    .saturating_add(next_standalone);
+                if end > start && gpu_room.is_some_and(|room| ledger_bytes > room) {
+                    break;
+                }
+                packed_bytes = next_packed;
+                standalone_bytes = next_standalone;
                 end += 1;
             }
             if end - start > 1 {
-                can_halve = true;
+                packed_multi = true;
             }
 
             // Pack all gapless 16-byte-aligned conversions into one contiguous blob per GPU so
-            // TransferServer creates/imports one multi-GB staging storage per GPU per wave.
+            // TransferServer creates/imports one staging storage per GPU per wave.
             let mut packed_items: Vec<(usize, u64)> = Vec::new();
             let mut blob_cursor = 0_u64;
             let mut standalone: Vec<usize> = Vec::new();
@@ -1162,32 +1252,32 @@ fn derive_conversion_wave(
                 )));
             }
         };
-        let next_budget = *budget / 2;
-        if can_halve && next_budget > 0 {
+        if !single_conversion_only && packed_multi {
             tracing::info!(
-                previous_budget = *budget,
-                next_budget,
                 reason = %refusal,
-                "halving conversion wave staging budget after capacity refusal"
+                "retrying conversion wave with single conversion per rank after capacity refusal"
             );
-            *budget = next_budget;
-        } else {
-            return Err(Error::Invalid(format!(
-                "deriving conversion wave staging ({} tensors): {}; sources: {}",
-                wave_tensors.len(),
-                refusal,
-                held(store, &ordered_spans)
-            )));
+            continue;
         }
+        return Err(Error::Invalid(format!(
+            "deriving conversion wave staging ({} tensors): {}; sources: {}",
+            wave_tensors.len(),
+            refusal,
+            held(store, &ordered_spans)
+        )));
     }
+    unreachable!("loop always returns on the single-conversion pass")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::is_reclaim_terminal_refusal;
+    use storage::{Quota, Reservation, StorageTag};
+
+    use super::{align_down, is_reclaim_terminal_refusal, reusable_staging_budget};
+    use crate::storage::client::available_device_room_from_quotas;
 
     #[test]
-    fn reclaim_deadline_and_cancellation_stop_staging_halving_while_capacity_refusals_retry() {
+    fn reclaim_deadline_and_cancellation_stop_staging_fallback_while_capacity_refusals_retry() {
         assert!(is_reclaim_terminal_refusal(
             "allocating batch of 52 storages (40 GiB) (reclaim deadline expired or update cancelled)"
         ));
@@ -1200,5 +1290,89 @@ mod tests {
         assert!(!is_reclaim_terminal_refusal(
             "device memory exceeded on GPU 0"
         ));
+    }
+
+    #[test]
+    fn reusable_staging_budget_derives_from_live_quota_room_without_fixed_cap() {
+        let gran = 2_u64 << 20;
+        let min_staging = 64_u64 << 20;
+        let total_staging = 12_u64 << 30;
+        let base_bytes = 4_u64 << 30;
+
+        // Abundant free room uses full `total_staging` (no artificial 2 GiB cap).
+        assert_eq!(
+            reusable_staging_budget(Some(20 << 30), base_bytes, gran, min_staging, total_staging),
+            total_staging
+        );
+        // Partial free room aligns down to `gran` so rounding never overshoots room.
+        assert_eq!(
+            reusable_staging_budget(
+                Some(base_bytes + (5 << 30) + (1 << 20)),
+                base_bytes,
+                gran,
+                min_staging,
+                total_staging
+            ),
+            5 << 30
+        );
+        // Tight room clamps cleanly to `min_staging` without forcing extra KV eviction.
+        assert_eq!(
+            reusable_staging_budget(
+                Some(base_bytes),
+                base_bytes,
+                gran,
+                min_staging,
+                total_staging
+            ),
+            min_staging
+        );
+        // Unstated quota defaults to full `total_staging`.
+        assert_eq!(
+            reusable_staging_budget(None, base_bytes, gran, min_staging, total_staging),
+            total_staging
+        );
+        assert_eq!(align_down((6 << 20) + 123, gran), 6 << 20);
+    }
+
+    #[test]
+    fn available_device_room_caps_deployment_headroom_by_whole_gpu_room() {
+        let gpu = [0x42_u8; 16];
+        let quotas = vec![
+            Quota {
+                gpu,
+                deployment: Some("dep-a".into()),
+                total: 100 << 30,
+                limit: Some(80 << 30),
+                reservations: vec![Reservation {
+                    tag: StorageTag::Weights,
+                    scope: None,
+                    epochs: vec![1],
+                    segment: None,
+                    bytes: 30 << 30,
+                }],
+                host_link_bytes_per_second: None,
+            },
+            Quota {
+                gpu,
+                deployment: Some("dep-b".into()),
+                total: 100 << 30,
+                limit: Some(60 << 30),
+                reservations: vec![Reservation {
+                    tag: StorageTag::Weights,
+                    scope: None,
+                    epochs: vec![1],
+                    segment: None,
+                    bytes: 60 << 30,
+                }],
+                host_link_bytes_per_second: None,
+            },
+        ];
+        // dep-a has 50 GiB left under its own 80 GiB limit, but whole GPU only has 10 GiB free.
+        let rooms = available_device_room_from_quotas("dep-a", &quotas, &[gpu]);
+        assert_eq!(rooms.get(&gpu), Some(&Some(10 << 30)));
+        // Unlisted GPU with no stated quota returns `None`.
+        let other = [0x99_u8; 16];
+        let other_rooms = available_device_room_from_quotas("dep-a", &quotas, &[other]);
+        assert_eq!(other_rooms.get(&other), Some(&None));
     }
 }

@@ -453,7 +453,6 @@ impl Batch {
         let freed = crate::timer::poll_until(
             now,
             now + DROP_FREE_TIMEOUT,
-            None,
             || -> std::result::Result<bool, ()> {
                 // SAFETY: a live engine and a batch it allocated and has not freed.
                 let code = unsafe { (api.free_batch)(self.shared.handle, self.id) };

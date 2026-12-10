@@ -10,25 +10,17 @@ use hlse_core::dual_pool::{
 };
 use hlse_core::machine::Machine;
 
-use super::split::warm_rw_segments;
+use super::extent::Extent;
 use super::{Arena, ArenaSubregion, MigrationDirection, first_unit_of};
 use crate::error::{Error, Result};
 use crate::storage::allocation::Storage;
 use crate::storage::exclusive::{CachePlaneRun, CacheSegment};
 
-/// Static Storage Server metadata for one physical segment handle owned by [`DualPool`].
-#[derive(Clone, Debug)]
-pub(super) struct PoolHandleMeta {
-    /// Storage Server segment key `(epoch, ordinal, units)` created under `owner_column(owner)`.
-    pub(super) segment: CacheSegment,
-    /// Part index in `Segments::parts` whose retained Storage Server key backs this handle.
-    pub(super) part_index: usize,
-    /// Storage Server plane run retained for this physical handle (if keyed).
-    pub(super) run: Option<CachePlaneRun>,
-}
+/// Static Storage Server `(segment, part_index, run)` tuple per physical `SlotHandle::handle_id`.
+pub(super) type HandleMeta = (CacheSegment, usize, Option<CachePlaneRun>);
 
 /// Pre-detach snapshot retained on [`DualShell`] so [`Arena::reconcile_released`] can reconstruct
-/// exact surviving `ro_slots`, `rw_slots`, `free_slots`, and [`PoolHandleMeta`] after a partial
+/// exact surviving `ro_slots`, `rw_slots`, `free_slots`, and handle metadata after a partial
 /// [`SplitRelease::run`] failure at any of its stages.
 pub(super) struct DetachSnapshot {
     pub(super) subregion: Subregion,
@@ -36,7 +28,7 @@ pub(super) struct DetachSnapshot {
     pub(super) pre_rw: Vec<SlotHandle>,
     pub(super) pre_free: Vec<SlotHandle>,
     pub(super) post_step2_free: Vec<SlotHandle>,
-    pub(super) pre_meta: HashMap<u64, PoolHandleMeta>,
+    pub(super) pre_meta: HashMap<u64, HandleMeta>,
     pub(super) release_parked_indices: Vec<usize>,
     pub(super) park_tail_count: usize,
 }
@@ -48,8 +40,8 @@ pub(super) struct DualShell {
     pub(super) pool: DualPool,
     /// Unified kernel VA byte offset where `MutableArena` begins (`region_bytes + guard_bytes`).
     pub(super) mut_va_start: u64,
-    /// Static Storage Server key/run metadata per `SlotHandle::handle_id`.
-    pub(super) meta: HashMap<u64, PoolHandleMeta>,
+    /// Static Storage Server `(segment, part_index, run)` metadata per `SlotHandle::handle_id`.
+    pub(super) meta: HashMap<u64, HandleMeta>,
     /// Monotonic handle identifier generator for newly seeded/restored physical handles.
     pub(super) next_handle_id: u64,
     /// Derived `CachePlaneRun` slice of `pool.ro_slots()` for `Arena::runs` / `runs_of(Immutable)`.
@@ -66,82 +58,10 @@ pub(super) struct DualShell {
     /// Pre-detach snapshot from the most recent `detach_release_subregion`, used only if its
     /// [`SplitRelease::run`] fails mid-way and triggers [`Arena::reconcile_released`].
     pub(super) last_detach: Option<DetachSnapshot>,
-    /// True while a two-phase out-of-lock VMM operation (`DualMapFree` or `DualRetireWork`) is
-    /// executing outside `Mutex<KvStorage>`, preventing any overlapping mutation of `self.pool`
+    /// True while a two-phase out-of-lock VMM operation (`MapFree`, `MoveRange`, or `ParkRange`)
+    /// is executing outside `Mutex<KvStorage>`, preventing overlapping mutation of `self.pool`
     /// before the physical VMM call commits or rolls back.
     pub(super) vmm_in_flight: bool,
-}
-
-/// Pure `DualPool::MapFree` preview plan produced by [`DualShell::plan_map_free`] before
-/// out-of-lock `DualMapping::map_parked_indices` executes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MapFreePlan {
-    pub(super) requested: usize,
-    pub(super) dst_start: usize,
-    pub(super) parked_indices: Vec<usize>,
-}
-
-/// Detached out-of-lock VMM free-pool mapping work packet returned by [`Arena::prepare_map_free`]
-/// and committed by [`Arena::commit_map_free`].
-pub(crate) struct DualMapFree {
-    storage: Arc<Storage>,
-    target: Subregion,
-    requested: usize,
-    dst_start: usize,
-    parked_indices: Vec<usize>,
-}
-
-impl DualMapFree {
-    /// Executes `DualMapping::map_parked_indices` completely outside `Mutex<KvStorage>` so
-    /// foreground serving steps never wait on `cuMemMap` / `cuMemSetAccess`.
-    pub(crate) fn run(&self) -> Result<()> {
-        self.storage
-            .map_parked_indices(self.dst_start, &self.parked_indices)
-    }
-}
-
-/// Exact VMM range remap operation planned by [`DualShell::plan_complete_retire`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DualRetireOp {
-    MoveRange {
-        src_start: usize,
-        dst_start: usize,
-        count: usize,
-    },
-    ParkRange {
-        src_start: usize,
-        count: usize,
-        push_front: bool,
-    },
-}
-
-/// Detached out-of-lock VMM range move/park work packet returned by
-/// [`Arena::prepare_complete_dual_retire`] and committed by [`Arena::commit_dual_retire`].
-pub(crate) struct DualRetireWork {
-    storage: Arc<Storage>,
-    op: DualRetireOp,
-}
-
-impl DualRetireWork {
-    /// Executes batched `move_segments_range` or `park_range` completely outside
-    /// `Mutex<KvStorage>` so foreground serving steps never wait on `cuMemUnmap` / `cuMemMap` /
-    /// `cuMemSetAccess`.
-    pub(crate) fn run(&self) -> Result<()> {
-        match self.op {
-            DualRetireOp::MoveRange {
-                src_start,
-                dst_start,
-                count,
-            } => self
-                .storage
-                .move_segments_range(src_start, dst_start, count),
-            DualRetireOp::ParkRange {
-                src_start,
-                count,
-                push_front,
-            } => self.storage.park_range(src_start, count, push_front, true),
-        }
-    }
 }
 
 impl DualShell {
@@ -154,14 +74,7 @@ impl DualShell {
     ) -> SlotHandle {
         let handle_id = self.next_handle_id;
         self.next_handle_id += 1;
-        self.meta.insert(
-            handle_id,
-            PoolHandleMeta {
-                segment,
-                part_index,
-                run,
-            },
-        );
+        self.meta.insert(handle_id, (segment, part_index, run));
         SlotHandle {
             handle_id,
             owner,
@@ -205,7 +118,7 @@ impl DualShell {
                 false,
             ),
         };
-        let used_parts: HashSet<usize> = self.meta.values().map(|m| m.part_index).collect();
+        let used_parts: HashSet<usize> = self.meta.values().map(|m| m.1).collect();
         let direct_end = mapped.saturating_add(add);
         let direct_ok = !has_foreign
             && mapped == owned
@@ -235,13 +148,13 @@ impl DualShell {
         self.ro_runs.clear();
         let mut first = 0_u32;
         for h in self.pool.ro_slots() {
-            if let Some(meta) = self.meta.get(&h.handle_id) {
-                if let Some(mut run) = meta.run.clone() {
+            if let Some((segment, _, run)) = self.meta.get(&h.handle_id) {
+                if let Some(mut run) = run.clone() {
                     run.first = first;
-                    run.count = meta.segment.units;
+                    run.count = segment.units;
                     self.ro_runs.push(run);
                 }
-                first += meta.segment.units;
+                first += segment.units;
             }
         }
         if self.ro_runs.len() != self.pool.ro_held() {
@@ -250,13 +163,13 @@ impl DualShell {
         self.rw_runs.clear();
         let mut rw_first = 0_u32;
         for h in self.pool.rw_slots() {
-            if let Some(meta) = self.meta.get(&h.handle_id) {
-                if let Some(mut run) = meta.run.clone() {
+            if let Some((segment, _, run)) = self.meta.get(&h.handle_id) {
+                if let Some(mut run) = run.clone() {
                     run.first = rw_first;
-                    run.count = meta.segment.units;
+                    run.count = segment.units;
                     self.rw_runs.push(run);
                 }
-                rw_first += meta.segment.units;
+                rw_first += segment.units;
             }
         }
         if self.rw_runs.len() != self.pool.rw_held() {
@@ -269,13 +182,13 @@ impl DualShell {
         let total = self.pool.capacity() as u32;
         let ro_owned = self.pool.owned_count(Subregion::Immutable) as u32;
         let rw_owned = self.pool.owned_count(Subregion::Mutable) as u32;
-        let rw_target = warm_rw_segments(total)
+        let rw_target = u32::from(total > 0)
             .max(self.rw_demand_segments)
             .max(rw_owned)
             .min(total.saturating_sub(ro_owned));
         let ro_target = total.saturating_sub(rw_target);
 
-        let used_parts: HashSet<usize> = self.meta.values().map(|m| m.part_index).collect();
+        let used_parts: HashSet<usize> = self.meta.values().map(|m| m.1).collect();
         // Rebuild `ro_table_segments[0..ro_owned]` across ALL three slot pools (`ro_slots`,
         // `free_slots`, and `rw_slots`) in strictly ascending `handle_id` (chronological creation)
         // order so `RoToRw` borrowing and `AllocateParked(front=true)` never omit borrowed handles
@@ -287,11 +200,7 @@ impl DualShell {
             .chain(self.pool.free_slots())
             .chain(self.pool.rw_slots())
             .filter(|h| h.owner == Subregion::Immutable)
-            .filter_map(|h| {
-                self.meta
-                    .get(&h.handle_id)
-                    .map(|m| (h.handle_id, m.segment))
-            })
+            .filter_map(|h| self.meta.get(&h.handle_id).map(|m| (h.handle_id, m.0)))
             .collect();
         owned_ro.sort_unstable_by_key(|&(id, _)| id);
         self.ro_table_segments.clear();
@@ -423,14 +332,14 @@ impl DualShell {
     }
 
     /// Previews a `DualPoolInput::MapFree` transition on a cloned [`DualPool`] without advancing
-    /// `self.pool`'s live mapped extents, returning `(requested, dst_start, count, parked_indices)`
+    /// `self.pool`'s live mapped extents, returning `(requested, DualPoolOutput::MapFree { .. })`
     /// and marking `vmm_in_flight = true` while the physical VMM remap executes outside
     /// `Mutex<KvStorage>`.
     pub(super) fn plan_map_free(
         &mut self,
         target: Subregion,
         count: u32,
-    ) -> Result<Option<MapFreePlan>> {
+    ) -> Result<Option<(usize, DualPoolOutput)>> {
         if self.vmm_in_flight {
             return Err(Error::State(
                 "another dual-arena VMM operation is already in flight",
@@ -443,17 +352,9 @@ impl DualShell {
         let mut preview = self.pool.clone();
         preview.take(DualPoolInput::MapFree { target, count: req });
         match preview.next() {
-            Some(DualPoolOutput::MapFree {
-                dst_start,
-                parked_indices,
-                ..
-            }) => {
+            Some(output @ DualPoolOutput::MapFree { .. }) => {
                 self.vmm_in_flight = true;
-                Ok(Some(MapFreePlan {
-                    requested: req,
-                    dst_start,
-                    parked_indices,
-                }))
+                Ok(Some((req, output)))
             }
             Some(DualPoolOutput::Refused { rule }) => Err(Error::Invalid(format!(
                 "DualPool refused MapFree({target:?}, {req}): {rule:?}"
@@ -470,12 +371,21 @@ impl DualShell {
         &mut self,
         target: Subregion,
         requested: usize,
-        expected_dst: usize,
-        expected_parked: &[usize],
+        planned: &DualPoolOutput,
         all_ro: &[CacheSegment],
         own_epoch: u64,
     ) -> Result<u32> {
         self.vmm_in_flight = false;
+        let DualPoolOutput::MapFree {
+            dst_start: expected_dst,
+            parked_indices: expected_parked,
+            ..
+        } = planned
+        else {
+            return Err(Error::Invariant(format!(
+                "unexpected planned output for MapFree commit: {planned:?}"
+            )));
+        };
         self.pool.take(DualPoolInput::MapFree {
             target,
             count: requested,
@@ -487,7 +397,7 @@ impl DualShell {
                 parked_indices,
                 ..
             }) => {
-                if dst_start != expected_dst || parked_indices.as_slice() != expected_parked {
+                if dst_start != *expected_dst || parked_indices.as_slice() != expected_parked {
                     return Err(Error::Invariant(format!(
                         "DualPool MapFree commit diverged from prepared plan: expected \
                          dst={expected_dst} parked={expected_parked:?}, got dst={dst_start} \
@@ -509,7 +419,7 @@ impl DualShell {
     /// Previews `DualPoolInput::CompleteRetire` on a cloned [`DualPool`] without advancing live
     /// `self.pool` (keeping `pending().is_some()` and pre-remap extents intact while physical VMM
     /// unmap/remap runs outside `Mutex<KvStorage>`).
-    pub(super) fn plan_complete_retire(&mut self) -> Result<DualRetireOp> {
+    pub(super) fn plan_complete_retire(&mut self) -> Result<DualPoolOutput> {
         if self.vmm_in_flight {
             return Err(Error::State(
                 "another dual-arena VMM operation is already in flight",
@@ -518,26 +428,7 @@ impl DualShell {
         let mut preview = self.pool.clone();
         preview.take(DualPoolInput::CompleteRetire);
         let op = match preview.next() {
-            Some(DualPoolOutput::MoveRange {
-                src_start,
-                dst_start,
-                count,
-                ..
-            }) => DualRetireOp::MoveRange {
-                src_start,
-                dst_start,
-                count,
-            },
-            Some(DualPoolOutput::ParkRange {
-                src_start,
-                count,
-                push_front,
-                ..
-            }) => DualRetireOp::ParkRange {
-                src_start,
-                count,
-                push_front,
-            },
+            Some(op @ (DualPoolOutput::MoveRange { .. } | DualPoolOutput::ParkRange { .. })) => op,
             Some(DualPoolOutput::Refused { rule }) => {
                 return Err(Error::Invalid(format!(
                     "DualPool refused CompleteRetire: {rule:?}"
@@ -648,8 +539,8 @@ impl Arena {
 
     /// Plans cold-start / post-grow working-buffer pre-mapping counts `(want_rw, want_ro)` from
     /// [`DualPool`]'s free pool without running any CUDA VMM call: maps `Mutable` up to
-    /// `warm_rw_segments(N).max(rw_demand_segments)` first, and only leading `Immutable`-owned
-    /// (`column = 0`) parked handles into `Immutable`.
+    /// `max(1, rw_demand_segments)` first, and only leading `Immutable`-owned (`column = 0`)
+    /// parked handles into `Immutable`.
     pub(crate) fn plan_premap_initial_buffers(&self) -> (u32, u32) {
         let Some(segments) = self.device.as_ref().and_then(|d| d.segments.as_ref()) else {
             return (0, 0);
@@ -662,7 +553,7 @@ impl Arena {
             return (0, 0);
         }
         let total = dual.pool.capacity() as u32;
-        let rw_target = warm_rw_segments(total).max(dual.rw_demand_segments);
+        let rw_target = u32::from(total > 0).max(dual.rw_demand_segments);
         let want_rw = rw_target
             .saturating_sub(dual.pool.rw_held() as u32)
             .min(free);
@@ -678,13 +569,13 @@ impl Arena {
     }
 
     /// Phase 1 (under brief `Mutex<KvStorage>`): plans mapping up to `count` parked physical
-    /// segments from [`DualPool`]'s free pool into `subregion` and returns a detached
-    /// [`DualMapFree`] packet for out-of-lock execution.
+    /// segments from [`DualPool`]'s free pool into `subregion` and returns `(storage, target,
+    /// requested, DualPoolOutput::MapFree)` for out-of-lock execution.
     pub(crate) fn prepare_map_free(
         &mut self,
         subregion: ArenaSubregion,
         count: u32,
-    ) -> Result<Option<DualMapFree>> {
+    ) -> Result<Option<crate::storage::pool::reclaim::DualRetirePlan>> {
         let Some(target) = DualShell::subregion_of(subregion) else {
             return Ok(None);
         };
@@ -699,21 +590,25 @@ impl Arena {
             .dual
             .as_mut()
             .ok_or(Error::State("dual pool missing"))?;
-        let Some(plan) = dual.plan_map_free(target, count)? else {
+        let Some((requested, output)) = dual.plan_map_free(target, count)? else {
             return Ok(None);
         };
-        Ok(Some(DualMapFree {
-            storage: Arc::clone(&device.storage),
+        Ok(Some((
+            Arc::clone(&device.storage),
             target,
-            requested: plan.requested,
-            dst_start: plan.dst_start,
-            parked_indices: plan.parked_indices,
-        }))
+            requested,
+            output,
+        )))
     }
 
-    /// Phase 2 (under brief `Mutex<KvStorage>`): commits a completed [`DualMapFree`] into
+    /// Phase 2 (under brief `Mutex<KvStorage>`): commits a completed `MapFree` transition into
     /// [`DualPool`] and refreshes arena extents.
-    pub(crate) fn commit_map_free(&mut self, work: DualMapFree) -> Result<u32> {
+    pub(crate) fn commit_map_free(
+        &mut self,
+        target: Subregion,
+        requested: usize,
+        planned: &DualPoolOutput,
+    ) -> Result<u32> {
         let mapped = {
             let device = self.device.as_mut().ok_or(Error::State(
                 "the arena holds no device: it has no free pool to commit",
@@ -728,20 +623,13 @@ impl Arena {
                 .dual
                 .as_mut()
                 .ok_or(Error::State("dual pool missing"))?;
-            dual.commit_map_free(
-                work.target,
-                work.requested,
-                work.dst_start,
-                &work.parked_indices,
-                all_ro,
-                own_epoch,
-            )?
+            dual.commit_map_free(target, requested, planned, all_ro, own_epoch)?
         };
         self.sync_extents();
         Ok(mapped)
     }
 
-    /// Clears `vmm_in_flight` if [`DualMapFree::run`] failed outside `Mutex<KvStorage>`, leaving
+    /// Clears `vmm_in_flight` if out-of-lock `MapFree` failed outside `Mutex<KvStorage>`, leaving
     /// [`DualPool`] unchanged at its pre-map state.
     pub(crate) fn cancel_map_free(&mut self) {
         if let Some(dual) = self
@@ -924,9 +812,45 @@ impl Arena {
         }
     }
 
-    /// Non-blocking drain check for an active [`DualPool`] retire: checks [`Extent`] leases and
-    /// feeds [`DualPoolInput::ObserveLeaseDrain`] / [`DualPoolInput::ObservePublishDrain`] into
-    /// [`DualPool`], returning whether phase 2 (`complete_dual_retire`) may run.
+    /// Returns `(extent, target_bytes, wait_ro, needs_publish_drain)` for an active [`DualPool`]
+    /// retire so callers can await GPU event completion and [`Extent`]'s condvar outside
+    /// `Mutex<KvStorage>` with zero polling or `thread::sleep`.
+    pub(crate) fn retire_drain_target(&self) -> Result<(Extent, u64, bool, bool)> {
+        let unit_bytes = self.unit_bytes;
+        let device = self.device.as_ref().ok_or(Error::State(
+            "the arena holds no device for dual retire drain",
+        ))?;
+        let segments = device
+            .segments
+            .as_ref()
+            .ok_or(Error::State("dual arena must be segmented"))?;
+        let dual = segments
+            .dual
+            .as_ref()
+            .ok_or(Error::State("dual pool missing"))?;
+        let retire = dual
+            .pool
+            .pending()
+            .ok_or(Error::State("no dual-arena retire is active"))?;
+        let bytes = u64::from(first_unit_of(
+            &segments.segments,
+            retire.new_extent_units as u32,
+        )) * unit_bytes;
+        let (target_bytes, wait_ro) = match retire_source(retire.kind) {
+            Subregion::Immutable => (bytes, true),
+            Subregion::Mutable => (dual.mut_va_start + bytes, false),
+        };
+        Ok((
+            self.extent.clone(),
+            target_bytes,
+            wait_ro,
+            needs_publish_drain(retire.kind),
+        ))
+    }
+
+    /// Observes drained [`Extent`] leases and publish work on an active [`DualPool`] retire,
+    /// feeding [`DualPoolInput::ObserveLeaseDrain`] / [`DualPoolInput::ObservePublishDrain`] into
+    /// [`DualPool`] and returning whether phase 2 (`prepare_complete_dual_retire`) may run.
     pub(crate) fn poll_retire_drained(&mut self, publish_drained: bool) -> Result<bool> {
         let unit_bytes = self.unit_bytes;
         let device = self.device.as_mut().ok_or(Error::State(
@@ -971,9 +895,11 @@ impl Arena {
     }
 
     /// Phase 2a (under brief `Mutex<KvStorage>`): previews `DualPoolInput::CompleteRetire` and
-    /// returns a detached [`DualRetireWork`] packet so batched VMM `move_segments_range` /
-    /// `park_range` executes outside `Mutex<KvStorage>`.
-    pub(crate) fn prepare_complete_dual_retire(&mut self) -> Result<DualRetireWork> {
+    /// returns `(storage, DualPoolOutput)` so batched VMM `move_segments_range` / `park_range`
+    /// executes outside `Mutex<KvStorage>`.
+    pub(crate) fn prepare_complete_dual_retire(
+        &mut self,
+    ) -> Result<(Arc<Storage>, DualPoolOutput)> {
         let device = self.device.as_mut().ok_or(Error::State(
             "the arena holds no device for dual retire completion",
         ))?;
@@ -986,13 +912,10 @@ impl Arena {
             .as_mut()
             .ok_or(Error::State("dual pool missing"))?;
         let op = dual.plan_complete_retire()?;
-        Ok(DualRetireWork {
-            storage: Arc::clone(&device.storage),
-            op,
-        })
+        Ok((Arc::clone(&device.storage), op))
     }
 
-    /// Phase 2b (under brief `Mutex<KvStorage>`): commits a completed [`DualRetireWork`] into
+    /// Phase 2b (under brief `Mutex<KvStorage>`): commits a completed dual retire VMM remap into
     /// [`DualPool`] and refreshes arena extents.
     pub(crate) fn commit_dual_retire(&mut self) -> Result<(u32, u32)> {
         let (ro_held, rw_held) = {
@@ -1018,8 +941,8 @@ impl Arena {
     /// Convenience single-threaded retire completion for direct GPU unit tests.
     #[cfg(test)]
     pub(crate) fn complete_dual_retire(&mut self) -> Result<(u32, u32)> {
-        let work = self.prepare_complete_dual_retire()?;
-        if let Err(error) = work.run() {
+        let (storage, op) = self.prepare_complete_dual_retire()?;
+        if let Err(error) = storage.apply_dual_pool_output(&op) {
             self.cancel_dual_retire();
             return Err(error);
         }

@@ -15,7 +15,7 @@
 //!    ([`Message::Versions`]). The successor refuses them when its windows do not hold every
 //!    version, and the predecessor goes on serving.
 //! 2. **Pre-copy.** While it serves, the predecessor sends every storage's descriptor in batches
-//!    of [`BATCH`] a main-loop turn ([`Message::Storages`]), and then has the buffer pools'
+//!    of [`service::frame::MAX_DESCRIPTORS`] a main-loop turn ([`Message::Storages`]), and then has the buffer pools'
 //!    thread snapshot each pool and send its input log in batches as it goes idle
 //!    ([`Message::Pool`], [`Message::Log`]). The successor's thread restores each snapshot and
 //!    replays each batch as it arrives (`crate::buffer_pool::log`). A storage number is never
@@ -55,37 +55,36 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ::storage::protocol::{Allocation, Child, Role, StorageRecord, VERSIONS};
-use ::storage::runtime;
+use ::storage::protocol::{
+    Allocation, Child, PeerSecret, Role, StorageRecord, TaskTotal, VERSIONS,
+};
+use ::storage::runtime::{self, RequestId};
 use hlse_core::device_storage::{DeviceStorage, Image as LedgerImage};
 use serde::{Deserialize, Serialize};
+use service::frame::MAX_DESCRIPTORS;
 use service::host::{SocketLock, SocketLockSnapshot};
 use service::{Checkpointable as _, Connection, ConnectionSnapshot, FdTable};
 
 use super::connections::Connections;
-use super::kv_storage::{KvSnapshot, KvStorage};
+use super::exposures::Exposures;
+use super::kv_storage::KvStorage;
 use super::ledger::{Backing, Names, Store};
 use super::moves::Moves;
-use super::sessions::{Places, PlacesMap, Restoring, Sessions, SessionsSnapshot};
+use super::sessions::{
+    Engine, HostRegion, Part, Places, PlacesMap, PoolBoundaries, Restoring, Sessions,
+};
 use super::shoot::ShootDowns;
 use super::trace::Trace;
-use super::transfers::{Transfers, TransfersSnapshot};
+use super::transfers::{HostCalibration, Transfers};
 use super::{Client, Server, StorageId};
 use crate::ClientId;
-use crate::buffer_pool::FORMATS;
-use crate::child::{Backoff, Program};
-
-/// How many storages' descriptors one pre-copy batch duplicates and sends: a main-loop turn
-/// spends at most one batch's duplications on the handover.
-const BATCH: usize = 1024;
+use crate::Secrets;
+use crate::buffer_pool::{ClientId as PoolSession, FORMATS, QueueId};
+use crate::child::{Backoff, ProcessSnapshot, Program};
 
 /// How long a handover may take from its request to its boundary; past it the predecessor
 /// refuses the handover and serves on.
 pub(crate) const CONVERGENCE: Duration = Duration::from_secs(60);
-
-/// How long the main loop waits at most while a handover converges, so it places the boundary
-/// within this of the pools' thread going quiet.
-const STEP: Duration = Duration::from_millis(1);
 
 /// The version of the ledger, interned names, placed device-region runs, and Transfer Server
 /// allocations a pre-copied [`Message::Ledger`] snapshot captured.
@@ -180,9 +179,37 @@ pub(in crate::server) struct State {
     peers: Vec<(ClientId, i32, usize)>,
     /// The number the next part of a host region takes.
     next_part: StorageId,
-    sessions: SessionsSnapshot,
-    connector: KvSnapshot,
-    transfers: TransfersSnapshot,
+    /// Polling thread boundaries and queue-pair [`FdTable`] descriptor slots.
+    session_pools: PoolBoundaries,
+    session_open: BTreeMap<Engine, (ClientId, PoolSession)>,
+    session_hosts: BTreeMap<(String, String), HostRegion>,
+    session_part_bytes: BTreeMap<(String, String), u64>,
+    session_parts: BTreeMap<(String, String, u32), Part>,
+    session_remote: BTreeMap<Engine, BTreeSet<(u32, String)>>,
+    session_next: u64,
+    session_rolled: BTreeSet<(String, u64)>,
+    session_versions: BTreeMap<PoolSession, u32>,
+    session_quarantined: Vec<(String, QueueId, u64)>,
+    session_secrets: Vec<(String, PeerSecret)>,
+    session_host_names: BTreeMap<Engine, Vec<String>>,
+    session_unnamed: Vec<(String, String)>,
+    session_retiring: BTreeSet<(String, String)>,
+    /// Mooncake connector child process and quiescent registration state.
+    connector_process: ProcessSnapshot,
+    connector_client: Option<ClientId>,
+    connector_next: u64,
+    connector_offered: BTreeSet<u64>,
+    connector_releasing: BTreeSet<u64>,
+    /// Transfer Server child process, hardware calibration, RDMA exposures, and byte totals.
+    transfers_process: ProcessSnapshot,
+    transfers_client: Option<ClientId>,
+    transfers_next_task: u64,
+    transfers_sessions: BTreeMap<u64, ClientId>,
+    transfers_next_session: u64,
+    transfers_mapped: BTreeSet<StorageId>,
+    transfers_calibration: HostCalibration,
+    transfers_exposures: Exposures,
+    transfers_totals: Vec<(String, Vec<TaskTotal>)>,
 }
 
 /// A client's connection as the boundary passes it, embedding its [`ConnectionSnapshot`].
@@ -419,9 +446,9 @@ enum Phase {
     /// A pre-copied [`Message::Ledger`] snapshot was sent; waiting for [`Reply::LedgerReady`]
     /// while the server and its buffer pools keep serving.
     SyncingLedger(LedgerVersion),
-    /// The pools' snapshots were sent; `prepared` names the ledger version the successor already
-    /// restored and tallied, if any.
-    Converging { prepared: Option<LedgerVersion> },
+    /// The pools' snapshots were sent; carries the ledger version the successor already restored
+    /// and tallied, if any.
+    Converging(Option<LedgerVersion>),
 }
 
 /// A ledger snapshot already validated, restored, and tallied in the successor before the
@@ -531,18 +558,21 @@ impl Switching {
     /// pre-copy round is guaranteed to converge without livelock while the buffer pools serve on.
     pub(super) fn pause_client_intake(&self) -> bool {
         self.ledger_rounds >= 2
-            && matches!(
-                self.phase,
-                Phase::SyncingLedger(_) | Phase::Converging { .. }
-            )
+            && matches!(self.phase, Phase::SyncingLedger(_) | Phase::Converging(_))
     }
 
-    /// How long the main loop may wait while the switchover converges: not at all while storages
-    /// are left to send.
-    pub(super) fn wait(&self) -> Duration {
+    /// How long the main loop may wait while the switchover converges:
+    /// - `Some(Duration::ZERO)` while storage descriptor batches remain to send;
+    /// - `None` while awaiting the successor's initial `Reply::Accepted` on `link_fd()`;
+    /// - `Some(remaining_until_convergence)` otherwise so every real event (including the
+    ///   buffer-pool thread's one-shot quiet wake) wakes `poll(2)` directly with zero spin.
+    pub(super) fn wait(&self) -> Option<Duration> {
         match self.phase {
-            Phase::Copying(_) => Duration::ZERO,
-            Phase::Proposed | Phase::SyncingLedger(_) | Phase::Converging { .. } => STEP,
+            Phase::Copying(_) => Some(Duration::ZERO),
+            Phase::Proposed => None,
+            Phase::SyncingLedger(_) | Phase::Converging(_) => {
+                Some(CONVERGENCE.saturating_sub(self.began.elapsed()))
+            }
         }
     }
 }
@@ -738,15 +768,13 @@ impl Server {
                         "the successor prepared ledger {ready:?} instead of {expected:?}"
                     ));
                 }
-                switching.phase = Phase::Converging {
-                    prepared: Some(ready),
-                };
+                switching.phase = Phase::Converging(Some(ready));
                 self.try_converge(switching, lock)
             }
             (_, Some(reply)) => Err(format!("the successor answered {reply:?} out of turn")),
             (Phase::Copying(pending), None) => {
                 let batch: Vec<StorageId> = pending
-                    .drain(pending.len().saturating_sub(BATCH)..)
+                    .drain(pending.len().saturating_sub(MAX_DESCRIPTORS)..)
                     .filter(|storage| self.store.storages.contains_key(storage))
                     .collect();
                 let mut descriptors = Vec::with_capacity(batch.len());
@@ -767,7 +795,7 @@ impl Server {
                     self.sessions
                         .precopy(switching.outbox.clone())
                         .map_err(|error| failed("snapshotting the buffer pools", error))?;
-                    switching.phase = Phase::Converging { prepared: None };
+                    switching.phase = Phase::Converging(None);
                 }
                 Ok(None)
             }
@@ -780,7 +808,7 @@ impl Server {
                 }
                 Ok(None)
             }
-            (Phase::Converging { .. }, None) => self.try_converge(switching, lock),
+            (Phase::Converging(_), None) => self.try_converge(switching, lock),
             (Phase::Proposed, None) => Ok(None),
         }
     }
@@ -814,7 +842,7 @@ impl Server {
             return Ok(None);
         }
         let prepared = match switching.phase {
-            Phase::Converging { prepared } => prepared,
+            Phase::Converging(prepared) => prepared,
             _ => return Ok(None),
         };
         let current = self.ledger_state_version();
@@ -828,7 +856,7 @@ impl Server {
                 .filter(|id| !switching.sent.contains(id))
                 .copied()
                 .collect();
-            for chunk in unsent.chunks(BATCH) {
+            for chunk in unsent.chunks(MAX_DESCRIPTORS) {
                 let mut descriptors = Vec::with_capacity(chunk.len());
                 for id in chunk {
                     descriptors.push(
@@ -870,7 +898,7 @@ impl Server {
             return Ok(None);
         }
         let mut fds = FdTable::new();
-        let Some(sessions) = self
+        let Some(session_pools) = self
             .sessions
             .boundary(&mut fds)
             .map_err(|error| failed("placing the buffer pools' boundary", error))?
@@ -879,7 +907,7 @@ impl Server {
         };
         let stopped = Instant::now();
         let (taken, boundary_bytes) =
-            match self.send_boundary(switching, lock, sessions, fds, current) {
+            match self.send_boundary(switching, lock, session_pools, fds, current) {
                 Ok(sent) => sent,
                 Err(error) => {
                     // The pools' thread stopped for a boundary that did not leave.
@@ -923,7 +951,7 @@ impl Server {
         &mut self,
         switching: &Switching,
         lock: &SocketLock,
-        sessions: SessionsSnapshot,
+        session_pools: PoolBoundaries,
         mut fds: FdTable,
         ledger_version: LedgerVersion,
     ) -> io::Result<(Taken, usize)> {
@@ -970,8 +998,14 @@ impl Server {
                 .iter()
                 .map(|(id, (pid, pidfd))| (*id, *pid, pidfds.index(pidfd)))
                 .collect();
-            let connector = self.kv_storage.checkpoint_ref(|pidfd| pidfds.index(pidfd));
-            let transfers = self.transfers.checkpoint_ref(|pidfd| pidfds.index(pidfd));
+            let connector_process = self
+                .kv_storage
+                .process
+                .checkpoint_ref(|pidfd| pidfds.index(pidfd));
+            let transfers_process = self
+                .transfers
+                .process
+                .checkpoint_ref(|pidfd| pidfds.index(pidfd));
             // A listener for other hosts the next settings state otherwise is bound by the
             // successor; this one closes with this server.
             let tcp = self
@@ -1010,9 +1044,39 @@ impl Server {
                 ledger_version,
                 peers,
                 next_part: self.store.next_part,
-                sessions,
-                connector,
-                transfers,
+                session_pools,
+                session_open: self.sessions.open.clone(),
+                session_hosts: self.sessions.hosts.clone(),
+                session_part_bytes: self.sessions.part_bytes.clone(),
+                session_parts: self.sessions.parts.clone(),
+                session_remote: self.sessions.remote.clone(),
+                session_next: self.sessions.next,
+                session_rolled: self.sessions.rolled.clone(),
+                session_versions: self.sessions.versions.clone(),
+                session_quarantined: self
+                    .sessions
+                    .quarantined
+                    .keys()
+                    .map(|(deployment, (queue, request))| (deployment.clone(), *queue, request.0))
+                    .collect(),
+                session_secrets: self.sessions.secrets.all(),
+                session_host_names: self.sessions.host_names.clone(),
+                session_unnamed: self.sessions.unnamed.clone(),
+                session_retiring: self.sessions.retiring.clone(),
+                connector_process,
+                connector_client: self.kv_storage.client,
+                connector_next: self.kv_storage.next,
+                connector_offered: self.kv_storage.offered.clone(),
+                connector_releasing: self.kv_storage.releasing.clone(),
+                transfers_process,
+                transfers_client: self.transfers.client,
+                transfers_next_task: self.transfers.next_task,
+                transfers_sessions: self.transfers.sessions.clone(),
+                transfers_next_session: self.transfers.next_session,
+                transfers_mapped: self.transfers.mapped.clone(),
+                transfers_calibration: self.transfers.calibration.clone(),
+                transfers_exposures: self.transfers.exposures.clone_quiescent(),
+                transfers_totals: self.transfers.all_totals(),
             };
             Ok((state, wire_fds))
         })();
@@ -1368,19 +1432,64 @@ impl Server {
             ..
         } = prepared;
         let backoff = Backoff::of(&state.settings.server);
-        let kv_storage = KvStorage::restore(state.connector, backoff, pidfd)?;
-        let transfers = Transfers::restore(state.transfers, given, backoff, pidfd)?;
+        let kv_storage = KvStorage::restore(
+            state.connector_process,
+            (
+                state.connector_client,
+                state.connector_next,
+                state.connector_offered,
+                state.connector_releasing,
+            ),
+            backoff,
+            pidfd,
+        )?;
+        let transfers = Transfers::restore(
+            state.transfers_process,
+            (
+                state.transfers_client,
+                state.transfers_next_task,
+                state.transfers_sessions,
+                state.transfers_next_session,
+                state.transfers_mapped,
+            ),
+            (
+                state.transfers_calibration,
+                state.transfers_exposures,
+                state.transfers_totals,
+            ),
+            given,
+            backoff,
+            pidfd,
+        )?;
         let shootdowns = ShootDowns::new(state.settings.server.shoot_down())?;
         let directory = crate::directory::Directory::new(node.clone(), &state.settings)?;
         // The pools are served from here on: nothing above may refuse the boundary after the
         // successor's first ring operation.
-        let sessions = Sessions::restore(
-            state.sessions,
+        let mut sessions = Sessions::take_over_thread(
+            state.session_pools,
             &mut fds,
             places,
             restoring,
             &state.settings.server,
         )?;
+        sessions.open = state.session_open;
+        sessions.hosts = state.session_hosts;
+        sessions.part_bytes = state.session_part_bytes;
+        sessions.parts = state.session_parts;
+        sessions.refresh_next_pool();
+        sessions.remote = state.session_remote;
+        sessions.next = state.session_next;
+        sessions.rolled = state.session_rolled;
+        sessions.versions = state.session_versions;
+        sessions.quarantined = state
+            .session_quarantined
+            .into_iter()
+            .map(|(deployment, queue, request)| ((deployment, (queue, RequestId(request))), None))
+            .collect();
+        sessions.secrets = Secrets::of(state.session_secrets);
+        sessions.host_names = state.session_host_names;
+        sessions.unnamed = state.session_unnamed;
+        sessions.retiring = state.session_retiring;
         let mut server = Self {
             connections: Connections::from_parts(listener, tcp, clients, state.next_client, peers),
             store: Store::from_parts(storages, state.next_part, ledger, names, tally, totals),

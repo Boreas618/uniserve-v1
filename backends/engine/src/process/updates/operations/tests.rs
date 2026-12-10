@@ -340,10 +340,7 @@ fn peer_modules_stage_load_cancel_and_close_cleanly() {
 }
 
 #[test]
-fn switch_reclaim_withdraws_tail_segments_and_attaches_detaches_host_region() {
-    use std::time::Duration;
-    use storage::runtime::{HostAttachment, Medium, Region};
-
+fn switch_reclaim_withdraws_tail_segments_and_lifts_reclaim_cleanly() {
     let node = Node::start();
     let gpu = [0x42_u8; 16];
     let config = testkit::serving::launch().engine_config;
@@ -367,51 +364,10 @@ fn switch_reclaim_withdraws_tail_segments_and_attaches_detaches_host_region() {
     .unwrap();
     assert_eq!(node.segments_seen(2).len(), 2);
 
-    // Exercise Interface v19 temporary host region AttachHost -> scheduler AttachHost ->
-    // DemoteUnheld -> LiftBound -> DetachHost -> StorageServer DetachHost end-to-end.
-    let host_name = "host kv 0 switchtest".to_owned();
-    let attachment = HostAttachment {
-        region: Region {
-            name: host_name.clone(),
-            tier: Medium::Host,
-            space: host_name.clone(),
-            unit_bytes: UNIT_BYTES,
-            part_bytes: UNIT_BYTES,
-            reserved: 0,
-            units: 16,
-            limit: 16,
-            segments: Vec::new(),
-            memory: String::new(),
-        },
-        bindings: vec![(0, 1)],
-        parts: vec![(GROUP, vec![(0, vec![("localhost".to_owned(), 0)])])],
-    };
-    let (region_num, units) = node.head.attach_host(attachment).unwrap();
-    assert_eq!(units, 16);
-    assert!(region_num > 0);
-
-    super::ask(&node.schedulers, |reply| {
-        Message::AttachHost(vec![0], Some(50 << 30), reply)
-    })
-    .unwrap();
-    let demoted = super::ask(&node.schedulers, |reply| {
-        Message::DemoteUnheld(node.kv(), Vec::new(), reply)
-    })
-    .unwrap();
-    assert_eq!(demoted, vec![crate::scheduler::DemotedUnheld::default()]);
-
-    // Lifting bounds and detaching restores steady-state cleanly.
+    // Lifting bounds and lifting reclaim leaves `switch_host` with zero active GPUs cleanly.
     for inbox in &node.schedulers {
         inbox.send(Message::LiftBound(None)).unwrap();
     }
-    super::ask(&node.schedulers, |reply| {
-        Message::DetachHost(vec![0], reply)
-    })
-    .unwrap();
-    let retired = node.head.detach_host(host_name).unwrap();
-    assert!(retired);
-
-    // Lifting reclaim leaves `switch_host` with zero active GPUs and completes cleanly.
     let lift_gen = lock(&switch_host).clear_pending(gpu);
     super::reclaim::lift_reclaim(
         &node.schedulers,
@@ -430,7 +386,6 @@ fn switch_reclaim_withdraws_tail_segments_and_attaches_detaches_host_region() {
         let _ = tx.send(sig);
     })
     .unwrap();
-    std::thread::sleep(Duration::from_millis(20));
     drop(watch);
 }
 
@@ -614,15 +569,13 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
 
     let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
     let started = Instant::now();
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(200),
         Duration::from_secs(30),
     )
     .unwrap();
@@ -697,15 +650,13 @@ fn two_pass_reclaim_harvests_empty_sibling_without_waiting_and_shares_wait_budge
     });
 
     let started2 = Instant::now();
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx2),
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(50),
         Duration::from_millis(300),
     )
     .unwrap();
@@ -829,15 +780,13 @@ fn pass1_harvests_retained_unpinned_tail_above_running_reach_before_squeezing_rw
 
     let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
     let started = Instant::now();
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(200),
         Duration::from_secs(30),
     )
     .unwrap();
@@ -1108,44 +1057,6 @@ fn peer_host_reclaim_watch_relays_signals_and_routes_reclaimed_to_peer_storage_s
         ep2_result.is_err(),
         "ep2 reservation must unblock promptly with Quota refusal once peer reports exhausted"
     );
-
-    // Multi-host switch-time `AttachHost` / `DetachHost`: attaching a temporary host region via
-    // `WeightBinding::attach_temporary_host_parts` must succeed on the peer's `open_hosts`
-    // session (preserving class bindings), allow a peer worker to open its `HostPart`, and detach
-    // cleanly without error.
-    let region_name = "host kv 0 peer-attach-test".to_owned();
-    let attachment = storage::runtime::HostAttachment {
-        region: storage::runtime::Region {
-            name: region_name.clone(),
-            tier: storage::runtime::Medium::Host,
-            space: region_name.clone(),
-            unit_bytes: 8192,
-            part_bytes: 4096,
-            reserved: 0,
-            units: 4,
-            limit: 16,
-            memory: String::new(),
-            segments: Vec::new(),
-        },
-        bindings: vec![(0, 1)],
-        parts: vec![(GROUP, vec![(0, vec![(region_name.clone(), 0)])])],
-    };
-    let (head_region_num, head_units) = head_client
-        .attach_host(attachment.clone())
-        .expect("head attach_host succeeds");
-    assert_eq!(head_units, 4);
-    let entries = vec![(0_u8, region_name.clone(), 4096_u64, head_region_num)];
-    binding
-        .attach_temporary_host_parts(&[attachment], &entries)
-        .expect("peer AttachHost over open_hosts session must succeed");
-    let (part_units, _fd) = ep1_worker
-        .host_part(region_name.clone(), 0, 4096, None)
-        .expect("peer worker can open HostPart of attached temporary host region");
-    assert_eq!(part_units, 16);
-    binding
-        .detach_temporary_host_parts(std::slice::from_ref(&region_name))
-        .expect("peer DetachHost must succeed");
-    let _ = head_client.detach_host(region_name);
 
     drop(peer_watch);
     remote.close();
@@ -1504,15 +1415,13 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
     // Reclaim #1 (1 segment = 16 units): must return `kv_rw`'s 2 borrowed RO handles via
     // `Bound(kv_rw)` + `ParkDualSegments(kv_rw, 2)`, then release 1 parked handle (segment 3) with
     // `bounded_mapped = 2` and ZERO `Bound(kv_ro)` / ZERO mapped unmap!
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(500),
         Duration::from_secs(5),
     )
     .unwrap();
@@ -1548,15 +1457,13 @@ fn reclaim_returns_peer_borrowed_handles_before_detaching_kv_ro_and_passes_bound
     // Reclaim #2 (2 segments = 32 units): harvests the 1 remaining parked handle first (zero
     // eviction), then bounds `kv_ro` down to 1 mapped segment (`15` unreserved units) and detaches
     // `ro_slots[1..2]` with `bounded_mapped = 1`!
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(500),
         Duration::from_secs(5),
     )
     .unwrap();
@@ -1816,15 +1723,13 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
 
     // 1. Invoking reclaim on this `gpu_owned`-only engine for `gpu_foreign` must be a clean no-op:
     //    `target_foreign` stays queued and no `ReclaimGpuInfo`/`ReportReclaimed` is issued.
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         &[],
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu_foreign,
         200,
-        Duration::from_millis(100),
         Duration::from_secs(1),
     )
     .unwrap();
@@ -1858,15 +1763,13 @@ fn reclaim_ignores_foreign_gpu_without_reporting_exhausted_while_reporting_owned
         )
     });
     std::thread::sleep(Duration::from_millis(50));
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         &[],
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu_owned,
         200,
-        Duration::from_millis(100),
         Duration::from_secs(1),
     )
     .unwrap();
@@ -2154,15 +2057,13 @@ fn reclaim_defers_without_bounding_writable_peer_when_running_reach_covers_borro
 
     let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
     let started = Instant::now();
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(200),
         Duration::from_secs(10),
     )
     .unwrap();
@@ -2607,15 +2508,13 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
     });
 
     let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu,
         u64::from(2 * SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(500),
         Duration::from_secs(5),
     )
     .unwrap();
@@ -2689,49 +2588,6 @@ fn reclaim_clears_buried_peer_borrowed_handles_in_one_pass_and_restores_writable
             } if *region == rw_num
         )),
         "expected immediate MapFreeSegments(kv_rw, 2) to restore RW headroom, got {ops:?}"
-    );
-}
-
-#[test]
-fn switch_reclaim_pass1_target_coalesces_retained_unpinned_tail_only() {
-    let quantum: u64 = 2 << 30;
-    let gib: u64 = 1 << 30;
-    let mib: u64 = 1 << 20;
-
-    // Large retained kv_ro with abundant unpinned tail expands small demand to 2 GiB quantum.
-    assert_eq!(
-        super::reclaim::switch_reclaim_pass1_target(16 * mib, true, 12 * gib, 40 * gib, quantum),
-        2 * gib
-    );
-
-    // Strictly capped by unpinned_tail_bytes so Pass 1 never crosses into running_reach.
-    assert_eq!(
-        super::reclaim::switch_reclaim_pass1_target(16 * mib, true, 512 * mib, 40 * gib, quantum),
-        512 * mib
-    );
-
-    // When unpinned tail is smaller than required demand, preserves exact required demand.
-    assert_eq!(
-        super::reclaim::switch_reclaim_pass1_target(900 * mib, true, 512 * mib, 40 * gib, quantum),
-        900 * mib
-    );
-
-    // Non-retained kv_rw never expands beyond exact required demand.
-    assert_eq!(
-        super::reclaim::switch_reclaim_pass1_target(16 * mib, false, 12 * gib, 40 * gib, quantum),
-        16 * mib
-    );
-
-    // Small pools (< 4 * quantum releasable) never expand beyond exact required demand.
-    assert_eq!(
-        super::reclaim::switch_reclaim_pass1_target(16 * mib, true, 4 * gib, 6 * gib, quantum),
-        16 * mib
-    );
-
-    // Large demand exceeding quantum passes through unchanged.
-    assert_eq!(
-        super::reclaim::switch_reclaim_pass1_target(5 * gib, true, 12 * gib, 40 * gib, quantum),
-        5 * gib
     );
 }
 
@@ -3106,15 +2962,13 @@ fn switch_reclaim_rehomes_live_borrowed_handles_under_single_session_without_sta
     });
 
     let switch_host = Mutex::new(super::reclaim::SwitchHostState::default());
-    super::reclaim::reclaim_gpu_with_budgets(
+    super::reclaim::reclaim_gpu_with_deadline(
         std::slice::from_ref(&tx),
         &head,
         &binding,
         &switch_host,
-        &config,
         gpu,
         u64::from(SEGMENT_UNITS) * UNIT_BYTES,
-        Duration::from_millis(500),
         Duration::from_secs(5),
     )
     .unwrap();

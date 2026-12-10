@@ -1,14 +1,13 @@
-//! Dual-arena peer-borrowed segment return, parked-tail reclamation, chunked tail release,
-//! and unheld tail host-tier offloading.
+//! Dual-arena peer-borrowed segment return, parked-tail reclamation, tail release, and unheld
+//! tail demotion into configured permanent host tiers.
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Result;
 use crossbeam_channel::Sender;
 use service::lock;
 
-use super::host::ensure_switch_host_attached;
 use super::{ReclaimCandidate, ReleaseContext, gpu_reclaim_info, tail_plan};
 use crate::process::topology::binding::WeightBinding;
 use crate::process::updates::epoch::{self, ask, stopped};
@@ -69,7 +68,6 @@ pub(super) fn return_peer_borrowed_segments(
     ctx: &ReleaseContext<'_>,
     candidate: &mut ReclaimCandidate,
     deadline: Instant,
-    fast_wait: Duration,
 ) -> Result<PeerReturn> {
     if ctx.is_cancelled() {
         return Ok(PeerReturn::Cancelled);
@@ -187,19 +185,12 @@ pub(super) fn return_peer_borrowed_segments(
     }
 
     let wait_started = Instant::now();
-    // Never hold a long Pass 2 bound on writable `kv_rw`: cap to `fast_wait` so even a
-    // microsecond race between `InspectTail` and `Bound` settles quickly without starving decode.
-    let peer_deadline = if peer_retained {
-        deadline
-    } else {
-        deadline.min(wait_started + fast_wait)
-    };
     let outcome = ctx.ask_bound(
         peer_inbox,
         peer_scheduler,
         info.peer_region,
         target_peer_units,
-        peer_deadline,
+        deadline,
     )?;
     if ctx.is_cancelled() {
         return Ok(PeerReturn::Cancelled);
@@ -418,7 +409,7 @@ pub(super) fn release_region_tail(
     let mut released_bytes = 0u64;
     if from < candidate.table.len() {
         let from_u32 = u32::try_from(from).unwrap_or(u32::MAX);
-        let (start_owned, keep_owned) = if dual_peer.is_some()
+        let keep_owned = if dual_peer.is_some()
             && let Some(info) = ctx
                 .binding
                 .dual_reclaim_info(&candidate.groups, candidate.number)?
@@ -427,22 +418,16 @@ pub(super) fn release_region_tail(
             if safe >= info.owned {
                 return Ok(0);
             }
-            (info.owned, safe)
+            safe
         } else {
-            (
-                u32::try_from(candidate.table.len()).unwrap_or(u32::MAX),
-                from_u32,
-            )
+            from_u32
         };
-        let steps = reclaim_release_steps(start_owned, keep_owned, MAX_RECLAIM_RELEASE_CHUNK);
-        for chunk_keep in steps.iter().copied() {
-            ctx.binding.release_segments_bounded(
-                &candidate.groups,
-                candidate.number,
-                chunk_keep,
-                bounded_mapped,
-            )?;
-        }
+        ctx.binding.release_segments_bounded(
+            &candidate.groups,
+            candidate.number,
+            keep_owned,
+            bounded_mapped,
+        )?;
         ctx.binding.place_peers(ctx.head, Some(&candidate.groups))?;
         if let Some(peer_region) = dual_peer {
             sync_dual_pool_capacity(ctx.binding, inbox, candidate, peer_region)?;
@@ -490,28 +475,6 @@ pub(super) fn release_region_tail(
     Ok(released_bytes)
 }
 
-/// Maximum segments detached and released in a single `release_segments_bounded` batch during
-/// live switch reclaim (32 segments = ~512 MiB on 16 MiB segments). Keeping each batch small
-/// bounds both Engine VMM unmap runs and TransferServer fabric-handle release bursts so live
-/// decode stays flat even during 35 GiB cross-layout tail reclaim.
-pub(super) const MAX_RECLAIM_RELEASE_CHUNK: u32 = 32;
-
-/// Produces descending `keep_owned` targets stepping from `start_owned` down to `keep_owned` in
-/// chunks of at most `max_chunk` segments (always ending at `keep_owned`).
-pub(super) fn reclaim_release_steps(start_owned: u32, keep_owned: u32, max_chunk: u32) -> Vec<u32> {
-    if keep_owned >= start_owned {
-        return Vec::new();
-    }
-    let step = max_chunk.max(1);
-    let mut cursor = start_owned;
-    let mut out = Vec::new();
-    while cursor > keep_owned {
-        cursor = cursor.saturating_sub(step).max(keep_owned);
-        out.push(cursor);
-    }
-    out
-}
-
 /// Computes a partial tail-release start segment and its scheduler-verified `bounded_mapped`
 /// segment count strictly above `reach.max(kept)` when a non-preempting bound returns
 /// `Bounded::Held`, shrinking the BufferPool region first so empty segments in `[reach..units)`
@@ -556,8 +519,10 @@ pub(super) fn partial_release_from(
     }
 }
 
-/// Offloads unheld cached tail blocks past `kept` to the temporary switch host tier when present.
-/// Returns `Ok(false)` without attaching host storage or copying when the reclaim has been lifted.
+/// Demotes unheld cached tail blocks past `kept` (offloading into the pre-registered permanent
+/// host tier when `host_tier = true`, or reclaiming superseded checkpoints in place; never creates
+/// or attaches temporary host regions when `host_tier = false`). Returns `Ok(false)` when the
+/// reclaim has been lifted.
 pub(super) fn offload_tail_unheld(
     ctx: &ReleaseContext<'_>,
     inbox: &Sender<Message>,
@@ -569,31 +534,14 @@ pub(super) fn offload_tail_unheld(
     if ctx.is_cancelled() {
         return Ok(false);
     }
-    let has_unhosted_tail = tail.tail_by_class.iter().any(|&blocks| blocks > 0);
     let has_hosted_blocks = tail.hosted_by_class.iter().any(|&blocks| blocks > 0);
     if tail.reach <= kept
         || (tail.past_unowned == 0 && unheld_keys.is_empty())
-        || (!has_unhosted_tail && !has_hosted_blocks && unheld_keys.is_empty())
+        || (!has_hosted_blocks && unheld_keys.is_empty())
     {
         return Ok(true);
     }
-    let has_attached_host = lock(ctx.switch_host).has_attached();
-    if has_unhosted_tail || has_attached_host {
-        ensure_switch_host_attached(
-            ctx,
-            &tail.tail_by_class,
-            &tail.hosted_by_class,
-            &tail.resident_by_class,
-        )?;
-        if ctx.is_cancelled() {
-            return Ok(false);
-        }
-    }
 
-    // Submit the full unheld key list in one `Message::DemoteUnheld`: the scheduler reclaims
-    // superseded decode checkpoints and tails directly in place and waves remaining host
-    // `Request::Store` copies strictly within `copy_budget` on the low-priority CUDA copy stream
-    // without blind wall-clock sleeps.
     let offload_started = Instant::now();
     let demoted = ask(std::slice::from_ref(inbox), |reply| {
         Message::DemoteUnheld(region, unheld_keys.to_vec(), reply)
@@ -603,7 +551,7 @@ pub(super) fn offload_tail_unheld(
     .unwrap_or_default();
     let total_blocks = demoted.blocks;
     let total_bytes = demoted.bytes;
-    if total_blocks > 0 || has_unhosted_tail {
+    if total_blocks > 0 {
         let offload_ms = offload_started.elapsed().as_secs_f64() * 1e3;
         let lower_bound_ms = ctx
             .host_link_bps
@@ -619,7 +567,7 @@ pub(super) fn offload_tail_unheld(
             bytes = total_bytes,
             offload_ms,
             lower_bound_ms,
-            "offloaded unheld cached KV blocks to host tier for switch reclaim"
+            "demoted unheld cached KV blocks for switch reclaim"
         );
     }
     Ok(!ctx.is_cancelled())

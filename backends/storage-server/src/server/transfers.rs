@@ -171,40 +171,10 @@ pub(super) struct PendingLocalCopy {
     pub(super) spans: Vec<Span>,
 }
 
-/// The Transfer Server's state as a switchover checkpoint passes it to the successor, nothing of
-/// it in flight ([`Transfers::checkpoint_ref`]).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct TransfersSnapshot {
-    process: crate::child::ProcessSnapshot,
-    client: Option<ClientId>,
-    next_task: u64,
-    sessions: Vec<(u64, ClientId)>,
-    next_session: u64,
-    links: Vec<LinkBandwidth>,
-    ends: Vec<EndBandwidth>,
-    reads: Vec<::storage::protocol::ReadBandwidth>,
-    #[serde(default)]
-    mapped: Vec<StorageId>,
-    #[serde(default)]
-    platform: Option<::storage::protocol::Platform>,
-    #[serde(default)]
-    pools: Vec<::storage::protocol::PoolBandwidth>,
-    #[serde(default)]
-    rows: Vec<::storage::protocol::RowBandwidth>,
-    task_ns: Option<u64>,
-    timed: bool,
-    contexts: Vec<ContextBytes>,
-    #[serde(default)]
-    granularities: Vec<([u8; 16], u64)>,
-    measured: bool,
-    exposures: exposures::ExposuresSnapshot,
-    totals: Vec<(String, Vec<TaskTotal>)>,
-}
-
 /// Read-mostly host hardware calibration reported by the Transfer Server (`Request::Measured`),
 /// timed task overhead, and persistent CUDA context / VMM granularity tables.
-#[derive(Default)]
-struct HostCalibration {
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct HostCalibration {
     /// Measured bandwidth of every host-local link and timed links from other hosts.
     links: Vec<LinkBandwidth>,
     /// Aggregate bandwidth each host end sustains over all of its links at once.
@@ -395,9 +365,9 @@ pub(super) struct Transfers {
     /// The connected Transfer Server's client.
     pub(super) client: Option<ClientId>,
     pub(super) tasks: BTreeMap<u64, Task>,
-    next_task: u64,
-    sessions: BTreeMap<u64, ClientId>,
-    next_session: u64,
+    pub(super) next_task: u64,
+    pub(super) sessions: BTreeMap<u64, ClientId>,
+    pub(super) next_session: u64,
     /// The allocations the connected Transfer Server was given.
     given: BTreeSet<Allocation>,
     /// Incremented whenever `given` changes, so a switchover's ledger pre-copy detects stale
@@ -406,9 +376,9 @@ pub(super) struct Transfers {
     /// The storages the connected Transfer Server was given an allocation of, until the server
     /// frees them: after the server took the allocation back, the Transfer Server may still
     /// hold it for a task or its mappings for the reclaimer ([`Server::mapped_freed`]).
-    mapped: BTreeSet<StorageId>,
+    pub(super) mapped: BTreeSet<StorageId>,
     /// Measured host link/end/pool/row calibration, CUDA context sizes, and VMM granularities.
-    calibration: HostCalibration,
+    pub(super) calibration: HostCalibration,
     /// Buffer pool transfers that arrived while the Transfer Server was still starting up after
     /// server launch or exec, dispatched once it connects or fails to start.
     pub(super) pending_pool_transfers: Vec<PendingPoolTransfer>,
@@ -422,7 +392,7 @@ pub(super) struct Transfers {
     /// Transfer Server was still starting up.
     pub(super) fallback_local_copies: Vec<((String, u64), u64, Vec<Span>)>,
     /// Peers' RDMA exposures, landings, staging, and borrow revocations.
-    exposures: Exposures,
+    pub(super) exposures: Exposures,
     /// The tasks whose copies with another host the Transfer Server did not see end
     /// ([`TaskStatus::Lost`]), with its process and the bytes they touch: those copies may
     /// still reach the bytes until that process exits.
@@ -580,93 +550,53 @@ impl Transfers {
         self.given.iter().cloned().collect()
     }
 
-    /// Captures a non-destructive [`TransfersSnapshot`] for a switchover boundary once nothing of
-    /// the Transfer Server is in flight ([`Self::quiescent`]). The allocations it was given travel
-    /// ahead of the boundary in the pre-copied ledger snapshot. The process goes on with its
-    /// connection, its reservations and its registrations.
-    pub(super) fn checkpoint_ref(
-        &self,
-        pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize,
-    ) -> TransfersSnapshot {
-        TransfersSnapshot {
-            process: self.process.checkpoint_ref(pidfd),
-            client: self.client,
-            next_task: self.next_task,
-            sessions: self
-                .sessions
-                .iter()
-                .map(|(number, client)| (*number, *client))
-                .collect(),
-            next_session: self.next_session,
-            links: self.calibration.links.clone(),
-            ends: self.calibration.ends.clone(),
-            reads: self.calibration.reads.clone(),
-            mapped: self.mapped.iter().copied().collect(),
-            platform: self.calibration.platform.clone(),
-            pools: self.calibration.pools.clone(),
-            rows: self.calibration.rows.clone(),
-            task_ns: self.calibration.task_ns,
-            timed: self.calibration.timed,
-            contexts: self.calibration.contexts.clone(),
-            granularities: self
-                .calibration
-                .granularities
-                .iter()
-                .map(|(&gpu, &gran)| (gpu, gran))
-                .collect(),
-            measured: self.calibration.measured,
-            exposures: self.exposures.checkpoint_ref(),
-            totals: self
-                .totals
-                .keys()
-                .map(|deployment| (deployment.clone(), self.totals(deployment)))
-                .collect(),
-        }
+    /// Per-deployment copied-byte totals carried across a switchover boundary.
+    pub(super) fn all_totals(&self) -> Vec<(String, Vec<TaskTotal>)> {
+        self.totals
+            .keys()
+            .map(|deployment| (deployment.clone(), self.totals(deployment)))
+            .collect()
     }
 
-    /// Restores [`Transfers`] from a predecessor's [`TransfersSnapshot`] ([`Self::checkpoint_ref`]),
-    /// its supervisor waiting as `restart_after` states and the running process's pidfd resolved
-    /// by `pidfd`.
+    /// Restores [`Transfers`] across a switchover boundary, reattaching the running Transfer
+    /// Server's pidfd and merging pre-copied `given` allocations.
     ///
     /// # Errors
     ///
     /// Fails as [`Process::restore`] does.
     pub(super) fn restore(
-        snap: TransfersSnapshot,
+        process: crate::child::ProcessSnapshot,
+        (client, next_task, sessions, next_session, mapped): (
+            Option<ClientId>,
+            u64,
+            BTreeMap<u64, ClientId>,
+            u64,
+            BTreeSet<StorageId>,
+        ),
+        (calibration, exposures, totals): (
+            HostCalibration,
+            Exposures,
+            Vec<(String, Vec<TaskTotal>)>,
+        ),
         given: BTreeSet<Allocation>,
         restart_after: crate::child::Backoff,
         pidfd: impl FnOnce(usize) -> std::io::Result<Arc<OwnedFd>>,
     ) -> std::io::Result<Self> {
-        let mut transfers = Self::new(Process::restore(snap.process, restart_after, pidfd)?);
-        transfers.client = snap.client;
-        transfers.next_task = snap.next_task;
-        transfers.sessions = snap.sessions.into_iter().collect();
-        transfers.next_session = snap.next_session;
+        let mut transfers = Self::new(Process::restore(process, restart_after, pidfd)?);
+        transfers.client = client;
+        transfers.next_task = next_task;
+        transfers.sessions = sessions;
+        transfers.next_session = next_session;
         transfers.given = given;
-        transfers.mapped = snap.mapped.into_iter().collect();
+        transfers.mapped = mapped;
         for allocation in &transfers.given {
             if let Allocation::Storage { storage } = allocation {
                 transfers.mapped.insert(*storage);
             }
         }
-        transfers.calibration = HostCalibration {
-            links: snap.links,
-            ends: snap.ends,
-            reads: snap.reads,
-            platform: snap.platform,
-            pools: snap.pools,
-            rows: snap.rows,
-            task_ns: snap.task_ns,
-            timed: snap.timed,
-            contexts: snap.contexts,
-            granularities: snap.granularities.into_iter().collect(),
-            measured: snap.measured,
-        };
-        let mut empty_fds = service::FdTable::new();
-        transfers.exposures =
-            <Exposures as service::Checkpointable>::restore(snap.exposures, &mut empty_fds, &())
-                .unwrap_or_else(|e| match e {});
-        for (deployment, totals) in snap.totals {
+        transfers.calibration = calibration;
+        transfers.exposures = exposures;
+        for (deployment, totals) in totals {
             let entry = transfers.totals.entry(deployment).or_default();
             for total in totals {
                 entry[total.priority.rank()] = Total {

@@ -390,7 +390,7 @@ fn assert_converted_bytes(
 }
 
 /// A 3D stacked checkpoint tensor (`[experts, 2 * inter, hidden]` for `gate_up_proj` and
-/// `[experts, hidden, inter]` for `down_proj`, Qwen3.6 `Held::stacked` format) holds every
+/// `[experts, hidden, inter]` for `down_proj`, `Held::stacked` format) holds every
 /// expert as its own encoded group under the same logical tensor name. Splitting TP1 -> TP2
 /// and joining TP2 -> TP1 must convert every expert bit-exact, both for aligned widths
 /// (`inter = 128`) and unaligned padded widths (`inter = 192` -> `96` padded to `128`).
@@ -1339,7 +1339,7 @@ fn all_twelve_topology_edges_derive_through_engine_manifest_without_overlap() {
         loaded
     };
 
-    let gb200_links = || {
+    let nvlink_links = || {
         let mut ls = Vec::new();
         for s in 0..4_u8 {
             for d in 0..4_u8 {
@@ -1358,7 +1358,7 @@ fn all_twelve_topology_edges_derive_through_engine_manifest_without_overlap() {
         }
         ls
     };
-    let gb200_ends = || {
+    let nvlink_ends = || {
         (0..4_u8)
             .map(|i| EndBandwidth {
                 end: LinkEnd::Device { gpu: gpu(i) },
@@ -1442,8 +1442,8 @@ fn all_twelve_topology_edges_derive_through_engine_manifest_without_overlap() {
                         ranks: target_ranks,
                     },
                     gpus,
-                    links: gb200_links(),
-                    ends: gb200_ends(),
+                    links: nvlink_links(),
+                    ends: nvlink_ends(),
                     task_ns: 0,
                     pools: Vec::new(),
                     rows: Vec::new(),

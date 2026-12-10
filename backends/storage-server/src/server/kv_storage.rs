@@ -53,28 +53,17 @@ pub(super) struct DisconnectedTasks {
     pub(super) clients: Vec<(ClientId, u64, usize)>,
 }
 
-/// Serializable snapshot of the Mooncake connector supervisor crossing a checkpoint/restore
-/// boundary, with no task in flight.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub(super) struct KvSnapshot {
-    process: crate::child::ProcessSnapshot,
-    client: Option<ClientId>,
-    next: u64,
-    offered: Vec<u64>,
-    releasing: Vec<u64>,
-}
-
 pub(super) struct KvStorage {
-    process: Process,
+    pub(super) process: Process,
     /// The connected connector's client.
-    client: Option<ClientId>,
+    pub(super) client: Option<ClientId>,
     tasks: HashMap<u64, Task>,
-    next: u64,
+    pub(super) next: u64,
     /// The pools the connected connector was given.
-    offered: BTreeSet<u64>,
+    pub(super) offered: BTreeSet<u64>,
     /// The pools of released host parts the connector still runs a task on: each is unmapped
     /// once its last task ended ([`Self::release_due`]).
-    releasing: BTreeSet<u64>,
+    pub(super) releasing: BTreeSet<u64>,
     /// The tasks of heads of other hosts that a connector lost, each with
     /// that connector's process, the head and the task's pages: each fails
     /// once the process has exited, since until then it may move pages.
@@ -104,39 +93,30 @@ impl KvStorage {
         self.process.suppress_restarts();
     }
 
-    /// Captures a non-destructive [`KvSnapshot`] once quiescent ([`Self::is_quiescent`]).
-    pub(super) fn checkpoint_ref(&self, pidfd: impl FnOnce(&Arc<OwnedFd>) -> usize) -> KvSnapshot {
-        KvSnapshot {
-            process: self.process.checkpoint_ref(pidfd),
-            client: self.client,
-            next: self.next,
-            offered: self.offered.iter().copied().collect(),
-            releasing: self.releasing.iter().copied().collect(),
-        }
-    }
-
     /// The successor serves the connector: this server lets go of its process.
     pub(super) fn let_go(&mut self) {
         self.process.let_go();
     }
 
-    /// Restores [`KvStorage`] from [`KvSnapshot`], reattaching the running connector's pidfd.
+    /// Restores [`KvStorage`] across a switchover boundary, reattaching the running connector's
+    /// pidfd.
     ///
     /// # Errors
     ///
     /// Fails as [`Process::restore`] does.
     pub(super) fn restore(
-        snap: KvSnapshot,
+        process: crate::child::ProcessSnapshot,
+        (client, next, offered, releasing): (Option<ClientId>, u64, BTreeSet<u64>, BTreeSet<u64>),
         restart_after: crate::child::Backoff,
         pidfd: impl FnOnce(usize) -> std::io::Result<Arc<OwnedFd>>,
     ) -> std::io::Result<Self> {
         Ok(Self {
-            process: Process::restore(snap.process, restart_after, pidfd)?,
-            client: snap.client,
+            process: Process::restore(process, restart_after, pidfd)?,
+            client,
             tasks: HashMap::new(),
-            next: snap.next,
-            offered: snap.offered.into_iter().collect(),
-            releasing: snap.releasing.into_iter().collect(),
+            next,
+            offered,
+            releasing,
             lost: Vec::new(),
         })
     }

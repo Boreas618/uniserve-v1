@@ -1,17 +1,10 @@
-//! Unified RDMA transport abstraction across NIXL and Mooncake Transfer Engine.
+//! RDMA transport layer across NIXL and Mooncake Transfer Engine.
 //!
-//! A single associated-type [`Transport`] trait captures registration, region slicing, protocol
-//! encoding, 2D row-strided posting, completion waiting/settling, and loopback calibration:
-//!
-//! - [`LoopbackPair`] is statically monomorphized over `T: Transport` for calibration with zero
-//!   runtime transport branching.
-//! - [`RegisteredRange`], [`RegionHandle`], [`RemoteTarget`], and [`ActiveTransfer`] erase `T`
-//!   once at the runtime dispatch boundary so `storage`, `contexts`, `staging`, `network`, and
-//!   `threads` operate over one transport-agnostic contract without parallel per-transport enums.
+//! - [`LoopbackPair`] is statically monomorphized over `T: Transport` for calibration.
+//! - [`RegisteredRange`], [`RegionHandle`], [`RemoteTarget`], and [`ActiveTransfer`] are direct
+//!   2-variant enums (`Nixl` / `Mooncake`) with zero heap type erasure or dynamic dispatch.
 
-use std::any::Any;
 use std::fmt;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{LinkEnd, Registration};
@@ -116,9 +109,6 @@ pub(crate) trait Transport: Send + Sync + 'static {
     /// In-flight RDMA READ or WRITE operation.
     type Transfer: Send + 'static;
 
-    /// Wire-level transport selector (`Nixl` or `Mooncake`).
-    const KIND: TransportKind;
-
     /// Calibrated [`RemotePath`] corresponding to this transport.
     const REMOTE_PATH: RemotePath;
 
@@ -177,9 +167,6 @@ pub(crate) trait Transport: Send + Sync + 'static {
         timeout: Duration,
     ) -> Result<(), Error>;
 
-    /// Reports whether a transfer whose wait failed no longer reads or writes its regions.
-    fn settle(transfer: &mut Self::Transfer) -> bool;
-
     /// Creates a local `(source, reader)` loopback pair for RDMA calibration on this host.
     fn loopback_pair() -> Result<(Self, Self), Error>
     where
@@ -214,7 +201,6 @@ impl Transport for nixl::Agent {
     type Endpoint = NixlEndpoint;
     type Transfer = nixl::Transfer;
 
-    const KIND: TransportKind = TransportKind::Nixl;
     const REMOTE_PATH: RemotePath = RemotePath::Read;
 
     unsafe fn register(
@@ -295,10 +281,6 @@ impl Transport for nixl::Agent {
         transfer.wait(expected, timeout)
     }
 
-    fn settle(transfer: &mut Self::Transfer) -> bool {
-        matches!(transfer.poll(), Ok(true))
-    }
-
     fn loopback_pair() -> Result<(Self, Self), Error> {
         let backend = nixl::Backend::of_host(Transports::Rdma)?;
         let source = nixl::Agent::new(&nixl::agent_name()?, &backend)?;
@@ -329,7 +311,6 @@ impl Transport for mooncake::Engine {
     type Endpoint = MooncakeEndpoint;
     type Transfer = mooncake::Batch;
 
-    const KIND: TransportKind = TransportKind::Mooncake;
     const REMOTE_PATH: RemotePath = RemotePath::Mooncake;
 
     unsafe fn register(
@@ -400,10 +381,6 @@ impl Transport for mooncake::Engine {
         timeout: Duration,
     ) -> Result<(), Error> {
         transfer.wait(expected, timeout)
-    }
-
-    fn settle(transfer: &mut Self::Transfer) -> bool {
-        transfer.settle()
     }
 
     fn loopback_pair() -> Result<(Self, Self), Error> {
@@ -511,177 +488,81 @@ impl<T: Transport> LoopbackPair<T> {
     }
 }
 
-/// Provides access to the process's lazily initialized instance of transport `T`.
-pub(super) trait TransportAccess<T: Transport> {
-    fn transport(&self) -> Result<&T, String>;
+/// Owned local RDMA registration, deregistered on drop.
+pub(crate) enum RegisteredRange {
+    Nixl(nixl::Registration),
+    Mooncake(mooncake::Registration),
 }
-
-trait ErasedRegistration: Send + Sync {
-    fn region(&self) -> RegionHandle;
-}
-
-struct TypedRegistration<T: Transport>(T::Registration);
-
-impl<T: Transport> ErasedRegistration for TypedRegistration<T> {
-    fn region(&self) -> RegionHandle {
-        RegionHandle::new::<T>(T::region(&self.0))
-    }
-}
-
-/// Owned type-erased RDMA registration for any [`Transport`], deregistered on drop.
-pub(crate) struct RegisteredRange(Box<dyn ErasedRegistration>);
 
 impl RegisteredRange {
-    /// Wraps a concrete [`Transport::Registration`].
-    pub(crate) fn new<T: Transport>(registration: T::Registration) -> Self {
-        Self(Box::new(TypedRegistration::<T>(registration)))
-    }
-
-    /// Returns a cloneable handle to the registered local region.
+    /// Returns a copyable handle to the registered local region.
     pub(crate) fn region(&self) -> RegionHandle {
-        self.0.region()
+        match self {
+            Self::Nixl(registration) => RegionHandle::Nixl(registration.region()),
+            Self::Mooncake(registration) => RegionHandle::Mooncake(registration.address()),
+        }
     }
 }
 
-trait ErasedRegion: Send + Sync {
-    fn as_any(&self) -> &dyn Any;
-    fn slice(&self, offset: u64, bytes: u64) -> RegionHandle;
-    fn protocol_registration(&self, end: LinkEnd, bytes: u64) -> Registration;
+/// Copyable handle to a locally registered RDMA range.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RegionHandle {
+    Nixl(nixl::Region),
+    Mooncake(u64),
 }
-
-struct TypedRegion<T: Transport>(T::Region);
-
-impl<T: Transport> ErasedRegion for TypedRegion<T> {
-    fn as_any(&self) -> &dyn Any {
-        &self.0
-    }
-
-    fn slice(&self, offset: u64, bytes: u64) -> RegionHandle {
-        RegionHandle::new::<T>(T::slice_region(self.0, offset, bytes))
-    }
-
-    fn protocol_registration(&self, end: LinkEnd, bytes: u64) -> Registration {
-        T::protocol_registration(self.0, end, bytes)
-    }
-}
-
-/// Cloneable handle to a locally registered range of any [`Transport`].
-#[derive(Clone)]
-pub(crate) struct RegionHandle(Arc<dyn ErasedRegion>);
 
 impl RegionHandle {
-    /// Wraps a concrete [`Transport::Region`].
-    pub(crate) fn new<T: Transport>(region: T::Region) -> Self {
-        Self(Arc::new(TypedRegion::<T>(region)))
-    }
-
     /// Narrows the region to `[offset, offset + bytes)`.
-    pub(crate) fn slice(&self, offset: u64, bytes: u64) -> Self {
-        self.0.slice(offset, bytes)
+    pub(crate) fn slice(self, offset: u64, bytes: u64) -> Self {
+        match self {
+            Self::Nixl(region) => Self::Nixl(<nixl::Agent as Transport>::slice_region(
+                region, offset, bytes,
+            )),
+            Self::Mooncake(address) => Self::Mooncake(
+                <mooncake::Engine as Transport>::slice_region(address, offset, bytes),
+            ),
+        }
     }
 
     /// Encodes the local region as a wire protocol [`Registration`].
-    pub(super) fn protocol_registration(&self, end: LinkEnd, bytes: u64) -> Registration {
-        self.0.protocol_registration(end, bytes)
-    }
-
-    fn downcast<T: Transport>(&self) -> Option<T::Region> {
-        self.0.as_any().downcast_ref::<T::Region>().copied()
-    }
-}
-
-trait ErasedEndpoint: Send + Sync {
-    fn transport(&self) -> TransportKind;
-    fn as_any(&self) -> &dyn Any;
-    fn same_target(&self, other: &dyn ErasedEndpoint) -> bool;
-    fn post_batch(
-        &self,
-        network: &Network,
-        endpoint: &str,
-        direction: Direction,
-        items: &[(&RegionHandle, &RemoteTarget, RowTransfer)],
-    ) -> Result<ActiveTransfer, String>;
-}
-
-struct TypedEndpoint<T: Transport>(T::Endpoint);
-
-impl<T: Transport> ErasedEndpoint for TypedEndpoint<T>
-where
-    Network: TransportAccess<T>,
-{
-    fn transport(&self) -> TransportKind {
-        T::KIND
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        &self.0
-    }
-
-    fn same_target(&self, other: &dyn ErasedEndpoint) -> bool {
-        other
-            .as_any()
-            .downcast_ref::<T::Endpoint>()
-            .is_some_and(|rhs| T::same_target(&self.0, rhs))
-    }
-
-    fn post_batch(
-        &self,
-        network: &Network,
-        endpoint: &str,
-        direction: Direction,
-        items: &[(&RegionHandle, &RemoteTarget, RowTransfer)],
-    ) -> Result<ActiveTransfer, String> {
-        let what = match direction {
-            Direction::Read => "READ from",
-            Direction::Write => "WRITE into",
-        };
-        let mut typed = Vec::with_capacity(items.len());
-        for &(local, remote, transfer) in items {
-            let local_region = local.downcast::<T>().ok_or_else(|| {
-                format!(
-                    "transport mismatch posting a {what} {endpoint}: local and remote registrations \
-                     belong to different transports"
-                )
-            })?;
-            let remote_endpoint = remote.0.as_any().downcast_ref::<T::Endpoint>().ok_or_else(
-                || {
-                    format!(
-                        "transport mismatch posting a {what} {endpoint}: batched targets belong \
-                         to different transports"
-                    )
-                },
-            )?;
-            typed.push((local_region, remote_endpoint, transfer));
+    pub(super) fn protocol_registration(self, end: LinkEnd, bytes: u64) -> Registration {
+        match self {
+            Self::Nixl(region) => {
+                <nixl::Agent as Transport>::protocol_registration(region, end, bytes)
+            }
+            Self::Mooncake(address) => {
+                <mooncake::Engine as Transport>::protocol_registration(address, end, bytes)
+            }
         }
-        let transport = network.transport()?;
-        transport
-            .post_batch(direction, &typed)
-            .map(ActiveTransfer::new::<T>)
-            .map_err(|error| format!("posting a {what} {endpoint}: {error}"))
     }
 }
 
-/// Type-erased remote RDMA target backed by a concrete [`Transport::Endpoint`].
-pub(super) struct RemoteTarget(Box<dyn ErasedEndpoint>);
+/// Remote RDMA target endpoint.
+#[derive(Clone, Debug)]
+pub(super) enum RemoteTarget {
+    Nixl(NixlEndpoint),
+    Mooncake(MooncakeEndpoint),
+}
 
 impl RemoteTarget {
-    /// Wraps a concrete [`Transport::Endpoint`].
-    pub(super) fn new<T: Transport>(endpoint: T::Endpoint) -> Self
-    where
-        Network: TransportAccess<T>,
-    {
-        Self(Box::new(TypedEndpoint::<T>(endpoint)))
-    }
-
     /// The transport that carries transfers against this remote target.
     pub(super) fn transport(&self) -> TransportKind {
-        self.0.transport()
+        match self {
+            Self::Nixl(_) => TransportKind::Nixl,
+            Self::Mooncake(_) => TransportKind::Mooncake,
+        }
     }
 
     /// Whether `other` shares the same transport, peer/segment, and memory kind as `self` so both
     /// can be submitted in one batched RDMA request.
     pub(super) fn same_target(&self, other: &Self) -> bool {
-        self.0.same_target(&*other.0)
+        match (self, other) {
+            (Self::Nixl(a), Self::Nixl(b)) => <nixl::Agent as Transport>::same_target(a, b),
+            (Self::Mooncake(a), Self::Mooncake(b)) => {
+                <mooncake::Engine as Transport>::same_target(a, b)
+            }
+            _ => false,
+        }
     }
 
     /// Posts a batch of 2D row-strided READs or WRITEs sharing `direction` and compatible targets.
@@ -690,47 +571,76 @@ impl RemoteTarget {
         network: &Network,
         endpoint: &str,
         direction: Direction,
-        items: &[(&RegionHandle, &RemoteTarget, RowTransfer)],
+        items: &[(RegionHandle, &RemoteTarget, RowTransfer)],
     ) -> Result<ActiveTransfer, String> {
-        self.0.post_batch(network, endpoint, direction, items)
+        let what = match direction {
+            Direction::Read => "READ from",
+            Direction::Write => "WRITE into",
+        };
+        match self {
+            Self::Nixl(_) => {
+                let mut typed = Vec::with_capacity(items.len());
+                for &(local, remote, transfer) in items {
+                    let (RegionHandle::Nixl(local_region), Self::Nixl(remote_ep)) = (local, remote)
+                    else {
+                        return Err(format!(
+                            "transport mismatch posting a {what} {endpoint}: batched targets \
+                             belong to different transports"
+                        ));
+                    };
+                    typed.push((local_region, remote_ep, transfer));
+                }
+                network
+                    .agent()?
+                    .post_batch(direction, &typed)
+                    .map(ActiveTransfer::Nixl)
+                    .map_err(|error| format!("posting a {what} {endpoint}: {error}"))
+            }
+            Self::Mooncake(_) => {
+                let mut typed = Vec::with_capacity(items.len());
+                for &(local, remote, transfer) in items {
+                    let (RegionHandle::Mooncake(local_addr), Self::Mooncake(remote_ep)) =
+                        (local, remote)
+                    else {
+                        return Err(format!(
+                            "transport mismatch posting a {what} {endpoint}: batched targets \
+                             belong to different transports"
+                        ));
+                    };
+                    typed.push((local_addr, remote_ep, transfer));
+                }
+                network
+                    .engine()?
+                    .post_batch(direction, &typed)
+                    .map(ActiveTransfer::Mooncake)
+                    .map_err(|error| format!("posting a {what} {endpoint}: {error}"))
+            }
+        }
     }
 }
 
-trait ErasedTransfer: Send {
-    fn wait(&mut self, expected: Instant, timeout: Duration) -> Result<(), Error>;
-    fn settle(&mut self) -> bool;
+/// In-flight RDMA transfer.
+pub(crate) enum ActiveTransfer {
+    Nixl(nixl::Transfer),
+    Mooncake(mooncake::Batch),
 }
-
-struct TypedTransfer<T: Transport>(T::Transfer);
-
-impl<T: Transport> ErasedTransfer for TypedTransfer<T> {
-    fn wait(&mut self, expected: Instant, timeout: Duration) -> Result<(), Error> {
-        T::wait(&mut self.0, expected, timeout)
-    }
-
-    fn settle(&mut self) -> bool {
-        T::settle(&mut self.0)
-    }
-}
-
-/// Type-erased in-flight RDMA transfer backed by a concrete [`Transport::Transfer`].
-pub(crate) struct ActiveTransfer(Box<dyn ErasedTransfer>);
 
 impl ActiveTransfer {
-    /// Wraps a concrete [`Transport::Transfer`].
-    pub(crate) fn new<T: Transport>(transfer: T::Transfer) -> Self {
-        Self(Box::new(TypedTransfer::<T>(transfer)))
-    }
-
     /// Waits until the transfer completes, from `expected` on, bounded by `timeout`. A transfer
     /// whose wait failed may still run: [`ActiveTransfer::settle`] tells whether it stopped.
     pub(crate) fn wait(&mut self, expected: Instant, timeout: Duration) -> Result<(), Error> {
-        self.0.wait(expected, timeout)
+        match self {
+            Self::Nixl(transfer) => transfer.wait(expected, timeout),
+            Self::Mooncake(batch) => batch.wait(expected, timeout),
+        }
     }
 
     /// Reports whether a transfer whose wait failed no longer reads or writes its regions.
     pub(crate) fn settle(&mut self) -> bool {
-        self.0.settle()
+        match self {
+            Self::Nixl(transfer) => matches!(transfer.poll(), Ok(true)),
+            Self::Mooncake(batch) => batch.settle(),
+        }
     }
 }
 
@@ -752,11 +662,7 @@ fn build_nixl_batch_descs(
             "a batched NIXL transfer has at least one item".to_owned(),
         ));
     };
-    let estimated: usize = items
-        .iter()
-        .map(|(_, _, transfer)| transfer.descriptor_count())
-        .fold(0usize, usize::saturating_add);
-    let mut copies: Vec<nixl::CopyDesc> = Vec::with_capacity(estimated.min(4096));
+    let mut copies: Vec<nixl::CopyDesc> = Vec::with_capacity(items.len());
 
     for &(local, remote, transfer) in items {
         if transfer.direction != direction {
@@ -859,11 +765,7 @@ fn build_mooncake_batch_descs(
             "a batched Transfer Engine transfer has at least one item".to_owned(),
         ));
     };
-    let estimated: usize = items
-        .iter()
-        .map(|(_, _, transfer)| transfer.descriptor_count())
-        .fold(0usize, usize::saturating_add);
-    let mut copies: Vec<mooncake::CopyDesc> = Vec::with_capacity(estimated.min(4096));
+    let mut copies: Vec<mooncake::CopyDesc> = Vec::with_capacity(items.len());
 
     for &(local, remote, transfer) in items {
         if transfer.direction != direction {
@@ -925,7 +827,7 @@ mod tests {
 
     #[test]
     fn region_handle_slices_and_encodes_protocol_registration_for_both_transports() {
-        let nixl_region = RegionHandle::new::<nixl::Agent>(nixl::Region {
+        let nixl_region = RegionHandle::Nixl(nixl::Region {
             segment: nixl::Segment::Host,
             address: 0x1000,
             len: 4096,
@@ -937,7 +839,7 @@ mod tests {
         assert_eq!(nixl_reg.address, 0x1200);
         assert_eq!(nixl_reg.bytes, 1024);
 
-        let mooncake_region = RegionHandle::new::<mooncake::Engine>(0x2000);
+        let mooncake_region = RegionHandle::Mooncake(0x2000);
         let mooncake_sliced = mooncake_region.slice(0x400, 8192);
         let mooncake_reg = mooncake_sliced.protocol_registration(LinkEnd::Host, 8192);
         assert_eq!(mooncake_reg.key, 0);

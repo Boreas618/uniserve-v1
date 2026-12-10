@@ -1097,7 +1097,7 @@ mod tests {
         ContextLayout::appended_planes("kv", (0, 0), layers, fields)
     }
 
-    /// Qwen3.6's attention context at one rank: 64 positions of two heads of 256 keep 64 KiB of
+    /// An attention context at one rank: 64 positions of two heads of 256 keep 64 KiB of
     /// keys and 64 KiB of values a layer, one 128 KiB page aligned at its size; a block holds the
     /// ten layers' pages back to back, placed as one range at the pages' alignment.
     #[test]
