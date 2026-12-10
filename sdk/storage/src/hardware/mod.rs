@@ -27,6 +27,8 @@ pub struct Gpu {
 /// Derives the platform descriptor from a homogeneous set of GPUs.
 ///
 /// Returns `None` when `gpus` is empty or contains GPUs with empty or differing product names.
+/// Always initializes [`Platform::validated`] to `false`; the host marks it `true` only after
+/// startup calibration actually measures this machine's links, ends, and pools.
 pub fn platform(gpus: &[Gpu]) -> Option<Platform> {
     let first = gpus.first()?;
     if first.product.is_empty() {
@@ -37,7 +39,7 @@ pub fn platform(gpus: &[Gpu]) -> Option<Platform> {
     }
     Some(Platform {
         name: first.product.clone(),
-        validated: true,
+        validated: false,
     })
 }
 
@@ -125,7 +127,7 @@ mod tests {
             platform(&homogeneous),
             Some(Platform {
                 name: "Accelerator X".to_owned(),
-                validated: true,
+                validated: false,
             })
         );
         let mixed = [

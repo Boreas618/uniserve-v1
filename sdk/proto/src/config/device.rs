@@ -564,13 +564,13 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
-    /// Time a job of a rank's worker may stay in flight before it is reported `Stalled`, which
-    /// fails the epoch: its worker group is replaced, and an update on trial rolls back. Every main
-    /// process's watchdog takes a change at its engine's next step values
-    /// ([`Tuning`](crate::config::Tuning)).
-    #[serde(with = "values::duration")]
+    /// Optional time a job of a rank's worker may stay in flight before it is reported `Stalled`,
+    /// which fails the epoch: its worker group is replaced, and an update on trial rolls back.
+    /// Every main process's watchdog takes a change at its engine's next step values
+    /// ([`Tuning`](crate::config::Tuning)). `None` leaves the watchdog bound unconfigured.
+    #[serde(with = "values::optional_duration")]
     #[reload(step)]
-    pub watchdog_timeout: Duration,
+    pub watchdog_timeout: Option<Duration>,
     /// How long the main processes of an epoch whose ranks span several hosts
     /// wait for one another as they start: the scheduler node for every peer's
     /// registration, a peer for the scheduler node's acceptance, and every
@@ -607,13 +607,12 @@ pub struct WorkerConfig {
     /// use them anew.
     #[reload(epoch)]
     pub standby_storage: StandbyStorage,
-    /// How often each main process states its metrics and each scheduler its statistics to the
-    /// daemon, each report covering the period since the last ([`DEFAULT_REPORT_PERIOD`] unless
-    /// stated). A change takes effect with the engine's next step values
-    /// ([`Tuning`](crate::config::Tuning)).
-    #[serde(with = "values::duration")]
+    /// Optional reporting interval for each main process's metrics and each scheduler's
+    /// statistics to the daemon. A change takes effect with the engine's next step values
+    /// ([`Tuning`](crate::config::Tuning)). `None` leaves the cadence to the runtime.
+    #[serde(with = "values::optional_duration")]
     #[reload(step)]
-    pub report_period: Duration,
+    pub report_period: Option<Duration>,
     /// Optional per-step byte cap summed over a worker group's ranks for copies started alongside
     /// a forward batch; a larger copy starts alone. When unset (`None`), the runtime derives the
     /// copy budget dynamically from measured transfer bandwidth and step cadence.
@@ -645,11 +644,11 @@ pub struct WorkerConfig {
 impl Default for WorkerConfig {
     fn default() -> Self {
         Self {
-            watchdog_timeout: DEFAULT_WATCHDOG_TIMEOUT,
+            watchdog_timeout: None,
             join_timeout: DEFAULT_JOIN_TIMEOUT,
             standby: false,
             standby_storage: StandbyStorage::Auto,
-            report_period: DEFAULT_REPORT_PERIOD,
+            report_period: None,
             copy_budget: None,
             host_threads: None,
             host_queue_depth: positive(DEFAULT_HOST_QUEUE_DEPTH),
@@ -763,22 +762,10 @@ impl TryFrom<SanitizerConfigStated> for SanitizerConfig {
     }
 }
 
-/// How often the engine's processes and schedulers report, when the deployment states no period
-/// (`worker_config.report_period`): a second, the interval of the daemon's metrics and of the
-/// step times the interference guard compares (`update_config.transfer_slowdown`).
-pub const DEFAULT_REPORT_PERIOD: Duration = Duration::from_secs(1);
-
 /// The tasks one thread of the media pool has room for when the deployment states none
 /// (`worker_config.host_queue_depth`): four, a pipelining depth that keeps tasks queued behind
 /// the one each thread runs, so a thread takes its next task without waiting for a step.
 pub const DEFAULT_HOST_QUEUE_DEPTH: usize = 4;
-
-/// How long a job may stay in flight before it is reported stalled and its worker group is
-/// replaced, when the deployment states no bound (`worker_config.watchdog_timeout`): two and a half
-/// minutes, a policy bound above the longest step a served model takes (a denoising step of the
-/// longest video, a prefill of the longest prompt) and below what an operator waits before
-/// replacing a stuck group by hand.
-pub const DEFAULT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// How long the main processes of a multi-host epoch wait for one another as they start, when the
 /// deployment states no bound (`worker_config.join_timeout`): five minutes, a policy bound above

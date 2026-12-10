@@ -452,9 +452,9 @@ impl<'r> Context<'r> {
     ///
     /// The links into a GPU that a pool shares ([`Request::pools`]) carry those bytes together
     /// at the pool's measured rate, so a GPU's time is also at least each pool's bytes over its
-    /// rate: on GB200, the rank's bytes from host storage cross the GPU's chip-to-chip port and
-    /// its Grace whatever their direction. One rank's costs see only its own copies; what two
-    /// ranks placed on one Grace take of its pool together is the whole host's manifest's to plan.
+    /// rate: host-storage copies cross the GPU's host port and its host NUMA node interconnect
+    /// whatever their direction. One rank's costs see only its own copies; what two ranks placed
+    /// on one host node take of its pool together is the whole host's manifest's to plan.
     fn row(&self, overlaps: &Overlaps<'_>, rank: usize) -> (Vec<u64>, Vec<f64>) {
         let gpus = &self.request.gpus;
         let receivers: Vec<LinkEnd> = gpus

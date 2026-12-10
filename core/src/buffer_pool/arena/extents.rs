@@ -98,20 +98,97 @@ pub(crate) open spec fn is_retired(h: Hold) -> bool {
 }
 
 /// The ranges ordered by offset: leaves in order, each holding between 1 and about [`LEAF`]
-/// ranges, together with per-leaf retired/unheld summaries so `running_reach` runs in `O(N/LEAF)`.
+/// ranges, together with per-leaf retired/unheld summaries and bottom-up OR-segment trees so
+/// both `running_reach` and `tail_past_bounded(..., skip_pinned_leaves = true)` run in `O(log N)`.
 #[derive(Debug)]
 pub(crate) struct Extents {
     leaves: Vec<Vec<Held>>,
     /// Per leaf, whether it may hold a retired range: a leaf that holds one is marked.
     retired: Vec<bool>,
-    /// Per leaf, per-range unheld-cached flag: `true` only when the corresponding range is
-    /// `Hold::Live(_)` and the owning pool marked its block unheld device-cached.
+    /// Per leaf, per-range unheld-evictable flag: `true` only when the corresponding range is
+    /// `Hold::Live(_)` and the owning pool marked its block unheld device-cached or unheld
+    /// imported-source.
     unheld: Vec<Vec<bool>>,
     /// Per leaf, exact maximum [`sat_end_spec`] among entries with `!unheld[i][j]`, or `0` when
     /// every entry in leaf `i` has `unheld[i][j] == true`.
     max_pinned_end: Vec<u64>,
     /// Per leaf, count of entries with `unheld[i][j] == true` (saturated at `u32::MAX`).
     unheld_count: Vec<u32>,
+    /// Bottom-up OR-segment tree over `(unheld_count[i] > 0)`, length `2 * seg_cap` (empty when
+    /// `seg_cap == 0`). Enables `O(log N)` predecessor jumps over pinned leaves.
+    unheld_seg: Vec<bool>,
+    /// Bottom-up OR-segment tree over `(max_pinned_end[i] > 0)`, length `2 * seg_cap` (empty when
+    /// `seg_cap == 0`). Enables `O(log N)` lookup of the highest pinned leaf in `running_reach`.
+    pinned_seg: Vec<bool>,
+    /// Power-of-two leaf capacity of `unheld_seg` and `pinned_seg` (`0` when `leaves` is empty).
+    seg_cap: usize,
+}
+
+/// Whether `n` is a power of two (`1, 2, 4, ...`).
+pub(crate) open spec fn is_pow2(n: nat) -> bool
+    decreases n,
+{
+    if n == 0 {
+        false
+    } else if n == 1 {
+        true
+    } else {
+        n % 2 == 0 && is_pow2(n / 2)
+    }
+}
+
+/// Whether `q` is an ancestor of (or equal to) `p` in a 1-indexed binary heap tree.
+spec fn is_ancestor(q: nat, p: nat) -> bool
+    decreases p,
+{
+    if p == 0 {
+        false
+    } else if q == p {
+        true
+    } else {
+        is_ancestor(q, p / 2)
+    }
+}
+
+/// Per-leaf boolean summaries derived from `unheld_count` (`> 0`).
+pub(crate) open spec fn unheld_leaf_bits(unheld_count: Seq<u32>) -> Seq<bool> {
+    Seq::new(unheld_count.len(), |i: int| unheld_count[i] > 0)
+}
+
+/// Per-leaf boolean summaries derived from `max_pinned_end` (`> 0`).
+pub(crate) open spec fn pinned_leaf_bits(max_pinned_end: Seq<u64>) -> Seq<bool> {
+    Seq::new(max_pinned_end.len(), |i: int| max_pinned_end[i] > 0)
+}
+
+/// Well-formedness of a bottom-up OR-segment tree `(seg, cap)` indexing boolean leaf summaries
+/// `bits`.
+#[verifier::opaque]
+pub(crate) open spec fn bool_seg_wf(bits: Seq<bool>, seg: Seq<bool>, cap: usize) -> bool {
+    if cap == 0 {
+        &&& seg.len() == 0
+        &&& (bits.len() == 0 || bits.len() > usize::MAX / 4)
+    } else {
+        &&& is_pow2(cap as nat)
+        &&& cap <= usize::MAX / 2
+        &&& bits.len() > 0
+        &&& bits.len() <= cap
+        &&& seg.len() == 2 * cap
+        &&& forall|i: int| 0 <= i < bits.len() ==> #[trigger] seg[cap + i] == bits[i]
+        &&& forall|i: int| bits.len() <= i < cap ==> !#[trigger] seg[cap + i]
+        &&& forall|p: int| 1 <= p < cap ==> #[trigger] seg[p] == (seg[2 * p] || seg[2 * p + 1])
+    }
+}
+
+/// Well-formedness of both summary segment trees on an [`Extents`].
+pub(crate) open spec fn segs_wf(
+    max_pinned_end: Seq<u64>,
+    unheld_count: Seq<u32>,
+    unheld_seg: Seq<bool>,
+    pinned_seg: Seq<bool>,
+    seg_cap: usize,
+) -> bool {
+    &&& bool_seg_wf(unheld_leaf_bits(unheld_count), unheld_seg, seg_cap)
+    &&& bool_seg_wf(pinned_leaf_bits(max_pinned_end), pinned_seg, seg_cap)
 }
 
 /// The range that stands in a malformed tree's view: no ordered sequence holds an empty range.
@@ -210,6 +287,12 @@ impl View for Extents {
             self.unheld@,
             self.max_pinned_end@,
             self.unheld_count@,
+        ) && segs_wf(
+            self.max_pinned_end@,
+            self.unheld_count@,
+            self.unheld_seg@,
+            self.pinned_seg@,
+            self.seg_cap,
         ) {
             flat(self.leaves@)
         } else {
@@ -287,6 +370,609 @@ fn compute_leaf_summary(leaf: &Vec<Held>, flags: &Vec<bool>) -> (res: (u64, u32)
         reveal(leaf_summary_wf);
     }
     (max_pin, cnt)
+}
+
+/// If `a` and `b` are powers of two with `a <= b`, then `a` divides `b` and `b / a` is a power
+/// of two.
+proof fn lemma_pow2_divides(a: nat, b: nat)
+    requires
+        is_pow2(a),
+        is_pow2(b),
+        a <= b,
+    ensures
+        b % a == 0,
+        is_pow2(b / a),
+    decreases a,
+{
+    if a == 1 {
+        assert(b / 1 == b);
+        assert(b % 1 == 0);
+    } else {
+        assert(a >= 2 && a % 2 == 0);
+        assert(b >= 2 && b % 2 == 0);
+        lemma_pow2_divides(a / 2, b / 2);
+        let a2 = a / 2;
+        let b2 = b / 2;
+        assert(a == 2 * a2 && b == 2 * b2);
+        let q = b2 / a2;
+        assert(b2 == q * a2) by (nonlinear_arith)
+            requires
+                b2 % a2 == 0,
+                q == b2 / a2,
+                a2 > 0,
+        ;
+        assert(b == q * a) by (nonlinear_arith)
+            requires
+                b == 2 * b2,
+                a == 2 * a2,
+                b2 == q * a2,
+        ;
+        assert(b / a == q && b % a == 0) by (nonlinear_arith)
+            requires
+                b == q * a,
+                a > 0,
+        ;
+    }
+}
+
+/// If an OR-segment tree node `p` at height `span` is `false`, then every leaf index in
+/// `[p * span, (p + 1) * span)` is `false`.
+proof fn lemma_seg_node_false(seg: Seq<bool>, cap: usize, p: nat, span: nat)
+    requires
+        is_pow2(cap as nat),
+        cap <= usize::MAX / 2,
+        seg.len() == 2 * cap,
+        forall|q: int| 1 <= q < cap ==> #[trigger] seg[q] == (seg[2 * q] || seg[2 * q + 1]),
+        is_pow2(span),
+        1 <= p,
+        cap <= p * span,
+        (p + 1) * span <= 2 * cap,
+        p < 2 * cap,
+        !seg[p as int],
+    ensures
+        forall|idx: int| p * span <= idx < (p + 1) * span ==> !#[trigger] seg[idx],
+    decreases span,
+{
+    if span == 1 {
+        assert(p * span == p && (p + 1) * span == p + 1) by (nonlinear_arith)
+            requires
+                span == 1,
+        ;
+    } else {
+        assert(span >= 2 && span % 2 == 0);
+        let half = span / 2;
+        assert(span == 2 * half);
+        assert(p < cap) by (nonlinear_arith)
+            requires
+                (p + 1) * span <= 2 * cap,
+                span >= 2,
+        ;
+        assert(seg[p as int] == (seg[(2 * p) as int] || seg[(2 * p + 1) as int]));
+        assert((2 * p) * half == p * span) by (nonlinear_arith)
+            requires
+                span == 2 * half,
+        ;
+        assert((2 * p + 1) * half == p * span + half) by (nonlinear_arith)
+            requires
+                span == 2 * half,
+        ;
+        assert((2 * p + 2) * half == (p + 1) * span) by (nonlinear_arith)
+            requires
+                span == 2 * half,
+        ;
+        assert((2 * p + 1) * half <= (2 * p + 2) * half) by (nonlinear_arith)
+            requires
+                half >= 1,
+        ;
+        lemma_seg_node_false(seg, cap, 2 * p, half);
+        lemma_seg_node_false(seg, cap, 2 * p + 1, half);
+    }
+}
+
+/// Builds both bottom-up OR-segment trees `(unheld_seg, pinned_seg, seg_cap)` from the per-leaf
+/// summary vectors in `O(num_leaves)` time.
+fn build_segs(
+    max_pinned_end: &Vec<u64>,
+    unheld_count: &Vec<u32>,
+) -> (res: (Vec<bool>, Vec<bool>, usize))
+    requires
+        max_pinned_end@.len() == unheld_count@.len(),
+    ensures
+        segs_wf(max_pinned_end@, unheld_count@, res.0@, res.1@, res.2),
+{
+    let n = unheld_count.len();
+    if n == 0 || n > usize::MAX / 4 {
+        proof {
+            reveal(bool_seg_wf);
+        }
+        return (Vec::new(), Vec::new(), 0);
+    }
+    let mut cap: usize = 1;
+    while cap < n
+        invariant
+            0 < n <= usize::MAX / 4,
+            1 <= cap <= usize::MAX / 2,
+            is_pow2(cap as nat),
+        decreases if cap < n { (n - cap) as nat } else { 0nat },
+    {
+        cap = cap * 2;
+    }
+    let total = 2 * cap;
+    let mut u_seg: Vec<bool> = Vec::with_capacity(total);
+    let mut p_seg: Vec<bool> = Vec::with_capacity(total);
+    let mut k: usize = 0;
+    while k < total
+        invariant
+            total == 2 * cap,
+            0 <= k <= total,
+            u_seg@.len() == k,
+            p_seg@.len() == k,
+            forall|j: int| 0 <= j < k ==> !u_seg@[j] && !p_seg@[j],
+        decreases total - k,
+    {
+        u_seg.push(false);
+        p_seg.push(false);
+        k = k + 1;
+    }
+    let mut i: usize = 0;
+    while i < n
+        invariant
+            0 < n <= cap <= usize::MAX / 2,
+            n == unheld_count@.len(),
+            n == max_pinned_end@.len(),
+            u_seg@.len() == 2 * cap,
+            p_seg@.len() == 2 * cap,
+            0 <= i <= n,
+            forall|j: int| 0 <= j < i ==> #[trigger] u_seg@[cap + j] == (unheld_count@[j] > 0),
+            forall|j: int| 0 <= j < i ==> #[trigger] p_seg@[cap + j] == (max_pinned_end@[j] > 0),
+            forall|j: int| n <= j < cap ==> !#[trigger] u_seg@[cap + j],
+            forall|j: int| n <= j < cap ==> !#[trigger] p_seg@[cap + j],
+        decreases n - i,
+    {
+        u_seg.set(cap + i, unheld_count[i] > 0);
+        p_seg.set(cap + i, max_pinned_end[i] > 0);
+        i = i + 1;
+    }
+    let mut p: usize = cap;
+    while p > 1
+        invariant
+            0 < n <= cap <= usize::MAX / 2,
+            n == unheld_count@.len(),
+            n == max_pinned_end@.len(),
+            u_seg@.len() == 2 * cap,
+            p_seg@.len() == 2 * cap,
+            1 <= p <= cap,
+            forall|j: int| 0 <= j < n ==> #[trigger] u_seg@[cap + j] == (unheld_count@[j] > 0),
+            forall|j: int| 0 <= j < n ==> #[trigger] p_seg@[cap + j] == (max_pinned_end@[j] > 0),
+            forall|j: int| n <= j < cap ==> !#[trigger] u_seg@[cap + j],
+            forall|j: int| n <= j < cap ==> !#[trigger] p_seg@[cap + j],
+            forall|q: int| p <= q < cap ==> #[trigger] u_seg@[q] == (u_seg@[2 * q] || u_seg@[2 * q + 1]),
+            forall|q: int| p <= q < cap ==> #[trigger] p_seg@[q] == (p_seg@[2 * q] || p_seg@[2 * q + 1]),
+        decreases p,
+    {
+        p = p - 1;
+        let uv = u_seg[2 * p] || u_seg[2 * p + 1];
+        let pv = p_seg[2 * p] || p_seg[2 * p + 1];
+        u_seg.set(p, uv);
+        p_seg.set(p, pv);
+    }
+    proof {
+        reveal(bool_seg_wf);
+        let ub = unheld_leaf_bits(unheld_count@);
+        let pb = pinned_leaf_bits(max_pinned_end@);
+        assert forall|j: int| 0 <= j < ub.len() implies #[trigger] u_seg@[cap + j] == ub[j] by {
+            assert(u_seg@[cap + j] == (unheld_count@[j] > 0));
+        };
+        assert forall|j: int| 0 <= j < pb.len() implies #[trigger] p_seg@[cap + j] == pb[j] by {
+            assert(p_seg@[cap + j] == (max_pinned_end@[j] > 0));
+        };
+    }
+    (u_seg, p_seg, cap)
+}
+
+/// Point-updates leaf `idx` of a bottom-up OR-segment tree `(seg, cap)` to `val` in `O(log N)`.
+fn update_bool_seg(
+    seg: &mut Vec<bool>,
+    cap: usize,
+    idx: usize,
+    val: bool,
+    Ghost(pre_bits): Ghost<Seq<bool>>,
+    Ghost(post_bits): Ghost<Seq<bool>>,
+)
+    requires
+        bool_seg_wf(pre_bits, old(seg)@, cap),
+        post_bits.len() == pre_bits.len(),
+        (idx as int) < pre_bits.len(),
+        post_bits =~= pre_bits.update(idx as int, val),
+    ensures
+        bool_seg_wf(post_bits, final(seg)@, cap),
+{
+    proof {
+        reveal(bool_seg_wf);
+    }
+    if cap == 0 {
+        return;
+    }
+    let mut p: usize = cap + idx;
+    seg.set(p, val);
+    proof {
+        assert forall|q: int| 1 <= q < cap && !is_ancestor(q as nat, (p / 2) as nat)
+            implies #[trigger] seg@[q] == (seg@[2 * q] || seg@[2 * q + 1])
+        by {
+            assert(q != p);
+            if 2 * q == p || 2 * q + 1 == p {
+                assert(q == p / 2);
+                assert(p / 2 >= 1);
+                assert(is_ancestor(q as nat, (p / 2) as nat));
+            }
+            assert(seg@[q] == old(seg)@[q]);
+            assert(seg@[2 * q] == old(seg)@[2 * q]);
+            assert(seg@[2 * q + 1] == old(seg)@[2 * q + 1]);
+        };
+    }
+    while p > 1
+        invariant
+            is_pow2(cap as nat),
+            cap <= usize::MAX / 2,
+            post_bits.len() > 0,
+            post_bits.len() <= cap,
+            seg@.len() == 2 * cap,
+            1 <= p < 2 * cap,
+            forall|i: int| 0 <= i < post_bits.len() ==> #[trigger] seg@[cap + i] == post_bits[i],
+            forall|i: int| post_bits.len() <= i < cap ==> !#[trigger] seg@[cap + i],
+            forall|q: int| 1 <= q < cap && !is_ancestor(q as nat, (p / 2) as nat)
+                ==> #[trigger] seg@[q] == (seg@[2 * q] || seg@[2 * q + 1]),
+        decreases p,
+    {
+        let ghost pre_seg = seg@;
+        let parent: usize = p / 2;
+        let v = seg[2 * parent] || seg[2 * parent + 1];
+        seg.set(parent, v);
+        proof {
+            assert(1 <= parent < cap);
+            assert forall|q: int| 1 <= q < cap && !is_ancestor(q as nat, (parent / 2) as nat)
+                implies #[trigger] seg@[q] == (seg@[2 * q] || seg@[2 * q + 1])
+            by {
+                if q == parent {
+                    assert(2 * parent != parent && 2 * parent + 1 != parent);
+                    assert(seg@[2 * parent] == pre_seg[2 * parent]);
+                    assert(seg@[2 * parent + 1] == pre_seg[2 * parent + 1]);
+                } else {
+                    assert(!is_ancestor(q as nat, parent as nat));
+                    assert(pre_seg[q] == (pre_seg[2 * q] || pre_seg[2 * q + 1]));
+                    if 2 * q == parent || 2 * q + 1 == parent {
+                        assert(q == parent / 2);
+                        assert(parent / 2 >= 1);
+                        assert(is_ancestor(q as nat, (parent / 2) as nat));
+                    }
+                    assert(seg@[q] == pre_seg[q]);
+                    assert(seg@[2 * q] == pre_seg[2 * q]);
+                    assert(seg@[2 * q + 1] == pre_seg[2 * q + 1]);
+                }
+            };
+        }
+        p = parent;
+    }
+    proof {
+        assert((p / 2) as nat == 0);
+        assert forall|q: int| 1 <= q < cap implies #[trigger] seg@[q] == (seg@[2 * q] || seg@[2 * q + 1]) by {
+            assert(!is_ancestor(q as nat, 0nat));
+        };
+    }
+}
+
+/// Finds the largest leaf index `li <= hi` with `bits[li] == true` in `O(log N)` using the
+/// bottom-up OR-segment tree `(seg, cap)`.
+fn prev_true_leaf(
+    seg: &Vec<bool>,
+    cap: usize,
+    hi: usize,
+    Ghost(bits): Ghost<Seq<bool>>,
+) -> (res: Option<usize>)
+    requires
+        bool_seg_wf(bits, seg@, cap),
+        cap > 0,
+        (hi as int) < bits.len(),
+    ensures
+        match res {
+            Some(li) => {
+                &&& li <= hi
+                &&& bits[li as int]
+                &&& forall|k: int| li < k <= hi ==> !bits[k]
+            }
+            None => forall|k: int| 0 <= k <= hi ==> !bits[k],
+        },
+{
+    proof {
+        reveal(bool_seg_wf);
+    }
+    let start_pos: usize = cap + hi;
+    if seg[start_pos] {
+        return Some(hi);
+    }
+    let mut p: usize = start_pos;
+    let ghost mut span: nat = 1;
+    let mut found: bool = false;
+    while p > 1
+        invariant_except_break
+            !found,
+            p * span <= cap + hi,
+            forall|idx: int| p * span <= idx <= cap + hi ==> !#[trigger] seg@[idx],
+        invariant
+            is_pow2(cap as nat),
+            cap <= usize::MAX / 2,
+            bits.len() > 0,
+            bits.len() <= cap,
+            (hi as int) < bits.len(),
+            seg@.len() == 2 * cap,
+            forall|i: int| 0 <= i < bits.len() ==> #[trigger] seg@[cap + i] == bits[i],
+            forall|i: int| bits.len() <= i < cap ==> !#[trigger] seg@[cap + i],
+            forall|q: int| 1 <= q < cap ==> #[trigger] seg@[q] == (seg@[2 * q] || seg@[2 * q + 1]),
+            is_pow2(span),
+            1 <= p < 2 * cap,
+            cap <= p * span,
+            (p + 1) * span <= 2 * cap,
+        ensures
+            found ==> {
+                &&& seg@[p as int]
+                &&& (p + 1) * span <= cap + hi
+                &&& forall|idx: int| (p + 1) * span <= idx <= cap + hi ==> !#[trigger] seg@[idx]
+            },
+            !found ==> {
+                &&& p == 1
+                &&& forall|idx: int| p * span <= idx <= cap + hi ==> !#[trigger] seg@[idx]
+            },
+        decreases p,
+    {
+        proof {
+            assert(span < cap) by (nonlinear_arith)
+                requires
+                    p >= 2,
+                    (p + 1) * span <= 2 * cap,
+                    cap >= 1,
+                    span >= 1,
+            ;
+            lemma_pow2_divides(span, cap as nat);
+            let q = (cap as nat) / span;
+            assert(q >= 2 && q % 2 == 0) by (nonlinear_arith)
+                requires
+                    is_pow2(q),
+                    (cap as nat) % span == 0,
+                    span < cap,
+                    span >= 1,
+                    q == (cap as nat) / span,
+            ;
+            let r = q / 2;
+            assert(cap as nat == 2 * r * span) by (nonlinear_arith)
+                requires
+                    q == 2 * r,
+                    (cap as nat) % span == 0,
+                    q == (cap as nat) / span,
+                    span >= 1,
+            ;
+            assert(2 * r <= p as nat && (p as nat) + 1 <= 4 * r) by (nonlinear_arith)
+                requires
+                    cap as nat == 2 * r * span,
+                    cap <= p * span,
+                    (p + 1) * span <= 2 * cap,
+                    span >= 1,
+            ;
+        }
+        if p % 2 == 1 {
+            if seg[p - 1] {
+                proof {
+                    let q = (cap as nat) / span;
+                    let r = q / 2;
+                    assert(cap as nat == 2 * r * span) by (nonlinear_arith)
+                        requires
+                            q == 2 * r,
+                            (cap as nat) % span == 0,
+                            q == (cap as nat) / span,
+                            span >= 1,
+                    ;
+                    assert(2 * r <= (p as nat) - 1) by (nonlinear_arith)
+                        requires
+                            2 * r <= p as nat,
+                            p % 2 == 1,
+                    ;
+                    assert(cap <= ((p as nat) - 1) * span) by (nonlinear_arith)
+                        requires
+                            cap as nat == 2 * r * span,
+                            2 * r <= (p as nat) - 1,
+                            span >= 1,
+                    ;
+                    assert((((p as nat) - 1) + 1) * span == p * span);
+                }
+                p = p - 1;
+                found = true;
+                break;
+            }
+            proof {
+                let q = (cap as nat) / span;
+                let r = q / 2;
+                assert(cap as nat == 2 * r * span) by (nonlinear_arith)
+                    requires
+                        q == 2 * r,
+                        (cap as nat) % span == 0,
+                        q == (cap as nat) / span,
+                        span >= 1,
+                ;
+                assert(2 * r <= (p as nat) - 1) by (nonlinear_arith)
+                    requires
+                        2 * r <= p as nat,
+                        p % 2 == 1,
+                ;
+                assert(cap <= ((p as nat) - 1) * span) by (nonlinear_arith)
+                    requires
+                        cap as nat == 2 * r * span,
+                        2 * r <= (p as nat) - 1,
+                        span >= 1,
+                ;
+                lemma_seg_node_false(seg@, cap, (p - 1) as nat, span);
+                assert(((p as nat) - 1) * span <= (p as nat) * span) by (nonlinear_arith)
+                    requires
+                        p >= 1,
+                        span >= 1,
+                ;
+                assert(((p / 2) as nat) * (2 * span) == ((p as nat) - 1) * span) by (nonlinear_arith)
+                    requires
+                        p % 2 == 1,
+                ;
+                assert((((p / 2) as nat) + 1) * (2 * span) == ((p as nat) + 1) * span) by (nonlinear_arith)
+                    requires
+                        p % 2 == 1,
+                ;
+                assert(is_pow2(2 * span)) by {
+                    assert((2 * span) % 2 == 0);
+                    assert((2 * span) / 2 == span);
+                };
+            }
+            p = p / 2;
+            proof {
+                span = 2 * span;
+            }
+        } else {
+            proof {
+                let q = (cap as nat) / span;
+                let r = q / 2;
+                assert(cap as nat == 2 * r * span) by (nonlinear_arith)
+                    requires
+                        q == 2 * r,
+                        (cap as nat) % span == 0,
+                        q == (cap as nat) / span,
+                        span >= 1,
+                ;
+                assert((p as nat) + 2 <= 4 * r) by (nonlinear_arith)
+                    requires
+                        (p as nat) + 1 <= 4 * r,
+                        p % 2 == 0,
+                ;
+                assert(((p / 2) as nat) * (2 * span) == (p as nat) * span) by (nonlinear_arith)
+                    requires
+                        p % 2 == 0,
+                ;
+                assert((((p / 2) as nat) + 1) * (2 * span) <= 2 * cap) by (nonlinear_arith)
+                    requires
+                        cap as nat == 2 * r * span,
+                        (p as nat) + 2 <= 4 * r,
+                        p % 2 == 0,
+                        span >= 1,
+                ;
+                assert(is_pow2(2 * span)) by {
+                    assert((2 * span) % 2 == 0);
+                    assert((2 * span) / 2 == span);
+                };
+            }
+            p = p / 2;
+            proof {
+                span = 2 * span;
+            }
+        }
+    }
+    if !found {
+        proof {
+            assert(p == 1);
+            assert(span == cap as nat) by (nonlinear_arith)
+                requires
+                    cap <= 1 * span,
+                    2 * span <= 2 * cap,
+            ;
+            assert(p * span == cap as nat);
+            assert forall|k: int| 0 <= k <= hi implies !bits[k] by {
+                assert(cap + k >= p * span);
+                assert(!seg@[cap + k]);
+            };
+        }
+        return None;
+    }
+    while p < cap
+        invariant
+            is_pow2(cap as nat),
+            cap <= usize::MAX / 2,
+            bits.len() > 0,
+            bits.len() <= cap,
+            (hi as int) < bits.len(),
+            seg@.len() == 2 * cap,
+            forall|i: int| 0 <= i < bits.len() ==> #[trigger] seg@[cap + i] == bits[i],
+            forall|i: int| bits.len() <= i < cap ==> !#[trigger] seg@[cap + i],
+            forall|q: int| 1 <= q < cap ==> #[trigger] seg@[q] == (seg@[2 * q] || seg@[2 * q + 1]),
+            is_pow2(span),
+            1 <= p < 2 * cap,
+            cap <= p * span,
+            (p + 1) * span <= cap + hi,
+            seg@[p as int],
+            forall|idx: int| (p + 1) * span <= idx <= cap + hi ==> !#[trigger] seg@[idx],
+        decreases 2 * cap - p,
+    {
+        proof {
+            assert(span >= 2) by (nonlinear_arith)
+                requires
+                    p < cap,
+                    cap <= p * span,
+                    is_pow2(span),
+            ;
+            assert(span % 2 == 0);
+            let half = span / 2;
+            assert(span == 2 * half);
+            assert(seg@[p as int] == (seg@[2 * p] || seg@[2 * p + 1]));
+            assert((2 * p) * half == p * span) by (nonlinear_arith)
+                requires
+                    span == 2 * half,
+            ;
+            assert((2 * p + 1) * half == p * span + half) by (nonlinear_arith)
+                requires
+                    span == 2 * half,
+            ;
+            assert((2 * p + 2) * half == (p + 1) * span) by (nonlinear_arith)
+                requires
+                    span == 2 * half,
+            ;
+            assert((2 * p + 1) * half <= (p + 1) * span) by (nonlinear_arith)
+                requires
+                    span == 2 * half,
+                    half >= 1,
+            ;
+        }
+        if seg[2 * p + 1] {
+            p = 2 * p + 1;
+            proof {
+                span = span / 2;
+            }
+        } else {
+            proof {
+                let half = span / 2;
+                lemma_seg_node_false(seg@, cap, (2 * p + 1) as nat, half);
+            }
+            p = 2 * p;
+            proof {
+                span = span / 2;
+            }
+        }
+    }
+    let li = p - cap;
+    proof {
+        assert(span == 1) by (nonlinear_arith)
+            requires
+                p >= cap,
+                (p + 1) * span <= cap + hi,
+                hi < cap,
+                span >= 1,
+        ;
+        assert(cap + li == p);
+        assert(li < hi);
+        assert(seg@[cap + li]);
+        assert((li as int) < bits.len()) by {
+            if (li as int) >= bits.len() {
+                assert(!seg@[cap + li]);
+            }
+        };
+        assert(bits[li as int]);
+        assert forall|k: int| li < k <= hi implies !bits[k] by {
+            assert(cap + k >= (p + 1) * span);
+            assert(!seg@[cap + k]);
+        };
+    }
+    Some(li)
 }
 
 /// Leaves that stay as they were except leaf `i`, which holds a range, has a valid summary, and
@@ -381,6 +1067,28 @@ proof fn lemma_index(s: Seq<Vec<Held>>, i: int)
     lemma_flat_at(s, i);
     assert(s.take(i + 1).drop_last() =~= s.take(i));
     assert(s.take(i + 1).last() == s[i]);
+}
+
+/// Every flat index `0 <= k < flat(s).len()` falls inside some leaf `0 <= m < s.len()`.
+proof fn lemma_flat_leaf_of(s: Seq<Vec<Held>>, k: int) -> (m: int)
+    requires
+        0 <= k < flat(s).len(),
+    ensures
+        0 <= m < s.len(),
+        start(s, m) <= k < start(s, m + 1),
+    decreases s.len(),
+{
+    let n = s.len() as int;
+    lemma_index(s, n - 1);
+    lemma_start_le(s, n, n);
+    if k >= start(s, n - 1) {
+        n - 1
+    } else {
+        let m = lemma_flat_leaf_of(s.drop_last(), k);
+        assert(s.drop_last().take(m) =~= s.take(m));
+        assert(s.drop_last().take(m + 1) =~= s.take(m + 1));
+        m
+    }
 }
 
 /// Leaves start in order, the last at the end of the whole.
@@ -926,15 +1634,28 @@ impl Extents {
                 self.max_pinned_end@,
                 self.unheld_count@,
             ),
+            segs_wf(
+                self.max_pinned_end@,
+                self.unheld_count@,
+                self.unheld_seg@,
+                self.pinned_seg@,
+                self.seg_cap,
+            ),
             self@ == flat(self.leaves@),
     {
-        if !leaves_wf(
+        if !(leaves_wf(
             self.leaves@,
             self.retired@,
             self.unheld@,
             self.max_pinned_end@,
             self.unheld_count@,
-        ) {
+        ) && segs_wf(
+            self.max_pinned_end@,
+            self.unheld_count@,
+            self.unheld_seg@,
+            self.pinned_seg@,
+            self.seg_cap,
+        )) {
             assert(malformed()[0].bytes == 0);
         }
     }
@@ -951,14 +1672,25 @@ impl Extents {
             unheld: Vec::new(),
             max_pinned_end: Vec::new(),
             unheld_count: Vec::new(),
+            unheld_seg: Vec::new(),
+            pinned_seg: Vec::new(),
+            seg_cap: 0,
         };
         proof {
+            reveal(bool_seg_wf);
             assert(leaves_wf(
                 t.leaves@,
                 t.retired@,
                 t.unheld@,
                 t.max_pinned_end@,
                 t.unheld_count@,
+            ));
+            assert(segs_wf(
+                t.max_pinned_end@,
+                t.unheld_count@,
+                t.unheld_seg@,
+                t.pinned_seg@,
+                t.seg_cap,
             ));
         }
         t
@@ -998,22 +1730,20 @@ impl Extents {
         start(self.leaves@, i)
     }
 
-    /// Number of leaves in this extent tree.
-    pub(crate) fn leaf_count(&self) -> (n: usize)
-        ensures
-            n as nat == self.leaf_count_spec(),
-    {
-        self.leaves.len()
+    /// Per-leaf maximum pinned exclusive end (spec).
+    pub(crate) closed spec fn leaf_max_pinned_end_spec(&self, i: int) -> u64 {
+        self.max_pinned_end@[i]
     }
 
     /// Per-leaf maximum pinned exclusive end (`0` iff every entry in leaf `i` is marked
-    /// unheld-cached). Allows `running_reach` to scan leaves in `O(N / LEAF)` with zero hash
-    /// lookups and zero heap allocation.
+    /// unheld). Allows `running_reach` to inspect the winning leaf in `O(1)` after
+    /// [`Self::last_pinned_leaf`] locates it in `O(log N)`.
     pub(crate) fn leaf_max_pinned_end(&self, i: usize) -> (end: u64)
         requires
             ordered(self@),
             (i as nat) < self.leaf_count_spec(),
         ensures
+            end == self.leaf_max_pinned_end_spec(i as int),
             forall|j: int| 0 <= j < self.leaf_spec(i as int).len()
                 && !self.unheld_contains_spec(#[trigger] self.leaf_spec(i as int)[j])
                 ==> sat_end_spec(self.leaf_spec(i as int)[j]) <= end,
@@ -1055,6 +1785,193 @@ impl Extents {
             }
         }
         end
+    }
+
+    /// Returns the leaf index `m` containing flat index `k` (`0 <= k < self@.len()`).
+    pub(crate) proof fn lemma_leaf_of_index(&self, k: int) -> (m: int)
+        requires
+            ordered(self@),
+            0 <= k < self@.len(),
+        ensures
+            0 <= m < self.leaf_count_spec(),
+            self.leaf_start_spec(m) <= k < self.leaf_start_spec(m + 1),
+    {
+        self.lemma_wf();
+        lemma_flat_leaf_of(self.leaves@, k)
+    }
+
+    /// Proof counterpart of the `end == 0` case of [`Self::leaf_max_pinned_end`]: any leaf whose
+    /// `leaf_max_pinned_end_spec` is `0` contains only entries marked unheld.
+    pub(crate) proof fn lemma_leaf_zero_pinned_is_unheld(&self, i: int)
+        requires
+            ordered(self@),
+            0 <= i < self.leaf_count_spec(),
+            self.leaf_max_pinned_end_spec(i) == 0,
+        ensures
+            forall|j: int| 0 <= j < self.leaf_spec(i).len()
+                ==> self.unheld_contains_spec(#[trigger] self.leaf_spec(i)[j]),
+    {
+        self.lemma_wf();
+        lemma_leaf_ordered(self.leaves@, i);
+        reveal(leaf_summary_wf);
+        assert(leaf_summary_wf(
+            self.leaves@[i]@,
+            self.unheld@[i]@,
+            self.max_pinned_end@[i],
+            self.unheld_count@[i],
+        ));
+        assert forall|j: int| 0 <= j < self.leaf_spec(i).len()
+            implies self.unheld_contains_spec(#[trigger] self.leaf_spec(i)[j])
+        by {
+            let h = self.leaves@[i]@[j];
+            assert(h.bytes > 0);
+            assert(sat_end_spec(h) > 0);
+            assert(self.unheld@[i]@[j]);
+            assert(leaves_unheld_contains(self.leaves@, self.unheld@, h));
+        };
+    }
+
+    /// Returns the largest leaf index `li <= hi` that holds at least one unheld entry
+    /// (`unheld_count[li] > 0`), in `O(log N)` via `unheld_seg`.
+    fn prev_unheld_leaf(&self, hi: usize) -> (res: Option<usize>)
+        requires
+            ordered(self@),
+            (hi as nat) < self.leaf_count_spec(),
+        ensures
+            match res {
+                Some(li) => {
+                    &&& li <= hi
+                    &&& self.unheld_count@[li as int] > 0
+                    &&& forall|k: int| li < k <= hi ==> self.unheld_count@[k] == 0
+                }
+                None => forall|k: int| 0 <= k <= hi ==> self.unheld_count@[k] == 0,
+            },
+    {
+        proof {
+            self.lemma_wf();
+        }
+        if self.seg_cap > 0 {
+            let res = prev_true_leaf(
+                &self.unheld_seg,
+                self.seg_cap,
+                hi,
+                Ghost(unheld_leaf_bits(self.unheld_count@)),
+            );
+            proof {
+                let bits = unheld_leaf_bits(self.unheld_count@);
+                match res {
+                    Some(li) => {
+                        assert(bits[li as int]);
+                        assert forall|k: int| li < k <= hi implies self.unheld_count@[k] == 0 by {
+                            assert(!bits[k]);
+                        };
+                    }
+                    None => {
+                        assert forall|k: int| 0 <= k <= hi implies self.unheld_count@[k] == 0 by {
+                            assert(!bits[k]);
+                        };
+                    }
+                }
+            }
+            return res;
+        }
+        let mut idx: usize = hi;
+        loop
+            invariant
+                ordered(self@),
+                leaves_wf(
+                    self.leaves@,
+                    self.retired@,
+                    self.unheld@,
+                    self.max_pinned_end@,
+                    self.unheld_count@,
+                ),
+                idx <= hi < self.leaves@.len(),
+                forall|k: int| idx < k <= hi ==> self.unheld_count@[k] == 0,
+            decreases idx,
+        {
+            if self.unheld_count[idx] > 0 {
+                return Some(idx);
+            }
+            if idx == 0 {
+                return None;
+            }
+            idx = idx - 1;
+        }
+    }
+
+    /// Returns the highest leaf index whose `max_pinned_end` is non-zero, in `O(log N)` via
+    /// `pinned_seg`, or `None` when every range in the tree is marked unheld.
+    pub(crate) fn last_pinned_leaf(&self) -> (res: Option<usize>)
+        requires
+            ordered(self@),
+        ensures
+            match res {
+                Some(li) => {
+                    &&& (li as nat) < self.leaf_count_spec()
+                    &&& self.leaf_max_pinned_end_spec(li as int) > 0
+                    &&& forall|k: int| li < k < self.leaf_count_spec()
+                        ==> self.leaf_max_pinned_end_spec(k) == 0
+                }
+                None => forall|k: int| 0 <= k < self.leaf_count_spec()
+                    ==> self.leaf_max_pinned_end_spec(k) == 0,
+            },
+    {
+        proof {
+            self.lemma_wf();
+        }
+        let n = self.leaves.len();
+        if n == 0 {
+            return None;
+        }
+        if self.seg_cap > 0 {
+            let res = prev_true_leaf(
+                &self.pinned_seg,
+                self.seg_cap,
+                n - 1,
+                Ghost(pinned_leaf_bits(self.max_pinned_end@)),
+            );
+            proof {
+                let bits = pinned_leaf_bits(self.max_pinned_end@);
+                match res {
+                    Some(li) => {
+                        assert(bits[li as int]);
+                        assert forall|k: int| li < k < n implies self.max_pinned_end@[k] == 0 by {
+                            assert(!bits[k]);
+                        };
+                    }
+                    None => {
+                        assert forall|k: int| 0 <= k < n implies self.max_pinned_end@[k] == 0 by {
+                            assert(!bits[k]);
+                        };
+                    }
+                }
+            }
+            return res;
+        }
+        let mut idx: usize = n - 1;
+        loop
+            invariant
+                ordered(self@),
+                leaves_wf(
+                    self.leaves@,
+                    self.retired@,
+                    self.unheld@,
+                    self.max_pinned_end@,
+                    self.unheld_count@,
+                ),
+                idx < n == self.leaves@.len(),
+                forall|k: int| idx < k < n ==> self.max_pinned_end@[k] == 0,
+            decreases idx,
+        {
+            if self.max_pinned_end[idx] > 0 {
+                return Some(idx);
+            }
+            if idx == 0 {
+                return None;
+            }
+            idx = idx - 1;
+        }
     }
 
     /// Exposes the exact partition of `self@` into leaves `0..self.leaf_count_spec()` so callers
@@ -1146,9 +2063,11 @@ impl Extents {
 
     /// Walks held ranges reaching strictly past `bound_bytes` (`offset + bytes > bound_bytes`)
     /// in **reverse offset order** (tail leaf first) starting strictly before `upper_exclusive`
-    /// (or at the arena tail when `None`), returning at most `limit` ranges in `O(log n + limit)`.
+    /// (or at the arena tail when `None`), returning at most `limit` ranges.
     ///
-    /// When `skip_pinned_leaves` is `true`, any leaf with `unheld_count == 0` is skipped in O(1).
+    /// When `skip_pinned_leaves` is `true`, any leaf with `unheld_count == 0` is jumped over in
+    /// `O(log N)` via [`Self::prev_unheld_leaf`] (`unheld_seg`), and total loop steps are capped
+    /// at `limit * LEAF` so mixed pinned/unheld leaves never cause unbounded scanning.
     /// Returns `(batch, has_more, next_upper_exclusive)`.
     pub(crate) fn tail_past_bounded(
         &self,
@@ -1191,7 +2110,13 @@ impl Extents {
             }
         };
         let mut v: Vec<Held> = Vec::new();
-        while have_pos && v.len() < limit
+        let max_steps: usize = if limit <= usize::MAX / LEAF {
+            limit * LEAF
+        } else {
+            usize::MAX
+        };
+        let mut steps: usize = 0;
+        while have_pos && v.len() < limit && steps < max_steps
             invariant
                 ordered(self@),
                 leaves_wf(
@@ -1201,21 +2126,35 @@ impl Extents {
                     self.max_pinned_end@,
                     self.unheld_count@,
                 ),
+                segs_wf(
+                    self.max_pinned_end@,
+                    self.unheld_count@,
+                    self.unheld_seg@,
+                    self.pinned_seg@,
+                    self.seg_cap,
+                ),
                 n == self.leaves@.len(),
                 have_pos ==> li < n && lj < self.leaves@[li as int]@.len(),
                 v@.len() <= limit,
-            decreases
-                (if have_pos { 1nat } else { 0nat }),
-                li,
-                lj,
+                steps <= max_steps,
+            decreases max_steps - steps,
         {
             if skip_pinned_leaves && self.unheld_count[li] == 0 {
                 if li == 0 {
                     have_pos = false;
-                } else {
-                    li = li - 1;
-                    lj = self.leaves[li].len() - 1;
+                    break;
                 }
+                match self.prev_unheld_leaf(li - 1) {
+                    Some(prev_li) => {
+                        li = prev_li;
+                        lj = self.leaves[li].len() - 1;
+                    }
+                    None => {
+                        have_pos = false;
+                        break;
+                    }
+                }
+                steps = steps + 1;
                 continue;
             }
             let e = self.leaves[li][lj];
@@ -1242,6 +2181,22 @@ impl Extents {
                 lj = self.leaves[li].len() - 1;
             } else {
                 have_pos = false;
+            }
+            steps = steps + 1;
+        }
+        if have_pos && skip_pinned_leaves && self.unheld_count[li] == 0 {
+            if li == 0 {
+                have_pos = false;
+            } else {
+                match self.prev_unheld_leaf(li - 1) {
+                    Some(prev_li) => {
+                        li = prev_li;
+                        lj = self.leaves[li].len() - 1;
+                    }
+                    None => {
+                        have_pos = false;
+                    }
+                }
             }
         }
         if have_pos {
@@ -1436,7 +2391,17 @@ impl Extents {
         proof {
             assert(v@.subrange(0, k as int) =~= v@);
         }
-        Extents { leaves, retired, unheld, max_pinned_end, unheld_count }
+        let (unheld_seg, pinned_seg, seg_cap) = build_segs(&max_pinned_end, &unheld_count);
+        Extents {
+            leaves,
+            retired,
+            unheld,
+            max_pinned_end,
+            unheld_count,
+            unheld_seg,
+            pinned_seg,
+            seg_cap,
+        }
     }
 
     /// The first leaf whose last range starts at or after `x`: every leaf before it lies wholly
@@ -1532,6 +2497,13 @@ impl Extents {
                 self.unheld@,
                 self.max_pinned_end@,
                 self.unheld_count@,
+            ),
+            segs_wf(
+                self.max_pinned_end@,
+                self.unheld_count@,
+                self.unheld_seg@,
+                self.pinned_seg@,
+                self.seg_cap,
             ),
             self@ == flat(self.leaves@),
             res.0 <= self.leaves@.len(),
@@ -1774,6 +2746,13 @@ impl Extents {
                 final(self).max_pinned_end@,
                 final(self).unheld_count@,
             ),
+            segs_wf(
+                final(self).max_pinned_end@,
+                final(self).unheld_count@,
+                final(self).unheld_seg@,
+                final(self).pinned_seg@,
+                final(self).seg_cap,
+            ),
             flat(final(self).leaves@) == flat(old(self).leaves@),
             forall|h: Held| leaves_unheld_contains(final(self).leaves@, final(self).unheld@, h)
                 ==> leaves_unheld_contains(old(self).leaves@, old(self).unheld@, h),
@@ -1819,6 +2798,10 @@ impl Extents {
         self.max_pinned_end.insert(i + 1, r_mp);
         self.unheld_count.set(i, l_uc);
         self.unheld_count.insert(i + 1, r_uc);
+        let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+        self.unheld_seg = u_seg;
+        self.pinned_seg = p_seg;
+        self.seg_cap = cap;
         proof {
             let u = self.leaves@;
             let uf = self.unheld@;
@@ -1961,6 +2944,10 @@ impl Extents {
         self.unheld.push(flags);
         self.max_pinned_end.push(end);
         self.unheld_count.push(0);
+        let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+        self.unheld_seg = u_seg;
+        self.pinned_seg = p_seg;
+        self.seg_cap = cap;
         proof {
             reveal(leaf_summary_wf);
             assert(self.leaves@ =~= seq![leaf]);
@@ -1990,6 +2977,13 @@ impl Extents {
                 old(self).max_pinned_end@,
                 old(self).unheld_count@,
             ),
+            segs_wf(
+                old(self).max_pinned_end@,
+                old(self).unheld_count@,
+                old(self).unheld_seg@,
+                old(self).pinned_seg@,
+                old(self).seg_cap,
+            ),
             i < old(self).leaves@.len(),
             j <= old(self).leaves@[i as int]@.len(),
             g == start(old(self).leaves@, i as int) + j,
@@ -2000,6 +2994,13 @@ impl Extents {
                 final(self).unheld@,
                 final(self).max_pinned_end@,
                 final(self).unheld_count@,
+            ),
+            segs_wf(
+                final(self).max_pinned_end@,
+                final(self).unheld_count@,
+                final(self).unheld_seg@,
+                final(self).pinned_seg@,
+                final(self).seg_cap,
             ),
             flat(final(self).leaves@) == flat(old(self).leaves@).insert(g, e),
             i < final(self).leaves@.len(),
@@ -2037,6 +3038,22 @@ impl Extents {
         self.unheld.set(i, flags);
         self.max_pinned_end.set(i, mp);
         self.unheld_count.set(i, uc);
+        update_bool_seg(
+            &mut self.unheld_seg,
+            self.seg_cap,
+            i,
+            uc > 0,
+            Ghost(unheld_leaf_bits(uc0)),
+            Ghost(unheld_leaf_bits(self.unheld_count@)),
+        );
+        update_bool_seg(
+            &mut self.pinned_seg,
+            self.seg_cap,
+            i,
+            mp > 0,
+            Ghost(pinned_leaf_bits(mp0)),
+            Ghost(pinned_leaf_bits(self.max_pinned_end@)),
+        );
         if is_retired_exec(e.hold) {
             self.retired.set(i, true);
         }
@@ -2076,7 +3093,7 @@ impl Extents {
         grown
     }
 
-    /// The view of a tree with well-formed leaves is their ranges.
+    /// The view of a tree with well-formed leaves and segment trees is their ranges.
     proof fn lemma_wf_view(&self)
         requires
             leaves_wf(
@@ -2085,6 +3102,13 @@ impl Extents {
                 self.unheld@,
                 self.max_pinned_end@,
                 self.unheld_count@,
+            ),
+            segs_wf(
+                self.max_pinned_end@,
+                self.unheld_count@,
+                self.unheld_seg@,
+                self.pinned_seg@,
+                self.seg_cap,
             ),
         ensures
             self@ == flat(self.leaves@),
@@ -2104,6 +3128,13 @@ impl Extents {
                 self.unheld@,
                 self.max_pinned_end@,
                 self.unheld_count@,
+            ),
+            segs_wf(
+                self.max_pinned_end@,
+                self.unheld_count@,
+                self.unheld_seg@,
+                self.pinned_seg@,
+                self.seg_cap,
             ),
             self@ == flat(self.leaves@),
             res.0 < self.leaves@.len(),
@@ -2221,6 +3252,22 @@ impl Extents {
         self.unheld.set(i, flags);
         self.max_pinned_end.set(i, mp);
         self.unheld_count.set(i, uc);
+        update_bool_seg(
+            &mut self.unheld_seg,
+            self.seg_cap,
+            i,
+            uc > 0,
+            Ghost(unheld_leaf_bits(uc0)),
+            Ghost(unheld_leaf_bits(self.unheld_count@)),
+        );
+        update_bool_seg(
+            &mut self.pinned_seg,
+            self.seg_cap,
+            i,
+            mp > 0,
+            Ghost(pinned_leaf_bits(mp0)),
+            Ghost(pinned_leaf_bits(self.max_pinned_end@)),
+        );
         proof {
             let uf = self.unheld@;
             assert(uf =~= f0.update(i as int, flags));
@@ -2313,6 +3360,22 @@ impl Extents {
         self.unheld.set(i, flags);
         self.max_pinned_end.set(i, mp);
         self.unheld_count.set(i, uc);
+        update_bool_seg(
+            &mut self.unheld_seg,
+            self.seg_cap,
+            i,
+            uc > 0,
+            Ghost(unheld_leaf_bits(uc0)),
+            Ghost(unheld_leaf_bits(self.unheld_count@)),
+        );
+        update_bool_seg(
+            &mut self.pinned_seg,
+            self.seg_cap,
+            i,
+            mp > 0,
+            Ghost(pinned_leaf_bits(mp0)),
+            Ghost(pinned_leaf_bits(self.max_pinned_end@)),
+        );
         if is_retired_exec(hold) {
             self.retired.set(i, true);
         }
@@ -2399,6 +3462,10 @@ impl Extents {
             self.unheld.remove(i);
             self.max_pinned_end.remove(i);
             self.unheld_count.remove(i);
+            let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+            self.unheld_seg = u_seg;
+            self.pinned_seg = p_seg;
+            self.seg_cap = cap;
             proof {
                 lemma_flat_drop(u, i as int);
                 assert(self.leaves@ =~= u.remove(i as int));
@@ -2463,6 +3530,22 @@ impl Extents {
             let (mp, uc) = compute_leaf_summary(&self.leaves[i], &self.unheld[i]);
             self.max_pinned_end.set(i, mp);
             self.unheld_count.set(i, uc);
+            update_bool_seg(
+                &mut self.unheld_seg,
+                self.seg_cap,
+                i,
+                uc > 0,
+                Ghost(unheld_leaf_bits(uc0)),
+                Ghost(unheld_leaf_bits(self.unheld_count@)),
+            );
+            update_bool_seg(
+                &mut self.pinned_seg,
+                self.seg_cap,
+                i,
+                mp > 0,
+                Ghost(pinned_leaf_bits(mp0)),
+                Ghost(pinned_leaf_bits(self.max_pinned_end@)),
+            );
             proof {
                 let u = self.leaves@;
                 let uf = self.unheld@;
@@ -2522,6 +3605,13 @@ impl Extents {
                 final(self).max_pinned_end@,
                 final(self).unheld_count@,
             ),
+            segs_wf(
+                final(self).max_pinned_end@,
+                final(self).unheld_count@,
+                final(self).unheld_seg@,
+                final(self).pinned_seg@,
+                final(self).seg_cap,
+            ),
             flat(final(self).leaves@) == flat(old(self).leaves@),
             forall|h: Held| leaves_unheld_contains(final(self).leaves@, final(self).unheld@, h)
                 ==> leaves_unheld_contains(old(self).leaves@, old(self).unheld@, h),
@@ -2568,6 +3658,10 @@ impl Extents {
         self.unheld.set(i, flags);
         self.max_pinned_end.set(i, mp);
         self.unheld_count.set(i, uc);
+        let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+        self.unheld_seg = u_seg;
+        self.pinned_seg = p_seg;
+        self.seg_cap = cap;
         if marked {
             self.retired.set(i, true);
         }
@@ -2865,9 +3959,14 @@ impl Extents {
             }
             i = i + 1;
         }
+        let (u_seg, p_seg, cap) = build_segs(&self.max_pinned_end, &self.unheld_count);
+        self.unheld_seg = u_seg;
+        self.pinned_seg = p_seg;
+        self.seg_cap = cap;
         proof {
             assert(s.take(i as int) =~= s);
             let ff = flat(self.leaves@);
+            self.lemma_wf_view();
             assert(self@ == ff);
             assert forall|x: Held| w.contains(x) && is_due(x.hold, due@) implies free_in(ff, x.offset as int, x.bytes as int) by {
                 assert forall|y: Held| ff.contains(y) implies w.contains(y) && y.offset != x.offset by {

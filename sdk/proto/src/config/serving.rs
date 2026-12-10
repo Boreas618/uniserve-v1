@@ -349,12 +349,12 @@ pub struct KvCacheConfig {
     #[serde(with = "values::optional_duration")]
     #[reload(step)]
     pub prefetch_timeout_per_ki_token: Option<Duration>,
-    /// How long a prefill replica keeps the KV of a request it transferred for the decode
-    /// replica to import, at most: the decode replica's import returns it earlier
-    /// ([`DEFAULT_LEASE`] unless stated).
-    #[serde(with = "values::duration")]
+    /// Optional maximum duration a prefill replica keeps the KV of a request it transferred for
+    /// the decode replica to import; the decode replica's import returns it earlier. `None`
+    /// derives the lease from runtime transport/admission policy.
+    #[serde(with = "values::optional_duration")]
     #[reload(step)]
-    pub lease: Duration,
+    pub lease: Option<Duration>,
     /// Hardware write-protection mode for the device KV cache (`"always"` or `"off"`).
     /// Changes the device arena mapping structure, so a change takes effect on a new epoch.
     /// Omitted from serialized JSON when equal to the default (`"always"`) so rolling back to an
@@ -389,11 +389,6 @@ pub fn switched_off(previous: Option<&bool>, next: &bool) -> crate::reload::Effe
     }
 }
 
-/// How long a prefill replica keeps a handoff's KV for its import when the deployment states no
-/// `kv_cache_config.lease`: thirty seconds, beyond the time a decode replica takes to admit a
-/// request whose prompt another replica computed.
-pub const DEFAULT_LEASE: Duration = Duration::from_secs(30);
-
 impl Default for KvCacheConfig {
     fn default() -> Self {
         Self {
@@ -409,7 +404,7 @@ impl Default for KvCacheConfig {
             boundary_interval: DEFAULT_BOUNDARY_INTERVAL,
             prefetch_timeout_base: None,
             prefetch_timeout_per_ki_token: None,
-            lease: DEFAULT_LEASE,
+            lease: None,
             write_protection: WriteProtection::Always,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
         }

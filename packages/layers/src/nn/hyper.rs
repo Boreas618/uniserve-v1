@@ -28,15 +28,6 @@ const HYPER_CUDA: Source = Source::Cuda {
     module: "hyper_build",
 };
 
-const HYPER_MIXER_CUDA: Source = Source::Cuda {
-    files: &[
-        hlse::kernel_file!("build.py", "hyper/hyper_mixer_build.py"),
-        hlse::kernel_file!("hyper_mixer.cu", "hyper/hyper_mixer.cu"),
-        hlse::kernel_file!("hyper_mixer.h", "hyper/hyper_mixer.h"),
-    ],
-    module: "build",
-};
-
 /// Normalizes each row of `x` (`[rows, width]`) by zero-centred `gain` (`1 + gain`).
 pub fn centred_rms_norm(x: &Tensor, gain: &Tensor, eps: f32) -> Result<Tensor> {
     let mut out = x.like();
@@ -337,62 +328,12 @@ impl HyperConnection {
 
     /// Normalizes and mixes `streams` (`[tokens, C · H]`) into the read-out representation
     /// `[tokens, H]` for a terminal mixer (`injects == false`).
-    ///
-    /// On SM10x devices (`capability >= (10, 0)`) when matching the compiled `hyper_mixer.cu`
-    /// BF16 template contract (`tokens <= 128`), fuses all five steps (`hc_norm`, `down`,
-    /// `low_act`, `up`, `mix_gate`) into one cooperative PDL kernel over raw weights without
-    /// materializing `[tokens, C · H]` gate activations.
     pub fn norm_mix(&self, streams: &Tensor) -> Result<Tensor> {
-        use crate::ops::{SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS};
-
-        const FUSED_MAX_TOKENS: usize = 128;
-        const FUSED_SPLITS: usize = 8;
-
-        let tokens = streams.len();
-        if tokens == 0 {
+        if streams.is_empty() {
             return Ok(Tensor::temporary(
                 &[0, self.streams.hidden],
                 streams.dtype(),
             ));
-        }
-
-        if !self.injects
-            && tokens <= FUSED_MAX_TOKENS
-            && streams.dtype() == DType::Bf16
-            && self.streams.streams == SPARSE_STREAMS
-            && self.streams.hidden == SPARSE_HIDDEN
-            && self.rank == SPARSE_GATE_RANK
-            && self.hc_norm.weight().dtype() == DType::Bf16
-            && compute::properties()?.capability >= (10, 0)
-            && let Some(down_w) = self.input_mix_weight_down.dense_weight()
-            && let Some(up_w) = self.input_mix_weight_up.dense_weight()
-            && down_w.dtype() == DType::Bf16
-            && up_w.dtype() == DType::Bf16
-        {
-            let streams = streams.contiguous()?;
-            let width = self.streams.width();
-            let mut norm_buf = Tensor::temporary(&[tokens, width], DType::Bf16);
-            let mut partial_buf = Tensor::temporary(&[tokens, FUSED_SPLITS, self.rank], DType::F32);
-            let mut low_buf = Tensor::temporary(&[tokens, self.rank], DType::Bf16);
-            let mut out = Tensor::temporary(&[tokens, self.streams.hidden], DType::Bf16);
-            let module = compute::module(HYPER_MIXER_CUDA, &[])?;
-            compute::launch(
-                &module,
-                Grid::linear(1),
-                &mut [
-                    Arg::Read(&streams),
-                    Arg::Read(self.hc_norm.weight()),
-                    Arg::Read(down_w),
-                    Arg::Read(up_w),
-                    Arg::Write(&mut norm_buf),
-                    Arg::Write(&mut partial_buf),
-                    Arg::Write(&mut low_buf),
-                    Arg::Write(&mut out),
-                    Arg::from(self.hc_norm.eps()),
-                    Arg::from(tokens),
-                ],
-            )?;
-            return Ok(out);
         }
 
         let (mixed, _) = self.mix(&self.norm(streams)?)?;

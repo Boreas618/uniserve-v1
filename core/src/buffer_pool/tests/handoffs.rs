@@ -3146,3 +3146,254 @@ fn cross_repr_imported_prefix_commits_into_cache_and_publishes_to_dual_ro() {
     assert_eq!(restored.imported_sources_for(2), 0);
     assert!(restored.check().is_ok());
 }
+
+/// Verifies that `Extents`'s `unheld` / `pinned_seg` summaries cover unheld (`refs == 1`)
+/// `imported_sources` blocks, so:
+/// 1. `running_reach` excludes unheld imported tail blocks;
+/// 2. `SetTarget` (`converge_target_slice` with `skip_pinned_leaves = true`) evicts unheld
+///    imported tail blocks and shrinks the arena without disturbing live pinned imported blocks.
+#[test]
+fn set_target_converge_evicts_unheld_imported_sources_with_skip_pinned_leaves() {
+    use crate::buffer_pool::ClientId;
+    use crate::storage::{Group, Open, Region as OpenRegion, TransportCode, VERSIONS};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut pool = BufferPool::new((1_000_000, 1_000_000));
+    let open_session = |tag: &str, epoch: u64, pages: u32, enc: [u8; 32]| Open {
+        oldest: VERSIONS.oldest(),
+        newest: Some(VERSIONS.newest()),
+        epoch,
+        trial: false,
+        regions: vec![
+            OpenRegion {
+                name: format!("kv-{tag}"),
+                tier: Medium::Device,
+                space: format!("dev-{tag}"),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: pages + 1,
+                limit: pages + 1,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            OpenRegion {
+                name: format!("slots-{tag}"),
+                tier: Medium::Device,
+                space: format!("slot-{tag}"),
+                unit_bytes: 8,
+                part_bytes: 8,
+                reserved: 1,
+                units: 4,
+                limit: 5,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![Class {
+            units: 1,
+            host: None,
+            tensors: [0u8; 32],
+            encoding: enc,
+            context: Some(Context::Appended { positions: 64 }),
+            pages: vec![(PAGE, PAGE)],
+        }],
+        trajectory: 0,
+        groups: vec![Group {
+            id: GroupId(0),
+            memory: format!("gpu-{tag}"),
+            slots: 1,
+            regions: vec![vec![0]],
+            receives: Vec::new(),
+            parts: vec![vec![("host".to_owned(), 0)]],
+        }],
+        schedulers: vec![vec![GroupId(0)]],
+    };
+
+    let n1 = pool
+        .admit(1, &open_session("src", 1, 4, [1u8; 32]))
+        .expect("admit src");
+    let n2 = pool
+        .admit(2, &open_session("dst", 2, 4, [2u8; 32]))
+        .expect("admit dst");
+    let (kv1, kv2_u8) = (u32::from(n1[0].0), n2[0].0);
+    let kv2 = u32::from(kv2_u8);
+
+    let mut free: BTreeMap<u32, BTreeSet<u64>> = BTreeMap::new();
+    free.insert(kv1, (1..=4u64).map(|p| p * PAGE).collect());
+    free.insert(kv2, (1..=4u64).map(|p| p * PAGE).collect());
+
+    let answer = |pool: &mut BufferPool, free: &mut BTreeMap<u32, BTreeSet<u64>>| {
+        while let Some(out) = pool.next_asked() {
+            match out {
+                PoolOutput::Allocate(alloc) => {
+                    let mut reply = Vec::with_capacity(alloc.demands().len());
+                    for d in alloc.demands() {
+                        reply.push(free.get_mut(&d.arena).and_then(|s| s.pop_first()));
+                    }
+                    crate::machine::Machine::take(pool, alloc.answer(reply));
+                }
+                PoolOutput::Migrate(m) => {
+                    crate::machine::Machine::take(pool, m.answer(Vec::new()));
+                }
+                PoolOutput::Move(mv) => {
+                    crate::machine::Machine::take(pool, mv.finished(true, Vec::new()));
+                }
+                PoolOutput::Freed { pages, .. } => {
+                    for p in &pages {
+                        free.entry(p.arena).or_default().insert(p.offset);
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    let q1: (ClientId, u16) = (1, 0);
+    let q2: (ClientId, u16) = (2, 0);
+    let mut seq = 0u64;
+    let ask = |pool: &mut BufferPool,
+               free: &mut BTreeMap<u32, BTreeSet<u64>>,
+               seq: &mut u64,
+               q: (ClientId, u16),
+               req: Request| {
+        *seq += 1;
+        let rid = RequestId(*seq);
+        pool.take(q, rid, req);
+        answer(pool, free);
+        let mut out = Vec::new();
+        while let Some((cq, crid, comp)) = pool.next_completion() {
+            out.push((cq, crid, comp));
+        }
+        (rid, out)
+    };
+
+    // Session 1 commits and lends positions 0 and 1.
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Attach {
+            owner: OwnerId(1),
+            group: GroupId(0),
+        },
+    );
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Grow {
+            group: GroupId(0),
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 128)])],
+        },
+    );
+    for at in 0..2u32 {
+        let _ = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q1,
+            Request::Commit {
+                owner: OwnerId(1),
+                class: 0,
+                at,
+                key: key(70 + at as u8),
+                tokens: 64,
+                after: Vec::new(),
+            },
+        );
+    }
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q1,
+        Request::Lend {
+            owner: OwnerId(1),
+            lease: 100_000,
+            after: Vec::new(),
+        },
+    );
+
+    // Session 2 imports position 0 into live owner 10 (page 1, stays pinned) and position 1 into
+    // owner 11 (page 2, then detached so it becomes an unheld `imported_sources` tail block).
+    for (ow, at) in [(10u64, 0u32), (11u64, 1u32)] {
+        let _ = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Attach {
+                owner: OwnerId(ow),
+                group: GroupId(0),
+            },
+        );
+        let (imp_id, _) = ask(
+            &mut pool,
+            &mut free,
+            &mut seq,
+            q2,
+            Request::Import {
+                owner: OwnerId(ow),
+                tables: vec![(0, at, 1)],
+                lender: Lender {
+                    endpoint: None,
+                    session: 1,
+                    owner: OwnerId(1),
+                },
+                push: false,
+                transport: TransportCode(0),
+                trace: 0,
+            },
+        );
+        assert_eq!(pool.next_started(), Some((q2, imp_id)));
+        pool.ended((q2, imp_id), true);
+        answer(&mut pool, &mut free);
+        while pool.next_completion().is_some() {}
+    }
+    assert_eq!(pool.imported_sources_for(2), 2);
+    // Both imported blocks are pinned while owners 10 and 11 hold them.
+    assert_eq!(pool.running_reach(kv2_u8), 3 * PAGE);
+
+    // Detach owner 11: page 2 becomes an unheld (`refs == 1`) `imported_sources` tail block.
+    // `running_reach` must immediately drop to 2 * PAGE (excluding the unheld imported block).
+    let _ = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::Detach {
+            owner: OwnerId(11),
+            after: Vec::new(),
+        },
+    );
+    assert_eq!(pool.imported_sources_for(2), 2);
+    assert_eq!(pool.running_reach(kv2_u8), 2 * PAGE);
+
+    // `SetTarget` to 2 * PAGE: `converge_target_slice` (with `skip_pinned_leaves = true`) must
+    // find and evict the unheld imported tail block at page 2 and shrink `kv2` down to 2 units
+    // without disturbing live owner 10 at page 1.
+    let (_, comps) = ask(
+        &mut pool,
+        &mut free,
+        &mut seq,
+        q2,
+        Request::SetTarget {
+            arena: kv2,
+            bytes: 2 * PAGE,
+        },
+    );
+    assert!(
+        comps
+            .iter()
+            .any(|(_, _, c)| *c == Completion::Resized { bytes: 2 * PAGE }),
+        "SetTarget must evict unheld imported tail block and shrink to 2 * PAGE, got: {comps:?}"
+    );
+    assert_eq!(pool.region_units(kv2_u8), 2);
+    assert_eq!(pool.imported_sources_for(2), 1);
+    assert_eq!(pool.running_reach(kv2_u8), 2 * PAGE);
+    assert!(pool.check().is_ok());
+}

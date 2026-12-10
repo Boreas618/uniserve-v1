@@ -873,6 +873,7 @@ impl BufferPool {
                             self.paging.places.map_view(),
                             self.store.blocks@,
                             self.store.cache.vals_spec(),
+                            self.handoffs.imported_by_block.dom_spec(),
                         );
                     }
                 }
@@ -1037,8 +1038,9 @@ impl BufferPool {
         }
     }
 
-    /// Marks every live page of `bid` unheld-cached in its owning arena's extent tree when `bid`
-    /// is currently live, device-cached, and held only by its cache entry (`refs <= 1`).
+    /// Marks every live page of `bid` unheld in its owning arena's extent tree when `bid` is
+    /// currently live, indexed as a device-cached block or session-scoped imported source, and
+    /// held only by that single index entry (`refs <= 1`).
     pub(crate) fn mark_block_unheld(&mut self, bid: BlockId)
         requires
             old(self).inv(),
@@ -1068,7 +1070,9 @@ impl BufferPool {
             Some(b) => b.refs <= 1 && b.paged.is_some(),
             None => false,
         };
-        if !is_unheld || !self.is_block_cached_device(bid) {
+        let is_indexable = self.is_block_cached_device(bid)
+            || self.handoffs.imported_source_key(bid).is_some();
+        if !is_unheld || !is_indexable {
             return;
         }
         let mut to_mark: Vec<(u32, u64)> = Vec::new();
@@ -1138,7 +1142,7 @@ impl BufferPool {
                 self._ghost_priv@ == old(self)._ghost_priv@,
                 self._ghost_commit@ == old(self)._ghost_commit@,
                 self._ghost_closing@ == old(self)._ghost_closing@,
-                super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), bid),
+                super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), self.handoffs.imported_by_block.dom_spec(), bid),
                 forall|j: int| 0 <= j < to_mark@.len() ==> {
                     &&& (#[trigger] to_mark@[j]).0 <= 255
                     &&& self.paging.places.dom_spec().contains(to_mark@[j])
@@ -1182,7 +1186,7 @@ impl BufferPool {
                             &&& self.paging.places.dom_spec().contains((idx, h.offset))
                             &&& {
                                 let b2 = self.paging.places.map_view()[(idx, h.offset)] as BlockId;
-                                &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), b2)
+                                &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), self.handoffs.imported_by_block.dom_spec(), b2)
                                 &&& super::block_lists_place(self.store.blocks@[b2 as int].unwrap(), idx, h.offset)
                             }
                         } by {
@@ -1243,6 +1247,23 @@ impl BufferPool {
                 di = di + 1;
             }
             ci = ci + 1;
+        }
+        let mut ii: usize = 0;
+        while ii < self.handoffs.imported_sources.len()
+            invariant
+                self.inv(),
+                0 <= ii <= self.handoffs.imported_sources.vals_spec().len(),
+            decreases self.handoffs.imported_sources.vals_spec().len() - ii,
+        {
+            let bid = *self.handoffs.imported_sources.val_at(ii);
+            if bid < self.store.blocks.len() {
+                if let Some(b) = &self.store.blocks[bid] {
+                    if b.refs <= 1 && b.paged.is_some() {
+                        bids.push(bid);
+                    }
+                }
+            }
+            ii = ii + 1;
         }
         let mut i: usize = 0;
         while i < bids.len()
@@ -1735,6 +1756,7 @@ impl BufferPool {
                         self.paging.places.map_view(),
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
+                        self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
                 self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
@@ -1777,6 +1799,7 @@ impl BufferPool {
                         self.paging.places.map_view(),
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
+                        self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
                 self.drain_ledger_outputs(queue, lessee, first_arena, outputs)
@@ -1858,6 +1881,7 @@ impl BufferPool {
                         self.paging.places.map_view(),
                         self.store.blocks@,
                         self.store.cache.vals_spec(),
+                        self.handoffs.imported_by_block.dom_spec(),
                     );
                 }
                 let tag_arena = self.upcall_arena(queue, lessee, first_arena);
@@ -1953,6 +1977,7 @@ impl BufferPool {
                                 self.paging.places.map_view(),
                                 self.store.blocks@,
                                 self.store.cache.vals_spec(),
+                                self.handoffs.imported_by_block.dom_spec(),
                             );
                         }
                         let _ = self.paging.dirty_ledgers.remove(&queue);
@@ -2620,7 +2645,7 @@ impl BufferPool {
                 &&& self.paging.places.dom_spec().contains((idx, h.offset))
                 &&& {
                     let b2 = self.paging.places.map_view()[(idx, h.offset)] as BlockId;
-                    &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), b2)
+                    &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), self.handoffs.imported_by_block.dom_spec(), b2)
                     &&& super::block_lists_place(self.store.blocks@[b2 as int].unwrap(), idx, h.offset)
                 }
             } by {
@@ -2663,7 +2688,7 @@ impl BufferPool {
                     &&& self.paging.places.dom_spec().contains((idx, h.offset))
                     &&& {
                         let b2 = self.paging.places.map_view()[(idx, h.offset)] as BlockId;
-                        &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), b2)
+                        &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), self.handoffs.imported_by_block.dom_spec(), b2)
                         &&& super::block_lists_place(self.store.blocks@[b2 as int].unwrap(), idx, h.offset)
                     }
                 } by {
@@ -2790,6 +2815,7 @@ impl BufferPool {
                 self.paging.places.map_view(),
                 self.store.blocks@,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
             );
         }
     }
@@ -3057,6 +3083,7 @@ impl BufferPool {
                 pre_blocks,
                 self.store.blocks@,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
                 bid,
                 (from.arena, from.offset),
                 to_place,
@@ -6650,7 +6677,7 @@ impl BufferPool {
                             &&& self.paging.places.dom_spec().contains((idx, h.offset))
                             &&& {
                                 let b2 = self.paging.places.map_view()[(idx, h.offset)] as BlockId;
-                                &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), b2)
+                                &&& super::block_unheld_cached_fields(self.store.blocks@, self.store.cache.vals_spec(), self.handoffs.imported_by_block.dom_spec(), b2)
                                 &&& super::block_lists_place(self.store.blocks@[b2 as int].unwrap(), idx, h.offset)
                             }
                         } by {
@@ -6792,15 +6819,12 @@ impl BufferPool {
         self.retire_ledgers(None);
     }
 
-    /// Returns to their allocators the retired bytes no step can read any more without issuing
-    /// synthetic `Advance` inputs or scanning clean ledgers (`S9-006`).
-    ///
-    /// A handler that gives up a block's last reference (a release, an eviction, a detach, a
-    /// lend whose lease passes) retires its pages under stamps already reached
-    /// ([`Self::release_pages`]), marking that ledger in [`Self::dirty_ledgers`]. This flushes
-    /// only dirty ledgers via [`Self::ledger_flush_retired`] and retires any flushed closed
-    /// ledger that now holds nothing and is unmapped by open sessions.
-    pub(crate) fn return_due(&mut self)
+    /// Flushes all dirty ledgers (`ledger_flush_retired` + `apply`) without invoking target
+    /// convergence. When `retire_empty` is `true`, immediately retires flushed closed ledgers
+    /// that hold nothing and are unmapped by open sessions; otherwise returns the drained ledger
+    /// list so [`Self::return_due`] can converge pending declarative shrink targets before
+    /// retiring empty closed ledgers.
+    pub(crate) fn flush_dirty_ledgers(&mut self, retire_empty: bool) -> (flushed: Vec<LedgerId>)
         requires
             old(self).inv(),
         ensures
@@ -6818,7 +6842,7 @@ impl BufferPool {
             reveal(super::dirty_ledgers_wf);
         }
         if self.paging.dirty_ledgers.len() == 0 {
-            return;
+            return Vec::new();
         }
         let mut dirty: Vec<LedgerId> = Vec::with_capacity(self.paging.dirty_ledgers.len());
         let mut i: usize = 0;
@@ -6851,72 +6875,136 @@ impl BufferPool {
             let queue = dirty[k];
             let effects = self.ledger_flush_retired(queue);
             self.apply(effects);
-            // Automatically converge any pending declarative shrink target (`target_units`) on
-            // arenas belonging to this flushed ledger once tail pages return.
-            let mut shrink_targets: Vec<(u8, u64, u32)> = Vec::new();
-            if let Some(lidx) = self.paging.ledger_find(queue) {
-                let arenas = self.paging.ledgers.val_at(lidx).arenas();
-                let mut ai: usize = 0;
-                while ai < arenas.len()
-                    invariant
-                        self.inv(),
-                        0 <= ai <= arenas@.len(),
-                    decreases arenas@.len() - ai,
-                {
-                    let idx = arenas[ai].index();
-                    if idx <= 255 && (idx as usize) < self.topology.regions.len() {
-                        let r = idx as u8;
-                        let reg = &self.topology.regions[r as usize];
-                        if let Some(tu) = reg.target_units() {
-                            if tu < reg.units() {
-                                let tb = super::util::sat_mul_u64(tu as u64, reg.part_bytes);
-                                shrink_targets.push((r, tb, tu));
-                            }
-                        }
-                    }
-                    ai = ai + 1;
-                }
+            if retire_empty {
+                self.retire_empty_closed_ledger(queue);
             }
-            let mut si: usize = 0;
-            while si < shrink_targets.len()
-                invariant
-                    self.inv(),
-                    held_eq(self._ghost_held@, old(self)._ghost_held@),
-                    held_eq(self._ghost_priv@, old(self)._ghost_priv@),
-                    self._ghost_commit@ == old(self)._ghost_commit@,
-                    keeps_outputs(*old(self), *self),
-                    self.workload.now == old(self).workload.now,
-                    self.topology.regions@.len() == old(self).topology.regions@.len(),
-                    self.topology.sessions == old(self).topology.sessions,
-                    super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
-                    0 <= si <= shrink_targets@.len(),
-                decreases shrink_targets@.len() - si,
+            k = k + 1;
+        }
+        dirty
+    }
+
+    /// Retires `queue` when its lessee session is closed, it holds no extents, and no open
+    /// session maps any of its arenas.
+    fn retire_empty_closed_ledger(&mut self, queue: LedgerId)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@ == old(self).topology.regions@,
+            final(self).topology.sessions == old(self).topology.sessions,
+    {
+        if let Some(lidx) = self.paging.ledger_find(queue) {
+            let lessee = self.paging.ledgers.val_at(lidx).lessee();
+            if self.topology.sessions_find(lessee.0).is_none()
+                && self.paging.ledgers.val_at(lidx).holds_nothing()
+                && !self.mapped_by_open(lidx, None)
             {
-                let (r, tb, tu) = shrink_targets[si];
-                let _ = self.try_finish_target_shrink(r, tb, tu);
-                si = si + 1;
+                let ghost pre_ledgers = self.paging.ledgers.map_view();
+                let _ = self.paging.ledgers.remove(&queue);
+                proof {
+                    reveal(super::dirty_ledgers_wf);
+                    super::lemma_extents_unheld_sound_monotone_ledgers(
+                        pre_ledgers,
+                        self.paging.ledgers.map_view(),
+                        self.paging.places.map_view(),
+                        self.store.blocks@,
+                        self.store.cache.vals_spec(),
+                        self.handoffs.imported_by_block.dom_spec(),
+                    );
+                }
+                let _ = self.paging.dirty_ledgers.remove(&queue);
             }
-            if let Some(lidx) = self.paging.ledger_find(queue) {
-                let lessee = self.paging.ledgers.val_at(lidx).lessee();
-                if self.topology.sessions_find(lessee.0).is_none()
-                    && self.paging.ledgers.val_at(lidx).holds_nothing()
-                    && !self.mapped_by_open(lidx, None)
-                {
-                    let ghost pre_ledgers = self.paging.ledgers.map_view();
-                    let _ = self.paging.ledgers.remove(&queue);
-                    proof {
-                        reveal(super::dirty_ledgers_wf);
-                        super::lemma_extents_unheld_sound_monotone_ledgers(
-                            pre_ledgers,
-                            self.paging.ledgers.map_view(),
-                            self.paging.places.map_view(),
-                            self.store.blocks@,
-                            self.store.cache.vals_spec(),
-                        );
+        }
+    }
+
+    /// Returns to their allocators the retired bytes no step can read any more without issuing
+    /// synthetic `Advance` inputs or scanning clean ledgers (`S9-006`).
+    ///
+    /// Flushes dirty ledgers via [`Self::flush_dirty_ledgers`], converges any pending declarative
+    /// shrink targets (`target_units < units`) — running a bounded reverse tail-cleanup slice
+    /// (`converge_target_budgeted`) whenever unheld cached or imported tail blocks still sit above
+    /// `target_bytes` — and retires any flushed closed empty ledgers.
+    pub(crate) fn return_due(&mut self)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self)._ghost_held@, old(self)._ghost_held@),
+            held_eq(final(self)._ghost_priv@, old(self)._ghost_priv@),
+            final(self)._ghost_commit@ == old(self)._ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).workload.now == old(self).workload.now,
+            final(self).topology.regions@.len() == old(self).topology.regions@.len(),
+            final(self).topology.sessions == old(self).topology.sessions,
+            super::regions_units_le(old(self).topology.regions@, final(self).topology.regions@),
+    {
+        let dirty = self.flush_dirty_ledgers(false);
+        let mut shrink_targets: Vec<(u8, u64, u32)> = Vec::new();
+        let mut ri: usize = 0;
+        while ri < self.topology.regions.len()
+            invariant
+                self.inv(),
+                0 <= ri <= self.topology.regions@.len(),
+            decreases self.topology.regions@.len() - ri,
+        {
+            if ri <= 255 {
+                let reg = &self.topology.regions[ri];
+                if let Some(tu) = reg.target_units() {
+                    if tu < reg.units() {
+                        let tb = super::util::sat_mul_u64(tu as u64, reg.part_bytes);
+                        shrink_targets.push((ri as u8, tb, tu));
                     }
-                    let _ = self.paging.dirty_ledgers.remove(&queue);
                 }
             }
+            ri = ri + 1;
+        }
+        let mut si: usize = 0;
+        while si < shrink_targets.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                0 <= si <= shrink_targets@.len(),
+            decreases shrink_targets@.len() - si,
+        {
+            let (r, tb, tu) = shrink_targets[si];
+            if self.region_reach(r) <= tb {
+                let _ = self.try_finish_target_shrink(r, tb, tu);
+            } else {
+                self.converge_target_budgeted(r, tb, tu, super::arena::extents::LEAF);
+                if self.region_reach(r) <= tb {
+                    let _ = self.try_finish_target_shrink(r, tb, tu);
+                }
+            }
+            si = si + 1;
+        }
+        let mut k: usize = 0;
+        while k < dirty.len()
+            invariant
+                self.inv(),
+                held_eq(self._ghost_held@, old(self)._ghost_held@),
+                held_eq(self._ghost_priv@, old(self)._ghost_priv@),
+                self._ghost_commit@ == old(self)._ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.workload.now == old(self).workload.now,
+                self.topology.regions@.len() == old(self).topology.regions@.len(),
+                self.topology.sessions == old(self).topology.sessions,
+                super::regions_units_le(old(self).topology.regions@, self.topology.regions@),
+                0 <= k <= dirty@.len(),
+            decreases dirty@.len() - k,
+        {
+            self.retire_empty_closed_ledger(dirty[k]);
             k = k + 1;
         }
     }
@@ -7073,6 +7161,7 @@ impl BufferPool {
                     self.paging.places.map_view(),
                     self.store.blocks@,
                     self.store.cache.vals_spec(),
+                    self.handoffs.imported_by_block.dom_spec(),
                 );
             }
             let _ = self.paging.dirty_ledgers.remove(&queues[r]);

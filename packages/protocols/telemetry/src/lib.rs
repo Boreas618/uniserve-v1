@@ -87,7 +87,7 @@ impl Handler for Prometheus {
 
 /// Magic header and version tag for [`OtlpExporter`] checkpoint snapshots.
 const CHECKPOINT_MAGIC: [u8; 4] = *b"OTLP";
-const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_VERSION: u8 = 2;
 
 /// Wire payload stored by [`OtlpExporter`] through [`hlse::encode_checkpoint`].
 type OtlpCheckpoint = (i64, u64, u64);
@@ -466,23 +466,38 @@ mod tests {
             "prod",
             5_000_000_000,
             Duration::from_secs(5),
+            4,
+            65_536,
         )
         .expect("parse endpoint");
         assert_eq!(cfg.address, "127.0.0.1:4318");
         assert_eq!(cfg.deployment, "prod");
         assert_eq!(cfg.period_ns, 5_000_000_000);
+        assert_eq!(cfg.max_backoff_shift, 4);
+        assert_eq!(cfg.event_batch_limit, 65_536);
 
-        let default_port =
-            OtlpConfig::parse_endpoint("otel-collector", "dev", 1_000, Duration::from_secs(5))
-                .unwrap();
+        let default_port = OtlpConfig::parse_endpoint(
+            "otel-collector",
+            "dev",
+            1_000,
+            Duration::from_secs(5),
+            4,
+            1_024,
+        )
+        .unwrap();
         assert_eq!(default_port.address, "otel-collector:4318");
-        assert!(OtlpConfig::parse_endpoint("   ", "dev", 1_000, Duration::from_secs(5)).is_err());
+        assert!(
+            OtlpConfig::parse_endpoint("   ", "dev", 1_000, Duration::from_secs(5), 4, 1_024)
+                .is_err()
+        );
         assert!(
             OtlpConfig::parse_endpoint(
                 "https://collector:4318",
                 "dev",
                 1_000,
                 Duration::from_secs(5),
+                4,
+                1_024,
             )
             .is_err()
         );
@@ -533,7 +548,8 @@ mod tests {
         });
 
         let config =
-            OtlpConfig::parse_endpoint("collector", "dev", 10, Duration::from_secs(5)).unwrap();
+            OtlpConfig::parse_endpoint("collector", "dev", 10, Duration::from_secs(5), 4, 1_024)
+                .unwrap();
         let mut exporter = OtlpExporter::new(config);
         let (points, events) = observations(100, 1);
 
@@ -578,7 +594,8 @@ mod tests {
         });
 
         let config =
-            OtlpConfig::parse_endpoint("collector", "dev", 10, Duration::from_secs(5)).unwrap();
+            OtlpConfig::parse_endpoint("collector", "dev", 10, Duration::from_secs(5), 4, 1_024)
+                .unwrap();
         let mut exporter = OtlpExporter::new(config.clone());
         let (points, events) = observations(100, 7);
 
@@ -602,5 +619,29 @@ mod tests {
                 ("/v1/logs".to_owned(), 200),
             ]
         );
+    }
+
+    #[test]
+    fn otlp_checkpoint_rejects_legacy_v1_payload() {
+        let config =
+            OtlpConfig::parse_endpoint("collector", "dev", 10, Duration::from_secs(5), 4, 1_024)
+                .unwrap();
+        let mut exporter = OtlpExporter::new(config);
+        exporter.cursor.from_ns = 900;
+        exporter.cursor.after_event_id = 42;
+        exporter.last_push_ns = 1_500;
+
+        // Legacy v1 binary layout (version byte == 1) must be ignored cleanly on restore.
+        let mut legacy_v1 = Vec::new();
+        legacy_v1.extend_from_slice(&CHECKPOINT_MAGIC);
+        legacy_v1.push(1);
+        legacy_v1.extend_from_slice(&1_i64.to_le_bytes());
+        legacy_v1.extend_from_slice(&2_u64.to_le_bytes());
+        legacy_v1.extend_from_slice(&3_u64.to_le_bytes());
+
+        exporter.restore(legacy_v1);
+        assert_eq!(exporter.cursor.from_ns, 900);
+        assert_eq!(exporter.cursor.after_event_id, 42);
+        assert_eq!(exporter.last_push_ns, 1_500);
     }
 }

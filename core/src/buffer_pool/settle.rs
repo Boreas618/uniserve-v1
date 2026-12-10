@@ -1904,6 +1904,7 @@ impl BufferPool {
                 self.store.blocks@,
                 pre_cache,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
                 cidx as int,
             );
             assert(block_roles_ok_fields(
@@ -2124,6 +2125,7 @@ impl BufferPool {
                 self._ghost_commit@,
             );
         }
+        self.mark_block_unheld(block);
     }
 
 

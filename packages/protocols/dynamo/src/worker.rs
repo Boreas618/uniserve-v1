@@ -92,23 +92,31 @@ pub struct Settings {
 
 impl Settings {
     /// The settings of a worker registered through the etcd gateway at `etcd`, reached at
-    /// `address`, with KV pages of `block_size` tokens: namespace `dynamo`, a 30-second lease,
-    /// 5-second calls, the served checkpoint's name, no card files, and the planner applied.
-    pub fn new(etcd: impl Into<String>, address: impl Into<String>, block_size: u32) -> Self {
+    /// `address`, with KV pages of `block_size` tokens and explicit lease, RPC, probe, and
+    /// `(retry_backoff, max_retry_shift)` parameters.
+    pub fn new(
+        etcd: impl Into<String>,
+        address: impl Into<String>,
+        block_size: u32,
+        lease_ttl: Duration,
+        timeout: Duration,
+        probe_timeout: Duration,
+        retry: (Duration, u32),
+    ) -> Self {
         Self {
             etcd: etcd.into(),
             namespace: "dynamo".to_owned(),
             address: address.into(),
-            lease_ttl: Duration::from_secs(30),
-            timeout: Duration::from_secs(5),
+            lease_ttl,
+            timeout,
             block_size,
             served_model_name: None,
             files: Map::new(),
             planner: true,
             events: None,
-            probe_timeout: Duration::from_millis(500),
-            retry_backoff: Duration::from_secs(1),
-            max_retry_shift: 4,
+            probe_timeout,
+            retry_backoff: retry.0,
+            max_retry_shift: retry.1,
         }
     }
 }
@@ -509,7 +517,7 @@ fn stated(count: u32) -> Option<u64> {
 
 /// Magic header and version tag for [`Worker`] checkpoint snapshots.
 const CHECKPOINT_MAGIC: [u8; 4] = *b"DYNW";
-const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_VERSION: u8 = 2;
 
 /// Wire payload stored by [`Worker`] through [`hlse::encode_checkpoint`].
 type WorkerCheckpoint = (
@@ -626,9 +634,21 @@ mod tests {
 
     use super::*;
 
+    fn test_settings() -> Settings {
+        Settings::new(
+            "127.0.0.1:2379",
+            "127.0.0.1:8000",
+            64,
+            Duration::from_secs(30),
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            (Duration::from_secs(1), 4),
+        )
+    }
+
     #[test]
     fn worker_checkpoint_preserves_lease_retired_and_refused_decision() {
-        let settings = Settings::new("127.0.0.1:2379", "127.0.0.1:8000", 64);
+        let settings = test_settings();
         let mut worker = Worker::new(settings.clone());
         worker.retired = true;
         worker.lease = Some(Lease {
@@ -648,5 +668,36 @@ mod tests {
         assert!(restored.retired);
         assert_eq!(restored.lease, worker.lease);
         assert_eq!(restored.applying, worker.applying);
+    }
+
+    #[test]
+    fn worker_checkpoint_rejects_legacy_v1_payload() {
+        let settings = test_settings();
+        let mut worker = Worker::new(settings);
+        worker.retired = true;
+        worker.lease = Some(Lease {
+            id: 7,
+            instance: 7,
+            ranks: 2,
+        });
+
+        // Legacy v1 hand-rolled payload (version byte == 1) must be ignored cleanly on restore.
+        let mut legacy_v1 = Vec::new();
+        legacy_v1.extend_from_slice(&CHECKPOINT_MAGIC);
+        legacy_v1.push(1);
+        legacy_v1.push(0);
+        legacy_v1.push(0);
+        legacy_v1.push(0);
+
+        worker.restore(legacy_v1);
+        assert!(worker.retired);
+        assert_eq!(
+            worker.lease,
+            Some(Lease {
+                id: 7,
+                instance: 7,
+                ranks: 2,
+            })
+        );
     }
 }

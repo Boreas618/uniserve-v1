@@ -2254,7 +2254,7 @@ fn dual_arena_pool(
 }
 
 /// In dual-arena mode (`[rw, ro]`), `Commit` of a non-trial paged block publishes it asynchronously
-/// into `ro` via `Move` and frees its source page in `rw`; `Pin` hits from `ro`; `evict_past(ro)`
+/// into `ro` via `Move` and frees its source page in `rw`; `Pin` hits from `ro`; `SetTarget(ro)`
 /// reclaims published blocks living in `ro` so `ro` shrinks cleanly; and `trial: true` blocks stay
 /// isolated in `rw` until `commit_update` promotes and publishes them.
 #[test]
@@ -2389,7 +2389,7 @@ fn dual_arena_commit_publishes_to_immutable_frees_mutable_and_isolates_trial() {
     );
 
     // Detach both owners so only cache holds key(42), then shrink `ro` below offset PAGE:
-    // `evict_past(ro, PAGE)` must find and evict the published block even though `paged.arena == rw`.
+    // `SetTarget(ro, PAGE)` must find and evict the published block even though `paged.arena == rw`.
     for (rid, owner) in [(15, OwnerId(1)), (16, OwnerId(2))] {
         pool.take(
             q,

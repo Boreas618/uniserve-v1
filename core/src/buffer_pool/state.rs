@@ -5680,14 +5680,15 @@ impl BufferPool {
         self.store.cache.dom_spec().contains(key)
     }
 
-    /// Spec predicate: block `bid` is live, device-cached, and held by nothing beyond its cache
-    /// entry (`refs <= 1`, hence zero owners, copies, borrows, lends, or placements by
-    /// `refs_balanced`).
+    /// Spec predicate: block `bid` is live, indexed as a device-cached block or session-scoped
+    /// imported source, and held by nothing beyond that single index entry (`refs <= 1`, hence
+    /// zero owners, copies, borrows, lends, or placements by `refs_balanced`).
     pub open(crate) spec fn block_unheld_cached_spec(&self, bid: BlockId) -> bool {
         (bid as int) < self.store.blocks@.len()
             && self.store.blocks@[bid as int].is_some()
             && self.store.blocks@[bid as int].unwrap().refs <= 1
-            && self.block_cached_device_spec(bid)
+            && (self.block_cached_device_spec(bid)
+                || self.handoffs.imported_by_block.dom_spec().contains(bid))
     }
 
     /// Spec predicate: held arena range `h` in `region` is pinned (actively held live block,
@@ -5788,9 +5789,9 @@ impl BufferPool {
     /// `Hold::Live` range (`!block_unheld_cached_spec`). No tail reclaim may target below this
     /// bound (`TailReclaimSafe` / `NoReclaimBelowReach`).
     ///
-    /// Scans per-leaf `max_pinned_end` summaries in reverse leaf order (`O(N / LEAF)`) with zero
-    /// hash lookups and zero heap allocation: the first leaf with `max_pinned_end > 0` strictly
-    /// dominates every earlier leaf and every entry within itself.
+    /// Queries the extent tree's bottom-up OR-segment tree in `O(log N)` (`last_pinned_leaf`) with
+    /// zero hash lookups and zero heap allocation: the highest leaf with `max_pinned_end > 0`
+    /// strictly dominates every earlier leaf and every entry within itself.
     pub fn running_reach(&self, region: u8) -> (reach: u64)
         requires
             self.inv(),
@@ -5815,26 +5816,9 @@ impl BufferPool {
             ext.lemma_leaf_partition();
             reveal(super::extents_unheld_sound);
         }
-        let mut li: usize = ext.leaf_count();
-        while li > 0
-            invariant
-                self.inv(),
-                self.paging.ledgers.dom_spec().contains(lkey),
-                self.paging.ledgers.map_view()[lkey] == self.paging.ledgers.vals_spec()[lidx as int],
-                ext@ == self.arena_held_seq_spec(region),
-                super::arena::ordered(ext@),
-                forall|m: int| 0 <= m < ext@.len() ==> super::arena::held_end(#[trigger] ext@[m]) <= u64::MAX as int,
-                forall|h: super::arena::Held| ext.unheld_contains_spec(h)
-                    ==> self.paging.ledgers.map_view()[lkey].unheld_contains_spec(region as u32, h),
-                0 <= li <= ext.leaf_count_spec(),
-                0 <= ext.leaf_start_spec(li as int) <= ext@.len(),
-                forall|k: int| ext.leaf_start_spec(li as int) <= k < ext@.len()
-                    ==> !self.held_range_pinned_spec(region, #[trigger] ext@[k]),
-            decreases li,
-        {
-            li = li - 1;
-            let leaf_max = ext.leaf_max_pinned_end(li);
-            if leaf_max > 0 {
+        match ext.last_pinned_leaf() {
+            Some(li) => {
+                let leaf_max = ext.leaf_max_pinned_end(li);
                 proof {
                     ext.lemma_leaf_partition();
                     reveal(super::extents_unheld_sound);
@@ -5858,31 +5842,42 @@ impl BufferPool {
                             assert(super::arena::extents::sat_end_spec(ext@[k]) <= leaf_max);
                             assert(super::arena::held_end(ext@[k]) <= leaf_max as int);
                         } else {
+                            let m = ext.lemma_leaf_of_index(k);
+                            assert(m > li as int) by {
+                                if m <= li as int {
+                                    assert(ext.leaf_start_spec(m + 1) <= ext.leaf_start_spec(li as int + 1));
+                                }
+                            };
+                            ext.lemma_leaf_zero_pinned_is_unheld(m);
+                            let j = k - ext.leaf_start_spec(m);
+                            assert(ext@[k] == ext.leaf_spec(m)[j]);
+                            assert(ext.unheld_contains_spec(ext@[k]));
+                            assert(self.paging.ledgers.map_view()[lkey].unheld_contains_spec(region as u32, ext@[k]));
                             assert(!self.held_range_pinned_spec(region, ext@[k]));
                         }
                     };
                 }
-                return leaf_max;
+                leaf_max
             }
-            proof {
-                ext.lemma_leaf_partition();
-                reveal(super::extents_unheld_sound);
-                assert forall|k: int| ext.leaf_start_spec(li as int) <= k < ext@.len()
-                implies !self.held_range_pinned_spec(region, #[trigger] ext@[k]) by {
-                    if k < ext.leaf_start_spec(li as int + 1) {
-                        let j = k - ext.leaf_start_spec(li as int);
-                        assert(ext@[k] == ext.leaf_spec(li as int)[j]);
+            None => {
+                proof {
+                    ext.lemma_leaf_partition();
+                    reveal(super::extents_unheld_sound);
+                    assert forall|k: int| 0 <= k < ext@.len()
+                        && self.held_range_pinned_spec(region, #[trigger] ext@[k])
+                    implies super::arena::held_end(ext@[k]) <= 0 by {
+                        let m = ext.lemma_leaf_of_index(k);
+                        ext.lemma_leaf_zero_pinned_is_unheld(m);
+                        let j = k - ext.leaf_start_spec(m);
+                        assert(ext@[k] == ext.leaf_spec(m)[j]);
                         assert(ext.unheld_contains_spec(ext@[k]));
                         assert(self.paging.ledgers.map_view()[lkey].unheld_contains_spec(region as u32, ext@[k]));
                         assert(!self.held_range_pinned_spec(region, ext@[k]));
-                    }
-                };
+                    };
+                }
+                0
             }
         }
-        proof {
-            ext.lemma_leaf_partition();
-        }
-        0
     }
 
 }

@@ -282,6 +282,7 @@ impl BufferPool {
             self.paging.places.map_view(),
             self.store.blocks@,
             self.store.cache.vals_spec(),
+            self.handoffs.imported_by_block.dom_spec(),
         )
     }
 

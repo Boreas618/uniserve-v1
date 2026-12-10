@@ -3665,6 +3665,7 @@ impl BufferPool {
                             self.paging.places.map_view(),
                             self.store.blocks@,
                             self.store.cache.vals_spec(),
+                            self.handoffs.imported_by_block.dom_spec(),
                         );
                     }
                 }
@@ -3692,6 +3693,7 @@ impl BufferPool {
                             self.paging.places.map_view(),
                             self.store.blocks@,
                             self.store.cache.vals_spec(),
+                            self.handoffs.imported_by_block.dom_spec(),
                         );
                     }
                 }
@@ -5258,6 +5260,7 @@ impl BufferPool {
                 self.store.blocks@,
                 pre_cache,
                 self.store.cache.vals_spec(),
+                self.handoffs.imported_by_block.dom_spec(),
                 i as int,
             );
             assert forall|q: int| 0 <= q < new_entry.device@.len()

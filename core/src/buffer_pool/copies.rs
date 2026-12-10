@@ -3262,6 +3262,7 @@ impl BufferPool {
     /// it ran with). When it failed the destinations retire, nothing is
     /// cached and the positions are free.
     #[verifier::spinoff_prover]
+    #[verifier::rlimit(25)]
     pub(crate) fn finished(&mut self, queue: QueueId, copy: RequestId, ok: bool) -> (res: Completion)
         requires
             old(self).inv(),

@@ -768,7 +768,7 @@ impl QueuePair {
             .write_u64(self.ring_base(ring) + at, record.len() as u64);
         self.copy_in(ring, cap, (at + LENGTH) & mask, record);
 
-        self.produced[li] += need as u64;
+        self.produced[li] = self.produced[li].wrapping_add(need as u64);
         self.index(ring, false)
             .store(self.produced[li], Ordering::Release);
         self.publish(lane.record_interest());
@@ -813,7 +813,7 @@ impl QueuePair {
         record.resize(length as usize, 0);
         self.copy_out(ring, cap, (at + LENGTH) & mask, record);
 
-        self.consumed[li] += need as u64;
+        self.consumed[li] = self.consumed[li].wrapping_add(need as u64);
         self.index(ring, true)
             .store(self.consumed[li], Ordering::Release);
         self.publish(lane.room_interest());
@@ -1188,5 +1188,33 @@ mod tests {
             .store(3, Ordering::Release);
         let dup = pool.duplicate().unwrap();
         assert!(QueuePair::open(dup, true).is_err());
+    }
+
+    #[test]
+    fn ring_cursors_wrap_across_u64_max_without_overflow() {
+        let mut pool = QueuePair::create(64, 0).unwrap();
+        let dup = pool.duplicate().unwrap();
+        let mut engine = QueuePair::open(dup, true).unwrap();
+
+        // Advance both ends' hot submission ring indices near `u64::MAX` (aligned to 8 bytes)
+        // so the very next push/pop crosses the 64-bit wrap boundary.
+        let near_max = u64::MAX - 15;
+        let ring = engine.writes(Lane::Hot);
+        engine.produced[Lane::Hot.index()] = near_max;
+        engine.index(ring, false).store(near_max, Ordering::Release);
+        pool.consumed[Lane::Hot.index()] = near_max;
+        pool.index(ring, true).store(near_max, Ordering::Release);
+
+        let payload = b"wrap-boundary-record";
+        assert!(engine.submit_on(Lane::Hot, payload).unwrap());
+        assert!(engine.produced[Lane::Hot.index()] < near_max);
+
+        let mut received = Vec::new();
+        assert!(pool.next_request_on(Lane::Hot, &mut received).unwrap());
+        assert_eq!(received, payload);
+        assert_eq!(
+            pool.consumed[Lane::Hot.index()],
+            engine.produced[Lane::Hot.index()]
+        );
     }
 }
