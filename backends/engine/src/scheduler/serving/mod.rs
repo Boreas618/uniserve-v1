@@ -1213,6 +1213,7 @@ impl Scheduler {
         self.perform();
         // The loads waiting behind this one may start now that it holds no room unfilled.
         self.start_loads();
+        self.try_finish_detach_host();
     }
 
     /// Ends the load at `position` of [`Scheduler::loading`] that gave way
@@ -1240,6 +1241,7 @@ impl Scheduler {
         }
         self.submit_evicts(evicts);
         self.tier.loads_waiting.push_front(loading.load);
+        self.try_finish_detach_host();
     }
 
     /// `Forget`: the request's owner is detached and its entry leaves. Its home group holds the

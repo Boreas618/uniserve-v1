@@ -1449,3 +1449,64 @@ fn evacuate_tail_drains_multiple_cells_within_byte_budget() {
     );
     assert!(moves.iter().all(|mv| mv.page.end() > limit_bytes));
 }
+
+/// Tail evacuation in native mode must strictly respect `set_arena_mapped`: pages in
+/// `(limit_bytes, mapped]` are evacuated below `limit_bytes`, while unmapped tail pages strictly
+/// past `mapped` (`page.end() > mapped`) are never chosen as move sources.
+#[test]
+fn evacuate_tail_native_respects_mapped_ceiling() {
+    let pages = vec![(KV, 128 * KIB), (CONV, 64 * KIB), (CHECKPOINT, 512 * KIB)];
+    let arena = Arena {
+        index: 0,
+        medium: Medium::Device,
+        bytes: 4 * CELL,
+        pages,
+    };
+    let mut slabs = Slabs::new_native(64, 0, vec![arena]);
+
+    let state_demand = |request| Demand {
+        align: 512 * KIB,
+        ..demand(request, 2, CHECKPOINT, 64)
+    };
+    let demands: Vec<Demand> = (1..=16).map(state_demand).collect();
+    let placed: Vec<Page> = slabs
+        .allocate_native(&demands, |_| 1)
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.expect("fits in 4 cells"),
+            bytes: CHECKPOINT,
+        })
+        .collect();
+    // Free cell 0 (4 slots) to receive evacuated tail pages.
+    slabs.deallocate_native(&placed[0..4]);
+
+    // Bound at 2 * CELL, mapped ceiling at 3 * CELL: cell 2 is in `(bound, mapped]` (4 pages),
+    // while cell 3 lies strictly above `mapped` (4 pages) and must NOT be evacuated.
+    let bound = 2 * CELL;
+    let mapped = 3 * CELL;
+    slabs.set_arena_quota(0, bound);
+    slabs.set_arena_mapped(0, mapped);
+
+    let moves = slabs.migrate_native(&[], 0);
+    assert_eq!(
+        moves.len(),
+        4,
+        "only the 4 pages in (bound, mapped] should evacuate: {moves:?}"
+    );
+    for mv in &moves {
+        assert!(
+            mv.page.end() > bound && mv.page.end() <= mapped,
+            "moved page must lie strictly within (bound, mapped]: {:?} (bound={bound}, mapped={mapped})",
+            mv.page
+        );
+    }
+
+    // When `mapped <= bound`, zero tail pages lie in `(bound, mapped]` even with pages past `bound`.
+    slabs.deallocate_native(&moves.iter().map(|mv| mv.page).collect::<Vec<_>>());
+    slabs.set_arena_mapped(0, bound);
+    assert!(
+        slabs.migrate_native(&[], 0).is_empty(),
+        "no pages may evacuate once mapped <= bound"
+    );
+}

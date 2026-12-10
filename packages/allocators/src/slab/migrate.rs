@@ -335,22 +335,32 @@ impl Mirror {
         (moves, moved_bytes, closed)
     }
 
-    /// Evacuates movable pages extending strictly past `self.limit_bytes` (a lowered arena bound)
-    /// into free or open slots strictly below `self.end`, highest cells first so the arena's
-    /// reach shrinks monotonically toward `self.limit_bytes`, bounded solely by `max_bytes`
-    /// (`u64::MAX` for unbounded).
+    /// Evacuates movable pages in `(self.limit_bytes, mapped]` (a lowered arena bound within the
+    /// physically mapped ceiling) into free or open slots strictly below `self.end`, highest cells
+    /// first so the arena's reach shrinks monotonically toward `self.limit_bytes`, bounded solely
+    /// by `max_bytes` (`u64::MAX` for unbounded).
     ///
     /// Unlike whole-cell steady-state compaction, a tail run past `end` with a partial wave of
     /// moves already in flight (`run.closing > 0`) continues streaming its remaining un-moving,
     /// unfixed slots whenever new room appears below `end`. When a tail class has `avail == 0`
     /// below `end`, compacts partially-vacant runs of other one-cell classes below `end` to create
     /// whole free cells so cross-class fragmentation cannot deadlock tail shrinking.
-    pub(super) fn evacuate_tail(&mut self, max_bytes: u64) -> (Vec<Move>, u64) {
-        if max_bytes == 0 || self.cells.len() <= self.end {
+    pub(super) fn evacuate_tail(&mut self, max_bytes: u64, mapped: u64) -> (Vec<Move>, u64) {
+        if max_bytes == 0 || self.limit_bytes >= mapped {
+            return (Vec::new(), 0);
+        }
+        let mapped_cells = if mapped == u64::MAX {
+            self.cells.len()
+        } else {
+            usize::try_from(mapped.div_ceil(self.unit))
+                .unwrap_or(usize::MAX)
+                .min(self.cells.len())
+        };
+        if mapped_cells <= self.end {
             return (Vec::new(), 0);
         }
         let mut heads: Vec<usize> = Vec::new();
-        for index in (self.end..self.cells.len()).rev() {
+        for index in (self.end..mapped_cells).rev() {
             let Some(run) = self.run(index) else {
                 continue;
             };
@@ -381,7 +391,7 @@ impl Mirror {
                         offset: head as u64 * self.unit + u64::from(slot) * run.size,
                         bytes: run.bytes,
                     })
-                    .filter(|page| page.end() > self.limit_bytes)
+                    .filter(|page| page.end() > self.limit_bytes && page.end() <= mapped)
                     .collect();
                 (run.span, run.size, run.bytes, run.slots.max(1), pages)
             };

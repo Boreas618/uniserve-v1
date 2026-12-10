@@ -484,18 +484,34 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
     let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::DemoteUnheld(0, vec![gpu_a, gpu_b], demote_tx));
     sched.pair.post().unwrap();
-    let _ = drain_requests(&mut pool);
+    let reqs_before_detach = drain_requests(&mut pool);
     assert!(
         sched.tier.pending_stores.contains_key(&(GroupId(0), 0)),
         "second class-0 store should remain queued behind copy_budget"
     );
 
-    // Detach only class 0: replies immediately, aborts queued class-0 store (`gpu_b` -> Evict),
-    // forgets class-0 tier block (`tier_prefix`), and preserves class-1 (`tier_snapshot`).
+    // Detach only class 0 while `gpu_a`'s `Request::Store` is still in flight:
+    // - queued class-0 store (`gpu_b`) aborts immediately into `Evict`
+    // - class-0 tier block (`tier_prefix`) is forgotten immediately, while class-1 (`tier_snapshot`) stays
+    // - `detach_rx` MUST wait until in-flight `gpu_a` finishes so the caller never unregisters the
+    //   host region underneath an active store/copy!
+    let store_a_id = reqs_before_detach
+        .into_iter()
+        .find_map(|(id, r)| match r {
+            PoolRequest::Store { keys, .. } if keys == vec![gpu_a] => Some(id),
+            _ => None,
+        })
+        .expect("first class-0 store submitted");
     let (detach_tx, detach_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::DetachHost(vec![0], detach_tx));
     sched.pair.post().unwrap();
-    assert_eq!(detach_rx.try_recv(), Ok(()));
+    assert!(
+        matches!(
+            detach_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ),
+        "DetachHost must wait for in-flight class-0 Store before replying"
+    );
     let reqs = drain_requests(&mut pool);
     assert!(
         !reqs.iter().any(|(_, r)| matches!(
@@ -525,8 +541,43 @@ fn detach_host_drops_switch_classes_aborts_queued_stores_and_forgets_tier() {
         .collect();
     assert_eq!(remaining_tier, vec![tier_snapshot]);
 
-    // Detach all remaining classes (`empty` filter): clears `switch_hosted`, tier blocks, and
-    // offer tracking.
+    // Now the in-flight `gpu_a` store completes with `Completion::Stored` (racing `StoreEnd::Held`
+    // after detach): `stored()` MUST NOT resurrect `gpu_a` in `Contexts::tier_blocks`, MUST fall
+    // back to `Evict([gpu_a])` for the demote-unheld block, and MUST now deliver `detach_rx`.
+    push_completion(
+        &mut pool,
+        store_a_id,
+        Completion::Stored { keys: vec![gpu_a] },
+    );
+    sched.step();
+    assert_eq!(detach_rx.try_recv(), Ok(()));
+    let post_reqs = drain_requests(&mut pool);
+    let post_evicted: Vec<Key> = post_reqs
+        .into_iter()
+        .filter_map(|(_, r)| match r {
+            PoolRequest::Evict { keys } => Some(keys),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        post_evicted.contains(&gpu_a),
+        "detached in-flight store must fall back to Evict instead of marking host-held: {post_evicted:?}"
+    );
+    let remaining_after: Vec<Key> = sched
+        .serving
+        .contexts()
+        .tier_blocks()
+        .map(|(d, _)| Key(d.0))
+        .collect();
+    assert_eq!(
+        remaining_after,
+        vec![tier_snapshot],
+        "detached StoreEnd::Held must never resurrect stale tier_blocks"
+    );
+
+    // Detach all remaining classes (`empty` filter) with nothing in flight: replies immediately,
+    // clearing `switch_hosted`, tier blocks, and offer tracking.
     let (detach_all_tx, detach_all_rx) = crossbeam_channel::bounded(1);
     sched.apply(Message::DetachHost(Vec::new(), detach_all_tx));
     assert_eq!(detach_all_rx.try_recv(), Ok(()));
@@ -1941,4 +1992,441 @@ fn forget_unlisted_large_catalogue_deduplicates_relists_without_evicts() {
     );
     assert!(sched.blocks.catalogue.published().is_empty());
     assert_eq!(sched.serving.contexts().shared_blocks(0).len(), 0);
+}
+
+/// `Message::DetachHost` must wait for an in-flight `Request::Load` (including `Copy` -> `Finish`)
+/// to complete, abort any `loading.short` entries for detached classes without resubmitting
+/// `Request::Load`, and prevent `load_room()` from ever emitting `Request::Load` after detach.
+#[test]
+fn detach_host_waits_for_in_flight_load_and_guards_load_room() {
+    let prompt: Vec<u32> = (400..424).collect();
+    let (key_prefix, key_snapshot) = derive_hybrid_block_keys(&prompt);
+    let (mut sched, mut pool, _, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0, 1], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![(key_prefix, 0, 16, 0, 0, 1), (key_snapshot, 1, 16, 0, 0, 1)],
+    );
+
+    sched.apply(Message::AddRequest(
+        gen_request(10, prompt),
+        NonZeroU32::new(16).unwrap(),
+        Vec::new(),
+    ));
+    // `Pair::post` serializes `Request::Load` one at a time against the completion ring budget:
+    // first answer `Attach` to receive class 0's `Request::Load`, then reply `Shortage` so class
+    // 0 parks in `loading.short` and `Pair::post` immediately dispatches class 1's `Request::Load`.
+    let mut load_0_id = None;
+    for _ in 0..4 {
+        sched.step();
+        for (id, req) in drain_requests(&mut pool) {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot: 0 });
+                }
+                PoolRequest::Load { class: 0, .. } => {
+                    load_0_id = Some(id);
+                }
+                _ => {}
+            }
+        }
+        if load_0_id.is_some() {
+            break;
+        }
+    }
+    let load_0_id = load_0_id.expect("class-0 Request::Load submitted");
+
+    // Put class 0 into `loading.short` via `Completion::Shortage`; `Pair::post` now releases
+    // class 1's queued `Request::Load` in flight.
+    push_completion(&mut pool, load_0_id, Completion::Shortage { owner: None });
+    sched.step();
+    let load_1_id = drain_requests(&mut pool)
+        .into_iter()
+        .find_map(|(id, req)| matches!(req, PoolRequest::Load { class: 1, .. }).then_some(id))
+        .expect("class-1 Request::Load submitted after class-0 Shortage");
+    assert!(
+        !sched.tier.loading.is_empty() && !sched.tier.loading[0].short.is_empty(),
+        "class-0 load should wait in loading.short after Shortage"
+    );
+
+    // Detach BOTH classes: class 0's `loading.short` is aborted immediately, while class 1 is
+    // still in flight so `detach_rx` MUST wait and `load_room()` MUST NOT submit any Load!
+    let (detach_tx, detach_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DetachHost(Vec::new(), detach_tx));
+    sched.load_room();
+    sched.pair.post().unwrap();
+    let during_detach = drain_requests(&mut pool);
+    assert!(
+        !during_detach
+            .iter()
+            .any(|(_, r)| matches!(r, PoolRequest::Load { .. })),
+        "load_room after DetachHost must never submit Request::Load for detached classes: {during_detach:?}"
+    );
+    assert!(
+        matches!(
+            detach_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ),
+        "DetachHost must wait until in-flight class-1 Load finishes"
+    );
+
+    // Complete class-1's in-flight Load: DetachHost reply now arrives.
+    push_completion(&mut pool, load_1_id, Completion::Loaded);
+    sched.step();
+    assert_eq!(detach_rx.try_recv(), Ok(()));
+    assert!(sched.tier.loading.is_empty());
+}
+
+/// A host-tier `Shortage` on group 0 for class 0 must fast-circuit ONLY `(GroupId(0), 0)`
+/// queued stores and leave `(GroupId(1), 0)` queued stores intact.
+#[test]
+fn store_shortage_fast_circuits_only_the_failing_group_bucket() {
+    let mut pool = QueuePair::create(1 << 20, 2).unwrap();
+    let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+    let mut scratch = Vec::new();
+    while pool.next_request(&mut scratch).unwrap() {}
+
+    let g0 = GroupId(0);
+    let g1 = GroupId(1);
+    let layout = Open {
+        oldest: storage::runtime::VERSIONS.oldest(),
+        newest: Some(storage::runtime::VERSIONS.newest()),
+        epoch: 1,
+        trial: false,
+        regions: vec![
+            Region {
+                name: "kv-0".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "kv-1".to_owned(),
+                tier: Medium::Device,
+                space: "kv".to_owned(),
+                unit_bytes: PAGE,
+                part_bytes: PAGE,
+                reserved: 0,
+                units: 8,
+                limit: 8,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+            Region {
+                name: "slots".to_owned(),
+                tier: Medium::Device,
+                space: "slots".to_owned(),
+                unit_bytes: 256,
+                part_bytes: 256,
+                reserved: 0,
+                units: 4,
+                limit: 4,
+                segments: Vec::new(),
+                memory: String::new(),
+            },
+        ],
+        classes: vec![
+            Class {
+                units: 1,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: Some(Context::Appended { positions: 16 }),
+                pages: vec![(PAGE, 64)],
+            },
+            Class {
+                units: 0,
+                host: None,
+                tensors: [0; 32],
+                encoding: [0; 32],
+                context: None,
+                pages: Vec::new(),
+            },
+        ],
+        trajectory: 1,
+        groups: vec![
+            Group {
+                id: g0,
+                memory: "m0".to_owned(),
+                slots: 16,
+                regions: vec![vec![0], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+            Group {
+                id: g1,
+                memory: "m1".to_owned(),
+                slots: 16,
+                regions: vec![vec![1], Vec::new()],
+                receives: Vec::new(),
+                parts: Vec::new(),
+            },
+        ],
+        schedulers: vec![vec![g0, g1]],
+    };
+    let opened = Opened {
+        regions: vec![(0, 8), (1, 8), (2, 4)],
+        segments: vec![Segments::default(); 3],
+        limits: vec![8, 8, 4],
+        registers: vec![Registers { completed: vec![0] }; 2],
+        session: 1,
+        version: Some(storage::runtime::VERSIONS.newest()),
+        transports: Vec::new(),
+    };
+    let mut cap = capacity();
+    cap.kv_cache = Some(KvCacheConfig {
+        block_size: NonZeroU32::new(16),
+        host_tier: false,
+        ..KvCacheConfig::default()
+    });
+    cap.cache_groups = vec![(ContextPolicy::append(), 16)];
+    cap.functions.insert("prefill".to_owned(), 16);
+    cap.functions.insert("decode".to_owned(), 16);
+    cap.buckets = CapturedShapes::from(vec![
+        Shape::prefill(16, 64, StepMode::PREFILL_GREEDY),
+        Shape::prefill(16, 64, StepMode::PREFILL_WRITE),
+        Shape::prefill(16, 64, StepMode::PREFILL_OUTPUT),
+        Shape::decode(16, true),
+        Shape::decode(16, false),
+    ]);
+    let group_cfgs: Vec<(WorkerGroupConfig, _)> = WorkerGroupConfig::data_parallel(
+        &["localhost".to_owned()],
+        DeviceKind::Cpu,
+        2,
+        1,
+        2,
+        BTreeMap::new(),
+    )
+    .into_iter()
+    .map(|cfg| (cfg, cap.clone()))
+    .collect();
+    let (out_tx, _out_rx) = crossbeam_channel::unbounded();
+    let executor = TestExecutor::default();
+    let mut sched = Scheduler::new(
+        SchedulerConfig::default(),
+        GenerationLimits {
+            features: GenerationFeatures::UNDERSTANDING,
+            ..GenerationLimits::default()
+        },
+        &layout,
+        &opened,
+        0,
+        engine,
+        group_cfgs,
+        built_in(),
+        Box::new(executor),
+        out_tx,
+        Arc::new(Generations::new(1, 1)),
+        tuned(),
+    )
+    .expect("two-group scheduler initializes");
+    finish_listing(&mut sched, &mut pool, Vec::new());
+
+    // Cap `copy_budget` to 1 page per group so each group submits 1 store and queues 1 store.
+    let mut custom_tuning = (*sched.policy.tuning.load_full()).clone();
+    custom_tuning.copy_budget = PAGE;
+    sched.policy.tuning.store(Arc::new(custom_tuning));
+    sched.policy.budget.copy_budget = PAGE;
+
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::AttachHost(vec![0], None, tx));
+    sched.step();
+    assert_eq!(rx.try_recv(), Ok(()));
+
+    let g0_a = Key([0xA1; 32]);
+    let g0_b = Key([0xA2; 32]);
+    let g1_a = Key([0xB1; 32]);
+    let g1_b = Key([0xB2; 32]);
+    sched.apply(Message::Relist);
+    finish_listing(
+        &mut sched,
+        &mut pool,
+        vec![
+            (g0_a, 0, 16, 0, 1, 0),
+            (g0_b, 0, 16, 0, 1, 0),
+            (g1_a, 0, 16, 0, 2, 0),
+            (g1_b, 0, 16, 0, 2, 0),
+        ],
+    );
+
+    let (demote_tx, _demote_rx) = crossbeam_channel::bounded(1);
+    sched.apply(Message::DemoteUnheld(
+        0,
+        vec![g0_a, g0_b, g1_a, g1_b],
+        demote_tx,
+    ));
+    sched.pair.post().unwrap();
+    let submitted = drain_requests(&mut pool);
+    let g0_store_id = submitted
+        .iter()
+        .find_map(|(id, r)| match r {
+            PoolRequest::Store { group, keys, .. } if *group == g0 && keys == &[g0_a] => Some(*id),
+            _ => None,
+        })
+        .expect("group 0 submitted first store");
+    assert!(sched.tier.pending_stores.contains_key(&(g0, 0)));
+    assert!(sched.tier.pending_stores.contains_key(&(g1, 0)));
+
+    // Fail group 0's store with `Shortage`: ONLY `(g0, 0)` pending queue (`g0_b`) is aborted;
+    // `(g1, 0)` pending queue (`g1_b`) MUST stay intact!
+    push_completion(&mut pool, g0_store_id, Completion::Shortage { owner: None });
+    sched.step();
+    let reqs = drain_requests(&mut pool);
+    let evicted: Vec<Key> = reqs
+        .into_iter()
+        .filter_map(|(_, r)| match r {
+            PoolRequest::Evict { keys } => Some(keys),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(evicted.contains(&g0_a) && evicted.contains(&g0_b));
+    assert!(
+        !evicted.contains(&g1_b),
+        "group 0 shortage must never abort group 1's queued stores: {evicted:?}"
+    );
+    assert!(!sched.tier.pending_stores.contains_key(&(g0, 0)));
+    assert_eq!(
+        sched
+            .tier
+            .pending_stores
+            .get(&(g1, 0))
+            .map(|q| q.front().copied()),
+        Some(Some(g1_b)),
+        "group 1's queued store must remain queued after group 0 fails"
+    );
+}
+
+/// On cold start (before any step duration has been recorded in `step_times`), an open answer
+/// with one placed row and one withheld row must defer the withheld row and launch the placed row
+/// immediately rather than deadlocking forever, while returning `None` from `withheld_due()` when
+/// zero rows are placed.
+#[test]
+fn cold_start_defer_withheld_launches_placed_row_without_step_times() {
+    let (mut sched, mut pool, submitted, _) = make_hybrid_scheduler();
+    finish_listing(&mut sched, &mut pool, Vec::new());
+    assert!(sched.exec.step_times.is_empty());
+
+    // Submit 2 requests and attach both owners so both enter the same open answer.
+    sched.apply(Message::AddRequest(
+        gen_request(1, (1..=16).collect()),
+        NonZeroU32::new(8).unwrap(),
+        Vec::new(),
+    ));
+    sched.apply(Message::AddRequest(
+        gen_request(2, (101..=116).collect()),
+        NonZeroU32::new(8).unwrap(),
+        Vec::new(),
+    ));
+
+    let mut grow_info = None;
+    let mut slot = 0u32;
+    for _ in 0..6 {
+        sched.step();
+        let reqs = drain_requests(&mut pool);
+        for (id, req) in reqs {
+            match req {
+                PoolRequest::Attach { .. } => {
+                    push_completion(&mut pool, id, Completion::Attached { slot });
+                    slot += 1;
+                }
+                PoolRequest::Grow { items, .. } => {
+                    grow_info = Some((id, items));
+                }
+                _ => {}
+            }
+        }
+        if grow_info.is_some() {
+            break;
+        }
+    }
+    let (grow_id, items) = grow_info.expect("cold-start decision submitted Request::Grow");
+    assert!(sched.serving.deciding());
+    // Zero rows placed -> `withheld_due()` MUST return `None` (no busy-spin).
+    assert_eq!(sched.withheld_due(), None);
+    assert!(
+        items.len() >= 2,
+        "expected both requests in the same cold-start Grow: {items:?}"
+    );
+
+    // Place ONLY the first owner's blocks, withholding the second owner's reservation.
+    let (first_owner, reaches) = &items[0];
+    let through = reaches.iter().map(|&(_, t)| t).max().unwrap_or(0);
+    let blocks: Vec<(u8, u32, Vec<Page>)> = reaches
+        .iter()
+        .flat_map(|&(class, through)| {
+            (0..through).map(move |at| {
+                (
+                    class,
+                    at,
+                    vec![Page {
+                        arena: u32::from(class),
+                        offset: u64::from(at) * PAGE,
+                        bytes: PAGE,
+                    }],
+                )
+            })
+        })
+        .collect();
+    push_completion(
+        &mut pool,
+        grow_id,
+        Completion::Place {
+            owner: *first_owner,
+            through,
+            blocks,
+        },
+    );
+
+    // One step on cold start (`step_times` still empty): `defer_withheld` sets the withheld row
+    // aside and launches the placed row immediately instead of deadlocking.
+    sched.step();
+    assert!(
+        !submitted.lock().unwrap().is_empty(),
+        "cold-start placed row must launch immediately when sibling row is withheld"
+    );
+}
+
+/// `learn_catalogue_with_cancel` wakes immediately on `cancel_fd` when the buffer pool never
+/// replies to the startup `Request::List`, without busy-looping or blocking until timeout.
+#[test]
+fn learn_catalogue_with_cancel_wakes_immediately_on_cancel_fd() {
+    use std::io::Write as _;
+    use std::os::fd::AsFd as _;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let (mut sched, _pool, _, _) = make_hybrid_scheduler();
+    let (mut tx, rx) = UnixStream::pair().unwrap();
+    let handle = std::thread::spawn(move || {
+        tx.write_all(&[1u8]).unwrap();
+    });
+
+    let started = Instant::now();
+    let err = sched
+        .learn_catalogue_with_cancel(Some(rx.as_fd()), Some(Duration::from_secs(30)))
+        .expect_err("cancelled catalogue wait must return Err");
+    handle.join().unwrap();
+    assert!(
+        err.to_string().contains("cancelled"),
+        "expected cancellation error, got: {err}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "learn_catalogue_with_cancel must wake immediately on cancel_fd"
+    );
 }

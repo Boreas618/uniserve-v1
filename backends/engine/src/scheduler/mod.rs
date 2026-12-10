@@ -57,8 +57,9 @@ mod types;
 pub(crate) use types::tests;
 
 use std::collections::{BTreeSet, HashMap};
+use std::os::fd::BorrowedFd;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
@@ -620,30 +621,67 @@ impl Scheduler {
 /// The step loop and the messages it applies.
 impl Scheduler {
     /// Waits for the buffer pool's catalogue the scheduler asked at its construction
-    /// ([`Scheduler::new`]), pumping the queue pair until the pool answers or disconnects.
+    /// ([`Scheduler::new`]), pumping the queue pair until the pool answers, the wait is
+    /// cancelled/timed out (bounded by `SchedulerConfig::starvation_timeout` when non-zero), or
+    /// the pool disconnects.
     ///
     /// # Errors
     ///
-    /// The queue pair's failure, or a pool that closes before answering.
+    /// The queue pair's failure, cancellation/shutdown, timeout, or a pool that closes before
+    /// answering.
     pub(crate) fn learn_catalogue(&mut self) -> Result<(), Error> {
+        let timeout = (!self.policy.config.starvation_timeout.is_zero())
+            .then_some(self.policy.config.starvation_timeout);
+        self.learn_catalogue_with_cancel(None, timeout)
+    }
+
+    /// Waits for the buffer pool's catalogue with an explicit event-driven cancel descriptor and
+    /// optional timeout.
+    ///
+    /// # Errors
+    ///
+    /// The queue pair's failure, cancellation/shutdown, timeout, or a pool that closes before
+    /// answering.
+    pub(crate) fn learn_catalogue_with_cancel(
+        &mut self,
+        cancel_fd: Option<BorrowedFd<'_>>,
+        timeout: Option<Duration>,
+    ) -> Result<(), Error> {
         let asking = |listing: &Listing| matches!(listing, Listing::Catalogue { .. });
-        let known = self.pump(|scheduler| !scheduler.tier.listing.iter().any(asking))?;
-        if !known {
-            return Err(Error::Storage(format!(
+        match self.pump_until(
+            |scheduler| !scheduler.tier.listing.iter().any(asking),
+            cancel_fd,
+            timeout,
+        )? {
+            queue::WaitOutcome::Ready => Ok(()),
+            queue::WaitOutcome::Cancelled => Err(Error::Storage(format!(
+                "catalogue listing cancelled while waiting on scheduler {}",
+                self.policy.index
+            ))),
+            queue::WaitOutcome::TimedOut => Err(Error::Storage(format!(
+                "the buffer pool did not list its catalogue to scheduler {} before timeout",
+                self.policy.index
+            ))),
+            queue::WaitOutcome::Closed => Err(Error::Storage(format!(
                 "the buffer pool stopped before listing its catalogue to scheduler {}",
                 self.policy.index
-            )));
+            ))),
         }
-        Ok(())
     }
 
     /// Pumps the queue pair on the starting thread, before [`Scheduler::run`], until `done`
-    /// holds or the scheduler stops.
+    /// holds, `cancel_fd` / host-slot shutdown fires, `timeout` expires, or the scheduler stops.
     ///
     /// # Errors
     ///
     /// The queue pair's failure.
-    pub(super) fn pump(&mut self, done: impl Fn(&Self) -> bool) -> Result<bool, Error> {
+    fn pump_until(
+        &mut self,
+        done: impl Fn(&Self) -> bool,
+        cancel_fd: Option<BorrowedFd<'_>>,
+        timeout: Option<Duration>,
+    ) -> Result<queue::WaitOutcome, Error> {
+        let deadline = timeout.and_then(|limit| Instant::now().checked_add(limit));
         loop {
             let seen = self.pair.signals();
             self.pair.post()?;
@@ -655,21 +693,36 @@ impl Scheduler {
                 handled = true;
                 self.dispatch_or_coalesce(&mut coalesced, number, request, completion);
                 if self.lifecycle.stopped {
-                    return Ok(done(self));
+                    return Ok(if done(self) {
+                        queue::WaitOutcome::Ready
+                    } else {
+                        queue::WaitOutcome::Closed
+                    });
                 }
             }
             coalesced.flush(self);
             if self.lifecycle.stopped {
-                return Ok(done(self));
+                return Ok(if done(self) {
+                    queue::WaitOutcome::Ready
+                } else {
+                    queue::WaitOutcome::Closed
+                });
             }
             if done(self) {
-                return Ok(true);
+                return Ok(queue::WaitOutcome::Ready);
             }
             if handled {
                 continue;
             }
-            if !self.pair.wait(seen)? {
-                return Ok(done(self));
+            match self.pair.wait(seen, cancel_fd, deadline)? {
+                queue::WaitOutcome::Ready => {}
+                outcome => {
+                    return Ok(if done(self) {
+                        queue::WaitOutcome::Ready
+                    } else {
+                        outcome
+                    });
+                }
             }
         }
     }

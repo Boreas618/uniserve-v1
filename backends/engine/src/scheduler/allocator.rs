@@ -937,6 +937,9 @@ impl LedgerAllocator {
 
     fn set_mapped_limit(&mut self, arena: u32, bytes: u64) {
         self.mapped.insert(arena, bytes);
+        if let Backend::Native(slabs) = &mut self.backend {
+            slabs.set_arena_mapped(arena, bytes);
+        }
         self.sync_arena_quota(arena);
     }
 
@@ -1588,7 +1591,12 @@ impl LedgerAllocator {
                         if !answers.contains(&runtime::Request::Instance) {
                             answers.push(runtime::Request::Instance);
                         }
-                        Vec::new()
+                        match &mut self.backend {
+                            Backend::Native(slabs) => slabs.room_native(sizes),
+                            Backend::Custom(_) => {
+                                unreachable!("fall_back_to_native installs Native")
+                            }
+                        }
                     }
                 }
             }
@@ -1721,6 +1729,9 @@ impl LedgerAllocator {
             self.copy_budget,
             self.effective_arenas(),
         );
+        for (&arena, &mapped) in &self.mapped {
+            slabs.set_arena_mapped(arena, mapped);
+        }
         let mut by_arena: BTreeMap<u32, Vec<Page>> = BTreeMap::new();
         for (&(arena, offset), &bytes) in &held_snapshot {
             by_arena.entry(arena).or_default().push(Page {
@@ -2391,6 +2402,79 @@ mod tests {
             .expect("native allocator states vacancy after fallback");
         assert_eq!(vacancy.len(), 1);
         assert_eq!(vacancy[0].cells, 2);
+    }
+
+    #[test]
+    fn room_fault_falls_back_to_native_and_returns_real_fits() {
+        const PAGE: u64 = 2 * MIB;
+        let text = format!(
+            r#"(module
+                (@custom "{section}" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "{INTERFACE}")
+                (data (i32.const 16) "{KEY}")
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param $dispatch i32) (param $entry i32) (param $method i32)
+                    (param $input i32) (param $len i32) (result i64)
+                    unreachable)
+                (func (export "main") (param i32 i32) (result i32)
+                    (drop (call $register (i32.const 0) (i32.const {interface_len})
+                        (i32.const 16) (i32.const {key_len}) (i32.const 1) (i32.const 0)))
+                    i32.const 0))"#,
+            section = hlse::abi::IDENTITY_SECTION,
+            identity = hlse::abi::IDENTITY,
+            interface_len = INTERFACE.len(),
+            key_len = KEY.len(),
+        );
+        let module = Module::new(&wat::parse_str(text).expect("the module parses"))
+            .expect("custom trapping module compiles");
+        let arena = Arena {
+            index: 0,
+            medium: Medium::Device,
+            bytes: 4 * PAGE,
+            pages: Vec::new(),
+        };
+        let mut deployed = Allocator::new(
+            Some(module),
+            Records::default(),
+            (
+                proto::config::DEFAULT_SCHEDULE_FUEL.get(),
+                TEST_INTERVAL,
+                TEST_COPY_BUDGET,
+            ),
+            vec![arena],
+            Vec::new(),
+        )
+        .expect("custom deployment allocator instantiates");
+
+        // Record a mapped limit before fallback so we also verify `fall_back_to_native` preserves
+        // `self.mapped` into the native `Slabs` instance.
+        deployed.set_mapped_limit(0, 3 * PAGE);
+        assert!(!deployed.uses_builtin());
+
+        let question = Room {
+            arena: 0,
+            bytes: PAGE,
+            align: PAGE,
+            enough: 4,
+        };
+        let (fits, answers) = deployed
+            .room(std::slice::from_ref(&question))
+            .expect("room fault falls back cleanly to native slabs");
+        assert!(deployed.uses_builtin());
+        assert!(answers.contains(&runtime::Request::Instance));
+        assert_eq!(
+            fits,
+            Some(vec![Fit {
+                now: 3,
+                after_moves: 3,
+            }]),
+            "fallback room() must return live native Fit immediately instead of None"
+        );
     }
 
     #[test]

@@ -90,7 +90,7 @@ impl Scheduler {
             };
             // Never ask the buffer pool to load from a class whose temporary host tier was
             // already detached.
-            if !self.tier.hosted.contains(&class) && !self.tier.switch_hosted.contains(&class) {
+            if !self.tier.has_host_class(class) {
                 continue;
             }
             let at = self.position(class, *index);
@@ -136,6 +136,7 @@ impl Scheduler {
         else {
             return;
         };
+        let detached = !self.tier.has_host_class(class);
         let loading = &mut self.tier.loading[position];
         let Some(index) = loading
             .blocks
@@ -144,7 +145,7 @@ impl Scheduler {
         else {
             return;
         };
-        if loading.yielding {
+        if loading.yielding || detached {
             loading.blocks[index].3 = Some(false);
             if loading.blocks.iter().all(|block| block.3.is_some()) {
                 self.finish_load(position);
@@ -186,22 +187,36 @@ impl Scheduler {
     }
 
     /// Room returned to the pool (an eviction, a release, a detach or an arena's resize): the
-    /// blocks whose loads found none are asked again.
+    /// blocks whose loads found none are asked again, unless their class's host tier has since
+    /// been detached.
     pub(in crate::scheduler) fn load_room(&mut self) {
         let mut loads = Vec::new();
-        for loading in &mut self.tier.loading {
+        let mut finished = Vec::new();
+        let hosted = &self.tier.hosted;
+        let switch_hosted = &self.tier.switch_hosted;
+        for (pos, loading) in self.tier.loading.iter_mut().enumerate() {
             for index in std::mem::take(&mut loading.short) {
                 let (class, at, key, _) = loading.blocks[index];
-                loads.push(runtime::Request::Load {
-                    owner: loading.owner,
-                    class,
-                    at,
-                    keys: vec![key],
-                });
+                if hosted.contains(&class) || switch_hosted.contains(&class) {
+                    loads.push(runtime::Request::Load {
+                        owner: loading.owner,
+                        class,
+                        at,
+                        keys: vec![key],
+                    });
+                } else {
+                    loading.blocks[index].3 = Some(false);
+                }
+            }
+            if loading.blocks.iter().all(|block| block.3.is_some()) {
+                finished.push(pos);
             }
         }
         for load in loads {
             self.pair.submit(load);
+        }
+        for pos in finished.into_iter().rev() {
+            self.finish_load(pos);
         }
         self.start_loads();
     }
