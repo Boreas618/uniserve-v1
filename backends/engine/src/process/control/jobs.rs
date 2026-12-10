@@ -17,20 +17,53 @@ use crossbeam_channel::{Receiver, Sender};
 use super::MainProcess;
 use super::host::SlotContext;
 
-/// Derives `(work_threads, query_threads)` for the persistent inference RPC and `/admin/query`
-/// worker pools from `worker_config.host_threads` (or half of `available_parallelism()`, at least
-/// one, matching `ranks::host_threads`).
+/// Derives `(work_threads, query_threads)` for an epoch's persistent inference RPC (`WorkPool`)
+/// and `/admin/query` (`QueryPool`) worker pools from typed [`proto::config::WorkerConfig`], the
+/// epoch's local rank count, cgroup-aware host CPU budget, and host available memory relative to
+/// [`registry::Budget::MODEL`]'s linear memory ceiling.
 ///
-/// `/admin/query` statements run in independent Wasm instances up to the full handler memory
-/// budget each, so query concurrency scales sublinearly (`isqrt`) with available worker threads.
+/// When `worker.host_threads` is explicitly configured, `work` honors that value directly; when
+/// unset, `work` scales with `local_ranks * worker.host_queue_depth` bounded by cgroup CPUs and
+/// available host memory so high-core hosts (144–256 CPUs) do not spawn dozens of redundant Wasm
+/// stores per epoch. `query` is bounded by `worker.host_queue_depth`, `work`, and available memory
+/// slots for `Budget::MODEL.memory`.
 pub(in crate::process) fn pool_thread_counts(
-    stated_host_threads: Option<NonZeroUsize>,
+    worker: &proto::config::WorkerConfig,
+    local_ranks: usize,
 ) -> (usize, usize) {
-    let work = stated_host_threads.map_or_else(
-        || std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).max(1)),
-        NonZeroUsize::get,
-    );
-    let query = work.isqrt().max(1);
+    let cpu_budget = crate::process::topology::ranks::host_threads(worker.host_threads)
+        .map_or_else(
+            |_| std::thread::available_parallelism().map_or(1, |cpus| (cpus.get() / 2).max(1)),
+            NonZeroUsize::get,
+        );
+    let memory_slots = platform::host::available_memory().ok().map(|avail| {
+        let per_instance = registry::Budget::MODEL.memory.max(1) as u64;
+        usize::try_from((avail / per_instance).max(1)).unwrap_or(usize::MAX)
+    });
+    pool_thread_counts_for(worker, local_ranks, cpu_budget, memory_slots)
+}
+
+fn pool_thread_counts_for(
+    worker: &proto::config::WorkerConfig,
+    local_ranks: usize,
+    cpu_budget: usize,
+    memory_slots: Option<usize>,
+) -> (usize, usize) {
+    let queue_depth = worker.host_queue_depth.get();
+    let work = match worker.host_threads {
+        Some(stated) => stated.get(),
+        None => {
+            let rank_target = local_ranks.max(1).saturating_mul(queue_depth);
+            let cpu_bounded = rank_target.min(cpu_budget.max(1));
+            memory_slots
+                .map_or(cpu_bounded, |slots| cpu_bounded.min(slots.max(1)))
+                .max(1)
+        }
+    };
+    let query_base = queue_depth.min(work);
+    let query = memory_slots
+        .map_or(query_base, |slots| query_base.min(slots.max(1)))
+        .max(1);
     (work, query)
 }
 
@@ -600,5 +633,25 @@ mod tests {
         drop(queue);
         // Once `JobQueue::drop` returns, every pool thread has finished its queued work and exited.
         assert_eq!(Arc::strong_count(&sentinel), 1);
+    }
+
+    #[test]
+    fn pool_thread_counts_bound_high_core_hosts_and_honor_explicit_config() {
+        let mut worker = proto::config::WorkerConfig::default();
+        // Default host_queue_depth = 4, host_threads = None.
+        // 144-core host (cgroup budget = 72) with 1 local GPU stays compact instead of spawning 72.
+        assert_eq!(pool_thread_counts_for(&worker, 1, 72, Some(256)), (4, 4));
+        // 4 local GPUs scales linearly with local ranks * queue depth, bounded by cgroup CPUs.
+        assert_eq!(pool_thread_counts_for(&worker, 4, 72, Some(256)), (16, 4));
+        // Tight host memory budget relative to `Budget::MODEL.memory` clamps both pools.
+        assert_eq!(pool_thread_counts_for(&worker, 4, 72, Some(2)), (2, 2));
+        // Tight cgroup CPU budget clamps both pools.
+        assert_eq!(pool_thread_counts_for(&worker, 4, 3, Some(256)), (3, 3));
+        // Explicit `worker.host_threads` is honored directly for `work`, while `query` stays
+        // bounded by `host_queue_depth`, `work`, and memory slots.
+        worker.host_threads = Some(NonZeroUsize::new(6).unwrap());
+        assert_eq!(pool_thread_counts_for(&worker, 1, 6, Some(256)), (6, 4));
+        worker.host_threads = Some(NonZeroUsize::new(2).unwrap());
+        assert_eq!(pool_thread_counts_for(&worker, 4, 2, Some(256)), (2, 2));
     }
 }

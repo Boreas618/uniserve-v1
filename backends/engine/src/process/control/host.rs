@@ -247,6 +247,10 @@ pub(crate) struct SlotContext {
     pub(crate) device_buffers: Option<Arc<DeviceBufferRegistry>>,
     pub(crate) cancel: Option<Arc<CancelSignal>>,
     epoch_models: Option<EpochModelMap>,
+    /// Epoch-scoped strong references to opened [`weights::Checkpoint`] handles so sequential
+    /// loads inside one epoch share mmaps/FDs via the weak checkpoint table and drop them
+    /// automatically when the epoch exits.
+    checkpoints: Option<Arc<Mutex<Vec<Arc<weights::Checkpoint>>>>>,
 }
 
 /// RAII guard restoring the calling thread's previous [`SlotContext`] and [`ops::SourceScope`] on
@@ -274,6 +278,31 @@ impl SlotContext {
             ctx.source_scope = ops::current_scope();
         }
         ctx
+    }
+
+    /// Initializes a fresh epoch-owned checkpoint retention slot on this context so opened
+    /// checkpoints remain live for the duration of the epoch and drop automatically on exit.
+    pub(crate) fn with_checkpoint_scope(mut self) -> Self {
+        self.checkpoints = Some(Arc::new(Mutex::new(Vec::new())));
+        self
+    }
+
+    /// Retains `checkpoint` for the lifetime of the active epoch (deduplicated by pointer
+    /// identity); outside an epoch context this is a no-op so standalone opens drop immediately.
+    pub(crate) fn retain_checkpoint(checkpoint: &Arc<weights::Checkpoint>) {
+        CURRENT_CONTEXT.with(|cell| {
+            let borrowed = cell.borrow();
+            let Some(retained) = &borrowed.checkpoints else {
+                return;
+            };
+            let mut guard = lock(retained);
+            if !guard
+                .iter()
+                .any(|existing| Arc::ptr_eq(existing, checkpoint))
+            {
+                guard.push(Arc::clone(checkpoint));
+            }
+        });
     }
 
     /// Enters this context on the calling thread until the returned guard is dropped.
@@ -1158,7 +1187,7 @@ impl Process {
                         .with_context(|| format!("creating cancel signal for epoch {engine}"))?,
                 );
                 let epoch_cancel = Arc::clone(&cancel);
-                let mut ctx = SlotContext::current();
+                let mut ctx = SlotContext::current().with_checkpoint_scope();
                 ctx.source_scope = Some(source_scope);
                 ctx.runtime = Some(runtime);
                 ctx.cancel = Some(Arc::clone(&epoch_cancel));

@@ -290,7 +290,7 @@ impl Default for RouterCore {
         Self::new(
             Arc::new(crate::stats::Store::new()),
             Arc::new(registry::Unreachable),
-            pool_thread_counts(None).0,
+            pool_thread_counts(&proto::config::WorkerConfig::default(), 1).0,
         )
     }
 }

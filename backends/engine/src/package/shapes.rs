@@ -1,7 +1,7 @@
 //! Model shape probing, shape caching across generations, and context-layout derivation.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use hlse::context::Context;
 use hlse::mesh::DeviceMesh;
@@ -15,7 +15,6 @@ use tensor::DType;
 
 use super::Placement;
 use super::host::{self, Meta, Paged};
-use crate::modules::kernels::StageCache;
 use crate::storage::context::{self, ContextLayout, StateField};
 
 /// The interface a model is registered under.
@@ -86,19 +85,15 @@ pub(super) fn cached_probe(
         },
         acceptance_bits: acceptance.rates.iter().copied().map(f32::to_bits).collect(),
     };
-    let cache = shape_cache();
-    let probed = cache
-        .resolve_one(shape_key, || {
-            probe_shapes(
-                (builtins, module),
-                architecture,
-                (checkpoint, mesh, (blocks, unread), order),
-                load_format,
-                (drafts, acceptance),
-            )
-            .map_err(|error| anyhow::anyhow!("{error}"))
-        })
-        .map_err(|error| refused(format!("{error:#}")))?;
+    let probed = shape_registry().resolve(shape_key, checkpoint, || {
+        probe_shapes(
+            (builtins, module),
+            architecture,
+            (checkpoint, mesh, (blocks, unread), order),
+            load_format,
+            (drafts, acceptance),
+        )
+    })?;
     Ok(probed.as_ref().clone())
 }
 
@@ -118,6 +113,23 @@ struct ShapeCacheKey {
     acceptance_bits: Vec<u32>,
 }
 
+impl ShapeCacheKey {
+    /// Whether `other` describes the same checkpoint, architecture, and placement under a
+    /// different `(builtins, module)` generation so a newly probed generation supersedes it.
+    fn same_deployment_slot(&self, other: &Self) -> bool {
+        self.checkpoint == other.checkpoint
+            && self.architecture == other.architecture
+            && self.placement == other.placement
+            && self.unread == other.unread
+            && self.order == other.order
+            && self.load_format == other.load_format
+            && self.drafts == other.drafts
+            && self.acceptance_rule == other.acceptance_rule
+            && self.acceptance_drafting == other.acceptance_drafting
+            && self.acceptance_bits == other.acceptance_bits
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ProbedShapes {
     pub(super) width: usize,
@@ -129,9 +141,121 @@ pub(super) struct ProbedShapes {
     pub(super) routed_blocks: BTreeMap<String, u32>,
 }
 
-fn shape_cache() -> &'static StageCache<ShapeCacheKey, ProbedShapes> {
-    static CACHE: OnceLock<StageCache<ShapeCacheKey, ProbedShapes>> = OnceLock::new();
-    CACHE.get_or_init(StageCache::new)
+enum ShapeSlot {
+    Loading,
+    Ready {
+        checkpoint: Weak<weights::Checkpoint>,
+        shapes: Arc<ProbedShapes>,
+    },
+}
+
+/// Ownership-driven single-flight table for probed model shapes.
+///
+/// Each cached entry carries a [`Weak`] handle to the [`weights::Checkpoint`] it was probed from
+/// and is pruned automatically once all epochs using that checkpoint drop it; probing a new
+/// `(builtins, module)` generation for the same deployment slot immediately supersedes older
+/// generation entries for that slot.
+struct ShapeRegistry {
+    slots: Mutex<HashMap<ShapeCacheKey, ShapeSlot>>,
+    ready: Condvar,
+}
+
+impl ShapeRegistry {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn resolve(
+        &self,
+        key: ShapeCacheKey,
+        checkpoint: &Arc<weights::Checkpoint>,
+        probe: impl FnOnce() -> weights::Result<ProbedShapes>,
+    ) -> weights::Result<Arc<ProbedShapes>> {
+        let mut probe = Some(probe);
+        loop {
+            let mut slots = lock(&self.slots);
+            slots.retain(|_, slot| match slot {
+                ShapeSlot::Loading => true,
+                ShapeSlot::Ready { checkpoint, .. } => checkpoint.strong_count() > 0,
+            });
+            match slots.get(&key) {
+                Some(ShapeSlot::Ready { shapes, .. }) => return Ok(Arc::clone(shapes)),
+                Some(ShapeSlot::Loading) => {
+                    let _guard = self
+                        .ready
+                        .wait(slots)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                None => {}
+            }
+
+            slots.insert(key.clone(), ShapeSlot::Loading);
+            drop(slots);
+
+            struct LoadingGuard<'a> {
+                registry: &'a ShapeRegistry,
+                key: Option<ShapeCacheKey>,
+            }
+            impl Drop for LoadingGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(key) = self.key.take() {
+                        let mut slots = lock(&self.registry.slots);
+                        if matches!(slots.get(&key), Some(ShapeSlot::Loading)) {
+                            slots.remove(&key);
+                        }
+                        self.registry.ready.notify_all();
+                    }
+                }
+            }
+
+            let mut guard = LoadingGuard {
+                registry: self,
+                key: Some(key.clone()),
+            };
+            let run = probe
+                .take()
+                .ok_or_else(|| refused("shape probe closure already consumed"))?;
+            let shapes = Arc::new(run()?);
+
+            let mut slots = lock(&self.slots);
+            // Evict superseded generation entries targeting the same deployment slot.
+            slots.retain(|existing, slot| match slot {
+                ShapeSlot::Loading => true,
+                ShapeSlot::Ready {
+                    checkpoint: owner, ..
+                } => owner.strong_count() > 0 && !existing.same_deployment_slot(&key),
+            });
+            slots.insert(
+                key,
+                ShapeSlot::Ready {
+                    checkpoint: Arc::downgrade(checkpoint),
+                    shapes: Arc::clone(&shapes),
+                },
+            );
+            guard.key = None;
+            self.ready.notify_all();
+            return Ok(shapes);
+        }
+    }
+
+    #[cfg(test)]
+    fn live_entries(&self) -> usize {
+        let mut slots = lock(&self.slots);
+        slots.retain(|_, slot| match slot {
+            ShapeSlot::Loading => true,
+            ShapeSlot::Ready { checkpoint, .. } => checkpoint.strong_count() > 0,
+        });
+        slots.len()
+    }
+}
+
+fn shape_registry() -> &'static ShapeRegistry {
+    static REGISTRY: OnceLock<ShapeRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(ShapeRegistry::new)
 }
 
 fn probe_shapes(
@@ -731,5 +855,80 @@ mod tests {
         assert_eq!(multi[0].decl.window, 0);
         assert_eq!(multi[1].decl.window, 64);
         assert!(multi[2].is_content() && multi[3].is_content());
+    }
+
+    #[test]
+    fn shape_registry_reclaims_on_checkpoint_drop_and_generation_supersession() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"architectures":["M"]}"#).unwrap();
+        let checkpoint = Arc::new(weights::Checkpoint::config_only(dir.path()));
+
+        let make_key = |builtins_tag: u8, rank: u8| ShapeCacheKey {
+            builtins: [builtins_tag; 32],
+            module: None,
+            checkpoint: checkpoint.fingerprint(),
+            architecture: "M".to_owned(),
+            placement: vec![rank],
+            unread: Vec::new(),
+            order: BTreeMap::new(),
+            load_format: "auto".to_owned(),
+            drafts: 0,
+            acceptance_rule: 0,
+            acceptance_drafting: 0,
+            acceptance_bits: Vec::new(),
+        };
+        let sample_shapes = |width: usize| ProbedShapes {
+            width,
+            dtype: DType::BF16,
+            vocabulary: 32_000,
+            backings: Vec::new(),
+            history: None,
+            routed: None,
+            routed_blocks: BTreeMap::new(),
+        };
+
+        let registry = ShapeRegistry::new();
+        let mut probes = 0usize;
+
+        // First probe populates the cache; a repeat lookup hits without re-probing.
+        let r0_g1 = registry
+            .resolve(make_key(1, 0), &checkpoint, || {
+                probes += 1;
+                Ok(sample_shapes(1024))
+            })
+            .unwrap();
+        let r0_g1_hit = registry
+            .resolve(make_key(1, 0), &checkpoint, || {
+                probes += 1;
+                Ok(sample_shapes(9999))
+            })
+            .unwrap();
+        assert_eq!(probes, 1);
+        assert_eq!(r0_g1.width, 1024);
+        assert_eq!(r0_g1_hit.width, 1024);
+
+        // A second rank (different placement) coexists without evicting rank 0.
+        let _r1_g1 = registry
+            .resolve(make_key(1, 1), &checkpoint, || {
+                probes += 1;
+                Ok(sample_shapes(1024))
+            })
+            .unwrap();
+        assert_eq!(registry.live_entries(), 2);
+
+        // Probing a newer WASM generation for rank 0 immediately supersedes rank 0's old entry
+        // while keeping rank 1 intact.
+        let r0_g2 = registry
+            .resolve(make_key(2, 0), &checkpoint, || {
+                probes += 1;
+                Ok(sample_shapes(2048))
+            })
+            .unwrap();
+        assert_eq!(r0_g2.width, 2048);
+        assert_eq!(registry.live_entries(), 2);
+
+        // Dropping the owning `Arc<Checkpoint>` allows all shape entries bound to it to reclaim.
+        drop(checkpoint);
+        assert_eq!(registry.live_entries(), 0);
     }
 }

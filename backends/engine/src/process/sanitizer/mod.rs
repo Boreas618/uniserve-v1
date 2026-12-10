@@ -219,9 +219,68 @@ pub(crate) enum Succession {
     Uncompared(String),
 }
 
+/// Synchronization gate guarding one sanitizer child's PID lifetime across concurrent `hold`/
+/// `close` kills and final `child.wait()` reaping.
+///
+/// Both `kill_group` and `child.wait()` run under `reaped`, so `kill_group(-pid, ...)` can never
+/// target a PID after `wait()` has released it to the OS for reuse, and callers never hold
+/// `Sanitizer::core` during blocking signal delivery or `/proc` inspection.
+struct ChildGate {
+    pid: i32,
+    reaped: Mutex<bool>,
+}
+
+impl ChildGate {
+    fn new(pid: i32) -> Self {
+        Self {
+            pid,
+            reaped: Mutex::new(false),
+        }
+    }
+
+    fn kill_if_alive(&self, section: Option<&ChildSection>) {
+        let reaped = service::lock(&self.reaped);
+        if !*reaped {
+            kill_group(self.pid, section);
+        }
+    }
+}
+
+/// Non-blocking check whether child `pid` has exited while leaving its zombie unreaped (`WNOWAIT`)
+/// so its PID remains reserved until `ChildState::reap_locked` runs under [`ChildGate`].
+fn child_exited_nowait(pid: i32) -> bool {
+    if pid <= 0 {
+        return true;
+    }
+    loop {
+        // SAFETY: `siginfo_t` is a C POD struct valid when zero-initialized.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `pid` is this process's child; `waitid` writes only to `info`, and `WNOWAIT`
+        // keeps any exited child unreaped so its PID cannot be reused before `reap_locked`.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: `si_pid()` is populated when `waitid` succeeds; `0` means still running.
+            return unsafe { info.si_pid() != 0 };
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ECHILD) => return true,
+            _ => return false,
+        }
+    }
+}
+
 struct ChildState {
     child: Child,
     pid: i32,
+    gate: Arc<ChildGate>,
     ipc: UnixStream,
     _lifeline: OwnedFd,
     stderr: Arc<Mutex<VecDeque<u8>>>,
@@ -230,8 +289,10 @@ struct ChildState {
 }
 
 impl ChildState {
-    /// Requests orderly userspace teardown (`Shutdown`), waits up to `timeout` via `pidfd_open` +
-    /// `poll` for clean exit, and falls back to `kill_group` only if the child hangs.
+    /// Requests orderly userspace teardown (`Shutdown`), waits for clean exit up to `timeout`
+    /// without busy-spinning (via `pidfd_open` + `poll_readable` loop, or an event-driven
+    /// `waitid(WEXITED | WNOWAIT)` + `Condvar` fallback when `pidfd_open` is unavailable), and
+    /// escalates to `kill_group` only after `timeout` truly elapses.
     fn orderly_shutdown(&mut self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let _ = write_frame(&mut self.ipc, &SanitizerRequest::Shutdown);
@@ -240,24 +301,9 @@ impl ChildState {
             let _ = read_frame_within::<SanitizerFrame>(&mut self.ipc, left);
         }
         let _ = self.ipc.shutdown(std::net::Shutdown::Both);
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            self.reaped();
-            return;
-        }
-        if let Ok(pid) = u32::try_from(self.pid)
-            && let Ok(pidfd) = service::pidfd_open(pid)
-        {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if !left.is_zero()
-                && matches!(service::poll_readable(pidfd.as_fd(), Some(left)), Ok(true))
-                && matches!(self.child.try_wait(), Ok(Some(_)))
-            {
-                self.reaped();
-                return;
-            }
-        }
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
-            self.reaped();
+
+        if self.wait_exit_until(deadline) {
+            self.reap_locked();
             return;
         }
         tracing::warn!(
@@ -268,14 +314,118 @@ impl ChildState {
         self.kill_and_reap();
     }
 
-    fn kill_and_reap(&mut self) {
-        kill_group(self.pid, self.section.as_deref());
-        let _ = self.child.kill();
-        self.reaped();
+    /// Waits for `self.pid` to reach exited state (leaving it unreaped via `WNOWAIT`) until
+    /// `deadline`. Returns `true` if the child exited before `deadline`.
+    fn wait_exit_until(&self, deadline: Instant) -> bool {
+        if child_exited_nowait(self.pid) {
+            return true;
+        }
+        if let Ok(pid) = u32::try_from(self.pid)
+            && let Ok(pidfd) = service::pidfd_open(pid)
+        {
+            loop {
+                if child_exited_nowait(self.pid) {
+                    return true;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return child_exited_nowait(self.pid);
+                }
+                match service::poll_readable(pidfd.as_fd(), Some(left)) {
+                    Ok(true) => {
+                        if child_exited_nowait(self.pid) {
+                            return true;
+                        }
+                    }
+                    Ok(false) => return child_exited_nowait(self.pid),
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // Event-driven fallback when `pidfd_open` is unavailable (e.g., seccomp `ENOSYS`/`EPERM`
+        // or `EMFILE`) or returned a non-EINTR poll error: block a scoped waiter thread on
+        // `waitid(WEXITED | WNOWAIT)` and wait on a `Condvar` until `deadline` so the full grace
+        // period is honored without sleeping or losing PID ownership.
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return child_exited_nowait(self.pid);
+        }
+        let pid = self.pid;
+        let state = Arc::new((Mutex::new(false), Condvar::new()));
+        let signal = Arc::clone(&state);
+        let Ok(waiter) = std::thread::Builder::new()
+            .name("sanitizer-exit-wait".to_owned())
+            .spawn(move || {
+                loop {
+                    // SAFETY: `siginfo_t` is a C POD struct valid when zero-initialized.
+                    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                    // SAFETY: `pid` is this process's unreaped child; `WNOWAIT` preserves the
+                    // zombie so `reap_locked` keeps exclusive PID ownership.
+                    let rc = unsafe {
+                        libc::waitid(
+                            libc::P_PID,
+                            pid as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOWAIT,
+                        )
+                    };
+                    if rc == 0
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break;
+                    }
+                }
+                let (lock, cv) = &*signal;
+                *service::lock(lock) = true;
+                cv.notify_all();
+            })
+        else {
+            return child_exited_nowait(self.pid);
+        };
+
+        let (lock, cv) = &*state;
+        let exited = {
+            let mut done = service::lock(lock);
+            while !*done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, _) = cv
+                    .wait_timeout(done, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                done = next;
+            }
+            *done
+        };
+        if exited {
+            let _ = waiter.join();
+            return true;
+        }
+        // Grace period elapsed: kill the unreaped group first so the waiter's `waitid` wakes
+        // immediately, then join before returning `false` so `orderly_shutdown` logs and reaps.
+        self.gate.kill_if_alive(self.section.as_deref());
+        let _ = waiter.join();
+        false
     }
 
-    fn reaped(&mut self) {
-        let _ = self.child.wait();
+    fn kill_and_reap(&mut self) {
+        self.gate.kill_if_alive(self.section.as_deref());
+        self.reap_locked();
+    }
+
+    /// Reaps `self.child` while holding [`ChildGate::reaped`] so no concurrent `hold`/`close`
+    /// thread can race `kill_group` against OS PID reuse, then cleans up shared memory and peers.
+    fn reap_locked(&mut self) {
+        {
+            let mut reaped = service::lock(&self.gate.reaped);
+            if !*reaped {
+                let _ = self.child.wait();
+                *reaped = true;
+            }
+        }
         if let Some(section) = &self.section {
             let removed = section.release();
             if !removed.is_empty() {
@@ -346,21 +496,21 @@ impl ChildState {
     }
 }
 
-/// Engine-owned wrapper around the Verus-verified [`SanitizerMachine`] plus the OS pid of any
-/// currently live sanitizer child process (used solely for emergency `kill_group` on close) and
-/// the two-phase `closing` fence preventing racing spawns from installing orphan children.
+/// Engine-owned wrapper around the Verus-verified [`SanitizerMachine`] plus the [`ChildGate`] of
+/// any currently live sanitizer child process (used solely for race-free emergency `kill_group` on
+/// hold/close timeout) and the two-phase `closing` fence preventing racing spawns from installing
+/// orphan children.
 struct SanitizerState {
     machine: SanitizerMachine,
-    active_pid: Option<i32>,
+    active_child: Option<Arc<ChildGate>>,
     closing: bool,
 }
 
 /// Engine-side on-demand handle to the colocated sanitizer.
 ///
 /// Keeps Gen 0 `golden` pinned for the entire epoch (never mutated on intermediate commits),
-/// delegates all lifecycle, concurrency, hold, and promotion gating to [`SanitizerMachine`],
-/// consumes only real traffic delivered by the daemon leader or published references, and monitors
-/// serving step jitter for Stop-Loss Level 3.
+/// delegates all lifecycle, concurrency, hold, and promotion gating to [`SanitizerMachine`], and
+/// consumes only real traffic delivered by the daemon leader or published references.
 pub(crate) struct Sanitizer {
     launch: EngineArgs,
     storage: StorageLaunch,
@@ -448,7 +598,7 @@ impl Sanitizer {
             section: ChildSection::of_this_process().map(Arc::new),
             core: Mutex::new(SanitizerState {
                 machine,
-                active_pid: None,
+                active_child: None,
                 closing: false,
             }),
             changed: Condvar::new(),
@@ -506,7 +656,7 @@ impl Sanitizer {
     /// Records that the overlapped early epoch sanitizer completed orderly teardown.
     pub(crate) fn finish_early(&self, passed: bool, published: bool) {
         let mut state = service::lock(&self.core);
-        state.active_pid = None;
+        state.active_child = None;
         state
             .machine
             .take(SanitizerInput::FinishEarlySanitizer { passed, published });
@@ -557,22 +707,29 @@ impl Sanitizer {
             );
         }
         let shutdown_timeout = self.shutdown_timeout();
-        let mut state = service::lock(&self.core);
-        state.machine.take(SanitizerInput::RequestHold);
-        let outputs = hlse_core::machine::drain(&mut state.machine);
-        if outputs.contains(&SanitizerOutput::HoldWaitActiveRun) {
-            let (state, _) = self
-                .changed
-                .wait_timeout_while(state, shutdown_timeout, |s| s.machine.child_live())
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.machine.child_live()
-                && let Some(pid) = state.active_pid
-                && pid > 0
-            {
-                kill_group(pid, self.section.as_deref());
-            }
+        let kill_gate = {
+            let mut state = service::lock(&self.core);
+            state.machine.take(SanitizerInput::RequestHold);
+            let outputs = hlse_core::machine::drain(&mut state.machine);
+            let gate = if outputs.contains(&SanitizerOutput::HoldWaitActiveRun) {
+                let (state, _) = self
+                    .changed
+                    .wait_timeout_while(state, shutdown_timeout, |s| s.machine.child_live())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.machine.child_live() {
+                    state.active_child.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.changed.notify_all();
+            gate
+        };
+        if let Some(gate) = kill_gate {
+            gate.kill_if_alive(self.section.as_deref());
         }
-        self.changed.notify_all();
     }
 
     /// Releases a `HoldSanitizer` pause (`HoldSanitizer { held: false }`).
@@ -628,34 +785,42 @@ impl Sanitizer {
     /// Closes the handle.
     ///
     /// Sets `closing = true` immediately under `self.core` so any concurrent `launch_and_ready`
-    /// spawn aborts and reaps its child instead of installing an orphan PID; after awaiting
-    /// orderly teardown up to [`Self::shutdown_timeout`], re-reads `active_pid` freshly before
-    /// issuing `kill_group`.
+    /// spawn aborts and reaps its child instead of installing an orphan; after awaiting orderly
+    /// teardown up to [`Self::shutdown_timeout`], drops `self.core` before issuing any fallback
+    /// [`ChildGate::kill_if_alive`] so blocking signal/`/proc` inspection never holds `self.core`
+    /// and can never race with final `child.wait()` reaping.
     pub(crate) fn close(&self) {
         let shutdown_timeout = self.shutdown_timeout();
-        let mut state = service::lock(&self.core);
-        state.closing = true;
-        self.changed.notify_all();
-        if state.machine.child_live() {
-            let (mut waited, _) = self
-                .changed
-                .wait_timeout_while(state, shutdown_timeout, |s| s.machine.child_live())
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if waited.machine.child_live()
-                && let Some(pid) = waited.active_pid
-                && pid > 0
-            {
-                kill_group(pid, self.section.as_deref());
+        let kill_gate = {
+            let mut state = service::lock(&self.core);
+            state.closing = true;
+            self.changed.notify_all();
+            if state.machine.child_live() {
+                let (mut waited, _) = self
+                    .changed
+                    .wait_timeout_while(state, shutdown_timeout, |s| s.machine.child_live())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let gate = if waited.machine.child_live() {
+                    waited.active_child.take()
+                } else {
+                    waited.active_child = None;
+                    None
+                };
+                waited.machine.take(SanitizerInput::Close);
+                let _ = hlse_core::machine::drain(&mut waited.machine);
+                self.changed.notify_all();
+                gate
+            } else {
+                state.active_child = None;
+                state.machine.take(SanitizerInput::Close);
+                let _ = hlse_core::machine::drain(&mut state.machine);
+                self.changed.notify_all();
+                None
             }
-            waited.active_pid = None;
-            waited.machine.take(SanitizerInput::Close);
-            let _ = hlse_core::machine::drain(&mut waited.machine);
-        } else {
-            state.active_pid = None;
-            state.machine.take(SanitizerInput::Close);
-            let _ = hlse_core::machine::drain(&mut state.machine);
+        };
+        if let Some(gate) = kill_gate {
+            gate.kill_if_alive(self.section.as_deref());
         }
-        self.changed.notify_all();
     }
 
     /// Whether this epoch's pinned Gen 0 `GoldenRef` reference has already been published on the
@@ -680,7 +845,7 @@ impl Sanitizer {
             self.finish_early(passed, published);
         } else {
             let mut state = service::lock(&self.core);
-            state.active_pid = None;
+            state.active_child = None;
             state
                 .machine
                 .take(SanitizerInput::FinishRun { passed, published });
@@ -1049,7 +1214,7 @@ impl Sanitizer {
                 child.kill_and_reap();
                 bail!("the sanitizer closed while starting");
             }
-            state.active_pid = Some(child.pid);
+            state.active_child = Some(Arc::clone(&child.gate));
             self.changed.notify_all();
         }
 
@@ -1080,7 +1245,7 @@ impl Sanitizer {
         } else {
             child.orderly_shutdown(self.shutdown_timeout());
         }
-        service::lock(&self.core).active_pid = None;
+        service::lock(&self.core).active_child = None;
     }
 
     /// Committing generation `generation` keeps pinned Gen 0 `golden` unchanged (eliminating
@@ -1265,6 +1430,7 @@ fn spawn_child(
     Ok(ChildState {
         child: process.child,
         pid: process.pid,
+        gate: Arc::new(ChildGate::new(process.pid)),
         ipc,
         _lifeline: process.lifeline,
         stderr: process.stderr,
