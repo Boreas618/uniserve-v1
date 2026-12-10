@@ -910,6 +910,41 @@ fn reclaim_reports_exhausted_when_ro_at_floor_and_rw_pinned_but_not_when_ro_rele
         elapsed3 >= Duration::from_millis(150),
         "Pass 2 must actually wait its budget on retained kv_ro (took {elapsed3:?})"
     );
+
+    // Case 4 (W3/W5/W8 DEP4 regression): retained `kv_ro` still has pinned segments (`ro_segs = 2`,
+    // `ro_running_reach = 31` — zero unpinned tail left in `kv_ro`), while writable `kv_rw` holds
+    // a large idle tail strictly above `rw_running_reach` (`rw_segs = 10`, `rw_running_reach = 30`,
+    // leaving 8 empty segments above `running_reach`). Stage 1 MUST immediately harvest the
+    // requested 2 idle `kv_rw` segments strictly above `running_reach` (`rw_rem == 8`,
+    // `flags == [false]`) without starving `kv_rw` and without stalling 30s on pinned `kv_ro`.
+    let (flags4, rw_b4, ro_b4, rw_rem4, elapsed4) = run_case(
+        10,
+        2,
+        2 * SEG_UNITS - 2,
+        2 * SEG_UNITS - 1,
+        Duration::from_millis(400),
+    );
+    assert_eq!(
+        flags4,
+        vec![false],
+        "idle kv_rw tail harvest must report progress (exhausted=false)"
+    );
+    assert_eq!(
+        rw_b4, 1,
+        "Stage 1 must bound idle kv_rw tail strictly above running_reach once kv_ro has no unpinned tail"
+    );
+    assert_eq!(
+        ro_b4, 0,
+        "Stage 2 must not stall waiting on pinned kv_ro once Stage 1 kv_rw harvest met the target"
+    );
+    assert_eq!(
+        rw_rem4, 8,
+        "exactly the 2 requested idle kv_rw tail segments must be released without touching active decode"
+    );
+    assert!(
+        elapsed4 < Duration::from_millis(200),
+        "Stage 1 idle kv_rw harvest must return immediately instead of waiting on pinned kv_ro (took {elapsed4:?})"
+    );
 }
 
 /// Regression: if one Stage-2 candidate's scheduler disconnects mid-`Select` (`None =>` error),

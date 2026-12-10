@@ -86,7 +86,7 @@ use tensor::{DType, Tensor};
 use self::arena::{Arena, ArenaProtection, StepLayout};
 pub(crate) use self::arena::{
     ArenaSubregion, ArenaSubregion as Subregion, Extent, StepGrowHandle, balanced_dual_rw,
-    initial_dual_seed,
+    dual_rw_working_segments,
 };
 pub use self::arena::{MigrationDirection, View};
 pub use self::blocks::Blocks;
@@ -341,6 +341,7 @@ impl KvStorage {
         let protection = ArenaProtection {
             mode: config.write_protection,
             initial_rw_segments: None,
+            rw_warm_segments: None,
             defer_shared_prefix: None,
         };
         let arena = Arena::meta_with_step_layout(
@@ -411,9 +412,22 @@ impl KvStorage {
             chunk_lengths: nominal_step.chunk_lengths(),
             initial_chunks: initial_step_chunks,
         };
+        let rw_warm_segments = config.segments.as_deref().and_then(|segs| {
+            let total_segments = u32::try_from(segs.len()).ok()?;
+            let seg_units = segs.first().map_or(0, |s| s.segment.units);
+            let seg_bytes = u64::from(seg_units).saturating_mul(config.unit_bytes);
+            Some(dual_rw_working_segments(
+                &config.layout,
+                config.slots,
+                config.queue_depth,
+                seg_bytes,
+                total_segments,
+            ))
+        });
         let protection = ArenaProtection {
             mode: config.write_protection,
             initial_rw_segments,
+            rw_warm_segments,
             defer_shared_prefix,
         };
 
@@ -736,6 +750,18 @@ impl KvStorage {
     /// Lock-free handle for mapping trailing unmapped step-page VMM chunks off worker threads.
     pub(crate) fn step_grow_handle(&self) -> Option<StepGrowHandle> {
         self.arena.step_grow_handle()
+    }
+
+    /// Returns `(handle, needed_chunks)` when 1-based request slot `slot` requires mapping
+    /// additional `column = 1` step-page chunks (`mapped_chunks() < needed`), or `None` when
+    /// backing is already mapped or the arena has no chunked step pages.
+    pub(crate) fn pending_step_grow(&self, slot: u32) -> Option<(StepGrowHandle, usize)> {
+        let needed = self.step.chunks_for_slot(slot);
+        if needed == 0 {
+            return None;
+        }
+        let handle = self.arena.step_grow_handle()?;
+        (handle.mapped_chunks() < needed).then_some((handle, needed))
     }
 
     /// Ensures physical VMM backing is mapped and zeroed on `stream` for every spare page of

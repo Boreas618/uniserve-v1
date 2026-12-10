@@ -442,7 +442,10 @@ impl Scheduler {
                 let free_pool = self.free_pool_bytes(rw, ro);
                 let (ro_held, ro_size) = self.allocator.usage(ro);
                 let ro_reclaimable = ro_size.saturating_sub(ro_held).saturating_add(unheld_bytes);
-                if free_pool > 0 || (ro_size > 0 && ro_reclaimable > 0) {
+                if free_pool > 0
+                    || (ro_size > 0 && ro_reclaimable > 0)
+                    || self.can_grow_mutable_under_shared_ro(rw)
+                {
                     self.request_arena_expansion(rw, bytes, false, 0);
                 }
             }
