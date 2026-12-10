@@ -26,9 +26,9 @@ pub use capture::{
 };
 pub use gate::{BipartiteGate, GateError, GroupMode, LockRank, ThreadLockState};
 pub use lifecycle::{
-    CommitPlan, GraphId, GraphLifecycle, GraphRecord, GraphState, InstallOutcome, LifecycleError,
-    LifecycleInput, LifecycleOutput, Phase, RangeId, RangeRecord, RollbackPlan, StreamItem,
-    StreamItemKind,
+    BucketRole, CommitPlan, GraphId, GraphLifecycle, GraphRecord, GraphState, InstallOutcome,
+    LifecycleError, LifecycleInput, LifecycleOutput, Phase, RangeId, RangeRecord, RollbackPlan,
+    StreamItem, StreamItemKind,
 };
 
 #[cfg(test)]
@@ -43,15 +43,24 @@ mod tests {
         lc.install_background(10, 1, true, &[0]).unwrap();
         // Prepare gen 2 examining only hot bucket 10.
         lc.prepare(2, &[10]).unwrap();
-        // Cold bucket 20 captured on demand under serving gen 1 -> enters `unexamined`.
+        assert_eq!(lc.roles.get(&10), Some(&BucketRole::Pending));
+        assert_eq!(lc.pending_buckets(), vec![10]);
+        // Cold bucket 20 captured on demand under serving gen 1 -> enters `Unexamined`.
         lc.install_on_demand(20, 1, &[0]).unwrap();
+        assert_eq!(lc.roles.get(&20), Some(&BucketRole::Unexamined));
         assert_eq!(lc.chosen(20, Some(1)), Some(1));
 
-        // Hot bucket 10 retargeted for gen 2, inheriting range 0 lease.
+        // Hot bucket 10 retargeted for gen 2, inheriting range 0 lease; transitions Pending -> Held.
         let retargeted = lc.retarget(10, 2).unwrap();
         assert!(lc.graph_leases.contains_key(&(retargeted, 0)));
+        assert_eq!(lc.roles.get(&10), Some(&BucketRole::Held));
         lc.switch_buckets(2, &[10]).unwrap();
+        assert_eq!(lc.roles.get(&10), Some(&BucketRole::Switched));
         lc.switch(2).unwrap();
+        // Switched bucket leaves `roles` in Trial; Unexamined bucket remains isolated.
+        assert_eq!(lc.roles.get(&10), None);
+        assert_eq!(lc.roles.get(&20), Some(&BucketRole::Unexamined));
+        assert!(lc.has_unexamined());
 
         // During Trial, unexamined bucket 20 MUST NOT serve gen 1 under stamp 2.
         assert_eq!(lc.chosen(20, Some(2)), None);
@@ -70,10 +79,13 @@ mod tests {
         rolled.switch(2).unwrap();
         let rb = rolled.rollback(2).unwrap();
         assert_eq!(rb.restored_serving, 1);
+        assert!(rolled.roles.is_empty());
         assert_eq!(rolled.chosen(20, Some(1)), Some(1));
 
         // Commit evicts unexamined bucket 20 of gen 1 and superseded bucket 10 of gen 1.
         let cm = lc.commit(2).unwrap();
+        assert!(lc.roles.is_empty());
+        assert!(!lc.has_unexamined());
         assert!(cm.evict.contains(&(20, 1)));
         assert!(cm.evict.contains(&(10, 1)));
         assert_eq!(lc.chosen(20, Some(2)), None);
