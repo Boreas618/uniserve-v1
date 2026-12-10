@@ -13,7 +13,8 @@ use proto::config::GraphOptions;
 
 use crate::process::topology::ranks::{Backing, LoadedRank, ModelRunner, load_ranks};
 use crate::process::updates::generation::same_modules;
-use crate::runner::buckets::{Bucket, Buckets};
+use crate::runner::buckets::{Bucket, Buckets, rank_sharded_order};
+use crate::runner::{Forward, Runner};
 use crate::storage::pool::{CacheLayout, KvStorage};
 
 use super::super::group::Peers;
@@ -37,11 +38,12 @@ use super::ipc::{Built, Failure, SanitizerIpc, meeting};
 use super::memory::{
     measure_nvml, observed_open_overhead, reserve_outside, sanitizer_diagnostic_bytes,
     sanitizer_fixed_bytes, sanitizer_non_arena_bytes, sanitizer_region_bytes, settle_nvml_outside,
-    settle_sanitizer_device, settle_sanitizer_devices,
+    settle_sanitizer_device, settle_sanitizer_devices, vmm_granularity,
 };
 use super::modules::{discover_open_keys, load_golden_modules, preload_open_key_modules};
 use super::rank::{
-    GoldenRank, init_golden_ranks, open_sanitizer_ranks, reclaim_oversized_ranks, teardown_ranks,
+    GoldenRank, init_golden_ranks, open_sanitizer_ranks, reclaim_oversized_ranks, spawn_rank,
+    teardown_ranks,
 };
 use super::replay::{ReplayRun, run_replay_suites};
 
@@ -403,6 +405,14 @@ impl Session {
         let Some(mut staged) = self.staged.take() else {
             return Err(Failure::clean("no candidate is staged"));
         };
+        // Pre-plan all candidate replay buckets (cubin lazy-load, cuBLASLt heuristic/plan
+        // selection, attention runner init) on each rank's least-priority planning stream outside
+        // the replay GPU step so candidate first-forward runs only the bounded forward itself.
+        preplan_candidate_ranks(
+            &mut self.ranks,
+            &mut staged.candidates,
+            &self.plan.full.buckets,
+        );
         let suite_began = Instant::now();
         let turnstile = self
             .turnstile
@@ -697,6 +707,12 @@ fn size_and_warm_golden(
                 let _ = platform::reclaim::flush();
             },
         );
+
+        // Pre-plan all unique replay buckets (`full` + `halves`) on each rank's least-priority
+        // planning stream outside the replay GPU step so cuBLASLt handle/heuristic setup,
+        // `fastest()` algorithm selection, and vendor cubin lazy-loading complete before
+        // `golden_full` or `golden_half_*`.
+        preplan_golden_ranks(&mut ranks, &plan.all_buckets, memory_limit);
 
         // Execute `golden_full` to warm first-launch driver handles, check bystander `PoisonPool`
         // integrity on the Gen 0 baseline, and verify exact post-forward NVML storage stays
@@ -1002,6 +1018,241 @@ fn retain_primary_contexts(
     Ok((contexts, devices))
 }
 
+/// Bounds the sanitizer's replay prefill micro-chunk size using the serving deployment's own
+/// buckets and page size (zero magic numbers):
+///
+/// 1. Compute the natural decode-step token envelope `max(max_decode_tokens, page)` clamped to
+///    `configured_chunk` (`scheduler.chunked_prefill_size` or `max_model_len`), so no single
+///    replay prefill step monopolizes the GPU far beyond one serving decode step.
+/// 2. Snap down to the largest serving prefill bucket `<= envelope` when one exists so every full
+///    replay prefill chunk hits the serving selection table (`found == 1`, zero online GEMM
+///    benchmarking) and keeps the sanitizer activation region compact inside `memory_limit`.
+fn bounded_replay_prefill_chunk<'a>(
+    serving_buckets: impl IntoIterator<Item = &'a Bucket>,
+    page: u32,
+    configured_chunk: u32,
+) -> u32 {
+    let mut max_decode_tokens = 0_u32;
+    let mut prefill_tokens = Vec::new();
+    for bucket in serving_buckets {
+        if bucket.is_expert_join() || bucket.is_media() || bucket.mode.is_host() {
+            continue;
+        }
+        if bucket.is_decode() {
+            max_decode_tokens = max_decode_tokens.max(bucket.tokens);
+        } else if bucket.tokens > 0 {
+            prefill_tokens.push(bucket.tokens);
+        }
+    }
+    let envelope = max_decode_tokens
+        .max(page.max(1))
+        .min(configured_chunk.max(1));
+    prefill_tokens
+        .into_iter()
+        .filter(|&tokens| tokens <= envelope)
+        .max()
+        .unwrap_or(envelope)
+        .max(1)
+}
+
+/// Pre-plans all `buckets` on each `GoldenRank` in parallel on a least-priority stream outside the
+/// replay GPU step, moving cubin lazy-loading, attention runner init, and cuBLASLt heuristic /
+/// algorithm selection out of the idle-GPU execution step. Skips gracefully when `memory_limit`
+/// leaves insufficient room for the planning region.
+fn preplan_golden_ranks(ranks: &mut [GoldenRank], buckets: &[Bucket], memory_limit: u64) {
+    if ranks.is_empty() || buckets.is_empty() {
+        return;
+    }
+    let began = Instant::now();
+    let rank_count = ranks.len();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ranks
+            .iter_mut()
+            .enumerate()
+            .map(|(index, rank)| {
+                spawn_rank(scope, index, move || {
+                    let graphs = Forward::graphs(&rank.runner);
+                    let peak = graphs.planning_peak(buckets);
+                    if peak == 0 {
+                        return;
+                    }
+                    let Ok(granularity) = vmm_granularity(rank.device) else {
+                        return;
+                    };
+                    let planning_bytes = (peak as usize)
+                        .max(1)
+                        .next_multiple_of(granularity.max(1))
+                        as u64;
+                    let current = rank
+                        .client
+                        .as_deref()
+                        .and_then(|c| c.sanitizer_usage(rank.device).ok())
+                        .or_else(|| measure_nvml(rank.device, "preplan_golden_check").ok().flatten())
+                        .unwrap_or(0);
+                    let needed = current.saturating_add(planning_bytes);
+                    if needed > memory_limit {
+                        tracing::info!(
+                            rank = index,
+                            device = rank.device.0,
+                            current,
+                            planning_bytes,
+                            memory_limit,
+                            "skipping sanitizer pre-plan: memory_limit too tight for planning region"
+                        );
+                        return;
+                    }
+                    if let Err(error) =
+                        reserve_outside(rank.client.as_deref(), rank.device, needed, memory_limit)
+                    {
+                        tracing::info!(
+                            rank = index,
+                            device = rank.device.0,
+                            error = %format!("{error:#}"),
+                            "skipping sanitizer pre-plan: outside reservation declined"
+                        );
+                        return;
+                    }
+                    rank.watch.phase("pre-planning replay shapes");
+                    let planning = match graphs.planning(buckets) {
+                        Ok(planning) => planning,
+                        Err(error) => {
+                            tracing::info!(
+                                rank = index,
+                                device = rank.device.0,
+                                error = %format!("{error:#}"),
+                                "skipping sanitizer pre-plan: planning graphs failed"
+                            );
+                            let _ = reserve_outside(
+                                rank.client.as_deref(),
+                                rank.device,
+                                current,
+                                memory_limit,
+                            );
+                            return;
+                        }
+                    };
+                    let capturer = match Runner::capturer(&rank.runner, planning) {
+                        Ok(capturer) => capturer,
+                        Err(error) => {
+                            tracing::info!(
+                                rank = index,
+                                device = rank.device.0,
+                                error = %format!("{error:#}"),
+                                "skipping sanitizer pre-plan: capturer init failed"
+                            );
+                            let _ = reserve_outside(
+                                rank.client.as_deref(),
+                                rank.device,
+                                current,
+                                memory_limit,
+                            );
+                            return;
+                        }
+                    };
+                    let ordered = rank_sharded_order(buckets, index, rank_count);
+                    let mut planned_runs = 0u64;
+                    for bucket in &ordered {
+                        match capturer
+                            .graphs()
+                            .plan(capturer.as_ref(), bucket, &rank.kernels)
+                        {
+                            Ok(cost) => {
+                                planned_runs = planned_runs.saturating_add(cost.planned.runs);
+                            }
+                            Err(error) => {
+                                tracing::info!(
+                                    rank = index,
+                                    device = rank.device.0,
+                                    %bucket,
+                                    error = %format!("{error:#}"),
+                                    "sanitizer pre-plan skipped bucket"
+                                );
+                            }
+                        }
+                    }
+                    tracing::info!(
+                        rank = index,
+                        device = rank.device.0,
+                        buckets = ordered.len(),
+                        planned_runs,
+                        elapsed_ms = began.elapsed().as_millis() as u64,
+                        "sanitizer completed pre-plan for GoldenRef buckets"
+                    );
+                })
+            })
+            .collect();
+        for handle in handles.into_iter().flatten() {
+            let _ = handle.join();
+        }
+    });
+}
+
+/// Pre-plans `buckets` for a staged candidate generation's kernels outside the replay GPU step,
+/// strictly reusing each rank's already-allocated `PlanningRegion` (zero new GPU memory
+/// allocation) so newly compiled candidate cubins never lazy-load inside `candidate_full`.
+fn preplan_candidate_ranks(
+    ranks: &mut [GoldenRank],
+    candidates: &mut [Candidate],
+    buckets: &[Bucket],
+) {
+    if ranks.is_empty() || candidates.is_empty() || buckets.is_empty() {
+        return;
+    }
+    let began = Instant::now();
+    let rank_count = ranks.len();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = ranks
+            .iter_mut()
+            .zip(candidates.iter_mut())
+            .enumerate()
+            .map(|(index, (rank, candidate))| {
+                spawn_rank(scope, index, move || {
+                    let runner = match &candidate.replacement {
+                        Some((_, cand_runner, _, _)) => cand_runner,
+                        None => &rank.runner,
+                    };
+                    let graphs = Forward::graphs(runner);
+                    let peak = graphs.planning_peak(buckets);
+                    // Only reuse an already-allocated `PlanningRegion` so candidate pre-plan
+                    // allocates zero extra device memory against `memory_limit`.
+                    if peak == 0 || graphs.planning_bytes() < peak {
+                        return;
+                    }
+                    rank.watch.phase("pre-planning candidate shapes");
+                    let Ok(planning) = graphs.planning(buckets) else {
+                        return;
+                    };
+                    let Ok(capturer) = Runner::capturer(runner, planning) else {
+                        return;
+                    };
+                    let ordered = rank_sharded_order(buckets, index, rank_count);
+                    let mut planned_runs = 0u64;
+                    for bucket in &ordered {
+                        if let Ok(cost) =
+                            capturer
+                                .graphs()
+                                .plan(capturer.as_ref(), bucket, &candidate.kernels)
+                        {
+                            planned_runs = planned_runs.saturating_add(cost.planned.runs);
+                        }
+                    }
+                    tracing::info!(
+                        rank = index,
+                        device = rank.device.0,
+                        buckets = ordered.len(),
+                        planned_runs,
+                        elapsed_ms = began.elapsed().as_millis() as u64,
+                        "sanitizer completed pre-plan for candidate buckets"
+                    );
+                })
+            })
+            .collect();
+        for handle in handles.into_iter().flatten() {
+            let _ = handle.join();
+        }
+    });
+}
+
 fn build_shape_and_buckets(
     spec: &SanitizerSpec,
     model_runner: &ModelRunner,
@@ -1018,6 +1269,16 @@ fn build_shape_and_buckets(
                 |bucket| bucket.function.clone(),
             )
     };
+    let page = model_runner.page_tokens();
+    let configured_chunk = launch
+        .engine_config
+        .scheduler
+        .chunked_prefill_size
+        .map_or(launch.engine_config.model.max_model_len, |size| {
+            size.get() as u32
+        });
+    let max_prefill_chunk =
+        bounded_replay_prefill_chunk(model_runner.buckets().iter(), page, configured_chunk);
     let shape_draft = ReplayShape {
         max_model_len: launch.engine_config.model.max_model_len,
         prefill: function(false),
@@ -1030,17 +1291,10 @@ fn build_shape_and_buckets(
             .max()
             .unwrap_or(1),
         drafts: launch.engine_config.speculative.num_draft_tokens,
-        max_prefill_chunk: launch
-            .engine_config
-            .scheduler
-            .chunked_prefill_size
-            .map_or(launch.engine_config.model.max_model_len, |size| {
-                size.get() as u32
-            }),
+        max_prefill_chunk,
         vocabulary: 0,
         expert_union,
     };
-    let page = model_runner.page_tokens();
 
     // Pre-profile the exact union of buckets for every candidate real batch (and its halved
     // shrink sizes) so any batch chosen by `select_fitting_batch` under `agreed_avail` is
@@ -1160,5 +1414,91 @@ mod tests {
         let taken = guard.take();
         assert_eq!(taken.len(), RANKS);
         assert_eq!(spurious.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn bounded_replay_prefill_chunk_aligns_to_serving_decode_envelope_and_configured_cap() {
+        use crate::batch::StepMode;
+        use crate::runner::buckets::Bucket;
+
+        let serving = vec![
+            Bucket::step("step", StepMode::DECODE_GREEDY, 16, 64),
+            Bucket::step("step", StepMode::DECODE_GREEDY, 64, 256),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 16, 16),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 32, 32),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 64),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 128),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 256),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 512),
+        ];
+
+        // Speculative serving (decode max = 256, page = 64, chunked_prefill = 2048 or max_model_len):
+        // snaps to serving prefill bucket 256 instead of running 2,028 tokens in one step.
+        assert_eq!(
+            super::bounded_replay_prefill_chunk(&serving, 64, 262_144),
+            256
+        );
+        assert_eq!(super::bounded_replay_prefill_chunk(&serving, 64, 2048), 256);
+        // Smaller explicit `chunked_prefill_size` is always honored.
+        assert_eq!(super::bounded_replay_prefill_chunk(&serving, 64, 128), 128);
+        assert_eq!(super::bounded_replay_prefill_chunk(&serving, 64, 96), 64);
+
+        // Non-speculative serving (decode max = 64, page = 64): snaps to 64.
+        let non_spec = vec![
+            Bucket::step("step", StepMode::DECODE_GREEDY, 64, 64),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 64),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 512),
+        ];
+        assert_eq!(super::bounded_replay_prefill_chunk(&non_spec, 64, 4096), 64);
+
+        // Fallback when no serving prefill bucket <= envelope: clamps cleanly to envelope.
+        let only_large = vec![
+            Bucket::step("step", StepMode::DECODE_GREEDY, 16, 32),
+            Bucket::step("step", StepMode::PREFILL_GREEDY, 64, 512),
+        ];
+        assert_eq!(
+            super::bounded_replay_prefill_chunk(&only_large, 64, 4096),
+            64
+        );
+
+        // Verify `CalibratedPlan::build` with bounded `max_prefill_chunk = 256` splits a 4-row x
+        // 507-token (2,028-token) batch into compact <=256-token replay buckets while
+        // preserving scored-step structure across both full and halved plans.
+        let chunk = super::bounded_replay_prefill_chunk(&serving, 64, 262_144);
+        let shape = super::ReplayShape {
+            max_model_len: 4096,
+            prefill: std::borrow::Cow::Borrowed("step"),
+            decode: std::borrow::Cow::Borrowed("step"),
+            decode_rows: 64,
+            drafts: 3,
+            max_prefill_chunk: chunk,
+            vocabulary: 32,
+            expert_union: false,
+        };
+        let batch = crate::process::sanitizer::replay::ReplayBatch {
+            seq: 1,
+            rows: (0..4)
+                .map(|row| crate::process::sanitizer::replay::ReplayRow {
+                    request_id: row + 1,
+                    prefix_tokens: (0..503).map(|t| ((row as u32 + t) % 29) + 1).collect(),
+                    step_tokens: vec![1, 2, 3, 4],
+                    followup_tokens: vec![5, 6, 7, 8, 9, 10, 11, 12],
+                    kind: crate::process::sanitizer::replay::ReplayKind::Decode,
+                    seed: None,
+                    has_multimodal: false,
+                })
+                .collect(),
+        };
+        let plan =
+            super::CalibratedPlan::build(&batch, &shape, 64).expect("bounded replay plan builds");
+        assert!(
+            plan.all_buckets.iter().all(|b| b.tokens <= chunk),
+            "every replay bucket must stay within bounded max_prefill_chunk={chunk}, got {:?}",
+            plan.all_buckets
+                .iter()
+                .map(|b| b.tokens)
+                .collect::<Vec<_>>()
+        );
+        assert!(plan.full.scored_step_count() >= 1);
     }
 }

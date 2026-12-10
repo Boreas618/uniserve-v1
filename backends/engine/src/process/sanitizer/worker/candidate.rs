@@ -783,18 +783,13 @@ fn compare_rank_offline(
 
         let target = &plan.steps[step];
         let bucket = &plan.buckets[target.bucket];
-        let mut run_diag = || -> Result<ops::Compared> {
-            rank.runner.prepare_shadow_exchange(bucket)?;
-            let runner = match candidate.replacement.as_mut() {
-                Some((model, runner, region, _)) => {
-                    if let Some((region, _)) = region {
-                        reset_region(region, &rank.stream)?;
-                    }
-                    model.replaces(&rank.model);
-                    runner
-                }
-                None => &mut rank.runner,
-            };
+        // Complete all non-forward prep (region reset, model link, future table write, watch state)
+        // outside the replay GPU step so each idle-GPU step runs only pure GPU forward + sync.
+        if let Some((model, runner, region, _)) = candidate.replacement.as_mut() {
+            if let Some((region, _)) = region {
+                reset_region(region, &rank.stream)?;
+            }
+            model.replaces(&rank.model);
             if !target.force_before.is_empty() {
                 let updates: Vec<(u32, &[u32])> = target
                     .force_before
@@ -803,8 +798,22 @@ fn compare_rank_offline(
                     .collect();
                 runner.set_probe_futures_batch(&updates)?;
             }
-            rank.watch
-                .step(format!("diagnostic step {step} ({})", target.label));
+        } else if !target.force_before.is_empty() {
+            let updates: Vec<(u32, &[u32])> = target
+                .force_before
+                .iter()
+                .map(|(slot, futures)| (*slot, futures.as_slice()))
+                .collect();
+            rank.runner.set_probe_futures_batch(&updates)?;
+        }
+        rank.watch
+            .step(format!("diagnostic step {step} ({})", target.label));
+        let mut run_diag = || -> Result<ops::Compared> {
+            rank.runner.prepare_shadow_exchange(bucket)?;
+            let runner = match candidate.replacement.as_mut() {
+                Some((_, runner, _, _)) => runner,
+                None => &mut rank.runner,
+            };
             let graphs = Forward::graphs(runner);
             Ok(graphs.run_shadow_diagnostic(
                 runner,

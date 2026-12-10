@@ -304,7 +304,9 @@ impl ReplaySide for RankSide<'_> {
         let tables = self.tables;
         let kernels = Arc::clone(&self.kernels);
         let watch = Arc::clone(self.watch);
-        let run_gpu_step = || -> Result<Option<StagedReadback>> {
+        let gpu_began = Instant::now();
+        let run_gpu_step = || -> Result<(Option<StagedReadback>, Duration)> {
+            let launched = Instant::now();
             match self.union_owner.as_deref_mut() {
                 Some(owner) => owner.prepare_shadow_exchange(bucket)?,
                 None => self.runner.prepare_shadow_exchange(bucket)?,
@@ -331,9 +333,9 @@ impl ReplaySide for RankSide<'_> {
                     Ok(Some(staged))
                 },
             )?;
-            Ok(staged)
+            Ok((staged, launched.elapsed()))
         };
-        let staged = match self.gang {
+        let (staged, gpu_elapsed) = match self.gang {
             Some(gang) => gang.run_step(self.rank_index, run_gpu_step)?,
             None => run_gpu_step()?,
         };
@@ -349,6 +351,8 @@ impl ReplaySide for RankSide<'_> {
                 total_steps = total,
                 label = step.label,
                 scored = step.scored,
+                gpu_step_ms = gpu_elapsed.as_millis() as u64,
+                wait_and_gpu_ms = gpu_began.elapsed().as_millis() as u64,
                 elapsed_ms = began.elapsed().as_millis() as u64,
                 "sanitizer replay step completed"
             );

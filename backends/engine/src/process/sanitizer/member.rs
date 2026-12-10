@@ -125,7 +125,6 @@ impl SanitizerMember {
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
             multicast_probed,
             turnstile_fd: None,
-            turnstile_event_fd: None,
         }
     }
 
@@ -150,16 +149,10 @@ impl SanitizerMember {
         let registered_turnstile = if !device_uuids.is_empty()
             && let Some(hub) = turnstiles
         {
-            let registered = hub.register_member_session(
-                device_uuids,
-                spec.launch.engine_config.sanitizer.timeout,
-            )?;
+            let registered = hub.register_session(device_uuids)?;
             let fd = registered.raw_fd();
             spec.turnstile_fd = Some(fd);
             inherited.push(fd);
-            // Multi-host `SanitizerMember` deliberately leaves `turnstile_event_fd = None`: its
-            // leader drives cross-host `Route` coordination after Phase 1 `post_request()`, so the
-            // member must not prematurely wake `WatchTurnstile` before the leader enters Phase 2.
             Some(registered)
         } else {
             None
@@ -175,17 +168,6 @@ impl SanitizerMember {
         let section = self.section.clone();
         let instance = start.instance;
         let reaped = Arc::new((Mutex::new(false), Condvar::new()));
-        if let Some(registered) = &registered_turnstile {
-            let kill_reaped = Arc::clone(&reaped);
-            let kill_section = self.section.clone();
-            registered.set_timeout_callback(move || {
-                let (lock, _) = &*kill_reaped;
-                let done = service::lock(lock);
-                if !*done {
-                    kill_group(pid, kill_section.as_deref());
-                }
-            });
-        }
         let reaping = Arc::clone(&reaped);
         let reaper = std::thread::Builder::new()
             .name("sanitizer-member-reaper".to_owned())

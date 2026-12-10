@@ -274,6 +274,7 @@ impl Scheduler {
                     adapter: candidate.adapter,
                     blocks,
                     tables,
+                    covered_owners: candidate.covered_owners,
                     pending_ops,
                     failed: false,
                 },
@@ -515,6 +516,7 @@ impl Scheduler {
                 adapter: state.adapter,
                 blocks: state.blocks,
                 tables: state.tables,
+                covered_owners: state.covered_owners,
             });
         }
         // If the orchestrator already timed out and dropped `reply`, detach every pinned helper
@@ -630,6 +632,10 @@ impl Scheduler {
                 }
                 let holders = (hi - lo + 1) as u64;
                 let score = holders.saturating_mul(blocks as u64);
+                let covered_owners: Vec<OwnerId> = entries[lo..=hi]
+                    .iter()
+                    .filter_map(|e| e.owner.map(|(owner, _)| owner))
+                    .collect();
                 candidates.push(CandidatePrefix {
                     home,
                     prompt_prefix: rep[..slice_len].to_vec(),
@@ -638,6 +644,7 @@ impl Scheduler {
                     blocks,
                     holders,
                     score,
+                    covered_owners,
                 });
             }
 
@@ -683,6 +690,7 @@ impl Scheduler {
                     blocks,
                     holders: 1,
                     score: blocks as u64,
+                    covered_owners: entry.owner.map(|(owner, _)| owner).into_iter().collect(),
                 });
             }
         }

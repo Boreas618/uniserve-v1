@@ -102,14 +102,10 @@ struct SanitizerSpec {
     /// already verified on this host, so the sanitizer child skips the throwaway
     /// `cuMulticastCreate` + `cuMemRelease` probe.
     multicast_probed: Option<bool>,
-    /// Inherited `memfd` descriptor of the host [`turnstile::TurnstileHub`] session when this
-    /// sanitizer shares physical GPUs with a resident `Process`.
+    /// Inherited `memfd` descriptor of the host [`turnstile::TurnstileHub`] passive GPU idle gate
+    /// when this sanitizer shares physical GPUs with a resident `Process`.
     #[serde(default)]
     turnstile_fd: Option<i32>,
-    /// Inherited non-blocking `eventfd` of the host [`turnstile::TurnstileHub`] signaled on
-    /// `PHASE_ENGINE -> PHASE_REQUESTED` for event-driven cross-host `WatchTurnstile` wakeup.
-    #[serde(default)]
-    turnstile_event_fd: Option<i32>,
 }
 
 /// Process role in a single-host or multi-host sanitizer group.
@@ -812,7 +808,6 @@ impl Sanitizer {
             pre_resolved_env: crate::modules::kernels::resolved_environment(),
             multicast_probed,
             turnstile_fd: None,
-            turnstile_event_fd: None,
         }
     }
 
@@ -1483,15 +1478,10 @@ fn spawn_child(
     let registered_turnstile = if !device_uuids.is_empty()
         && let Some(hub) = turnstiles
     {
-        let registered =
-            hub.register_session(device_uuids, spec.launch.engine_config.sanitizer.timeout)?;
+        let registered = hub.register_session(device_uuids)?;
         let fd = registered.raw_fd();
         spec.turnstile_fd = Some(fd);
         inherited.push(fd);
-        if let Some(efd) = registered.event_fd() {
-            spec.turnstile_event_fd = Some(efd);
-            inherited.push(efd);
-        }
         Some(registered)
     } else {
         None
@@ -1507,13 +1497,6 @@ fn spawn_child(
     )?;
     drop(theirs);
     let gate = Arc::new(ChildGate::new(process.pid));
-    if let Some(registered) = &registered_turnstile {
-        let kill_gate = Arc::clone(&gate);
-        let kill_section = section.cloned();
-        registered.set_timeout_callback(move || {
-            kill_gate.kill_if_alive(kill_section.as_deref());
-        });
-    }
     Ok(ChildState {
         child: process.child,
         pid: process.pid,
