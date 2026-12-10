@@ -1008,11 +1008,13 @@ impl Scheduler {
             blocks = blocks.saturating_add(unplaced as u64);
         }
 
-        for pending in self.handoff.importing.values() {
-            if pending.token.group() as usize != index {
+        for entry in self.handoff.imports.values() {
+            if entry.home != index {
                 continue;
             }
-            if let runtime::Request::Import { tables, .. } = &pending.request {
+            if let Some(transfer) = entry.transfer()
+                && let runtime::Request::Import { tables, .. } = &transfer.request
+            {
                 for &(table_class, _, count) in tables {
                     if table_class == class {
                         blocks = blocks.saturating_add(u64::from(count));
@@ -1026,7 +1028,7 @@ impl Scheduler {
 
     /// Exact number of full blocks (or overwritten checkpoints) of context class `class` that
     /// currently scheduled batches on group `index` (`exec.launched`, `exec.growing`, and
-    /// `handoff.importing`) will publish to `ImmutableArena` (`kv_ro`) upon completion.
+    /// `handoff.imports`) will publish to `ImmutableArena` (`kv_ro`) upon completion.
     pub(in crate::scheduler) fn scheduled_publish_blocks(&self, index: usize, class: u8) -> u64 {
         let block = self.arenas.block_size.max(1);
         let is_overwritten = self.arenas.overwritten.contains(&class);
@@ -1069,12 +1071,14 @@ impl Scheduler {
             let (base, top) = grow.positions();
             blocks = blocks.saturating_add(step_publish(grow.request(), base, top));
         }
-        for pending in self.handoff.importing.values() {
-            if pending.token.group() as usize != index {
+        for entry in self.handoff.imports.values() {
+            if entry.home != index {
                 continue;
             }
-            let (base, top) = pending.token.positions();
-            blocks = blocks.saturating_add(step_publish(pending.token.request(), base, top));
+            if let crate::scheduler::handoff::ImportPhase::Handoff { token, .. } = &entry.phase {
+                let (base, top) = token.positions();
+                blocks = blocks.saturating_add(step_publish(token.request(), base, top));
+            }
         }
         blocks
     }

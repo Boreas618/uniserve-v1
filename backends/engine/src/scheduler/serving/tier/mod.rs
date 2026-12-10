@@ -196,16 +196,22 @@ impl Scheduler {
     /// `Reclaim` otherwise), without an eviction, as a map's miss forgets what it found gone.
     /// A block still committing is not yet listed and is kept.
     pub(super) fn listed(&mut self, completion: Completion) -> bool {
-        // `relist_shrunk` submits background `Request::List` on `Lane::Cold`, whereas waiting
-        // `Arrival` and `Catalogue` listings travel on `Lane::Hot`. Because a `Lane::Hot` listing
-        // can complete ahead of an in-flight `Lane::Cold` `Listing::Shrunk`, match the completion
-        // to the oldest pending entry from the lane that produced it.
+        // Background maintenance listings (`relist_shrunk` and non-seed startup/retirement
+        // `list_catalogue`) travel on `Lane::Cold`, whereas waiting `Arrival` and prefix-seed
+        // listings travel on `Lane::Hot`. Because a `Lane::Hot` listing can complete ahead of an
+        // in-flight `Lane::Cold` listing, match the completion to the oldest pending entry from
+        // the lane that produced it.
         let is_cold = self.pair.last_completion_lane() == Some(storage::queue::Lane::Cold);
         let entry = self
             .tier
             .listing
             .iter()
-            .position(|entry| matches!(entry, Listing::Shrunk) == is_cold)
+            .position(|entry| {
+                matches!(
+                    entry,
+                    Listing::Shrunk | Listing::Catalogue { seed: false, .. }
+                ) == is_cold
+            })
             .and_then(|index| self.tier.listing.remove(index));
         let list = match entry {
             Some(Listing::Arrival(list)) => list,
@@ -591,7 +597,7 @@ impl Scheduler {
     /// Asks the pool for its catalogue ([`Listing::Catalogue`]); with `forget`, its answer also
     /// has each group forget the blocks the pool no longer holds there.
     pub(in crate::scheduler) fn list_catalogue(&mut self, forget: bool) {
-        self.pair.submit(runtime::Request::List);
+        self.pair.submit_cold(runtime::Request::List);
         self.tier.listing.push_back(Listing::Catalogue {
             forget,
             asked: self.clock.now(),
