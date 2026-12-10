@@ -96,7 +96,13 @@ pub fn builtins(sysroot: &Path) -> anyhow::Result<proto::config::Package> {
 fn metadata(directory: &Path, lockfile: &Path, locked: bool) -> anyhow::Result<Vec<u8>> {
     let manifest = directory.join(MANIFEST);
     let defaults = proto::config::BuilderConfig::default();
-    let mut child = crate::cargo::child(directory, defaults.timeout, defaults.peak_memory.cuda)
+    let memory = crate::child::memory_limit(
+        defaults.peak_memory.cuda,
+        crate::child::available_memory(),
+        defaults.host_reserve,
+        1,
+    );
+    let mut child = crate::cargo::child(directory, defaults.timeout, memory)
         .map_err(|error| anyhow::anyhow!(error))
         .with_context(|| format!("resolving {}", manifest.display()))?
         .args(["metadata", "--format-version", "1", "--offline"]);

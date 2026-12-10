@@ -70,11 +70,11 @@ impl SharedIoBudget {
         }
     }
 
-    /// Acquires a bounded worker count (`1..=service::FORK_JOIN_THREADS`) from the process-wide
+    /// Acquires a bounded worker count (`1..=service::fork_join_threads()`) from the process-wide
     /// host CPU budget without blocking, so concurrent multi-rank loads share one global thread
     /// ceiling and `even_share` matches `service::fork_join`'s actual worker count 1:1.
     fn acquire(&self) -> IoPermits {
-        let max_per_gather = service::FORK_JOIN_THREADS.min(self.capacity).max(1);
+        let max_per_gather = service::fork_join_threads().min(self.capacity).max(1);
         if max_per_gather <= 1 {
             return IoPermits {
                 workers: 1,
@@ -261,7 +261,7 @@ fn read_with_policy(
     }
 
     // Readers pull planned reads from one queue through `service::fork_join` with `readers <=
-    // service::FORK_JOIN_THREADS` granted from the process-wide `IO_BUDGET`, so `even_share`
+    // service::fork_join_threads()` granted from the process-wide `IO_BUDGET`, so `even_share`
     // matches actual worker concurrency 1:1 and multi-rank loads share one host CPU budget.
     let queue = Mutex::new(parts.into_iter());
     let failed = AtomicBool::new(false);

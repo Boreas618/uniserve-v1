@@ -58,6 +58,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+pub use service::{Cancel, Cancellation};
+
 /// Interval between `/proc/<pid>/status` RSS samples when a memory limit is active (Linux
 /// `/proc` VmRSS provides no fd notification without a delegated cgroup).
 const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -219,7 +221,7 @@ impl Child {
     /// Cancels the child and kills its process tree immediately when `cancel` signals, without
     /// periodic polling (`poll(2)` watches the cancellation descriptor directly).
     #[must_use]
-    pub fn cancel_with(mut self, cancel: service::Cancellation) -> Self {
+    pub fn cancel_with(mut self, cancel: Cancellation) -> Self {
         self.cancel_signal = Some(CancelSignal(cancel));
         self
     }
@@ -1081,6 +1083,28 @@ pub fn available_memory() -> Option<u64> {
     Some(kilobytes * 1024)
 }
 
+/// Resolves a child's resident memory ceiling in bytes: honors an explicit
+/// `builder_config.peak_memory.<kind>` override when stated, otherwise derives the per-slot share
+/// of host `MemAvailable` beyond `host_reserve` (clamping `host_reserve` to at most half of
+/// `available` on constrained hosts so the ceiling stays positive without fabricated constants;
+/// returns `0` when host memory cannot be measured).
+pub(crate) fn memory_limit(
+    explicit: Option<u64>,
+    available: Option<u64>,
+    host_reserve: u64,
+    slots: usize,
+) -> u64 {
+    if let Some(limit) = explicit {
+        return limit;
+    }
+    let Some(available) = available.filter(|&bytes| bytes > 0) else {
+        return 0;
+    };
+    let reserve = host_reserve.min(available / 2);
+    let slots = slots.max(1) as u64;
+    (available.saturating_sub(reserve) / slots).max(1)
+}
+
 /// The resident memory in bytes of every process the reaper `reaper` holds: its descendants,
 /// found through each process's list of children, without the reaper itself. The reaper's
 /// subreaper role keeps every process of the child beneath it, whatever session or process group
@@ -1815,5 +1839,38 @@ mod tests {
             "cancel_with took too long: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn memory_limit_honors_explicit_override_and_scales_dynamically_when_unset() {
+        const GIB: u64 = 1 << 30;
+
+        // Explicit override takes precedence regardless of host available memory or slot count.
+        assert_eq!(
+            super::memory_limit(Some(64 << 20), Some(64 * GIB), 8 * GIB, 4),
+            64 << 20
+        );
+        assert_eq!(super::memory_limit(Some(0), Some(64 * GIB), 8 * GIB, 4), 0);
+
+        // When unset (`None`), divides host headroom beyond `host_reserve` across active slots.
+        assert_eq!(
+            super::memory_limit(None, Some(64 * GIB), 8 * GIB, 4),
+            14 * GIB
+        );
+        assert_eq!(
+            super::memory_limit(None, Some(64 * GIB), 8 * GIB, 1),
+            56 * GIB
+        );
+
+        // On constrained hosts where `available <= host_reserve`, clamps reserve to half of
+        // `available` so the derived cap remains positive instead of collapsing to unlimited `0`.
+        assert_eq!(super::memory_limit(None, Some(8 * GIB), 8 * GIB, 4), GIB);
+        assert_eq!(
+            super::memory_limit(None, Some(8 * GIB), 8 * GIB, 1),
+            4 * GIB
+        );
+
+        // Unmeasurable host memory returns `0` without fabricating a chip-specific constant.
+        assert_eq!(super::memory_limit(None, None, 8 * GIB, 4), 0);
     }
 }
