@@ -1,16 +1,13 @@
-//! The five theorems the ledger guarantees, proved over its specification.
+//! The five theorems the ledger guarantees, proved directly over its model ([`super::model`]).
 //!
 //! - **Theorem 1 (plugin independence)**, [`theorem_plugin_independence`]: for any specification
 //!   `S` whose decision points admit every rearrangement built from the candidates they lend,
 //!   every behaviour of the system that lets a plugin resolve the decision points (any plugin:
 //!   nothing is assumed of how it chooses) is a behaviour of `S`, so every invariant of `S` holds
-//!   whatever the plugin. [`theorem_ledger_plugin_independence`] instantiates it for the ledger,
-//!   whose decision answers are its `Rearrange` inputs, and [`lemma_runs_are_plugged`] shows that
-//!   every sequence of the machine's steps is such a behaviour. A plugin answers through
-//!   [`Loan::rearrange`](super::Loan::rearrange), which lends the loan's resources as the
-//!   [`Candidates`](crate::decision::Candidates) of one branded decision and takes back
-//!   [`Pick`](crate::decision::Pick)s of them: by the brand's parametricity its answer is built
-//!   from the lent candidates, which is the premise the theorem states as `lent(s, c)`.
+//!   whatever the plugin. [`theorem_ledger_plugin_independence`] instantiates it for the ledger's
+//!   model, whose decision answers are its `Step::Rearrange` transitions, and
+//!   [`lemma_runs_are_plugged`] shows that every sequence of the model's steps is such a
+//!   behaviour.
 //! - **Theorem 2 (isolation)**, [`theorem_isolation`]: every action of every party is authorised
 //!   by a fragment the party holds when it acts.
 //! - **Theorem 3 (composition in space)**, [`theorem_composition_in_space`]: parties holding
@@ -32,8 +29,6 @@ use vstd::resource::relations::{incl, lemma_incl_transitive};
 #[cfg(verus_keep_ghost)]
 use super::algebra::*;
 #[cfg(verus_keep_ghost)]
-use super::machine::*;
-#[cfg(verus_keep_ghost)]
 use super::model::*;
 // The abstract state is named as vstd names one (`View`): the struct is named explicitly, and
 // vstd's `View` trait stays in scope for `@`.
@@ -50,93 +45,15 @@ verus! {
 
 /// The ledger's invariant is an inductive invariant of its specification: every step, accepted or
 /// refused, keeps it.
-pub proof fn lemma_step_inv(pre: Ledger, post: Ledger, input: Input)
+pub proof fn lemma_step_inv(pre: View, post: View, s: Step)
     requires
-        inv(pre.model()),
-        step(pre, post, input),
+        inv(pre),
+        step(pre, post, s),
     ensures
-        inv(post.model()),
+        inv(post),
 {
-    let m = pre.model();
-    match input {
-        Input::Draw { quota, resource, kind, amount } => {
-            if can_draw(m, quota, resource, amount) {
-                lemma_draw(m, quota, resource, kind, amount);
-            }
-        },
-        Input::Free { resource } => {
-            if can_free(m, resource) {
-                lemma_free(m, resource);
-            }
-        },
-        Input::Lend { holder, term, share, items } => {
-            if can_lend(m, share, items@) {
-                lemma_lend(m, holder, term, share, items@);
-            }
-        },
-        Input::Commit { resource, name } => {
-            if can_commit(m, resource) {
-                lemma_set_content(m, resource, Carrier::Excl(Value::Named(name)));
-            }
-        },
-        Input::Publish { resource } => {
-            if can_publish(m, resource) {
-                lemma_set_content(
-                    m,
-                    resource,
-                    Carrier::Frac(WHOLE, value_of(m.resources[resource].content)),
-                );
-            }
-        },
-        Input::Reclaim { resource } => {
-            if can_reclaim(m, resource) {
-                lemma_set_content(
-                    m,
-                    resource,
-                    Carrier::Excl(value_of(m.resources[resource].content)),
-                );
-            }
-        },
-        Input::Mount { point, implementation } => {
-            if can_mount(m, point) {
-                lemma_mount(m, point, implementation);
-            }
-        },
-        Input::Unmount { point } => {
-            if can_unmount(m, point) {
-                lemma_unmount(m, point);
-            }
-        },
-        Input::Act(_) => {},
-        Input::Return(x) => {
-            if m.loans.contains_key(x.spec_generation()) {
-                lemma_ended(m, x.spec_generation(), false, Map::empty(), false);
-            }
-        },
-        Input::Rearrange(x) => {
-            let g = x.spec_generation();
-            if m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(
-                m,
-                g,
-                x.spec_picks(),
-            ) {
-                lemma_ended(m, g, false, pick_map(x.spec_picks()), false);
-            }
-        },
-        Input::End(e) => {
-            let g = e.spec_generation();
-            if m.loans.contains_key(g) && evidence_fits(e.spec_status(), m.loans[g].term) {
-                lemma_ended(m, g, true, Map::empty(), false);
-            }
-        },
-        Input::Expire(x) => {
-            let g = x.spec_generation();
-            if m.loans.contains_key(g) && m.loans[g].term == Term::Call {
-                lemma_ended(m, g, true, Map::empty(), true);
-            }
-        },
-        Input::TimedOut(_) => {},
-    }
+    lemma_step_next(pre, post, s);
+    lemma_next(pre, post);
 }
 
 // ---------------------------------------------------------------------------
@@ -220,80 +137,70 @@ pub proof fn theorem_plugin_independence<S, C>(
     }
 }
 
-/// The ledger's specification `S`: the step of some input.
-pub open spec fn ledger_spec(s: Ledger, t: Ledger) -> bool {
-    exists|input: Input| #[trigger] step(s, t, input)
+/// The ledger's specification `S`: the step of some transition label.
+pub open spec fn ledger_spec(s: View, t: View) -> bool {
+    exists|st: Step| #[trigger] step(s, t, st)
 }
 
 /// The ledger's determined steps: every step but an accepted decision's answer (a refused answer
-/// changes nothing but the refusals).
-pub open spec fn ledger_determined(s: Ledger, t: Ledger) -> bool {
-    exists|input: Input| #[trigger] step(s, t, input) && (input is Rearrange ==> refused(s, t))
+/// leaves the state unchanged).
+pub open spec fn ledger_determined(s: View, t: View) -> bool {
+    exists|st: Step| #[trigger] step(s, t, st) && (st is Rearrange ==> !accepted(s, st))
 }
 
 /// What a decision point of the ledger lends: the rearrangements built from the candidates of a
 /// live decision loan `c.0` — picks `c.1` each assigning a distinct candidate the loan may
 /// rearrange to a resource the loan was lent.
-pub open spec fn ledger_lent(s: Ledger, c: (Generation, Seq<(ObjectId, ObjectId)>)) -> bool {
-    let m = s.model();
-    &&& m.loans.contains_key(c.0)
-    &&& m.loans[c.0].term == Term::Call
-    &&& valid_picks(m, c.0, c.1)
+pub open spec fn ledger_lent(s: View, c: (Generation, Seq<(ObjectId, ObjectId)>)) -> bool {
+    &&& s.loans.contains_key(c.0)
+    &&& s.loans[c.0].term == Term::Call
+    &&& valid_picks(s, c.0, c.1)
 }
 
 /// The ledger's step that applies a decision's answer `c`.
 pub open spec fn ledger_decide(
-    s: Ledger,
+    s: View,
     c: (Generation, Seq<(ObjectId, ObjectId)>),
-    t: Ledger,
+    t: View,
 ) -> bool {
-    exists|x: Rearrangement|
-        x.spec_generation() == c.0 && x.spec_picks() == c.1 && #[trigger] step(
-            s,
-            t,
-            Input::Rearrange(x),
-        )
+    step(s, t, Step::Rearrange { generation: c.0, picks: c.1 })
 }
 
 /// Every rearrangement built from the candidates a decision point lends is an `S`-successor: the
 /// ledger applies it (never refuses it), and the state it gives keeps the invariant.
 pub proof fn lemma_decisions_are_successors(
-    s: Ledger,
+    s: View,
     c: (Generation, Seq<(ObjectId, ObjectId)>),
-    t: Ledger,
+    t: View,
 )
     requires
         ledger_lent(s, c),
         ledger_decide(s, c, t),
     ensures
         ledger_spec(s, t),
-        t.model() == ended(s.model(), c.0, false, pick_map(c.1), false),
-        inv(s.model()) ==> inv(t.model()),
+        t == ended(s, c.0, false, pick_map(c.1), false),
+        inv(s) ==> inv(t),
 {
-    let x = choose|x: Rearrangement|
-        x.spec_generation() == c.0 && x.spec_picks() == c.1 && #[trigger] step(
-            s,
-            t,
-            Input::Rearrange(x),
-        );
-    if inv(s.model()) {
-        lemma_step_inv(s, t, Input::Rearrange(x));
+    let st = Step::Rearrange { generation: c.0, picks: c.1 };
+    assert(step(s, t, st));
+    if inv(s) {
+        lemma_step_inv(s, t, st);
     }
 }
 
-/// Every step of the ledger machine is a determined step or a decision point's step applying a
-/// rearrangement built from the lent candidates: every run of the machine, whatever its plugins
+/// Every step of the ledger's specification is a determined step or a decision point's step
+/// applying a rearrangement built from the lent candidates: every run, whatever its plugins
 /// answered, is a [`composed_with`] behaviour.
-pub proof fn lemma_runs_are_plugged(s: Ledger, t: Ledger, input: Input)
+pub proof fn lemma_runs_are_plugged(s: View, t: View, st: Step)
     requires
-        step(s, t, input),
+        step(s, t, st),
     ensures
         ledger_determined(s, t) || exists|c: (Generation, Seq<(ObjectId, ObjectId)>)|
             #[trigger] ledger_lent(s, c) && ledger_decide(s, c, t),
 {
-    match input {
-        Input::Rearrange(x) => {
-            let c = (x.spec_generation(), x.spec_picks());
+    match st {
+        Step::Rearrange { generation, picks } => {
+            let c = (generation, picks);
             if ledger_lent(s, c) {
                 assert(ledger_decide(s, c, t));
             } else {
@@ -308,43 +215,40 @@ pub proof fn lemma_runs_are_plugged(s: Ledger, t: Ledger, input: Input)
 
 /// **Theorem 1 for the ledger.** Whatever the plugins at its decision points answer, every
 /// behaviour of the ledger is a behaviour of its specification and keeps its invariant.
-pub proof fn theorem_ledger_plugin_independence(run: Seq<Ledger>)
+pub proof fn theorem_ledger_plugin_independence(run: Seq<View>)
     requires
         composed_with(
             run,
-            |s: Ledger, t: Ledger| ledger_determined(s, t),
-            |s: Ledger, c: (Generation, Seq<(ObjectId, ObjectId)>)| ledger_lent(s, c),
-            |s: Ledger, c: (Generation, Seq<(ObjectId, ObjectId)>), t: Ledger|
-                ledger_decide(s, c, t),
+            |s: View, t: View| ledger_determined(s, t),
+            |s: View, c: (Generation, Seq<(ObjectId, ObjectId)>)| ledger_lent(s, c),
+            |s: View, c: (Generation, Seq<(ObjectId, ObjectId)>), t: View| ledger_decide(s, c, t),
         ),
-        run.len() > 0 ==> inv(run[0].model()),
+        run.len() > 0 ==> inv(run[0]),
     ensures
         forall|i: int| #![trigger run[i]] 0 <= i < run.len() - 1 ==> ledger_spec(run[i], run[i + 1]),
-        forall|i: int| 0 <= i < run.len() ==> inv(#[trigger] run[i].model()),
+        forall|i: int| 0 <= i < run.len() ==> inv(#[trigger] run[i]),
 {
-    let spec = |s: Ledger, t: Ledger| ledger_spec(s, t);
-    let determined = |s: Ledger, t: Ledger| ledger_determined(s, t);
-    let lent = |s: Ledger, c: (Generation, Seq<(ObjectId, ObjectId)>)| ledger_lent(s, c);
-    let decide = |s: Ledger, c: (Generation, Seq<(ObjectId, ObjectId)>), t: Ledger|
+    let spec = |s: View, t: View| ledger_spec(s, t);
+    let determined = |s: View, t: View| ledger_determined(s, t);
+    let lent = |s: View, c: (Generation, Seq<(ObjectId, ObjectId)>)| ledger_lent(s, c);
+    let decide = |s: View, c: (Generation, Seq<(ObjectId, ObjectId)>), t: View|
         ledger_decide(s, c, t);
-    let property = |s: Ledger| inv(s.model());
-    assert forall|s: Ledger, t: Ledger| #[trigger] determined(s, t) implies spec(s, t) by {
-        let input = choose|input: Input|
-            #[trigger] step(s, t, input) && (input is Rearrange ==> refused(s, t));
-        assert(step(s, t, input));
+    let property = |s: View| inv(s);
+    assert forall|s: View, t: View| #[trigger] determined(s, t) implies spec(s, t) by {
+        let st = choose|st: Step|
+            #[trigger] step(s, t, st) && (st is Rearrange ==> !accepted(s, st));
+        assert(step(s, t, st));
     }
-    assert forall|s: Ledger, c: (Generation, Seq<(ObjectId, ObjectId)>), t: Ledger|
+    assert forall|s: View, c: (Generation, Seq<(ObjectId, ObjectId)>), t: View|
         lent(s, c) && #[trigger] decide(s, c, t) implies spec(s, t) by {
         lemma_decisions_are_successors(s, c, t);
     }
-    assert forall|s: Ledger, t: Ledger| property(s) && #[trigger] spec(s, t) implies property(
-        t,
-    ) by {
-        let input = choose|input: Input| #[trigger] step(s, t, input);
-        lemma_step_inv(s, t, input);
+    assert forall|s: View, t: View| property(s) && #[trigger] spec(s, t) implies property(t) by {
+        let st = choose|st: Step| #[trigger] step(s, t, st);
+        lemma_step_inv(s, t, st);
     }
     theorem_plugin_independence(spec, determined, lent, decide, property, run);
-    assert forall|i: int| 0 <= i < run.len() implies inv(#[trigger] run[i].model()) by {
+    assert forall|i: int| 0 <= i < run.len() implies inv(#[trigger] run[i]) by {
         assert(property(run[i]));
     }
 }
@@ -355,177 +259,17 @@ pub proof fn theorem_ledger_plugin_independence(run: Seq<Ledger>)
 
 /// The loan a step ends, if it ends one: its borrower's return, a decision's accepted answer,
 /// evidence of its borrower's end, or a call's expiry.
-pub open spec fn ended_lease(m: View, input: Input) -> Option<Generation> {
-    match input {
-        Input::Return(x) => if m.loans.contains_key(x.spec_generation()) {
-            Some(x.spec_generation())
-        } else {
-            None
-        },
-        Input::Rearrange(x) => {
-            let g = x.spec_generation();
-            if m.loans.contains_key(g) && m.loans[g].term == Term::Call && valid_picks(
-                m,
-                g,
-                x.spec_picks(),
-            ) {
-                Some(g)
-            } else {
-                None
-            }
-        },
-        Input::End(e) => {
-            let g = e.spec_generation();
-            if m.loans.contains_key(g) && evidence_fits(e.spec_status(), m.loans[g].term) {
-                Some(g)
-            } else {
-                None
-            }
-        },
-        Input::Expire(x) => {
-            let g = x.spec_generation();
-            if m.loans.contains_key(g) && m.loans[g].term == Term::Call {
-                Some(g)
-            } else {
-                None
-            }
-        },
-        _ => None,
-    }
-}
-
-/// No share or whole of `r` is lent out in `m` except shares of the loan `ending` (the core holds
-/// the whole of `r`'s content once that loan's fragments have returned).
-pub open spec fn is_final(m: View, r: ObjectId, ending: Option<Generation>) -> bool {
-    forall|k: (Generation, ObjectId)| #[trigger]
-        m.fragments.contains_key(k) && k.1 == r && m.fragments[k].access != Access::Rearrange
-            ==> ending == Some(k.0) && m.fragments[k].access == Access::Share
-}
-
-/// Nothing of `r`'s content is lent out when its record lends nothing.
-pub proof fn lemma_no_content_lent(m: View, r: ObjectId)
-    requires
-        inv(m),
-        m.resources.contains_key(r),
-        m.resources[r].lent == Carrier::<Value>::Unit,
-    ensures
-        forall|k: (Generation, ObjectId)| #[trigger]
-            m.fragments.contains_key(k) && k.1 == r ==> m.fragments[k].access == Access::Rearrange,
-{
-    assert(record_valid(m, r));
-    let parts = content_parts(m.fragments, r);
-    assert forall|k: (Generation, ObjectId)| parts.contains_key(k) implies parts[k]
-        != Carrier::<Value>::Unit by {
-        assert(fragment_valid(m, k));
-    }
-    lemma_combine_nothing(parts);
-    assert forall|k: (Generation, ObjectId)| #[trigger]
-        m.fragments.contains_key(k) && k.1 == r implies m.fragments[k].access
-        == Access::Rearrange by {
-        assert(fragment_valid(m, k));
-        if m.fragments[k].access != Access::Rearrange {
-            assert(parts.contains_key(k));
+pub open spec fn ended_lease(m: View, s: Step) -> Option<Generation> {
+    if !accepted(m, s) {
+        None
+    } else {
+        match s {
+            Step::Return { generation } => Some(generation),
+            Step::Rearrange { generation, .. } => Some(generation),
+            Step::End { generation, .. } => Some(generation),
+            Step::Expire { generation } => Some(generation),
+            _ => None,
         }
-    }
-}
-
-/// A mount point is lent only as shares, so one whose record lends nothing has no fragment out.
-pub proof fn lemma_mount_point_whole(m: View, p: ObjectId)
-    requires
-        inv(m),
-        m.resources.contains_key(p),
-        m.resources[p].kind == ObjectType::MountPoint,
-        m.resources[p].lent == Carrier::<Value>::Unit,
-    ensures
-        forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) ==> k.1 != p,
-{
-    lemma_no_content_lent(m, p);
-    assert forall|k: (Generation, ObjectId)| #[trigger] m.fragments.contains_key(k) implies k.1
-        != p by {
-        assert(fragment_valid(m, k));
-        if k.1 == p {
-            assert(m.fragments[k].access == Access::Rearrange);
-        }
-    }
-}
-
-/// Ending loan `g` removes exactly its fragments and forgets it; a resource's content changes only
-/// if `g` held its whole, or if it is the mount point `g` held a share of and falls back once the
-/// core holds it whole; an assignment changes only if `g` held the right to rearrange it and the
-/// answer picked it.
-pub proof fn lemma_ended_effect(
-    m: View,
-    g: Generation,
-    fault: bool,
-    picks: Map<ObjectId, ObjectId>,
-    expire: bool,
-)
-    requires
-        inv(m),
-        m.loans.contains_key(g),
-    ensures
-        ({
-            let n = ended(m, g, fault, picks, expire);
-            &&& n.resources.dom() == m.resources.dom()
-            &&& forall|k: (Generation, ObjectId)| #[trigger]
-                n.fragments.contains_key(k) <==> (m.fragments.contains_key(k) && k.0 != g)
-            &&& n.loans.dom() == m.loans.dom().remove(g)
-            &&& n.next == m.next
-            &&& forall|r: ObjectId| #[trigger]
-                m.resources.contains_key(r) && n.resources[r].content != m.resources[r].content
-                    ==> (m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access
-                    == Access::Whole) || (m.resources[r].kind == ObjectType::MountPoint && is_final(
-                    m,
-                    r,
-                    Some(g),
-                ) && forall|k: (Generation, ObjectId)| #[trigger]
-                    n.fragments.contains_key(k) ==> k.1 != r)
-            &&& forall|r: ObjectId| #[trigger]
-                m.resources.contains_key(r) && n.resources[r].assignment
-                    != m.resources[r].assignment ==> m.fragments.contains_key((g, r))
-                    && m.fragments[(g, r)].access == Access::Rearrange && picks.contains_key(r)
-            &&& forall|r: ObjectId| #[trigger]
-                m.resources.contains_key(r) ==> n.resources[r].kind == m.resources[r].kind
-        }),
-{
-    let n = ended(m, g, fault, picks, expire);
-    let e = end_all(m, g, fault, picks);
-    let mid = close(e, g);
-    let mount = m.loans[g].mount;
-    assert(loan_valid(m, g));
-    lemma_end_all_effect(m, g, fault, picks);
-    lemma_end_all(m, g, fault, picks);
-    lemma_close(e, g);
-    assert(mid.loans.dom() =~= m.loans.dom().remove(g));
-    assert forall|r: ObjectId| #[trigger]
-        m.resources.contains_key(r) && mid.resources[r].content != m.resources[r].content implies m.fragments.contains_key((g, r)) && m.fragments[(g, r)].access == Access::Whole by {
-        if m.fragments.contains_key((g, r)) {
-            assert(fragment_valid(m, (g, r)));
-        }
-    }
-    match mount {
-        None => {},
-        Some(p) => {
-            let rec = mid.resources[p];
-            if (rec.faulty || expire) && rec.lent == Carrier::<Value>::Unit {
-                lemma_mount_point_whole(mid, p);
-                assert forall|k: (Generation, ObjectId)| #[trigger]
-                    m.fragments.contains_key(k) && k.1 == p && m.fragments[k].access
-                        != Access::Rearrange implies Some(g) == Some(k.0) && m.fragments[k].access
-                    == Access::Share by {
-                    assert(fragment_valid(m, k));
-                    if k.0 != g {
-                        assert(mid.fragments.contains_key(k));
-                    }
-                }
-                assert(n.resources.dom() =~= m.resources.dom());
-                if rec.depth > 0 {
-                    assert(n.loans.dom() =~= m.loans.dom().remove(g));
-                }
-            } else {
-                assert(n.resources.dom() =~= m.resources.dom());
-            }
-        },
     }
 }
 
@@ -542,115 +286,84 @@ pub proof fn lemma_ended_effect(
 ///   but shares of the loan the step ends);
 /// - a resource's assignment is rearranged only by the decision holding the right to rearrange it;
 /// - a resource is destroyed only while nothing of it is lent out.
-pub proof fn theorem_isolation(pre: Ledger, post: Ledger, input: Input)
+pub proof fn theorem_isolation(pre: View, post: View, s: Step)
     requires
-        inv(pre.model()),
-        step(pre, post, input),
+        inv(pre),
+        step(pre, post, s),
     ensures
-        forall|a: Action|
-            input == Input::Act(a) && !refused(pre, post) ==> allowed(
-                pre.model(),
-                a.spec_holder(),
-                a.spec_generation(),
-                a.spec_resource(),
-                a.spec_access(),
-            ),
+        forall|holder: Holder, g: Generation, resource: ObjectId, access: Access|
+            s == (Step::Act { holder, generation: g, resource, access }) && accepted(pre, s)
+                ==> allowed(pre, holder, g, resource, access),
         forall|r: ObjectId| #[trigger]
-            pre.model().resources.contains_key(r) && post.model().resources.contains_key(r)
-                && post.model().resources[r].content != pre.model().resources[r].content ==> {
-                ||| (ended_lease(pre.model(), input) is Some && pre.model().fragments.contains_key(
-                    (ended_lease(pre.model(), input)->Some_0, r),
-                ) && pre.model().fragments[(ended_lease(pre.model(), input)->Some_0, r)].access
-                    == Access::Whole)
-                ||| is_final(pre.model(), r, ended_lease(pre.model(), input))
+            pre.resources.contains_key(r) && post.resources.contains_key(r)
+                && post.resources[r].content != pre.resources[r].content ==> {
+                ||| (ended_lease(pre, s) is Some && pre.fragments.contains_key(
+                    (ended_lease(pre, s)->Some_0, r),
+                ) && pre.fragments[(ended_lease(pre, s)->Some_0, r)].access == Access::Whole)
+                ||| is_final(pre, r, ended_lease(pre, s))
             },
         forall|r: ObjectId| #[trigger]
-            pre.model().resources.contains_key(r) && post.model().resources.contains_key(r)
-                && post.model().resources[r].assignment != pre.model().resources[r].assignment ==> {
-                &&& input is Rearrange
-                &&& ended_lease(pre.model(), input) is Some
-                &&& pre.model().fragments.contains_key(
-                    (ended_lease(pre.model(), input)->Some_0, r),
-                )
-                &&& pre.model().fragments[(ended_lease(pre.model(), input)->Some_0, r)].access
-                    == Access::Rearrange
+            pre.resources.contains_key(r) && post.resources.contains_key(r)
+                && post.resources[r].assignment != pre.resources[r].assignment ==> {
+                &&& s is Rearrange
+                &&& ended_lease(pre, s) is Some
+                &&& pre.fragments.contains_key((ended_lease(pre, s)->Some_0, r))
+                &&& pre.fragments[(ended_lease(pre, s)->Some_0, r)].access == Access::Rearrange
             },
         forall|r: ObjectId| #[trigger]
-            pre.model().resources.contains_key(r) && !post.model().resources.contains_key(r)
+            pre.resources.contains_key(r) && !post.resources.contains_key(r)
                 ==> forall|k: (Generation, ObjectId)| #[trigger]
-                pre.model().fragments.contains_key(k) ==> k.1 != r,
+                pre.fragments.contains_key(k) ==> k.1 != r,
 {
-    let m = pre.model();
-    let n = post.model();
-    match input {
-        Input::Draw { quota, resource, kind, amount } => {},
-        Input::Free { resource } => {
-            if can_free(m, resource) {
-                lemma_nothing_lent(m, resource);
+    if accepted(pre, s) {
+        match s {
+            Step::Draw { .. } => {},
+            Step::Free { resource } => {
+                lemma_nothing_lent(pre, resource);
                 assert forall|k: (Generation, ObjectId)| #[trigger]
-                    m.fragments.contains_key(k) implies k.1 != resource by {
-                    assert(fragment_valid(m, k));
+                    pre.fragments.contains_key(k) implies k.1 != resource by {
+                    assert(fragment_valid(pre, k));
                 }
-            }
-        },
-        Input::Lend { holder, term, share, items } => {
-            if can_lend(m, share, items@) {
-                let m1 = open(m, holder, term);
-                assert forall|i: int| 0 <= i < items@.len() implies m1.resources.contains_key(
-                    (#[trigger] items@[i]).0,
+            },
+            Step::Lend { holder, term, share, items } => {
+                let m1 = open(pre, holder, term);
+                assert forall|i: int| 0 <= i < items.len() implies m1.resources.contains_key(
+                    (#[trigger] items[i]).0,
                 ) by {
-                    assert(lendable(m, items@[i].0, items@[i].1, share));
+                    assert(lendable(pre, items[i].0, items[i].1, share));
                 }
-                lemma_lend_items_frame(m1, m.next, share, items@);
-            }
-        },
-        Input::Commit { resource, name } => {
-            if can_commit(m, resource) {
-                lemma_no_content_lent(m, resource);
-            }
-        },
-        Input::Publish { resource } => {
-            if can_publish(m, resource) {
-                lemma_no_content_lent(m, resource);
-            }
-        },
-        Input::Reclaim { resource } => {
-            if can_reclaim(m, resource) {
-                lemma_no_content_lent(m, resource);
-            }
-        },
-        Input::Mount { point, implementation } => {
-            if can_mount(m, point) {
-                lemma_no_content_lent(m, point);
-            }
-        },
-        Input::Unmount { point } => {
-            if can_unmount(m, point) {
-                lemma_no_content_lent(m, point);
-            }
-        },
-        Input::Act(_) => {},
-        Input::Return(x) => {
-            if m.loans.contains_key(x.spec_generation()) {
-                lemma_ended_effect(m, x.spec_generation(), false, Map::empty(), false);
-            }
-        },
-        Input::Rearrange(x) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, x.spec_generation(), false, pick_map(x.spec_picks()), false);
-            }
-        },
-        Input::End(e) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, e.spec_generation(), true, Map::empty(), false);
-            }
-        },
-        Input::Expire(x) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, x.spec_generation(), true, Map::empty(), true);
-            }
-        },
-        Input::TimedOut(_) => {},
+                lemma_lend_items_frame(m1, pre.next, share, items);
+            },
+            Step::Commit { resource, .. } => {
+                lemma_no_content_lent(pre, resource);
+            },
+            Step::Publish { resource } => {
+                lemma_no_content_lent(pre, resource);
+            },
+            Step::Reclaim { resource } => {
+                lemma_no_content_lent(pre, resource);
+            },
+            Step::Mount { point, .. } => {
+                lemma_no_content_lent(pre, point);
+            },
+            Step::Unmount { point } => {
+                lemma_no_content_lent(pre, point);
+            },
+            Step::Act { .. } => {},
+            Step::Return { generation } => {
+                lemma_ended_effect(pre, generation, false, Map::empty(), false);
+            },
+            Step::Rearrange { generation, picks } => {
+                lemma_ended_effect(pre, generation, false, pick_map(picks), false);
+            },
+            Step::End { generation, .. } => {
+                lemma_ended_effect(pre, generation, true, Map::empty(), false);
+            },
+            Step::Expire { generation } => {
+                lemma_ended_effect(pre, generation, true, Map::empty(), true);
+            },
+            Step::TimedOut { .. } => {},
+        }
     }
 }
 
@@ -831,83 +544,66 @@ pub proof fn lemma_decisions_hold_shares(m: View, g: Generation)
 /// after every fragment lent at it has returned: when a step changes the implementation a mount
 /// point names, no fragment of the mount point is out after the step, and every loan that held one
 /// before it (each decision in progress and the implementation's mount) has ended.
-pub proof fn theorem_composition_in_time(pre: Ledger, post: Ledger, input: Input, p: ObjectId)
+pub proof fn theorem_composition_in_time(pre: View, post: View, s: Step, p: ObjectId)
     requires
-        inv(pre.model()),
-        step(pre, post, input),
-        pre.model().resources.contains_key(p),
-        pre.model().resources[p].kind == ObjectType::MountPoint,
-        post.model().resources.contains_key(p),
-        post.model().resources[p].content != pre.model().resources[p].content,
+        inv(pre),
+        step(pre, post, s),
+        pre.resources.contains_key(p),
+        pre.resources[p].kind == ObjectType::MountPoint,
+        post.resources.contains_key(p),
+        post.resources[p].content != pre.resources[p].content,
     ensures
-        forall|k: (Generation, ObjectId)| #[trigger]
-            post.model().fragments.contains_key(k) ==> k.1 != p,
+        forall|k: (Generation, ObjectId)| #[trigger] post.fragments.contains_key(k) ==> k.1 != p,
         forall|g: Generation| #[trigger]
-            pre.model().fragments.contains_key((g, p)) ==> !post.model().loans.contains_key(g),
+            pre.fragments.contains_key((g, p)) ==> !post.loans.contains_key(g),
 {
-    let m = pre.model();
-    let n = post.model();
-    match input {
-        Input::Lend { holder, term, share, items } => {
-            if can_lend(m, share, items@) {
-                let m1 = open(m, holder, term);
-                assert forall|i: int| 0 <= i < items@.len() implies m1.resources.contains_key(
-                    (#[trigger] items@[i]).0,
+    if accepted(pre, s) {
+        match s {
+            Step::Lend { holder, term, share, items } => {
+                let m1 = open(pre, holder, term);
+                assert forall|i: int| 0 <= i < items.len() implies m1.resources.contains_key(
+                    (#[trigger] items[i]).0,
                 ) by {
-                    assert(lendable(m, items@[i].0, items@[i].1, share));
+                    assert(lendable(pre, items[i].0, items[i].1, share));
                 }
-                lemma_lend_items_frame(m1, m.next, share, items@);
-            }
-        },
-        Input::Mount { point, implementation } => {
-            if can_mount(m, point) {
-                lemma_mount_point_whole(m, point);
-            }
-        },
-        Input::Unmount { point } => {
-            if can_unmount(m, point) {
-                lemma_mount_point_whole(m, point);
-            }
-        },
-        Input::Return(x) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, x.spec_generation(), false, Map::empty(), false);
-            }
-        },
-        Input::Rearrange(x) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, x.spec_generation(), false, pick_map(x.spec_picks()), false);
-            }
-        },
-        Input::End(e) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, e.spec_generation(), true, Map::empty(), false);
-            }
-        },
-        Input::Expire(x) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, x.spec_generation(), true, Map::empty(), true);
-            }
-        },
-        _ => {},
+                lemma_lend_items_frame(m1, pre.next, share, items);
+            },
+            Step::Mount { point, .. } => {
+                lemma_mount_point_whole(pre, point);
+            },
+            Step::Unmount { point } => {
+                lemma_mount_point_whole(pre, point);
+            },
+            Step::Return { generation } => {
+                lemma_ended_effect(pre, generation, false, Map::empty(), false);
+            },
+            Step::Rearrange { generation, picks } => {
+                lemma_ended_effect(pre, generation, false, pick_map(picks), false);
+            },
+            Step::End { generation, .. } => {
+                lemma_ended_effect(pre, generation, true, Map::empty(), false);
+            },
+            Step::Expire { generation } => {
+                lemma_ended_effect(pre, generation, true, Map::empty(), true);
+            },
+            _ => {},
+        }
     }
-    // In every case the step leaves no fragment of `p`; a loan that held one held a share, which
-    // only the loan the step ended could have.
-    assert forall|g: Generation| #[trigger] m.fragments.contains_key((g, p)) implies !n.loans.contains_key(g) by {
-        assert(fragment_valid(m, (g, p)));
-        if n.loans.contains_key(g) {
-            match input {
-                Input::Return(x) => {
-                    lemma_ended_effect(m, x.spec_generation(), false, Map::empty(), false);
+    assert forall|g: Generation| #[trigger] pre.fragments.contains_key((g, p)) implies !post.loans.contains_key(g) by {
+        assert(fragment_valid(pre, (g, p)));
+        if post.loans.contains_key(g) && accepted(pre, s) {
+            match s {
+                Step::Return { generation } => {
+                    lemma_ended_effect(pre, generation, false, Map::empty(), false);
                 },
-                Input::Rearrange(x) => {
-                    lemma_ended_effect(m, x.spec_generation(), false, pick_map(x.spec_picks()), false);
+                Step::Rearrange { generation, picks } => {
+                    lemma_ended_effect(pre, generation, false, pick_map(picks), false);
                 },
-                Input::End(e) => {
-                    lemma_ended_effect(m, e.spec_generation(), true, Map::empty(), false);
+                Step::End { generation, .. } => {
+                    lemma_ended_effect(pre, generation, true, Map::empty(), false);
                 },
-                Input::Expire(x) => {
-                    lemma_ended_effect(m, x.spec_generation(), true, Map::empty(), true);
+                Step::Expire { generation } => {
+                    lemma_ended_effect(pre, generation, true, Map::empty(), true);
                 },
                 _ => {},
             }
@@ -915,20 +611,39 @@ pub proof fn theorem_composition_in_time(pre: Ledger, post: Ledger, input: Input
     }
 }
 
+/// Corollary of [`theorem_composition_in_time`] over unlabelled [`next`] steps.
+pub proof fn theorem_composition_in_time_next(pre: View, post: View, p: ObjectId)
+    requires
+        inv(pre),
+        next(pre, post),
+        pre.resources.contains_key(p),
+        pre.resources[p].kind == ObjectType::MountPoint,
+        post.resources.contains_key(p),
+        post.resources[p].content != pre.resources[p].content,
+    ensures
+        forall|k: (Generation, ObjectId)| #[trigger] post.fragments.contains_key(k) ==> k.1 != p,
+        forall|g: Generation| #[trigger]
+            pre.fragments.contains_key((g, p)) ==> !post.loans.contains_key(g),
+{
+    lemma_next_has_step(pre, post);
+    let s = choose|s: Step| #[trigger] step(pre, post, s);
+    theorem_composition_in_time(pre, post, s, p);
+}
+
 // ---------------------------------------------------------------------------
 // Theorem 5: reclamation
 // ---------------------------------------------------------------------------
 
-/// The input answers loan `g`: an action under it, its return or answer, evidence of its
+/// The step answers loan `g`: an action under it, its return or answer, evidence of its
 /// borrower's end, its expiry, or a timeout report.
-pub open spec fn completes(input: Input, g: Generation) -> bool {
-    match input {
-        Input::Act(a) => a.spec_generation() == g,
-        Input::Return(x) => x.spec_generation() == g,
-        Input::Rearrange(x) => x.spec_generation() == g,
-        Input::End(e) => e.spec_generation() == g,
-        Input::Expire(x) => x.spec_generation() == g,
-        Input::TimedOut(t) => t.spec_generation() == g,
+pub open spec fn completes(s: Step, g: Generation) -> bool {
+    match s {
+        Step::Act { generation, .. } => generation == g,
+        Step::Return { generation } => generation == g,
+        Step::Rearrange { generation, .. } => generation == g,
+        Step::End { generation, .. } => generation == g,
+        Step::Expire { generation } => generation == g,
+        Step::TimedOut { generation } => generation == g,
         _ => false,
     }
 }
@@ -938,69 +653,66 @@ pub open spec fn completes(input: Input, g: Generation) -> bool {
 /// nothing; a loan that ended is never live again; and every later action or answer under it is
 /// refused and changes nothing, so after a loan ends (by return, evidence or completed fencing) no
 /// late write of its borrower reaches any resource, another party's included.
-pub proof fn theorem_reclamation(pre: Ledger, post: Ledger, input: Input)
+pub proof fn theorem_reclamation(pre: View, post: View, s: Step)
     requires
-        inv(pre.model()),
-        step(pre, post, input),
+        inv(pre),
+        step(pre, post, s),
     ensures
         forall|k: (Generation, ObjectId)| #[trigger]
-            pre.model().fragments.contains_key(k) && !post.model().fragments.contains_key(k)
-                ==> ended_lease(pre.model(), input) == Some(k.0),
+            pre.fragments.contains_key(k) && !post.fragments.contains_key(k)
+                ==> ended_lease(pre, s) == Some(k.0),
         forall|k: (Generation, ObjectId)| #[trigger]
-            post.model().fragments.contains_key(k) ==> ended_lease(pre.model(), input) != Some(k.0),
-        input is TimedOut ==> post.model() == pre.model(),
+            post.fragments.contains_key(k) ==> ended_lease(pre, s) != Some(k.0),
+        s is TimedOut ==> post == pre,
         forall|g: Generation| #[trigger]
-            post.model().loans.contains_key(g) ==> pre.model().loans.contains_key(g) || g
-                == pre.model().next,
-        post.model().next >= pre.model().next,
+            post.loans.contains_key(g) ==> pre.loans.contains_key(g) || g == pre.next,
+        post.next >= pre.next,
         forall|g: Generation|
-            !pre.model().loans.contains_key(g) && #[trigger] completes(input, g) ==> refused(
-                pre,
-                post,
-            ),
+            !pre.loans.contains_key(g) && #[trigger] completes(s, g) ==> !accepted(pre, s) && post
+                == pre,
 {
-    let m = pre.model();
-    let n = post.model();
-    match input {
-        Input::Lend { holder, term, share, items } => {
-            if can_lend(m, share, items@) {
-                let m1 = open(m, holder, term);
-                assert forall|i: int| 0 <= i < items@.len() implies m1.resources.contains_key(
-                    (#[trigger] items@[i]).0,
+    if accepted(pre, s) {
+        match s {
+            Step::Lend { holder, term, share, items } => {
+                let m1 = open(pre, holder, term);
+                assert forall|i: int| 0 <= i < items.len() implies m1.resources.contains_key(
+                    (#[trigger] items[i]).0,
                 ) by {
-                    assert(lendable(m, items@[i].0, items@[i].1, share));
+                    assert(lendable(pre, items[i].0, items[i].1, share));
                 }
-                assert(m1.fragments == m.fragments);
-                lemma_lend_items_frame(m1, m.next, share, items@);
+                assert(m1.fragments == pre.fragments);
+                lemma_lend_items_frame(m1, pre.next, share, items);
+            },
+            Step::Act { generation, resource, .. } => {
+                if !pre.loans.contains_key(generation) && pre.fragments.contains_key(
+                    (generation, resource),
+                ) {
+                    assert(fragment_valid(pre, (generation, resource)));
+                }
+            },
+            Step::Return { generation } => {
+                lemma_ended_effect(pre, generation, false, Map::empty(), false);
+            },
+            Step::Rearrange { generation, picks } => {
+                lemma_ended_effect(pre, generation, false, pick_map(picks), false);
+            },
+            Step::End { generation, .. } => {
+                lemma_ended_effect(pre, generation, true, Map::empty(), false);
+            },
+            Step::Expire { generation } => {
+                lemma_ended_effect(pre, generation, true, Map::empty(), true);
+            },
+            _ => {},
+        }
+    } else {
+        assert forall|g: Generation| !pre.loans.contains_key(g) && #[trigger] completes(s, g) implies !accepted(pre, s) && post == pre by {}
+    }
+    assert forall|g: Generation| !pre.loans.contains_key(g) && #[trigger] completes(s, g) implies !accepted(pre, s) && post == pre by {
+        if let Step::Act { generation, resource, .. } = s {
+            if pre.fragments.contains_key((generation, resource)) {
+                assert(fragment_valid(pre, (generation, resource)));
             }
-        },
-        Input::Act(a) => {
-            let g = a.spec_generation();
-            if !m.loans.contains_key(g) && m.fragments.contains_key((g, a.spec_resource())) {
-                assert(fragment_valid(m, (g, a.spec_resource())));
-            }
-        },
-        Input::Return(x) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, x.spec_generation(), false, Map::empty(), false);
-            }
-        },
-        Input::Rearrange(x) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, x.spec_generation(), false, pick_map(x.spec_picks()), false);
-            }
-        },
-        Input::End(e) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, e.spec_generation(), true, Map::empty(), false);
-            }
-        },
-        Input::Expire(x) => {
-            if ended_lease(m, input) is Some {
-                lemma_ended_effect(m, x.spec_generation(), true, Map::empty(), true);
-            }
-        },
-        _ => {},
+        }
     }
 }
 

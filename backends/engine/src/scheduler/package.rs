@@ -34,16 +34,12 @@
 //! or the built-in packages' module switches it at a step boundary and keeps the one it replaced
 //! until the commit.
 //!
-//! The binding's mount point is a resource on the permission map ([`MountTable`]): each side of
-//! the binding (a generation's registry) is an implementation mounted at it, the side a switch
-//! replaced covered by the one that replaced it. Every call of the serving schedule is a decision
-//! that holds a share of the mount point while it runs, within the share of the registration's own
-//! mount point its registry lends ([`Registry::lease`]), and a switch, a rollback, a commit and a
-//! recovery each need the whole: the permission map refuses a replacement while a decision is in
-//! progress (`hlse_core::ledger::theorems::theorem_composition_in_time`). A call that ends
-//! without an answer makes the mount point fall back, to the side a trial kept when there is one.
-//! A switch hands the serving schedule's soft state to the one that replaces it
-//! (`Schedule::save`, `Schedule::restore`); a side that ends holds nothing in its name.
+//! Every call of the serving schedule borrows `&mut self` (Rust's borrow rules prevent replacing
+//! the binding while a decision is in progress, and `hlse_core::registry::refinement` proves
+//! `Binding`'s switch/rollback/commit transitions against the permission ledger), while
+//! `Registry::lease` tracks active calls and deferred fault fallback on the underlying mount
+//! point in `hlse_core::Registry`. A switch hands the serving schedule's soft state to the one
+//! that replaces it (`Schedule::save`, `Schedule::restore`).
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -58,7 +54,7 @@ use hlse::objects::Scheduler as SchedulerHost;
 use hlse::options::Options;
 use hlse::request::Request as View;
 use hlse::schedule::{Block, Bucket, Budget, Group, Schedule as _, Shortage};
-use registry::{Access, Binding, Module, MountTable, Objects, Registry};
+use registry::{Access, Binding, Module, Objects, Registry};
 use service::lock;
 
 use crate::package::{Next, Waiting};
@@ -189,17 +185,11 @@ struct Served {
     builtins: Module,
     module: Option<Module>,
     model: Option<Next>,
-    /// The implementation number of this side at the binding's mount point.
-    side: u64,
 }
 
 /// The schedule a scheduler serves, and the one a switch replaced until its commit.
 pub(crate) struct Schedule {
     binding: Binding<Served>,
-    /// The binding's mount point on the permission map, each side mounted as an implementation.
-    mount_table: MountTable,
-    /// The implementation number the next side gets.
-    next_side: u64,
     /// What every registry's host serves its calls from: one [`Inputs`] per scheduler.
     records: Records,
     /// The fuel of each call into the deployment's module.
@@ -215,6 +205,9 @@ pub(crate) struct Schedule {
     /// Whether a fault made the schedule a switch kept serve again ([`Schedule::recover`]): the
     /// generation's rollback that follows finds it serving already.
     restored: bool,
+    /// Whether the last decision expired a deployment schedule inside `serving.registry`, falling
+    /// back to the built-in `arrival` underneath so [`Schedule::recover`] can keep serving it.
+    fell_back: bool,
     /// The calls that reached the schedule.
     pub calls: u64,
     /// The host time and fuel of each decision asked across the module boundary since the
@@ -254,21 +247,16 @@ impl Schedule {
     ) -> Result<Self, Fault> {
         let records = Records::default();
         let served = served((builtins, module), &records, fuel, None, 0, &store, &egress)?;
-        let mut mount_table = MountTable::new();
-        mount_table
-            .mount(INTERFACE, KEY, served.side)
-            .map_err(refused)?;
 
         Ok(Self {
             binding: Binding::new(served),
-            mount_table,
-            next_side: 1,
             records,
             fuel,
             checkpoint: None,
             drafts: 0,
             recovering: false,
             restored: false,
+            fell_back: false,
             calls: 0,
             boundary: Boundary::default(),
             store,
@@ -310,7 +298,7 @@ impl Schedule {
     /// # Errors
     ///
     /// The serving schedule's state does not save, the switched one does not restore it, the
-    /// model's refusal when it is opened again, or the mount point refuses; the serving schedule
+    /// model's refusal when it is opened again, or a trial is already active; the serving schedule
     /// is then untouched.
     pub(crate) fn switch(&mut self, prepared: Prepared) -> Result<(), Fault> {
         if self.binding.on_trial() {
@@ -343,7 +331,6 @@ impl Schedule {
             };
         }
         next.registry.set_fuel(self.fuel);
-        next.side = self.side();
 
         // The serving schedule's soft state, taken over by the one that replaces it before it
         // serves: a failure of either refuses the switch, the serving schedule untouched. It is
@@ -353,20 +340,12 @@ impl Schedule {
             called(&mut next.registry, |schedule| schedule.restore(state))
         })?;
 
-        service::logging::timed("mount", || {
-            self.mount_table.mount(INTERFACE, KEY, next.side)
-        })
-        .map_err(refused)?;
-        tracing::info!(
-            side = next.side,
-            covered = self.binding.serving().side,
-            "the schedule's mount point mounts the switched schedule over the serving one"
-        );
         self.binding.prepare(next);
         let switched = self.binding.switch();
         debug_assert!(switched);
         self.recovering = false;
         self.restored = false;
+        self.fell_back = false;
         Ok(())
     }
 
@@ -386,91 +365,24 @@ impl Schedule {
             ));
         }
 
-        // Unmounting the side on trial reveals the side it covered.
-        self.mount_table
-            .unmount(INTERFACE, KEY)
-            .map_err(|refusal| super::Error::Schedule(refused(refusal)))?;
         if let Some(ended) = self.binding.rollback() {
-            tracing::info!(
-                side = self.binding.serving().side,
-                unmounted = ended.side,
-                "a rollback unmounts the schedule on trial and reveals the one it covered"
-            );
-            self.ended(&ended);
+            tracing::info!("a rollback restores the schedule kept before the trial");
             crate::reaper::reap(ended);
         }
         self.recovering = false;
+        self.fell_back = false;
         Ok(())
     }
 
     /// The trial of the last switch ends in its favour: the schedule it replaced is dropped.
-    ///
-    /// The kept side leaves the mount point's stack with the whole of it: the serving side is
-    /// unmounted to reveal it, the kept side is unmounted in turn, and the serving side is
-    /// mounted again.
     pub(crate) fn commit(&mut self) {
-        if let Some(kept) = self.binding.kept().map(|kept| kept.side) {
-            let serving = self.binding.serving().side;
-            let swapped = match self.mount_table.unmount(INTERFACE, KEY) {
-                Ok(_) => match self.mount_table.unmount(INTERFACE, KEY) {
-                    Ok(_) => match self.mount_table.mount(INTERFACE, KEY, serving) {
-                        Ok(()) => Ok(()),
-                        Err(refusal) => {
-                            let _ = self.mount_table.mount(INTERFACE, KEY, kept);
-                            let _ = self.mount_table.mount(INTERFACE, KEY, serving);
-                            Err(refusal)
-                        }
-                    },
-                    Err(refusal) => {
-                        let _ = self.mount_table.mount(INTERFACE, KEY, serving);
-                        Err(refusal)
-                    }
-                },
-                Err(refusal) => Err(refusal),
-            };
-            match swapped {
-                Ok(()) => tracing::info!(
-                    side = serving,
-                    released = kept,
-                    "a commit releases the schedule the trial kept from its mount point"
-                ),
-                Err(refusal) => {
-                    tracing::error!(
-                        kept,
-                        serving,
-                        ?refusal,
-                        "the kept schedule did not leave its mount point; retaining kept schedule"
-                    );
-                    return;
-                }
-            }
-        }
         if let Some(ended) = self.binding.commit() {
-            self.ended(&ended);
+            tracing::info!("a commit releases the schedule the trial kept");
             // The scheduler's thread, between two steps, does not wait for its teardown.
             crate::reaper::reap(ended);
         }
         self.restored = false;
-    }
-
-    /// The implementation number of a new side.
-    fn side(&mut self) -> u64 {
-        let side = self.next_side;
-        self.next_side += 1;
-        side
-    }
-
-    /// `side` ended: it is mounted no longer, so nothing is lent in its name; one that still held
-    /// a lease would be a defect of the base, which is logged.
-    fn ended(&self, side: &Served) {
-        let outstanding = self.mount_table.outstanding(side.side);
-        if outstanding > 0 {
-            tracing::error!(
-                side = side.side,
-                outstanding,
-                "an ended schedule holds leases"
-            );
-        }
+        self.fell_back = false;
     }
 
     /// Whether the serving schedule stands a trial: a switch kept the one it replaced.
@@ -497,70 +409,50 @@ impl Schedule {
 
     /// After a fault of the serving schedule:
     /// - On trial: roll back to the kept schedule.
-    /// - Committed: call `Registry::unregister("Schedule", "schedule")` so what the faulted
-    ///   implementation covered (typically `hlse-builtins` `arrival`) takes over immediately
-    ///   without failing any in-flight request. If nothing remained underneath, reload a fresh
-    ///   registry instance.
-    ///
-    /// The mount point decides which: a fault that ended a call without an answer made it fall
-    /// back already (to the kept side on trial, and to nothing otherwise, while the
-    /// registration's own mount point in the serving registry fell back to what it covered); any
-    /// other fault (an answer refused on trial, a stall, the model's) replaces the serving side
-    /// now, with the whole of the mount point.
+    /// - Committed: if the deployment schedule already fell back to built-in `arrival` inside
+    ///   `serving.registry` (or can now be unregistered to reveal it), keep serving `arrival`
+    ///   without failing any in-flight request. Otherwise reload a fresh registry instance.
     pub(crate) fn recover(&mut self) -> Result<(), Fault> {
-        let serving = self.binding.serving().side;
-        // Whether the serving registry still serves: after a call's expiry, where the
-        // registration's mount point covered an implementation; after any other fault outside a
-        // trial, never, since the registration that faulted is the one it serves.
-        let mut serves = true;
-        if self.mount_table.mounted(INTERFACE, KEY) == Some(serving) {
-            if !self.binding.on_trial() {
-                let registry = &mut self.binding.serving_mut().registry;
-                if registry.resolves_in_deployment(INTERFACE, KEY)
-                    && registry.unregister(INTERFACE, KEY)
-                {
-                    tracing::warn!(
-                        "unregistered faulted schedule; built-in `arrival` takes over seamlessly"
-                    );
-                    self.recovering = true;
-                    return Ok(());
-                }
-            }
-            // The kept side, or a fresh instance, replaces the serving one.
-            self.mount_table.unmount(INTERFACE, KEY).map_err(refused)?;
-            serves = false;
-        }
-
+        let fell_back = std::mem::take(&mut self.fell_back);
         if self.binding.on_trial() {
             if let Some(ended) = self.binding.rollback() {
-                self.ended(&ended);
                 crate::reaper::reap(ended);
             }
             self.restored = true;
-        } else {
-            let side = self.side();
-            let serving = self.binding.serving_mut();
-            if !serves || !serving.registry.resolves(INTERFACE, KEY) {
-                let modules = (serving.builtins.clone(), serving.module.clone());
-                let mut fresh = served(
-                    modules,
-                    &self.records,
-                    self.fuel,
-                    self.checkpoint.as_ref(),
-                    self.drafts,
-                    &self.store,
-                    &self.egress,
-                )?;
-                fresh.side = side;
-                let ended = std::mem::replace(serving, fresh);
-                self.ended(&ended);
-                crate::reaper::reap(ended);
-            }
-            let side = self.binding.serving().side;
-            self.mount_table
-                .mount(INTERFACE, KEY, side)
-                .map_err(refused)?;
+            self.recovering = true;
+            return Ok(());
         }
+
+        let serving = self.binding.serving_mut();
+        if fell_back && serving.registry.resolves(INTERFACE, KEY) {
+            tracing::warn!(
+                "faulted deployment schedule fell back; built-in `arrival` takes over seamlessly"
+            );
+            self.recovering = true;
+            return Ok(());
+        }
+        if serving.registry.resolves_in_deployment(INTERFACE, KEY)
+            && serving.registry.unregister(INTERFACE, KEY)
+        {
+            tracing::warn!(
+                "unregistered faulted schedule; built-in `arrival` takes over seamlessly"
+            );
+            self.recovering = true;
+            return Ok(());
+        }
+
+        let modules = (serving.builtins.clone(), serving.module.clone());
+        let fresh = served(
+            modules,
+            &self.records,
+            self.fuel,
+            self.checkpoint.as_ref(),
+            self.drafts,
+            &self.store,
+            &self.egress,
+        )?;
+        let ended = std::mem::replace(serving, fresh);
+        crate::reaper::reap(ended);
         self.recovering = true;
         Ok(())
     }
@@ -664,31 +556,25 @@ impl Schedule {
         *lock(&self.records.0) = inputs;
     }
 
-    /// The stub of the serving schedule, called through the serving registry under a share of
-    /// the binding's mount point: each call's failure is a [`Fault::Package`], each value
-    /// outside the interface a [`Fault::Illegal`]. A call that ended without an answer expires
-    /// the share, and the mount point falls back.
+    /// The stub of the serving schedule, called through the serving registry (`&mut self` prevents
+    /// any concurrent replacement of the binding while the decision runs): each call's failure is
+    /// a [`Fault::Package`], each value outside the interface a [`Fault::Illegal`].
     fn decide<R>(
         &mut self,
         decide: impl FnOnce(&mut Stub<'_, dyn hlse::schedule::Schedule, Fault>) -> R,
     ) -> Result<R, Fault> {
         self.calls += 1;
 
-        let lease = self.mount_table.lease(INTERFACE, KEY).map_err(refused)?;
+        let was_deployment = self
+            .binding
+            .serving()
+            .registry
+            .resolves_in_deployment(INTERFACE, KEY);
         let answer = called(&mut self.binding.serving_mut().registry, decide);
-
-        let revealed = match &answer {
-            Err(Fault::Package(registry::Error::Fault(_) | registry::Error::Ended(_))) => {
-                self.mount_table.expired(lease)
-            }
-            _ => self.mount_table.returned(lease),
-        };
-        for (_, _, side) in revealed {
-            tracing::warn!(
-                revealed = ?side,
-                "the schedule's call ended without an answer: its mount point falls back"
-            );
-        }
+        let registry = &self.binding.serving().registry;
+        self.fell_back = was_deployment
+            && !registry.resolves_in_deployment(INTERFACE, KEY)
+            && registry.resolves(INTERFACE, KEY);
         answer
     }
 
@@ -767,6 +653,7 @@ impl Schedule {
     /// recovered from again.
     pub(super) fn decided(&mut self) {
         self.recovering = false;
+        self.fell_back = false;
     }
 
     /// `preempt` of the serving schedule, lent the running `requests` and the shared `blocks` in
@@ -813,14 +700,6 @@ fn called<R>(
         Some(fault) => Err(fault),
         None => Ok(answer),
     }
-}
-
-/// The permission map refused a change of the binding's mount point, or a share of it: a
-/// decision holds a share of it, or nothing is mounted there.
-fn refused(refusal: hlse_core::ledger::Error) -> Fault {
-    Fault::Package(registry::Error::Ended(format!(
-        "the schedule's mount point refused: {refusal:?}"
-    )))
 }
 
 /// What a scheduler's schedule is instantiated over: the records every call reads its requests
@@ -951,7 +830,6 @@ fn served(
         builtins,
         module,
         model,
-        side: 0,
     })
 }
 
@@ -1401,5 +1279,93 @@ mod tests {
             hlse::objects::Scheduler::request_extra(&records, 42, ISOLATION_KEY).as_deref(),
             Some("override")
         );
+    }
+
+    #[test]
+    fn schedule_switch_rollback_commit_and_committed_fault_fallback_to_builtin() {
+        // Minimal deployment schedule module covering built-in `arrival` at `Schedule/schedule`:
+        // answers `save` and `restore` cleanly so step-boundary `switch` succeeds, and traps on
+        // `reject` so committed post-fault recovery must fall back to built-in `arrival`.
+        let save_reply = hlse::abi::pack(32, 2);
+        let restore_reply = hlse::abi::pack(32, 1);
+        let wat = format!(
+            r#"(module
+                (@custom "hlse_abi" "{identity}")
+                (import "hlse" "register"
+                    (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 0) "Schedule")
+                (data (i32.const 16) "schedule")
+                ;; `Ok(Vec::new())` (`[0, 0]`) and `Ok(())` (`[0]`) share prefix at offset 32.
+                (data (i32.const 32) "\00\00")
+                (func (export "hlse_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "hlse_free") (param i32 i32))
+                (func (export "hlse_invoke")
+                    (param $dispatch i32) (param $entry i32) (param $method i32)
+                    (param $input i32) (param $len i32) (result i64)
+                    (if (i32.eq (local.get $method) (i32.const {save}))
+                        (then (return (i64.const {save_reply}))))
+                    (if (i32.eq (local.get $method) (i32.const {restore}))
+                        (then (return (i64.const {restore_reply}))))
+                    (unreachable))
+                (func (export "main") (param i32 i32) (result i32)
+                    (drop (call $register
+                        (i32.const 0) (i32.const 8)
+                        (i32.const 16) (i32.const 8)
+                        (i32.const 1) (i32.const 0)))
+                    i32.const 0))"#,
+            identity = hlse::abi::IDENTITY,
+            save = <dyn hlse::schedule::Schedule>::SAVE,
+            restore = <dyn hlse::schedule::Schedule>::RESTORE,
+        );
+        let trapping = Module::new(&wat::parse_str(&wat).expect("wat parses"))
+            .expect("trapping schedule module compiles");
+        let builtins = registry::tree_builtins().expect("built-in packages build");
+        let fuel = proto::config::DEFAULT_SCHEDULE_FUEL.get();
+
+        let mut schedule =
+            Schedule::new(builtins.clone(), None, fuel).expect("built-in schedule instantiates");
+        assert!(!schedule.on_trial());
+        assert_eq!(schedule.reject(Vec::new()).unwrap(), Vec::<usize>::new());
+
+        // Trial switch -> second concurrent switch refused -> rollback restores built-in schedule.
+        let prep1 = schedule
+            .preparation()
+            .prepare(builtins.clone(), Some(trapping.clone()))
+            .expect("prepare trapping deployment");
+        schedule.switch(prep1).expect("switch enters trial");
+        assert!(schedule.on_trial());
+        let prep_dup = schedule
+            .preparation()
+            .prepare(builtins.clone(), None)
+            .expect("prepare duplicate while on trial");
+        assert!(
+            matches!(schedule.switch(prep_dup), Err(Fault::Illegal(_))),
+            "a second switch while on trial must be refused"
+        );
+        schedule.rollback().expect("rollback ends trial");
+        assert!(!schedule.on_trial());
+        assert_eq!(schedule.reject(Vec::new()).unwrap(), Vec::<usize>::new());
+
+        // Switch -> commit -> committed deployment faults -> recover falls back seamlessly to
+        // covered built-in `arrival`.
+        let prep2 = schedule
+            .preparation()
+            .prepare(builtins.clone(), Some(trapping))
+            .expect("prepare trapping deployment for commit");
+        schedule.switch(prep2).expect("switch enters trial");
+        schedule.commit();
+        assert!(!schedule.on_trial());
+
+        let faulted = schedule.reject(Vec::new());
+        assert!(
+            matches!(faulted, Err(Fault::Package(_))),
+            "committed trapping deployment must fault: {faulted:?}"
+        );
+        schedule
+            .recover()
+            .expect("committed fault falls back to built-in arrival");
+        assert!(!schedule.on_trial());
+        assert_eq!(schedule.reject(Vec::new()).unwrap(), Vec::<usize>::new());
     }
 }

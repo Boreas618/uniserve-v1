@@ -8,7 +8,6 @@ use hlse::abi;
 use hlse_core::{Fault, Registry as CoreRegistry};
 use wasmtime::{AsContextMut, CallHook, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
-use crate::mount_table::MountTable;
 use crate::objects::Objects;
 use crate::{EPOCH_TICK_MS, Error, Result};
 
@@ -207,13 +206,6 @@ pub(crate) struct Host {
     /// the call in progress: the registration the trap is the fault of, whatever registration
     /// the base called.
     pub(crate) unwound: Option<String>,
-    /// The mount point of every path a registration was made at, on the permission map: what a
-    /// decision in progress holds a share of, and what a replacement needs the whole of
-    /// ([`MountTable`]).
-    pub(crate) mount_table: MountTable,
-    /// The registration each implementation number of [`Self::mount_table`] names, in the order
-    /// the modules' `main`s made them.
-    pub(crate) implementations: Vec<Entry>,
     /// The registrations whose calls are in progress, the outermost first: a call into one of
     /// them is refused, since its implementation is borrowed by the call in progress.
     pub(crate) calls: Vec<Entry>,
@@ -363,8 +355,6 @@ pub(crate) fn new_store(objects: Objects, budget: Budget) -> Result<Store<Host>>
         observer: None,
         registered: Vec::new(),
         unwound: None,
-        mount_table: MountTable::new(),
-        implementations: Vec::new(),
         calls: Vec::new(),
         deployment_ended: None,
         taken_down: Vec::new(),
