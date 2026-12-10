@@ -18,13 +18,9 @@ default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "bidirec
 
 [suite.parts.design]
 parallel = false
-workers = 4
-heap = "4g"
 configs = ["MC_GraphLease", "MC_Lifecycle", "MC_Capture", "MC_Gate"]
 
 [suite.parts.hazards]
-workers = 2
-heap = "2g"
 hazards = [
   { module = "MC_GraphLease", hazards = "MissingLease", expected = "NoUnmappedUse", only = "NoUnmappedUse" },
   { module = "MC_GraphLease", hazards = "EarlyDrop", expected = "NoUnmappedUse", only = "NoUnmappedUse" },
@@ -40,8 +36,6 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 2
-heap = "2g"
 witnesses = [
   { module = "MC_GraphLease", names = ["NoRetiringWhileLeased", "NoDropBeforeLastReplay", "NoRemapAfterGraph", "NoRetargetWitness"] },
   { module = "MC_Lifecycle", names = ["NoUnexaminedCommitWitness", "NoUnexaminedTrialWitness"] },
@@ -51,8 +45,6 @@ witnesses = [
 
 [suite.parts.liveness]
 parallel = false
-workers = 4
-heap = "4g"
 live = true
 configs = ["MC_GraphLease", "MC_Capture", "MC_Gate"]
 
@@ -60,4 +52,4 @@ configs = ["MC_GraphLease", "MC_Capture", "MC_Gate"]
 checks = [{ kind = "verus", label = "verus" }]
 
 [suite.parts.bidirectional]
-checks = [{ kind = "cmd", label = "bidirectional", argv = ["{PYTHON}", "./tlc_drive.py"], pass_deps_dir = true, passthrough = true }]
+checks = [{ kind = "cmd", label = "bidirectional", argv = ["{PYTHON}", "./tlc_drive.py"], passthrough = true }]

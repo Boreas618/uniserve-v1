@@ -10,6 +10,7 @@ fi
 
 SCRIPTS_DIR=$(cd "$(dirname "$0")" && pwd)
 VERIF_DIR=$(cd "$SCRIPTS_DIR/.." && pwd)
+source "$SCRIPTS_DIR/env.sh"
 
 model=$1
 out=$(mkdir -p "$2" && cd "$2" && pwd)
@@ -23,11 +24,14 @@ else
     groups=("${APALACHE_DEFAULT_GROUPS[@]}")
 fi
 
+jobs=${APALACHE_JOBS:-$(default_workers)}
+heap=${APALACHE_HEAP:-$(default_heap "$jobs")}
+
 : > "$out/result.txt"
 
 run_group() {
     local n=$1
-    JVM_ARGS="-Xmx${APALACHE_HEAP:-24g}" APALACHE_WORK="$out/modules-$n" \
+    JVM_ARGS="-Xmx${heap}" APALACHE_WORK="$out/modules-$n" \
         "$SCRIPTS_DIR/apalache.sh" "$model_dir" \
         --init=IndInit --next="Next$n" --inv=IndInv --length=1 \
         --cinit="${CINIT:-ConstInit}" "${APALACHE_EXTRA_ARGS[@]}" \
@@ -38,7 +42,7 @@ run_group() {
 }
 
 for n in "${groups[@]}"; do
-    while (($(jobs -r | wc -l) >= ${APALACHE_JOBS:-8})); do
+    while (($(jobs -r | wc -l) >= jobs)); do
         wait -n || true
     done
     run_group "$n" &

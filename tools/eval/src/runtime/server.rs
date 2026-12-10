@@ -21,11 +21,10 @@
 //! hold.
 
 use std::fs::File;
+use std::io::{BufRead as _, BufReader};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -34,17 +33,23 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::spec::{Launch, Server};
 
-/// How long a stopped session, or remaining runtime-owned processes, may take
-/// to exit after SIGTERM before SIGKILL is sent.
-const STOP_GRACE: Duration = Duration::from_secs(60);
-
-/// Poll interval for the bounded readiness-pipe reader thread so stop/cancel
-/// joins promptly without leaking a thread blocked for `Duration::MAX`.
-const READY_POLL: Duration = Duration::from_millis(200);
-
-/// Initial and maximum retry backoff when probing a non-`ready_fd` TCP/HTTP listener.
-const TCP_PROBE_INITIAL_BACKOFF: Duration = Duration::from_millis(20);
-const TCP_PROBE_MAX_BACKOFF: Duration = Duration::from_millis(500);
+/// Opens Linux `pidfd` handles for every live PID in `pids`.
+///
+/// Returns `(fds, unwatchable)` where `unwatchable` is `true` if any `pidfd_open`
+/// call failed with a non-`ESRCH` error (such as `EPERM` or `EMFILE`), separating
+/// processes that already exited from ones that cannot be watched via `pidfd`.
+fn open_pidfds(pids: impl IntoIterator<Item = u32>) -> (Vec<OwnedFd>, bool) {
+    let mut fds = Vec::new();
+    let mut unwatchable = false;
+    for pid in pids {
+        match service::pidfd_open(pid) {
+            Ok(fd) => fds.push(fd),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(_) => unwatchable = true,
+        }
+    }
+    (fds, unwatchable)
+}
 
 /// Event-driven exit watcher for one child process backed by Linux `pidfd_open(2)`
 /// and [`service::Cancel`]; dropping the watcher wakes and ends the kernel `poll(2)`
@@ -117,33 +122,73 @@ async fn wait_all_pidfds(mut fds: Vec<OwnedFd>, deadline: Instant) -> bool {
     .unwrap_or(false)
 }
 
-/// Bounded background reader for a process's `--ready-fd` pipe delivering records
-/// over an async Tokio channel so `Deployment::ready` wakes immediately on arrival.
+/// Event-driven background reader for a process's `--ready-fd` pipe.
+///
+/// Blocks in a single kernel `poll(2)` on the readiness pipe and a [`service::Cancel`]
+/// descriptor (zero polling interval), waking immediately when bytes arrive, the
+/// writer closes the pipe, or the reader is stopped.
 struct ReadyStream {
     receiver: mpsc::UnboundedReceiver<Result<Record, String>>,
-    stop: Arc<AtomicBool>,
+    cancel: service::Cancel,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ReadyStream {
     fn spawn(read: OwnedFd) -> Result<Self> {
         let (sender, receiver) = mpsc::unbounded_channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_flag = Arc::clone(&stop);
+        let (cancel, cancellation) =
+            service::Cancel::new().context("creating readiness cancellation pipe")?;
         let thread = std::thread::Builder::new()
             .name("eval-ready-fd".to_owned())
             .spawn(move || {
-                let mut reader = service::ReadyReader::new(read);
-                while !stop_flag.load(Ordering::Acquire) {
-                    match reader.next::<serde_json::Value>(READY_POLL) {
-                        Ok(Some(record)) => {
-                            let serving = record.state == service::State::Serving;
-                            if sender.send(Ok(record)).is_err() || serving {
-                                break;
+                let mut reader = BufReader::new(File::from(read));
+                let mut line = Vec::new();
+                while !cancellation.is_cancelled() {
+                    if reader.buffer().is_empty() {
+                        let mut fds = [
+                            service::readable_fd(reader.get_ref().as_raw_fd()),
+                            cancellation.poll_fd(),
+                        ];
+                        if let Err(error) = service::wait_until(&mut fds, None) {
+                            let _ = sender.send(Err(error.to_string()));
+                            break;
+                        }
+                        if cancellation.is_cancelled() {
+                            break;
+                        }
+                    }
+                    match reader.fill_buf() {
+                        Ok([]) => {
+                            if !line.is_empty() {
+                                let _ = sender
+                                    .send(Err("the readiness descriptor closed inside a record"
+                                        .to_owned()));
+                            }
+                            break;
+                        }
+                        Ok(available) => {
+                            if let Some(end) = available.iter().position(|byte| *byte == b'\n') {
+                                line.extend_from_slice(&available[..end]);
+                                reader.consume(end + 1);
+                                match service::Readiness::parse(&line) {
+                                    Ok(record) => {
+                                        let serving = record.state == service::State::Serving;
+                                        if sender.send(Ok(record)).is_err() || serving {
+                                            break;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let _ = sender.send(Err(error.to_string()));
+                                        break;
+                                    }
+                                }
+                                line.clear();
+                            } else {
+                                let length = available.len();
+                                line.extend_from_slice(available);
+                                reader.consume(length);
                             }
                         }
-                        Ok(None) => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => continue,
                         Err(error) => {
                             let _ = sender.send(Err(error.to_string()));
                             break;
@@ -154,20 +199,20 @@ impl ReadyStream {
             .context("starting readiness reader thread")?;
         Ok(Self {
             receiver,
-            stop,
+            cancel,
             thread: Some(thread),
         })
     }
 
     fn stop_sync(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.cancel.cancel();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 
     async fn stop_async(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.cancel.cancel();
         if let Some(thread) = self.thread.take() {
             let _ = tokio::task::spawn_blocking(move || {
                 let _ = thread.join();
@@ -258,21 +303,20 @@ impl Process {
     /// Probes a non-`ready_fd` server's TCP listener and optional HTTP readiness path.
     async fn probe_tcp_ready(&self, client: &reqwest::Client) -> bool {
         let address = format!("{}:{}", self.profile.host, self.profile.port);
-        let connected = tokio::time::timeout(
-            Duration::from_secs(1),
-            tokio::net::TcpStream::connect(&address),
-        )
-        .await;
+        let connect_timeout = Duration::from_secs_f64(self.profile.ready_connect_timeout_s);
+        let connected =
+            tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(&address)).await;
         if !matches!(connected, Ok(Ok(_))) {
             return false;
         }
         let Some(path) = &self.profile.ready_path else {
             return true;
         };
+        let probe_timeout = Duration::from_secs_f64(self.profile.ready_probe_timeout_s);
         matches!(
             client
                 .get(format!("http://{address}{path}"))
-                .timeout(Duration::from_secs(5))
+                .timeout(probe_timeout)
                 .send()
                 .await,
             Ok(response) if response.status().as_u16() == 200
@@ -384,7 +428,7 @@ impl Process {
             };
         }
 
-        let mut backoff = TCP_PROBE_INITIAL_BACKOFF;
+        let retry_interval = Duration::from_secs_f64(self.profile.ready_retry_interval_s);
         let result = tokio::time::timeout_at(deadline, async {
             loop {
                 let probe = tokio::select! {
@@ -411,7 +455,7 @@ impl Process {
                 let exited = tokio::select! {
                     biased;
                     () = wait_pid_watch(exit_watch.as_mut()) => true,
-                    () = tokio::time::sleep(backoff) => false,
+                    () = tokio::time::sleep(retry_interval) => false,
                 };
                 if exited {
                     let code = self.poll_exit();
@@ -421,7 +465,6 @@ impl Process {
                         self.log.display()
                     );
                 }
-                backoff = (backoff * 2).min(TCP_PROBE_MAX_BACKOFF);
             }
         })
         .await;
@@ -454,63 +497,60 @@ impl Process {
 
     /// Stops every process group in the process's session asynchronously using
     /// event-driven Linux `pidfd` waits: SIGTERM, then SIGKILL to what remains
-    /// after [`STOP_GRACE`]. The leader stays unreaped until every session member
-    /// has exited (or SIGKILL is sent) so its session ID cannot be recycled.
+    /// after `self.profile.stop_grace_s`. The leader stays unreaped until every
+    /// session member has exited (or SIGKILL is sent) so its session ID cannot
+    /// be recycled.
     async fn stop_async(&mut self) {
+        let stop_grace = Duration::from_secs_f64(self.profile.stop_grace_s);
         if let Some(mut child) = self.child.take() {
             let leader_u32 = child.id();
             let leader = leader_u32 as libc::pid_t;
             if self.exit_status.is_none() {
                 let leader_fd = service::pidfd_open(leader_u32).ok();
                 let initial_members = service::session::members(leader);
-                let mut fds: Vec<OwnedFd> = initial_members
-                    .iter()
-                    .filter_map(|member| {
-                        u32::try_from(member.pid)
-                            .ok()
-                            .and_then(|pid| service::pidfd_open(pid).ok())
-                    })
-                    .collect();
+                let (mut fds, _) = open_pidfds(
+                    initial_members
+                        .iter()
+                        .filter_map(|member| u32::try_from(member.pid).ok()),
+                );
                 if let Some(fd) = leader_fd {
                     fds.push(fd);
                 }
                 service::session::signal_groups(leader, &initial_members, libc::SIGTERM);
 
-                let deadline = Instant::now() + STOP_GRACE;
+                let deadline = Instant::now() + stop_grace;
                 let mut graceful = wait_all_pidfds(fds, deadline).await;
                 while graceful {
                     let remaining = service::session::members(leader);
                     if remaining.is_empty() {
                         break;
                     }
-                    let next_fds: Vec<OwnedFd> = remaining
-                        .iter()
-                        .filter_map(|member| {
-                            u32::try_from(member.pid)
-                                .ok()
-                                .and_then(|pid| service::pidfd_open(pid).ok())
-                        })
-                        .collect();
+                    let (next_fds, unwatchable) = open_pidfds(
+                        remaining
+                            .iter()
+                            .filter_map(|member| u32::try_from(member.pid).ok()),
+                    );
                     service::session::signal_groups(leader, &remaining, libc::SIGTERM);
                     if next_fds.is_empty() {
-                        tokio::task::yield_now().await;
-                    } else {
-                        graceful = wait_all_pidfds(next_fds, deadline).await;
+                        if unwatchable || Instant::now() >= deadline {
+                            graceful = false;
+                            break;
+                        }
+                        // Every listed member returned ESRCH (already exited); re-scan /proc.
+                        continue;
                     }
+                    graceful = wait_all_pidfds(next_fds, deadline).await;
                 }
 
                 if !graceful || !service::session::members(leader).is_empty() {
                     let remaining = service::session::members(leader);
-                    let kill_fds: Vec<OwnedFd> = remaining
-                        .iter()
-                        .filter_map(|member| {
-                            u32::try_from(member.pid)
-                                .ok()
-                                .and_then(|pid| service::pidfd_open(pid).ok())
-                        })
-                        .collect();
+                    let (kill_fds, _) = open_pidfds(
+                        remaining
+                            .iter()
+                            .filter_map(|member| u32::try_from(member.pid).ok()),
+                    );
                     service::session::signal_groups(leader, &remaining, libc::SIGKILL);
-                    let _ = wait_all_pidfds(kill_fds, Instant::now() + STOP_GRACE).await;
+                    let _ = wait_all_pidfds(kill_fds, Instant::now() + stop_grace).await;
                 }
 
                 if let Ok(Ok(status)) = tokio::task::spawn_blocking(move || child.wait()).await {
@@ -708,13 +748,19 @@ impl Deployment {
     /// When a runtime-owned process still runs after SIGKILL: it may still hold
     /// device storage, so no later point may start on this host.
     pub async fn stop(&mut self) -> Result<()> {
+        let stop_grace = Duration::from_secs_f64(
+            self.processes
+                .iter()
+                .map(|process| process.profile.stop_grace_s)
+                .fold(0.0_f64, f64::max),
+        );
         for process in &mut self.processes {
             process.stop_async().await;
         }
         let Some(runtime) = self.runtime.take() else {
             return Ok(());
         };
-        let stopped = stop_runtime_processes_async(runtime.path()).await;
+        let stopped = stop_runtime_processes_async(runtime.path(), stop_grace).await;
         self.keep_service_logs(runtime.path());
         drop(runtime);
         stopped
@@ -896,10 +942,10 @@ fn alive(pid: u32) -> bool {
 
 /// Stops every remaining process owned by `runtime_dir` asynchronously using
 /// event-driven Linux `pidfd` waits: SIGTERM, then SIGKILL to any process still
-/// running after [`STOP_GRACE`].
-async fn stop_runtime_processes_async(runtime_dir: &Path) -> Result<()> {
+/// running after `stop_grace`.
+async fn stop_runtime_processes_async(runtime_dir: &Path, stop_grace: Duration) -> Result<()> {
     for signal in [libc::SIGTERM, libc::SIGKILL] {
-        let deadline = Instant::now() + STOP_GRACE;
+        let deadline = Instant::now() + stop_grace;
         loop {
             let pids = runtime_pids(runtime_dir);
             if pids.is_empty() {
@@ -907,20 +953,18 @@ async fn stop_runtime_processes_async(runtime_dir: &Path) -> Result<()> {
             }
             // Open pidfds before signalling so processes cannot exit unseen
             // or recycle their PIDs before wait registration.
-            let fds: Vec<OwnedFd> = pids
-                .iter()
-                .copied()
-                .filter_map(|pid| service::pidfd_open(pid).ok())
-                .collect();
+            let (fds, unwatchable) = open_pidfds(pids.iter().copied());
             for &pid in &pids {
                 let _ = super::load::send_signal(pid, signal);
             }
             if fds.is_empty() {
-                if Instant::now() >= deadline {
+                if unwatchable || Instant::now() >= deadline {
                     break;
                 }
-                tokio::task::yield_now().await;
-            } else if !wait_all_pidfds(fds, deadline).await {
+                // Every listed PID returned ESRCH (already exited); re-scan /proc.
+                continue;
+            }
+            if !wait_all_pidfds(fds, deadline).await {
                 break;
             }
         }
@@ -954,6 +998,10 @@ mod tests {
             replicas: Vec::new(),
             ready_path: None,
             ready_fd: true,
+            stop_grace_s: 60.0,
+            ready_connect_timeout_s: 1.0,
+            ready_probe_timeout_s: 5.0,
+            ready_retry_interval_s: 0.1,
         };
         let launch = Launch {
             command: server.command.clone(),

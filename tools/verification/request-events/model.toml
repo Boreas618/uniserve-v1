@@ -12,13 +12,9 @@ modules = [
 default_parts = ["design", "hazards", "witnesses", "liveness"]
 
 [suite.parts.design]
-workers = 4
-heap = "8g"
 configs = ["MC_Drain", "MC_Migrate", "MC_Exec", "MC_Abandon"]
 
 [suite.parts.hazards]
-workers = 2
-heap = "4g"
 hazards = [
   { module = "MC_Drain", hazards = "KeepMigratable", expected = "E2_NoMigratable" },
   { module = "MC_Drain", hazards = "KeepRepeatedScores", expected = "E1_ScoresExact" },
@@ -31,12 +27,10 @@ hazards = [
   { module = "MC_Abandon", hazards = "DropPendingOnAbandon", expected = "E2_EndsWithTerminal" },
   { module = "MC_Exec", hazards = "ResetPositionsOnExec", expected = "E1_ScoresExact|E1_ScoresWhole" },
   { module = "MC_Exec", hazards = "ResetCountOnExec", expected = "E6_MigrationBudget" },
-  { label = "MC_Exec DropPendingOnAbandon FairSpec", module = "MC_Exec", hazards = "DropPendingOnAbandon", live = true, only = "E7_RequestEnds", expected = "E7_RequestEnds", workers = 4, heap = "8g" },
+  { label = "MC_Exec DropPendingOnAbandon FairSpec", module = "MC_Exec", hazards = "DropPendingOnAbandon", live = true, only = "E7_RequestEnds", expected = "E7_RequestEnds" },
 ]
 
 [suite.parts.witnesses]
-workers = 2
-heap = "4g"
 witnesses = [
   { module = "MC_Migrate", names = ["NoFinishedAfterMigration", "NoRescored", "NoHandedOff", "NoLossContinued", "NoError", "NoCancelled", "NoCancelledContinuation"] },
   { module = "MC_Exec", names = ["NoTakenOverFinish", "NoAdoptedEnd", "NoTakeoverAfterMigration", "NoPendingHandedOver"] },
@@ -44,7 +38,5 @@ witnesses = [
 ]
 
 [suite.parts.liveness]
-workers = 4
-heap = "8g"
 live = true
 configs = ["MC_Drain", "MC_Migrate", "MC_Exec", "MC_Abandon"]

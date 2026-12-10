@@ -13,16 +13,12 @@ default_parts = ["design", "hazards", "witnesses", "verus"]
 
 [suite.parts.design]
 parallel = false
-workers = 16
-heap = "24g"
 configs = [
   "MC_Ownership", "MC_DualArena", "MC_DualPool", "MC_DualPoolLive",
   "MC_Tables", "MC_Lease", "MC_Contents", "MC_Order",
 ]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 hazards = [
   { module = "MC_Order", hazards = "UnawaitedMove", expected = "ReportCovers", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
   { module = "MC_Order", hazards = "UnawaitedWork", expected = "ReportCovers", only = "NoUnmappedUse ReportCovers NoRace NoUninitRead NoStaleEntry NoWriteToReadOnlyAlias GuardPageIsolation NoTableOverwriteWhileLeased" },
@@ -64,8 +60,6 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Order", names = ["NoMoveReported", "NoOrderedByWait", "NoReuseByStamp", "NoLostWork"] },
   { module = "MC_Lease", names = ["NoRemap", "NoReturn", "NoLeasedRemap"] },

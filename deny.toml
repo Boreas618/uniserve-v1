@@ -41,6 +41,7 @@ deny = [
   { crate = "engine", wrappers = ["hlse-cli", "testkit"] },
   { crate = "storage-server", wrappers = ["daemon", "engine", "hlse-cli", "testkit"] },
   { crate = "registry", wrappers = ["engine", "testkit"] },
+  { crate = "download", wrappers = ["eval"] },
   { crate = "tensor", wrappers = ["engine", "nn-testing", "ops", "weights"] },
   { crate = "ops", wrappers = ["engine", "nn-testing", "testkit", "weights"] },
   { crate = "weights", wrappers = ["engine", "nn-testing"] },

@@ -17,13 +17,9 @@ modules = [
 default_parts = ["design", "hazards", "witnesses", "liveness", "verus", "trace", "bidirectional"]
 
 [suite.parts.design]
-workers = 16
-heap = "16g"
 configs = ["MC_Handles", "MC_Hierarchy", "MC_Combined"]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 only_expected = true
 hazards = [
   { module = "MC_Handles", hazards = "NoEndCallClean", expected = "R1" },
@@ -40,16 +36,12 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Handles", names = ["NoBaseRead", "NoBaseWrite", "NoTwoArgReadSame", "NoDeriveLent", "NoEndCallCleaned", "NoDowngrade", "NoRelease"] },
   { module = "MC_Hierarchy", names = ["NoCommit", "NoRollback", "NoUnregFallbackSame", "NoUnregFallbackParent"] },
 ]
 
 [suite.parts.liveness]
-workers = 16
-heap = "16g"
 args = ["-lncheck", "final"]
 configs = ["MC_LivenessHandles", "MC_LivenessHierarchy", "MC_LivenessCombined"]
 

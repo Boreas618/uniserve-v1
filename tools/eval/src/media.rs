@@ -80,13 +80,6 @@ impl VideoError {
     }
 }
 
-/// How long the demuxer may take over one response.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Target byte budget for decoded RGB24 video chunks when computing streaming
-/// Welford pixel variance, preventing full-clip OOM on high-resolution videos.
-const VIDEO_CHUNK_BYTES: usize = 32 * 1024 * 1024;
-
 /// Numerically stable, O(1)-memory Welford online population variance
 /// accumulator.
 #[derive(Default)]
@@ -159,7 +152,12 @@ fn exact_fps(numerator: u32, denominator: u32) -> f64 {
 /// When the body is empty, its declared type is not `video/mp4` (parameters
 /// after `;` aside), it does not hold exactly one video and one audio stream,
 /// the video stream has no frame rate, or either stream decodes nothing.
-pub fn inspect_video(data: &[u8], declared: &str) -> Result<DecodedVideo, VideoError> {
+pub fn inspect_video(
+    data: &[u8],
+    declared: &str,
+    probe_timeout: Duration,
+    decode_chunk_bytes: usize,
+) -> Result<DecodedVideo, VideoError> {
     if data.is_empty() {
         return Err(VideoError::new(
             "response_empty_video",
@@ -184,7 +182,7 @@ pub fn inspect_video(data: &[u8], declared: &str) -> Result<DecodedVideo, VideoE
             format!("MP4 decode failed: {error}"),
         )
     };
-    let container = media::probe::probe_container(data, &["mov", "mp4"], PROBE_TIMEOUT)
+    let container = media::probe::probe_container(data, &["mov", "mp4"], probe_timeout)
         .map_err(|error| undecodable(&error))?;
     let (Some(video), Some(audio)) = (container.video, container.audio) else {
         return Err(VideoError::new(
@@ -235,7 +233,7 @@ pub fn inspect_video(data: &[u8], declared: &str) -> Result<DecodedVideo, VideoE
             "video frame has zero pixels",
         ));
     }
-    let chunk_frames = (VIDEO_CHUNK_BYTES / frame_bytes)
+    let chunk_frames = (decode_chunk_bytes / frame_bytes)
         .max(1)
         .min(frames as usize) as u32;
     let mut file = tempfile::tempfile().map_err(|error| undecodable(&error))?;

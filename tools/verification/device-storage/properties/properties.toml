@@ -4,9 +4,9 @@
 # One entry per property: its identifier, the module that states it, its kind, its statement,
 # the formulas that state it, the hazards that violate it, the neighbours it is a guarantee to,
 # and its status: proved (TLAPS, under the assumptions `assumes` names, the module `proof`
-# names, `log.md` entries 12 and 13), checked (TLC on the configurations named, every one searched
-# completely, `log.md` entry 12), or open. `proved_formulas` names the formulas of a property
-# that is proved in part; `not_proved` says what is missing.
+# names), checked (TLC on the configurations named, every one searched completely), or open.
+# `proved_formulas` names the formulas of a property that is proved in part; `not_proved` says
+# what is missing.
 
 [[property]]
 id = "S1"
@@ -43,8 +43,8 @@ formulas = ["Scoped", "SessionScoped", "OneWriter", "PublishedReadable", "CopyKe
 proved_formulas = ["Scoped", "SessionScoped", "OneWriter", "PublishedReadable"]
 not_proved = """`CopyKept` and `MergeSeen` are neither proved nor checked by a complete search: \
 `MC_Quota` and `MC_Claims` state `CopyKept` and `MC_TrialMoves` both, and none of their searches \
-has completed (`log.md` entries 17 and 23); `HiddenReplace` violates `CopyKept` in `MC_Quota` (entry 22) and \
-`HiddenMerge` `MergeSeen` in `MC_TrialMoves` (entry 23); the proof of steps states neither."""
+has completed; `HiddenReplace` violates `CopyKept` in `MC_Quota` and \
+`HiddenMerge` `MergeSeen` in `MC_TrialMoves`; the proof of steps states neither."""
 violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter", "UnclaimedSession", "DiscardedReuse", "HiddenReplace", "HiddenMerge"]
 guarantee_to = []
 status = "proved"
@@ -129,7 +129,7 @@ guarantee_to = ["buffer-pool A5 (liveness)", "buffer-pool P4"]
 status = "checked"
 configurations = ["MC_Finality"]
 not_proved = """Checked, not proved: `MC_Finality`'s complete search under `FairSpec` finds no \
-violation (`log.md` entry 17); `BusyHandover` violates it there (entry 11). A proof of S7 ranks \
+violation; `BusyHandover` violates it there. A proof of S7 ranks \
 each task's chunks through the Transfer Server's steps, its loss and the server's reaping with \
 ENABLED over the whole model."""
 

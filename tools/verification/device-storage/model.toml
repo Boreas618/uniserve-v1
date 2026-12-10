@@ -1,6 +1,4 @@
 [tlc]
-workers = 32
-heap = "32g"
 live_properties = ["TaskFinality"]
 
 [proof]
@@ -27,23 +25,21 @@ default_parts = ["design", "hazards", "witnesses", "finality", "verus", "trace",
 
 [suite.parts.design]
 configs = [
-  { module = "MC_Tasks", workers = 8, heap = "16g" },
-  { module = "MC_Quota", workers = 32, heap = "64g" },
-  { module = "MC_Restart", workers = 8, heap = "16g" },
-  { module = "MC_Foreign", workers = 8, heap = "16g" },
-  { module = "MC_Claims", workers = 48, heap = "96g" },
-  { module = "MC_Moves", workers = 8, heap = "16g" },
-  { module = "MC_Merge", workers = 8, heap = "16g" },
-  { module = "MC_Sessions", workers = 4, heap = "8g" },
-  { module = "MC_Derive", workers = 32, heap = "64g" },
-  { module = "MC_Device", workers = 8, heap = "16g" },
-  { module = "MC_Outside", workers = 4, heap = "8g" },
-  { module = "MC_Reclaim", workers = 4, heap = "8g" },
+  "MC_Tasks",
+  "MC_Quota",
+  "MC_Restart",
+  "MC_Foreign",
+  "MC_Claims",
+  "MC_Moves",
+  "MC_Merge",
+  "MC_Sessions",
+  "MC_Derive",
+  "MC_Device",
+  "MC_Outside",
+  "MC_Reclaim",
 ]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 hazards = [
   { module = "MC_Tasks", hazards = "EarlyEnd", expected = "TaskEnd", only = "TaskEnd" },
   { module = "MC_Quota", hazards = "ShrinkingLimit", expected = "QuotaBound", only = "QuotaBound" },
@@ -83,8 +79,6 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Claims", names = ["NoClaimAnew", "NoTakeover"] },
   { module = "MC_Quota", names = ["NoFullQuota", "NoAllocated", "NoBatchAllocated"] },
@@ -99,9 +93,9 @@ witnesses = [
 
 [suite.parts.finality]
 configs = [
-  { module = "MC_Finality", workers = 16, heap = "96g", args = ["-lncheck", "final"] },
-  { module = "MC_Tasks", live = true, workers = 16, heap = "64g" },
-  { module = "MC_Restart", live = true, workers = 16, heap = "64g" },
+  { module = "MC_Finality", args = ["-lncheck", "final"] },
+  { module = "MC_Tasks", live = true },
+  { module = "MC_Restart", live = true },
 ]
 
 [suite.parts.verus]

@@ -27,10 +27,6 @@ use sha2::{Digest as _, Sha256};
 use crate::record::hex;
 use crate::spec::Launch;
 
-/// How many files are read at once: the checkpoint's shards are independent,
-/// and a parallel file system delivers more to several readers than to one.
-const READERS: usize = 8;
-
 /// The identity record of the checkpoint `launch` serves: `locator` (the value
 /// its command's configuration states, and under which key), `directory` (where
 /// it resolved), `commit` (the Hub snapshot's commit, for a Hub locator),
@@ -197,7 +193,11 @@ fn digests(directory: &Path) -> Result<BTreeMap<String, String>> {
         }
     }
     files.sort();
-    let chunk = files.len().div_ceil(READERS).max(1);
+    let readers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(files.len().max(1));
+    let chunk = files.len().div_ceil(readers).max(1);
     let digested: Vec<Result<Vec<(String, String)>>> = std::thread::scope(|scope| {
         let readers: Vec<_> = files
             .chunks(chunk)

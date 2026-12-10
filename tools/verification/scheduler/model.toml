@@ -1,12 +1,8 @@
 [tlc]
-workers = 32
-heap = "32g"
 live_properties = ["Progress"]
 
 [proof]
-threads = 8
 stretch = 2
-z3_memory_mb = 8000
 z3_seconds = 30
 smt_logic = "ALL"
 modules = [
@@ -31,16 +27,14 @@ default_parts = ["design", "hazards", "witnesses", "finality", "executor", "core
 [suite.parts.design]
 parallel = false
 configs = [
-  { module = "MC_Step", workers = 16, heap = "32g" },
-  { module = "MC_Stale", workers = 24, heap = "48g" },
-  { module = "MC_Short", workers = 8, heap = "16g" },
-  { module = "MC_Host", workers = 16, heap = "32g" },
-  { module = "MC_Starve", workers = 8, heap = "16g" },
+  "MC_Step",
+  "MC_Stale",
+  "MC_Short",
+  "MC_Host",
+  "MC_Starve",
 ]
 
 [suite.parts.hazards]
-workers = 4
-heap = "8g"
 hazards = [
   { module = "MC_Starve", hazards = "ViewUnheld", expected = "Batched" },
   { module = "MC_Starve", hazards = "NoWatchdog", expected = "Batched" },
@@ -53,8 +47,6 @@ hazards = [
 ]
 
 [suite.parts.witnesses]
-workers = 4
-heap = "8g"
 witnesses = [
   { module = "MC_Step", names = ["NoDone", "NoDuplicate", "NoRefused", "NoStalled", "NoTakeoverDone", "NoCustomBatch"] },
   { module = "MC_Stale", names = ["NoStaleFull", "NoShortPin", "NoListing"] },
@@ -65,85 +57,85 @@ witnesses = [
 
 [suite.parts.finality]
 configs = [
-  { module = "MC_Step", live = true, workers = 16, heap = "32g" },
-  { module = "MC_Stale", live = true, workers = 24, heap = "48g" },
-  { module = "MC_Short", live = true, workers = 8, heap = "16g" },
-  { module = "MC_Host", live = true, workers = 16, heap = "32g" },
-  { module = "MC_Starve", live = true, workers = 8, heap = "16g" },
+  { module = "MC_Step", live = true },
+  { module = "MC_Stale", live = true },
+  { module = "MC_Short", live = true },
+  { module = "MC_Host", live = true },
+  { module = "MC_Starve", live = true },
 ]
 hazards = [
-  { label = "MC_Starve FairSpec ViewUnheld", module = "MC_Starve", live = true, hazards = "ViewUnheld", only = "Reads", expected = "Progress", workers = 8, heap = "16g" },
-  { label = "MC_Starve FairSpec NoWatchdog", module = "MC_Starve", live = true, hazards = "NoWatchdog", only = "Reads", expected = "Progress", workers = 8, heap = "16g" },
+  { label = "MC_Starve FairSpec ViewUnheld", module = "MC_Starve", live = true, hazards = "ViewUnheld", only = "Reads", expected = "Progress" },
+  { label = "MC_Starve FairSpec NoWatchdog", module = "MC_Starve", live = true, hazards = "NoWatchdog", only = "Reads", expected = "Progress" },
 ]
 
 [suite.parts.executor]
-configs = [{ module = "MC_Executor", workers = 24, heap = "32g" }]
+configs = ["MC_Executor"]
 hazards = [
-  { module = "MC_Executor", hazards = "LargestWord", expected = "Completed", workers = 4, heap = "8g" },
-  { label = "MC_Executor LargestWord Isolated", module = "MC_Executor", hazards = "LargestWord", only = "Isolated", expected = "Isolated", workers = 4, heap = "8g" },
-  { module = "MC_Executor", hazards = "LaunchReport", expected = "Completed", workers = 4, heap = "8g" },
-  { label = "MC_Executor LaunchReport Isolated", module = "MC_Executor", hazards = "LaunchReport", only = "Isolated", expected = "Isolated", workers = 4, heap = "8g" },
-  { module = "MC_Executor", hazards = "EndedStamp", expected = "Stamped", workers = 4, heap = "8g" },
-  { label = "MC_Executor EndedStamp Isolated", module = "MC_Executor", hazards = "EndedStamp", only = "Isolated", expected = "Isolated", workers = 4, heap = "8g" },
+  { module = "MC_Executor", hazards = "LargestWord", expected = "Completed" },
+  { label = "MC_Executor LargestWord Isolated", module = "MC_Executor", hazards = "LargestWord", only = "Isolated", expected = "Isolated" },
+  { module = "MC_Executor", hazards = "LaunchReport", expected = "Completed" },
+  { label = "MC_Executor LaunchReport Isolated", module = "MC_Executor", hazards = "LaunchReport", only = "Isolated", expected = "Isolated" },
+  { module = "MC_Executor", hazards = "EndedStamp", expected = "Stamped" },
+  { label = "MC_Executor EndedStamp Isolated", module = "MC_Executor", hazards = "EndedStamp", only = "Isolated", expected = "Isolated" },
 ]
 
 [suite.parts.core]
 configs = [
-  { module = "MC_Core", workers = 16, heap = "32g" },
-  { module = "MC_Window", workers = 8, heap = "16g" },
+  "MC_Core",
+  "MC_Window",
 ]
 hazards = [
-  { module = "MC_Core", hazards = "NoDepth", expected = "Depth|FromCandidates", workers = 4, heap = "8g" },
-  { module = "MC_Window", hazards = "NoWindow", expected = "Window|FromCandidates", workers = 4, heap = "8g" },
-  { module = "MC_Core", hazards = "AnyFinish", expected = "InOrder", workers = 4, heap = "8g" },
-  { module = "MC_Core", hazards = "KeepPending", expected = "Stated", workers = 4, heap = "8g" },
-  { module = "MC_Core", hazards = "NoCheck", expected = "Isolation", workers = 4, heap = "8g" },
-  { module = "MC_Window", hazards = "NoWatchdog", expected = "Watchdog", workers = 4, heap = "8g" },
+  { module = "MC_Core", hazards = "NoDepth", expected = "Depth|FromCandidates" },
+  { module = "MC_Window", hazards = "NoWindow", expected = "Window|FromCandidates" },
+  { module = "MC_Core", hazards = "AnyFinish", expected = "InOrder" },
+  { module = "MC_Core", hazards = "KeepPending", expected = "Stated" },
+  { module = "MC_Core", hazards = "NoCheck", expected = "Isolation" },
+  { module = "MC_Window", hazards = "NoWatchdog", expected = "Watchdog" },
 ]
 witnesses = [
-  { module = "MC_Core", names = ["NoLaunch", "NoRefusedAnswer", "NoRefusal", "NoPipelined", "NoDrop"], workers = 4, heap = "8g" },
-  { module = "MC_Window", names = ["NoStalled", "NoFullGroup"], workers = 4, heap = "8g" },
+  { module = "MC_Core", names = ["NoLaunch", "NoRefusedAnswer", "NoRefusal", "NoPipelined", "NoDrop"] },
+  { module = "MC_Window", names = ["NoStalled", "NoFullGroup"] },
 ]
 
 [suite.parts.driver]
 configs = [
-  { module = "MC_Relief", workers = 8, heap = "16g" },
-  { module = "MC_DualRelief", workers = 4, heap = "8g" },
-  { module = "MC_Pacing", workers = 16, heap = "32g" },
-  { module = "MC_PacingSmall", workers = 4, heap = "8g" },
-  { module = "MC_DrainWave", workers = 8, heap = "16g" },
-  { module = "MC_Relief", live = true, workers = 8, heap = "16g" },
-  { module = "MC_DualRelief", live = true, workers = 4, heap = "8g" },
-  { module = "MC_Pacing", live = true, workers = 16, heap = "32g" },
-  { module = "MC_PacingSmall", live = true, workers = 4, heap = "8g" },
-  { module = "MC_DrainWave", live = true, workers = 8, heap = "16g" },
+  "MC_Relief",
+  "MC_DualRelief",
+  "MC_Pacing",
+  "MC_PacingSmall",
+  "MC_DrainWave",
+  { module = "MC_Relief", live = true },
+  { module = "MC_DualRelief", live = true },
+  { module = "MC_Pacing", live = true },
+  { module = "MC_PacingSmall", live = true },
+  { module = "MC_DrainWave", live = true },
 ]
 hazards = [
-  { module = "MC_Relief", hazards = "NoCredit", expected = "NoFalsePreempt", workers = 4, heap = "8g" },
-  { module = "MC_Relief", hazards = "NoDeduct", expected = "CreditConservative", workers = 4, heap = "8g" },
-  { module = "MC_Relief", hazards = "DoubleCountYield", expected = "CreditConservative", workers = 4, heap = "8g" },
-  { module = "MC_Relief", hazards = "OversizeEvict", expected = "EvictChunked", workers = 4, heap = "8g" },
-  { module = "MC_Relief", hazards = "KeepUnheld", expected = "NoDupEvict", workers = 4, heap = "8g" },
-  { module = "MC_DualRelief", hazards = "EvictRoCacheOnRwShortage", expected = "DualArenaReliefIsolation", workers = 4, heap = "8g" },
-  { module = "MC_DualRelief", hazards = "CreditRoEvictToRw", expected = "DualArenaReliefIsolation", workers = 4, heap = "8g" },
-  { module = "MC_DualRelief", hazards = "PreemptZeroPageVictim", expected = "NoZeroPagePreemption", workers = 4, heap = "8g" },
-  { module = "MC_DualRelief", hazards = "SpinOnZeroPlaced", expected = "NoZeroPlacedBusySpin", workers = 4, heap = "8g" },
-  { module = "MC_Pacing", hazards = "UnpacedStore", expected = "BudgetBounded", workers = 4, heap = "8g" },
-  { module = "MC_Pacing", hazards = "OversizeWave", expected = "CarrierAndWaveBounded", workers = 4, heap = "8g" },
-  { module = "MC_Pacing", hazards = "LeakOnSkip", expected = "InFlightExact", workers = 4, heap = "8g" },
-  { module = "MC_Pacing", hazards = "EvictBeforeStore", expected = "NoEvictWhileStoring", workers = 4, heap = "8g" },
-  { module = "MC_Pacing", hazards = "CarrierStorm", expected = "CarrierAndWaveBounded", workers = 4, heap = "8g" },
-  { module = "MC_DrainWave", hazards = "DoubleLend", expected = "LendAtMostOnce", workers = 4, heap = "8g" },
-  { module = "MC_DrainWave", hazards = "FallbackEarly", expected = "DeadlineFallbackSafe", workers = 4, heap = "8g" },
-  { module = "MC_DrainWave", hazards = "ExpandDuringDrain", expected = "NoExpandDuringDrain", workers = 4, heap = "8g" },
-  { label = "MC_DualRelief FairSpec StarveDecodeBehindGrowingShortage", module = "MC_DualRelief", live = true, hazards = "StarveDecodeBehindGrowingShortage", expected = "Progress", workers = 4, heap = "8g" },
-  { label = "MC_DrainWave FairSpec NoDeadlineFallback", module = "MC_DrainWave", live = true, hazards = "NoDeadlineFallback", expected = "Progress", workers = 8, heap = "8g" },
+  { module = "MC_Relief", hazards = "NoCredit", expected = "NoFalsePreempt" },
+  { module = "MC_Relief", hazards = "NoDeduct", expected = "CreditConservative" },
+  { module = "MC_Relief", hazards = "DoubleCountYield", expected = "CreditConservative" },
+  { module = "MC_Relief", hazards = "OversizeEvict", expected = "EvictChunked" },
+  { module = "MC_Relief", hazards = "KeepUnheld", expected = "NoDupEvict" },
+  { module = "MC_DualRelief", hazards = "EvictRoCacheOnRwShortage", expected = "DualArenaReliefIsolation" },
+  { module = "MC_DualRelief", hazards = "CreditRoEvictToRw", expected = "DualArenaReliefIsolation" },
+  { module = "MC_DualRelief", hazards = "PreemptZeroPageVictim", expected = "NoZeroPagePreemption" },
+  { module = "MC_DualRelief", hazards = "SpinOnZeroPlaced", expected = "NoZeroPlacedBusySpin" },
+  { module = "MC_Pacing", hazards = "UnpacedStore", expected = "BudgetBounded" },
+  { module = "MC_Pacing", hazards = "OversizeWave", expected = "CarrierAndWaveBounded" },
+  { module = "MC_Pacing", hazards = "LeakOnSkip", expected = "InFlightExact" },
+  { module = "MC_Pacing", hazards = "EvictBeforeStore", expected = "NoEvictWhileStoring" },
+  { module = "MC_Pacing", hazards = "CarrierStorm", expected = "CarrierAndWaveBounded" },
+  { module = "MC_DrainWave", hazards = "DoubleLend", expected = "LendAtMostOnce" },
+  { module = "MC_DrainWave", hazards = "FallbackEarly", expected = "DeadlineFallbackSafe" },
+  { module = "MC_DrainWave", hazards = "ExpandDuringDrain", expected = "NoExpandDuringDrain" },
+  { label = "MC_DualRelief FairSpec StarveDecodeBehindGrowingShortage", module = "MC_DualRelief", live = true, hazards = "StarveDecodeBehindGrowingShortage", expected = "Progress" },
+  { label = "MC_DrainWave FairSpec NoDeadlineFallback", module = "MC_DrainWave", live = true, hazards = "NoDeadlineFallback", expected = "Progress" },
 ]
 witnesses = [
-  { module = "MC_Relief", names = ["NoCreditHit", "NoMultiChunkEvict", "NoYieldPreempt", "NoAllDone"], workers = 4, heap = "8g" },
-  { module = "MC_DualRelief", names = ["NoDualPreempt", "NoParkAndWake", "NoWithheldDue", "NoDecodeDone"], workers = 4, heap = "8g" },
-  { module = "MC_Pacing", names = ["NoMultiWave", "NoBehindStore", "NoCoalescedCarrier", "NoReoffer", "NoAllStored"], workers = 4, heap = "8g" },
-  { module = "MC_DrainWave", names = ["NoFullWave", "NoPeerDecode", "NoFallback", "NoUncordon", "NoAllDrained"], workers = 4, heap = "8g" },
+  { module = "MC_Relief", names = ["NoCreditHit", "NoMultiChunkEvict", "NoYieldPreempt", "NoAllDone"] },
+  { module = "MC_DualRelief", names = ["NoDualPreempt", "NoParkAndWake", "NoWithheldDue", "NoDecodeDone"] },
+  { module = "MC_Pacing", names = ["NoMultiWave", "NoBehindStore", "NoCoalescedCarrier", "NoReoffer", "NoAllStored"] },
+  { module = "MC_DrainWave", names = ["NoFullWave", "NoPeerDecode", "NoFallback", "NoUncordon", "NoAllDrained"] },
 ]
 
 [suite.parts.verus]
