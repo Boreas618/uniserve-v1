@@ -271,6 +271,100 @@ mod widest_unit {
             }
         }
     }
+
+    /// Under an expert union whose serving prefill chunk (`512`) is narrower than the deployment's
+    /// `max_num_batched_tokens` (`16384`), `widest_peaks` must size the meta union member from the
+    /// widened `ModelRunner` (`exchange_capacity() == 16384`) rather than the serving runner
+    /// (`exchange_capacity() == 512`), so `widest.runner(..., member) -> join_union` accepts the
+    /// widest buckets instead of rejecting `512 < 16384`.
+    #[test]
+    fn widest_peaks_shapes_expert_union_member_for_widest_buckets_when_chunk_is_smaller() {
+        use std::sync::{Arc, OnceLock};
+
+        use ops::family::ExpertShape;
+        use platform::DeviceId;
+        use weights::DType;
+
+        use crate::parallel::HostGroup;
+        use crate::process::topology::ranks::ModelRunner;
+        use crate::process::topology::ranks::load::{Members, join_hook, widest_runner};
+
+        let mut launch = testkit::serving::launch();
+        launch.engine_config.model.max_model_len = 16_384;
+        launch.engine_config.max_num_batched_tokens = NonZeroUsize::new(16_384);
+        launch.engine_config.cuda_graph = CudaGraphConfig {
+            decode_batch_sizes: ladder(&[1, 2, 4]),
+            prefill_token_sizes: ladder(&[512]),
+        };
+        launch.engine_config.scheduler.chunked_prefill_size = NonZeroUsize::new(512);
+        launch.engine_config.scheduler.max_num_batched_tokens = 16_384;
+        launch.engine_config.parallel.data_parallel_size = NonZeroUsize::new(2).unwrap();
+        launch.engine_config.moe.expert_parallel = true;
+
+        let mut group0 = launch.engine_config.parallel.worker_groups[0].clone();
+        group0.id.0 = "dp-0".to_owned();
+        let mut group1 = group0.clone();
+        group1.id.0 = "dp-1".to_owned();
+        launch.engine_config.parallel.worker_groups = vec![group0, group1];
+        launch.devices = vec![0, 1];
+        launch.world_size = 2;
+
+        let model_runner = ModelRunner::of(&launch, None).unwrap();
+        let rank_runners = model_runner.ranks().unwrap();
+        assert_eq!(rank_runners.len(), 2);
+        let rank_runner = &rank_runners[0];
+
+        assert_eq!(rank_runner.exchange_capacity(), 512);
+        let widest = widest_runner(rank_runner)
+            .expect("chunk 512 < max_num_batched_tokens 16384 must construct a widest runner");
+        assert_eq!(widest.exchange_capacity(), 16_384);
+        assert!(
+            widest_runner(&widest).is_none(),
+            "a runner already holding its widest buckets needs no separate widest profile"
+        );
+        let (_, widest_tokens) = widest.buckets().bounds();
+        assert_eq!(widest_tokens, 16_384);
+
+        let experts = ExpertShape {
+            experts: 8,
+            hidden: 64,
+            intermediate: 128,
+            top: 2,
+        };
+        let groups = HostGroup::local(2).unwrap();
+        let group = Arc::new(groups.into_iter().next().unwrap());
+        let targets: Members = Arc::new(OnceLock::new());
+
+        // Building the union member on the serving runner produces capacity 512 < 16384, which
+        // `join_union` rejects when profiling `widest`.
+        let serving_member = rank_runner
+            .union_member_for(
+                (DeviceId(0), 148),
+                Some(experts),
+                DType::BF16,
+                Arc::clone(&group),
+                join_hook(Arc::clone(&group), Arc::clone(&targets), 0),
+            )
+            .unwrap()
+            .expect("expert-union rank constructs a union member");
+        assert_eq!(serving_member.capacity(), 512);
+        assert!(serving_member.capacity() < widest_tokens);
+
+        // Building the union member on `widest` (as `widest_peaks` now does) matches the widest
+        // buckets' 16384-token bound so `join_union` succeeds.
+        let widest_member = widest
+            .union_member_for(
+                (DeviceId(0), 148),
+                Some(experts),
+                DType::BF16,
+                Arc::clone(&group),
+                join_hook(group, targets, 0),
+            )
+            .unwrap()
+            .expect("widest expert-union runner constructs a union member");
+        assert_eq!(widest_member.capacity(), 16_384);
+        assert!(widest_member.capacity() >= widest_tokens);
+    }
 }
 
 mod drafter_identity_unit {

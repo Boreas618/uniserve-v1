@@ -1538,25 +1538,14 @@ fn load_rank(
         // serving. A shadow rank computes its own probe steps alone.
         let widest = match backing {
             Backing::Sanitizer { .. } => None,
-            Backing::Serving { .. } | Backing::Meta { .. } => {
-                let member = match &union {
-                    Some((group, targets, place, multiprocessors)) => model_runner.union_member(
-                        (device, *multiprocessors),
-                        meta.as_ref(),
-                        Arc::clone(group),
-                        join_hook(Arc::clone(group), Arc::clone(targets), *place),
-                    )?,
-                    None => None,
-                };
-                widest_peaks(
-                    &model_runner,
-                    (&meta, &layout),
-                    &unserved,
-                    (groups_guard.group.as_ref(), member),
-                    has_content,
-                )
-                .context("profiling the widest buckets the deployment's options allow")?
-            }
+            Backing::Serving { .. } | Backing::Meta { .. } => widest_peaks(
+                &model_runner,
+                (&meta, &layout),
+                &unserved,
+                (device, groups_guard.group.as_ref(), union.as_ref()),
+                has_content,
+            )
+            .context("profiling the widest buckets the deployment's options allow")?,
         };
         let peaks = match widest {
             Some((widest, widest_deferred)) => {
@@ -2580,12 +2569,27 @@ fn profile_media(
 /// model instance and the calls' meta tensors.
 const MEDIA_PROFILERS: usize = 8;
 
+/// Returns a runner widened to `model_runner.widest` when any widest bucket is absent from the
+/// serving buckets, or `None` when the serving buckets already cover every widest bucket.
+pub(super) fn widest_runner(model_runner: &ModelRunner) -> Option<ModelRunner> {
+    if model_runner
+        .widest
+        .iter()
+        .all(|bucket| model_runner.buckets.contains(bucket))
+    {
+        return None;
+    }
+    Some(model_runner.with_buckets(model_runner.widest.clone()))
+}
+
 /// The region and input bytes of a runner of the widest buckets the deployment's options allow
 /// (`ModelRunner::widest`): one instance of the rank's runner over those buckets, over `meta`,
 /// owners of its own over `layout` and graphs that hold no device, profiles every bucket it
-/// states once, as the rank's profile pass does ([`profile`]). `member` is the instance's place in
-/// the rank's expert union, `None` outside one. `None` when the serving buckets hold every widest
-/// one: their profile states the region then.
+/// states once, as the rank's profile pass does ([`profile`]). `union` is the rank's expert
+/// union membership, `None` outside one: the widest runner builds its own meta union member
+/// against `widest`'s buckets so its exchange capacity matches `ModelRunner::widest` even when the
+/// serving buckets cap chunked prefills below `max_num_batched_tokens`. `None` when the serving
+/// buckets hold every widest one: their profile states the region then.
 ///
 /// # Errors
 ///
@@ -2594,21 +2598,23 @@ fn widest_peaks(
     model_runner: &ModelRunner,
     (meta, layout): (&Arc<crate::package::PackageModel>, &Arc<CacheLayout>),
     unserved: &Arc<Generation>,
-    (group, member): (
-        Option<&Arc<ops::Group>>,
-        Option<crate::runner::step::plan::Member>,
-    ),
+    (device, group, union): (DeviceId, Option<&Arc<ops::Group>>, Option<&UnionMember>),
     content: bool,
 ) -> Result<Option<(Peaks, Vec<ops::collective::DeferredSymmetric>)>> {
-    if model_runner
-        .widest
-        .iter()
-        .all(|bucket| model_runner.buckets.contains(bucket))
-    {
+    let Some(widest) = widest_runner(model_runner) else {
         return Ok(None);
-    }
-
-    let widest = model_runner.with_buckets(model_runner.widest.clone());
+    };
+    // Construct the union member after switching to `widest` so its transport capacity matches the
+    // widest buckets' token ceiling rather than the serving runner's smaller prefill chunk.
+    let member = match union {
+        Some((group, targets, place, multiprocessors)) => widest.union_member(
+            (device, *multiprocessors),
+            meta.as_ref(),
+            Arc::clone(group),
+            join_hook(Arc::clone(group), Arc::clone(targets), *place),
+        )?,
+        None => None,
+    };
     let (config, cache) = meta_owners(&widest, meta.as_ref(), layout)?;
     let inputs = step::ModelRunner::input_bytes(&config, meta.as_ref())?;
     let mut runner = widest.runner(

@@ -368,7 +368,7 @@ impl ModelRunner {
     }
 
     /// The rows one rank's exchange carries at most: the largest batch its buckets hold.
-    fn exchange_capacity(&self) -> u64 {
+    pub(super) fn exchange_capacity(&self) -> u64 {
         self.buckets
             .iter()
             .map(|bucket| u64::from(bucket.tokens))
@@ -399,10 +399,29 @@ impl ModelRunner {
         group: Arc<HostGroup>,
         join: JoinHook,
     ) -> Result<Option<plan::Member>> {
+        self.union_member_for(
+            (device, multiprocessors),
+            model.experts(),
+            model.dtype(),
+            group,
+            join,
+        )
+    }
+
+    /// Constructs this rank's expert-union member from the model's routed expert shape and
+    /// activation dtype, sized to [`Self::exchange_capacity`].
+    pub(super) fn union_member_for(
+        &self,
+        (device, multiprocessors): (DeviceId, u32),
+        experts: Option<ops::family::ExpertShape>,
+        dtype: weights::DType,
+        group: Arc<HostGroup>,
+        join: JoinHook,
+    ) -> Result<Option<plan::Member>> {
         if self.union.is_none() {
             return Ok(None);
         }
-        let shape = self.transport_shape((device, multiprocessors), model)?;
+        let shape = self.transport_shape_for((device, multiprocessors), experts, dtype)?;
         let beside = self.engine_config().moe.beside_rows.get();
         Ok(Some(plan::Member::new(group, shape, join, beside)?))
     }
@@ -418,9 +437,17 @@ impl ModelRunner {
         (device, multiprocessors): (DeviceId, u32),
         model: &crate::package::PackageModel,
     ) -> Result<ops::moe::exchange::TransportShape> {
-        let experts = model
-            .experts()
-            .context("an expert union exchanges routed experts, and this model has none")?;
+        self.transport_shape_for((device, multiprocessors), model.experts(), model.dtype())
+    }
+
+    fn transport_shape_for(
+        &self,
+        (device, multiprocessors): (DeviceId, u32),
+        experts: Option<ops::family::ExpertShape>,
+        dtype: weights::DType,
+    ) -> Result<ops::moe::exchange::TransportShape> {
+        let experts =
+            experts.context("an expert union exchanges routed experts, and this model has none")?;
         let shape = ops::moe::exchange::TransportShape {
             ranks: self.member.expert_parallel + self.member.attention_ranks,
             rank: self.member.union_rank,
@@ -431,7 +458,7 @@ impl ModelRunner {
             max_tokens: u32::try_from(self.exchange_capacity())
                 .context("more rows per rank than the exchange addresses")?,
             top: experts.top,
-            dtype: model.dtype(),
+            dtype,
             device: device.0,
             multiprocessors,
             attention_ranks: self.member.attention_ranks,
