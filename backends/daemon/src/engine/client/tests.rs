@@ -298,6 +298,7 @@ fn undefined_state() -> wire::from_engine::Kind {
         state: 99,
         info: None,
         error: String::new(),
+        fault: None,
     })
 }
 
@@ -425,6 +426,7 @@ async fn an_engine_that_states_its_failure_has_ended_only_once_its_process_was_r
             state: wire::EngineState::Failed as i32,
             info: None,
             error: "a fatal worker error".to_owned(),
+            fault: None,
         };
         link.deliver(&wire::FromEngine {
             kind: Some(wire::from_engine::Kind::State(failed)),
@@ -565,6 +567,7 @@ async fn state_announcement_transfers_live_atomic_pages_over_unix_socket() {
                 stats_period_ms: 1000,
             }),
             error: String::new(),
+            fault: None,
         })),
     };
     link.send_with(&frame, &[fd]).unwrap();
@@ -676,6 +679,7 @@ async fn the_page_seeds_an_engine_states_again_replace_the_ones_it_started_with(
             ..wire::EngineInfo::default()
         }),
         error: String::new(),
+        fault: None,
     };
     link.deliver(&wire::FromEngine {
         kind: Some(wire::from_engine::Kind::State(switched)),
@@ -1530,4 +1534,102 @@ async fn shutdown_within_forces_termination_when_engine_ignores_shutdown() {
     drop(client);
     let _ = release_engine.send(());
     hung_engine.join().unwrap();
+}
+
+/// A `State::Failed` announcement carrying a structured `Fault` records the fault before
+/// publishing `EngineState::Failed`, so waiters observing the failure read the exact fault kind,
+/// reason, and device ordinal without racing.
+#[tokio::test]
+async fn state_announcement_records_structured_fault_before_publishing_failed_state() {
+    let supervision = Supervision::serve(|_| Ok(()));
+    let (client, mut link) = linked(supervised(7, &supervision));
+
+    let failed = wire::State {
+        state: wire::EngineState::Failed as i32,
+        info: None,
+        error: "CUDA_ERROR_ECC_UNCORRECTABLE on device 3".to_owned(),
+        fault: Some(wire::Fault {
+            kind: wire::FaultKind::Device as i32,
+            reason: "CUDA_ERROR_ECC_UNCORRECTABLE".to_owned(),
+            device: Some(3),
+        }),
+    };
+    link.deliver(&wire::FromEngine {
+        kind: Some(wire::from_engine::Kind::State(failed)),
+    })
+    .unwrap();
+
+    let mut states = client.states();
+    states
+        .wait_for(|state| matches!(state, EngineState::Failed(_)))
+        .await
+        .unwrap();
+
+    let fault = client
+        .fault()
+        .expect("structured fault must be recorded before Failed is published");
+    assert_eq!(fault.kind(), proto::process::FaultKind::Device);
+    assert_eq!(fault.reason, "CUDA_ERROR_ECC_UNCORRECTABLE");
+    assert_eq!(fault.device, Some(3));
+}
+
+/// A multi-host replica monitors every peer engine in addition to the scheduler node: a peer
+/// failure surfaces through `state_watches` and `observed_fault` even while the scheduler node
+/// remains `Serving`, and `terminate` stops and reaps both the scheduler node and the peer.
+#[tokio::test]
+async fn multi_host_peer_fault_surfaces_through_state_watches_and_terminate_reaps_peer() {
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let supervision = {
+        let stops = Arc::clone(&stops);
+        Supervision::serve(move |engine| {
+            lock(&stops).push(engine);
+            Ok(())
+        })
+    };
+    let (leader_raw, _leader_link) = linked(supervised(10, &supervision));
+    let (peer_raw, mut peer_link) = linked(supervised(11, &supervision));
+    let client = leader_raw
+        .on_host("host-a")
+        .with_peers(vec![peer_raw.on_host("host-b")]);
+
+    let mut watches = client.state_watches();
+    assert_eq!(watches.len(), 2);
+    assert_eq!(watches[0].0.as_deref(), Some("host-a"));
+    assert_eq!(watches[1].0.as_deref(), Some("host-b"));
+
+    // Only the peer host fails with a structured device fault while the scheduler node stays Serving.
+    peer_link
+        .deliver(&wire::FromEngine {
+            kind: Some(wire::from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Failed as i32,
+                info: None,
+                error: "peer device fault".to_owned(),
+                fault: Some(wire::Fault {
+                    kind: wire::FaultKind::Device as i32,
+                    reason: "peer device fault".to_owned(),
+                    device: Some(1),
+                }),
+            })),
+        })
+        .unwrap();
+
+    watches[1]
+        .1
+        .wait_for(|state| matches!(state, EngineState::Failed(_)))
+        .await
+        .unwrap();
+    assert_eq!(client.state(), EngineState::Serving);
+
+    let (fault_host, fault) = client
+        .observed_fault(Some("host-b"))
+        .expect("peer fault must be visible");
+    assert_eq!(fault_host.as_deref(), Some("host-b"));
+    assert_eq!(fault.kind(), proto::process::FaultKind::Device);
+    assert_eq!(fault.device, Some(1));
+
+    // `terminate` must stop and prove the end of BOTH the scheduler node and the peer.
+    assert_eq!(client.terminate().await, Ok(()));
+    let mut stopped = lock(&stops).clone();
+    stopped.sort_unstable();
+    assert_eq!(stopped, vec![10, 11]);
 }

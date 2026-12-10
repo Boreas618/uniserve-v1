@@ -351,6 +351,57 @@ async fn swap_programs(
     }
 }
 
+/// Returns whether every live surviving replica (those not in `recovered_ordinals`) already runs
+/// the exact resolved engine configuration planned in `target_launches` and no daemon-level
+/// control change requires updating surviving replicas.
+///
+/// Normalizes shorthand `parallel.tensor_parallel_size` before comparing so materializing a
+/// shorthand config into explicit `worker_groups` during failover does not needlessly restart
+/// healthy sibling replicas.
+fn surviving_replicas_match(
+    replicas: &[Arc<Replica>],
+    recovered_ordinals: &std::collections::BTreeSet<u64>,
+    target_launches: &[proto::config::EngineArgs],
+    current: &Config,
+    target: &Config,
+) -> bool {
+    if current.controls.paused != target.controls.paused
+        || current.controls.asleep != target.controls.asleep
+        || current.controls.flush != target.controls.flush
+        || current.service.migration != target.service.migration
+    {
+        return false;
+    }
+    replicas
+        .iter()
+        .zip(target_launches)
+        .all(|(replica, launch)| {
+            let ordinal = u64::try_from(replica.ordinal()).unwrap_or(u64::MAX);
+            if recovered_ordinals.contains(&ordinal) {
+                return true;
+            }
+            replica.served().is_some_and(|served| {
+                same_replica_engine_config(&served.engine_config, &launch.engine_config)
+            })
+        })
+}
+
+/// Compares two per-replica resolved [`proto::config::EngineConfig`] values ignoring shorthand
+/// placement fields (`parallel.tensor_parallel_size` and `device`, since `worker_groups` already
+/// carries every rank's resolved host, device, and queue depth).
+fn same_replica_engine_config(
+    served: &proto::config::EngineConfig,
+    target: &proto::config::EngineConfig,
+) -> bool {
+    let mut left = served.clone();
+    let mut right = target.clone();
+    left.parallel.tensor_parallel_size = std::num::NonZeroUsize::MIN;
+    right.parallel.tensor_parallel_size = std::num::NonZeroUsize::MIN;
+    left.device = proto::config::DeviceConfig::default();
+    right.device = proto::config::DeviceConfig::default();
+    left == right
+}
+
 /// Whether `changes` move a step value the schedulers read from their next step's snapshot.
 fn tunes(changes: &[proto::reload::Change]) -> bool {
     changes
@@ -846,6 +897,18 @@ impl Leader {
             )));
         }
         if !dead_epochs.is_empty() {
+            // Retain weights on both current and target hosts so epochs whose replicas moved off a
+            // host still release their private KV caches where they ran.
+            let mut retain_hosts = hosts.clone();
+            if let Ok(current_engine) = crate::config::engine_config(current)
+                && let Ok(current_hosts) = epoch_hosts(&current_engine)
+            {
+                for host in current_hosts {
+                    if !retain_hosts.contains(&host) {
+                        retain_hosts.push(host);
+                    }
+                }
+            }
             // The updater keeps the weights of the epochs no replica serves only once every
             // engine of theirs is proven ended, its own records of the deployment's launches
             // naming them (the process table drops an ended process's row); an epoch of no engine
@@ -856,7 +919,7 @@ impl Leader {
                 epochs,
             } = self.updates.closed_engines(&dead_epochs);
             if !epochs.is_empty() {
-                let retained = self.updates.retain(engines, ended, epochs, hosts.clone());
+                let retained = self.updates.retain(engines, ended, epochs, retain_hosts);
                 match tokio::time::timeout(RETAIN_BOUND, retained).await {
                     Ok(Ok(Ok(()))) => {}
                     Ok(Ok(Err(reason))) => {
@@ -887,6 +950,31 @@ impl Leader {
             placement::place(&control, &closed).await?
         };
 
+        let target_launches = launches.clone();
+        // Collect hosts that may hold retained weights (surviving replicas and prior hosts) so a
+        // replica relocating onto another host copies weights from peer Storage Servers.
+        let mut weight_source_hosts: Vec<String> = Vec::new();
+        for replica in replicas {
+            if let Some(served) = replica.served()
+                && let Ok(placed_hosts) = crate::engine::control::world_hosts(&served.engine_config)
+            {
+                for placed_host in placed_hosts {
+                    if !weight_source_hosts.contains(&placed_host.host) {
+                        weight_source_hosts.push(placed_host.host);
+                    }
+                }
+            }
+        }
+        if let Ok(current_engine) = crate::config::engine_config(current)
+            && let Ok(current_hosts) = epoch_hosts(&current_engine)
+        {
+            for host in current_hosts {
+                if !weight_source_hosts.contains(&host) {
+                    weight_source_hosts.push(host);
+                }
+            }
+        }
+
         // Each closed replica with the arguments its engine starts from at the recovery's epoch.
         let mut starts = BTreeMap::new();
         for (replica, mut args) in replicas.iter().zip(launches) {
@@ -904,6 +992,40 @@ impl Leader {
         if starts.is_empty() {
             return Ok(false);
         }
+
+        // Populate `weight_peers` when any recovering replica launches on a host different from
+        // existing weight-holding hosts, and scope `Recovery.hosts` to the hosts actually
+        // launching `target_epoch`.
+        let mut starts_hosts: Vec<String> = Vec::new();
+        let mut crosses_hosts = false;
+        for (_, args) in starts.values() {
+            for placed_host in
+                crate::engine::control::world_hosts(&args.engine_config).map_err(refused)?
+            {
+                if !starts_hosts.contains(&placed_host.host) {
+                    starts_hosts.push(placed_host.host.clone());
+                }
+                if weight_source_hosts
+                    .iter()
+                    .any(|source| source != &placed_host.host)
+                {
+                    crosses_hosts = true;
+                }
+            }
+        }
+        if crosses_hosts {
+            let query = Arc::clone(&control);
+            if let Ok(Ok(endpoints)) =
+                tokio::task::spawn_blocking(move || query.storage_endpoints()).await
+            {
+                for (_, args) in starts.values_mut() {
+                    args.weight_peers =
+                        weight_peers_for(&args.host, &weight_source_hosts, &endpoints);
+                }
+            }
+        }
+
+        let recovered_ordinals: std::collections::BTreeSet<u64> = starts.keys().copied().collect();
         let closed = starts.len();
         let mut next = deployment(target)?;
         placed.apply(&mut next.engine);
@@ -919,7 +1041,7 @@ impl Leader {
                 .iter()
                 .map(|(ordinal, (_, args))| (*ordinal, args.host.clone()))
                 .collect(),
-            hosts,
+            hosts: starts_hosts,
         };
         let serving = self.epochs.serving().map_or(0, |(epoch, _)| epoch.number());
         let group = crate::engine::control::ENGINE_GROUP.to_owned();
@@ -943,7 +1065,21 @@ impl Leader {
             recovered = closed,
             "recovered closed replica(s) via live update"
         );
-        if closed == replicas.len() {
+        let surviving_unchanged = closed == replicas.len()
+            || surviving_replicas_match(
+                replicas,
+                &recovered_ordinals,
+                &target_launches,
+                current,
+                target,
+            );
+        if surviving_unchanged {
+            for replica in replicas {
+                let ordinal = u64::try_from(replica.ordinal()).unwrap_or(u64::MAX);
+                if !recovered_ordinals.contains(&ordinal) {
+                    replica.set_config(target.clone());
+                }
+            }
             if observe_span(target) != observe_span(current) {
                 self.replicas.retain_observer_span(observe_span(target));
             }

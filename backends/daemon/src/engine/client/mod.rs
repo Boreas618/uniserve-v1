@@ -314,6 +314,9 @@ struct Shared {
     /// engine reported that it stopped or the daemon's supervision reaped its process, `Err` with
     /// why the end is not proven. `None` while the link is read.
     ended: watch::Sender<Option<Ended>>,
+    /// Structured fault reported alongside `wire::EngineState::Failed`, written before `state`
+    /// transitions so waiters observing `EngineState::Failed` always see it without racing.
+    fault: Mutex<Option<proto::process::Fault>>,
 }
 
 /// Where an engine command's response goes: each worker's result, or why the
@@ -599,6 +602,7 @@ impl EngineClient {
             info: Mutex::new(info),
             detached: std::sync::atomic::AtomicBool::new(false),
             ended: watch::channel(None).0,
+            fault: Mutex::new(None),
         });
         let writer_thread = std::thread::Builder::new()
             .name("engine-writer".into())
@@ -639,7 +643,7 @@ impl EngineClient {
 
     /// The client of an engine that runs on `host`.
     #[must_use]
-    pub(super) fn on_host(mut self, host: &str) -> Self {
+    pub(crate) fn on_host(mut self, host: &str) -> Self {
         self.host = Some(host.to_owned());
         self
     }
@@ -706,7 +710,7 @@ impl EngineClient {
     /// The scheduler node's client of a deployment whose other engines `peers` are: they end
     /// with it, and a promotion promotes them with it.
     #[must_use]
-    pub(super) fn with_peers(mut self, peers: Vec<EngineClient>) -> Self {
+    pub(crate) fn with_peers(mut self, peers: Vec<EngineClient>) -> Self {
         self.peers = peers;
         self
     }
@@ -715,6 +719,44 @@ impl EngineClient {
     /// the scheduler node's.
     pub fn peers(&self) -> &[EngineClient] {
         &self.peers
+    }
+
+    /// The host this engine runs on, if known.
+    pub fn host(&self) -> Option<&str> {
+        self.host.as_deref()
+    }
+
+    /// Structured fault announced by this engine when it entered `EngineState::Failed`, if any.
+    pub fn fault(&self) -> Option<proto::process::Fault> {
+        lock(&self.shared.fault).clone()
+    }
+
+    /// Structured fault observed on `host` (if named and present), or the first structured fault
+    /// observed on either this engine or any multi-host peer, paired with that engine's host.
+    pub(crate) fn observed_fault(
+        &self,
+        preferred_host: Option<&str>,
+    ) -> Option<(Option<String>, proto::process::Fault)> {
+        if let Some(target) = preferred_host
+            && let Some(found) = std::iter::once(self)
+                .chain(&self.peers)
+                .find(|client| client.host.as_deref() == Some(target))
+                .and_then(|client| client.fault().map(|fault| (client.host.clone(), fault)))
+        {
+            return Some(found);
+        }
+        std::iter::once(self)
+            .chain(&self.peers)
+            .find_map(|client| client.fault().map(|fault| (client.host.clone(), fault)))
+    }
+
+    /// State watch receivers for this engine and every multi-host peer engine, each paired with
+    /// its host identity when known.
+    pub(crate) fn state_watches(&self) -> Vec<(Option<String>, watch::Receiver<EngineState>)> {
+        std::iter::once(self)
+            .chain(&self.peers)
+            .map(|client| (client.host.clone(), client.states()))
+            .collect()
     }
 
     /// Every engine process as the updater commands it, the scheduler node's
@@ -799,18 +841,37 @@ impl EngineClient {
     ///
     /// Fails, with why, when the engine's end is not proven: its process was not stopped, or this
     /// client let go of the link ([`Self::detach`]) and another connection supervises the engine.
+    /// Ends this engine and every multi-host peer engine of its world, returning once every
+    /// process's end is proven (its own `Stopped` report or supervision reap).
     pub async fn terminate(&self) -> Ended {
-        let mut ends = self.ends();
-        if ends.borrow_and_update().is_none() {
-            self.shared.shutdown_link();
+        let clients: Vec<&Self> = std::iter::once(self).chain(&self.peers).collect();
+        for client in &clients {
+            if client.shared.ended.borrow().is_none() {
+                client.shared.shutdown_link();
+            }
         }
-        loop {
-            if let Some(ended) = ends.borrow_and_update().clone() {
-                return ended;
+        let mut first_error: Option<String> = None;
+        for client in clients {
+            let mut ends = client.ends();
+            let outcome = loop {
+                if let Some(ended) = ends.borrow_and_update().clone() {
+                    break ended;
+                }
+                if ends.changed().await.is_err() {
+                    break Err(
+                        "the engine's client closed before its end was established".to_owned()
+                    );
+                }
+            };
+            if let Err(error) = outcome
+                && first_error.is_none()
+            {
+                first_error = Some(error);
             }
-            if ends.changed().await.is_err() {
-                return Err("the engine's client closed before its end was established".to_owned());
-            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -1829,6 +1890,9 @@ fn apply_announced_state(shared: &Shared, state: wire::State) -> Result<(), Stri
         Ok(wire::EngineState::Draining) => EngineState::Draining,
         Ok(wire::EngineState::Stopped) => EngineState::Stopped,
         Ok(wire::EngineState::Failed) => {
+            if let Some(fault) = state.fault {
+                *lock(&shared.fault) = Some(fault);
+            }
             tracing::error!(error = %state.error, "the engine failed");
             EngineState::Failed(state.error)
         }

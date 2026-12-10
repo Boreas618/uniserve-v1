@@ -46,6 +46,7 @@ impl EpochLoop {
             state: self.lifecycle.state() as i32,
             info,
             error: String::new(),
+            fault: None,
         };
         tracing::info!(state = ?self.lifecycle.state(), "stating what this engine is");
         let kind = from_engine::Kind::State(state);
@@ -337,10 +338,15 @@ impl EpochLoop {
         // A front reads its frames in order: told first that this engine failed, a daemon holds
         // the requests that then leave it until another engine serves. Told after, it would
         // submit them again to this engine, which still reads as serving, and lose them with it.
+        let fault = match &report.kind {
+            Some(proto::process::report::Kind::Fault(fault)) => Some(fault.clone()),
+            _ => None,
+        };
         self.broadcast(&from_engine::Kind::State(wire::State {
             state: wire::EngineState::Failed as i32,
             info: None,
             error: reason.clone(),
+            fault,
         }));
         self.lose();
         self.report(report);
@@ -733,6 +739,7 @@ impl EpochLoop {
             state: self.lifecycle.state() as i32,
             info: self.links.announced.clone(),
             error: String::new(),
+            fault: None,
         };
         let kind = from_engine::Kind::State(state);
         let pages = if self.links.announced.is_some() {

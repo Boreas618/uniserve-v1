@@ -460,13 +460,13 @@ fn an_epoch_that_stops_serving_retires_its_standby_and_its_domain_goes_on_short(
 }
 
 #[test]
-fn a_device_that_needs_a_reset_takes_its_standby_and_migrates_the_node() {
+fn a_device_that_needs_a_reset_stops_its_domain_without_relaunching_and_migrates() {
     let mut standbys = standbys();
     start(&mut standbys);
     parked(&mut standbys);
-    allocated(&mut standbys, &["b"], SERVING + 2);
-    // `c`'s GPU needs a reset: its standby is dead, the node cannot run
-    // again, and the rest of its domain is started without it.
+    // `c`'s GPU requires hardware recovery: its standby and every other member of its failure
+    // domain are stopped without relaunching on the old layout, and `Migrate` hands placement off
+    // to a failover configuration revision.
     let actions = standbys.unusable("c");
     assert_eq!(
         actions,
@@ -474,7 +474,6 @@ fn a_device_that_needs_a_reset_takes_its_standby_and_migrates_the_node() {
             terminate("c", SERVING + 1),
             terminate("b", SERVING + 1),
             stop("b", SERVING),
-            relaunch("b", SERVING + 2),
             migrate("c"),
         ]
     );

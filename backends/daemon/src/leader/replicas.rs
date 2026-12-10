@@ -314,6 +314,10 @@ pub(crate) struct Replicas {
     wal: Arc<Wal>,
     /// Pure host-RAM real-batch replay buffer shared across all replicas of this leader.
     replay_buffer: Arc<ReplayBuffer>,
+    /// Automatic GPU failover notification sender shared with every current and future replica.
+    failover: std::sync::Mutex<
+        Option<tokio::sync::mpsc::UnboundedSender<super::failover::FailoverRequest>>,
+    >,
 }
 
 /// The two sides of an epoch update whose targets take a part of the new requests
@@ -403,6 +407,7 @@ impl Replicas {
                 split: std::sync::Mutex::new(None),
                 wal,
                 replay_buffer,
+                failover: std::sync::Mutex::new(None),
             }
         });
         for replica in replicas.list() {
@@ -421,6 +426,19 @@ impl Replicas {
     /// All replicas currently in the deployment.
     pub(crate) fn list(&self) -> Vec<Arc<Replica>> {
         self.serving.borrow().clone()
+    }
+
+    /// Enables GPU failover notifications across every existing and future replica in this
+    /// registry, returning the receiver consumed by [`crate::node::serve::Node`].
+    pub(crate) fn enable_failover(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<super::failover::FailoverRequest> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *service::lock(&self.failover) = Some(tx.clone());
+        for replica in self.list() {
+            replica.set_failover(tx.clone());
+        }
+        rx
     }
 
     /// Retains at least `span` of scheduler reports on every serving replica's observer.
@@ -450,7 +468,7 @@ impl Replicas {
         recorder: Recorder,
         ordinal: usize,
     ) -> Arc<Replica> {
-        Replica::new_optional(
+        let replica = Replica::new_optional(
             options,
             client,
             observer,
@@ -462,7 +480,11 @@ impl Replicas {
             Arc::downgrade(self) as std::sync::Weak<dyn Router>,
             Arc::clone(&self.wal),
             Arc::clone(&self.replay_buffer),
-        )
+        );
+        if let Some(tx) = service::lock(&self.failover).clone() {
+            replica.set_failover(tx);
+        }
+        replica
     }
 
     pub(super) fn create_replica(

@@ -61,6 +61,7 @@ pub fn connect(
             state: wire::EngineState::Starting as i32,
             info: None,
             error: String::new(),
+            fault: None,
         }),
         None,
     )

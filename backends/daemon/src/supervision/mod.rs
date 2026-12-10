@@ -1282,7 +1282,8 @@ fn local(
             options.storage.clone(),
         ),
         address,
-    ))
+    )
+    .with_gpus_path(options.gpus.clone()))
 }
 
 /// The members that joined before the leader serves, at the join listener the caller bound

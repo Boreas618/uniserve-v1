@@ -126,7 +126,9 @@ use crate::common;
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/hlse.request.rs"));
-    pub use crate::common::{GraphOptions, PositionLogprobs, TokenLogprob, VersionRefusal};
+    pub use crate::common::{
+        Fault, FaultKind, GraphOptions, PositionLogprobs, TokenLogprob, VersionRefusal,
+    };
 }
 
 /// A worker group's prefix cache index, as the process interface carries it too

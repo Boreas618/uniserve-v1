@@ -988,6 +988,7 @@ fn target_engine(
             state: state as i32,
             info: Some(wire_info()),
             error: String::new(),
+            fault: None,
         })
     };
     send(&mut link, state(wire::EngineState::Parked));
@@ -3756,4 +3757,105 @@ async fn program_swap_set_transfer_rpc_failure_reverts_wal_and_aborts_failed_sou
     );
 
     leader.shutdown().await.unwrap();
+}
+
+/// Materializing a shorthand `tensor_parallel_size = 2, data_parallel_size = 2` layout into
+/// explicit `worker_groups` during failover keeps untouched sibling replicas equivalent under
+/// `same_replica_engine_config`, while an actual layout or option change is detected as distinct.
+#[test]
+fn same_replica_engine_config_matches_untouched_sibling_across_shorthand_failover() {
+    use crate::config::{parse, validate};
+    use crate::leader::failover::{ClusterGpus, HostGpu, UnusableGpu, select_failover_config};
+    use crate::leader::prepare::replica_configs;
+    use storage_server::transfer::GpuRecoveryAction;
+
+    let (current, stated) = parse(
+        r#"
+model = "test-model"
+hosts = ["host-a"]
+tensor_parallel_size = 2
+data_parallel_size = 2
+[device_config]
+devices = [0, 1, 2, 3]
+"#,
+    )
+    .unwrap();
+    validate(&current, &stated).unwrap();
+
+    let cluster = ClusterGpus {
+        hosts: BTreeMap::from([(
+            "host-a".to_owned(),
+            vec![
+                HostGpu {
+                    ordinal: 0,
+                    physical: 0,
+                    uuid: None,
+                    holder: Some("deployment test-model".to_owned()),
+                    recovery_action: GpuRecoveryAction::GpuReset,
+                    health_error: None,
+                },
+                HostGpu {
+                    ordinal: 1,
+                    physical: 1,
+                    uuid: None,
+                    holder: Some("deployment test-model".to_owned()),
+                    recovery_action: GpuRecoveryAction::None,
+                    health_error: None,
+                },
+                HostGpu {
+                    ordinal: 2,
+                    physical: 2,
+                    uuid: None,
+                    holder: Some("deployment test-model".to_owned()),
+                    recovery_action: GpuRecoveryAction::None,
+                    health_error: None,
+                },
+                HostGpu {
+                    ordinal: 3,
+                    physical: 3,
+                    uuid: None,
+                    holder: Some("deployment test-model".to_owned()),
+                    recovery_action: GpuRecoveryAction::None,
+                    health_error: None,
+                },
+                HostGpu {
+                    ordinal: 4,
+                    physical: 4,
+                    uuid: None,
+                    holder: None,
+                    recovery_action: GpuRecoveryAction::None,
+                    health_error: None,
+                },
+            ],
+        )]),
+    };
+
+    let next = select_failover_config(
+        &current,
+        &[UnusableGpu {
+            host: "host-a".to_owned(),
+            ordinal: 0,
+            physical: 0,
+            action: GpuRecoveryAction::GpuReset,
+            detail: None,
+        }],
+        &cluster,
+    )
+    .unwrap();
+
+    let before_replicas =
+        replica_configs(&crate::config::engine_config(&current).unwrap()).unwrap();
+    let after_replicas = replica_configs(&crate::config::engine_config(&next).unwrap()).unwrap();
+
+    // Replica 0 moved from GPU 0 to GPU 4 -> must NOT match.
+    assert!(!super::same_replica_engine_config(
+        &before_replicas[0],
+        &after_replicas[0]
+    ));
+    // Replica 1 stayed on GPUs 2 and 3 -> MUST match even though shorthand `tensor_parallel_size`
+    // was cleared when `worker_groups` was materialized.
+    assert!(super::same_replica_engine_config(
+        &before_replicas[1],
+        &after_replicas[1]
+    ));
 }
