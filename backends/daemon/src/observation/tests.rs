@@ -790,3 +790,61 @@ fn scalar_series_preserves_newest_gauge_and_atomic_counter_expire() {
         .and_then(|r| r["value"].as_f64());
     assert_eq!(val, Some(4.0));
 }
+
+#[test]
+fn atomic_scalar_seqlock_stays_consistent_under_concurrent_writes_expires_and_reads() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (store, clock) = store(Retention::default());
+    at(&clock, 100.0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let lbl = labels(&[("k", "stress")]);
+
+    std::thread::scope(|scope| {
+        for worker in 0..2 {
+            let store = store.clone();
+            let lbl = lbl.clone();
+            let stop = Arc::clone(&stop);
+            scope.spawn(move || {
+                for step in 0..500 {
+                    let val = (worker * 1000 + step + 1) as f64;
+                    store.add("seqlock_counter_total", &lbl, 1, 1.0).unwrap();
+                    store.set("seqlock_gauge", &lbl, 1, val).unwrap();
+                    if step % 100 == 50 {
+                        store.expire("seqlock_gauge", |_| true);
+                    }
+                }
+                stop.store(true, Ordering::Release);
+            });
+        }
+        let reader_store = store.clone();
+        let reader_stop = Arc::clone(&stop);
+        let reader = scope.spawn(move || {
+            let mut last_counter = 0.0_f64;
+            while !reader_stop.load(Ordering::Acquire) {
+                let rows: Vec<serde_json::Value> =
+                    serde_json::from_slice(&reader_store.prometheus_snapshot_json()).unwrap();
+                for row in &rows {
+                    let val = row["value"].as_f64().expect("finite numeric metric value");
+                    assert!(val.is_finite());
+                    if row["name"] == "seqlock_counter_total" {
+                        assert!(
+                            val >= last_counter,
+                            "monotonic counter regressed: {val} < {last_counter}"
+                        );
+                        last_counter = val;
+                    }
+                }
+            }
+        });
+        reader.join().unwrap();
+    });
+
+    let final_rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&store.prometheus_snapshot_json()).unwrap();
+    let final_counter = final_rows
+        .iter()
+        .find(|r| r["name"] == "seqlock_counter_total")
+        .and_then(|r| r["value"].as_f64());
+    assert_eq!(final_counter, Some(1000.0));
+}

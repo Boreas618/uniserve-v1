@@ -20,7 +20,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use daemon::connections::command::query_admin;
+use daemon::connections::command::query_admin_async;
 use serde_json::Value;
 
 use crate::cli::LiveGateArgs;
@@ -87,9 +87,20 @@ pub(crate) fn run(args: &LiveGateArgs) -> ExitCode {
     } else {
         Duration::ZERO
     };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            let _ = writeln!(stderr, "live_gate: starting runtime: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let cancel = runtime.block_on(async { crate::shutdown_signal() });
     run_with(
         args,
-        |statement| query_admin(&args.admin, statement, wait),
+        |statement| runtime.block_on(query_admin_async(&args.admin, statement, wait, &cancel)),
         &mut stdout,
         &mut stderr,
     )

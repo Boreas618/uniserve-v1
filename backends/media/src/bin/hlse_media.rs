@@ -32,9 +32,15 @@ struct Args {
     /// Per-call CPU time limit in seconds forwarded from supervisor [`ChildLimits`].
     #[arg(long, value_name = "SECONDS")]
     cpu_limit_secs: Option<u64>,
+    /// Per-call wall-clock deadline in milliseconds forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "MILLISECONDS")]
+    call_deadline_ms: Option<u64>,
     /// Maximum single output buffer size in bytes forwarded from supervisor [`ChildLimits`].
     #[arg(long, value_name = "BYTES")]
     output_bytes: Option<usize>,
+    /// FFmpeg encoder/decoder thread concurrency forwarded from supervisor [`ChildLimits`].
+    #[arg(long, value_name = "THREADS")]
+    decoder_threads: Option<usize>,
 }
 
 fn main() -> ExitCode {
@@ -87,6 +93,12 @@ fn run() -> Result<(), String> {
     let mut limits = ChildLimits::for_host();
     if let Some(output_bytes) = args.output_bytes {
         limits.output_bytes = output_bytes;
+    }
+    if let Some(call_deadline_ms) = args.call_deadline_ms {
+        limits.call_deadline = Duration::from_millis(call_deadline_ms);
+    }
+    if let Some(decoder_threads) = args.decoder_threads {
+        limits.decoder_threads = decoder_threads;
     }
     let cpu_limit = args
         .cpu_limit_secs

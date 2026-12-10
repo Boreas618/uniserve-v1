@@ -1290,3 +1290,85 @@ fn stop_on_multi_epoch_shared_process_with_dead_control_terminates_immediately()
     );
     assert!(reaped(pid));
 }
+
+/// Regression test: when `dispatch_spawn_epoch` fails to write to a broken `--host-control`
+/// socket on a shared process that already carries another in-flight `EpochState::Spawning`, that
+/// concurrent spawn must not wedge forever — it must transition to `Stopping`, receive an
+/// immediate `lost: true` reply, and drive the uncontrollable OS process into `Draining`.
+#[test]
+fn dispatch_spawn_epoch_send_failure_settles_concurrent_in_flight_spawn() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let build = supervisor.build.clone();
+    let (pid, host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    // Dispatch epoch 2 onto the shared process (leaves epoch 2 in `EpochState::Spawning` with
+    // `host_request = Some(_)`), then drop the peer end so the next send fails immediately.
+    let first = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 201, &build_spawn(2, &build))
+        .unwrap();
+    assert_eq!(first, SpawnOutcome::Pending);
+    drop(host_peer);
+
+    // Dispatching epoch 3 triggers send failure on `control`: epoch 2 must immediately fail with
+    // `lost: true` and drive the old OS process into `Draining`, while epoch 3 launches fresh.
+    let second = supervisor
+        .spawn_or_defer(Owner::Head, Asker::Updater, 202, &build_spawn(3, &build))
+        .unwrap();
+    let SpawnOutcome::Spawned(fresh_pid) = second else {
+        panic!("expected fresh OS process after control send failure, got {second:?}");
+    };
+    assert_ne!(fresh_pid, pid);
+
+    let replies = supervisor.spawned();
+    assert!(
+        replies
+            .iter()
+            .any(|(_, reply)| reply.id == 201 && reply.lost && !reply.error.is_empty()),
+        "concurrent in-flight spawn 201 must receive lost reply immediately: {replies:?}"
+    );
+    let old_proc = supervisor
+        .processes
+        .values()
+        .find(|p| p.child.id() == pid)
+        .expect("old process stays supervised until OS reap");
+    assert!(old_proc.control.is_none());
+    assert!(old_proc.draining.is_some());
+
+    // Stop the fresh process too and wait for both to reap cleanly.
+    supervisor.terminate_all();
+    let _ = exits_within(&mut supervisor, TERMINATE_GRACE + Duration::from_secs(5));
+    assert!(reaped(pid));
+    assert!(reaped(fresh_pid));
+}
+
+/// Regression test: an exited draining process never makes `next_look()` return `Some(ZERO)` in a
+/// tight `/proc` spin when `session_wait` is empty or waiting on deferred reap.
+#[test]
+fn exited_draining_process_next_look_never_spins_at_zero() {
+    let _ = shell();
+    let dir = tempfile::tempdir().unwrap();
+    let mut supervisor = supervisor(dir.path());
+    let (pid, _host_peer) = supervise_shared_process(&mut supervisor, true, 1, BTreeSet::new());
+
+    let process = supervisor.processes.values_mut().next().unwrap();
+    let mut draining = Draining::killed(true, false);
+    draining.session_retry_at = None;
+    process.draining = Some(draining);
+    // Purely event-driven (`session_retry_at == None`): `next_look()` returns `None`, not `ZERO`.
+    assert_eq!(supervisor.next_look(), None);
+
+    // Deferred retry (`session_retry_at` in the future): `next_look()` returns a positive wait.
+    let process = supervisor.processes.values_mut().next().unwrap();
+    process.draining.as_mut().unwrap().session_retry_at = Some(Instant::now() + TERMINATE_GRACE);
+    let look = supervisor.next_look().expect("scheduled retry deadline");
+    assert!(look > Duration::ZERO && look <= TERMINATE_GRACE, "{look:?}");
+
+    // Kill the synthetic child process and clear the synthetic retry delay so it reaps at once.
+    let _ = ::service::signal_process(pid, libc::SIGKILL);
+    let process = supervisor.processes.values_mut().next().unwrap();
+    process.draining.as_mut().unwrap().session_retry_at = None;
+    let _ = exits_within(&mut supervisor, Duration::from_secs(5));
+    assert!(reaped(pid));
+}

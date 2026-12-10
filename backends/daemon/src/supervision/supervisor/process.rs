@@ -36,6 +36,9 @@ pub(super) struct Draining {
     /// Kernel `pidfd`s for lingering session members watched via `poll(2)` after the leader OS
     /// process itself exited, eliminating `/proc` timer polling before `reap`.
     pub(super) session_wait: Vec<OwnedFd>,
+    /// Earliest time to re-scan `/proc` if a previous reap or `pidfd_open` failed or left
+    /// unwatched session members (never `Duration::ZERO`, preventing tight-loop `/proc` spins).
+    pub(super) session_retry_at: Option<Instant>,
 }
 
 impl Draining {
@@ -46,6 +49,7 @@ impl Draining {
             exited: false,
             sticky_fault,
             session_wait: Vec::new(),
+            session_retry_at: None,
         }
     }
 
@@ -56,7 +60,26 @@ impl Draining {
             exited,
             sticky_fault,
             session_wait: Vec::new(),
+            session_retry_at: None,
         }
+    }
+
+    /// Non-blocking check whether any watched session-member `pidfd` has become readable (meaning
+    /// that lingering member exited), avoiding `/proc` scans and `pidfd` churn on unrelated
+    /// supervisor loop wakeups.
+    pub(super) fn session_wait_ready(&self) -> bool {
+        if self.session_wait.is_empty() {
+            return false;
+        }
+        let mut fds: Vec<libc::pollfd> = self
+            .session_wait
+            .iter()
+            .map(|fd| ::service::readable_fd(fd.as_raw_fd()))
+            .collect();
+        ::service::wait_ready(&mut fds, Some(std::time::Duration::ZERO)).is_ok()
+            && fds.iter().any(|pfd| {
+                (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+            })
     }
 }
 

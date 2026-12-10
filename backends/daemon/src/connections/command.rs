@@ -14,7 +14,6 @@
 //! its environment names of the sysroot from the process the socket's peer credentials name
 //! ([`stated_sysroot`]), which every command states whatever its version.
 
-use std::io::{BufRead as _, BufReader as StdBufReader, Read as _, Write as _};
 use std::os::fd::{AsFd as _, IntoRawFd as _, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -149,8 +148,11 @@ impl StartLock {
 const MAX_ADMIN_QUERY_BYTES: usize = 64 << 20;
 
 /// Issues a read-only SQL statement against `/admin/query` on the leader's Unix `admin.sock`,
-/// bounding every I/O operation by `wait` and retrying HTTP `503` responses according to the
+/// bounding every I/O operation (using [`crate::config::AdminConfig`]'s `node_lease` per attempt,
+/// capped by any remaining `wait` budget) and retrying HTTP `503` responses according to the
 /// server's RFC 9110 `Retry-After` header until `wait` elapses.
+///
+/// When `wait` is zero, performs a single bounded request without retrying HTTP `503`.
 ///
 /// # Errors
 ///
@@ -161,12 +163,50 @@ pub fn query_admin(
     statement: &str,
     wait: Duration,
 ) -> Result<Vec<serde_json::Value>, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("starting admin query runtime: {error}"))?;
+    let cancel = CancellationToken::new();
+    runtime.block_on(query_admin_async(admin, statement, wait, &cancel))
+}
+
+/// Async cancellable variant of [`query_admin`]: uses native async Unix-socket I/O and
+/// `tokio::time::sleep` selected against `cancel` for RFC 9110 `Retry-After` waits.
+///
+/// # Errors
+///
+/// As [`query_admin`], plus early cancellation if `cancel` is triggered.
+pub async fn query_admin_async(
+    admin: &Path,
+    statement: &str,
+    wait: Duration,
+    cancel: &CancellationToken,
+) -> Result<Vec<serde_json::Value>, String> {
+    query_admin_with_attempt_timeout(
+        admin,
+        statement,
+        wait,
+        crate::config::AdminConfig::default().node_lease,
+        cancel,
+    )
+    .await
+}
+
+async fn query_admin_with_attempt_timeout(
+    admin: &Path,
+    statement: &str,
+    wait: Duration,
+    attempt_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<Vec<serde_json::Value>, String> {
     let deadline = (!wait.is_zero()).then(|| Instant::now() + wait);
     let target = format!("/admin/query?q={}", percent_encode(statement));
-    let wait_lock = std::sync::Mutex::new(());
-    let wait_cv = std::sync::Condvar::new();
 
     loop {
+        if cancel.is_cancelled() {
+            return Err("/admin/query cancelled".to_owned());
+        }
         let io_timeout = match deadline {
             Some(limit) => {
                 let remaining = limit.saturating_duration_since(Instant::now());
@@ -176,11 +216,12 @@ pub fn query_admin(
                         wait.as_secs_f64()
                     ));
                 }
-                Some(remaining)
+                remaining.min(attempt_timeout)
             }
-            None => None,
+            // `--wait 0` disables retries (single attempt), never socket I/O timeouts.
+            None => attempt_timeout,
         };
-        let response = unix_http_get(admin, &target, io_timeout)?;
+        let response = unix_http_get_async(admin, &target, io_timeout, cancel).await?;
         if response.status == 200 {
             let value: serde_json::Value = serde_json::from_slice(&response.body)
                 .map_err(|error| format!("decoding /admin/query JSON: {error}"))?;
@@ -196,18 +237,22 @@ pub fn query_admin(
                 .retry_after
                 .as_deref()
                 .and_then(|value| value.trim().parse::<f64>().ok())
-                .filter(|secs| secs.is_finite() && *secs > 0.0)
+                .filter(|secs| secs.is_finite() && *secs >= 0.0)
         {
-            let wake_at = (Instant::now() + Duration::from_secs_f64(retry_secs)).min(limit);
-            let mut guard = service::lock(&wait_lock);
-            while Instant::now() < wake_at {
-                let remaining = wake_at.saturating_duration_since(Instant::now());
-                let (next_guard, result) = wait_cv
-                    .wait_timeout(guard, remaining)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard = next_guard;
-                if result.timed_out() {
-                    break;
+            let remaining = limit.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "/admin/query timed out after {:.3} s",
+                    wait.as_secs_f64()
+                ));
+            }
+            let delay = Duration::from_secs_f64(retry_secs).min(remaining);
+            if !delay.is_zero() {
+                tokio::select! {
+                    () = cancel.cancelled() => {
+                        return Err("/admin/query cancelled".to_owned());
+                    }
+                    () = tokio::time::sleep(delay) => {}
                 }
             }
             if Instant::now() < limit {
@@ -226,97 +271,121 @@ struct AdminHttpResponse {
     body: Vec<u8>,
 }
 
-fn unix_http_get(
+async fn unix_http_get_async(
     admin: &Path,
     target: &str,
-    io_timeout: Option<Duration>,
+    io_timeout: Duration,
+    cancel: &CancellationToken,
 ) -> Result<AdminHttpResponse, String> {
-    let mut stream = std::os::unix::net::UnixStream::connect(admin)
-        .map_err(|error| format!("{}: {error}", admin.display()))?;
-    let _ = stream.set_read_timeout(io_timeout);
-    let _ = stream.set_write_timeout(io_timeout);
-
-    let request = format!("GET {target} HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|error| format!("{}: {error}", admin.display()))?;
-
-    let mut reader = StdBufReader::new(stream);
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|error| format!("{}: {error}", admin.display()))?;
-    let status = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| format!("malformed HTTP status line: {:?}", status_line.trim()))?;
-
-    let mut content_length: Option<usize> = None;
-    let mut chunked = false;
-    let mut retry_after = None;
-    loop {
-        let mut header = String::new();
-        let read = reader
-            .read_line(&mut header)
+    let io_future = async {
+        let mut stream = UnixStream::connect(admin)
+            .await
             .map_err(|error| format!("{}: {error}", admin.display()))?;
-        if read == 0 {
-            break;
-        }
-        let trimmed = header.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = trimmed.split_once(':') {
-            let value = value.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.parse::<usize>().ok();
-            } else if name.eq_ignore_ascii_case("transfer-encoding")
-                && value.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
-            } else if name.eq_ignore_ascii_case("retry-after") {
-                retry_after = Some(value.to_owned());
+
+        let request = format!("GET {target} HTTP/1.1\r\nHost: admin\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+
+        let mut reader = BufReader::new(stream);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .await
+            .map_err(|error| format!("{}: {error}", admin.display()))?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| format!("malformed HTTP status line: {:?}", status_line.trim()))?;
+
+        let mut content_length: Option<usize> = None;
+        let mut chunked = false;
+        let mut retry_after = None;
+        loop {
+            let mut header = String::new();
+            let read = reader
+                .read_line(&mut header)
+                .await
+                .map_err(|error| format!("{}: {error}", admin.display()))?;
+            if read == 0 {
+                break;
+            }
+            let trimmed = header.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = trimmed.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse::<usize>().ok();
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                } else if name.eq_ignore_ascii_case("retry-after") {
+                    retry_after = Some(value.to_owned());
+                }
             }
         }
-    }
 
-    let body = if chunked {
-        read_chunked_body(&mut reader, admin)?
-    } else if let Some(len) = content_length {
-        if len > MAX_ADMIN_QUERY_BYTES {
-            return Err(format!(
-                "/admin/query response of {len} bytes exceeds {MAX_ADMIN_QUERY_BYTES}-byte limit"
-            ));
-        }
-        let mut body = vec![0_u8; len];
-        reader
-            .read_exact(&mut body)
-            .map_err(|error| format!("{}: {error}", admin.display()))?;
-        body
-    } else {
-        let mut body = Vec::new();
-        reader
-            .take((MAX_ADMIN_QUERY_BYTES + 1) as u64)
-            .read_to_end(&mut body)
-            .map_err(|error| format!("{}: {error}", admin.display()))?;
-        if body.len() > MAX_ADMIN_QUERY_BYTES {
-            return Err(format!(
-                "/admin/query response exceeds {MAX_ADMIN_QUERY_BYTES}-byte limit"
-            ));
-        }
-        body
+        let body = if chunked {
+            read_chunked_body_async(&mut reader, admin).await?
+        } else if let Some(len) = content_length {
+            if len > MAX_ADMIN_QUERY_BYTES {
+                return Err(format!(
+                    "/admin/query response of {len} bytes exceeds {MAX_ADMIN_QUERY_BYTES}-byte limit"
+                ));
+            }
+            let mut body = vec![0_u8; len];
+            reader
+                .read_exact(&mut body)
+                .await
+                .map_err(|error| format!("{}: {error}", admin.display()))?;
+            body
+        } else {
+            let mut body = Vec::new();
+            reader
+                .take((MAX_ADMIN_QUERY_BYTES + 1) as u64)
+                .read_to_end(&mut body)
+                .await
+                .map_err(|error| format!("{}: {error}", admin.display()))?;
+            if body.len() > MAX_ADMIN_QUERY_BYTES {
+                return Err(format!(
+                    "/admin/query response exceeds {MAX_ADMIN_QUERY_BYTES}-byte limit"
+                ));
+            }
+            body
+        };
+
+        Ok(AdminHttpResponse {
+            status,
+            retry_after,
+            body,
+        })
     };
 
-    Ok(AdminHttpResponse {
-        status,
-        retry_after,
-        body,
-    })
+    tokio::select! {
+        () = cancel.cancelled() => Err("/admin/query cancelled".to_owned()),
+        outcome = tokio::time::timeout(io_timeout, io_future) => {
+            outcome.map_err(|_| {
+                format!(
+                    "{}: /admin/query I/O timed out after {:.3} s",
+                    admin.display(),
+                    io_timeout.as_secs_f64()
+                )
+            })?
+        }
+    }
 }
 
-fn read_chunked_body(
-    reader: &mut StdBufReader<std::os::unix::net::UnixStream>,
+async fn read_chunked_body_async(
+    reader: &mut BufReader<UnixStream>,
     admin: &Path,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
@@ -324,6 +393,7 @@ fn read_chunked_body(
         let mut size_line = String::new();
         let read = reader
             .read_line(&mut size_line)
+            .await
             .map_err(|error| format!("{}: {error}", admin.display()))?;
         if read == 0 {
             return Err("unexpected EOF while reading chunked HTTP body".to_owned());
@@ -348,10 +418,12 @@ fn read_chunked_body(
         out.resize(start + chunk_len, 0);
         reader
             .read_exact(&mut out[start..])
+            .await
             .map_err(|error| format!("{}: {error}", admin.display()))?;
         let mut crlf = [0_u8; 2];
         reader
             .read_exact(&mut crlf)
+            .await
             .map_err(|error| format!("{}: {error}", admin.display()))?;
     }
     Ok(out)
@@ -781,6 +853,7 @@ mod tests {
 
     #[test]
     fn query_admin_retries_503_and_decodes_chunked_json_over_unix_socket() {
+        use std::io::{BufRead as _, BufReader as StdBufReader, Write as _};
         use std::os::unix::net::UnixListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -790,7 +863,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let server_calls = Arc::clone(&calls);
         let server = std::thread::spawn(move || {
-            for stream in listener.incoming().flatten().take(2) {
+            for stream in listener.incoming().flatten().take(3) {
                 let mut reader = StdBufReader::new(stream);
                 let mut line = String::new();
                 let _ = reader.read_line(&mut line);
@@ -806,6 +879,9 @@ mod tests {
                 let idx = server_calls.fetch_add(1, Ordering::Relaxed);
                 let mut stream = reader.into_inner();
                 let response = if idx == 0 {
+                    // RFC 9110 `Retry-After: 0` is valid and must retry immediately.
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_owned()
+                } else if idx == 1 {
                     "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0.01\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy".to_owned()
                 } else {
                     let body = r#"[{"replica":"0","value":3}]"#;
@@ -820,7 +896,7 @@ mod tests {
         });
 
         let rows = query_admin(&sock, "SELECT 1", Duration::from_secs(5)).unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["replica"], "0");
         assert_eq!(rows[0]["value"], 3);
@@ -829,14 +905,18 @@ mod tests {
 
     #[test]
     fn query_admin_bounds_io_timeout_by_wait_and_rejects_503_without_retry_after() {
+        use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixListener;
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("admin.sock");
         let listener = UnixListener::bind(&sock).unwrap();
 
-        // 1. Server sends 503 without Retry-After: caller must fail immediately without inventing
-        //    a hardcoded retry delay.
+        // 1. Server sends 503 without Retry-After: caller fails immediately without inventing a
+        //    hardcoded retry delay.
+        // 2. Server stalls on second connection: bounded by `wait`.
+        // 3. Server stalls on third connection with `wait == Duration::ZERO`: still bounded by
+        //    per-attempt timeout (never infinite).
         let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
         let server = std::thread::spawn(move || {
             let (mut s1, _) = listener.accept().unwrap();
@@ -847,8 +927,8 @@ mod tests {
             );
             let _ = s1.flush();
 
-            // 2. Second connection accepts and holds open without replying until released.
             let (_s2, _) = listener.accept().unwrap();
+            let (_s3, _) = listener.accept().unwrap();
             let _ = done_rx.recv();
         });
 
@@ -862,7 +942,68 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "socket read must be bounded by `wait`, elapsed {elapsed:?}, err={err}"
         );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let started = Instant::now();
+        let err = runtime
+            .block_on(query_admin_with_attempt_timeout(
+                &sock,
+                "SELECT 1",
+                Duration::ZERO,
+                Duration::from_millis(80),
+                &cancel,
+            ))
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2) && err.contains("timed out"),
+            "wait == 0 must keep finite per-attempt I/O timeout, err={err}"
+        );
         let _ = done_tx.send(());
         server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_admin_async_cancels_during_retry_after_wait() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("admin.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (replied_tx, replied_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 256];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 60\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy",
+                )
+                .await;
+            let _ = stream.flush().await;
+            let _ = replied_tx.send(());
+        });
+
+        let cancel = CancellationToken::new();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            let _ = replied_rx.await;
+            cancel_bg.cancel();
+        });
+
+        let started = Instant::now();
+        let err = query_admin_async(&sock, "SELECT 1", Duration::from_secs(60), &cancel)
+            .await
+            .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel must abort Retry-After immediately, elapsed {:?}",
+            started.elapsed()
+        );
+        server.await.unwrap();
     }
 }

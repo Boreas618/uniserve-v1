@@ -166,12 +166,20 @@ pub fn probe_container(
 pub fn decoded_track(encoded: &[u8]) -> Result<DecodedTrack> {
     #[cfg(feature = "ffmpeg")]
     {
-        ffi::count_audio_samples(encoded)
+        decoded_track_with_limits(encoded, &crate::limits::ChildLimits::for_host())
     }
     #[cfg(not(feature = "ffmpeg"))]
     {
         crate::subprocess::shared_client().decoded_track(encoded)
     }
+}
+
+#[cfg(feature = "ffmpeg")]
+pub(crate) fn decoded_track_with_limits(
+    encoded: &[u8],
+    limits: &crate::limits::ChildLimits,
+) -> Result<DecodedTrack> {
+    ffi::count_audio_samples(encoded, limits)
 }
 
 #[cfg(test)]

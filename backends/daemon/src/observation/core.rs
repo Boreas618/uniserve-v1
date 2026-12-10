@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -166,34 +166,151 @@ struct LiveHistogram {
     histogram: proto::histogram::Histogram,
 }
 
-/// Atomically updated scalar series state so `(value, last_ns, stale_before)` never tear across
-/// concurrent `record`, `expire`, and `mark_stale` calls.
-struct ScalarState {
-    current: Option<(f64, i64)>,
-    stale_before: i64,
+/// Reader-lock-free, zero-`Mutex` atomic SeqLock holding one scalar series' `(value, last_ns,
+/// stale_before)` state so `/metrics` scrapes and steady-state `Counter`/`Gauge` updates never
+/// contend on a `Mutex` and never tear `(value, last_ns)` across `record`, `expire`, or
+/// `mark_stale`.
+///
+/// Memory-ordering proof (C++20 `[atomics.fences]` §31.11/2):
+/// - Writers claim an even `seq` via CAS `s -> s + 1` (`Acquire`), issue `fence(Release)`, update
+///   the relaxed atomic payload fields, and publish `s + 2` (`Release`) via RAII drop guard.
+/// - Readers load `s1 = seq.load(Acquire)` (retrying if odd), load relaxed atomic payload fields
+///   (no data race because every payload field is atomic), issue `fence(Acquire)`, and re-check
+///   `s2 = seq.load(Relaxed)`. If a reader observed any store from epoch `s + 1`, the writer's
+///   `fence(Release)` synchronizes with the reader's `fence(Acquire)`, guaranteeing `s2 != s1`.
+struct AtomicScalar {
+    seq: AtomicU64,
+    value_bits: AtomicU64,
+    /// Latest observation timestamp in Unix nanoseconds, or `i64::MIN` when unwritten/expired.
+    last_ns: AtomicI64,
+    /// Observations with `now < stale_before` are ignored so late writers cannot resurrect a
+    /// stale series.
+    stale_before: AtomicI64,
 }
 
-impl ScalarState {
+struct ScalarWriteGuard<'a> {
+    scalar: &'a AtomicScalar,
+    start_seq: u64,
+}
+
+impl Drop for ScalarWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.scalar
+            .seq
+            .store(self.start_seq.wrapping_add(2), Ordering::Release);
+    }
+}
+
+impl AtomicScalar {
     const fn new() -> Self {
         Self {
-            current: None,
-            stale_before: i64::MIN,
+            seq: AtomicU64::new(0),
+            value_bits: AtomicU64::new(0.0_f64.to_bits()),
+            last_ns: AtomicI64::new(i64::MIN),
+            stale_before: AtomicI64::new(i64::MIN),
+        }
+    }
+
+    #[inline]
+    fn write_guard(&self) -> ScalarWriteGuard<'_> {
+        loop {
+            let s = self.seq.load(Ordering::Relaxed);
+            if s & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            if self
+                .seq
+                .compare_exchange_weak(s, s.wrapping_add(1), Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                std::sync::atomic::fence(Ordering::Release);
+                return ScalarWriteGuard {
+                    scalar: self,
+                    start_seq: s,
+                };
+            }
+        }
+    }
+
+    fn record_counter(&self, delta: f64, now: i64) {
+        let _guard = self.write_guard();
+        if now < self.stale_before.load(Ordering::Relaxed) {
+            return;
+        }
+        let prev_ns = self.last_ns.load(Ordering::Relaxed);
+        let (next_val, next_ns) = if prev_ns == i64::MIN {
+            (delta, now)
+        } else {
+            (
+                f64::from_bits(self.value_bits.load(Ordering::Relaxed)) + delta,
+                prev_ns.max(now),
+            )
+        };
+        self.value_bits.store(next_val.to_bits(), Ordering::Relaxed);
+        self.last_ns.store(next_ns, Ordering::Relaxed);
+    }
+
+    fn record_gauge(&self, reading: f64, now: i64) {
+        let _guard = self.write_guard();
+        if now < self.stale_before.load(Ordering::Relaxed) {
+            return;
+        }
+        let prev_ns = self.last_ns.load(Ordering::Relaxed);
+        if prev_ns != i64::MIN && now < prev_ns {
+            return;
+        }
+        self.value_bits.store(reading.to_bits(), Ordering::Relaxed);
+        self.last_ns.store(now, Ordering::Relaxed);
+    }
+
+    fn expire(&self) {
+        let _guard = self.write_guard();
+        self.last_ns.store(i64::MIN, Ordering::Relaxed);
+    }
+
+    fn mark_stale(&self, before: i64) {
+        let _guard = self.write_guard();
+        let next_stale = self.stale_before.load(Ordering::Relaxed).max(before);
+        self.stale_before.store(next_stale, Ordering::Relaxed);
+        let current_ns = self.last_ns.load(Ordering::Relaxed);
+        if current_ns != i64::MIN && current_ns < next_stale {
+            self.last_ns.store(i64::MIN, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> Option<(f64, i64)> {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let bits = self.value_bits.load(Ordering::Relaxed);
+            let last_ns = self.last_ns.load(Ordering::Relaxed);
+            let stale_before = self.stale_before.load(Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return (last_ns != i64::MIN && last_ns >= stale_before)
+                    .then_some((f64::from_bits(bits), last_ns));
+            }
         }
     }
 }
 
 enum SeriesStorage {
-    Counter(Mutex<ScalarState>),
-    Gauge(Mutex<ScalarState>),
+    Counter(AtomicScalar),
+    Gauge(AtomicScalar),
     Histogram {
         current: ArcSwapOption<LiveHistogram>,
-        /// Serializes histogram writes and holds `stale_before` so older samples cannot resurrect
-        /// a marked-stale histogram.
+        /// Serializes histogram bucket merges and holds `stale_before` so older samples cannot
+        /// resurrect a marked-stale histogram; readers stay wait-free via `ArcSwapOption`.
         stale_before: Mutex<i64>,
     },
 }
 
-/// Live summary of one `(name, labels, revision)` series read by `/metrics`.
+/// Live summary of one `(name, labels, revision)` series read lock-free by `/metrics`.
 struct AtomicSeries {
     storage: SeriesStorage,
 }
@@ -201,8 +318,8 @@ struct AtomicSeries {
 impl AtomicSeries {
     fn new(instrument: Instrument) -> Self {
         let storage = match instrument {
-            Instrument::Counter => SeriesStorage::Counter(Mutex::new(ScalarState::new())),
-            Instrument::Gauge => SeriesStorage::Gauge(Mutex::new(ScalarState::new())),
+            Instrument::Counter => SeriesStorage::Counter(AtomicScalar::new()),
+            Instrument::Gauge => SeriesStorage::Gauge(AtomicScalar::new()),
             Instrument::Histogram => SeriesStorage::Histogram {
                 current: ArcSwapOption::empty(),
                 stale_before: Mutex::new(i64::MIN),
@@ -222,26 +339,10 @@ impl AtomicSeries {
     fn record(&self, value: &Value, now: i64) {
         match (&self.storage, value) {
             (SeriesStorage::Counter(state), Value::Number(delta)) => {
-                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                if now < guard.stale_before {
-                    return;
-                }
-                guard.current = Some(match guard.current {
-                    Some((prev, prev_ns)) => (prev + *delta, prev_ns.max(now)),
-                    None => (*delta, now),
-                });
+                state.record_counter(*delta, now);
             }
             (SeriesStorage::Gauge(state), Value::Number(reading)) => {
-                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                if now < guard.stale_before {
-                    return;
-                }
-                if let Some((_, prev_ns)) = guard.current
-                    && now < prev_ns
-                {
-                    return;
-                }
-                guard.current = Some((*reading, now));
+                state.record_gauge(*reading, now);
             }
             (
                 SeriesStorage::Histogram {
@@ -276,9 +377,7 @@ impl AtomicSeries {
 
     fn expire(&self) {
         match &self.storage {
-            SeriesStorage::Counter(state) | SeriesStorage::Gauge(state) => {
-                state.lock().unwrap_or_else(PoisonError::into_inner).current = None;
-            }
+            SeriesStorage::Counter(state) | SeriesStorage::Gauge(state) => state.expire(),
             SeriesStorage::Histogram {
                 current,
                 stale_before,
@@ -291,15 +390,7 @@ impl AtomicSeries {
 
     fn mark_stale(&self, before: i64) {
         match &self.storage {
-            SeriesStorage::Counter(state) | SeriesStorage::Gauge(state) => {
-                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.stale_before = guard.stale_before.max(before);
-                if let Some((_, ns)) = guard.current
-                    && ns < guard.stale_before
-                {
-                    guard.current = None;
-                }
-            }
+            SeriesStorage::Counter(state) | SeriesStorage::Gauge(state) => state.mark_stale(before),
             SeriesStorage::Histogram {
                 current,
                 stale_before,
@@ -317,12 +408,11 @@ impl AtomicSeries {
         }
     }
 
-    /// Snapshot of this series' current value (`None` when stale, expired, or unwritten).
+    /// Lock-free snapshot of this series' current value (`None` when stale, expired, or unwritten).
     fn read(&self) -> Option<Bucket> {
         match &self.storage {
             SeriesStorage::Counter(state) | SeriesStorage::Gauge(state) => {
-                let guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.current.map(|(value, start)| Bucket {
+                state.snapshot().map(|(value, start)| Bucket {
                     start,
                     value: Value::Number(value),
                     generation: 0,
@@ -892,8 +982,9 @@ impl Core {
         Ok(())
     }
 
-    /// Records a batch of counter updates lock-free using a single wall-clock read and a single
-    /// historical channel send.
+    /// Records a batch of counter updates on `target_id` using a single wall-clock read and a
+    /// single historical channel send. Steady-state series updates use per-series atomic SeqLocks
+    /// (zero `Mutex`); first-time series registration serializes under `live_insert_lock`.
     pub(super) fn record_counters_batch_for(
         &self,
         target_id: u64,
@@ -960,7 +1051,10 @@ impl Core {
         Ok(())
     }
 
-    /// Records a heterogeneous batch of observations lock-free on `target_id`.
+    /// Records a heterogeneous batch of observations on `target_id`: steady-state `Counter`/`Gauge`
+    /// updates use per-series atomic SeqLocks (zero `Mutex`), while `Histogram` merges serialize
+    /// per-series and publish wait-free to readers via `ArcSwapOption` (first-time series
+    /// registration takes `live_insert_lock`).
     pub(super) fn record_batch_for<'a>(
         &self,
         target_id: u64,
@@ -1160,8 +1254,10 @@ impl Core {
         (running, waiting, cache_usage)
     }
 
-    /// Wait-free `/metrics` visit across all live target partitions and their attached
-    /// [`AtomicPage`]s. Each row is passed with its exact bucket `end_ns`.
+    /// Lock-free `/metrics` visit across all live target partitions and their attached
+    /// [`AtomicPage`]s (zero `Mutex` acquired: reads `ArcSwap` snapshots, wait-free `AtomicPage`s,
+    /// reader-lock-free SeqLock scalars, and wait-free `ArcSwapOption` histograms). Each row is
+    /// passed with its exact bucket `end_ns`.
     pub(super) fn visit_prometheus_rows(
         &self,
         mut visit: impl FnMut(&str, Instrument, &Labels, u64, &Bucket, i64),
