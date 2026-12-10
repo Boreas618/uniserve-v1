@@ -142,6 +142,20 @@ impl Drop for Place {
     }
 }
 
+/// Returns every place already carved in a failing `place_many` batch back to its chunk's free
+/// list while holding `Staging::state`.
+fn rollback_allocated(chunks: &mut [Chunk], allocated: Vec<(Arc<Storage>, u64, u64)>) {
+    for (storage, offset, prev_bytes) in allocated {
+        let prev_wanted = prev_bytes.next_multiple_of(ALIGNMENT);
+        if let Some(chunk) = chunks
+            .iter_mut()
+            .find(|chunk| Arc::ptr_eq(&chunk.storage, &storage))
+        {
+            give(&mut chunk.free, offset, prev_wanted);
+        }
+    }
+}
+
 /// Returns every place in `places` to its owning [`Staging`], taking each staging's lock once
 /// across all places that belong to it rather than once per place.
 pub(super) fn release_places(mut places: Vec<Place>) {
@@ -184,9 +198,10 @@ impl Staging {
         }
     }
 
-    /// Allocates one place per entry in `sizes` under a single lock of this staging, creating new
-    /// chunks as needed. On error, rolls back every place reserved earlier in the batch so nothing
-    /// leaks in the staging.
+    /// Allocates one place per entry in `sizes`, creating new chunks outside `self.state` so
+    /// concurrent chunk creation, quota RPCs, and RDMA registration never block place release or
+    /// allocation on existing chunks. On error, rolls back every place reserved earlier in the
+    /// batch so nothing leaks in the staging.
     pub(super) fn place_many(
         self: &Arc<Self>,
         sizes: &[u64],
@@ -207,42 +222,34 @@ impl Staging {
                 Some((storage, offset)) => allocated.push((storage, offset, bytes)),
                 None => {
                     // Size the new chunk to cover all remaining places in this batch (rounded up
-                    // to device granularity or OS page size inside `self.create`).
+                    // to device granularity or OS page size inside `self.create`), and release
+                    // `self.state` before running staging quota RPCs, device allocation, and RDMA
+                    // registration so other helpers can return or take places on existing chunks.
                     let remaining: u64 = sizes[idx..]
                         .iter()
                         .map(|b| b.next_multiple_of(ALIGNMENT))
                         .fold(0u64, u64::saturating_add);
+                    drop(chunks);
                     let created = match self.create(remaining.max(wanted), &mut register) {
                         Ok(storage) => Arc::new(storage),
                         Err(error) => {
-                            // Roll back all places already reserved in this batch while still
-                            // holding `chunks` (before constructing any `Place`, avoiding Drop
-                            // re-entry on `self.state`).
-                            for (storage, offset, prev_bytes) in allocated {
-                                let prev_wanted = prev_bytes.next_multiple_of(ALIGNMENT);
-                                if let Some(chunk) = chunks
-                                    .iter_mut()
-                                    .find(|chunk| Arc::ptr_eq(&chunk.storage, &storage))
-                                {
-                                    give(&mut chunk.free, offset, prev_wanted);
-                                }
-                            }
+                            let mut chunks = ::service::lock(&self.state);
+                            rollback_allocated(&mut chunks, allocated);
                             return Err(error);
                         }
                     };
                     let mut free = vec![(0, created.mapping.bytes())];
                     let Some(offset) = take(&mut free, wanted) else {
-                        for (storage, offset, prev_bytes) in allocated {
-                            let prev_wanted = prev_bytes.next_multiple_of(ALIGNMENT);
-                            if let Some(chunk) = chunks
-                                .iter_mut()
-                                .find(|chunk| Arc::ptr_eq(&chunk.storage, &storage))
-                            {
-                                give(&mut chunk.free, offset, prev_wanted);
-                            }
+                        {
+                            let mut chunks = ::service::lock(&self.state);
+                            rollback_allocated(&mut chunks, allocated);
                         }
+                        // Drop `created` outside `self.state` so `StagingReservation::drop` never
+                        // flushes deferred driver work while holding the chunk table lock.
+                        drop(created);
                         return Err("a new staging chunk holds no place".into());
                     };
+                    chunks = ::service::lock(&self.state);
                     chunks.push(Chunk {
                         storage: Arc::clone(&created),
                         free,
@@ -624,6 +631,62 @@ mod tests {
             ::service::lock(&staging.state)[0].free,
             vec![(0, chunk_bytes)],
             "first place in failed batch must be rolled back"
+        );
+    }
+
+    /// Reproduces `Staging::place_many` holding `self.state` across chunk creation/registration:
+    /// while Helper 1 is blocked inside `create`/`register`, Helper 2 returning a place to an
+    /// existing chunk (`release_places` / `give_back`) must proceed immediately without blocking.
+    #[test]
+    fn place_many_does_not_hold_state_lock_across_chunk_creation() {
+        let staging = Arc::new(Staging::new(
+            Transport::Mooncake,
+            Origin {
+                end: LinkEnd::Host,
+                device: None,
+                on_drop: Arc::new(|_| {}),
+            },
+        ));
+        let dummy_reg = |_: Transport, mapping: &Mapping, _: Option<&Hold>| {
+            Ok(RegionHandle::Mooncake(mapping.host_address()?))
+        };
+
+        // Pre-populate chunk 0 and hold one place in it.
+        let held_places = staging.place_many(&[4096], dummy_reg).unwrap();
+        let chunk0_bytes = ::service::lock(&staging.state)[0].storage.mapping.bytes();
+
+        // Helper 1 requests a place larger than chunk 0 so it must create a new chunk. It pauses
+        // inside `register` until released by the main test thread.
+        let (in_create_tx, in_create_rx) = std::sync::mpsc::sync_channel(1);
+        let (unblock_tx, unblock_rx) = std::sync::mpsc::sync_channel(1);
+        let staging_bg = Arc::clone(&staging);
+        let creator = std::thread::spawn(move || {
+            staging_bg.place_many(&[chunk0_bytes + 4096], move |_, mapping, _| {
+                in_create_tx.send(()).unwrap();
+                unblock_rx.recv().unwrap();
+                Ok(RegionHandle::Mooncake(mapping.host_address()?))
+            })
+        });
+        in_create_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("creator must reach chunk registration");
+
+        // While Helper 1 is blocked inside `create`, dropping `held_places` (calling `give_back`
+        // on `staging.state`) must complete immediately without waiting on Helper 1.
+        let (released_tx, released_rx) = std::sync::mpsc::sync_channel(1);
+        let releaser = std::thread::spawn(move || {
+            release_places(held_places);
+            let _ = released_tx.send(());
+        });
+        let release_outcome = released_rx.recv_timeout(std::time::Duration::from_millis(500));
+
+        let _ = unblock_tx.send(());
+        let created_places = creator.join().unwrap().unwrap();
+        releaser.join().unwrap();
+        release_places(created_places);
+
+        release_outcome.expect(
+            "Staging::place_many held staging.state lock across chunk creation/registration",
         );
     }
 }

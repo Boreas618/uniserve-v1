@@ -103,7 +103,7 @@ mod storage;
 mod threads;
 mod transport;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,7 +113,7 @@ use std::time::Duration;
 use ::storage::client::Client;
 use ::storage::protocol::{
     Allocation, Event, FabricHandle, Link, LinkEnd, LinkShare, Move, Priority, Registration,
-    Request, Response, Role, Rounds, TaskFailure, TaskStatus,
+    Request, Response, Role, Rounds, StorageTag, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use platform::{DeviceId, PhysicalAllocation};
@@ -281,6 +281,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         finished,
         reservations: Some(reservations),
         responses: HashMap::new(),
+        staging_quotas: StagingQuotas::default(),
         exposing: HashMap::new(),
         exposures: HashMap::new(),
         stagings: HashMap::new(),
@@ -385,7 +386,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             };
             server.send(&mut client, &copied)?;
         }
-        server.collect(&mut client);
+        server.collect(&mut client)?;
         server.settle_releases();
         server.helpers.reap_finished();
     }
@@ -784,6 +785,216 @@ type TaskHolds = HashMap<DeviceId, Hold>;
 enum ResponseSink {
     Unit(mpsc::SyncSender<Result<(), String>>),
     Freed(mpsc::SyncSender<Result<u64, String>>),
+    /// Tracked `Request::Quota(StorageTag::Staging)` owned by [`StagingQuotas`].
+    StagingReserve,
+}
+
+/// Pending `StorageTag::Staging` reservation queued behind an active raise on the same GPU.
+struct PendingStagingReserve {
+    total: u64,
+    bytes: u64,
+    response: mpsc::SyncSender<Result<(), String>>,
+}
+
+/// Active `Request::Quota(StorageTag::Staging)` raise in flight for one GPU.
+struct InFlightStagingReserve {
+    request_id: u64,
+    total: u64,
+    /// Additional staging bytes requested by the waiting helper.
+    bytes: u64,
+    /// Exact `committed` total at the instant this RPC was submitted.
+    committed_at_send: u64,
+    /// Absolute `StorageTag::Staging` byte level submitted in this RPC
+    /// (`committed_at_send + bytes`).
+    submitted_total: u64,
+    response: mpsc::SyncSender<Result<(), String>>,
+}
+
+#[derive(Default)]
+struct GpuStagingQuota {
+    /// Exact sum of all live `StagingReservation`s on this GPU.
+    committed: u64,
+    /// Most recent total GPU capacity reported for `Request::Quota`.
+    gpu_total: u64,
+    /// Single in-flight `Request::Quota(Staging)` raise on this GPU.
+    in_flight: Option<InFlightStagingReserve>,
+    /// Additional helper `ReserveStaging` requests waiting FIFO behind `in_flight`.
+    queued: VecDeque<PendingStagingReserve>,
+}
+
+/// Main-thread-only state machine tracking `StorageTag::Staging` reservations per GPU.
+///
+/// Owning staging accounting exclusively on the Transfer Server's main thread eliminates the
+/// cross-thread lock between helper `Hold::reserve_staging` RPCs and `StagingReservation::drop`:
+/// - Helper threads send `ReserveStaging` / fire-and-forget `ReleaseStaging` without any lock;
+/// - At most one raising `Request::Quota(Staging)` RPC is in flight per GPU at a time;
+/// - Releases arriving while a raise is in flight decrement `committed` immediately and reconcile
+///   strictly downward when the in-flight RPC settles (retrying on refusal with the reduced
+///   target), preserving exact ledger parity without ever racing an out-of-order lowering against
+///   an already-granted raise.
+#[derive(Default)]
+struct StagingQuotas {
+    gpus: HashMap<[u8; 16], GpuStagingQuota>,
+    in_flight_by_req: HashMap<u64, [u8; 16]>,
+}
+
+impl StagingQuotas {
+    fn reserve<E>(
+        &mut self,
+        gpu: [u8; 16],
+        total: u64,
+        bytes: u64,
+        response: mpsc::SyncSender<Result<(), String>>,
+        submit: &mut impl FnMut([u8; 16], u64, u64, bool) -> Result<u64, E>,
+    ) -> Result<(), E> {
+        let entry = self.gpus.entry(gpu).or_default();
+        if total > 0 {
+            entry.gpu_total = total;
+        }
+        if entry.in_flight.is_some() {
+            entry.queued.push_back(PendingStagingReserve {
+                total,
+                bytes,
+                response,
+            });
+            return Ok(());
+        }
+        let target_total = entry.gpu_total.max(total);
+        let target = entry.committed.saturating_add(bytes);
+        let request_id = submit(gpu, target_total, target, true)?;
+        entry.in_flight = Some(InFlightStagingReserve {
+            request_id,
+            total: target_total,
+            bytes,
+            committed_at_send: entry.committed,
+            submitted_total: target,
+            response,
+        });
+        self.in_flight_by_req.insert(request_id, gpu);
+        Ok(())
+    }
+
+    fn release<E>(
+        &mut self,
+        gpu: [u8; 16],
+        total: u64,
+        bytes: u64,
+        submit: &mut impl FnMut([u8; 16], u64, u64, bool) -> Result<u64, E>,
+    ) -> Result<(), E> {
+        let entry = self.gpus.entry(gpu).or_default();
+        if total > 0 {
+            entry.gpu_total = total;
+        }
+        debug_assert!(
+            entry.committed >= bytes,
+            "staging release ({bytes}) exceeded committed bytes ({})",
+            entry.committed
+        );
+        entry.committed = entry.committed.saturating_sub(bytes);
+        if entry.in_flight.is_none() {
+            let target_total = entry.gpu_total.max(total);
+            let _ = submit(gpu, target_total, entry.committed, false)?;
+        }
+        Ok(())
+    }
+
+    fn on_reply<E>(
+        &mut self,
+        request_id: u64,
+        result: Result<(), String>,
+        submit: &mut impl FnMut([u8; 16], u64, u64, bool) -> Result<u64, E>,
+    ) -> Result<(), E> {
+        let Some(gpu) = self.in_flight_by_req.remove(&request_id) else {
+            return Ok(());
+        };
+        let Some(entry) = self.gpus.get_mut(&gpu) else {
+            return Ok(());
+        };
+        let Some(active) = entry.in_flight.take() else {
+            return Ok(());
+        };
+        debug_assert_eq!(active.request_id, request_id);
+        let target_total = entry.gpu_total.max(active.total);
+        match result {
+            Ok(()) => {
+                // Storage Server now holds `active.submitted_total`; commit `active.bytes` and
+                // reconcile strictly downward if any release landed while `active` was in flight.
+                entry.committed = entry.committed.saturating_add(active.bytes);
+                if entry.committed < active.submitted_total {
+                    let _ = submit(gpu, target_total, entry.committed, false)?;
+                }
+                let _ = active.response.send(Ok(()));
+            }
+            Err(message) => {
+                // Storage Server still holds `active.committed_at_send`. If a peer released staging
+                // bytes while this raise was in flight, lower the server ledger immediately and
+                // retry once per strictly smaller target before refusing the caller.
+                if entry.committed < active.committed_at_send {
+                    let _ = submit(gpu, target_total, entry.committed, false)?;
+                    let retry_target = entry.committed.saturating_add(active.bytes);
+                    let retry_req = submit(gpu, target_total, retry_target, true)?;
+                    entry.in_flight = Some(InFlightStagingReserve {
+                        request_id: retry_req,
+                        total: target_total,
+                        bytes: active.bytes,
+                        committed_at_send: entry.committed,
+                        submitted_total: retry_target,
+                        response: active.response,
+                    });
+                    self.in_flight_by_req.insert(retry_req, gpu);
+                    return Ok(());
+                }
+                let _ = active.response.send(Err(message));
+            }
+        }
+        if let Some(next) = entry.queued.pop_front() {
+            let next_total = entry.gpu_total.max(next.total);
+            let target = entry.committed.saturating_add(next.bytes);
+            let next_req = submit(gpu, next_total, target, true)?;
+            entry.in_flight = Some(InFlightStagingReserve {
+                request_id: next_req,
+                total: next_total,
+                bytes: next.bytes,
+                committed_at_send: entry.committed,
+                submitted_total: target,
+                response: next.response,
+            });
+            self.in_flight_by_req.insert(next_req, gpu);
+        }
+        Ok(())
+    }
+
+    /// Drops all pending and queued response senders so helpers unblock immediately on shutdown.
+    fn clear(&mut self) {
+        self.gpus.clear();
+        self.in_flight_by_req.clear();
+    }
+}
+
+/// Submits one `Request::Quota(StorageTag::Staging)` update on behalf of [`StagingQuotas`].
+fn submit_staging_quota(
+    client: &mut Client,
+    responses: &mut HashMap<u64, ResponseSink>,
+    replies: &mut Vec<u64>,
+    gpu: [u8; 16],
+    total: u64,
+    bytes: u64,
+    expect_reply: bool,
+) -> Result<u64, Error> {
+    let request = Request::Quota {
+        gpu,
+        total,
+        limit: None,
+        outside_limit: None,
+        reservations: vec![(StorageTag::Staging, bytes)],
+    };
+    let id = client.submit(&request, &[])?;
+    if expect_reply {
+        responses.insert(id, ResponseSink::StagingReserve);
+    } else {
+        replies.push(id);
+    }
+    Ok(id)
 }
 
 /// The Transfer Server's state on its main thread.
@@ -794,6 +1005,9 @@ struct TransferServer {
     reservations: Option<mpsc::Receiver<Reservation>>,
     /// Reservations placed whose respond to a thread waits for, by request.
     responses: HashMap<u64, ResponseSink>,
+    /// Authoritative per-GPU `StorageTag::Staging` accounting owned exclusively on the main
+    /// thread.
+    staging_quotas: StagingQuotas,
     gpus: Gpus,
     /// The host's calibration, which ranks the GPUs that may run a copy.
     calibration: Arc<Calibration>,
@@ -850,6 +1064,7 @@ impl Drop for TransferServer {
         // / `Hold::reserve_staging` unblocks immediately instead of deadlocking.
         self.reservations.take();
         self.responses.clear();
+        self.staging_quotas.clear();
         // Cancel any in-progress remote exposures and wake waiting helpers immediately.
         for cancelled in self.exposing.values() {
             cancelled.store(true, Ordering::Release);
@@ -887,7 +1102,37 @@ impl TransferServer {
 
     /// Submits a quota, device-window, or OOM-reclaim request to the Storage Server.
     fn reserve(&mut self, client: &mut Client, reservation: Reservation) -> Result<(), Error> {
+        let mut submit_staging = |gpu: [u8; 16], total: u64, bytes: u64, expect_reply: bool| {
+            submit_staging_quota(
+                client,
+                &mut self.responses,
+                &mut self.replies,
+                gpu,
+                total,
+                bytes,
+                expect_reply,
+            )
+        };
         let (request, response) = match reservation {
+            Reservation::ReserveStaging {
+                gpu,
+                total,
+                bytes,
+                response,
+            } => {
+                return self.staging_quotas.reserve(
+                    gpu,
+                    total,
+                    bytes,
+                    response,
+                    &mut submit_staging,
+                );
+            }
+            Reservation::ReleaseStaging { gpu, total, bytes } => {
+                return self
+                    .staging_quotas
+                    .release(gpu, total, bytes, &mut submit_staging);
+            }
             Reservation::Quota {
                 gpu,
                 total,
@@ -945,7 +1190,8 @@ impl TransferServer {
     /// Take the server's responses: a reservation's response goes to the thread that
     /// waits for it; an error to a report names a task the server no longer
     /// holds, which changes nothing here.
-    fn collect(&mut self, client: &mut Client) {
+    fn collect(&mut self, client: &mut Client) -> Result<(), Error> {
+        let mut staging_replies: Vec<(u64, Result<(), String>)> = Vec::new();
         self.responses.retain(|id, sink| match client.take(*id) {
             Some((response, _)) => {
                 match sink {
@@ -964,11 +1210,33 @@ impl TransferServer {
                         };
                         let _ = sender.send(result);
                     }
+                    ResponseSink::StagingReserve => {
+                        let result = match response {
+                            Response::Error { message, .. } => Err(message),
+                            _ => Ok(()),
+                        };
+                        staging_replies.push((*id, result));
+                    }
                 }
                 false
             }
             None => true,
         });
+        for (request_id, result) in staging_replies {
+            let mut submit_staging = |gpu: [u8; 16], total: u64, bytes: u64, expect_reply: bool| {
+                submit_staging_quota(
+                    client,
+                    &mut self.responses,
+                    &mut self.replies,
+                    gpu,
+                    total,
+                    bytes,
+                    expect_reply,
+                )
+            };
+            self.staging_quotas
+                .on_reply(request_id, result, &mut submit_staging)?;
+        }
         self.replies.retain(|id| match client.take(*id) {
             Some((response, _)) => {
                 if let Response::Error { message, .. } = response {
@@ -978,6 +1246,7 @@ impl TransferServer {
             }
             None => true,
         });
+        Ok(())
     }
 
     /// Take one of the server's events.
@@ -1109,8 +1378,24 @@ impl TransferServer {
             } => self.allocate_batch(request, gpu, storages),
             Event::Deregister { request, land } => self.deregister(request, land),
             Event::PeerEnded { peer } => {
-                // Each staging of the peer goes once the last of its exposures ended.
-                self.stagings.retain(|(of, ..), _| *of != peer);
+                // Extract the peer's stagings and drop them on a helper thread so
+                // `StagingReservation::drop` (`platform::reclaim::flush`) never runs on the main
+                // thread; any active exposure still keeps its own `Arc<Staging>` until it ends.
+                let mut removed = Vec::new();
+                self.stagings.retain(|(of, ..), staging| {
+                    if *of == peer {
+                        removed.push(Arc::clone(staging));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed.is_empty() {
+                    self.helpers.spawn(move || {
+                        drop(removed);
+                        None
+                    });
+                }
             }
             Event::Peers { deployment, secret } => self.network.admit(deployment, secret),
             Event::Reclaim { gpu, bytes } => {
@@ -2089,5 +2374,91 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("cancel_all must wake blocked release-gate waiters on shutdown");
         cancel_handle.join().unwrap();
+    }
+
+    #[test]
+    fn staging_quotas_serializes_concurrent_reserves_and_reconciles_mid_flight_releases() {
+        use std::cell::RefCell;
+
+        type RecordedQuota = (u64, [u8; 16], u64, u64, bool);
+
+        let gpu0 = [1u8; 16];
+        let gpu1 = [2u8; 16];
+        let mut quotas = StagingQuotas::default();
+        let next_req = RefCell::new(1u64);
+        let sent: RefCell<Vec<RecordedQuota>> = RefCell::new(Vec::new());
+        let mut submit = |gpu: [u8; 16], total: u64, bytes: u64, expect_reply: bool| {
+            let mut next = next_req.borrow_mut();
+            let id = *next;
+            *next += 1;
+            sent.borrow_mut()
+                .push((id, gpu, total, bytes, expect_reply));
+            Ok::<u64, ()>(id)
+        };
+        let take_sent = || std::mem::take(&mut *sent.borrow_mut());
+
+        // Peer A reserves 100 on gpu0; Peer C reserves 50 on gpu1 concurrently (independent GPUs).
+        let (tx_a, rx_a) = mpsc::sync_channel(1);
+        let (tx_c, rx_c) = mpsc::sync_channel(1);
+        quotas.reserve(gpu0, 1000, 100, tx_a, &mut submit).unwrap();
+        quotas.reserve(gpu1, 1000, 50, tx_c, &mut submit).unwrap();
+        assert_eq!(
+            take_sent(),
+            vec![(1, gpu0, 1000, 100, true), (2, gpu1, 1000, 50, true)]
+        );
+        quotas.on_reply(1, Ok(()), &mut submit).unwrap();
+        quotas.on_reply(2, Ok(()), &mut submit).unwrap();
+        assert_eq!(rx_a.recv().unwrap(), Ok(()));
+        assert_eq!(rx_c.recv().unwrap(), Ok(()));
+
+        // Peer B (+200) starts in flight (`submitted = 300`); Peer D (+40) queues behind it.
+        let (tx_b, rx_b) = mpsc::sync_channel(1);
+        let (tx_d, rx_d) = mpsc::sync_channel(1);
+        quotas.reserve(gpu0, 1000, 200, tx_b, &mut submit).unwrap();
+        quotas.reserve(gpu0, 1000, 40, tx_d, &mut submit).unwrap();
+        assert_eq!(take_sent(), vec![(3, gpu0, 1000, 300, true)]);
+
+        // Peer A releases its 100 bytes while Peer B is still in flight: no out-of-order RPC is
+        // emitted yet, preventing any race against an already-granted req 3.
+        quotas.release(gpu0, 1000, 100, &mut submit).unwrap();
+        assert!(take_sent().is_empty());
+
+        // Req 3 is refused by Storage Server (e.g. 300 > 250 limit): StagingQuotas immediately
+        // emits strictly lowering `Staging = 0` and retries Peer B with reduced target `200`.
+        quotas
+            .on_reply(3, Err("quota exceeded".to_owned()), &mut submit)
+            .unwrap();
+        assert_eq!(
+            take_sent(),
+            vec![(4, gpu0, 1000, 0, false), (5, gpu0, 1000, 200, true)]
+        );
+        assert_eq!(rx_b.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        // Retry req 5 succeeds -> commits 200 and starts queued Peer D (+40 -> target 240).
+        quotas.on_reply(5, Ok(()), &mut submit).unwrap();
+        assert_eq!(rx_b.recv().unwrap(), Ok(()));
+        assert_eq!(take_sent(), vec![(6, gpu0, 1000, 240, true)]);
+
+        // While Peer D (req 6, target 240) is in flight, Peer B drops its 200 bytes.
+        quotas.release(gpu0, 1000, 200, &mut submit).unwrap();
+        assert!(take_sent().is_empty());
+
+        // Req 6 succeeds -> commits 40, immediately reconciles strictly downward `240 -> 40`!
+        quotas.on_reply(6, Ok(()), &mut submit).unwrap();
+        assert_eq!(rx_d.recv().unwrap(), Ok(()));
+        assert_eq!(take_sent(), vec![(7, gpu0, 1000, 40, false)]);
+
+        // Idle release of Peer D's 40 bytes immediately emits `Staging = 0`.
+        quotas.release(gpu0, 1000, 40, &mut submit).unwrap();
+        assert_eq!(take_sent(), vec![(8, gpu0, 1000, 0, false)]);
+
+        // Shutdown `clear()` immediately unblocks any in-flight and queued callers.
+        let (tx_e, rx_e) = mpsc::sync_channel(1);
+        let (tx_f, rx_f) = mpsc::sync_channel(1);
+        quotas.reserve(gpu0, 1000, 80, tx_e, &mut submit).unwrap();
+        quotas.reserve(gpu0, 1000, 80, tx_f, &mut submit).unwrap();
+        quotas.clear();
+        assert!(rx_e.recv().is_err());
+        assert!(rx_f.recv().is_err());
     }
 }
