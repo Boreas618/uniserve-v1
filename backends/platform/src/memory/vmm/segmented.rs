@@ -57,15 +57,15 @@ pub struct SegmentedCreated {
 }
 
 /// Reserved unmapped segment indices prepared under a brief [`SegmentedMapping`] lock so
-/// `import_descriptors`, `cuMemMap`, and coalesced `cuMemSetAccess` execute completely outside the
-/// mapping mutex.
+/// `import_descriptors`, `cuMemMap`, and per-segment `cuMemSetAccess` execute completely outside
+/// the mapping mutex.
 #[must_use]
 pub struct SegmentedImportPlan {
     device: DeviceId,
     address: u64,
     access: Arc<[DeviceId]>,
     protection: Protection,
-    /// `(index, offset, bytes, caller_pos)` sorted by ascending `offset` for access coalescing.
+    /// `(index, offset, bytes, caller_pos)` sorted by ascending `offset`.
     placed: Vec<(usize, usize, usize, usize)>,
 }
 
@@ -84,8 +84,8 @@ pub struct SegmentedAbort {
     indices: Vec<usize>,
 }
 
-/// Pre-validated unmap plan prepared under a brief [`SegmentedMapping`] lock so coalesced
-/// `cuMemUnmap` runs execute completely outside the mapping mutex.
+/// Pre-validated unmap plan prepared under a brief [`SegmentedMapping`] lock so per-segment
+/// `cuMemUnmap` calls execute completely outside the mapping mutex.
 #[must_use]
 pub struct SegmentedUnmapPlan {
     device: DeviceId,
@@ -382,8 +382,8 @@ impl SegmentedMapping {
 
     /// Phase 1 (under brief mapping mutex) for [`Self::import_many`]: validates every segment in
     /// `indices` is unmapped, unique, and not `in_flight`, marks them `in_flight`, and returns a
-    /// [`SegmentedImportPlan`] so `import_descriptors`, `cuMemMap`, and coalesced `cuMemSetAccess`
-    /// execute completely outside the mutex.
+    /// [`SegmentedImportPlan`] so `import_descriptors`, `cuMemMap`, and per-segment
+    /// `cuMemSetAccess` execute completely outside the mutex.
     pub fn prepare_import_many(&mut self, indices: &[usize]) -> Result<SegmentedImportPlan> {
         let mut placed = Vec::with_capacity(indices.len());
         for (pos, &index) in indices.iter().enumerate() {
@@ -485,24 +485,19 @@ impl SegmentedMapping {
         let default_protection = &mut self.protection;
 
         self.range.rebind_with(quiet, || {
-            // Unmap all currently mapped segments first and release their physical handles only
-            // after every unmap succeeds.
+            // Unmap all currently mapped segments at natural single-segment granularity; on a
+            // partial unmap failure, still detach and release every segment already unmapped so
+            // `Drop` or retries never double-unmap them.
             let mut spans = Vec::with_capacity(segments.len());
             for (index, &(offset, bytes, ref handle, _)) in segments.iter().enumerate() {
                 if handle.is_some() && bytes > 0 {
                     spans.push((base_addr + offset as u64, bytes, index));
                 }
             }
-            spans.sort_unstable_by_key(|&(addr, _, _)| addr);
-            let mut unmapped_indices = Vec::with_capacity(spans.len());
-            for (addr, bytes, index) in spans {
-                {
-                    let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
-                    // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
-                    driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")?;
-                }
-                unmapped_indices.push(index);
-            }
+            let (unmapped_indices, unmap_err) = unmap_spans_until_err(spans, |addr, bytes| {
+                // SAFETY: `[addr, addr + bytes)` is one mapped segment owned by this mapping.
+                driver.check(unsafe { driver.mem_unmap(addr, bytes) }, "cuMemUnmap")
+            });
             let mut old_items = Vec::with_capacity(unmapped_indices.len());
             for index in unmapped_indices {
                 let (offset, bytes, handle, _) = &mut segments[index];
@@ -523,9 +518,13 @@ impl SegmentedMapping {
                 unmap_result: Ok(()),
                 items: old_items,
             };
-            old_batch.release()?;
+            let release_res = old_batch.release();
+            if let Some(error) = unmap_err {
+                return Err(error);
+            }
+            release_res?;
 
-            // Map every pre-imported segment and grant access over the whole contiguous range.
+            // Map every pre-imported segment and grant access per segment.
             let mut mapped_prefix: Vec<(usize, usize, OwnedAllocationHandle)> =
                 Vec::with_capacity(next_segments.len());
             let unwind_new = |mapped: &[(usize, usize, OwnedAllocationHandle)]| {
@@ -596,8 +595,9 @@ impl SegmentedMapping {
         self.release_many(&[index])
     }
 
-    /// Unmaps every mapped segment in `indices` in one context entry using coalesced
-    /// `cuMemUnmap` calls across contiguous VA runs, and releases their physical handles.
+    /// Unmaps every mapped segment in `indices` in one context entry using per-segment
+    /// `cuMemUnmap` calls (releasing `driver_gate` after each segment), and releases their
+    /// physical handles.
     ///
     /// # Errors
     ///
@@ -606,9 +606,10 @@ impl SegmentedMapping {
         self.take_release_many(indices)?.release()
     }
 
-    /// Unmaps every mapped segment in `indices` in one context entry using coalesced
-    /// `cuMemUnmap` calls across contiguous VA runs, returning the detached physical handles in a
-    /// [`ReleasedSegments`] batch so callers can run `cuMemRelease` outside the mapping mutex.
+    /// Unmaps every mapped segment in `indices` in one context entry using per-segment
+    /// `cuMemUnmap` calls (releasing `driver_gate` after each segment), returning the detached
+    /// physical handles in a [`ReleasedSegments`] batch so callers can run `cuMemRelease` outside
+    /// the mapping mutex.
     ///
     /// Runs `cuMemUnmap` before detaching segment handles so a driver unmap failure never causes
     /// `cuMemRelease` to run on handles that remain mapped in GPU page tables.
@@ -624,7 +625,7 @@ impl SegmentedMapping {
 
     /// Phase 1 (under brief mapping mutex) for [`Self::take_release_many`]: validates bounds and
     /// `in_flight`, marks every mapped target `in_flight`, and returns a [`SegmentedUnmapPlan`] so
-    /// coalesced `cuMemUnmap` runs execute completely outside the mutex.
+    /// per-segment `cuMemUnmap` calls execute completely outside the mutex.
     pub fn prepare_unmap_many(&mut self, indices: &[usize]) -> Result<SegmentedUnmapPlan> {
         let mut unique: Vec<usize> = Vec::with_capacity(indices.len());
         for &index in indices {
@@ -713,35 +714,11 @@ impl SegmentedMapping {
         }
         let mut mapped_segs: Vec<(usize, usize, usize, Protection)> = Vec::new();
         for (index, &(offset, bytes, ref handle, old_prot)) in self.segments.iter().enumerate() {
-            if handle.is_some() {
+            if handle.is_some() && bytes > 0 {
                 mapped_segs.push((offset, bytes, index, old_prot));
             }
         }
         mapped_segs.sort_unstable_by_key(|&(offset, ..)| offset);
-
-        struct ProtectRun {
-            offset: usize,
-            bytes: usize,
-            members: Vec<(usize, usize, usize, Protection)>,
-        }
-        let mut runs: Vec<ProtectRun> = Vec::new();
-        for item in mapped_segs {
-            let (offset, bytes, _, _) = item;
-            match runs.last_mut() {
-                Some(run)
-                    if run.offset.checked_add(run.bytes) == Some(offset)
-                        && run.bytes.checked_add(bytes).is_some() =>
-                {
-                    run.bytes += bytes;
-                    run.members.push(item);
-                }
-                _ => runs.push(ProtectRun {
-                    offset,
-                    bytes,
-                    members: vec![item],
-                }),
-            }
-        }
 
         let device = self.device;
         let base_addr = self.address;
@@ -753,35 +730,30 @@ impl SegmentedMapping {
             let context = PrimaryContext::retain(device)?;
             let _guard = context.enter()?;
 
-            for (applied_runs, run) in runs.iter().enumerate() {
-                if let Err(error) =
-                    grant_devices(base_addr + run.offset as u64, run.bytes, access, protection)
-                {
-                    // Attempt to revert previously applied runs to their original protection;
-                    // record exact protection for any segment whose rollback also fails.
-                    for applied in &runs[..applied_runs] {
-                        for &(seg_off, seg_bytes, idx, old_prot) in &applied.members {
-                            if grant_devices(
-                                base_addr + seg_off as u64,
-                                seg_bytes,
-                                access,
-                                old_prot,
-                            )
-                            .is_err()
-                            {
-                                segments[idx].3 = protection;
-                            }
-                        }
+            // Issue `cuMemSetAccess` at natural single-segment granularity (releasing
+            // `driver_gate` between segments) so freezing/thawing multi-GiB arenas lets
+            // foreground `collective_submit` preempt cleanly.
+            let (result, stuck_changed) = apply_segment_protections_with(
+                base_addr,
+                &mapped_segs,
+                protection,
+                |addr, bytes, prot| grant_devices(addr, bytes, access, prot),
+            );
+            match result {
+                Ok(()) => {
+                    for seg in segments.iter_mut() {
+                        seg.3 = protection;
                     }
-                    return Err(error);
+                    *default_protection = protection;
+                    Ok(())
+                }
+                Err(error) => {
+                    for idx in stuck_changed {
+                        segments[idx].3 = protection;
+                    }
+                    Err(error)
                 }
             }
-
-            for seg in segments.iter_mut() {
-                seg.3 = protection;
-            }
-            *default_protection = protection;
-            Ok(())
         })
     }
 
@@ -945,7 +917,7 @@ impl SegmentedImportPlan {
         }
     }
 
-    /// Executes `import_descriptors`, `cuMemMap`, and coalesced `cuMemSetAccess` completely
+    /// Executes `import_descriptors`, `cuMemMap`, and per-segment `cuMemSetAccess` completely
     /// outside any [`SegmentedMapping`] mutex, unwinding cleanly on error.
     pub fn execute(
         self,
@@ -1166,5 +1138,148 @@ impl From<&SegmentedMapping> for crate::DeviceRange {
             crate::DevicePtr::from_address(mapping.address()),
             mapping.len(),
         )
+    }
+}
+
+/// Unmaps each non-empty `(addr, bytes, index)` span in ascending address order under its own
+/// `driver_gate::enter_driver_op("cuMemUnmap")` guard, stopping on the first error while returning
+/// every already-unmapped segment index so callers can detach and release them cleanly.
+fn unmap_spans_until_err(
+    mut spans: Vec<(u64, usize, usize)>,
+    mut unmap: impl FnMut(u64, usize) -> Result<()>,
+) -> (Vec<usize>, Option<Error>) {
+    spans.retain(|&(_, bytes, _)| bytes > 0);
+    spans.sort_unstable_by_key(|&(addr, _, _)| addr);
+    let mut unmapped = Vec::with_capacity(spans.len());
+    for (addr, bytes, index) in spans {
+        let res = {
+            let _op = crate::driver_gate::enter_driver_op("cuMemUnmap");
+            unmap(addr, bytes)
+        };
+        match res {
+            Ok(()) => unmapped.push(index),
+            Err(error) => return (unmapped, Some(error)),
+        }
+    }
+    (unmapped, None)
+}
+
+/// Applies `protection` to each non-empty segment in `mapped_segs` individually without coalescing
+/// across segments. On failure at segment `k`, reverts segments `0..k` individually to their
+/// original protections and reports any segment indices whose rollback also failed.
+fn apply_segment_protections_with(
+    base_addr: u64,
+    mapped_segs: &[(usize, usize, usize, Protection)],
+    protection: Protection,
+    mut grant: impl FnMut(u64, usize, Protection) -> Result<()>,
+) -> (Result<()>, Vec<usize>) {
+    let mut stuck_changed = Vec::new();
+    for (applied_count, &(offset, bytes, _, _)) in mapped_segs.iter().enumerate() {
+        if bytes == 0 {
+            continue;
+        }
+        if let Err(error) = grant(base_addr + offset as u64, bytes, protection) {
+            for &(seg_off, seg_bytes, idx, old_prot) in &mapped_segs[..applied_count] {
+                if seg_bytes == 0 {
+                    continue;
+                }
+                if grant(base_addr + seg_off as u64, seg_bytes, old_prot).is_err() {
+                    stuck_changed.push(idx);
+                }
+            }
+            return (Err(error), stuck_changed);
+        }
+    }
+    (Ok(()), stuck_changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protect_applies_per_segment_without_coalescing_and_rolls_back_individually() {
+        let segs = vec![
+            (0x0000, 0x1000, 0, Protection::ReadWrite),
+            (0x1000, 0x1000, 1, Protection::ReadWrite),
+            (0x2000, 0x1000, 2, Protection::ReadWrite),
+            (0x3000, 0x1000, 3, Protection::ReadWrite),
+        ];
+
+        // 1. Happy path: 4 contiguous segments produce 4 distinct single-segment grants.
+        let mut calls = Vec::new();
+        let (res, stuck) =
+            apply_segment_protections_with(0x10_0000, &segs, Protection::ReadOnly, |a, b, p| {
+                let _op = crate::driver_gate::enter_driver_op("cuMemSetAccess");
+                calls.push((a, b, p));
+                Ok(())
+            });
+        assert!(res.is_ok());
+        assert!(stuck.is_empty());
+        assert_eq!(
+            calls,
+            vec![
+                (0x10_0000, 0x1000, Protection::ReadOnly),
+                (0x10_1000, 0x1000, Protection::ReadOnly),
+                (0x10_2000, 0x1000, Protection::ReadOnly),
+                (0x10_3000, 0x1000, Protection::ReadOnly),
+            ]
+        );
+
+        // 2. Partial failure at segment 2 reverts segments 0 and 1 individually and tracks any
+        //    segment whose rollback also failed.
+        let mut rollback_calls = Vec::new();
+        let (res, stuck) =
+            apply_segment_protections_with(0x10_0000, &segs, Protection::ReadOnly, |a, b, p| {
+                rollback_calls.push((a, b, p));
+                if a == 0x10_2000 && p == Protection::ReadOnly {
+                    return Err(Error::invalid("injected grant failure"));
+                }
+                if a == 0x10_1000 && p == Protection::ReadWrite {
+                    return Err(Error::invalid("injected rollback failure"));
+                }
+                Ok(())
+            });
+        assert!(res.is_err());
+        assert_eq!(stuck, vec![1]);
+        assert_eq!(
+            rollback_calls,
+            vec![
+                (0x10_0000, 0x1000, Protection::ReadOnly),
+                (0x10_1000, 0x1000, Protection::ReadOnly),
+                (0x10_2000, 0x1000, Protection::ReadOnly),
+                (0x10_0000, 0x1000, Protection::ReadWrite),
+                (0x10_1000, 0x1000, Protection::ReadWrite),
+            ]
+        );
+    }
+
+    #[test]
+    fn remap_unmap_tracks_completed_prefix_on_partial_failure() {
+        let spans = vec![
+            (0x3000, 0x1000, 2),
+            (0x1000, 0x1000, 0),
+            (0x4000, 0x1000, 3),
+            (0x2000, 0x1000, 1),
+        ];
+        let mut seen = Vec::new();
+        let (unmapped, err) = unmap_spans_until_err(spans, |addr, bytes| {
+            seen.push((addr, bytes));
+            if addr == 0x3000 {
+                Err(Error::invalid("injected remap unmap failure"))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(err.is_some());
+        assert_eq!(
+            seen,
+            vec![(0x1000, 0x1000), (0x2000, 0x1000), (0x3000, 0x1000)]
+        );
+        assert_eq!(
+            unmapped,
+            vec![0, 1],
+            "segments unmapped before failure must be returned for handle detach/release"
+        );
     }
 }
