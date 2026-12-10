@@ -59,68 +59,6 @@ use crate::{Error, Result};
 pub use crate::base::Meet;
 pub use crate::context::{Group, Member};
 
-/// One rank's place in a partition of ranks, as a module's load and deployment split read it.
-///
-/// A partition spans at least one rank and the place is one of them: [`Split::new`] refuses any
-/// other pair, so a module reads `size` and `rank` without checking them again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Split {
-    /// Ranks the partition spans, at least one; one is no partition.
-    size: u32,
-    /// This rank's position in it, below `size`.
-    rank: u32,
-}
-
-impl Split {
-    /// No partition: one rank holds the whole.
-    pub const WHOLE: Self = Self { size: 1, rank: 0 };
-
-    /// Rank `rank`'s place in a partition of `size` ranks.
-    ///
-    /// # Errors
-    ///
-    /// [`crate::Error::Shape`] for a partition of no rank, or a rank outside the partition.
-    pub fn new(size: u32, rank: u32) -> Result<Self> {
-        if size == 0 || rank >= size {
-            return Err(Error::shape(
-                "Split",
-                format!("rank {rank} is no place of a partition of {size} ranks"),
-            ));
-        }
-        Ok(Self { size, rank })
-    }
-
-    /// Ranks the partition spans, at least one.
-    pub const fn size(self) -> u32 {
-        self.size
-    }
-
-    /// This rank's position in the partition, below [`Self::size`].
-    pub const fn rank(self) -> u32 {
-        self.rank
-    }
-
-    /// The partition that divides each place of this one into the places of `inner`, `inner`'s
-    /// place varying fastest: `size · inner.size` places, this rank at
-    /// `rank · inner.size + inner.rank`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `size * inner.size` overflows `u32`.
-    pub const fn nest(self, inner: Self) -> Self {
-        let Some(size) = self.size.checked_mul(inner.size) else {
-            panic!("nested Split size overflows u32");
-        };
-        let Some(base) = self.rank.checked_mul(inner.size) else {
-            panic!("nested Split rank overflows u32");
-        };
-        let Some(rank) = base.checked_add(inner.rank) else {
-            panic!("nested Split rank overflows u32");
-        };
-        Self { size, rank }
-    }
-}
-
 impl Group {
     /// Issues the exchange of `block` elements with every rank on `stream`; `send` and `recv`
     /// hold `bytes` bytes each.
@@ -1142,26 +1080,5 @@ mod tests {
             all_reduce(&host),
             Err(Error::ForeignTensor { .. })
         ));
-    }
-
-    #[test]
-    fn a_split_places_its_rank_among_at_least_one() {
-        assert!(super::Split::new(0, 0).is_err(), "a partition of no rank");
-        assert!(
-            super::Split::new(4, 4).is_err(),
-            "a rank past the partition"
-        );
-
-        let split = super::Split::new(4, 3).expect("a place of four ranks");
-        assert_eq!((split.size(), split.rank()), (4, 3));
-    }
-
-    #[test]
-    fn a_nested_split_varies_its_inner_place_fastest() {
-        let outer = super::Split::new(2, 1).unwrap();
-        let inner = super::Split::new(4, 3).unwrap();
-
-        assert_eq!(outer.nest(inner), super::Split::new(8, 7).unwrap());
-        assert_eq!(super::Split::WHOLE.nest(inner), inner);
     }
 }

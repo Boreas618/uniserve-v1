@@ -634,15 +634,11 @@ pub(crate) type Placement<'a> = (
 pub(crate) fn acceptance(
     speculative: &proto::config::SpeculativeConfig,
 ) -> hlse::progress::Acceptance {
-    use hlse::progress::{Drafting, Rule};
-    use proto::config::{DraftSampleMethod, RejectionSampleMethod};
+    use hlse::progress::Drafting;
+    use proto::config::DraftSampleMethod;
 
     hlse::progress::Acceptance {
-        rule: match speculative.rejection_sample_method {
-            RejectionSampleMethod::Standard => Rule::Standard,
-            RejectionSampleMethod::Synthetic => Rule::Synthetic,
-            RejectionSampleMethod::Block => Rule::Block,
-        },
+        rule: speculative.rejection_sample_method,
         drafting: match speculative.draft_sample_method {
             DraftSampleMethod::Greedy => Drafting::Argmax,
             DraftSampleMethod::Probabilistic => Drafting::Sampled,
@@ -925,31 +921,17 @@ pub(crate) fn open_with_format(
 /// (`TextSplit::tensor_experts`) and the expert group's otherwise; `union` states that the
 /// rank is a member of an expert union, whose routed layers exchange their routes.
 pub(crate) fn mesh(text_split: &TextSplit, union: bool) -> DeviceMesh {
-    let split = |split: ops::Split| Split {
-        parts: split.size(),
-        index: split.rank(),
-    };
-    let tensor = split(text_split.tensor);
-
     DeviceMesh {
-        tensor,
-        pipeline: split(text_split.pipeline),
-        sequence: split(text_split.sequence.split),
+        tensor: text_split.tensor,
+        pipeline: text_split.pipeline,
+        sequence: text_split.sequence.split,
         gather: Split::WHOLE,
-        projection: projection(text_split.sequence.projection),
-        experts: match text_split.tensor_experts && tensor.parts > 1 {
-            true => tensor,
-            false => split(text_split.experts),
+        projection: text_split.sequence.projection,
+        experts: match text_split.tensor_experts && text_split.tensor.parts > 1 {
+            true => text_split.tensor,
+            false => text_split.experts,
         },
         exchange: union,
-    }
-}
-
-/// The interface's statement of how a sequence split's members reach their heads.
-pub(crate) fn projection(projection: ops::family::Projection) -> hlse::mesh::Projection {
-    match projection {
-        ops::family::Projection::Gather => hlse::mesh::Projection::Gather,
-        ops::family::Projection::Exchange => hlse::mesh::Projection::Exchange,
     }
 }
 

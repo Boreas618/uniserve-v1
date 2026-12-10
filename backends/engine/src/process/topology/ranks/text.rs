@@ -78,7 +78,7 @@ impl ModelRunner {
         // pipeline stages and sequence members route tokens or layers of their own and each
         // counts its own. Read routed layers directly from the already-opened `model` rather than
         // reopening the checkpoint and instantiating a throwaway meta model.
-        let expert_layers = if stream.is_some() && self.text_split()?.tensor.rank() == 0 {
+        let expert_layers = if stream.is_some() && self.text_split()?.tensor.index == 0 {
             model.expert_layers()
         } else {
             BTreeMap::new()

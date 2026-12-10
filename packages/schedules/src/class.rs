@@ -21,6 +21,52 @@ use hlse::time::Instant;
 /// Wire tag identifying soft state serialized by [`Compose`].
 const COMPOSE_STATE: u32 = 0x436d_7031;
 
+/// A runnable running request snapshot cached once per step to avoid repeated host crossings.
+pub(crate) struct Running<'s> {
+    pub(crate) pick: Pick<'s, Request>,
+    pub(crate) request: Request,
+    pub(crate) held: usize,
+    pub(crate) pending: u32,
+    pub(crate) decodes: bool,
+    pub(crate) emitted_at: Instant,
+    pub(crate) arrived_at: Instant,
+    pub(crate) id: u64,
+}
+
+impl<'s> Running<'s> {
+    /// Reads every running candidate that still has pending tokens and belongs to a group in
+    /// `step`, caching its per-step fields from the base once.
+    pub(crate) fn collect(running: Candidates<'s, Request>, step: &Packing<'_>) -> Vec<Self> {
+        running
+            .split()
+            .into_iter()
+            .filter_map(|(pick, request)| {
+                let held = step.holding(&request)?;
+                let pending = request.pending();
+                if pending == 0 {
+                    return None;
+                }
+                Some(Self {
+                    pick,
+                    held,
+                    pending,
+                    decodes: request.generated() > 0,
+                    emitted_at: request.emitted_at(),
+                    arrived_at: request.arrived_at(),
+                    id: request.id().0,
+                    request,
+                })
+            })
+            .collect()
+    }
+
+    /// Fairness ordering key for running decodes: longest wait since last emitted token first,
+    /// then earliest arrival, then request id.
+    pub(crate) fn decode_order(&self) -> (Instant, Instant, u64) {
+        (self.emitted_at, self.arrived_at, self.id)
+    }
+}
+
 /// Outcome of a [`SchedClass`] choosing a group for a waiting request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Placement {
