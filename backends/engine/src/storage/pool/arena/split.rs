@@ -668,26 +668,18 @@ impl StepGrowHandle {
                 return Ok((0, 0));
             }
 
-            let current_bytes: u64 = self.chunk_lengths[..current].iter().copied().sum();
             let released_bytes: u64 = chunks_to_release
                 .iter()
                 .map(|&i| self.chunk_lengths[i])
                 .sum();
 
-            // Publish the hidden extent (`mapped = 0`, `step_end = step_va_start`) under
-            // `state.gate`, then perform a non-blocking lease check. If any launch lease is still
-            // live, restore visibility, DROP `state.gate`, and await `wait_all_returned` completely
-            // outside the mutex so concurrent `map_to` never stalls for `RETURN_BOUND`.
-            self.extent.set_step_end(self.step_va_start);
-            self.state.mapped.store(0, Ordering::SeqCst);
-
-            if self
-                .extent
-                .wait_all_returned(std::time::Duration::ZERO)
-                .is_err()
-            {
-                self.state.mapped.store(current, Ordering::Release);
-                self.extent.set_step_end(self.step_va_start + current_bytes);
+            // Atomically check for zero live leases and hide `extent.step_end` under `Extent`'s
+            // `ledger` mutex (the same mutex held by `Extent::lease`) before zeroing `state.mapped`.
+            // When any launch lease is still live, neither `extent.step_end` nor `state.mapped` is
+            // modified; drop `state.gate` immediately and await `wait_all_returned` completely
+            // outside the mutex so concurrent steps and `map_to` never see a transient zero bound
+            // or stall for `RETURN_BOUND`.
+            if !self.extent.try_clear_step_end_if_idle(self.step_va_start) {
                 let _waiting = AtomicCounterGuard::enter(&self.state.waiting_leases);
                 drop(guard);
 
@@ -695,6 +687,7 @@ impl StepGrowHandle {
                 self.extent.wait_all_returned(remaining)?;
                 continue;
             }
+            self.state.mapped.store(0, Ordering::SeqCst);
 
             if let Some(storage) = &self.storage {
                 let indices: Vec<usize> = chunks_to_release
@@ -860,6 +853,31 @@ pub(crate) fn dual_rw_working_segments(
         .min(ceiling)
 }
 
+/// Computes the maximum number of leading `ImmutableArena` (`column = 0`) segments `Arena::open`
+/// may map during initial split, preserving exact physical budget room (`count - rw_n`) for
+/// `MutableArena` (`initial_rw_segments`) even when `defer_shared_prefix` is `None` (e.g.
+/// same-epoch rollback over a near-full `ro_table`).
+pub(super) fn dual_ro_create_cap(
+    protection: ArenaProtection,
+    count: u32,
+    requested_total: u32,
+) -> u32 {
+    match (protection.mode, protection.initial_rw_segments) {
+        (WriteProtection::Always, Some(rw_n)) => count.saturating_sub(rw_n),
+        (WriteProtection::Always, None) => {
+            let rw_cap = protection
+                .rw_warm_segments
+                .map(|warm| {
+                    warm.min(balanced_dual_rw(requested_total))
+                        .max(u32::from(requested_total > 0))
+                })
+                .unwrap_or_else(|| balanced_dual_rw(requested_total));
+            requested_total.saturating_sub(rw_cap)
+        }
+        (WriteProtection::Off, _) => count,
+    }
+}
+
 /// Takes the arena of `parts` segments of units of `unit_bytes` and chunked `step_layout` of step
 /// pages, keyed by `epoch`, the rank's own, on `device`, which `peers` address, from `owner`,
 /// honoring `protection` (`"always"` or `"off"`).
@@ -878,20 +896,7 @@ pub(super) fn split(
         .sum();
 
     let requested_total = parts.iter().filter(|p| p.create).count() as u32;
-    let ro_create_cap = match (protection.mode, protection.initial_rw_segments) {
-        (WriteProtection::Always, Some(_)) => count as u32,
-        (WriteProtection::Always, None) => {
-            let rw_cap = protection
-                .rw_warm_segments
-                .map(|warm| {
-                    warm.min(balanced_dual_rw(requested_total))
-                        .max(u32::from(requested_total > 0))
-                })
-                .unwrap_or_else(|| balanced_dual_rw(requested_total));
-            requested_total.saturating_sub(rw_cap)
-        }
-        (WriteProtection::Off, _) => count as u32,
-    };
+    let ro_create_cap = dual_ro_create_cap(protection, count as u32, requested_total);
 
     let mut segment_parts: Vec<SegmentPart> = Vec::new();
     let rw_start_index;

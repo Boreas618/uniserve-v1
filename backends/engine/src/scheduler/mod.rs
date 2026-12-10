@@ -982,7 +982,7 @@ impl Scheduler {
             } => {
                 let arena = u32::from(target);
                 self.sync_free_pool(target, free_units);
-                let was_expanding = self.arenas.expand.is_expanding(arena);
+                let was_expanding = self.arenas.is_expanding(arena);
                 if donor_pinned {
                     let part = self
                         .arenas
@@ -1001,7 +1001,7 @@ impl Scheduler {
                 } else {
                     self.expand_take(ExpandInput::CancelInFlight { arena });
                 }
-                if was_expanding && !self.arenas.expand.is_expanding(arena) {
+                if was_expanding && !self.arenas.is_expanding(arena) {
                     self.wake_short_imports();
                 }
             }
