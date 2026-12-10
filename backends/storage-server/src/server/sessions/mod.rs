@@ -126,10 +126,6 @@ use polling::HostPart;
 #[cfg(doc)]
 use storage::protocol::Request;
 
-/// The tokens a block brought from the remote store holds: the store keeps
-/// no count, and it keeps whole blocks.
-const BLOCK_TOKENS: u16 = 64;
-
 /// What this host's Transfer Server measured ([`storage::protocol::Request::Measured`]) and the
 /// fixed cost of one of its tasks the server timed: what a copy manifest of an import plans by,
 /// copying a byte only over a measured link (a lender of another host is reached at the READ
@@ -368,7 +364,9 @@ pub(in crate::server) type PoolBoundaries = (Vec<(String, polling::Boundary)>, V
 struct Running {
     session: Session,
     task: PoolTask,
-    keys: Vec<(Key, bool)>,
+    /// `(key, block_tokens, all_parts_moved)` per copy of a connector prefetch/store task;
+    /// `block_tokens` comes directly from the class's `Context::Appended { positions }`.
+    keys: Vec<(Key, u16, bool)>,
     waiting: usize,
     /// Of the parts `waiting`, those lost on another host, whose end is never heard.
     lost: usize,
@@ -388,7 +386,7 @@ struct Running {
 }
 
 impl Running {
-    fn new(session: Session, task: PoolTask, keys: Vec<(Key, bool)>) -> Self {
+    fn new(session: Session, task: PoolTask, keys: Vec<(Key, u16, bool)>) -> Self {
         Self {
             session,
             task,
@@ -421,7 +419,7 @@ impl Restoring {
     pub(crate) fn start(settings: &ServerSettings) -> io::Result<Self> {
         let limits = crate::buffer_pool::limits(settings);
         Ok(Self {
-            thread: polling::Thread::start(limits)?,
+            thread: polling::Thread::start(limits, settings.transfer_chunk())?,
         })
     }
 
@@ -457,7 +455,10 @@ impl Sessions {
     /// (`transfer_deadline_s`, `put_deadline_s`).
     pub(crate) fn new(settings: &ServerSettings) -> io::Result<Self> {
         let limits = crate::buffer_pool::limits(settings);
-        Self::with(polling::Thread::start(limits)?, settings)
+        Self::with(
+            polling::Thread::start(limits, settings.transfer_chunk())?,
+            settings,
+        )
     }
 
     /// From now on, records the trace of every buffer pool's inputs in the
@@ -473,7 +474,9 @@ impl Sessions {
         self.transfer_deadline = settings.transfer_deadline();
         self.transports = settings.handoff_transports.clone();
         let limits = crate::buffer_pool::limits(settings);
-        self.thread.send(move |pools| pools.limit(limits));
+        let maintenance_slice = settings.transfer_chunk();
+        self.thread
+            .send(move |pools| pools.limit(limits, maintenance_slice));
     }
 
     /// The descriptor that becomes readable when notices wait from the pool thread or helpers.
@@ -1034,31 +1037,6 @@ impl Sessions {
                 segments,
                 peer_mapped_units,
                 sessions: Some(sessions),
-            },
-            Vec::new(),
-        ))
-    }
-
-    /// See [`Request::Tail`], from the local head `id` of `epoch` of `deployment`.
-    pub(super) fn tail(
-        &mut self,
-        id: ClientId,
-        (deployment, epoch): (&str, u64),
-        region: &str,
-        bound_bytes: u64,
-    ) -> Result<Handling, (ErrorKind, String)> {
-        let _engine = self.session_head(id, deployment, epoch)?;
-        let (named, region_name) = (deployment.to_owned(), region.to_owned());
-        let (reach_bytes, running_reach_bytes, unheld_keys) = self
-            .thread
-            .call(move |pools| pools.tail(&named, &region_name, bound_bytes))
-            .map_err(resource)?
-            .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
-        Ok(Handling::Response(
-            Response::Tail {
-                reach_bytes,
-                running_reach_bytes,
-                unheld_keys,
             },
             Vec::new(),
         ))
@@ -1716,7 +1694,7 @@ impl Sessions {
         };
         for (page, copy) in keys.iter().enumerate() {
             if !results.get(page).copied().unwrap_or(false)
-                && let Some((_, moved)) = running.keys.get_mut(*copy)
+                && let Some((_, _, moved)) = running.keys.get_mut(*copy)
             {
                 *moved = false;
             }
@@ -1732,13 +1710,19 @@ impl Sessions {
             self.quarantine(running);
             return;
         }
-        // The keys done, in order, up to the first that did not move whole.
-        let done = running.keys.iter().take_while(|(_, moved)| *moved).count();
-        let whole = done == running.keys.len();
+        // The keys done, in order, up to the first that did not move whole, each carrying its
+        // class's declared block token count.
+        let done_tokens: Vec<u16> = running
+            .keys
+            .iter()
+            .take_while(|(_, _, moved)| *moved)
+            .map(|(_, tokens, _)| *tokens)
+            .collect();
+        let whole = done_tokens.len() == running.keys.len();
         let ((deployment, _), task) = (running.session, running.task);
         self.thread.send(move |pools| {
-            for _ in 0..done {
-                pools.done(&deployment, task, BLOCK_TOKENS);
+            for tokens in done_tokens {
+                pools.done(&deployment, task, tokens);
             }
             if !whole {
                 pools.ended(&deployment, task, false);
@@ -2066,9 +2050,9 @@ impl Sessions {
     ) -> Option<Dispatch> {
         let number = self.next;
         self.next += 1;
-        let keys: Vec<(Key, bool)> = copies
+        let keys: Vec<(Key, u16, bool)> = copies
             .iter()
-            .filter_map(|copy| copy.key.map(|key| (key, true)))
+            .filter_map(|copy| copy.key.map(|key| (key, copy.tokens, true)))
             .collect();
         let deployment = session.0.clone();
         let running = Running::new(session.clone(), task, keys);

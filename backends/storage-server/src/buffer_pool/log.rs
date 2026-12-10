@@ -276,16 +276,13 @@ pub(crate) fn restore_format(
     format: u32,
     limits: (u64, u64),
 ) -> Result<(BufferPool, Held), String> {
-    let (mut pool, outstanding) = match format {
-        17 if super::FORMATS.speaks(format) => {
-            super::serde_image::from_slice(image).map_err(|error| error.to_string())?
-        }
-        other => {
-            return Err(format!(
-                "the buffer pools' image is of format {other}; this build reads formats {}",
-                super::FORMATS
-            ));
-        }
+    let (mut pool, outstanding) = if super::FORMATS.speaks(format) {
+        super::serde_image::from_slice(image).map_err(|error| error.to_string())?
+    } else {
+        return Err(format!(
+            "the buffer pools' image is of format {format}; this build reads formats {}",
+            super::FORMATS
+        ));
     };
     pool.set_deadlines(
         Duration::from_nanos(limits.0),

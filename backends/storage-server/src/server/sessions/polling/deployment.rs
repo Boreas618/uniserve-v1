@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use storage::protocol::{
     BufferPoolListing, ErrorKind, Holding, Key, Lent, RetainedWeights, Segment,
 };
+use storage::queue::Lane;
 use storage::runtime::{
-    ARENA_UPCALL_SINCE, Cause, Completion, FIXED_SINCE, GroupId, Open, Opened, OwnerId, Registers,
-    Request, RequestId, VERSIONS,
+    ARENA_UPCALL_SINCE, Cause, Completion, Context, FIXED_SINCE, GroupId, Open, Opened, OwnerId,
+    Registers, Request, RequestId, VERSIONS,
 };
 use storage::{Interest, QueueDescriptors, QueuePair, Signals};
 
@@ -116,6 +117,9 @@ pub(in crate::server::sessions) type Memories = (Vec<String>, Vec<HostPart>);
 pub(in crate::server::sessions) struct Copy {
     /// The key it is for, if any.
     pub(in crate::server::sessions) key: Option<Key>,
+    /// Block token count derived from the owning class's `Context::Appended { positions }` (`0`
+    /// when the class is not appended-token KV).
+    pub(in crate::server::sessions) tokens: u16,
     /// The pages it reads.
     pub(in crate::server::sessions) reads: Vec<NamedPage>,
     /// The pages it writes.
@@ -159,6 +163,19 @@ pub(super) struct Deployment {
     /// judge unheld once that storage is gone. A grant for ranks on other hosts alone names
     /// storage only their ledgers hold.
     seen: BTreeSet<(String, Segment)>,
+    /// Configured sub-step time budget (`ServerSettings::transfer_chunk()`) bounding each turn's
+    /// maintenance and hot-flood slice so the buffer-pool thread yields cleanly to main-loop RPCs
+    /// and online traffic without hardcoded entry-count caps.
+    maintenance_slice: Duration,
+    /// Persistent round-robin cursor across `queues` for `Lane::Cold` maintenance requests.
+    cold_cursor: usize,
+    /// Exact block token count declared by each open session's `Open::classes`
+    /// (`Context::Appended { positions }`), keyed by `(session, class)`.
+    session_class_tokens: BTreeMap<(ClientId, u8), u16>,
+    /// Exact per-task block token count captured when `Request::Prefetch { class, .. }` enters the
+    /// pool, consumed when [`Self::start`] emits `Notice::StartTask` and cleaned on early
+    /// completion, task end/loss, or session close.
+    task_tokens: BTreeMap<(QueueId, RequestId), u16>,
 }
 
 /// The granter of each entry of a pool's tables, by the region it was granted through and the
@@ -270,7 +287,33 @@ impl Ledger {
     }
 }
 
-/// The buffer pool's end of one scheduler's queue pair.
+/// Live per-request wire translation entry for one request admitted into [`BufferPool`].
+#[derive(Clone, Copy, Debug)]
+struct InFlight {
+    /// Lane on which the engine submitted this request; every completion for this request returns
+    /// on the same lane so single-lane and dual-lane callers observe symmetric lane routing.
+    lane: Lane,
+    /// Original wire `RequestId` submitted by the engine.
+    engine_id: RequestId,
+    /// Remaining completions expected for this `pool_id` (`items.len()` for non-empty
+    /// `Request::Grow`, `1` for every other request).
+    remaining: usize,
+    /// Wire copy `RequestId` being finalized by `Request::Finish`; removed from
+    /// [`Queue::active_copies`] only once the finish completes without refusal.
+    finish_copy: Option<u64>,
+}
+
+/// Serialized [`InFlight`] record persisted in [`QueueState`] across two-process handovers.
+#[derive(Serialize, Deserialize)]
+struct InFlightState {
+    pool_id: u64,
+    lane: u8,
+    engine_id: u64,
+    remaining: u32,
+    finish_copy: Option<u64>,
+}
+
+/// The buffer pool's end of one scheduler's v4 dual-lane queue pair.
 struct Queue {
     pair: QueuePair,
     /// What the engine had published to this end when the last turn looked
@@ -279,19 +322,84 @@ struct Queue {
     /// Per group of the scheduler, its id, the register of its `completed`
     /// word and the value last read there.
     completed: Vec<(GroupId, usize, u64)>,
-    /// Completions that found no room, as records, in order.
-    pending: VecDeque<Vec<u8>>,
+    /// Hot-lane completions that found no room on `HotComp`, in order.
+    pending_hot: VecDeque<Vec<u8>>,
+    /// Cold-lane maintenance completions that found no room on `ColdComp`, in order.
+    pending_cold: VecDeque<Vec<u8>>,
     /// The engine broke the ring's indices: the queue is served no more.
     broken: bool,
     /// The version of the buffer pool's runtime interface the queue pair's session agreed on:
     /// every record written to it is of that version ([`Carry::carry`]).
     version: u32,
+    /// Highest wire `RequestId` accepted per lane (`[Hot, Cold]`), enforcing R1 strict
+    /// monotonicity per lane even when `Lane::Hot` preempts an earlier-numbered `Lane::Cold`
+    /// request.
+    last_engine_id: [u64; 2],
+    /// Next strictly monotonic internal `RequestId` fed into [`BufferPool`] for this queue pair so
+    /// hot-over-cold reordering never triggers false R1 refusals inside `BufferPool::numbered`.
+    next_pool_id: u64,
+    /// Active requests translated from wire `(lane, engine_id)` to internal `pool_id`, decremented
+    /// per completion and removed once all expected completions (or a refusal) leave
+    /// [`Carry::carry`].
+    in_flight: BTreeMap<u64, InFlight>,
+    /// Live `Completion::Copy` wire-id -> pool-id mapping so a subsequent `Request::Finish { copy }`
+    /// translates back to the internal `pool_id` that [`BufferPool`] tracks. Retained across
+    /// refused `Finish` attempts so retries succeed, and removed once `Finish` settles.
+    active_copies: BTreeMap<u64, u64>,
+}
+
+impl Queue {
+    fn push_pending(&mut self, lane: Lane, record: Vec<u8>) {
+        match lane {
+            Lane::Hot => self.pending_hot.push_back(record),
+            Lane::Cold => self.pending_cold.push_back(record),
+        }
+    }
+}
+
+/// Priority lane on which the buffer pool writes `completion`.
+///
+/// Bulk/maintenance completions (`Listing`, `Evicted`, `Resized`) travel on [`Lane::Cold`] so a
+/// megabyte-scale cache listing or bulk eviction never head-of-line blocks latency-critical online
+/// completions and allocator upcalls on [`Lane::Hot`].
+const fn completion_lane(completion: &Completion) -> Lane {
+    match completion {
+        Completion::Listing { .. } | Completion::Evicted { .. } | Completion::Resized { .. } => {
+            Lane::Cold
+        }
+        _ => Lane::Hot,
+    }
+}
+
+const fn lane_index(lane: Lane) -> usize {
+    match lane {
+        Lane::Hot => 0,
+        Lane::Cold => 1,
+    }
+}
+
+const fn lane_code(lane: Lane) -> u8 {
+    match lane {
+        Lane::Hot => 0,
+        Lane::Cold => 1,
+    }
+}
+
+const fn lane_from_code(code: u8) -> Lane {
+    match code {
+        1 => Lane::Cold,
+        _ => Lane::Hot,
+    }
+}
+
+fn default_next_pool_id() -> u64 {
+    1
 }
 
 /// A queue pair's state beside the pool as a two-process handover passes it at the boundary: the
 /// register of each group's `completed` word with the value the predecessor last read there, the
-/// completions that found no room, in order, and whether the engine broke the ring's indices. Its
-/// descriptors travel apart ([`QueueDescriptors::COUNT`] per queue pair).
+/// hot and cold completions that found no room, in order, and whether the engine broke the ring's
+/// indices. Its descriptors travel apart ([`QueueDescriptors::COUNT`] per queue pair).
 #[derive(Serialize, Deserialize)]
 pub(super) struct QueueState {
     queue: QueueId,
@@ -302,6 +410,16 @@ pub(super) struct QueueState {
     /// version 16 alone, which every one of its sessions agreed on ([`unstated_version`]).
     #[serde(default = "unstated_version")]
     version: u32,
+    #[serde(default)]
+    pending_cold: Vec<Vec<u8>>,
+    #[serde(default)]
+    last_engine_id: [u64; 2],
+    #[serde(default = "default_next_pool_id")]
+    next_pool_id: u64,
+    #[serde(default)]
+    in_flight: Vec<InFlightState>,
+    #[serde(default)]
+    active_copies: Vec<(u64, u64)>,
 }
 
 /// The version of the runtime interface a queue pair handed over without one agreed on: the
@@ -324,6 +442,10 @@ pub(in crate::server) struct Boundary {
     retiring: Vec<String>,
     granted: Granters,
     seen: Seen,
+    #[serde(default)]
+    session_class_tokens: Vec<((ClientId, u8), u16)>,
+    #[serde(default)]
+    task_tokens: Vec<((QueueId, RequestId), u16)>,
 }
 
 /// What sees one pool's inputs at the thread's entry into the pool: the pool's log while an exec
@@ -440,8 +562,14 @@ impl Watch {
 }
 
 impl Deployment {
-    /// A new pool of `deployment`, watched as `trace` and `check` say.
-    pub(super) fn new(deployment: &str, limits: (u64, u64), trace: Option<&Path>) -> Self {
+    /// A new pool of `deployment`, watched as `trace` states and bounded per turn by
+    /// `maintenance_slice` (`ServerSettings::transfer_chunk()`).
+    pub(super) fn new(
+        deployment: &str,
+        limits: (u64, u64),
+        maintenance_slice: Duration,
+        trace: Option<&Path>,
+    ) -> Self {
         let pool = BufferPool::new(limits);
         Self {
             watch: Watch::new(deployment, &pool, trace),
@@ -455,6 +583,10 @@ impl Deployment {
             host_units: BTreeMap::new(),
             granted: BTreeMap::new(),
             seen: BTreeSet::new(),
+            maintenance_slice,
+            cold_cursor: 0,
+            session_class_tokens: BTreeMap::new(),
+            task_tokens: BTreeMap::new(),
         }
     }
 
@@ -475,6 +607,7 @@ impl Deployment {
                 queues: &mut self.queues,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
+                task_tokens: &mut self.task_tokens,
                 produced: &mut produced,
             };
             let _ = to.carry(output);
@@ -485,6 +618,7 @@ impl Deployment {
                 queues: &mut self.queues,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
+                task_tokens: &mut self.task_tokens,
                 produced: &mut produced,
             };
             match to.carry(output) {
@@ -526,6 +660,14 @@ impl Deployment {
             served.seen = served.pair.signals();
         }
         let order: Vec<QueueId> = self.queues.keys().copied().collect();
+        let maint_seen: Vec<Signals> = order.iter().map(|id| self.queues[id].seen).collect();
+        let maintenance_slice = self.maintenance_slice;
+        let hot_deadline = Instant::now() + maintenance_slice;
+        let cold_cursor = if order.is_empty() {
+            0
+        } else {
+            self.cold_cursor % order.len()
+        };
         let mut produced = Vec::new();
         let mut turn = Turn {
             to: Carry {
@@ -533,12 +675,18 @@ impl Deployment {
                 queues: &mut self.queues,
                 outstanding: &mut self.outstanding,
                 refused: &mut self.refused,
+                task_tokens: &mut self.task_tokens,
                 produced: &mut produced,
             },
+            session_class_tokens: &self.session_class_tokens,
             watch: &mut self.watch,
             now,
             phase: Phase::Registers { queue: 0, group: 0 },
             order,
+            maint_seen,
+            hot_deadline,
+            cold_cursor,
+            next_cold_cursor: cold_cursor,
             record: Vec::new(),
             late: None,
             busy: false,
@@ -553,11 +701,22 @@ impl Deployment {
         };
         // Drive online queue-pair inputs first: when no deterministic trace/switchover log is
         // recording, route queue-pair requests through `take_budgeted(..., 0)` so fast-path online
-        // requests complete in O(1) while O(N) maintenance requests (`List`, shrinking `Resize`,
-        // batch `Evict`) enqueue in O(1) and advance in bounded slices below. When `watch` is
-        // active, run synchronously so recorded completions match `log::replay` / `replay::replay`
-        // order exactly.
+        // requests complete in O(1) while O(N) maintenance requests (`List`, shrinking `SetTarget`,
+        // batch `Evict`) enqueue in O(1) and advance in time-bounded, hot-preemptive slices below.
+        // When `watch` is active, run synchronously so recorded completions match `log::replay` /
+        // `replay::replay` order exactly.
         while let Some(input) = turn.wait() {
+            // An empty `Request::Grow` either refuses synchronously (`Cause::Group`/`Cause::Class`)
+            // or succeeds synchronously with zero completions; remove any remaining `in_flight`
+            // entry right after this step drains so it never leaks.
+            let empty_grow = match &input {
+                PoolInput::Request {
+                    queue,
+                    id,
+                    request: Request::Grow { items, .. },
+                } if items.is_empty() => Some((*queue, *id)),
+                _ => None,
+            };
             match input {
                 PoolInput::Request { queue, id, request } if !turn.watch.watching() => {
                     self.pool.take_budgeted(queue, id, request, 0);
@@ -567,17 +726,34 @@ impl Deployment {
             while let Some(output) = self.pool.next() {
                 turn.perform(output);
             }
+            if let Some((queue, id)) = empty_grow
+                && let Some(served) = turn.to.queues.get_mut(&queue)
+            {
+                served.in_flight.remove(&id.0);
+            }
         }
         turn.account();
         if self.pool.has_pending_maintenance() {
-            let budget = if turn.watch.watching() {
-                usize::MAX
+            let mut more = true;
+            if turn.watch.watching() {
+                while self.pool.step_maintenance(usize::MAX) {}
+                while let Some(output) = self.pool.next() {
+                    turn.perform(output);
+                }
+                more = false;
             } else {
-                MAINTENANCE_BUDGET_PER_TURN
-            };
-            let more = self.pool.step_maintenance(budget);
-            while let Some(output) = self.pool.next() {
-                turn.perform(output);
+                let deadline = Instant::now() + maintenance_slice;
+                let mut quantum = 1usize;
+                while more {
+                    more = self.pool.step_maintenance(quantum);
+                    while let Some(output) = self.pool.next() {
+                        turn.perform(output);
+                    }
+                    if !more || turn.any_hot_signal() || Instant::now() >= deadline {
+                        break;
+                    }
+                    quantum = quantum.saturating_mul(2);
+                }
             }
             if !more && let Some(advance) = turn.again(true) {
                 Machine::take(&mut self.pool, advance);
@@ -593,8 +769,10 @@ impl Deployment {
             started,
             stopped,
             cap_lifts,
+            next_cold_cursor,
             ..
         } = turn;
+        self.cold_cursor = next_cold_cursor;
         self.ledger.report(deployment);
 
         for (queue, served) in &mut self.queues {
@@ -629,6 +807,7 @@ impl Deployment {
     /// copies, by the names of regions and memories. None for a task whose session closed before
     /// it started, which ended with it.
     fn start(&mut self, deployment: &str, task: (QueueId, RequestId)) -> Option<Notice> {
+        let tokens = self.task_tokens.remove(&task).unwrap_or(0);
         let pool = &self.pool;
         let epoch = pool.epoch(task.0.0)?;
         if let Some(work) = pool.import_work(task) {
@@ -666,6 +845,7 @@ impl Deployment {
             .into_iter()
             .map(|(key, reads, writes, from, to)| Copy {
                 key,
+                tokens,
                 reads: named(reads),
                 writes: named(writes),
                 from: memories(from),
@@ -688,6 +868,7 @@ struct Carry<'a> {
     queues: &'a mut BTreeMap<QueueId, Queue>,
     outstanding: &'a mut Outstanding,
     refused: &'a mut u64,
+    task_tokens: &'a mut BTreeMap<(QueueId, RequestId), u16>,
     produced: &'a mut Vec<(QueueId, RequestId, Completion)>,
 }
 
@@ -733,14 +914,38 @@ impl Carry<'_> {
                 Err(output) => return Some(*output),
             },
         };
-        // A request's completion ends its stay in the pool; number 0 responds to no request.
-        if id.0 != 0 {
-            service::span::end(
-                service::span::Stage::Held,
-                service::span::pool_id(queue.0, id.0),
-            );
-        }
+        let mut request_finished = id.0 != 0;
         if let Some(served) = self.queues.get_mut(&queue) {
+            let (out_lane, wire_id) = if id.0 == 0 {
+                (Lane::Hot, id)
+            } else if let Some(entry) = served.in_flight.get_mut(&id.0) {
+                let out_lane = entry.lane;
+                let wire_id = entry.engine_id;
+                let terminal =
+                    matches!(completion, Completion::Refused { .. }) || entry.remaining <= 1;
+                if terminal {
+                    if let Some(done) = served.in_flight.remove(&id.0) {
+                        if matches!(completion, Completion::Copy { .. }) {
+                            // `Completion::Copy` is the sole completion emitted for the copy
+                            // request's `pool_id`; remember `engine_copy_id -> pool_copy_id` so
+                            // `Request::Finish` translates it back cleanly.
+                            served.active_copies.insert(done.engine_id.0, id.0);
+                        } else if let Some(engine_copy_id) = done.finish_copy
+                            && !matches!(completion, Completion::Refused { .. })
+                        {
+                            // `Request::Finish` settled without refusal: retire the active copy
+                            // mapping now that `BufferPool::finished` consumed the copy.
+                            served.active_copies.remove(&engine_copy_id);
+                        }
+                    }
+                } else {
+                    entry.remaining -= 1;
+                    request_finished = false;
+                }
+                (out_lane, wire_id)
+            } else {
+                (completion_lane(&completion), id)
+            };
             // A session of a version before `Fixed` (`FIXED_SINCE`) is not told fixity: its
             // engine cannot read the record, and its allocator has nothing to learn it by. The
             // pool's ledgers still refuse the moves of fixed places it chooses, as the builds
@@ -768,35 +973,39 @@ impl Carry<'_> {
                         held: held.clone(),
                         arena: None,
                     }
-                    .encode(id, &mut record);
+                    .encode(wire_id, &mut record);
                 } else {
-                    completion.encode(id, &mut record);
+                    completion.encode(wire_id, &mut record);
                 }
-                served.pending.push_back(record);
+                served.push_pending(out_lane, record);
             }
+        }
+        // A request's terminal completion ends its stay in the pool; number 0 responds to no
+        // request, and multi-item `Request::Grow` keeps its span open until its last item settles.
+        if request_finished {
+            self.task_tokens.remove(&(queue, id));
+            service::span::end(
+                service::span::Stage::Held,
+                service::span::pool_id(queue.0, id.0),
+            );
         }
         self.produced.push((queue, id, completion));
         None
     }
 }
 
-/// Maximum requests taken from one queue pair in a single turn before advancing to the next
-/// queue pair and flushing completions and transfer notices. Keeps a bulk eviction flush on one
-/// session from head-of-line blocking a sibling session's handoff requests or delaying
-/// `StartTask` notices on the shared buffer-pool thread.
-const MAX_REQUESTS_PER_QUEUE_PER_TURN: usize = 4;
-
-/// Maximum entries of queued internal maintenance (`List`, shrinking `Resize`, batch `Evict`,
-/// `CommitUpdate`, `RollBack`, `EvictRegion`) advanced per buffer-pool turn so O(N) cache/region
-/// sweeps yield between turns while online queue-pair traffic runs in O(1) without stalling.
-const MAINTENANCE_BUDGET_PER_TURN: usize = 256;
-
-/// Where a turn is in giving the pool its inputs: the `completed` words of each queue pair in
-/// turn, then a bounded slice of requests from each, then the clock.
+/// Where a turn is in giving the pool its inputs:
+/// 1. moved `completed` registers across every queue pair,
+/// 2. round-robin drain of `Lane::Hot` online requests across all queue pairs (bounded by the
+///    configured `maintenance_slice` time budget),
+/// 3. at most one `Lane::Cold` maintenance request round-robin across queue pairs when `Lane::Hot`
+///    drained cleanly,
+/// 4. the monotonic clock tick.
 #[derive(Clone, Copy)]
 enum Phase {
     Registers { queue: usize, group: usize },
-    Requests { queue: usize, taken: usize },
+    HotRequests { queue: usize, any_in_pass: bool },
+    ColdRequests { checked: usize },
     Clock,
     Done,
 }
@@ -806,11 +1015,23 @@ enum Phase {
 /// gives after each.
 struct Turn<'a> {
     to: Carry<'a>,
+    session_class_tokens: &'a BTreeMap<(ClientId, u8), u16>,
     watch: &'a mut Watch,
     now: u64,
     phase: Phase,
     /// The queue pairs, in the order the turn reads them.
     order: Vec<QueueId>,
+    /// Per-queue `Signals` sampled strictly before the last empty `Lane::Hot` probe on that queue,
+    /// allowing `any_hot_signal()` to preempt maintenance immediately on any new hot/register
+    /// publication without altering `Queue::seen` used for sleep arming.
+    maint_seen: Vec<Signals>,
+    /// Time ceiling for draining `Lane::Hot` sweeps before yielding to flush notices and jobs; a
+    /// zero `maintenance_slice` bounds hot draining to a single round-robin sweep per turn.
+    hot_deadline: Instant,
+    /// Starting round-robin queue index for `Lane::Cold` in this turn.
+    cold_cursor: usize,
+    /// Next round-robin cursor persisted back to [`Deployment::cold_cursor`] after this turn.
+    next_cold_cursor: usize,
     record: Vec<u8>,
     /// Whether the clock passed a task's deadline, once the pool said.
     late: Option<bool>,
@@ -973,11 +1194,31 @@ impl Turn<'_> {
         })
     }
 
-    /// The next request of the queue pair `queue` the pool takes: a reply consumes the token
-    /// it names, and one that names nothing held is dropped. Any other request is taken and
+    /// Whether any live queue pair received a new `Lane::Hot` request or register publication
+    /// since its last empty `Lane::Hot` probe in this turn, signalling maintenance to yield
+    /// immediately so online traffic never waits behind background sweeps.
+    fn any_hot_signal(&self) -> bool {
+        self.order.iter().enumerate().any(|(idx, id)| {
+            let Some(served) = self.to.queues.get(id) else {
+                return false;
+            };
+            let baseline = self.maint_seen[idx];
+            if served.broken || served.pair.signals() == baseline {
+                return false;
+            }
+            let arrived = !served
+                .pair
+                .arm(Interest::HOT_RECORDS | Interest::REGISTERS, baseline);
+            served.pair.disarm();
+            arrived
+        })
+    }
+
+    /// The next request on `lane` of the queue pair `queue` the pool takes: a reply consumes the
+    /// token it names, and one that names nothing held is dropped. Any other request is taken and
     /// handed once the queue pair's words were read again ([`Turn::hand_taken`]); the trace
     /// keeps each record as the pool is handed it.
-    fn request(&mut self, queue: usize) -> Option<PoolInput> {
+    fn request_on(&mut self, queue: usize, lane: Lane) -> Option<PoolInput> {
         let deployment = self.to.deployment;
         let id = *self.order.get(queue)?;
         loop {
@@ -985,11 +1226,14 @@ impl Turn<'_> {
             if served.broken {
                 return None;
             }
-            match served.pair.next_request(&mut self.record) {
+            if lane == Lane::Hot {
+                self.maint_seen[queue] = served.pair.signals();
+            }
+            match served.pair.next_request_on(lane, &mut self.record) {
                 Ok(true) => {}
                 Ok(false) => return None,
                 Err(error) => {
-                    tracing::warn!(deployment, scheduler = id.1, %error, "an engine broke its submission queue; it is served no more");
+                    tracing::warn!(deployment, scheduler = id.1, ?lane, %error, "an engine broke its submission queue; it is served no more");
                     served.broken = true;
                     return None;
                 }
@@ -1015,28 +1259,71 @@ impl Turn<'_> {
                         "a scheduler replied to nothing the buffer pool asked; the reply is dropped"
                     );
                 }
-                Ok((number, request)) => {
-                    let held = service::span::pool_id(id.0, number.0);
+                Ok((number, mut request)) => {
+                    let li = lane_index(lane);
+                    if number.0 == 0 || number.0 <= served.last_engine_id[li] {
+                        let refused = Completion::Refused {
+                            cause: Cause::Request,
+                        };
+                        let mut response = Vec::new();
+                        refused.encode(number, &mut response);
+                        served.push_pending(lane, response);
+                        continue;
+                    }
+                    served.last_engine_id[li] = number.0;
+                    let pool_id = RequestId(number.0.max(served.next_pool_id));
+                    served.next_pool_id = pool_id.0.saturating_add(1);
+                    let remaining = match &request {
+                        Request::Grow { items, .. } => items.len().max(1),
+                        _ => 1,
+                    };
+                    let mut finish_copy = None;
+                    if let Request::Finish { copy, .. } = &mut request
+                        && let Some(&pool_copy) = served.active_copies.get(&copy.0)
+                    {
+                        finish_copy = Some(copy.0);
+                        *copy = RequestId(pool_copy);
+                    }
+                    if let Request::Prefetch { class, .. } = &request {
+                        let tokens = self
+                            .session_class_tokens
+                            .get(&(id.0, *class))
+                            .copied()
+                            .unwrap_or(0);
+                        self.to.task_tokens.insert((id, pool_id), tokens);
+                    }
+                    served.in_flight.insert(
+                        pool_id.0,
+                        InFlight {
+                            lane,
+                            engine_id: number,
+                            remaining,
+                            finish_copy,
+                        },
+                    );
+                    let mut logged = Vec::new();
+                    request.encode(pool_id, &mut logged);
+                    let held = service::span::pool_id(id.0, pool_id.0);
                     service::span::begin(service::span::Stage::Held, held);
                     let input = PoolInput::Request {
                         queue: id,
-                        id: number,
+                        id: pool_id,
                         request,
                     };
-                    self.taken = Some((queue, self.record.clone(), input));
+                    self.taken = Some((queue, logged, input));
                     return self.hand_taken();
                 }
                 Err(error) => {
                     self.watch
                         .acted(deployment, || Input::Request(id, record.clone()));
-                    tracing::warn!(deployment, scheduler = id.1, %error, "an engine submitted a record of no request");
+                    tracing::warn!(deployment, scheduler = id.1, ?lane, %error, "an engine submitted a record of no request");
                     if let Some(number) = storage::runtime::number(&self.record) {
                         let refused = Completion::Refused {
                             cause: Cause::Request,
                         };
                         let mut response = Vec::new();
                         refused.encode(number, &mut response);
-                        served.pending.push_back(response);
+                        served.push_pending(lane, response);
                     }
                 }
             }
@@ -1121,27 +1408,65 @@ impl Turn<'_> {
                             queue: queue + 1,
                             group: 0,
                         }
+                    } else if self.order.is_empty() {
+                        Phase::Clock
                     } else {
-                        Phase::Requests { queue: 0, taken: 0 }
+                        Phase::HotRequests {
+                            queue: 0,
+                            any_in_pass: false,
+                        }
                     };
                 }
-                Phase::Requests { queue, taken } => {
-                    if taken < MAX_REQUESTS_PER_QUEUE_PER_TURN
-                        && let Some(input) = self.request(queue)
-                    {
-                        self.phase = Phase::Requests {
-                            queue,
-                            taken: taken + 1,
+                Phase::HotRequests { queue, any_in_pass } => {
+                    let hot_deadline = self.hot_deadline;
+                    let hot_budget_ok = || Instant::now() < hot_deadline;
+                    if let Some(input) = self.request_on(queue, Lane::Hot) {
+                        let next = queue + 1;
+                        self.phase = if next < self.order.len() {
+                            Phase::HotRequests {
+                                queue: next,
+                                any_in_pass: true,
+                            }
+                        } else if hot_budget_ok() {
+                            Phase::HotRequests {
+                                queue: 0,
+                                any_in_pass: false,
+                            }
+                        } else {
+                            Phase::Clock
                         };
                         return Some(input);
                     }
-                    self.phase = if queue + 1 < self.order.len() {
-                        Phase::Requests {
-                            queue: queue + 1,
-                            taken: 0,
+                    let next = queue + 1;
+                    self.phase = if next < self.order.len() {
+                        Phase::HotRequests {
+                            queue: next,
+                            any_in_pass,
                         }
-                    } else {
+                    } else if any_in_pass && hot_budget_ok() {
+                        Phase::HotRequests {
+                            queue: 0,
+                            any_in_pass: false,
+                        }
+                    } else if any_in_pass {
                         Phase::Clock
+                    } else {
+                        Phase::ColdRequests { checked: 0 }
+                    };
+                }
+                Phase::ColdRequests { checked } => {
+                    if checked >= self.order.len() {
+                        self.phase = Phase::Clock;
+                        continue;
+                    }
+                    let queue = (self.cold_cursor + checked) % self.order.len();
+                    if let Some(input) = self.request_on(queue, Lane::Cold) {
+                        self.next_cold_cursor = (queue + 1) % self.order.len();
+                        self.phase = Phase::Clock;
+                        return Some(input);
+                    }
+                    self.phase = Phase::ColdRequests {
+                        checked: checked + 1,
                     };
                 }
                 Phase::Clock => {
@@ -1155,22 +1480,49 @@ impl Turn<'_> {
 }
 
 impl Queue {
-    /// Writes the pending completions in order, as far as the completion
-    /// queue has room.
+    /// Writes pending hot and cold completions to their respective completion rings in order,
+    /// independently per lane so a full `ColdComp` never blocks `HotComp`.
     fn flush(&mut self, deployment: &str, queue: QueueId) {
-        while let Some(record) = self.pending.front() {
-            if self.broken {
+        Self::flush_lane(
+            &mut self.pair,
+            &mut self.pending_hot,
+            &mut self.broken,
+            Lane::Hot,
+            deployment,
+            queue,
+        );
+        Self::flush_lane(
+            &mut self.pair,
+            &mut self.pending_cold,
+            &mut self.broken,
+            Lane::Cold,
+            deployment,
+            queue,
+        );
+    }
+
+    fn flush_lane(
+        pair: &mut QueuePair,
+        pending: &mut VecDeque<Vec<u8>>,
+        broken: &mut bool,
+        lane: Lane,
+        deployment: &str,
+        queue: QueueId,
+    ) {
+        while let Some(record) = pending.front() {
+            if *broken {
                 return;
             }
-            if record.len() > self.pair.max_record() {
+            if record.len() > pair.max_record_on(lane) {
                 tracing::warn!(
                     deployment,
                     scheduler = queue.1,
+                    ?lane,
                     bytes = record.len(),
                     "a completion is longer than its ring holds; its request is refused"
                 );
                 let Some(id) = storage::runtime::number(record) else {
-                    self.pending.pop_front();
+                    pending.pop_front();
                     continue;
                 };
                 let mut refused = Vec::new();
@@ -1178,17 +1530,17 @@ impl Queue {
                     cause: Cause::Request,
                 }
                 .encode(id, &mut refused);
-                self.pending[0] = refused;
+                pending[0] = refused;
                 continue;
             }
-            match self.pair.complete(record) {
+            match pair.complete_on(lane, record) {
                 Ok(true) => {
-                    self.pending.pop_front();
+                    pending.pop_front();
                 }
                 Ok(false) => return,
                 Err(error) => {
-                    tracing::warn!(deployment, scheduler = queue.1, %error, "an engine broke its completion queue; it is served no more");
-                    self.broken = true;
+                    tracing::warn!(deployment, scheduler = queue.1, ?lane, %error, "an engine broke its completion queue; it is served no more");
+                    *broken = true;
                 }
             }
         }
@@ -1251,9 +1603,16 @@ impl Deployment {
         self.watch.log_failed = false;
     }
 
-    /// Bounds the tasks this deployment's pool starts from now on ([`BufferPool::set_deadlines`]).
-    pub(super) fn set_deadlines(&mut self, transfer: Duration, put: Duration) {
+    /// Bounds the tasks this deployment's pool starts from now on ([`BufferPool::set_deadlines`])
+    /// and updates the per-turn maintenance time slice (`ServerSettings::transfer_chunk()`).
+    pub(super) fn set_deadlines(
+        &mut self,
+        transfer: Duration,
+        put: Duration,
+        maintenance_slice: Duration,
+    ) {
         self.pool.set_deadlines(transfer, put);
+        self.maintenance_slice = maintenance_slice;
     }
 
     /// Starts recording this pool's trace in `trace` from its current image after delivering
@@ -1266,17 +1625,20 @@ impl Deployment {
         self.watch = Watch::new(deployment, &self.pool, trace);
     }
 
-    /// Arms every live queue pair of this deployment for sleep ([`QueuePair::arm`]); returns
-    /// `false` as soon as an engine published work since the turn looked or bounded maintenance
-    /// work remains queued.
+    /// Arms every live queue pair of this deployment for sleep ([`QueuePair::arm`]) using exact
+    /// per-lane 2-sided interest bits; returns `false` as soon as an engine published work since
+    /// the turn looked or bounded maintenance work remains queued.
     pub(super) fn arm_queues(&self) -> bool {
         if self.pool.has_pending_maintenance() {
             return false;
         }
         for served in self.queues.values().filter(|served| !served.broken) {
-            let mut interest = Interest::RECORDS | Interest::REGISTERS;
-            if !served.pending.is_empty() {
-                interest |= Interest::ROOM;
+            let mut interest = Interest::HOT_RECORDS | Interest::COLD_RECORDS | Interest::REGISTERS;
+            if !served.pending_hot.is_empty() {
+                interest |= Interest::HOT_ROOM;
+            }
+            if !served.pending_cold.is_empty() {
+                interest |= Interest::COLD_ROOM;
             }
             if !served.pair.arm(interest, served.seen) {
                 return false;
@@ -1419,29 +1781,6 @@ impl Deployment {
             peer_mapped_units
         };
         Ok((segments, reported_units, sessions))
-    }
-
-    /// Reads the authoritative arena reach, pinned running reach, and unheld cached keys strictly
-    /// past `bound_bytes` for device region `region` directly from [`BufferPool`].
-    pub(super) fn tail(
-        &self,
-        deployment: &str,
-        region: &str,
-        bound_bytes: u64,
-    ) -> Result<(u64, u64, Vec<::storage::Key>), String> {
-        let number = self
-            .pool
-            .region_number(region)
-            .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
-        let reach_bytes = self.pool.region_reach(number);
-        let running_reach_bytes = self.pool.running_reach(number);
-        let unheld_keys = self
-            .pool
-            .tail_unheld_blocks(number, bound_bytes)
-            .into_iter()
-            .map(|(_, key, _)| ::storage::Key(key.0))
-            .collect();
-        Ok((reach_bytes, running_reach_bytes, unheld_keys))
     }
 
     /// Whether this host's ledger sees the storage of the region whose table is `table`: it
@@ -1590,14 +1929,32 @@ impl Deployment {
                         .zip(&completed)
                         .map(|(group, register)| (*group, *register as usize, 0))
                         .collect(),
-                    pending: VecDeque::new(),
+                    pending_hot: VecDeque::new(),
+                    pending_cold: VecDeque::new(),
                     broken: false,
                     version,
+                    last_engine_id: [0; 2],
+                    next_pool_id: 1,
+                    in_flight: BTreeMap::new(),
+                    active_copies: BTreeMap::new(),
                 },
             ));
             registers.push(Registers { completed });
         }
         self.queues.extend(queues);
+        // Record exact per-block token counts declared by each class (`Context::Appended`) so
+        // remote prefetch completions never hardcode a block size.
+        for (idx, class) in open.classes.iter().enumerate() {
+            let tokens = match class.context {
+                Some(Context::Appended { positions }) => {
+                    u16::try_from(positions).unwrap_or(u16::MAX)
+                }
+                _ => 0,
+            };
+            if let Ok(class_id) = u8::try_from(idx) {
+                self.session_class_tokens.insert((client, class_id), tokens);
+            }
+        }
         // A region the session names is no longer retiring: the pool reopened it.
         for (region, &(_, units)) in open.regions.iter().zip(&regions) {
             self.retiring.remove(&region.name);
@@ -1649,10 +2006,13 @@ impl Deployment {
         if self.watch.watching() {
             self.pool.end(client);
         } else {
-            self.pool.end_budgeted(client, MAINTENANCE_BUDGET_PER_TURN);
+            self.pool.end_budgeted(client, 0);
         }
         self.watch.acted(deployment, || Input::Close(client));
         self.queues.retain(|queue, _| queue.0 != client);
+        self.session_class_tokens
+            .retain(|&(session, _), _| session != client);
+        self.task_tokens.retain(|&(queue, _), _| queue.0 != client);
         // The questions the pool asked the session's allocators as it closed are held with the
         // others; the session's then go unanswered and its moves end unfinished, which the
         // trace's close states. Flush any completions produced while settling those unanswered
@@ -1683,8 +2043,7 @@ impl Deployment {
         let retired = if self.watch.watching() {
             self.pool.retire_region(number)
         } else {
-            self.pool
-                .retire_region_budgeted(number, MAINTENANCE_BUDGET_PER_TURN)
+            self.pool.retire_region_budgeted(number, 0)
         };
         self.watch
             .acted(deployment, || Input::RetireRegion(region.to_owned()));
@@ -1692,6 +2051,7 @@ impl Deployment {
         self.deliver(deployment);
         if retired {
             self.retiring.remove(region);
+            self.host_units.remove(region);
         } else {
             self.retiring.insert(region.to_owned());
         }
@@ -1746,8 +2106,7 @@ impl Deployment {
         let (retired, unnamed) = if self.watch.watching() {
             self.pool.detach_host(client, number)
         } else {
-            self.pool
-                .detach_host_budgeted(client, number, MAINTENANCE_BUDGET_PER_TURN)
+            self.pool.detach_host_budgeted(client, number, 0)
         };
         self.watch
             .acted(deployment, || Input::DetachHost(client, region.to_owned()));
@@ -1808,8 +2167,7 @@ impl Deployment {
         if self.watch.watching() {
             self.pool.commit_update(epoch);
         } else {
-            self.pool
-                .commit_update_budgeted(epoch, MAINTENANCE_BUDGET_PER_TURN);
+            self.pool.commit_update_budgeted(epoch, 0);
         }
         self.watch.acted(deployment, || Input::Publish(epoch));
     }
@@ -1819,8 +2177,7 @@ impl Deployment {
         if self.watch.watching() {
             self.pool.roll_back(epoch);
         } else {
-            self.pool
-                .roll_back_budgeted(epoch, MAINTENANCE_BUDGET_PER_TURN);
+            self.pool.roll_back_budgeted(epoch, 0);
         }
         self.watch.acted(deployment, || Input::RollBack(epoch));
     }
@@ -1833,12 +2190,14 @@ impl Deployment {
 
     /// Marks a task ended ([`BufferPool::ended`]).
     pub(super) fn ended(&mut self, deployment: &str, task: (QueueId, RequestId), ok: bool) {
+        self.task_tokens.remove(&task);
         self.pool.ended(task, ok);
         self.watch.acted(deployment, || Input::Ended(task, ok));
     }
 
     /// Marks a task's executor lost ([`BufferPool::lost`]).
     pub(super) fn lost(&mut self, deployment: &str, task: (QueueId, RequestId)) {
+        self.task_tokens.remove(&task);
         self.pool.lost(task);
         self.watch.acted(deployment, || Input::Lost(task));
     }
@@ -1960,9 +2319,28 @@ impl Deployment {
                     .iter()
                     .map(|(group, register, value)| (*group, *register as u64, *value))
                     .collect(),
-                pending: served.pending.iter().cloned().collect(),
+                pending: served.pending_hot.iter().cloned().collect(),
                 broken: served.broken,
                 version: served.version,
+                pending_cold: served.pending_cold.iter().cloned().collect(),
+                last_engine_id: served.last_engine_id,
+                next_pool_id: served.next_pool_id,
+                in_flight: served
+                    .in_flight
+                    .iter()
+                    .map(|(&pool_id, entry)| InFlightState {
+                        pool_id,
+                        lane: lane_code(entry.lane),
+                        engine_id: entry.engine_id.0,
+                        remaining: u32::try_from(entry.remaining).unwrap_or(u32::MAX),
+                        finish_copy: entry.finish_copy,
+                    })
+                    .collect(),
+                active_copies: served
+                    .active_copies
+                    .iter()
+                    .map(|(&engine_id, &pool_id)| (engine_id, pool_id))
+                    .collect(),
             });
         }
         Ok(Boundary {
@@ -1976,6 +2354,16 @@ impl Deployment {
                 .map(|(entry, epoch)| (entry.clone(), *epoch))
                 .collect(),
             seen: self.seen.iter().cloned().collect(),
+            session_class_tokens: self
+                .session_class_tokens
+                .iter()
+                .map(|(&key, &tokens)| (key, tokens))
+                .collect(),
+            task_tokens: self
+                .task_tokens
+                .iter()
+                .map(|(&key, &tokens)| (key, tokens))
+                .collect(),
         })
     }
 
@@ -1997,6 +2385,7 @@ impl Deployment {
         boundary: Boundary,
         descriptors: &mut impl Iterator<Item = OwnedFd>,
         limits: (u64, u64),
+        maintenance_slice: Duration,
     ) -> io::Result<Self> {
         let failed = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
         crate::buffer_pool::log::replay(&mut pool, &mut held, &boundary.records)
@@ -2013,13 +2402,15 @@ impl Deployment {
             ))
         })?;
         // The server's options start a watch of the pool once it serves.
-        let mut hosted = Self::new(deployment, limits, None);
+        let mut hosted = Self::new(deployment, limits, maintenance_slice, None);
         hosted.pool = pool;
         hosted.outstanding = held.outstanding;
         hosted.next = boundary.next;
         hosted.retiring = boundary.retiring.into_iter().collect();
         hosted.granted = boundary.granted.into_iter().collect();
         hosted.seen = boundary.seen.into_iter().collect();
+        hosted.session_class_tokens = boundary.session_class_tokens.into_iter().collect();
+        hosted.task_tokens = boundary.task_tokens.into_iter().collect();
         for queue in boundary.queues {
             let descriptors_of_queue = QueueDescriptors::take(descriptors)
                 .ok_or_else(|| failed("a queue pair's descriptors are missing".to_owned()))?;
@@ -2034,9 +2425,30 @@ impl Deployment {
                         .into_iter()
                         .map(|(group, register, value)| (group, register as usize, value))
                         .collect(),
-                    pending: queue.pending.into(),
+                    pending_hot: queue.pending.into(),
+                    pending_cold: queue.pending_cold.into(),
                     broken: queue.broken,
                     version: queue.version,
+                    last_engine_id: queue.last_engine_id,
+                    next_pool_id: queue.next_pool_id.max(1),
+                    in_flight: queue
+                        .in_flight
+                        .into_iter()
+                        .map(|entry| {
+                            (
+                                entry.pool_id,
+                                InFlight {
+                                    lane: lane_from_code(entry.lane),
+                                    engine_id: RequestId(entry.engine_id),
+                                    remaining: usize::try_from(entry.remaining)
+                                        .unwrap_or(usize::MAX)
+                                        .max(1),
+                                    finish_copy: entry.finish_copy,
+                                },
+                            )
+                        })
+                        .collect(),
+                    active_copies: queue.active_copies.into_iter().collect(),
                 },
             );
         }

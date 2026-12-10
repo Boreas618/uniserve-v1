@@ -113,9 +113,51 @@ pub struct Server {
     /// `Borrowed`) sliced across [`Self::turn`] iterations so switchover bursts never stall the
     /// main event loop.
     pending_plan_notices: VecDeque<sessions::Pending>,
-    /// Lazy background channel for closing multi-megabyte retired host `memfd` descriptors off the
-    /// main loop so kernel `shmem_evict_inode` page reclamation does not stall `Server::turn`.
-    host_fd_closer: Option<mpsc::Sender<OwnedFd>>,
+    /// Lazy background thread for closing retired host `memfd` descriptors off the main loop so
+    /// kernel `shmem_evict_inode` page reclamation never stalls `Server::turn`.
+    host_fd_closer: Option<HostFdCloser>,
+}
+
+/// Background closer thread for retired host `memfd` descriptors so kernel `shmem_evict_inode`
+/// reclamation never stalls `Server::turn`; joins cleanly when dropped.
+pub(super) struct HostFdCloser {
+    tx: Option<mpsc::Sender<OwnedFd>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HostFdCloser {
+    pub(super) fn send(&mut self, descriptor: OwnedFd) -> Result<(), OwnedFd> {
+        match &self.tx {
+            Some(tx) => tx.send(descriptor).map_err(|error| error.0),
+            None => Err(descriptor),
+        }
+    }
+
+    pub(super) fn spawn(descriptor: OwnedFd) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<OwnedFd>();
+        let handle = std::thread::Builder::new()
+            .name("hlse-host-fd-close".into())
+            .spawn(move || {
+                while let Ok(fd) = rx.recv() {
+                    drop(fd);
+                }
+            })
+            .ok()?;
+        let _ = tx.send(descriptor);
+        Some(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for HostFdCloser {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Server {
@@ -216,6 +258,7 @@ impl Server {
             sessions,
             directory,
             trace,
+            host_fd_closer,
             ..
         } = self;
         drop((
@@ -229,7 +272,7 @@ impl Server {
             directory,
             trace,
         ));
-        let heavy = (store, sessions, transfers);
+        let heavy = (store, sessions, transfers, host_fd_closer);
         let _ = std::thread::Builder::new()
             .name("storage-retire".into())
             .spawn(move || drop(heavy));
@@ -296,7 +339,15 @@ impl Server {
     /// Fails when the wait fails, the buffer pools' thread ended, or the successor did not
     /// answer a boundary that left (`succession`).
     pub fn run(&mut self, control: &Control, lock: &service::host::SocketLock) -> io::Result<bool> {
+        struct StoppedGuard<'a>(&'a Control);
+        impl Drop for StoppedGuard<'_> {
+            fn drop(&mut self) {
+                self.0.note_stopped();
+            }
+        }
+        let _stopped = StoppedGuard(control);
         platform::set_slow_op_sink(service::warn_slow_op);
+        control.set_transfer_ready(self.transfer_ready());
         let mut poll_now = false;
         while !control.stopping() {
             if control.child_restarts_suppressed() {
@@ -318,6 +369,7 @@ impl Server {
                 return Ok(true);
             }
             poll_now = self.turn(control.wake(), poll_now)?;
+            control.set_transfer_ready(self.transfer_ready());
         }
         // The state the server stops with, after the last input its ledger took.
         self.traced(|_| serde_json::json!({ "kind": "stop" }));
