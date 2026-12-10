@@ -1539,6 +1539,7 @@ fn target_host(request: &Request) -> Option<&str> {
         Some(request::Kind::Spans(query)) => Some(query.host.as_str()),
         Some(request::Kind::CopySource(copy)) => Some(copy.host.as_str()),
         Some(request::Kind::Describe(describe)) => Some(describe.host.as_str()),
+        Some(request::Kind::Gpus(query)) => Some(query.host.as_str()),
         Some(request::Kind::Stop(_) | request::Kind::Nodes(_)) | None => None,
     }
 }

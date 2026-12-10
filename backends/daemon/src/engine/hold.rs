@@ -357,6 +357,7 @@ mod tests {
             state: proto::request::wire::EngineState::Serving as i32,
             info: None,
             error: String::new(),
+            fault: None,
         };
         link.deliver(&proto::request::wire::FromEngine {
             kind: Some(proto::request::wire::from_engine::Kind::State(serving)),

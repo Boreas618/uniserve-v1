@@ -607,3 +607,94 @@ async fn engine_loss_during_stopping_does_not_restart_engine() {
     );
     engine.shutdown().await.expect("shutdown after engine loss");
 }
+
+/// A multi-host replica monitors every peer engine in addition to the scheduler node: when a
+/// peer reports a structured device fault while the scheduler node stays `Serving`,
+/// `Replica::watch_engine` wakes immediately, terminates both the scheduler node and the peer,
+/// and surfaces the peer's fault reason in the hold state.
+#[tokio::test]
+async fn multi_host_peer_loss_wakes_replica_watch_and_terminates_both_hosts() {
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use proto::request::wire::{self, from_engine};
+
+    let stops = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let supervision = {
+        let stops = Arc::clone(&stops);
+        crate::test_support::Supervision::serve(move |engine| {
+            service::lock(&stops).push(engine);
+            Ok(())
+        })
+    };
+    let make_client = |engine_id: u64, host: &str| {
+        let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = service::Connection::new(daemon).unwrap();
+        let writer = reader.writer().unwrap();
+        let client = EngineClient::new(
+            reader,
+            writer,
+            1,
+            crate::test_support::engine_info(),
+            EngineState::Serving,
+            Box::new(|_| {}),
+            EngineProcess {
+                engine: engine_id,
+                processes: supervision.processes.clone(),
+                control: None,
+            },
+        )
+        .unwrap()
+        .on_host(host);
+        (client, service::Connection::new(link).unwrap())
+    };
+
+    let (leader_raw, _leader_link) = make_client(20, "host-a");
+    let (peer_raw, mut peer_link) = make_client(21, "host-b");
+    let world = Arc::new(leader_raw.with_peers(vec![peer_raw]));
+    let engine = leader_over("multi-host-peer-loss".into(), vec![Arc::clone(&world)]);
+    let replica = Arc::clone(&engine.replicas()[0]);
+    let mut hold_targets = replica.hold.targets();
+
+    // Peer fails with a structured device fault while the scheduler node stays Serving.
+    peer_link
+        .deliver(&wire::FromEngine {
+            kind: Some(from_engine::Kind::State(wire::State {
+                state: wire::EngineState::Failed as i32,
+                info: None,
+                error: "peer GPU 0 sticky ECC fault".to_owned(),
+                fault: Some(wire::Fault {
+                    kind: wire::FaultKind::Device as i32,
+                    reason: "peer GPU 0 sticky ECC fault".to_owned(),
+                    device: Some(0),
+                }),
+            })),
+        })
+        .unwrap();
+
+    // `watch_engine` must detect the peer failure, terminate both engines (20 and 21), and
+    // transition the hold out of the dead engine (into Closed, since this test replica has no
+    // EngineControl to respawn).
+    let closed_reason = tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        loop {
+            if let crate::engine::hold::HoldTarget::Closed(reason) =
+                hold_targets.borrow_and_update().clone()
+            {
+                return reason;
+            }
+            hold_targets.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("replica must react promptly to multi-host peer failure");
+    assert!(
+        closed_reason.contains("peer GPU 0 sticky ECC fault"),
+        "{closed_reason}"
+    );
+
+    let mut stopped = service::lock(&stops).clone();
+    stopped.sort_unstable();
+    assert_eq!(
+        stopped,
+        vec![20, 21],
+        "both scheduler host and peer host engines must be terminated"
+    );
+}

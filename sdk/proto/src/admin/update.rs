@@ -380,6 +380,16 @@ impl Failure {
         }
     }
 
+    /// Converts a structured engine [`crate::process::Fault`] into an admin [`Failure`],
+    /// preserving its kind, reason, and device ordinal.
+    pub fn of_fault(fault: &crate::process::Fault) -> Self {
+        Self {
+            kind: FailureKind::Fault(fault.kind()),
+            reason: fault.reason.clone(),
+            device: fault.device,
+        }
+    }
+
     /// The failure an engine's report states, or `None` for a report that
     /// states none: an acknowledgement, a lifecycle state, an ask for room or
     /// of a package's outbound connection, or a failed preparation, which drops
@@ -388,11 +398,7 @@ impl Failure {
         use crate::process::report::Kind;
         let kind = report.kind.as_ref()?;
         match kind {
-            Kind::Fault(fault) => Some(Self {
-                kind: FailureKind::Fault(fault.kind()),
-                reason: fault.reason.clone(),
-                device: fault.device,
-            }),
+            Kind::Fault(fault) => Some(Self::of_fault(fault)),
             Kind::Stalled(stalled) => Some(Self::new(
                 FailureKind::Stalled,
                 format!(

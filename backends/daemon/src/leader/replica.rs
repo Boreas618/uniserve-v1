@@ -206,6 +206,10 @@ pub(crate) struct Replica {
     sampled_traffic: AtomicBool,
     /// Host-RAM write-ahead log shared across the leader daemon's replicas.
     pub(super) wal: Arc<Wal>,
+    /// Automatic GPU failover notification sender attached by [`super::replicas::Replicas`].
+    failover: std::sync::Mutex<
+        Option<tokio::sync::mpsc::UnboundedSender<super::failover::FailoverRequest>>,
+    >,
 }
 
 /// How long a replica's engine may take a program: building the target's modules compiles them.
@@ -321,6 +325,7 @@ impl Replica {
             stopping: AtomicBool::new(false),
             sampled_traffic: AtomicBool::new(false),
             wal,
+            failover: std::sync::Mutex::new(None),
         });
         match client {
             Some(client) => hold.set_target(HoldTarget::Engine(client)),
@@ -334,6 +339,21 @@ impl Replica {
     /// Subscribes to changes in this replica's request hold.
     pub(super) fn hold_changes(&self) -> HoldChanges {
         self.hold.changes()
+    }
+
+    /// Attaches the failover notification channel used when live NVML reports a GPU of this
+    /// replica requires hardware recovery.
+    pub(super) fn set_failover(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<super::failover::FailoverRequest>,
+    ) {
+        *service::lock(&self.failover) = Some(tx);
+    }
+
+    /// Closes this replica's request hold with `reason` (for example when no healthy free GPU can
+    /// serve failover).
+    pub(crate) fn close(&self, reason: String) {
+        self.hold.set_target(HoldTarget::Closed(reason));
     }
 
     /// Updates the live per-request migration ceiling applied by this replica's migrator.
@@ -1226,19 +1246,15 @@ impl Replica {
     /// Replaces the serving engine this replica lost as its failure domain's rules decide, and
     /// applies every action they return.
     ///
-    /// A domain whose every member keeps a parked standby promotes them all in place; once each
-    /// serves, the rules stop the generation the promotion replaced, and the daemon's supervision
-    /// stops it ([`Self::promote`]). A domain that cannot, and one whose promotion fails, is
-    /// replaced by a relaunch: the rules take its next generations from the deployment's one
-    /// allocator, end its standbys and stop its other members' serving engines, and the domain
-    /// starts again at those generations ([`Self::recover`]). A replica whose engine no rules
-    /// cover starts again at fresh ones.
-    async fn replace_lost(self: &Arc<Self>) -> Replacement {
+    /// Consumes the real structured [`proto::admin::Failure`] observed from the engine's `State`
+    /// announcement (or `ProcessExit` when the process vanished without reporting one) and the
+    /// failing host identity when known.
+    async fn replace_lost(
+        self: &Arc<Self>,
+        failed_host: Option<&str>,
+        failure: &proto::admin::Failure,
+    ) -> Replacement {
         let starting = self.standby_starting.lock().await;
-        let failure = proto::admin::Failure::new(
-            proto::admin::FailureKind::ProcessExit,
-            "the serving engine ended".to_owned(),
-        );
         let control = self.control();
         let (actions, cleared) = {
             let mut guard = service::lock(&self.standby);
@@ -1246,8 +1262,23 @@ impl Replica {
                 .1
                 .as_mut()
                 .and_then(|standbys| {
-                    let host = standbys.domains().first()?.first()?.host.clone();
-                    let actions = standbys.failed(&host, &failure);
+                    let host = failed_host
+                        .filter(|candidate| {
+                            standbys
+                                .domains()
+                                .iter()
+                                .flatten()
+                                .any(|member| member.host == *candidate)
+                        })
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            standbys
+                                .domains()
+                                .first()
+                                .and_then(|domain| domain.first())
+                                .map(|member| member.host.clone())
+                        })?;
+                    let actions = standbys.failed(&host, failure);
                     Some(match &control {
                         Some(control) => allocate(standbys, control, actions),
                         None => actions,
@@ -1721,24 +1752,116 @@ impl Replica {
         }
     }
 
-    /// Watches the engine `client` names while the hold serves it, and promotes a standby or
-    /// launches another in its place once it is lost.
+    /// Queries live NVML recovery actions for every GPU placed by this replica's served engine
+    /// configuration and returns any GPU requiring hardware recovery.
+    async fn detect_unusable_gpus(&self) -> Vec<super::failover::UnusableGpu> {
+        let Some(control) = self.control() else {
+            return Vec::new();
+        };
+        let Some(engine_config) = service::lock(&self.serving)
+            .0
+            .as_ref()
+            .map(|args| args.engine_config.clone())
+        else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || {
+            super::failover::query_replica_unusable_gpus(&control, &engine_config)
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Marks every host named in `unusable` as unusable in the failure-domain rules
+    /// ([`Standbys::unusable`]), terminating standbys and stopping sibling members without
+    /// relaunching on the old layout.
+    async fn mark_unusable_domain(&self, unusable: &[super::failover::UnusableGpu]) {
+        let _starting = self.standby_starting.lock().await;
+        let (actions, cleared_standby) = {
+            let mut guard = service::lock(&self.standby);
+            let mut actions = Vec::new();
+            if let Some(standbys) = guard.1.as_mut() {
+                let mut seen = std::collections::BTreeSet::new();
+                for gpu in unusable {
+                    if seen.insert(gpu.host.clone()) {
+                        actions.extend(standbys.unusable(&gpu.host));
+                    }
+                }
+            }
+            guard.1 = None;
+            let cleared = if actions
+                .iter()
+                .any(|action| matches!(action, Action::Terminate { .. }))
+            {
+                None
+            } else {
+                guard.0.take()
+            };
+            (actions, cleared)
+        };
+        drop(cleared_standby);
+        if !actions.is_empty() {
+            let _ = self.apply_ends(&actions).await;
+        }
+    }
+
+    /// Hands an unrecoverable GPU failure to the leader's failover coordinator after stopping the
+    /// failure domain and releasing `replacing` so the failover revision can acquire it cleanly.
+    async fn trigger_failover(
+        &self,
+        replacing: tokio::sync::MutexGuard<'_, ()>,
+        loss_reason: &str,
+        unusable: Vec<super::failover::UnusableGpu>,
+    ) {
+        self.mark_unusable_domain(&unusable).await;
+        let summary = super::failover::format_unusable(&unusable);
+        let reason = format!("the engine was lost ({loss_reason}) because {summary}");
+        let tx = service::lock(&self.failover).clone();
+        if let Some(tx) = tx {
+            // Keep the hold in `Holding` while the failover revision relocates this replica so
+            // streaming requests wait cleanly (or route to healthy sibling replicas) instead of
+            // failing immediately. `Node::handle_failover` closes the hold if placement fails.
+            self.hold.set_target(HoldTarget::Holding);
+            drop(replacing);
+            let request = super::failover::FailoverRequest {
+                replica_ordinal: self.ordinal,
+                unusable,
+                reason: reason.clone(),
+            };
+            if tx.send(request).is_err() {
+                tracing::error!(%reason, "failover coordinator is gone; closing replica");
+                self.hold.set_target(HoldTarget::Closed(reason));
+            }
+        } else {
+            tracing::error!(%reason, "unusable GPU requires failover; closing replica");
+            self.hold.set_target(HoldTarget::Closed(reason));
+            drop(replacing);
+        }
+    }
+
+    /// Watches the engine `client` names (scheduler node and every multi-host peer) while the
+    /// hold serves it, and promotes a standby, triggers GPU failover, or launches another engine
+    /// in its place once it is lost.
     ///
     /// An engine is lost only once its end is proven: a state of `Failed` or `Stopped` says that
     /// it serves no more, read from its request link, which may have ended while its process
-    /// still computes. The engine is therefore terminated ([`EngineClient::terminate`]), and only
-    /// its own report that it stopped or its process's reaping lets a replacement take its
-    /// place. An engine whose end is not proven is replaced by nothing: the hold closes with why,
-    /// since a replacement could compute beside it on the same devices.
+    /// still computes. The engine (and every multi-host peer) is therefore terminated
+    /// ([`EngineClient::terminate`]), and only its own report that it stopped or its process's
+    /// reaping lets a replacement take its place. An engine whose end is not proven is replaced
+    /// by nothing: the hold closes with why, since a replacement could compute beside it on the
+    /// same devices.
     pub(super) async fn watch_engine(self: Arc<Self>, mut client: std::sync::Weak<EngineClient>) {
         loop {
-            let Some(states) = client.upgrade().map(|client| client.states()) else {
+            let Some(watches) = client.upgrade().map(|client| client.state_watches()) else {
                 return;
             };
-            let reason = self.await_loss(states).await;
-            let _replacing = self.replacing.lock().await;
+            let loss = self.await_loss(watches).await;
+            let replacing = self.replacing.lock().await;
             if self.stopping.load(Ordering::SeqCst) {
-                tracing::info!(%reason, "the engine ended during daemon shutdown; not restarting");
+                tracing::info!(
+                    reason = %loss.reason,
+                    "the engine ended during daemon shutdown; not restarting"
+                );
                 return;
             }
             let Some(lost_client) = client.upgrade() else {
@@ -1752,36 +1875,65 @@ impl Replica {
                 return;
             }
             if self.following.load(Ordering::SeqCst) {
-                tracing::info!(%reason, "the engine ended under an epoch update, which owns it");
+                tracing::info!(
+                    reason = %loss.reason,
+                    "the engine ended under an epoch update, which owns it"
+                );
                 return;
             }
+            let observed_fault = lost_client.observed_fault(loss.host.as_deref());
+            let (fault_host, failure) = match observed_fault {
+                Some((host, fault)) => (
+                    host.or_else(|| loss.host.clone()),
+                    proto::admin::Failure::of_fault(&fault),
+                ),
+                None => (
+                    loss.host.clone(),
+                    proto::admin::Failure::new(
+                        proto::admin::FailureKind::ProcessExit,
+                        loss.reason.clone(),
+                    ),
+                ),
+            };
             let ended = lost_client.terminate().await;
             drop(lost_client);
             if self.stopping.load(Ordering::SeqCst) {
                 tracing::info!(
-                    %reason,
+                    reason = %loss.reason,
                     "daemon shutdown started while terminating lost engine; not restarting"
                 );
                 return;
             }
             if let Err(unproven) = ended {
                 let reason = format!(
-                    "the engine was lost ({reason}) and its end is not proven, so nothing replaces \
-                     it: {unproven}"
+                    "the engine was lost ({}) and its end is not proven, so nothing replaces \
+                     it: {unproven}",
+                    loss.reason
                 );
                 tracing::error!(%reason, "no engine serves requests");
                 self.hold.set_target(HoldTarget::Closed(reason));
                 return;
             }
-            if self.defer_relaunch(&reason) {
+            if self.defer_relaunch(&loss.reason) {
+                return;
+            }
+            // Live NVML recovery action is the sole source of truth for whether a GPU is
+            // unrecoverable: never relaunch or promote on a GPU requiring hardware recovery.
+            let unusable = self.detect_unusable_gpus().await;
+            if !unusable.is_empty() {
+                self.trigger_failover(replacing, &loss.reason, unusable)
+                    .await;
                 return;
             }
             // The failure domain's rules decide the replacement of an epoch that serves; an epoch
             // being prepared or on trial keeps no standby, and starts again at fresh numbers.
             let relaunches = if self.serves_serving_epoch() {
-                match self.replace_lost().await {
+                match self.replace_lost(fault_host.as_deref(), &failure).await {
                     Replacement::Promoted(promoted) => {
-                        tracing::info!(%reason, "the standby promoted in place; it serves");
+                        tracing::info!(
+                            reason = %loss.reason,
+                            "the standby promoted in place; it serves"
+                        );
                         client = Arc::downgrade(&promoted);
                         continue;
                     }
@@ -1790,7 +1942,7 @@ impl Replica {
             } else {
                 None
             };
-            tracing::error!(%reason, "the engine was lost; starting another");
+            tracing::error!(reason = %loss.reason, "the engine was lost; starting another");
             match self.recover(relaunches).await {
                 Ok(relaunched)
                     if self.launches_held.load(Ordering::SeqCst)
@@ -1820,7 +1972,7 @@ impl Replica {
                         self.hold.set_target(HoldTarget::Closed(reason));
                         return;
                     }
-                    self.defer_relaunch(&reason);
+                    self.defer_relaunch(&loss.reason);
                     return;
                 }
                 Ok(relaunched) => {
@@ -1830,8 +1982,17 @@ impl Replica {
                     return;
                 }
                 Err(error) => {
+                    // Re-check live NVML health in case the hardware recovery state became
+                    // visible during relaunch (`Gpus::claim` refused it).
+                    let unusable = self.detect_unusable_gpus().await;
+                    if !unusable.is_empty() {
+                        self.trigger_failover(replacing, &loss.reason, unusable)
+                            .await;
+                        return;
+                    }
                     let reason = format!(
-                        "the engine was lost ({reason}) and did not start again: {error:#}"
+                        "the engine was lost ({}) and did not start again: {error:#}",
+                        loss.reason
                     );
                     tracing::error!(%reason, "no engine serves requests");
                     self.hold.set_target(HoldTarget::Closed(reason));
@@ -1841,24 +2002,60 @@ impl Replica {
         }
     }
 
-    /// Waits until the engine whose states `states` observes is lost, and returns why.
-    async fn await_loss(&self, mut states: watch::Receiver<EngineState>) -> String {
+    /// Waits until any engine in `watches` (scheduler node or multi-host peer) is lost, and
+    /// returns the failing host (when known) and reason.
+    async fn await_loss(
+        &self,
+        mut watches: Vec<(Option<String>, watch::Receiver<EngineState>)>,
+    ) -> EngineLoss {
+        if watches.is_empty() {
+            return EngineLoss {
+                host: None,
+                reason: "the engine process ended".to_owned(),
+            };
+        }
         loop {
-            match states.borrow_and_update().clone() {
-                EngineState::Parked | EngineState::Draining => {
-                    if !self.serves_serving_epoch() {
-                        self.drop_standby();
+            for (host, states) in &mut watches {
+                match states.borrow_and_update().clone() {
+                    EngineState::Parked | EngineState::Draining => {
+                        if !self.serves_serving_epoch() {
+                            self.drop_standby();
+                        }
+                    }
+                    EngineState::Starting | EngineState::Serving => {}
+                    EngineState::Failed(error) => {
+                        return EngineLoss {
+                            host: host.clone(),
+                            reason: format!("the engine failed: {error}"),
+                        };
+                    }
+                    EngineState::Stopped => {
+                        return EngineLoss {
+                            host: host.clone(),
+                            reason: "the engine process ended".to_owned(),
+                        };
                     }
                 }
-                EngineState::Starting | EngineState::Serving => {}
-                EngineState::Failed(error) => return format!("the engine failed: {error}"),
-                EngineState::Stopped => return "the engine process ended".to_owned(),
             }
-            if states.changed().await.is_err() {
-                return "the engine process ended".to_owned();
+            let waits: Vec<_> = watches
+                .iter_mut()
+                .map(|(_, states)| Box::pin(states.changed()))
+                .collect();
+            let (result, index, _) = futures::future::select_all(waits).await;
+            if result.is_err() {
+                return EngineLoss {
+                    host: watches[index].0.clone(),
+                    reason: "the engine process ended".to_owned(),
+                };
             }
         }
     }
+}
+
+/// Which host (when known) and why an engine world was lost ([`Replica::await_loss`]).
+struct EngineLoss {
+    host: Option<String>,
+    reason: String,
 }
 
 /// Publishes the epoch `served` names at the Storage Server of every host of its world, when the

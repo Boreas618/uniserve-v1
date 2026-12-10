@@ -121,6 +121,44 @@ impl ProcessSocket {
         );
         Ok(())
     }
+
+    /// Queries live GPU inventory, registration holders, and NVML hardware recovery actions from
+    /// `hosts` (or every joined node returned in `Welcome::nodes` when `hosts` is `None`).
+    ///
+    /// Nodes that return an error reply are logged and omitted so healthy remaining nodes can
+    /// still serve failover placement.
+    pub(crate) fn query_gpus(
+        &self,
+        hosts: Option<&[String]>,
+    ) -> anyhow::Result<Vec<process::GpusReport>> {
+        let (mut connection, nodes) = self.connect()?;
+        let targets: Vec<String> = match hosts {
+            Some(hosts) => hosts.to_vec(),
+            None => nodes.into_iter().map(|node| node.host).collect(),
+        };
+        let mut reports = Vec::with_capacity(targets.len());
+        for (index, host) in targets.into_iter().enumerate() {
+            let id = u64::try_from(index + 1).unwrap_or(u64::MAX);
+            connection.deliver(&process::Upstream {
+                kind: Some(upstream::Kind::Request(process::Request {
+                    id,
+                    kind: Some(request::Kind::Gpus(process::GpusQuery {
+                        host: host.clone(),
+                    })),
+                })),
+            })?;
+            let reply = await_reply(&mut connection, id)
+                .with_context(|| format!("awaiting GPU inventory of host {host}"))?;
+            if !reply.error.is_empty() {
+                tracing::warn!(host = %host, error = %reply.error, "GPU inventory query failed");
+                continue;
+            }
+            if let Some(reply::Kind::Gpus(report)) = reply.kind {
+                reports.push(report);
+            }
+        }
+        Ok(reports)
+    }
 }
 
 /// Reads the reply `id` on a control connection. The daemon's service responds to every request on

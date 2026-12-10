@@ -56,7 +56,7 @@ pub mod common {
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod process {
     include!(concat!(env!("OUT_DIR"), "/hlse.process.rs"));
-    pub use crate::common::{GraphOptions, VersionRefusal};
+    pub use crate::common::{Fault, FaultKind, GraphOptions, VersionRefusal};
 }
 
 /// The versions of the engine interface this build speaks: the process and request messages an

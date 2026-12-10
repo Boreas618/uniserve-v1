@@ -6,6 +6,7 @@ pub const NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX: u32 = 138;
 pub const NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX: u32 = 139;
 pub const NVML_FI_DEV_PCIE_COUNT_TX_BYTES: u32 = 197;
 pub const NVML_FI_DEV_PCIE_COUNT_RX_BYTES: u32 = 198;
+pub const NVML_FI_DEV_GET_GPU_RECOVERY_ACTION: u32 = 230;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct nvmlMemory_v2_st {
@@ -211,3 +212,10 @@ impl Default for nvmlFieldValue_st {
     }
 }
 pub type nvmlFieldValue_t = nvmlFieldValue_st;
+pub const NVML_GPU_RECOVERY_ACTION_NONE: nvmlDeviceGpuRecoveryAction_s = 0;
+pub const NVML_GPU_RECOVERY_ACTION_GPU_RESET: nvmlDeviceGpuRecoveryAction_s = 1;
+pub const NVML_GPU_RECOVERY_ACTION_NODE_REBOOT: nvmlDeviceGpuRecoveryAction_s = 2;
+pub const NVML_GPU_RECOVERY_ACTION_DRAIN_P2P: nvmlDeviceGpuRecoveryAction_s = 3;
+pub const NVML_GPU_RECOVERY_ACTION_DRAIN_AND_RESET: nvmlDeviceGpuRecoveryAction_s = 4;
+pub type nvmlDeviceGpuRecoveryAction_s = ::std::os::raw::c_uint;
+pub use self::nvmlDeviceGpuRecoveryAction_s as nvmlDeviceGpuRecoveryAction_t;

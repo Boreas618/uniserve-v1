@@ -392,6 +392,111 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
     }
 }
 
+/// Re-exported NVML GPU recovery action and host device inventory types for the daemon's
+/// hardware-health and placement queries.
+pub use platform::{GpuRecoveryAction, HostDevice};
+
+/// Returns whether the process environment explicitly hides all CUDA devices (for example in
+/// CPU-only test runs with `CUDA_VISIBLE_DEVICES=`), so NVML must not be opened.
+fn gpus_disabled_by_env() -> bool {
+    std::env::var("CUDA_VISIBLE_DEVICES")
+        .ok()
+        .is_some_and(|value| matches!(value.trim(), "" | "NoDevFiles"))
+}
+
+/// Physical NVIDIA GPUs listed by `/proc/driver/nvidia/gpus`, sorted by device minor ordinal.
+///
+/// Opens no `/dev/nvidia*` device file. Returns an empty vector when `CUDA_VISIBLE_DEVICES`
+/// disables all devices or the host has no NVIDIA procfs directory.
+pub fn host_gpus() -> Vec<HostDevice> {
+    if gpus_disabled_by_env() {
+        return Vec::new();
+    }
+    match platform::host_devices() {
+        Ok(devices) => devices,
+        Err(error) => {
+            tracing::warn!(%error, "could not read NVIDIA procfs GPU inventory");
+            Vec::new()
+        }
+    }
+}
+
+/// Live NVML recovery action for one physical GPU ordinal (`Device Minor`).
+///
+/// Returns [`GpuRecoveryAction::None`] when GPUs are disabled by `CUDA_VISIBLE_DEVICES`, when the
+/// host has no NVIDIA driver/NVML library, or when the device is not listed in procfs.
+pub fn gpu_recovery_action(ordinal: u32) -> Result<GpuRecoveryAction, String> {
+    if gpus_disabled_by_env() {
+        return Ok(GpuRecoveryAction::None);
+    }
+    let devices = host_gpus();
+    let Some(device) = devices.into_iter().find(|device| device.ordinal == ordinal) else {
+        return Ok(GpuRecoveryAction::None);
+    };
+    let nvml = match platform::Nvml::init() {
+        Ok(nvml) => nvml,
+        Err(platform::Error::Load { .. }) => return Ok(GpuRecoveryAction::None),
+        Err(error) => {
+            return Err(format!(
+                "NVML could not initialize while checking GPU {ordinal}: {error}"
+            ));
+        }
+    };
+    nvml.recovery_action(device.uuid)
+        .map_err(|error| format!("NVML could not read recovery action for GPU {ordinal}: {error}"))
+}
+
+/// Live NVML recovery actions for a batch of physical GPU ordinals using a single NVML session.
+///
+/// Each entry returns `(physical_ordinal, uuid_if_known, recovery_action_result)` in the same
+/// order as `ordinals`, attaching only the requested physical GPUs.
+pub fn host_gpu_recovery_actions(
+    ordinals: &[u32],
+) -> Vec<(u32, Option<String>, Result<GpuRecoveryAction, String>)> {
+    if ordinals.is_empty() {
+        return Vec::new();
+    }
+    if gpus_disabled_by_env() {
+        return ordinals
+            .iter()
+            .map(|&ordinal| (ordinal, None, Ok(GpuRecoveryAction::None)))
+            .collect();
+    }
+    let devices: std::collections::BTreeMap<u32, platform::DeviceUuid> = host_gpus()
+        .into_iter()
+        .map(|device| (device.ordinal, device.uuid))
+        .collect();
+    let nvml = match platform::Nvml::init() {
+        Ok(nvml) => Some(nvml),
+        Err(platform::Error::Load { .. }) => None,
+        Err(error) => {
+            let reason = format!("NVML could not initialize: {error}");
+            return ordinals
+                .iter()
+                .map(|&ordinal| {
+                    let uuid = devices.get(&ordinal).map(ToString::to_string);
+                    (ordinal, uuid, Err(reason.clone()))
+                })
+                .collect();
+        }
+    };
+    ordinals
+        .iter()
+        .map(|&ordinal| {
+            let Some(&uuid) = devices.get(&ordinal) else {
+                return (ordinal, None, Ok(GpuRecoveryAction::None));
+            };
+            let action = match &nvml {
+                Some(nvml) => nvml.recovery_action(uuid).map_err(|error| {
+                    format!("NVML could not read recovery action for GPU {ordinal}: {error}")
+                }),
+                None => Ok(GpuRecoveryAction::None),
+            };
+            (ordinal, Some(uuid.to_string()), action)
+        })
+        .collect()
+}
+
 /// Total and free physical device memory reported by NVML for each requested GPU UUID.
 ///
 /// GPUs NVML cannot query are omitted; returns an empty vector when NVML is unavailable

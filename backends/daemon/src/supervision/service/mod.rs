@@ -107,6 +107,9 @@ pub(crate) struct Local {
     /// serves, or refused with why it did not start ([`Local::settled`]). Empty but while the
     /// server starts, which no handover to the daemon's successor passes ([`ClaimHolder::handoff`]).
     awaiting: Vec<(Owner, Asker, u64, process::Claim)>,
+    /// Path to the node GPU registration lock file (`gpus::node()` in production; isolated per
+    /// daemon in tests).
+    gpus_path: std::path::PathBuf,
 }
 
 impl Local {
@@ -124,7 +127,15 @@ impl Local {
             span_pager: service::span::Pager::new(),
             descriptions: crate::supervision::describe::Descriptions::default(),
             awaiting: Vec::new(),
+            gpus_path: super::gpus::node(),
         }
+    }
+
+    /// Overrides the GPU registration lock file path inspected by `GpusQuery` (used by tests that
+    /// isolate each daemon's registration file).
+    pub(crate) fn with_gpus_path(mut self, path: std::path::PathBuf) -> Self {
+        self.gpus_path = path;
+        self
     }
 
     /// Checkpoints the supervisor's processes and this node's claims into `fds`.
@@ -375,6 +386,12 @@ impl Local {
                     Ok(()) => return None,
                     Err(error) => reply.error = error,
                 }
+            }
+            Some(request::Kind::Gpus(query)) => {
+                reply.kind = Some(reply::Kind::Gpus(super::gpus::node_gpus_report(
+                    &query.host,
+                    &self.gpus_path,
+                )));
             }
             Some(request::Kind::Nodes(_)) => {
                 reply.error = "the leader replies for the deployment's nodes".to_owned();

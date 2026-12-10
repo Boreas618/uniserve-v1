@@ -205,6 +205,7 @@ const NVML: Library = Library {
         "nvmlSample_t",
         "nvmlSamplingType_t",
         "nvmlValueType_t",
+        "nvmlDeviceGpuRecoveryAction_t",
     ],
     constants: &[
         "NVML_VALUE_NOT_AVAILABLE",
@@ -212,6 +213,7 @@ const NVML: Library = Library {
         "NVML_FI_DEV_PCIE_COUNT_RX_BYTES",
         "NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX",
         "NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX",
+        "NVML_FI_DEV_GET_GPU_RECOVERY_ACTION",
     ],
 };
 

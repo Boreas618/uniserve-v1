@@ -284,6 +284,7 @@ fn parked() -> wire::State {
             ..Default::default()
         }),
         error: String::new(),
+        fault: None,
     }
 }
 

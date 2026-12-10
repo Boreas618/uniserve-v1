@@ -51,7 +51,9 @@ no serving epoch is left to give room back.
 from __future__ import annotations
 
 import os
+import shutil
 import signal
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -351,3 +353,424 @@ def test_an_expert_epoch_promotes_its_standby_when_its_engine_is_lost(
         killed.before,
         killed.after,
     )
+
+
+#: Minimal C interposer for ``libnvidia-ml.so.1`` overriding only
+#: ``NVML_FI_DEV_GET_GPU_RECOVERY_ACTION`` (field id 230) when a test control
+#: file names a GPU's PCI bus ID. All other NVML queries forward directly to
+#: the host driver's ``libnvidia-ml.so.1``.
+_NVML_RECOVERY_SHIM_C = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef unsigned int nvmlReturn_t;
+typedef void *nvmlDevice_t;
+
+typedef union {
+    double dVal;
+    int siVal;
+    unsigned int uiVal;
+    unsigned long ulVal;
+    unsigned long long ullVal;
+    long long sllVal;
+    unsigned short usVal;
+} nvmlValue_t;
+
+typedef struct {
+    unsigned int fieldId;
+    unsigned int scopeId;
+    long long timestamp;
+    long long latencyUsec;
+    unsigned int valueType;
+    nvmlReturn_t nvmlReturn;
+    nvmlValue_t value;
+} nvmlFieldValue_t;
+
+_Static_assert(sizeof(nvmlFieldValue_t) == 40, "nvmlFieldValue_t size");
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *g_real = NULL;
+static struct {
+    nvmlDevice_t handle;
+    char pci[64];
+} g_handles[64];
+static size_t g_handle_count = 0;
+
+static void *real_lib(void) {
+    if (!g_real) {
+        g_real = dlopen(REAL_NVML_PATH, RTLD_LAZY | RTLD_LOCAL);
+    }
+    return g_real;
+}
+
+static void *sym(const char *name) {
+    pthread_mutex_lock(&g_mu);
+    void *lib = real_lib();
+    pthread_mutex_unlock(&g_mu);
+    return lib ? dlsym(lib, name) : NULL;
+}
+
+nvmlReturn_t nvmlInit_v2(void) {
+    nvmlReturn_t (*fn)(void) = sym("nvmlInit_v2");
+    return fn ? fn() : 12;
+}
+
+nvmlReturn_t nvmlShutdown(void) {
+    nvmlReturn_t (*fn)(void) = sym("nvmlShutdown");
+    return fn ? fn() : 0;
+}
+
+const char *nvmlErrorString(nvmlReturn_t result) {
+    const char *(*fn)(nvmlReturn_t) = sym("nvmlErrorString");
+    return fn ? fn(result) : "nvml shim error";
+}
+
+nvmlReturn_t nvmlSystemGetCudaDriverVersion_v2(int *version) {
+    nvmlReturn_t (*fn)(int *) = sym("nvmlSystemGetCudaDriverVersion_v2");
+    return fn ? fn(version) : 12;
+}
+
+nvmlReturn_t nvmlDeviceGetHandleByPciBusId_v2(
+    const char *pci, nvmlDevice_t *device
+) {
+    nvmlReturn_t (*fn)(const char *, nvmlDevice_t *) =
+        sym("nvmlDeviceGetHandleByPciBusId_v2");
+    if (!fn) return 12;
+    nvmlReturn_t rc = fn(pci, device);
+    if (rc == 0 && pci && device && *device) {
+        pthread_mutex_lock(&g_mu);
+        for (size_t i = 0; i < g_handle_count; ++i) {
+            if (g_handles[i].handle == *device) {
+                snprintf(g_handles[i].pci, sizeof(g_handles[i].pci), "%s", pci);
+                pthread_mutex_unlock(&g_mu);
+                return rc;
+            }
+        }
+        if (g_handle_count < 64) {
+            g_handles[g_handle_count].handle = *device;
+            snprintf(
+                g_handles[g_handle_count].pci,
+                sizeof(g_handles[g_handle_count].pci),
+                "%s",
+                pci
+            );
+            g_handle_count++;
+        }
+        pthread_mutex_unlock(&g_mu);
+    }
+    return rc;
+}
+
+nvmlReturn_t nvmlDeviceGetComputeRunningProcesses_v3(
+    nvmlDevice_t dev, unsigned int *count, void *infos
+) {
+    nvmlReturn_t (*fn)(nvmlDevice_t, unsigned int *, void *) =
+        sym("nvmlDeviceGetComputeRunningProcesses_v3");
+    return fn ? fn(dev, count, infos) : 12;
+}
+
+nvmlReturn_t nvmlDeviceGetGraphicsRunningProcesses_v3(
+    nvmlDevice_t dev, unsigned int *count, void *infos
+) {
+    nvmlReturn_t (*fn)(nvmlDevice_t, unsigned int *, void *) =
+        sym("nvmlDeviceGetGraphicsRunningProcesses_v3");
+    return fn ? fn(dev, count, infos) : 12;
+}
+
+nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t dev, void *mem) {
+    nvmlReturn_t (*fn)(nvmlDevice_t, void *) =
+        sym("nvmlDeviceGetMemoryInfo_v2");
+    return fn ? fn(dev, mem) : 12;
+}
+
+nvmlReturn_t nvmlDeviceGetSamples(
+    nvmlDevice_t dev,
+    unsigned int kind,
+    unsigned long long since,
+    unsigned int *val_type,
+    unsigned int *count,
+    void *samples
+) {
+    nvmlReturn_t (*fn)(
+        nvmlDevice_t,
+        unsigned int,
+        unsigned long long,
+        unsigned int *,
+        unsigned int *,
+        void *
+    ) = sym("nvmlDeviceGetSamples");
+    return fn ? fn(dev, kind, since, val_type, count, samples) : 12;
+}
+
+static int lookup_override(nvmlDevice_t dev, unsigned int *action_out) {
+    const char *path = getenv("HLSE_TEST_NVML_RECOVERY_FILE");
+    if (!path || !*path) return 0;
+
+    char pci[64] = {0};
+    pthread_mutex_lock(&g_mu);
+    for (size_t i = 0; i < g_handle_count; ++i) {
+        if (g_handles[i].handle == dev) {
+            snprintf(pci, sizeof(pci), "%s", g_handles[i].pci);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (!pci[0]) return 0;
+
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line_pci[64];
+    unsigned int code = 0;
+    int found = 0;
+    while (fscanf(f, "%63s %u", line_pci, &code) == 2) {
+        if (strcasecmp(line_pci, pci) == 0) {
+            *action_out = code;
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+nvmlReturn_t nvmlDeviceGetFieldValues(
+    nvmlDevice_t dev, int count, nvmlFieldValue_t *values
+) {
+    nvmlReturn_t (*fn)(nvmlDevice_t, int, nvmlFieldValue_t *) =
+        sym("nvmlDeviceGetFieldValues");
+    if (!fn) return 12;
+    nvmlReturn_t rc = fn(dev, count, values);
+    unsigned int override_code = 0;
+    if (rc == 0 && values && lookup_override(dev, &override_code)) {
+        for (int i = 0; i < count; ++i) {
+            if (values[i].fieldId == 230) {
+                values[i].nvmlReturn = 0;
+                values[i].valueType = 1; /* NVML_VALUE_TYPE_UNSIGNED_INT */
+                values[i].value.uiVal = override_code;
+            }
+        }
+    }
+    return rc;
+}
+"""
+
+
+def _find_real_nvml() -> str | None:
+    """Locate the host NVIDIA driver's ``libnvidia-ml.so.1``."""
+    ldconfig = shutil.which("ldconfig")
+    if ldconfig is not None:
+        result = subprocess.run(
+            [ldconfig, "-p"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in result.stdout.splitlines():
+            if "libnvidia-ml.so.1" in line and "=>" in line:
+                candidate = line.split("=>", 1)[1].strip()
+                if Path(candidate).is_file():
+                    return candidate
+    for fallback in (
+        "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+        "/usr/lib64/libnvidia-ml.so.1",
+        "/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+    ):
+        if Path(fallback).is_file():
+            return fallback
+    return None
+
+
+def _build_nvml_recovery_shim(directory: Path) -> Path:
+    """Compile an external ``libnvidia-ml.so.1`` interposer in `directory`."""
+    cc = shutil.which("cc") or shutil.which("gcc")
+    real_nvml = _find_real_nvml()
+    if cc is None or real_nvml is None:
+        pytest.skip("requires C compiler and host libnvidia-ml.so.1")
+    src = directory / "nvml_shim.c"
+    lib = directory / "libnvidia-ml.so.1"
+    src.write_text(_NVML_RECOVERY_SHIM_C)
+    subprocess.run(
+        [
+            cc,
+            "-shared",
+            "-fPIC",
+            "-O2",
+            f'-DREAL_NVML_PATH="{real_nvml}"',
+            str(src),
+            "-o",
+            str(lib),
+            "-ldl",
+            "-lpthread",
+        ],
+        check=True,
+    )
+    return directory
+
+
+def _gpu_pci_bus_id(deployments: Deployments, logical_ordinal: int) -> str:
+    """Resolve the PCI bus ID in ``/proc/driver/nvidia/gpus`` for an ordinal."""
+    visible = (
+        deployments.lease.visible
+        if deployments.lease is not None
+        else os.environ.get("CUDA_VISIBLE_DEVICES")
+    )
+    target_entry: str | None = None
+    if visible:
+        entries = [part.strip() for part in visible.split(",") if part.strip()]
+        target_entry = entries[logical_ordinal]
+    target_minor = (
+        int(target_entry)
+        if target_entry is not None and target_entry.isdigit()
+        else (logical_ordinal if target_entry is None else None)
+    )
+    gpus_dir = Path("/proc/driver/nvidia/gpus")
+    for entry in sorted(gpus_dir.iterdir()):
+        info = (entry / "information").read_text()
+        minor: int | None = None
+        uuid: str | None = None
+        for line in info.splitlines():
+            if line.startswith("Device Minor:"):
+                minor = int(line.split(":", 1)[1].strip())
+            elif line.startswith("GPU UUID:"):
+                uuid = line.split(":", 1)[1].strip()
+        if target_minor is not None and minor == target_minor:
+            return entry.name
+        if (
+            target_entry is not None
+            and uuid is not None
+            and (uuid == target_entry or uuid.startswith(target_entry))
+        ):
+            return entry.name
+    raise AssertionError(
+        f"cannot resolve PCI bus ID for GPU {logical_ordinal} ({visible!r})"
+    )
+
+
+def _shim_variables(shim_dir: Path, recovery_file: Path) -> dict[str, str]:
+    """Environment variables placing `shim_dir` first on the loader path."""
+    existing = os.environ.get("LD_LIBRARY_PATH", "")
+    ld_path = f"{shim_dir}:{existing}" if existing else str(shim_dir)
+    return {
+        "LD_LIBRARY_PATH": ld_path,
+        "HLSE_TEST_NVML_RECOVERY_FILE": str(recovery_file),
+    }
+
+
+@pytest.mark.gpus(2)
+def test_an_unrecoverable_gpu_fails_over_to_a_free_healthy_gpu(
+    deployments: Deployments, tmp_path: Path
+):
+    """When NVML reports GPU 0 requires reset after engine loss, the leader
+    submits a ``failover`` revision relocating the replica onto free healthy
+    GPU 1 and the streaming request completes uninterrupted.
+    """  # noqa: D205
+    shim_dir = _build_nvml_recovery_shim(tmp_path)
+    recovery_file = tmp_path / "nvml-recovery.txt"
+    gpu0_pci = _gpu_pci_bus_id(deployments, 0)
+
+    options = merged(OPTIONS, {"device_config": {"devices": [0]}})
+    streamed: list[str] = []
+    usage = None
+    with deployments.serve(
+        options,
+        variables=_shim_variables(shim_dir, recovery_file),
+    ) as server:
+        before_rev = admin.current(server).revision
+        before = admin.replica(server)
+        engine = admin.serving_engine(server)["pid"]
+        with httpx.stream(
+            "POST",
+            f"{server.base_url}/v1/chat/completions",
+            json=chat.stream_options(COUNT),
+            timeout=server.scaled(KILL_GAP_S),
+        ) as response:
+            response.raise_for_status()
+            killed = False
+            for line in response.iter_lines():
+                tokens, line_usage, done = chat.stream_tokens(line)
+                if done:
+                    break
+                streamed.extend(tokens)
+                usage = line_usage or usage
+                if not killed and len(streamed) >= EARLY_TOKENS:
+                    # NVML_GPU_RECOVERY_ACTION_GPU_RESET = 1
+                    recovery_file.write_text(f"{gpu0_pci} 1\n")
+                    os.kill(engine, signal.SIGKILL)
+                    killed = True
+
+        response = chat.complete(
+            server.base_url, COUNT, server.scaled(chat.COMPLETION_S)
+        )
+        after_rev = admin.current(server)
+        after = admin.replica(server, after=admin.now(server))
+
+    reference = [
+        entry["token"]
+        for entry in response["choices"][0]["logprobs"]["content"]
+    ]
+    assert streamed == reference
+    assert usage == response["usage"]
+    assert after.state == "serving", after
+    assert after.generation not in (None, before.generation), (before, after)
+    assert after_rev.revision > before_rev, (before_rev, after_rev)
+    rank0 = after_rev.config["worker_groups"][0]["ranks"][0]
+    assert isinstance(rank0, str) and rank0.endswith("cuda:1"), after_rev.config
+
+
+@pytest.mark.gpus(1)
+def test_unrecoverable_gpu_without_free_gpu_closes_and_recovers_after_reset(
+    deployments: Deployments, tmp_path: Path
+):
+    """When NVML reports GPU 0 requires reset and no free healthy GPU exists,
+    the replica stays closed naming the GPU; once NVML reports ``NONE`` again
+    after reset, re-applying the package recovers immediately with no
+    persisted quarantine state.
+    """  # noqa: D205
+    shim_dir = _build_nvml_recovery_shim(tmp_path)
+    recovery_file = tmp_path / "nvml-recovery.txt"
+    gpu0_pci = _gpu_pci_bus_id(deployments, 0)
+
+    short_count = chat.body(
+        NAME,
+        "Count from 1 to 10, separated by commas and spaces. "
+        "Write only the numbers.",
+        64,
+        **chat.GREEDY,
+        **chat.NO_THINKING,
+    )
+
+    with deployments.serve(
+        OPTIONS,
+        variables=_shim_variables(shim_dir, recovery_file),
+    ) as server:
+        engine = admin.serving_engine(server)["pid"]
+        # Mark GPU 0 as requiring GPU reset (action 1) and kill the engine.
+        recovery_file.write_text(f"{gpu0_pci} 1\n")
+        os.kill(engine, signal.SIGKILL)
+
+        server.wait_until(
+            lambda: admin.replica(server).state == "closed",
+            120.0,
+            "the replica did not close when no healthy free GPU existed",
+        )
+        # Clear NVML recovery action (simulating hardware reset) and re-apply
+        # the package: zero persisted quarantine means GPU 0 claims immediately.
+        recovery_file.unlink()
+        applied = admin.run(server)
+        assert applied.code == 0, applied
+
+        server.wait_until(
+            lambda: admin.replica(server).state == "serving",
+            KILL_GAP_S,
+            "the replica did not recover after NVML recovery action cleared",
+        )
+        reply = chat.complete(
+            server.base_url, short_count, server.scaled(chat.COMPLETION_S)
+        )
+        numbers = [part.strip() for part in chat.content(reply).split(",")]
+        assert numbers[:10] == [str(n) for n in range(1, 11)], reply
