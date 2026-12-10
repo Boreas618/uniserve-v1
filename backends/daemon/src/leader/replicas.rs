@@ -366,8 +366,9 @@ impl Replicas {
     ) -> Arc<Self> {
         let adapters = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
         let updates = Arc::downgrade(updates);
-        // Each replica's migrator routes the requests a loss or a handoff moves through this
-        // registry ([`Self::route`]), which it refers to without keeping it alive.
+        // Each replica's migrator routes every migrated request's continuation (`Drain`,
+        // `Transfer`, `Loss`, and `Handoff`) through this registry ([`Self::route`]), which it
+        // refers to without keeping it alive.
         let replicas = Arc::new_cyclic(|routes: &std::sync::Weak<Self>| {
             let initial: Vec<Arc<Replica>> = clients
                 .into_iter()
@@ -652,8 +653,9 @@ impl Replicas {
 
     /// Routes a request to the `(prefill, decode)` schedulers its route names, the
     /// `(replica, scheduler)` coordinates the deployment's `Schedule::pick` chose for it, and
-    /// returns the replica that computes it first with where it goes. A new request and the
-    /// continuation a loss or a handoff moves are routed alike ([`super::wal`]).
+    /// returns the replica that computes it first with where it goes. A new request and every
+    /// migration continuation (`Drain`, `Transfer`, `Loss`, and `Handoff`) are routed alike
+    /// ([`super::wal`]).
     ///
     /// The leader makes no routing decision of its own: a route that names no serving scheduler
     /// (the schedule placed the request nowhere, or the scheduler it named stopped serving) is

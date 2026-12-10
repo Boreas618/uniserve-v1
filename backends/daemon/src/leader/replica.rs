@@ -22,7 +22,7 @@ use super::replay_buffer::ReplayBuffer;
 use super::standby::{
     Action, RunningProcess, StandbyOptions, StandbyRoom, Standbys, Storage, rooms,
 };
-use super::wal::{self, Continuity, Migrator, Next, RequestEvents, Router, Wal};
+use super::wal::{Continuity, Migrator, Next, RequestEvents, Router, Wal};
 use crate::config::Config;
 use crate::engine::client::{
     EngineClient, EngineOp, EngineReply, EngineState, Program, StateSeeds, SubmitError,
@@ -1754,15 +1754,6 @@ impl Replica {
             if self.following.load(Ordering::SeqCst) {
                 tracing::info!(%reason, "the engine ended under an epoch update, which owns it");
                 return;
-            }
-            if wal::is_hard_gpu_fault(&reason) {
-                let plan = self.wal.plan_hard_fault_recovery(&reason);
-                tracing::error!(
-                    %reason,
-                    terminated_streams = plan.terminated_requests.len(),
-                    reimport_immutable = plan.reimport_immutable_from_storage_server,
-                    "hard GPU fault detected: terminated in-flight streams and respawning kept worker for zero-copy ImmutableArena re-import"
-                );
             }
             let ended = lost_client.terminate().await;
             drop(lost_client);

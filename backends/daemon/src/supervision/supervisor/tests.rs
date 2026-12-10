@@ -1090,8 +1090,8 @@ fn shared_process_sticky_fault_fans_out_exits_and_releases_all_gpus() {
     assert_eq!(gens, vec![1, 2]);
     for (_, exit) in &collected {
         assert!(
-            crate::leader::wal::is_hard_gpu_fault(&exit.reason),
-            "every epoch on the sticky-faulted process must surface the hard GPU fault reason: {exit:?}"
+            exit.reason.contains("CUDA_ERROR_ILLEGAL_ADDRESS"),
+            "every epoch on the sticky-faulted process must surface the sticky CUDA fault reason: {exit:?}"
         );
     }
 

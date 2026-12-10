@@ -22,7 +22,8 @@ mod tests;
 /// One wire record from `Completion::Listing`.
 type ListingKey = (Key, u8, u16, u8, runtime::Groups, runtime::Groups);
 
-/// A `List` the scheduler submitted; the pool answers them in the order submitted.
+/// A `List` the scheduler submitted; within each lane (`Lane::Hot` for `Arrival`/`Catalogue`,
+/// `Lane::Cold` for `Shrunk`), the pool answers them in the order submitted.
 pub(in crate::scheduler) enum Listing {
     /// The machine's, for an arrival: its answer is the catalogue the arrival maps
     /// (`Scheduler::listed`).
@@ -195,7 +196,18 @@ impl Scheduler {
     /// `Reclaim` otherwise), without an eviction, as a map's miss forgets what it found gone.
     /// A block still committing is not yet listed and is kept.
     pub(super) fn listed(&mut self, completion: Completion) -> bool {
-        let list = match self.tier.listing.pop_front() {
+        // `relist_shrunk` submits background `Request::List` on `Lane::Cold`, whereas waiting
+        // `Arrival` and `Catalogue` listings travel on `Lane::Hot`. Because a `Lane::Hot` listing
+        // can complete ahead of an in-flight `Lane::Cold` `Listing::Shrunk`, match the completion
+        // to the oldest pending entry from the lane that produced it.
+        let is_cold = self.pair.last_completion_lane() == Some(storage::queue::Lane::Cold);
+        let entry = self
+            .tier
+            .listing
+            .iter()
+            .position(|entry| matches!(entry, Listing::Shrunk) == is_cold)
+            .and_then(|index| self.tier.listing.remove(index));
+        let list = match entry {
             Some(Listing::Arrival(list)) => list,
             Some(Listing::Shrunk) => {
                 self.forget_shrunk(completion);
@@ -663,9 +675,10 @@ impl Scheduler {
     /// Asks the pool for its catalogue once a bound's shrink took the cached blocks past the
     /// arena's new end that only the cache held: the machine still knows them, and the answer
     /// has it forget them ([`Listing::Shrunk`]), so no reclaim asks the pool to evict a key it
-    /// no longer holds.
+    /// no longer holds. No online request waits on this post-shrink reconciliation, so it travels
+    /// on [`Lane::Cold`] via [`Pair::submit_cold`].
     pub(in crate::scheduler) fn relist_shrunk(&mut self) {
-        self.pair.submit(runtime::Request::List);
+        self.pair.submit_cold(runtime::Request::List);
         self.tier.listing.push_back(Listing::Shrunk);
     }
 
