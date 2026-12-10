@@ -205,6 +205,50 @@ fn owned_markers_unregister_stream_is_isolated_and_safe_without_device() {
     first.unregister_stream(DeviceId(0), 0x100);
 }
 
+/// Periodic recalibration is disabled when `calibration_interval` is `None` or `Duration::ZERO`
+/// (preventing per-step CUDA calibration storms), while positive intervals refresh stale clocks
+/// and a missing initial clock always schedules calibration.
+#[test]
+fn with_calibration_interval_normalizes_zero_and_enforces_recalibration_policy() {
+    use std::time::{Duration, Instant};
+
+    let sample = Clock {
+        gpu: 1_000,
+        realtime: 2_000,
+        uncertainty: 50,
+    };
+    let now = Instant::now();
+    let old = now
+        .checked_sub(Duration::from_secs(61))
+        .expect("monotonic instant supports 61s subtraction");
+
+    let disabled = Markers::with_calibration_interval(Vec::new(), Arc::new(|_| {}), None)
+        .expect("None calibration interval constructs");
+    assert_eq!(disabled.calibration_interval, None);
+    assert!(disabled.should_recalibrate(None));
+    assert!(!disabled.should_recalibrate(Some((sample, now))));
+    assert!(!disabled.should_recalibrate(Some((sample, old))));
+
+    let zero =
+        Markers::with_calibration_interval(Vec::new(), Arc::new(|_| {}), Some(Duration::ZERO))
+            .expect("zero calibration interval normalizes cleanly");
+    assert_eq!(zero.calibration_interval, None);
+    assert!(zero.should_recalibrate(None));
+    assert!(!zero.should_recalibrate(Some((sample, now))));
+    assert!(!zero.should_recalibrate(Some((sample, old))));
+
+    let periodic = Markers::with_calibration_interval(
+        Vec::new(),
+        Arc::new(|_| {}),
+        Some(Duration::from_secs(60)),
+    )
+    .expect("positive calibration interval constructs");
+    assert_eq!(periodic.calibration_interval, Some(Duration::from_secs(60)));
+    assert!(periodic.should_recalibrate(None));
+    assert!(!periodic.should_recalibrate(Some((sample, now))));
+    assert!(periodic.should_recalibrate(Some((sample, old))));
+}
+
 /// Multi-slot device installation reuses existing per-device resources across same-layout and
 /// shrunken slots, expands incrementally when a successor slot adds GPUs (e.g. TP4 -> TP8),
 /// deduplicates repeated device ids, and preserves already-installed devices across a transient

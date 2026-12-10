@@ -919,11 +919,9 @@ impl Tensor {
                 None => {
                     let mut src_index = self.0.layout.strided_index();
                     for _ in 0..dim1 {
-                        #[expect(
-                            clippy::unwrap_used,
-                            reason = "the strided index yields one offset per element, `dim1 * dim2` of them"
-                        )]
-                        let row = (0..dim2).map(|_| data[src_index.next().unwrap()]).collect();
+                        let row: Vec<S> =
+                            src_index.by_ref().take(dim2).map(|idx| data[idx]).collect();
+                        assert_eq!(row.len(), dim2);
                         rows.push(row);
                     }
                     assert!(src_index.next().is_none());
@@ -961,12 +959,9 @@ impl Tensor {
                     for _ in 0..dim1 {
                         let mut rows = Vec::with_capacity(dim2);
                         for _ in 0..dim2 {
-                            #[expect(
-                                clippy::unwrap_used,
-                                reason = "the strided index yields one offset per element, \
-                                          `dim1 * dim2 * dim3` of them"
-                            )]
-                            let row = (0..dim3).map(|_| data[src_index.next().unwrap()]).collect();
+                            let row: Vec<S> =
+                                src_index.by_ref().take(dim3).map(|idx| data[idx]).collect();
+                            assert_eq!(row.len(), dim3);
                             rows.push(row);
                         }
                         top_rows.push(rows);

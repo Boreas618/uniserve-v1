@@ -1672,8 +1672,17 @@ mod tests {
         let dep_path = dependency.join("src/lib.rs");
         let removed = dependency.join("src/removed.rs");
         assert_eq!(fs::read_to_string(&dep_path).unwrap(), "pub fn a() {}\n");
+        // Rewind mtime deterministically so any rewrite immediately jumps forward to `now`
+        // without sleeping in the test.
+        let prior_mtime = fs::metadata(&dep_path).unwrap().modified().unwrap()
+            - std::time::Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&dep_path)
+            .unwrap()
+            .set_modified(prior_mtime)
+            .unwrap();
         let mtime_before = fs::metadata(&dep_path).unwrap().modified().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(20));
 
         // The second copy edits only `src/main.rs`, removes `src/old.rs` and
         // `sdk/hlse/src/removed.rs`, and keeps `sdk/hlse/src/lib.rs` identical.
@@ -1739,6 +1748,14 @@ mod tests {
         let pkg_dir = sync_staging(&first, &stage, Path::new("/launch/one/pkg")).unwrap();
         let dependency = staged_dependency(&pkg_dir);
         let lib = dependency.join("src/lib.rs");
+        let prior_time =
+            fs::metadata(&lib).unwrap().modified().unwrap() - std::time::Duration::from_secs(10);
+        fs::File::options()
+            .write(true)
+            .open(&lib)
+            .unwrap()
+            .set_modified(prior_time)
+            .unwrap();
         let lib_time = fs::metadata(&lib).unwrap().modified().unwrap();
         // The parent's configuration is still a parent's of the staged root package, where cargo
         // reads it.
@@ -1747,7 +1764,6 @@ mod tests {
                 .ancestors()
                 .any(|parent| parent.join(".cargo/config.toml").is_file())
         );
-        std::thread::sleep(std::time::Duration::from_millis(20));
 
         // The same crates from another checkout, the root package from another directory, with
         // an edit of the root package alone.

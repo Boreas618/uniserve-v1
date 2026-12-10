@@ -21,14 +21,10 @@ use registry::{Objects, Sample};
 /// reads the buckets of its last `RETENTION`.
 pub(crate) const RETENTION: Duration = Duration::from_secs(15 * 60);
 
-/// The most step-loop metric values a store holds for the daemon between two reports: a value
-/// written beyond it is dropped and counted in the log, so a slot whose schedulers report nothing
-/// holds bounded memory.
+/// The most metric values each bounded sample queue (step-loop or request-lane) holds for the
+/// daemon between two reports: values written beyond it are dropped and counted in the log, so a
+/// slot whose schedulers report nothing holds bounded memory.
 const WRITTEN: usize = 1 << 16;
-
-/// Bounded capacity for request-lane probe samples so request observations are never starved by
-/// step-loop traffic while still preventing unbounded memory growth if reporting stalls.
-const REQUEST_WRITTEN: usize = WRITTEN;
 
 /// One metric's buckets, by start (nanoseconds since the UNIX epoch).
 #[derive(Clone)]
@@ -85,8 +81,6 @@ pub(crate) struct Store {
     request_written: SampleQueue,
     spans_dropped: Arc<Dropped>,
     values_dropped: Dropped,
-    last_gpu_warn_ns: AtomicU64,
-    suppressed_gpu_warns: AtomicU64,
 }
 
 impl Default for Store {
@@ -102,7 +96,7 @@ impl Store {
         Self {
             metrics: ArcSwap::from_pointee(HashMap::new()),
             written: SampleQueue::new(WRITTEN),
-            request_written: SampleQueue::new(REQUEST_WRITTEN),
+            request_written: SampleQueue::new(WRITTEN),
             spans_dropped: Arc::new(Dropped::new(
                 "hlse_probe_spans_dropped_total",
                 "the probe thread is behind: probe spans were dropped",
@@ -111,8 +105,6 @@ impl Store {
                 "hlse_metric_values_dropped_total",
                 "no report took the packages' metrics: metric values were dropped",
             ),
-            last_gpu_warn_ns: AtomicU64::new(0),
-            suppressed_gpu_warns: AtomicU64::new(0),
         }
     }
 
@@ -162,8 +154,8 @@ impl Store {
         self.push_bounded(&self.written, samples);
     }
 
-    /// Buffers request-lane probe `samples` in a dedicated queue bounded by [`REQUEST_WRITTEN`]
-    /// so step-loop traffic cannot starve request observations while reporting stalls still stay
+    /// Buffers request-lane probe `samples` in a dedicated queue bounded by [`WRITTEN`] so
+    /// step-loop traffic cannot starve request observations while reporting stalls still stay
     /// memory-bounded.
     pub(crate) fn write_requests(&self, samples: impl IntoIterator<Item = Sample>) {
         self.push_bounded(&self.request_written, samples);
@@ -188,74 +180,20 @@ impl Store {
     }
 
     /// Records one landed batch's per-step GPU 3-stage timings (`queue_delay`, `gpu_exec`,
-    /// `inter_step_gap`) into this store as Prometheus histograms and emits a rate-limited
-    /// warning if any stage breaches its stall threshold.
+    /// `inter_step_gap`) into this store as Prometheus histograms. Every finite, non-negative
+    /// stage timing supplied by the caller is recorded for both progress and non-progress steps
+    /// without heuristic cutoff dropping.
     pub(crate) fn record_gpu_step(
         &self,
         queue_delay_s: f64,
         gpu_exec_s: f64,
         inter_step_gap_s: Option<f64>,
-        is_progress: bool,
-        batch_id: u64,
+        _is_progress: bool,
+        _batch_id: u64,
     ) {
-        static QUEUE_THRESH: OnceLock<u64> = OnceLock::new();
-        static EXEC_THRESH: OnceLock<u64> = OnceLock::new();
-        static GAP_THRESH: OnceLock<u64> = OnceLock::new();
-
-        let samples = gpu_step_samples(queue_delay_s, gpu_exec_s, inter_step_gap_s, is_progress);
+        let samples = gpu_step_samples(queue_delay_s, gpu_exec_s, inter_step_gap_s);
         if !samples.is_empty() {
             self.write(samples);
-        }
-
-        let to_us = |secs: f64| -> u64 {
-            if !secs.is_finite() || secs <= 0.0 {
-                0
-            } else {
-                (secs * 1e6).round() as u64
-            }
-        };
-        let queue_us = to_us(queue_delay_s);
-        let exec_us = to_us(gpu_exec_s);
-        let gap_us = inter_step_gap_s
-            .filter(|&gap| is_active_inter_step_gap(gap, is_progress))
-            .map(to_us)
-            .unwrap_or(0);
-
-        let q_thresh = *QUEUE_THRESH
-            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_QUEUE_US", DEFAULT_GPU_QUEUE_WARN_US));
-        let e_thresh = *EXEC_THRESH
-            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_EXEC_US", DEFAULT_GPU_EXEC_WARN_US));
-        let g_thresh = *GAP_THRESH
-            .get_or_init(|| gpu_threshold_us("HLSE_STALL_GPU_GAP_US", DEFAULT_GPU_GAP_WARN_US));
-
-        let worst = if gap_us >= g_thresh {
-            Some(("gpu_inter_step_gap", gap_us))
-        } else if queue_us >= q_thresh {
-            Some(("gpu_queue_delay", queue_us))
-        } else if exec_us >= e_thresh {
-            Some(("gpu_exec", exec_us))
-        } else {
-            None
-        };
-        if let Some((stage, wall_us)) = worst
-            && let Some(suppressed) = service::allow_slow_warn(
-                &self.last_gpu_warn_ns,
-                &self.suppressed_gpu_warns,
-                wall_us,
-            )
-        {
-            tracing::warn!(
-                target: "hlse::stall",
-                component = "worker",
-                op = stage,
-                batch = batch_id,
-                progress = is_progress,
-                queue_delay_us = queue_us,
-                gpu_exec_us = exec_us,
-                inter_step_gap_us = gap_us,
-                suppressed,
-                "slow GPU step stage"
-            );
         }
     }
 
@@ -348,33 +286,10 @@ fn monotonic_now_ns() -> u64 {
     elapsed.saturating_add(1)
 }
 
-/// Default thresholds (`us`) for GPU 3-stage slow-step warnings (`HLSE_STALL_GPU_*_US`).
-const DEFAULT_GPU_QUEUE_WARN_US: u64 = 50_000;
-const DEFAULT_GPU_EXEC_WARN_US: u64 = 500_000;
-const DEFAULT_GPU_GAP_WARN_US: u64 = 20_000;
-
-/// Non-progress (prefill) inter-step gaps at or above `5 s` reflect idle time between arrivals
-/// rather than an active GPU bubble.
-const IDLE_INTER_STEP_GAP_S: f64 = 5.0;
-
-fn gpu_threshold_us(var: &str, default: u64) -> u64 {
-    std::env::var(var)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(default)
-}
-
-/// Returns whether `gap_s` represents an active serving inter-step GPU gap rather than server idle.
-#[inline]
-fn is_active_inter_step_gap(gap_s: f64, is_progress: bool) -> bool {
-    gap_s.is_finite() && gap_s >= 0.0 && (is_progress || gap_s < IDLE_INTER_STEP_GAP_S)
-}
-
 fn gpu_step_samples(
     queue_delay_s: f64,
     gpu_exec_s: f64,
     inter_step_gap_s: Option<f64>,
-    is_progress: bool,
 ) -> Vec<Sample> {
     let mut samples = Vec::with_capacity(3);
     if queue_delay_s.is_finite() && queue_delay_s >= 0.0 {
@@ -393,8 +308,7 @@ fn gpu_step_samples(
             value: gpu_exec_s,
         });
     }
-    if let Some(gap_s) = inter_step_gap_s.filter(|&gap| is_active_inter_step_gap(gap, is_progress))
-    {
+    if let Some(gap_s) = inter_step_gap_s.filter(|gap| gap.is_finite() && *gap >= 0.0) {
         samples.push(Sample {
             kind: registry::Kind::Histogram,
             name: "hlse_step_gpu_inter_step_gap_seconds".to_owned(),
@@ -588,26 +502,40 @@ mod tests {
     }
 
     #[test]
-    fn gpu_step_samples_filter_idle_prefill_gaps_and_keep_decode_bubbles() {
-        let prefill = gpu_step_samples(0.001, 0.008, Some(12.0), false);
-        assert_eq!(prefill.len(), 2);
-        assert!(
-            !prefill
-                .iter()
-                .any(|s| s.name == "hlse_step_gpu_inter_step_gap_seconds")
-        );
+    fn gpu_step_samples_record_all_finite_non_negative_stages_for_prefill_and_decode() {
+        let store = Store::new();
 
-        let decode = gpu_step_samples(0.002, 0.010, Some(0.035), true);
-        assert_eq!(decode.len(), 3);
-        let names: Vec<&str> = decode.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec![
-                "hlse_step_gpu_queue_delay_seconds",
-                "hlse_step_gpu_exec_seconds",
-                "hlse_step_gpu_inter_step_gap_seconds",
-            ]
-        );
+        // Both non-progress (prefill) and progress (decode) steps preserve finite non-negative
+        // inter-step gap observations without silently dropping observations behind a heuristic
+        // cutoff.
+        store.record_gpu_step(0.001, 0.008, Some(0.02), false, 1);
+        store.record_gpu_step(0.002, 0.010, Some(6.0), false, 2);
+        store.record_gpu_step(0.003, 0.012, Some(0.035), true, 3);
+        store.record_gpu_step(0.004, 0.014, None, false, 4);
+        // Invalid (negative / non-finite) values are filtered out without polluting histograms.
+        store.record_gpu_step(-0.1, f64::NAN, Some(f64::INFINITY), true, 5);
+
+        let taken = store.take();
+        let gaps: Vec<f64> = taken
+            .iter()
+            .filter(|s| s.name == "hlse_step_gpu_inter_step_gap_seconds")
+            .map(|s| s.value)
+            .collect();
+        assert_eq!(gaps, vec![0.02, 6.0, 0.035]);
+
+        let queues: Vec<f64> = taken
+            .iter()
+            .filter(|s| s.name == "hlse_step_gpu_queue_delay_seconds")
+            .map(|s| s.value)
+            .collect();
+        assert_eq!(queues, vec![0.001, 0.002, 0.003, 0.004]);
+
+        let execs: Vec<f64> = taken
+            .iter()
+            .filter(|s| s.name == "hlse_step_gpu_exec_seconds")
+            .map(|s| s.value)
+            .collect();
+        assert_eq!(execs, vec![0.008, 0.010, 0.012, 0.014]);
     }
 
     #[test]
@@ -634,14 +562,14 @@ mod tests {
         assert_eq!(taken_b[0].name, "req_metric");
 
         // Request-lane queue is bounded rather than growing unboundedly if reporting stalls.
-        store_a.write_requests((0..REQUEST_WRITTEN + 5).map(|i| sample("req_overflow", i as f64)));
+        store_a.write_requests((0..WRITTEN + 5).map(|i| sample("req_overflow", i as f64)));
         let drained = store_a.take();
         let req_count = drained.iter().filter(|s| s.name == "req_overflow").count();
         let drop_sample = drained
             .iter()
             .find(|s| s.name == "hlse_metric_values_dropped_total")
             .expect("request overflow must be counted in values_dropped");
-        assert_eq!(req_count, REQUEST_WRITTEN);
+        assert_eq!(req_count, WRITTEN);
         assert_eq!(drop_sample.value, 5.0);
     }
 
