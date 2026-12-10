@@ -96,13 +96,30 @@ pub(super) struct GpuContext {
 /// A ledger or device-window operation the Transfer Server's worker threads ask its main thread
 /// to submit to the Storage Server.
 pub(super) enum Reservation {
-    /// Direct quota reservation (`StorageTag::Staging` exact pre-booked chunks).
+    /// Direct quota update (e.g. `StorageTag::TransferContext = 0` when no window could be
+    /// entered).
     Quota {
         gpu: [u8; 16],
         total: u64,
         item: StorageTag,
         bytes: u64,
         response: Option<mpsc::SyncSender<Result<(), String>>>,
+    },
+    /// Pre-book `bytes` more of `StorageTag::Staging` on `gpu`. Serialized and accumulated
+    /// exclusively on the Transfer Server's main thread so helper threads never lock across RPCs.
+    ReserveStaging {
+        gpu: [u8; 16],
+        total: u64,
+        bytes: u64,
+        response: mpsc::SyncSender<Result<(), String>>,
+    },
+    /// Fire-and-forget release of `bytes` of `StorageTag::Staging` on `gpu` after the chunk's
+    /// device storage has been unmapped and flushed; processed exclusively on the main thread
+    /// without awaiting a reply.
+    ReleaseStaging {
+        gpu: [u8; 16],
+        total: u64,
+        bytes: u64,
     },
     /// Enter the exclusive per-GPU device measurement window (`Request::WindowBegin`).
     WindowBegin {
@@ -240,7 +257,6 @@ impl Contexts {
                         queued_for_release: false,
                     }),
                     changed: Condvar::new(),
-                    staging: Mutex::new(0),
                 })
             })
             .collect();
@@ -365,10 +381,6 @@ pub(super) struct Slot {
     state: Mutex<State>,
     /// Signalled when a session started or closed.
     changed: Condvar,
-    /// The bytes of the peers' stagings on the GPU, as the server's quotas reserve them. The
-    /// lock is held across a reservation's wait for the server, so reservations of stagings
-    /// on one GPU are placed one at a time and each states the total of the ones before it.
-    staging: Mutex<u64>,
 }
 
 /// In-flight out-of-lock lifecycle transition for a GPU [`Slot`].
@@ -754,20 +766,26 @@ impl Hold {
     /// reservation drops, which the caller drops once the chunk's storage is released. Waits for
     /// the server, so never on the main thread.
     ///
+    /// Accounting for `StorageTag::Staging` is owned exclusively by the Transfer Server's main
+    /// thread (`StagingQuotas`), so this method holds no cross-thread lock across the RPC.
+    ///
     /// # Errors
     ///
     /// A quota of the GPU has no room for the bytes, or the Transfer Server stops.
     pub(super) fn reserve_staging(&self, bytes: u64) -> Result<StagingReservation, String> {
         let slot = &self.0.slot;
-        let mut reserved = ::service::lock(&slot.staging);
-        let total = *reserved + bytes;
+        if bytes == 0 {
+            return Ok(StagingReservation {
+                slot: Arc::clone(slot),
+                bytes: 0,
+            });
+        }
         let (response, responded) = mpsc::sync_channel(1);
-        slot.reservations.send(Reservation::Quota {
+        slot.reservations.send(Reservation::ReserveStaging {
             gpu: slot.gpu.uuid,
             total: slot.gpu.total,
-            item: StorageTag::Staging,
-            bytes: total,
-            response: Some(response),
+            bytes,
+            response,
         })?;
         responded
             .recv()
@@ -779,7 +797,6 @@ impl Hold {
                     slot.name()
                 )
             })?;
-        *reserved = total;
         Ok(StagingReservation {
             slot: Arc::clone(slot),
             bytes,
@@ -789,7 +806,7 @@ impl Hold {
 
 /// Bytes of a peer's staging chunk reserved in every quota of its GPU ([`Hold::reserve_staging`]).
 /// Dropping it, after the chunk's storage is unmapped, waits for the driver calls the process
-/// deferred, so the storage is free, and then ends the reservation of its bytes.
+/// deferred, so the storage is free, and then sends a fire-and-forget release to the main thread.
 pub(super) struct StagingReservation {
     slot: Arc<Slot>,
     bytes: u64,
@@ -797,19 +814,21 @@ pub(super) struct StagingReservation {
 
 impl Drop for StagingReservation {
     fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
         if let Err(error) = platform::reclaim::flush() {
             tracing::warn!(%error, gpu = %self.slot.name(), "releasing a staging chunk failed");
         }
-        let mut reserved = ::service::lock(&self.slot.staging);
-        *reserved = reserved.saturating_sub(self.bytes);
-        // An ending is never refused: the main thread places it without a response.
-        let _ = self.slot.reservations.send(Reservation::Quota {
-            gpu: self.slot.gpu.uuid,
-            total: self.slot.gpu.total,
-            item: StorageTag::Staging,
-            bytes: *reserved,
-            response: None,
-        });
+        if !self.slot.stopping.load(Ordering::Acquire) {
+            // An ending is never refused and acquires no lock: the main thread subtracts `bytes`
+            // from its authoritative per-GPU staging total without any reply channel.
+            let _ = self.slot.reservations.send(Reservation::ReleaseStaging {
+                gpu: self.slot.gpu.uuid,
+                total: self.slot.gpu.total,
+                bytes: self.bytes,
+            });
+        }
     }
 }
 
@@ -1216,7 +1235,9 @@ mod tests {
                         reclaim_requests.push((gpu, bytes));
                         let _ = response.send(replies.pop_front().unwrap_or(Ok(0)));
                     }
-                    Reservation::Quota { .. } => {}
+                    Reservation::Quota { .. }
+                    | Reservation::ReserveStaging { .. }
+                    | Reservation::ReleaseStaging { .. } => {}
                 }
             }
             reclaim_requests
@@ -1652,5 +1673,113 @@ mod tests {
 
         drop(slot);
         drop(contexts);
+    }
+
+    /// Reproduces the Transfer Server main-thread vs helper-thread staging deadlock
+    /// (`HANDOFF.md:292-299`): a helper thread calling `Hold::reserve_staging` waits for the main
+    /// thread to submit and answer its quota request while the main thread drops another peer's
+    /// `StagingReservation` on `Event::PeerEnded`. Dropping `StagingReservation` must NEVER block
+    /// on a lock held by `Hold::reserve_staging`.
+    #[test]
+    fn staging_drop_on_main_thread_while_helper_reserves_does_not_deadlock() {
+        let (_reader, writer) = rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::CLOEXEC | rustix::pipe::PipeFlags::NONBLOCK,
+        )
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let gpu0 = [7u8; 16];
+        let contexts = Contexts::new(
+            vec![GpuContext {
+                device: DeviceId(0),
+                uuid: gpu0,
+                total: 1 << 30,
+                context_bytes: 512 << 20,
+                read_only_registration: false,
+            }],
+            Reservations {
+                sender,
+                wake: Arc::new(writer),
+            },
+        )
+        .unwrap();
+
+        let hold_a = contexts.hold(DeviceId(0)).unwrap();
+        let hold_b = contexts.hold(DeviceId(0)).unwrap();
+
+        // First establish Peer A's live `StagingReservation` (100 bytes).
+        let a_handle = std::thread::spawn(move || hold_a.reserve_staging(100).unwrap());
+        match receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected Peer A staging reserve")
+        {
+            Reservation::ReserveStaging {
+                gpu,
+                bytes,
+                response,
+                ..
+            } => {
+                assert_eq!((gpu, bytes), (gpu0, 100));
+                response.send(Ok(())).unwrap();
+            }
+            _ => panic!("expected Peer A ReserveStaging"),
+        }
+        let peer_a_reservation = a_handle.join().unwrap();
+
+        // Now Peer B's helper calls `reserve_staging(200)` and waits on the main thread's reply.
+        let b_handle = std::thread::spawn(move || hold_b.reserve_staging(200));
+        let peer_b_msg = receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected Peer B staging reserve");
+
+        // Before replying to Peer B, simulate dropping Peer A's staging while Peer B's reserve is
+        // still awaiting a main-thread reply. Dropping must succeed immediately without blocking
+        // and emit a fire-and-forget `ReleaseStaging { bytes: 100 }`.
+        let (dropped_tx, dropped_rx) = mpsc::sync_channel(1);
+        let drop_thread = std::thread::spawn(move || {
+            drop(peer_a_reservation);
+            let _ = dropped_tx.send(());
+        });
+        let drop_result = dropped_rx.recv_timeout(std::time::Duration::from_millis(500));
+
+        // Verify the fire-and-forget release message arrived while Peer B was still waiting.
+        let release_msg = receiver.recv_timeout(std::time::Duration::from_millis(500));
+
+        // Always reply to Peer B so worker threads unwind even on test failure.
+        match peer_b_msg {
+            Reservation::ReserveStaging {
+                gpu,
+                bytes,
+                response,
+                ..
+            } => {
+                assert_eq!((gpu, bytes), (gpu0, 200));
+                let _ = response.send(Ok(()));
+            }
+            _ => panic!("expected Peer B ReserveStaging"),
+        }
+        let peer_b_reservation = b_handle.join().unwrap().unwrap();
+        drop_thread.join().unwrap();
+        drop(peer_b_reservation);
+        match receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("expected Peer B ReleaseStaging")
+        {
+            Reservation::ReleaseStaging { gpu, bytes, .. } => {
+                assert_eq!((gpu, bytes), (gpu0, 200));
+            }
+            _ => panic!("expected Peer B ReleaseStaging"),
+        }
+        drop(contexts);
+
+        drop_result.expect(
+            "dropping Peer A's StagingReservation must never block while Peer B awaits main-thread \
+             reserve reply",
+        );
+        match release_msg.expect("expected fire-and-forget ReleaseStaging from Peer A drop") {
+            Reservation::ReleaseStaging { gpu, bytes, .. } => {
+                assert_eq!((gpu, bytes), (gpu0, 100));
+            }
+            _ => panic!("expected Peer A ReleaseStaging"),
+        }
     }
 }

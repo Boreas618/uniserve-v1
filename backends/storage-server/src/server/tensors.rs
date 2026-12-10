@@ -311,6 +311,13 @@ impl Server {
             }));
         }
         let location = self.store.names.location_id(Location::Device { gpu })?;
+        if matches!(reserver, Reserver::Transfer)
+            && items
+                .iter()
+                .any(|&(tag, bytes)| tag == StorageTag::Staging && bytes > 0)
+        {
+            self.on_transfer_context_pinned_transient(location);
+        }
         let owner = match reserver {
             Reserver::Worker { .. } => hlse_core::device_storage::WindowOwner::Proc(id),
             Reserver::Transfer => hlse_core::device_storage::WindowOwner::TransferServer,
@@ -382,6 +389,11 @@ impl Server {
             items,
         ) {
             Ok(handling) => {
+                if matches!(reserver, Reserver::Transfer)
+                    && self.transfer_staging_bytes_on(location) > 0
+                {
+                    self.on_transfer_context_pinned(location);
+                }
                 if self.device_total_usage(location) < prev_usage {
                     self.reclaim.note_freed_gpu(location);
                 }
@@ -911,6 +923,9 @@ impl Server {
                         settlement_retries,
                     },
                 );
+                if let Some(loc) = self.store.names.find_gpu(&gpu) {
+                    self.note_transfer_context_pinned(loc);
+                }
                 Ok(Handling::Held)
             }
         }
@@ -1158,6 +1173,9 @@ impl Server {
                         settlement_retries,
                     },
                 );
+                if let Some(loc) = self.store.names.find_gpu(&gpu) {
+                    self.note_transfer_context_pinned(loc);
+                }
                 Ok(Handling::Held)
             }
         }
